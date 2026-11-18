@@ -567,8 +567,8 @@
           cargoLock = {
             lockFile = ./Cargo.lock;
             outputHashes = {
-              "tinfoil-0.2.1-maple.1" = "sha256-vdpdRjBwQ7wyyyuTRZROpRJ7i8OttSrXjJxBG9vBs8s=";
-              "tinfoil-ehbp-0.3.1" = "sha256-BSSob5uyIIOw/Zr5aZFTU0GOM5imxk7KoZ5g+I4+s70=";
+              "tinfoil-0.3.0" = "sha256-rusmdflaHZOP7bta1ICfGwx4JkkyfTkzylmVlmrCNZ0=";
+              "tinfoil-ehbp-0.7.2" = "sha256-qt9yBR6oPEuaFhxzwMbe9H/B/P+ywNFBHnNDwfIlvsk=";
             };
           };
           nativeBuildInputs = [
