@@ -5972,6 +5972,7 @@ dependencies = [
  "hex",
  "hkdf 0.12.4",
  "http",
+ "maple-sigstore-verify",
  "p256",
  "percent-encoding",
  "pin-project",
@@ -5983,7 +5984,6 @@ dependencies = [
  "sha2 0.10.9",
  "sigstore-trust-root",
  "sigstore-types",
- "sigstore-verify",
  "subtle",
  "thiserror 2.0.20",
  "tokio",
@@ -5993,6 +5993,52 @@ dependencies = [
  "x509-parser",
  "yasna",
  "zeroize",
+]
+
+[[package]]
+name = "maple-sigstore-rekor"
+version = "0.17.0-maple.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78d27104139b240be5e858a1c0cbd03ca6c6c90e11fb7ee9cb8e2c97ccd37352"
+dependencies = [
+ "base64 0.23.1",
+ "hex",
+ "jiff",
+ "serde",
+ "serde_json",
+ "sigstore-merkle",
+ "sigstore-types",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "maple-sigstore-verify"
+version = "0.17.0-maple.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1fab11431dda7a4038a6f5fcce3736ab95522531a153a01f4981eec6019c857"
+dependencies = [
+ "base64 0.23.1",
+ "const-oid 0.9.6",
+ "futures-io",
+ "hex",
+ "jiff",
+ "maple-sigstore-rekor",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "serde_json_canonicalizer",
+ "sigstore-bundle",
+ "sigstore-crypto",
+ "sigstore-merkle",
+ "sigstore-trust-root",
+ "sigstore-tsa",
+ "sigstore-types",
+ "thiserror 2.0.20",
+ "tls_codec",
+ "tracing",
+ "url",
+ "x509-cert",
 ]
 
 [[package]]
@@ -9846,8 +9892,9 @@ dependencies = [
 
 [[package]]
 name = "sigstore-bundle"
-version = "0.16.0"
-source = "git+https://github.com/MaplePrivacyLabs/sigstore-rust.git?rev=47e17243e38f6aaa472008c2187b43e143b14211#47e17243e38f6aaa472008c2187b43e143b14211"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ecfbb7645777e68567ddfc81a07d57071c36246ff57cd52613224e34ed82e65"
 dependencies = [
  "jiff",
  "sigstore-types",
@@ -9856,11 +9903,13 @@ dependencies = [
 
 [[package]]
 name = "sigstore-crypto"
-version = "0.16.0"
-source = "git+https://github.com/MaplePrivacyLabs/sigstore-rust.git?rev=47e17243e38f6aaa472008c2187b43e143b14211#47e17243e38f6aaa472008c2187b43e143b14211"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b3876f3dcd98b7ce983e017e3c2dea6392fefdc2f076d61df4a045e38f53054"
 dependencies = [
  "aws-lc-rs",
  "const-oid 0.9.6",
+ "curve25519-dalek 5.1.0",
  "der 0.7.10",
  "futures-io",
  "jiff",
@@ -9873,8 +9922,9 @@ dependencies = [
 
 [[package]]
 name = "sigstore-merkle"
-version = "0.16.0"
-source = "git+https://github.com/MaplePrivacyLabs/sigstore-rust.git?rev=47e17243e38f6aaa472008c2187b43e143b14211#47e17243e38f6aaa472008c2187b43e143b14211"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "966b4f6e66a447826e8afef42fccd645032aee1a152c4751f2651335221d091d"
 dependencies = [
  "sigstore-crypto",
  "sigstore-types",
@@ -9882,24 +9932,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "sigstore-rekor"
-version = "0.16.0"
-source = "git+https://github.com/MaplePrivacyLabs/sigstore-rust.git?rev=47e17243e38f6aaa472008c2187b43e143b14211#47e17243e38f6aaa472008c2187b43e143b14211"
-dependencies = [
- "base64 0.23.1",
- "hex",
- "jiff",
- "serde",
- "serde_json",
- "sigstore-merkle",
- "sigstore-types",
- "thiserror 2.0.20",
-]
-
-[[package]]
 name = "sigstore-trust-root"
-version = "0.16.0"
-source = "git+https://github.com/MaplePrivacyLabs/sigstore-rust.git?rev=47e17243e38f6aaa472008c2187b43e143b14211#47e17243e38f6aaa472008c2187b43e143b14211"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2be7d164a8d5137fce8915e76d2b5d67d1db0e2308ad4555f0a9921bc5479b67"
 dependencies = [
  "directories",
  "jiff",
@@ -9914,8 +9950,9 @@ dependencies = [
 
 [[package]]
 name = "sigstore-tsa"
-version = "0.16.0"
-source = "git+https://github.com/MaplePrivacyLabs/sigstore-rust.git?rev=47e17243e38f6aaa472008c2187b43e143b14211#47e17243e38f6aaa472008c2187b43e143b14211"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "071266fa194f8ebc5fecbfac40fd6bed4373f8af229b55bf79253f1789869544"
 dependencies = [
  "cms",
  "const-oid 0.9.6",
@@ -9933,8 +9970,9 @@ dependencies = [
 
 [[package]]
 name = "sigstore-tuf"
-version = "0.16.0"
-source = "git+https://github.com/MaplePrivacyLabs/sigstore-rust.git?rev=47e17243e38f6aaa472008c2187b43e143b14211#47e17243e38f6aaa472008c2187b43e143b14211"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "55fcdb90054c5ab76f4122d72406127780dbb595adab417382efb7721ebf5990"
 dependencies = [
  "glob",
  "hex",
@@ -9952,8 +9990,9 @@ dependencies = [
 
 [[package]]
 name = "sigstore-types"
-version = "0.16.0"
-source = "git+https://github.com/MaplePrivacyLabs/sigstore-rust.git?rev=47e17243e38f6aaa472008c2187b43e143b14211#47e17243e38f6aaa472008c2187b43e143b14211"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4b7f9226a4d3c1c187ccdc874536a0e581e009427837659519148f57869bb9be"
 dependencies = [
  "base64 0.23.1",
  "hex",
@@ -9962,35 +10001,6 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.20",
-]
-
-[[package]]
-name = "sigstore-verify"
-version = "0.16.0"
-source = "git+https://github.com/MaplePrivacyLabs/sigstore-rust.git?rev=47e17243e38f6aaa472008c2187b43e143b14211#47e17243e38f6aaa472008c2187b43e143b14211"
-dependencies = [
- "base64 0.23.1",
- "const-oid 0.9.6",
- "futures-io",
- "hex",
- "jiff",
- "rustls-pki-types",
- "rustls-webpki",
- "serde",
- "serde_json",
- "serde_json_canonicalizer",
- "sigstore-bundle",
- "sigstore-crypto",
- "sigstore-merkle",
- "sigstore-rekor",
- "sigstore-trust-root",
- "sigstore-tsa",
- "sigstore-types",
- "thiserror 2.0.20",
- "tls_codec",
- "tracing",
- "url",
- "x509-cert",
 ]
 
 [[package]]
@@ -10258,7 +10268,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "psm",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -10594,7 +10604,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
