@@ -157,14 +157,15 @@ rgba(0,0,0,.1)`. Active: scale 0.95. Disabled: 40 % opacity. Transition
 - App icon, from the App Icons board of the Figma file "Maple Brand Kit"
   (https://www.figma.com/design/d5qqJPUb8fNHDsBBLbfOf2): Maple Work stacks
   an Ink `#27272e` M on a Maple orange `#f67d57` copy of itself, offset
-  13/128 down and right, on a Cloud `#f7f7f9` tile. The M is the
-  wordmark's, scaled. Windows and Linux round the tile at 29/128; macOS
-  applies its own mask. Dark mode turns the tile Graphite `#27272e` and
-  the M Cloud; the tinted and clear styles keep the M brightest and the
-  sheet a lighter tone than the tile. Dev builds shrink the mark to 84 %,
-  with a Cloud M on the Graphite tile, above a Warning `#d4a35a` "DEV"
-  pill. The sources are Icon Composer documents in `app/packaging/icon/`,
-  and `scripts/app-icons.py` builds every platform's icon from them.
+  15.6/128 down and right, on a Cloud `#f7f7f9` tile. The M is the
+  wordmark's, 66/128 of the tile wide. Windows and Linux round the tile
+  at 29/128; macOS applies its own mask. Dark mode turns the tile
+  Graphite `#27272e` and the M Cloud; the tinted and clear styles keep
+  the M brightest and the sheet a lighter tone than the tile. Dev builds
+  shrink the mark to 84 %, with a Cloud M on the Graphite tile, above a
+  Warning `#d4a35a` "DEV" pill. The sources are Icon Composer documents
+  in `app/packaging/icon/`, and `scripts/app-icons.py` builds every
+  platform's icon from them.
 
 ## Part 2: how the app applies it
 
