@@ -325,6 +325,10 @@ pub enum PublicResponseFailure {
     DeadlineExceeded,
     RepetitionDetected,
     ContextLimit,
+    /// The Free plan's conversation token limit, found after acceptance.
+    FreeTokenLimit,
+    /// The account's usage limit, found after acceptance.
+    UsageLimit,
     Internal,
 }
 
@@ -359,6 +363,8 @@ impl PublicResponseFailure {
             }
             ApiError::InferenceProvider(error) => Self::Provider(*error),
             ApiError::MessageExceedsContextLimit => Self::ContextLimit,
+            ApiError::FreeTokenLimitExceeded => Self::FreeTokenLimit,
+            ApiError::UsageLimitReached => Self::UsageLimit,
             _ => Self::Internal,
         }
     }
@@ -369,6 +375,8 @@ impl PublicResponseFailure {
             Self::Provider(error) => error.code(),
             Self::RepetitionDetected => "repetition_detected",
             Self::ContextLimit => "message_exceeds_context_limit",
+            Self::FreeTokenLimit => "free_tier_token_limit_exceeded",
+            Self::UsageLimit => "usage_limit_reached",
             Self::CapacityOverloaded | Self::DeadlineExceeded | Self::Internal => "server_error",
         }
     }
@@ -381,6 +389,8 @@ impl PublicResponseFailure {
             Self::DeadlineExceeded => "deadline",
             Self::RepetitionDetected => "repetition",
             Self::ContextLimit => "context_limit",
+            Self::FreeTokenLimit => "free_token_limit",
+            Self::UsageLimit => "usage_limit",
             Self::Internal => "internal",
         }
     }
@@ -394,6 +404,8 @@ impl PublicResponseFailure {
             Self::Provider(error) => error.message(),
             Self::RepetitionDetected => "The model stopped because it was repeating itself.",
             Self::ContextLimit => "The message exceeds the model's context limit.",
+            Self::FreeTokenLimit => "This conversation exceeds the Free plan's token limit.",
+            Self::UsageLimit => "The account's usage limit has been reached.",
             Self::Internal => "The response could not be completed.",
         }
     }
@@ -403,6 +415,8 @@ impl PublicResponseFailure {
             Self::CapacityRateLimited | Self::CapacityOverloaded => INFERENCE_CAPACITY_ERROR_CODE,
             Self::Provider(error) => error.code(),
             Self::ContextLimit => "message_exceeds_context_limit",
+            Self::FreeTokenLimit => "free_tier_token_limit_exceeded",
+            Self::UsageLimit => "usage_limit_reached",
             Self::DeadlineExceeded | Self::RepetitionDetected | Self::Internal => return None,
         };
         Some(OpenSecretResponseError {
@@ -1784,6 +1798,43 @@ mod tests {
     }
 
     #[test]
+    fn free_accounts_prepare_compaction_before_acceptance() {
+        use crate::web::responses::context_policy::ContextPolicy;
+
+        // A Free account's history check must stay an HTTP 403 that clients
+        // turn into the upgrade prompt, including when the quota is exhausted.
+        let free = [
+            ChatBillingAccess::for_tests(true, true),
+            ChatBillingAccess::for_tests(false, true),
+        ];
+        let paid = [
+            ChatBillingAccess::for_tests(true, false),
+            ChatBillingAccess::for_tests(false, false),
+        ];
+        let compaction = ContextPolicy::compaction();
+        for access in free {
+            assert!(!super::streams_compaction_preparation(
+                compaction,
+                Some(access)
+            ));
+        }
+        for access in paid {
+            assert!(super::streams_compaction_preparation(
+                compaction,
+                Some(access)
+            ));
+        }
+        // No billing access applies no plan limit, so nothing changes there.
+        assert!(super::streams_compaction_preparation(compaction, None));
+        for access in free.into_iter().chain(paid).map(Some).chain([None]) {
+            assert!(!super::streams_compaction_preparation(
+                ContextPolicy::legacy(),
+                access
+            ));
+        }
+    }
+
+    #[test]
     fn legacy_terminal_recovery_never_reads_existing_checkpoint_data() {
         use crate::web::responses::context_policy::ContextPolicy;
 
@@ -2896,6 +2947,35 @@ mod tests {
             context.contract_metadata().unwrap().error_code,
             "message_exceeds_context_limit"
         );
+    }
+
+    #[test]
+    fn accepted_plan_limits_keep_their_http_error_codes() {
+        // A plan limit found after acceptance carries the code its HTTP
+        // rejection uses, so clients can show the matching upgrade prompt.
+        for (error, failure, code) in [
+            (
+                ApiError::FreeTokenLimitExceeded,
+                PublicResponseFailure::FreeTokenLimit,
+                "free_tier_token_limit_exceeded",
+            ),
+            (
+                ApiError::UsageLimitReached,
+                PublicResponseFailure::UsageLimit,
+                "usage_limit_reached",
+            ),
+        ] {
+            let public = PublicResponseFailure::from_api_error(&error);
+            assert_eq!(public, failure);
+            assert_eq!(public.openai_code(), code);
+            let metadata = public.contract_metadata().unwrap();
+            assert_eq!(metadata.error_contract, "1");
+            assert_eq!(metadata.error_code, code);
+            assert_eq!(
+                ResponseTerminal::Failed(public).status(),
+                ResponseStatus::Failed
+            );
+        }
     }
 
     #[test]
@@ -5591,6 +5671,22 @@ fn reserved_response_output_tokens(body: &ResponsesCreateRequest) -> usize {
         .unwrap_or(0)
 }
 
+/// Whether compaction prepares the prompt after durable acceptance.
+///
+/// Free accounts prepare before acceptance, as the legacy window does, so a
+/// conversation over the Free token limit stays an HTTP 403
+/// `free_tier_token_limit_exceeded`, which shipped clients turn into the
+/// upgrade prompt. After acceptance it could only be a generic failed
+/// Response. That limit sits far below any default compaction trigger, so
+/// Free turns never need the long paid preparation that streaming exists for.
+fn streams_compaction_preparation(
+    policy: ContextPolicy,
+    billing_access: Option<ChatBillingAccess>,
+) -> bool {
+    policy.strategy == ContextStrategy::Compaction
+        && billing_access.is_none_or(ChatBillingAccess::is_paid)
+}
+
 fn compaction_recovery_enabled(policy: ContextPolicy, body: &ResponsesCreateRequest) -> bool {
     policy.strategy == ContextStrategy::Compaction
         && compaction::policy_for(body).is_ok_and(|(_, enabled)| enabled)
@@ -8102,7 +8198,7 @@ async fn create_response_stream_inner(
     );
     *admission_observation = Some(context_observation.clone());
 
-    if context_policy.strategy == ContextStrategy::Compaction {
+    if streams_compaction_preparation(context_policy, billing_access) {
         // All provider-free controls remain real admission errors. The chosen
         // executing model is fixed before it becomes durable and caller-visible;
         // later within-model provider routing keeps its existing retry policy.

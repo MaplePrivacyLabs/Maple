@@ -32,6 +32,8 @@ settings-reduce-motion = Reducir el movimiento
 settings-reduce-motion-description = Mantiene estáticos los indicadores de carga y los puntos intermitentes, y omite las animaciones de aparición.
 settings-tool-summaries = Resumir las llamadas a herramientas
 settings-tool-summaries-description = Las llamadas a herramientas completadas con resultados largos muestran un resumen de una línea en sus tarjetas.
+settings-steer-active-run-messages = Dirigir mensajes a turnos activos
+settings-steer-active-run-messages-description = Mientras una tarea está trabajando, Intro y Enviar dirigen los mensajes nuevos al turno actual en lugar de ponerlos en cola para el siguiente turno.
 settings-composer-vim = Modo Vim en el cuadro de mensaje
 settings-composer-vim-description = Usa los modos Normal, Insertar y Visual en el cuadro de mensaje principal del chat. Los demás campos de texto no cambian.
 settings-application-vim = Navegación Vim en toda la aplicación
@@ -283,8 +285,8 @@ settings-advanced-remove-password = Quitar contraseña…
 settings-advanced-erase-local-data = Borrar datos locales…
 settings-advanced-erase-dialog-title = ¿Borrar los datos locales?
 settings-advanced-while-maple-is-locked-your-other-computers-can-t-reach-this-one-a = Mientras Maple esté bloqueado, tus otras computadoras no podrán acceder a esta. Después de reiniciar, abre Maple y desbloquéalo para restablecer el acceso remoto.
-settings-advanced-claude-code-keeps-its-own-copy-of-the-work-maple-hands-it-in-its = Claude Code guarda su propia copia del trabajo que Maple le envía en su propia carpeta, y la contraseña de Maple no la cifra.
-settings-advanced-codex-keeps-its-own-copy-of-the-work-maple-hands-it-in-its-own-fo = Codex guarda su propia copia del trabajo que Maple le envía en su propia carpeta, y la contraseña de Maple no la cifra.
+# $agent is an external coding agent's name, such as Codex or Grok Build, not translated.
+settings-advanced-agent-keeps-its-own-copy-of-the-work-maple-hands-it = { $agent } guarda su propia copia del trabajo que Maple le envía en su propia carpeta, y la contraseña de Maple no la cifra.
 settings-advanced-encryption-enabled-on-this-computer = Cifrado activado en esta computadora.
 settings-advanced-your-unlock-password-was-changed = Se cambió tu contraseña de desbloqueo.
 settings-advanced-your-unlock-password-was-removed = Se quitó tu contraseña de desbloqueo.
@@ -1361,6 +1363,11 @@ chat-wait-project = Espera a que termine la selección del proyecto e inténtalo
 chat-choose-project = Elige un proyecto antes de crear una tarea
 chat-compacting = Compactando…
 chat-compacted = Conversación compactada
+chat-file-busy = Espera a que termine de abrirse el otro archivo
+chat-file-downloading = Descargando { $name }…
+chat-file-saved = { $name } se guardó en Descargas
+chat-file-damaged = El archivo no llegó completo. Inténtalo de nuevo.
+chat-file-not-saved = No se pudo guardar el archivo en Descargas.
 chat-thinking-still-saving = El nivel de razonamiento se está guardando
 chat-runtime-starting = El agente se está iniciando
 chat-task-creating = La tarea se está creando
@@ -1413,6 +1420,7 @@ chat-shrink-composer = Reducir cuadro de mensaje
 chat-expand-composer = Expandir cuadro de mensaje
 chat-stop-run = Detener ejecución
 chat-queue-next-turn = Poner en cola para el siguiente turno
+chat-steer-current-run = Dirigir al turno actual
 chat-send = Enviar
 chat-model = Modelo
 chat-model-group-capable = Más capaces
@@ -1458,8 +1466,6 @@ chat-full-output = Mostrar salida completa
 chat-conversation = Conversación
 chat-history-loading = Cargando historial…
 chat-history-newer = Cargar mensajes más recientes
-chat-activity-outside = Hay más actividad en vivo fuera de esta vista
-chat-reload-latest = Recargar lo más reciente
 chat-jump-latest = Ir a lo más reciente
 # The jump button's spoken name; $status is what it shows, such as Maple has a question.
 chat-jump-label = Ir a lo más reciente, { $status }
@@ -1490,6 +1496,9 @@ chat-question-label = Pregunta de Maple
 chat-permission-label = ¿Permitir esta acción?
 chat-permission-allow = Permitir una vez
 chat-permission-deny = Rechazar
+chat-permission-note-placeholder = O dile a Maple qué hacer en su lugar…
+# $mode is the name of the task's permission mode, for example Auto.
+chat-permission-mode-hint = El modo { $mode } pregunta antes de acciones como esta
 chat-permission-reason-secrets = Esto lee secretos o credenciales.
 chat-permission-reason-secrets-leaving = Esto podría enviar secretos fuera de esta computadora.
 chat-permission-reason-sends-out = Esto envía o publica algo fuera de esta computadora.
@@ -1504,6 +1513,25 @@ chat-permission-reason-uncertain = Maple no está seguro de que sea seguro ejecu
 chat-permission-reason-unavailable = Maple no pudo revisar esta acción.
 chat-permission-reason-too-long = Esta acción es demasiado larga para que Maple la revise.
 chat-thinking-label = Maple está pensando
+chat-turn-working = Maple está trabajando
+chat-turn-writing = Maple está escribiendo
+chat-turn-waiting = Esperando tu respuesta
+chat-turn-worked = Trabajó
+# $seconds is a whole number of seconds, under 60.
+chat-turn-worked-seconds = Trabajó { $seconds } s
+# $minutes is a whole number of minutes; $seconds is the rest, under 60.
+chat-turn-worked-minutes = Trabajó { $minutes } min { $seconds } s
+# $count is the number of files a turn changed.
+chat-turn-files-changed = { $count ->
+    [one] { $count } archivo modificado
+   *[other] { $count } archivos modificados
+    }
+# $count is the number of tool and thinking steps in one activity chunk.
+chat-activity-steps =
+    { $count ->
+        [one] { $count } paso
+       *[other] { $count } pasos
+    }
 chat-settings = Configuración
 chat-usage = Uso
 chat-usage-unavailable = Uso no disponible
@@ -1603,8 +1631,16 @@ chat-settings-menu-update = Menú de configuración, actualización disponible
 chat-settings-menu = Menú de configuración
 chat-all-settings = Toda la configuración
 chat-update-error = Falló la actualización
+# $version es la versión de la aplicación y no se traduce.
+chat-update-error-detail = No se instaló { $version }
 chat-update-restart = Reiniciar para terminar la actualización
 chat-update-available = Actualización disponible
+# $version es la versión de la aplicación y no se traduce.
+chat-update-ready = Maple { $version } está listo
+chat-update-ready-detail = Reinicia para instalar
+# $version es la versión de la aplicación y no se traduce.
+chat-update-available-version = Maple { $version } está disponible
+chat-update-available-detail = Descárgalo desde Acerca de.
 chat-store-updating = Actualizando datos locales…
 chat-host-unavailable = El host de Maple no está disponible. Vuelve a abrir Maple para recargar tus tareas. No se volvió a enviar ningún mensaje.
 chat-runtime-start-failed = No se pudo iniciar el agente: { $message }
@@ -1613,7 +1649,6 @@ chat-thinking-save-failed = No se pudo guardar el nivel de razonamiento: { $erro
 chat-composer-placeholder = Pídele a Maple que trabaje en esta carpeta…
 chat-side-thread-placeholder = Haz una pregunta aparte (Esc para salir del hilo)…
 chat-queue-edit-placeholder = Edita el mensaje en cola y envíalo para conservar su lugar. Esc descarta los cambios.
-chat-status-completed = completado
 chat-status-failed = falló
 chat-status-stopped = detenido
 chat-status-running = en ejecución
@@ -1746,6 +1781,8 @@ chat-message-date = { $day } { $month }, { $time }
 # Local operation errors; error is an unmodified underlying diagnostic.
 chat-project-integration-save-failed = No se pudo guardar { $name } para { $project }: { $error }
 chat-file-dialog-failed = No se pudo abrir el selector de archivos: { $error }
+file-dialog-open-files = Abrir archivos
+file-dialog-open-folder = Abrir carpeta
 chat-sidebar-order-too-large = El orden de esta barra lateral es demasiado grande para guardarlo
 
 # Attachment preparation; name is the original filename, error is an external diagnostic.
@@ -1811,6 +1848,13 @@ runtime-error-remote-permissions-unsupported = Primero actualiza Maple en la com
 runtime-error-remote-permissions-unconfirmed = No se pudo comprobar la computadora remota. Inténtalo de nuevo o actualiza Maple ahí.
 runtime-error-remote-tools-unsupported = Actualiza Maple en la computadora remota para elegir sus herramientas desde aquí.
 runtime-error-remote-tools-unconfirmed = No se pudieron comprobar las herramientas de la computadora remota. Inténtalo de nuevo o actualiza Maple ahí.
+runtime-error-remote-task-files-unsupported = Actualiza Maple en la computadora remota para descargar archivos desde ella.
+runtime-error-remote-task-files-unconfirmed = No se pudo comprobar si la computadora remota puede enviar archivos. Inténtalo de nuevo o actualiza Maple ahí.
+runtime-error-task-file-missing = Maple no encontró este archivo en la carpeta de la tarea.
+runtime-error-task-file-outside = Maple solo abre archivos dentro de la carpeta de la tarea.
+runtime-error-task-file-folder = No se puede descargar una carpeta desde otra computadora.
+runtime-error-task-file-too-large = No se pueden descargar desde otra computadora archivos de más de { $limit_mb } MB.
+runtime-error-task-file-changed = El archivo cambió mientras se descargaba. Inténtalo de nuevo.
 
 # Model catalog names remain unchanged.
 runtime-timeline-model-switched = Se cambió a { $name }

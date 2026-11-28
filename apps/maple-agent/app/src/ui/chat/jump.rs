@@ -295,10 +295,6 @@ pub(super) struct Floating {
     last_top: Option<Pixels>,
     /// The list scrolled since the last render.
     scrolled: bool,
-    /// The row count older history was last asked for at, while the
-    /// reader is at the top: one request per visit, so a failed load is
-    /// not retried every frame.
-    pub(super) top_load: Option<usize>,
 }
 
 impl Default for Floating {
@@ -334,7 +330,6 @@ impl Default for Floating {
             date_shown: Tween::new(0.),
             last_top: None,
             scrolled: false,
-            top_load: None,
         }
     }
 }
@@ -677,15 +672,23 @@ impl ChatScreen {
     }
 
     fn jump_clicked(&mut self, cx: &mut Context<Self>) {
+        // A reload of the latest page is already on its way.
+        if self.reload_pending {
+            return;
+        }
         let to_card = matches!(self.floating.jump, Some(Jump::Question | Jump::Permission));
         // The button leaves from under the keyboard: the composer takes the
         // keys back, or the question's answer once the jump lands on it.
         if self.floating.focused && !to_card {
             self.screen_focus_pending = true;
         }
-        if self.pages.after {
-            // The latest page loads in place of a glide; the answer still
-            // takes the keys once the reader is at the end.
+        if self.pages.after
+            || self.pages.has_missed_live()
+            || (self.pages.snapshot_partial && !self.is_run_active())
+        {
+            // The latest page loads in place of a glide, as it does when
+            // live activity was missed; the answer still takes the keys
+            // once the reader is at the end.
             if to_card {
                 self.question_focus_pending = true;
             }
@@ -873,6 +876,7 @@ impl ChatScreen {
                 None,
                 &self.question_selected,
                 &[],
+                self.permission_mode,
                 &self.messages,
                 cx,
             );
@@ -914,6 +918,7 @@ impl ChatScreen {
             self.pending_question_input.clone(),
             &self.question_selected,
             &key_labels,
+            self.permission_mode,
             &self.messages,
             cx,
         );

@@ -87,6 +87,9 @@ pub struct AppSettings {
     /// Whether completed tool calls get a one-line model summary.
     #[serde(default = "default_tool_summaries")]
     pub tool_summaries: bool,
+    /// Send new messages into an active run instead of queueing them.
+    #[serde(default)]
+    pub steer_active_run_messages: bool,
     /// Enable modal Vim editing only in the main chat composer.
     #[serde(default)]
     pub composer_vim_enabled: bool,
@@ -296,6 +299,7 @@ impl Default for AppSettings {
             tool_details: default_tool_details(),
             new_task_permission_mode: None,
             tool_summaries: default_tool_summaries(),
+            steer_active_run_messages: false,
             composer_vim_enabled: false,
             application_vim_enabled: false,
             shortcut_overrides: std::collections::BTreeMap::new(),
@@ -375,6 +379,8 @@ pub fn attach_backend(backend: std::sync::Arc<crate::backend::AgentBackend>, val
 }
 
 pub fn clear_decrypted_cache() {
+    #[cfg(test)]
+    assert_settings_lock_held();
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache.value = AppSettings::default();
     // Account-owned paths cannot survive losing the verified account/store
@@ -390,6 +396,8 @@ pub fn clear_decrypted_cache() {
 /// A destructive local reset or a different verified store generation must
 /// not replay edits from the retired database into the new one.
 pub fn discard_decrypted_cache() {
+    #[cfg(test)]
+    assert_settings_lock_held();
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache.value = AppSettings::default();
     cache.pending.clear();
@@ -457,6 +465,8 @@ fn compose_patch(target: &mut serde_json::Value, patch: &serde_json::Value) {
 }
 
 fn edit_cache(update: impl FnOnce(&mut AppSettings)) {
+    #[cfg(test)]
+    assert_settings_lock_held();
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let before = serde_json::to_value(&cache.value).expect("settings serialize");
     let store_password_mode = cache.value.store_password_mode;
@@ -582,6 +592,8 @@ pub(crate) fn pending_dictionary_words() -> Vec<String> {
 }
 
 pub(crate) fn queue_dictionary_word(word: String) {
+    #[cfg(test)]
+    assert_settings_lock_held();
     CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -999,11 +1011,29 @@ pub(crate) fn apply_host_patch(
     Ok(())
 }
 
+/// Serializes tests that touch the process-wide settings cache. Every
+/// edit asserts that its own thread holds it: a test that edits without it
+/// can save its values into the store another test installed. It is
+/// reentrant, so a test can hold it across helpers that take it too.
 #[cfg(test)]
-pub(crate) static SETTINGS_IO_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+pub(crate) static SETTINGS_IO_LOCK: parking_lot::ReentrantMutex<()> =
+    parking_lot::ReentrantMutex::new(());
+
+/// Tests share one settings cache and one writer: an edit from a test that
+/// does not hold `SETTINGS_IO_LOCK` races every test that does.
+#[cfg(test)]
+#[track_caller]
+fn assert_settings_lock_held() {
+    assert!(
+        SETTINGS_IO_LOCK.is_owned_by_current_thread(),
+        "this test edits the shared settings cache without holding SETTINGS_IO_LOCK"
+    );
+}
 
 #[cfg(test)]
 pub(crate) fn install_test_settings(value: AppSettings) {
+    #[cfg(test)]
+    assert_settings_lock_held();
     let mut cache = CACHE.lock().unwrap();
     let generation = cache.generation.wrapping_add(1);
     *cache = SettingsCache {
@@ -1019,6 +1049,8 @@ pub(crate) fn install_test_settings(value: AppSettings) {
 
 #[cfg(test)]
 pub(crate) fn install_test_store(store: std::sync::Arc<maple_agent::store::Store>) {
+    #[cfg(test)]
+    assert_settings_lock_held();
     let value = load_host_settings(&store, None).unwrap();
     let mut cache = CACHE.lock().unwrap();
     let generation = cache.generation.wrapping_add(1);
@@ -1271,6 +1303,28 @@ mod tests {
             .remove("composer_vim_enabled");
         let settings: AppSettings = serde_json::from_value(json).expect("deserialize old file");
         assert!(!settings.composer_vim_enabled);
+    }
+
+    #[test]
+    fn active_run_steering_defaults_to_queue_and_round_trips_through_the_host() {
+        let settings: AppSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(!settings.steer_active_run_messages);
+
+        let root = tempfile::tempdir().unwrap();
+        let store =
+            maple_agent::store::Store::open(maple_agent::store::StorePaths::new(root.path()))
+                .unwrap();
+        apply_host_patch(
+            &store,
+            None,
+            &serde_json::json!({"steer_active_run_messages": true}),
+        )
+        .unwrap();
+        assert!(
+            load_host_settings(&store, None)
+                .unwrap()
+                .steer_active_run_messages
+        );
     }
 
     #[test]

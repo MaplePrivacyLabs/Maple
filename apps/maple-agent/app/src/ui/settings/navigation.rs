@@ -33,6 +33,7 @@ pub(super) enum SettingsRegion {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum GeneralTarget {
     Language,
+    SteerActiveRunMessages,
     Notifications,
     PasswordNotificationDetails,
     ComposerVim,
@@ -196,6 +197,7 @@ impl SettingsScreen {
         match self.section {
             Section::General => [
                 GeneralTarget::Language,
+                GeneralTarget::SteerActiveRunMessages,
                 GeneralTarget::Notifications,
                 GeneralTarget::PasswordNotificationDetails,
                 GeneralTarget::ComposerVim,
@@ -553,6 +555,7 @@ impl SettingsScreen {
     fn activate_general_target(&mut self, target: GeneralTarget, cx: &mut Context<Self>) {
         match target {
             GeneralTarget::Language => self.toggle_setting_menu(SettingMenu::Language, cx),
+            GeneralTarget::SteerActiveRunMessages => self.toggle_steer_active_run_messages(cx),
             GeneralTarget::Notifications => self.toggle_desktop_notifications(cx),
             GeneralTarget::PasswordNotificationDetails => {
                 self.toggle_password_notification_details(cx);
@@ -1262,6 +1265,13 @@ mod tests {
                 this.move_application_selection(1, 1, window, cx);
                 assert_eq!(
                     this.application_vim.target,
+                    Some(SettingsTarget::General(
+                        GeneralTarget::SteerActiveRunMessages
+                    ))
+                );
+                this.move_application_selection(1, 1, window, cx);
+                assert_eq!(
+                    this.application_vim.target,
                     Some(SettingsTarget::General(GeneralTarget::Notifications))
                 );
                 assert!(
@@ -1483,6 +1493,7 @@ mod tests {
 
     #[gpui::test]
     fn spanish_general_preserves_controls_and_saved_values(cx: &mut TestAppContext) {
+        let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
         let _localization = crate::ui::i18n::TestLocalizationGuard::enable();
         crate::ui::i18n::initialize_saved_preference(Some("es"));
         let (settings, cx) = dropdown_window(cx, true);
@@ -1567,6 +1578,7 @@ mod tests {
 
     #[gpui::test]
     fn dropdown_rows_select_highlight_and_close(cx: &mut TestAppContext) {
+        let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
         let (settings, cx) = dropdown_window(cx, false);
         // Opening highlights the saved voice.
         settings.update(cx, |this, cx| {
@@ -1626,6 +1638,7 @@ mod tests {
 
     #[gpui::test]
     fn vim_activation_opens_picks_and_escapes_the_dropdown(cx: &mut TestAppContext) {
+        let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
         let (settings, cx) = dropdown_window(cx, true);
         let highlighted = |cx: &mut gpui::VisualTestContext| {
             settings.update(cx, |this, _| this.popup.highlighted().cloned())

@@ -74,10 +74,10 @@ of `app/src/ui/effort_slider.rs` and `app/src/ui/chat/effort.rs`, and they
 stay out of the tokens on purpose: nothing else should move like it.
 
 Press feedback is immediate (`.active()`), and focus rings appear at once.
-Looping indicators (spinners, the waiting dots, a running task's breathing
-dot and title shine) use the shared 15 fps `ticker` clock and pause in
-background windows and under reduced motion, resting on a full dot and a
-plain title.
+Looping indicators (spinners, a running turn's line, a running task's
+breathing dot and title shine) use the shared 15 fps `ticker` clock and
+pause in background windows and under reduced motion, resting on a full dot
+and a plain title.
 
 ## Where motion applies
 
@@ -90,12 +90,13 @@ plain title.
 | Screen change (Chat ↔ Settings) and Settings sections | new content fades in, `REVEAL` | immediate |
 | Empty state ↔ conversation (first message, opening a task, New Task) | the composer changes place at once | at once |
 | Switching tasks | transcript fades in when its snapshot lands, `REVEAL` | immediate |
-| Live transcript rows at the end of the thread (sent message, reply, thinking, tool card, error, stop notice) | height grows from 0 and the row fades in, `ENTER`, so older rows glide up; scrolled up, a fade and 6 px rise | — |
-| Sent message | the composer empties at once and the bubble's slot opens from the height it gave up, so the thread does not drop; the bubble rises in, the real row takes its exact place, and "Sending…" and the waiting dots share one slot under it | — |
-| Tool status | spinner leaves at once, the outcome fades in, `TOGGLE` | — |
+| Live transcript rows at the end of the thread (sent message, reply, thinking, tool call, error, stop notice) | height grows from 0 and the row fades in, `ENTER`, so older rows glide up; scrolled up, a fade and 6 px rise | — |
+| Sent message | the composer empties at once and the bubble's slot opens from the height it gave up, so the thread does not drop; the bubble rises in, the real row takes its exact place, and "Sending…" and the turn's line share one slot under it | — |
+| A step's state | a running step is dim and inks at once when it finishes; nothing on it loops, the turn's line carries the motion | — |
 | Disclosed details (tool output, thinking) | fade in, `REVEAL` | immediate |
 | Streaming text | grows in place, no animation | — |
-| Waiting dots | fade in, `REVEAL` | immediate |
+| A turn's line ("Maple is thinking", "Worked for 11s") | fades in under the transcript, `REVEAL`, and keeps its place when the turn's first step takes it into the list; while Maple works a shine crosses the words and the mark's blocks shrink and grow one at a time to draw the M (up the left side, through the notch, down the right; never along the bottom), then the mark rests a moment before it draws again; never both shining; the words morph when they change and the time counts whole seconds | immediate |
+| Activity chunks between visible messages, shown from their inline headers | fade in independently, `REVEAL`; each chevron turns, `TOGGLE` | immediate |
 | Notices, queued messages, cards above the composer | fade and rise, `ENTER` | immediate |
 | Files attached to the draft | fade and 6 px rise, `ENTER` | immediate |
 | Composer and multi-line fields | height eases to the new line count, `resize(distance)` | same |
@@ -114,6 +115,12 @@ plain title.
 | Hover or keyboard focus on the jump button | the pointer opens it after 60 ms, so a passing pointer does not; focus opens it at once | closes 220 ms after the pointer or focus leaves |
 | Jump to latest | the last stretch glides, at most 0.6 of the view, in 260–420 ms by distance, ease-out quint; anything else that moves the list (a wheel, a press, keys, the scrollbar) takes over; landing on a question unfolds it, brightens its edge for 600 ms and focuses its answer; with reduced motion it lands at once | — |
 | Question and permission card | the thread's last row: grows into place at the tail, `ENTER`; scrolled up it arrives out of view and the jump button says so | answered at the tail, it closes its space (220 ms) while its content fades (140 ms) |
+
+The turn's line stays informational and keeps one clock for the whole turn.
+Each activity chunk has its own disclosure; folding one leaves the other
+chunks and the assistant's explanations alone. Tool details keep their own
+disclosure state. Chunk headers use the same hover and chevron motion as
+other controls; they do not add another looping indicator.
 
 Loading spinners for work that usually finishes quickly (opening a task)
 appear only after 300 ms, so fast loads never flash a spinner.
@@ -165,8 +172,10 @@ appear only after 300 ms, so fast loads never flash a spinner.
 - Transcript rows sit in a `gpui::list`, whose items lose element state when
   they scroll away. Their entrance is driven by the arrival time kept in view
   state, so a row animates once and never replays. A row that replaces the
-  slot under the transcript (the waiting dots, a sent message, a failed
-  send) opens from the slot's height, so nothing above it jumps. The sent
+  slot under the transcript (a turn's line, a sent message, a failed
+  send) opens from the slot's height, so nothing above it jumps. A turn's
+  first step draws the line itself: the line stays where the slot showed it
+  and only what is under it opens. The sent
   message's row takes over from its bubble by the key the transcript files
   the row under (`timeline_view_key`), which for a real host's rows is not
   the id the event names; test hand-offs with rows that carry a live or

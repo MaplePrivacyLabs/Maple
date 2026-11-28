@@ -53,6 +53,14 @@ pub use attachments::{
     AttachmentUploadWriter, ImageUpload, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_RANGE_BYTES,
     MAX_ATTACHMENTS, MAX_UPLOAD_IMAGE_BYTES, PreparedAttachmentUpload, StoredAttachment,
     UNAVAILABLE_IMAGE_SOURCE,
+    markdown_images::{
+        MARKDOWN_IMAGES_KEY, MAX_MARKDOWN_IMAGES, MAX_PICTURE_DESTINATIONS, MarkdownImage,
+        REPLY_PICTURES_GUIDANCE, image_destinations,
+    },
+    project_files::{
+        MAX_TASK_FILE_BYTES, MAX_TASK_FILE_RANGE_BYTES, REPLY_FILE_LINKS_GUIDANCE,
+        TaskFileLocation, TaskFileRange, TaskFileRefusal,
+    },
 };
 pub use error::{DamageReason, RefusalReason, StoreError, StoreResult};
 pub use gc::{CollectionProgress, CollectionStage, DeletedTask};

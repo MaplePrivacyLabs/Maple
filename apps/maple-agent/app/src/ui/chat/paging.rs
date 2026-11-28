@@ -1,7 +1,7 @@
 //! Bounded transcript windows. View/cache keys use durable or live occurrence
 //! identity; repeated timestamp merge keys remain distinct rows.
 
-use super::ChatScreen;
+use super::{ChatScreen, LOAD_RETRIES, LoadMode};
 use crate::backend::{HistoryAnchorRequest, RowRangeRequest};
 use crate::ui::i18n::UiText;
 use crate::ui::task::Failure as UiFailure;
@@ -13,6 +13,19 @@ use std::collections::{HashMap, HashSet};
 
 const MAX_ROWS: usize = 2000;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
+/// A finished reply that streamed in and names a picture, but has no list
+/// of saved pictures yet: rows read from history already carry theirs.
+pub(super) fn wants_reply_pictures(item: &AgentTimelineItem) -> bool {
+    item.item_type == "message"
+        && item.role.as_deref() != Some("user")
+        && item.live.is_some()
+        && item.persisted.is_some()
+        && item.input.is_none()
+        && item.text.as_deref().is_some_and(|text| text.contains("!["))
+}
+
+/// Largest saved reply row read for its picture list.
+const REPLY_PICTURES_ROW_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct TranscriptPages {
@@ -22,7 +35,15 @@ pub(super) struct TranscriptPages {
     pub loading: bool,
     /// The page in flight is older history, not newer.
     pub loading_older: bool,
-    pub live_has_more: bool,
+    /// The row count older history was last requested for near the top.
+    /// Leaving the top rearms it, so a failure is not retried every frame.
+    pub top_load: Option<usize>,
+    /// The host had to omit or shorten some of the live overlay in its page.
+    pub snapshot_partial: bool,
+    /// Highest host revision skipped because the UI held an older window.
+    pub missed_live_revision: Option<u64>,
+    /// A skipped occurrence without a host revision needs a quiescent open.
+    pub missed_live_without_revision: bool,
     pub generation: u64,
     pub expanding: HashSet<String>,
     pub weights: RowWeights,
@@ -101,6 +122,54 @@ impl RowWeights {
 }
 
 impl TranscriptPages {
+    pub(super) fn has_missed_live(&self) -> bool {
+        self.missed_live_revision.is_some() || self.missed_live_without_revision
+    }
+
+    pub(super) fn has_live_gap(&self) -> bool {
+        self.snapshot_partial || self.has_missed_live()
+    }
+
+    pub(super) fn note_missed_live(&mut self, revision: u64) {
+        if revision == 0 {
+            self.missed_live_without_revision = true;
+        } else {
+            self.missed_live_revision = Some(
+                self.missed_live_revision
+                    .map_or(revision, |previous| previous.max(revision)),
+            );
+        }
+    }
+
+    /// Reconcile one bounded open with occurrences deferred by the history gate.
+    /// A partial page cannot prove that a deferred occurrence was recovered.
+    pub(super) fn reconcile_snapshot(
+        &mut self,
+        timeline_revision: u64,
+        snapshot_partial: bool,
+        local_events_changed: bool,
+    ) {
+        if !snapshot_partial {
+            if self
+                .missed_live_revision
+                .is_some_and(|missed| missed <= timeline_revision)
+            {
+                self.missed_live_revision = None;
+            }
+            if !local_events_changed {
+                self.missed_live_without_revision = false;
+            }
+        }
+        self.snapshot_partial = snapshot_partial;
+    }
+
+    /// Host revisions start over after recovery; buffered events re-mark any gap.
+    pub(super) fn reset_live_recovery(&mut self) {
+        self.snapshot_partial = false;
+        self.missed_live_revision = None;
+        self.missed_live_without_revision = false;
+    }
+
     pub(super) fn reset_for_navigation(&mut self) {
         *self = Self {
             generation: self.generation.wrapping_add(1),
@@ -158,7 +227,11 @@ impl ChatScreen {
     }
 
     pub(super) fn load_history_page(&mut self, older: bool, cx: &mut Context<Self>) {
-        if self.pages.loading || (older && !self.pages.before) || (!older && !self.pages.after) {
+        if self.pages.loading
+            || (older && !self.pages.before)
+            || (!older && !self.pages.after)
+            || (older && self.list_state.is_scrollbar_dragging())
+        {
             return;
         }
         let Some(task) = self.selected_session.clone() else {
@@ -200,41 +273,7 @@ impl ChatScreen {
                     return;
                 }
                 match result {
-                    Ok(page) => {
-                        if this.pages.epoch != Some(page.rows_epoch) {
-                            this.reload_timeline(&target, cx);
-                            return;
-                        }
-                        let anchor = this.scroll_anchor();
-                        let mut items = Vec::with_capacity(page.rows.len());
-                        for row in page.rows {
-                            let key =
-                                format!("stored:{}:{}:{}", target, row.rows_epoch, row.row_seq);
-                            if let Some(summary) = row.summary.clone() {
-                                this.tool_summaries.insert(key, summary.into());
-                            }
-                            items.push(normalize(crate::backend::persisted_item(&target, row)));
-                        }
-                        if older {
-                            this.pages.before = page.next.is_some();
-                        } else {
-                            this.pages.after = page.next.is_some();
-                        }
-                        let known: HashSet<_> =
-                            this.timeline.iter().map(|item| item.id.as_str()).collect();
-                        items.retain(|item| !known.contains(item.id.as_str()));
-                        if older {
-                            items.append(&mut this.timeline);
-                            this.timeline = items;
-                        } else {
-                            this.timeline.extend(items);
-                        }
-                        this.bound_transcript_window(!older);
-                        this.rebuild_window(anchor);
-                        this.warm_markdown(cx);
-                        this.load_attachment_images(cx);
-                        cx.notify();
-                    }
+                    Ok(page) => this.apply_history_page(older, &target, page, cx),
                     Err(error) => {
                         if matches!(&error, UiFailure::Host(failure) if matches!(failure.code.as_str(), "paging-changed" | "storage-epoch"))
                             || error.raw_message().is_some_and(|raw| raw.contains("epoch") || raw.contains("changed")) {
@@ -247,6 +286,74 @@ impl ChatScreen {
                 }
             },
         );
+    }
+
+    /// Apply a reply from the currently selected task and page generation.
+    fn apply_history_page(
+        &mut self,
+        older: bool,
+        target: &str,
+        page: maple_agent::store::HistoryPage,
+        cx: &mut Context<Self>,
+    ) {
+        // A reset clears GPUI's frozen drag height while the scrollbar
+        // still holds its original thumb coordinates. Drop the reply and
+        // rearm prefetch instead; mouse-up renders and fetches it again.
+        if older && self.list_state.is_scrollbar_dragging() {
+            self.pages.top_load = None;
+            return;
+        }
+        if self.pages.epoch != Some(page.rows_epoch) {
+            self.reload_timeline(target, cx);
+            return;
+        }
+        let following_tail = self.list_state.is_following_tail();
+        let mut items = Vec::with_capacity(page.rows.len());
+        for row in page.rows {
+            let key = format!("stored:{}:{}:{}", target, row.rows_epoch, row.row_seq);
+            if let Some(summary) = row.summary.clone() {
+                self.tool_summaries.insert(key, summary.into());
+            }
+            items.push(normalize(crate::backend::persisted_item(target, row)));
+        }
+        if older {
+            self.pages.before = page.next.is_some();
+        } else {
+            self.pages.after = page.next.is_some();
+        }
+        let recover_at_tail =
+            !older && !self.pages.after && self.pages.has_missed_live() && following_tail;
+        let anchor = self.history_page_anchor(recover_at_tail);
+        let known: HashSet<_> = self.timeline.iter().map(|item| item.id.as_str()).collect();
+        items.retain(|item| !known.contains(item.id.as_str()));
+        if older {
+            items.append(&mut self.timeline);
+            self.timeline = items;
+        } else {
+            self.timeline.extend(items);
+        }
+        self.bound_transcript_window(!older);
+        self.rebuild_window(anchor);
+        self.warm_markdown(cx);
+        self.load_attachment_images(cx);
+        if recover_at_tail {
+            self.recover_paged_latest(cx);
+        }
+        cx.notify();
+    }
+
+    /// Only automatic live-tail recovery should keep following a page
+    /// rebuild. A normal forward page must not skip the rows being read,
+    /// even at the temporary bottom of a partial history window.
+    pub(super) fn history_page_anchor(
+        &self,
+        recover_at_tail: bool,
+    ) -> Option<(String, ListOffset)> {
+        if recover_at_tail {
+            None
+        } else {
+            self.scroll_anchor()
+        }
     }
 
     pub(super) fn scroll_anchor(&self) -> Option<(String, ListOffset)> {
@@ -264,6 +371,16 @@ impl ChatScreen {
             .enumerate()
             .map(|(i, item)| (item.id.clone(), (i, 0)))
             .collect();
+        self.turns.rebuild(&self.timeline);
+        self.toggled_chunks
+            .retain(|id| self.timeline_index.contains_key(id));
+        self.turn_worked
+            .retain(|id, _| self.timeline_index.contains_key(id));
+        self.step_permissions
+            .retain(|id, _| self.timeline_index.contains_key(id));
+        self.turn_changes.clear();
+        self.open_changes
+            .retain(|id, _| self.timeline_index.contains_key(id));
         self.markdown_cache.clear();
         self.derived.clear();
         self.messages = Default::default();
@@ -329,8 +446,7 @@ impl ChatScreen {
             changed = true;
         }
         if changed {
-            self.attachment_images.clear();
-            self.attachment_previews.clear();
+            self.release_all_pictures();
             self.attachment_requests.clear();
             self.attachment_failures.clear();
             self.attachment_queue.clear();
@@ -442,10 +558,17 @@ impl ChatScreen {
                             this.local_error_text.remove(&key);
                             this.timeline[index] = item;
                             this.pages.weights.set(&this.timeline[index]);
+                            // Restoring a full todo status can promote or
+                            // demote an entire activity step and its chunk.
+                            this.turns.rebuild(&this.timeline);
                             this.markdown_cache.clear();
                             this.derived.clear();
                             this.messages = Default::default();
-                            this.remeasure_item(index);
+                            // The whole input may change what its turn's
+                            // card lists, and so the height of the reply
+                            // that carries it.
+                            this.turn_changes.clear();
+                            this.list_state.remeasure_items(index..this.timeline.len());
                             this.warm_markdown(cx);
                         }
                     }
@@ -456,9 +579,136 @@ impl ChatScreen {
         );
     }
 
+    /// A reply that streamed in carries no picture list: the execution
+    /// computer copies its pictures as it saves the reply. Read that saved
+    /// row once, for a reply that names a picture, and take its list.
+    pub(super) fn read_reply_pictures(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(item) = self.timeline.get(index) else {
+            return;
+        };
+        let Some(identity) = item.persisted.clone() else {
+            return;
+        };
+        if !wants_reply_pictures(item) || !self.picture_rows_read.insert(item.id.clone()) {
+            return;
+        }
+        let backend = self.backend.clone();
+        let user = self.user_id.clone();
+        let key = item.id.clone();
+        let target = identity.task_id.clone();
+        let generation = self.pages.generation;
+        self.call_semantic(
+            async move {
+                let mut request = RowRangeRequest {
+                    task: identity.task_id.clone(),
+                    rows_epoch: identity.rows_epoch,
+                    row_seq: identity.row_seq,
+                    update_seq: Some(identity.update_seq),
+                    offset: 0,
+                    len: 0,
+                };
+                let meta = backend
+                    .call_presented::<maple_agent::store::RowRange>(
+                        "read_row",
+                        (&user, request.clone()),
+                    )
+                    .await
+                    .map_err(UiFailure::from)?;
+                // A reply this long is shown truncated anyway.
+                if meta.total > REPLY_PICTURES_ROW_BYTES {
+                    return Ok(None);
+                }
+                let mut bytes = Vec::with_capacity(meta.total as usize);
+                while (bytes.len() as u64) < meta.total {
+                    request.offset = bytes.len() as u64;
+                    request.len = 1024 * 1024;
+                    let range = backend
+                        .call_presented::<maple_agent::store::RowRange>(
+                            "read_row",
+                            (&user, request.clone()),
+                        )
+                        .await
+                        .map_err(UiFailure::from)?;
+                    let part = base64::engine::general_purpose::STANDARD
+                        .decode(range.data)
+                        .ok()
+                        .filter(|part| {
+                            !part.is_empty()
+                                && range.update_seq == meta.update_seq
+                                && range.total == meta.total
+                        });
+                    let Some(part) = part else {
+                        return Ok(None);
+                    };
+                    bytes.extend(part);
+                }
+                let saved: Option<AgentTimelineItem> = serde_json::from_slice(&bytes).ok();
+                Ok::<_, UiFailure>(
+                    saved.and_then(|saved| saved.input).filter(|input| {
+                        input.get(maple_agent::store::MARKDOWN_IMAGES_KEY).is_some()
+                    }),
+                )
+            },
+            cx,
+            move |this, result, cx| {
+                let input = match result {
+                    Ok(Some(input)) => input,
+                    Ok(None) => return,
+                    // A failed read is tried again on the row's next update.
+                    Err(_) => {
+                        this.picture_rows_read.remove(&key);
+                        return;
+                    }
+                };
+                if this.pages.generation == generation && this.is_selected(&target) {
+                    this.apply_reply_pictures(&key, &target, input, cx);
+                }
+            },
+        );
+    }
+
+    /// Give a streamed reply the picture list of its saved row.
+    pub(super) fn apply_reply_pictures(
+        &mut self,
+        key: &str,
+        task: &str,
+        input: serde_json::Value,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((index, revision)) = self.timeline_index.get_mut(key) else {
+            return;
+        };
+        let index = *index;
+        let row = &mut self.timeline[index];
+        if row.persisted.as_ref().map(|saved| saved.task_id.as_str()) != Some(task)
+            || row.input.is_some()
+        {
+            return;
+        }
+        *revision += 1;
+        row.input = Some(input);
+        let row = row.clone();
+        self.remeasure_item(index);
+        self.load_attachment_images_for(&row, cx);
+        cx.notify();
+    }
+
+    /// Explicit Jump-to-latest recovery may replace the reader's window.
     pub(super) fn reload_paged_latest(&mut self, cx: &mut Context<Self>) {
+        self.load_paged_latest(LoadMode::Reload, cx);
+    }
+
+    /// Automatic catch-up always yields to a reader who changed position.
+    pub(super) fn recover_paged_latest(&mut self, cx: &mut Context<Self>) {
+        self.load_paged_latest(LoadMode::Recover, cx);
+    }
+
+    fn load_paged_latest(&mut self, mode: LoadMode, cx: &mut Context<Self>) {
+        if self.reload_pending {
+            return;
+        }
         if let Some(task) = self.selected_session.clone() {
-            self.reload_timeline(&task, cx);
+            self.load_session(&task, mode, LOAD_RETRIES, cx);
         }
     }
 }
@@ -513,6 +763,113 @@ mod tests {
             }),
             ..message(text)
         }
+    }
+
+    fn history_page(row_seq: i64, next: Option<&str>) -> maple_agent::store::HistoryPage {
+        maple_agent::store::HistoryPage {
+            rows: vec![maple_agent::store::TimelineRow {
+                rows_epoch: 0,
+                row_seq,
+                update_seq: row_seq,
+                item: message("Older"),
+                summary: None,
+                summary_truncated: None,
+            }],
+            next: next.map(str::to_string),
+            rows_epoch: 0,
+        }
+    }
+
+    #[gpui::test]
+    fn an_older_page_keeps_the_anchor_when_it_prepends(cx: &mut gpui::TestAppContext) {
+        let chat = chat_with_task(cx);
+        chat.update(cx, |chat, cx| {
+            chat.replace_timeline(vec![stored(100, "Current")]);
+            chat.pages.epoch = Some(0);
+            chat.pages.before = true;
+            // The first row also holds the space above the thread, which
+            // the anchored row gives up once older rows come before it.
+            chat.list_state.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: super::super::transcript::THREAD_START + gpui::px(23.),
+            });
+            let anchored = chat.timeline[0].id.clone();
+
+            chat.apply_history_page(true, "task", history_page(99, None), cx);
+
+            assert_eq!(chat.timeline.len(), 2);
+            assert_eq!(chat.timeline[1].id, anchored);
+            assert!(!chat.pages.before);
+            let offset = chat.list_state.logical_scroll_top();
+            assert_eq!(offset.item_ix, 1);
+            assert_eq!(offset.offset_in_item, gpui::px(23.));
+        });
+    }
+
+    #[gpui::test]
+    fn forward_pages_keep_readers_at_their_next_row(cx: &mut gpui::TestAppContext) {
+        let chat = chat_with_task(cx);
+        chat.update(cx, |chat, cx| {
+            for missed_live in [false, true] {
+                chat.pages = TranscriptPages::default();
+                chat.replace_timeline(vec![stored(100, "Next row to read")]);
+                chat.pages.epoch = Some(0);
+                chat.pages.after = true;
+                if missed_live {
+                    chat.pages.note_missed_live(100);
+                }
+                // Set up the headless list with following and a real row
+                // anchor. Setting Tail on a loaded list instead uses an
+                // end-of-list sentinel, which is a different fixture.
+                chat.list_state.reset_with_uniform_height(0, gpui::px(40.));
+                chat.list_state.set_follow_mode(gpui::FollowMode::Tail);
+                chat.list_state.scroll_to(ListOffset {
+                    item_ix: 0,
+                    offset_in_item: gpui::px(23.),
+                });
+                assert!(chat.list_state.is_following_tail());
+                let anchor = chat.scroll_anchor().expect("the next row has a stable ID");
+
+                chat.apply_history_page(false, "task", history_page(101, Some("more")), cx);
+
+                assert!(chat.pages.after);
+                assert_eq!(chat.timeline.len(), 2);
+                assert_eq!(chat.timeline[0].text.as_deref(), Some("Next row to read"));
+                assert_eq!(
+                    chat.list_state.logical_scroll_top(),
+                    anchor.1,
+                    "the reader's row must not be skipped (missed live: {missed_live})"
+                );
+                assert!(!chat.list_state.is_following_tail());
+                assert!(!chat.reload_pending, "no recovery before the live tail");
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn an_older_page_landing_mid_drag_is_retried_after_release(cx: &mut gpui::TestAppContext) {
+        let chat = chat_with_task(cx);
+        chat.update(cx, |chat, cx| {
+            chat.replace_timeline(vec![stored(100, "Current")]);
+            chat.pages.epoch = Some(0);
+            chat.pages.before = true;
+            chat.pages.top_load = Some(1);
+            chat.list_state.scrollbar_drag_started();
+
+            chat.apply_history_page(true, "task", history_page(99, Some("more")), cx);
+
+            assert_eq!(chat.timeline.len(), 1, "the drag's list is untouched");
+            assert!(chat.pages.before);
+            assert_eq!(chat.pages.top_load, None);
+            assert!(chat.list_state.is_scrollbar_dragging());
+
+            chat.list_state.scrollbar_drag_ended();
+            chat.load_history_page(true, cx);
+            assert!(
+                chat.pages.loading,
+                "mouse-up allows the replacement request"
+            );
+        });
     }
 
     /// The running total must match a fresh sum over the loaded rows.
@@ -589,18 +946,66 @@ mod tests {
             after: true,
             epoch: Some(12),
             loading: true,
-            live_has_more: true,
+            snapshot_partial: true,
+            missed_live_revision: Some(100),
+            missed_live_without_revision: true,
             ..TranscriptPages::default()
         };
         let previous_request = pages.generation;
         pages.reset_for_navigation();
-        assert!(!pages.before && !pages.after && !pages.loading && !pages.live_has_more);
+        assert!(!pages.before && !pages.after && !pages.loading);
+        assert!(!pages.has_live_gap());
         assert_eq!(pages.epoch, None);
         pages.loading = true;
         assert!(!pages.finish_loading(previous_request));
         assert!(pages.loading, "stale completion cleared the new request");
         assert!(pages.finish_loading(pages.generation));
         assert!(!pages.loading);
+    }
+
+    #[test]
+    fn a_snapshot_must_cover_a_deferred_revision_to_clear_it() {
+        let mut pages = TranscriptPages::default();
+        pages.note_missed_live(100);
+
+        // An open that began before the gated event cannot clear its marker,
+        // even when its returned live page itself is complete.
+        pages.reconcile_snapshot(99, false, true);
+        assert_eq!(pages.missed_live_revision, Some(100));
+        assert!(pages.has_live_gap());
+
+        pages.reconcile_snapshot(100, false, false);
+        assert!(!pages.has_live_gap());
+    }
+
+    #[test]
+    fn a_partial_snapshot_retains_the_gap_without_requesting_another_load() {
+        let mut pages = TranscriptPages::default();
+        pages.note_missed_live(100);
+        pages.reconcile_snapshot(100, true, false);
+
+        assert!(pages.snapshot_partial);
+        assert!(pages.has_missed_live());
+
+        // Run completion can provide a quiescent complete page later.
+        pages.reconcile_snapshot(100, false, false);
+        assert!(!pages.has_live_gap());
+    }
+
+    #[test]
+    fn an_unrevisioned_occurrence_waits_for_a_quiescent_complete_snapshot() {
+        let mut pages = TranscriptPages::default();
+        pages.note_missed_live(0);
+
+        pages.reconcile_snapshot(100, false, true);
+        assert!(pages.missed_live_without_revision);
+        pages.reconcile_snapshot(100, false, false);
+        assert!(!pages.has_live_gap());
+
+        pages.note_missed_live(100);
+        pages.reconcile_snapshot(100, false, false);
+        pages.reset_live_recovery();
+        assert!(!pages.has_live_gap());
     }
 
     #[gpui::test]
@@ -650,7 +1055,7 @@ mod tests {
                 chat.timeline[0].text.as_deref(),
                 Some("Visible first message")
             );
-            assert!(!chat.pages.after && !chat.pages.live_has_more);
+            assert!(!chat.pages.after && !chat.pages.has_live_gap());
         });
     }
 }
