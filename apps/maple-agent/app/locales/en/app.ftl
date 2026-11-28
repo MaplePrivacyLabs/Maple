@@ -31,6 +31,8 @@ settings-reduce-motion = Reduce motion
 settings-reduce-motion-description = Hold spinners and pulsing dots still and skip reveal animations.
 settings-tool-summaries = Summarize tool calls
 settings-tool-summaries-description = Completed tool calls with long output get a one-line summary on their cards.
+settings-steer-active-run-messages = Steer messages into active runs
+settings-steer-active-run-messages-description = While a task is working, Enter and Send steer new messages into the current turn instead of queueing them for the next turn.
 settings-composer-vim = Vim mode in composer
 settings-composer-vim-description = Use Normal, Insert, and Visual editing modes in the main chat composer. Other text fields stay unchanged.
 settings-application-vim = Vim navigation across the app
@@ -283,8 +285,8 @@ settings-advanced-remove-password = Remove password…
 settings-advanced-erase-local-data = Erase local data…
 settings-advanced-erase-dialog-title = Erase local data?
 settings-advanced-while-maple-is-locked-your-other-computers-can-t-reach-this-one-a = While Maple is locked, your other computers can't reach this one. After a restart, open Maple and unlock it to turn remote access back on.
-settings-advanced-claude-code-keeps-its-own-copy-of-the-work-maple-hands-it-in-its = Claude Code keeps its own copy of the work Maple hands it, in its own folder, and Maple's password doesn't encrypt it.
-settings-advanced-codex-keeps-its-own-copy-of-the-work-maple-hands-it-in-its-own-fo = Codex keeps its own copy of the work Maple hands it, in its own folder, and Maple's password doesn't encrypt it.
+# $agent is an external coding agent's name, such as Codex or Grok Build, not translated.
+settings-advanced-agent-keeps-its-own-copy-of-the-work-maple-hands-it = { $agent } keeps its own copy of the work Maple hands it, in its own folder, and Maple's password doesn't encrypt it.
 settings-advanced-encryption-enabled-on-this-computer = Encryption enabled on this computer.
 settings-advanced-your-unlock-password-was-changed = Your unlock password was changed.
 settings-advanced-your-unlock-password-was-removed = Your unlock password was removed.
@@ -1466,6 +1468,13 @@ chat-wait-project = Wait for the project selection to finish, then try again
 chat-choose-project = Choose a project before creating a task
 chat-compacting = Compacting…
 chat-compacted = Conversation compacted
+chat-file-busy = Wait for the other file to finish opening
+# $name is the name of the file being downloaded.
+chat-file-downloading = Downloading { $name }…
+# $name is the file's name as saved in the Downloads folder.
+chat-file-saved = Saved { $name } to Downloads
+chat-file-damaged = The file did not arrive intact. Try again.
+chat-file-not-saved = The file could not be saved to Downloads.
 chat-thinking-still-saving = The thinking level is still being saved
 chat-runtime-starting = Agent runtime is still starting
 chat-task-creating = The task is still being created
@@ -1518,6 +1527,7 @@ chat-shrink-composer = Shrink composer
 chat-expand-composer = Expand composer
 chat-stop-run = Stop the run
 chat-queue-next-turn = Queue for next turn
+chat-steer-current-run = Steer into current run
 chat-send = Send
 chat-model = Model
 # The model panel's sections and the badge on a popular model.
@@ -1570,10 +1580,7 @@ chat-folder-shown = Folders shown: { $path }
 chat-full-output = Show full output
 chat-conversation = Conversation
 chat-history-loading = Loading history…
-chat-history-older = Load older messages
 chat-history-newer = Load newer messages
-chat-activity-outside = Additional live activity is outside this view
-chat-reload-latest = Reload latest
 chat-jump-latest = Jump to latest
 chat-image-unavailable = Image unavailable
 chat-background = background
@@ -1585,6 +1592,9 @@ chat-question-label = Question from Maple
 chat-permission-label = Allow this action?
 chat-permission-allow = Allow once
 chat-permission-deny = Deny
+chat-permission-note-placeholder = Or tell Maple what to do instead…
+# $mode is the name of the task's permission mode, for example Auto.
+chat-permission-mode-hint = { $mode } asks before actions like this
 chat-permission-reason-secrets = This reads secrets or credentials.
 chat-permission-reason-secrets-leaving = This could send secrets off this computer.
 chat-permission-reason-sends-out = This sends or publishes something outside this computer.
@@ -1599,6 +1609,25 @@ chat-permission-reason-uncertain = Maple isn't sure this is safe to run.
 chat-permission-reason-unavailable = Maple couldn't check this action.
 chat-permission-reason-too-long = This action is too long for Maple to check.
 chat-thinking-label = Maple is thinking
+chat-turn-working = Maple is working
+chat-turn-writing = Maple is writing
+chat-turn-waiting = Waiting for you
+chat-turn-worked = Worked
+# $seconds is a whole number of seconds, under 60.
+chat-turn-worked-seconds = Worked for { $seconds }s
+# $minutes is a whole number of minutes; $seconds is the rest, under 60.
+chat-turn-worked-minutes = Worked for { $minutes }m { $seconds }s
+# $count is the number of files a turn changed.
+chat-turn-files-changed = { $count ->
+    [one] { $count } file changed
+   *[other] { $count } files changed
+    }
+# $count is the number of tool and thinking steps in one activity chunk.
+chat-activity-steps =
+    { $count ->
+        [one] { $count } step
+       *[other] { $count } steps
+    }
 chat-settings = Settings
 chat-usage = Usage
 chat-usage-unavailable = Usage unavailable
@@ -1652,6 +1681,12 @@ chat-connecting = Connecting…
 chat-offline = Offline
 chat-project-options = Project options
 chat-task-options = Task options
+chat-task-running = Running
+chat-task-needs-you = Waiting for your answer
+chat-task-failed = Last run failed
+chat-task-finished-unseen = Finished, not opened yet
+# $status is one of the task status labels above; $details is the task's project and computer names, not translated.
+chat-task-status-details = { $status }. { $details }
 chat-more = More
 chat-rename = Rename
 chat-unpin = Unpin
@@ -1700,8 +1735,16 @@ chat-settings-menu-update = Settings menu, update available
 chat-settings-menu = Settings menu
 chat-all-settings = All settings
 chat-update-error = Update failed
+# $version is the application version, not translated.
+chat-update-error-detail = Couldn’t install { $version }
 chat-update-restart = Restart to finish update
 chat-update-available = Update available
+# $version is the application version, not translated.
+chat-update-ready = Maple { $version } is ready
+chat-update-ready-detail = Restart to install
+# $version is the application version, not translated.
+chat-update-available-version = Maple { $version } is available
+chat-update-available-detail = Download it from About.
 chat-store-updating = Updating local data…
 chat-host-unavailable = The Maple host is unavailable. Reopen Maple to reload your tasks. No message was resent.
 # $message is the underlying error, which may be untranslated.
@@ -1713,7 +1756,6 @@ chat-thinking-save-failed = Could not save the thinking level: { $error }
 chat-composer-placeholder = Ask Maple to work in this folder…
 chat-side-thread-placeholder = Ask a side question (Esc to leave the thread)…
 chat-queue-edit-placeholder = Edit the queued message, then send to keep its place. Escape discards.
-chat-status-completed = completed
 chat-status-failed = failed
 chat-status-stopped = stopped
 chat-status-running = running
@@ -1870,6 +1912,9 @@ chat-message-date = { $month } { $day }, { $time }
 chat-project-integration-save-failed = Could not save { $name } for { $project }: { $error }
 # $error is an untranslated diagnostic.
 chat-file-dialog-failed = Could not open the file dialog: { $error }
+# Titles of the system file dialog on Linux.
+file-dialog-open-files = Open Files
+file-dialog-open-folder = Open Folder
 chat-sidebar-order-too-large = This sidebar order is too large to save
 
 # Attachment preparation; name is the original filename, error is an external diagnostic.
@@ -1943,6 +1988,14 @@ runtime-error-remote-permissions-unsupported = Update Maple on the remote comput
 runtime-error-remote-permissions-unconfirmed = Could not check the remote computer. Try again, or update Maple there.
 runtime-error-remote-tools-unsupported = Update Maple on the remote computer to choose its tools from here.
 runtime-error-remote-tools-unconfirmed = Could not check the remote computer's tools. Try again, or update Maple there.
+runtime-error-remote-task-files-unsupported = Update Maple on the remote computer to download files from it.
+runtime-error-remote-task-files-unconfirmed = Could not check whether the remote computer can send files. Try again, or update Maple there.
+runtime-error-task-file-missing = Maple could not find this file in the task's folder.
+runtime-error-task-file-outside = Maple opens only files inside the task's folder.
+runtime-error-task-file-folder = A folder cannot be downloaded from another computer.
+# $limit_mb is a whole number of megabytes.
+runtime-error-task-file-too-large = Files larger than { $limit_mb } MB cannot be downloaded from another computer.
+runtime-error-task-file-changed = The file changed while it downloaded. Try again.
 
 # $name is a model name, not translated.
 runtime-timeline-model-switched = Switched to { $name }

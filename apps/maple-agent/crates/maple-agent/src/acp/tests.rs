@@ -9,7 +9,7 @@ use super::transport::is_session_update_line;
 use super::*;
 use crate::agent::tests::{Harness, eventually};
 use crate::agent::{AgentRunUsage, AgentSessionSummary};
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     ClientCapabilities, ElicitationCapabilities, ElicitationFormCapabilities, EnvVariable,
     InitializeRequest, McpServer, McpServerAcp, McpServerHttp, McpServerStdio,
     RequestPermissionOutcome, SelectedPermissionOutcome,
@@ -33,6 +33,8 @@ struct StdioAcpClient {
     updates: Vec<Value>,
     /// The agent's requests seen so far, by method.
     requests: Vec<String>,
+    /// Every frame the agent sent, in order, as it arrived.
+    frames: Vec<Value>,
     answer: Answer,
 }
 
@@ -77,6 +79,7 @@ impl StdioAcpClient {
         );
         let message: Value =
             serde_json::from_str(line.trim()).expect("every frame should be valid JSON");
+        self.frames.push(message.clone());
         match message.get("method").and_then(Value::as_str) {
             Some("session/update") => self.updates.push(message["params"].clone()),
             Some(method) => {
@@ -662,6 +665,7 @@ fn connect_with_context(
             next_id: 0,
             updates: Vec::new(),
             requests: Vec::new(),
+            frames: Vec::new(),
             answer,
         },
         serving,
@@ -1527,6 +1531,7 @@ fn row(
     merge: &str,
 ) -> AgentTimelineItem {
     AgentTimelineItem {
+        call_id: None,
         label: None,
         persisted: None,
         live: None,
@@ -1548,6 +1553,7 @@ fn row(
 #[test]
 fn completed_replayed_tool_prefers_result_over_request_summary() {
     let item = AgentTimelineItem {
+        call_id: None,
         label: None,
         persisted: None,
         live: None,
@@ -1758,6 +1764,7 @@ fn available_commands_lead_with_the_built_ins_plus_skills() {
 fn failed_replayed_tool_preserves_result_and_failure_badge_message() {
     let mut projection = AcpProjection::default();
     let pending = AgentTimelineItem {
+        call_id: None,
         label: None,
         persisted: None,
         live: None,
@@ -2602,3 +2609,6 @@ async fn shared_updates_during_long_prompts_preserve_shared_session_delivery() {
 
 #[path = "observer_tests.rs"]
 mod observer;
+
+#[path = "wire_tests.rs"]
+mod wire;

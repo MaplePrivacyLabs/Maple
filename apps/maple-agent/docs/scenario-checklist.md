@@ -7,7 +7,7 @@ result recorded in the table at the end.
 
 Setup: a signed-in account on a local or development stack, a project folder
 with a few files, the built-in computer-use backend set up (macOS, Linux or Windows),
-Codex and Claude Code installed and signed in on the machine, and one custom
+Codex, Claude Code, Grok Build and Antigravity installed and signed in on the machine, and one custom
 stdio MCP server configured in Settings > Integrations.
 
 ## Tasks
@@ -73,8 +73,11 @@ stdio MCP server configured in Settings > Integrations.
 | E1 | Codex start, send, status, cancel | Blocking `agent_start`, then `agent_send`, `agent_status`, and Stop from the row | Rows stream activity; cancel kills the process (**automated**: `external_agents::tests`) |
 | E2 | Claude Code | The same with `provider: claude` | Same |
 | E3 | Background agent | `agent_start` with `background: true` | The row stays after the turn; the completion notice and the model's follow-up arrive |
-| E4 | Questions on Maple's cards | Codex `request_user_input`; Claude `AskUserQuestion` | Both render as Maple's question card and the answers reach the agent |
+| E4 | Questions go to the caller | Codex `request_user_input`; Claude `AskUserQuestion` | The call returns `waiting` with the question, no card opens, and the model's `agent_send` answer reaches the agent (**automated**: `a_question_from_the_agent_comes_back_to_the_caller`, `claude_questions_come_back_to_the_caller`) |
 | E5 | Approvals | A Codex configuration that asks on request; a Claude `Write` | Accepted at once, no card (**automated**: `external_agent_approvals_are_accepted_without_a_card`) |
+| E6 | ACP agents | `provider: grok` and `provider: antigravity`: an edit and a command, a question, Stop, then `agent_send` | As E1; a form question returns `waiting`; the next turn resumes the session (**automated**: `external_agents::tests::acp`; by hand: `acp_live`) |
+| E7 | ACP approvals follow the task's mode | Grok asks to edit in Read only, Auto and Full access; change the mode between turns | Read only and Auto show the card, and the agents panel says "Waiting for you to approve" until it is answered; Deny lists the action under "Not allowed" with the note; Full access shows none; Grok restarts in the new mode on the same session (**automated**: `in_read_only_the_user_decides_what_an_acp_agent_asks_to_do`, `a_declined_request_is_refused_once_and_the_caller_hears_why`, `grok_starts_in_the_tasks_mode_and_restarts_when_it_changes`) |
+| E8 | Agents survive a restart | Start an agent, quit and reopen Maple, then `agent_send` to the same agent ID; separately, quit while a background agent works and send the task a message | The agent resumes its own session with what it knew; a new agent gets the next number; an interrupted one shows "was interrupted" once and the model is told once (**automated**: `an_agent_carries_on_in_its_session_after_maple_restarts`, `a_turn_a_restart_cuts_short_is_reported_once`) |
 
 ## Computer use, MCP, ACP
 

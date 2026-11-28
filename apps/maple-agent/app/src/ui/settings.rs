@@ -1563,6 +1563,14 @@ impl SettingsScreen {
         self.edit_setting(move |settings| settings.tool_summaries = next, cx);
     }
 
+    fn toggle_steer_active_run_messages(&mut self, cx: &mut Context<Self>) {
+        let next = !self.settings.steer_active_run_messages;
+        self.edit_setting(
+            move |settings| settings.steer_active_run_messages = next,
+            cx,
+        );
+    }
+
     fn toggle_composer_vim(&mut self, cx: &mut Context<Self>) {
         let next = !self.settings.composer_vim_enabled;
         self.edit_setting(move |settings| settings.composer_vim_enabled = next, cx);
@@ -2403,7 +2411,6 @@ impl SettingsScreen {
             .flex_none()
             .items_center()
             .gap_2()
-            .my(px(-8.))
             .when(
                 self.update.state == State::Ready && self.update.show_banner,
                 |row| {
@@ -2464,7 +2471,7 @@ impl SettingsScreen {
             &tr("settings-settings-update"),
             presentation::update_label(&self.update, &self.messages),
         )
-        .when(has_actions, |row| row.child(actions))
+        .when(has_actions, |row| row.gap_6().child(actions))
     }
 }
 
@@ -3329,13 +3336,11 @@ impl SettingsScreen {
                             .size(px(28.))
                             .text_color(gpui::rgb(theme::text_primary()))
                             .into_any_element()
-                    } else if matches!(integration.id.as_str(), "codex" | "claude") {
+                    } else if let Some(mark) =
+                        maple_agent::agent::external_agent_icon(&integration.id)
+                    {
                         gpui::svg()
-                            .path(if integration.id == "claude" {
-                                "icons/claude-mark.svg"
-                            } else {
-                                "icons/openai-mark.svg"
-                            })
+                            .path(mark)
                             .size(px(26.))
                             .text_color(gpui::rgb(theme::text_primary()))
                             .into_any_element()

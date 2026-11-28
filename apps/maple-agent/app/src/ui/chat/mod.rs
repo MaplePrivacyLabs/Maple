@@ -21,7 +21,7 @@ use maple_agent::agent::{
 };
 
 use crate::backend::{AgentBackend, PendingQuestion};
-use crate::ui::i18n::{MessageCache, UiText, tr};
+use crate::ui::i18n::{MessageCache, UiText, tr, tr_args};
 use crate::ui::icons::{icon, spinner};
 use crate::ui::markdown;
 use crate::ui::motion;
@@ -34,6 +34,7 @@ use crate::ui::titlebar;
 use crate::ui::widgets;
 
 mod cache;
+mod changes;
 mod commands;
 mod composer;
 pub(crate) mod computers;
@@ -50,11 +51,14 @@ mod sending;
 mod sidebar;
 mod speech;
 mod staging;
+mod step;
 mod summaries;
+mod task_files;
 #[cfg(test)]
 mod tests;
 mod thinking;
 mod transcript;
+mod turn;
 #[cfg(test)]
 mod upload_tests;
 mod uploads;
@@ -68,7 +72,6 @@ use self::sidebar::SessionActivity;
 use self::sidebar::{Sidebar, SidebarEvent, TaskActivity, session_summary_eq};
 use self::transcript::{
     ActiveSubagent, PlanEntry, PlanStatus, plan_entries, plan_finished, render_question_card,
-    render_waiting_indicator,
 };
 
 gpui::actions!(
@@ -212,6 +215,11 @@ struct TranscriptCtx<'a> {
     markdown_cache: &'a MarkdownCache,
     derived: &'a DerivedCache,
     attachment_images: &'a HashMap<String, Arc<gpui::Image>>,
+    /// Pictures handed to GPUI to draw, so a release frees only what GPUI
+    /// decoded.
+    drawn_pictures: &'a std::cell::RefCell<HashSet<usize>>,
+    /// Pixel size of loaded pictures, read from their headers off the UI thread.
+    attachment_dimensions: &'a HashMap<String, (u32, u32)>,
     attachment_previews: &'a HashMap<String, Arc<gpui::Image>>,
     attachment_failures: &'a HashSet<String>,
     chat: &'a gpui::WeakEntity<ChatScreen>,
@@ -227,6 +235,13 @@ struct TranscriptCtx<'a> {
     /// How far the row's just-opened details are through fading in; 1 at
     /// rest.
     reveal: f32,
+    /// For a step: whether the thread's rail runs on to the steps drawn
+    /// right above and below it.
+    rail: step::Rail,
+    /// For a tool call the user was asked to allow: where that stands.
+    asked: Option<step::Asked>,
+    /// For the reply that ends a turn: the files the turn changed.
+    changes: Option<changes::ReplyChanges<'a>>,
 }
 
 /// Text-to-speech progress for one message.
@@ -564,6 +579,8 @@ pub struct ChatScreen {
     composer: Option<Entity<TextInput>>,
     /// Persisted opt-in for modal editing in this composer only.
     composer_vim_enabled: bool,
+    /// Whether new messages steer an active run rather than wait in its queue.
+    steer_active_run_messages: bool,
     /// Independent, persisted application-level Vim navigation profile.
     application_vim_enabled: bool,
     /// Stable-ID semantic selection and count state for application Vim.
@@ -655,11 +672,11 @@ pub struct ChatScreen {
     snapshot_revision: u64,
     /// Virtualized transcript state; bottom-aligned like a chat log.
     list_state: gpui::ListState,
-    /// First and past-last transcript rows painted in view in the last
-    /// frame. A wheel outside the list reports them for paging and
-    /// images, as the list's own wheel reports its visible range; the
-    /// list's scroll top names no row while it rests at the end.
-    painted_rows: std::rc::Rc<std::cell::Cell<Option<(usize, usize)>>>,
+    /// The transcript rows painted in view in the last frame. A wheel
+    /// outside the list reports them for paging and images, as the list's
+    /// own wheel reports its visible range; the list's scroll top names no
+    /// row while it rests at the end.
+    painted_rows: transcript::PaintedRows,
     /// Set when the transcript should jump to its newest content on the
     /// next render (session switch or send); streaming follows only while
     /// the view is already at the bottom.
@@ -814,12 +831,29 @@ pub struct ChatScreen {
     /// Same guard for mid-run history reloads. Separate from the selection
     /// generation so a reload never cancels a task switch in flight.
     reload_generation: u64,
+    /// Coalesce latest-view recovery without superseding its own request.
+    reload_pending: bool,
     /// Per-session count of applied timeline events; a load whose snapshot
     /// predates newer events is discarded instead of clobbering them.
     timeline_revisions: HashMap<String, u64>,
     /// Decoded images for sent attachments, keyed by attachment id, so the
     /// transcript shows the picture instead of only its file name.
     attachment_images: HashMap<String, Arc<gpui::Image>>,
+    /// Pixel size of each cached picture, for its shape before it decodes.
+    attachment_dimensions: HashMap<String, (u32, u32)>,
+    /// Decoded pixels of every frame of each cached GIF.
+    attachment_animation_pixels: HashMap<String, u64>,
+    /// Pictures dropped from the cache whose decoded frames and textures
+    /// GPUI still holds; the next render frees them (it needs the window).
+    released_pictures: Vec<Arc<gpui::Image>>,
+    /// Pictures GPUI was asked to draw, by address while they are alive. A
+    /// picture never drawn holds nothing to free, and asking for its frames
+    /// would decode it.
+    drawn_pictures: std::cell::RefCell<HashSet<usize>>,
+    /// Finished replies whose saved row was read for its picture list.
+    picture_rows_read: HashSet<String>,
+    /// A link to a task's file is being opened or downloaded.
+    file_link_pending: bool,
     /// The small picture a draft had, for the attachments of a message that
     /// was just sent, until the stored picture loads: the row that takes
     /// over from the message being sent shows what that message showed.
@@ -836,8 +870,8 @@ pub struct ChatScreen {
     /// Focus handle of the transcript; a selection press moves focus here
     /// so the copy keybinding applies.
     transcript_focus: Option<gpui::FocusHandle>,
-    /// True from send until the first agent item of the run arrives; shows
-    /// the waiting indicator under the transcript.
+    /// True from send until the first agent item of the run arrives. The
+    /// turn's line waits under the transcript meanwhile.
     awaiting_first_token: bool,
     /// Live row entrances and reveals in the transcript, kept here so a
     /// row scrolled away and back never replays them.
@@ -848,6 +882,28 @@ pub struct ChatScreen {
     /// Item ids whose tool card or thinking row was clicked; membership
     /// inverts the `tool_details` default for that item.
     toggled_tools: HashSet<String>,
+    /// Each row's place in its turn, rebuilt or extended with `timeline`.
+    turns: turn::Turns,
+    /// Chunk lead ids whose disclosure differs from `tool_details`.
+    toggled_chunks: HashSet<String>,
+    /// How long finished turns worked, by lead item id. Only turns this
+    /// window timed have one.
+    turn_worked: HashMap<String, std::time::Duration>,
+    /// What the user said to the permission requests answered in this
+    /// view, by the id of the tool call each was about: allowed, or not.
+    step_permissions: HashMap<String, bool>,
+    /// What each finished turn changed, built when its card first draws.
+    turn_changes: changes::ChangesCache,
+    /// The files whose changes show in a turn's card, by the turn's lead
+    /// item id.
+    open_changes: HashMap<String, BTreeSet<usize>>,
+    /// The reply of the turn at the end, once that turn is over and the
+    /// row was measured with its card.
+    settled_reply: Option<usize>,
+    /// Clocks of the runs this window saw start, by session id.
+    run_clocks: HashMap<String, turn::TimedRun>,
+    /// A repaint for a running turn's time is on its way.
+    run_tick_pending: std::cell::Cell<bool>,
     /// Ticked options of a multi-select question.
     question_selected: HashMap<usize, QuestionSelection>,
     /// Index of the question being shown within the current card; a batch
@@ -882,8 +938,10 @@ pub struct ChatScreen {
     queue: Vec<AgentQueuedMessage>,
     /// First line of each queued message, for the chips.
     queue_previews: Vec<SharedString>,
-    /// A newer release, until the banner is dismissed.
+    /// The local updater's state; deferred releases leave Settings unmarked.
     update: crate::update::Snapshot,
+    /// Retry was pressed in the Settings menu and its check still runs.
+    update_retry: bool,
     queue_busy: bool,
     queue_edit: Option<QueueEdit>,
     /// Slash commands from the installed skills of the current project root.
@@ -942,8 +1000,33 @@ pub struct ChatScreen {
 enum LoadMode {
     /// Make the session current (sidebar click, boot, or project selection).
     Select,
-    /// Swap the timeline only (mid-run history compaction).
+    /// Swap the timeline only (mid-run history compaction or explicit Jump).
     Reload,
+    /// Automatic catch-up; never override a reader's current position.
+    Recover,
+}
+
+impl LoadMode {
+    fn is_reload(self) -> bool {
+        matches!(self, Self::Reload | Self::Recover)
+    }
+}
+
+/// A timeline row was applied, ignored as stale/evicted, or deferred by history.
+enum TimelineItemOutcome {
+    Applied(usize),
+    Ignored,
+    DeferredLive,
+}
+
+impl TimelineItemOutcome {
+    #[cfg(test)]
+    fn into_index(self) -> Option<usize> {
+        match self {
+            Self::Applied(index) => Some(index),
+            Self::Ignored | Self::DeferredLive => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1146,6 +1229,7 @@ impl ChatScreen {
     /// tasks wait, run, or ended unseen, and the recent roots. Called when
     /// any of them changed; the sidebar rebuilds only what moved.
     fn sync_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sync_run_clocks();
         let sessions = self.sessions.clone();
         let selected = self.sidebar_selection();
         let activity = self.task_activity();
@@ -1162,6 +1246,7 @@ impl ChatScreen {
     /// Push only the row indicators: a question arrived or went away.
     /// Other computers' sidebars show them too.
     fn sync_sidebar_activity(&mut self, cx: &mut Context<Self>) {
+        self.sync_run_clocks();
         let activity = self.task_activity();
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.set_activity(activity, cx));
@@ -1565,6 +1650,7 @@ impl ChatScreen {
             context_limit: 0,
             composer: None,
             composer_vim_enabled: settings.composer_vim_enabled,
+            steer_active_run_messages: settings.steer_active_run_messages,
             application_vim_enabled: settings.application_vim_enabled,
             application_vim: ApplicationVimState::default(),
             application_focus: None,
@@ -1670,7 +1756,14 @@ impl ChatScreen {
             selection_generation: 0,
             empty_title: crate::ui::empty_title::GlintVisit::new(),
             reload_generation: 0,
+            reload_pending: false,
             attachment_images: HashMap::new(),
+            attachment_dimensions: HashMap::new(),
+            attachment_animation_pixels: HashMap::new(),
+            released_pictures: Vec::new(),
+            drawn_pictures: Default::default(),
+            picture_rows_read: HashSet::new(),
+            file_link_pending: false,
             attachment_previews: HashMap::new(),
             attachment_requests: HashSet::new(),
             attachment_failures: HashSet::new(),
@@ -1684,6 +1777,15 @@ impl ChatScreen {
             row_motion: transcript::RowMotion::default(),
             loading_since: None,
             toggled_tools: HashSet::new(),
+            turns: turn::Turns::default(),
+            toggled_chunks: HashSet::new(),
+            turn_worked: HashMap::new(),
+            step_permissions: HashMap::new(),
+            turn_changes: changes::ChangesCache::default(),
+            open_changes: HashMap::new(),
+            settled_reply: None,
+            run_clocks: HashMap::new(),
+            run_tick_pending: std::cell::Cell::new(false),
             question_selected: HashMap::new(),
             question_step: 0,
             question_step_answers: HashMap::new(),
@@ -1704,6 +1806,7 @@ impl ChatScreen {
             queue_busy: false,
             queue_edit: None,
             update: crate::update::Snapshot::initial(),
+            update_retry: false,
             slash_commands: Vec::new(),
             slash_selected: None,
             question_focus_pending: false,
@@ -2160,6 +2263,7 @@ impl ChatScreen {
         self.project_folder_dialog = None;
         self.selection_generation += 1;
         self.reload_generation += 1;
+        self.reload_pending = false;
     }
 
     /// Adopt a project as the visible task context. This changes only UI
@@ -2222,14 +2326,18 @@ impl ChatScreen {
         // Linux portal. It is asynchronous and closes with the application.
         self.root_picker_open = true;
         let generation = self.selection_generation;
-        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: None,
-        });
+        let picker = crate::platform::prompt_for_paths(
+            &self.backend,
+            gpui::PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: None,
+            },
+            cx,
+        );
         let bridge = cx.spawn(async move |this, cx| {
-            let picked = receiver.await;
+            let picked = picker.await;
             this.update(cx, |this, cx| {
                 this.root_picker_open = false;
                 if this.selection_generation != generation || !this.visible {
@@ -2237,7 +2345,7 @@ impl ChatScreen {
                     return;
                 }
                 match picked {
-                    Ok(Ok(Some(paths))) => {
+                    Ok(Some(paths)) => {
                         if let Some(path) = paths.into_iter().next() {
                             let Some(path) = path.to_str().map(str::to_owned) else {
                                 this.notice = Some(UiText::key("chat-invalid-unicode-path"));
@@ -2276,9 +2384,9 @@ impl ChatScreen {
                         }
                     }
                     // Cancellation leaves the task, project and draft untouched.
-                    Ok(Ok(None)) | Err(_) => {}
+                    Ok(None) => {}
                     // A Linux desktop without a portal still has a usable chooser.
-                    Ok(Err(_)) => this.show_folder_browser(draft_on_confirm, cx),
+                    Err(_) => this.show_folder_browser(draft_on_confirm, cx),
                 }
                 cx.notify();
             })
@@ -3269,6 +3377,31 @@ impl ChatScreen {
         self.load_session(session_id, LoadMode::Reload, LOAD_RETRIES, cx);
     }
 
+    /// Finish the current reload before installing its transcript. Automatic
+    /// recovery defers to the reader and leaves its gap available to Jump.
+    fn finish_reload_view_transition(
+        &mut self,
+        session_id: &str,
+        mode: LoadMode,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !mode.is_reload() {
+            return true;
+        }
+        self.reload_pending = false;
+        if !self.is_selected(session_id) {
+            cx.notify();
+            return false;
+        }
+        if matches!(mode, LoadMode::Recover)
+            && (self.pages.after || !self.list_state.is_following_tail())
+        {
+            cx.notify();
+            return false;
+        }
+        true
+    }
+
     /// Fetch a session snapshot and apply it. Events that land while the
     /// snapshot is in flight make it stale (the revision moved); the load
     /// is then repeated up to `retries` times and finally applied as is,
@@ -3281,16 +3414,22 @@ impl ChatScreen {
         cx: &mut Context<Self>,
     ) {
         // A selection supersedes any reload; a reload only supersedes
-        // earlier reloads.
+        // earlier reloads. Its stale callback must not leave recovery pending.
         self.reload_generation += 1;
+        if matches!(mode, LoadMode::Select) {
+            self.reload_pending = false;
+        }
         let generation = match mode {
             LoadMode::Select => {
                 self.project_folder_dialog = None;
                 self.selection_generation += 1;
                 self.selection_generation
             }
-            LoadMode::Reload => self.reload_generation,
+            LoadMode::Reload | LoadMode::Recover => self.reload_generation,
         };
+        if mode.is_reload() {
+            self.reload_pending = true;
+        }
         let revision = *self.timeline_revisions.get(session_id).unwrap_or(&0);
         if matches!(mode, LoadMode::Select) && !self.is_selected(session_id) {
             if self.loading_session.as_deref() != Some(session_id) {
@@ -3328,13 +3467,12 @@ impl ChatScreen {
                 // A newer selection (or reload) superseded this load.
                 let current_generation = match mode {
                     LoadMode::Select => this.selection_generation,
-                    LoadMode::Reload => this.reload_generation,
+                    LoadMode::Reload | LoadMode::Recover => this.reload_generation,
                 };
                 if current_generation != generation {
                     return;
                 }
-                // A reload swaps the transcript of the task on screen only.
-                if matches!(mode, LoadMode::Reload) && !this.is_selected(&session_id) {
+                if !this.finish_reload_view_transition(&session_id, mode, cx) {
                     return;
                 }
                 let mut detail = match result {
@@ -3352,7 +3490,8 @@ impl ChatScreen {
                     .timeline_revisions
                     .get(&detail.session.id)
                     .unwrap_or(&0);
-                if current != revision && retries > 0 {
+                let local_events_changed = current != revision;
+                if local_events_changed && retries > 0 {
                     this.load_session(&session_id, mode, retries - 1, cx);
                     return;
                 }
@@ -3379,7 +3518,8 @@ impl ChatScreen {
                     }
                 }
                 this.finish_loading(&session_id);
-                this.snapshot_revision = detail.timeline_revision;
+                let timeline_revision = detail.timeline_revision;
+                this.snapshot_revision = timeline_revision;
                 this.loading_timeline.clear();
                 // Stored summaries stand in for the model calls the
                 // timeline would otherwise request again.
@@ -3391,7 +3531,7 @@ impl ChatScreen {
                 let before = detail.before.is_some();
                 let epoch = detail.rows_epoch;
                 let plan = detail.plan;
-                let live_has_more = detail.live_has_more;
+                let snapshot_partial = detail.live_has_more;
                 match mode {
                     LoadMode::Select => {
                         // Another task's transcript fades in when it lands;
@@ -3416,7 +3556,7 @@ impl ChatScreen {
                         }
                         this.set_queue(detail.queue.items);
                     }
-                    LoadMode::Reload => {
+                    LoadMode::Reload | LoadMode::Recover => {
                         this.tool_summaries.extend(summaries);
                         this.replace_timeline(detail.timeline);
                         this.warm_markdown(cx);
@@ -3430,7 +3570,11 @@ impl ChatScreen {
                 this.pages.after = false;
                 this.pages.epoch = Some(epoch);
                 this.pages.loading = false;
-                this.pages.live_has_more = live_has_more;
+                this.pages.reconcile_snapshot(
+                    timeline_revision,
+                    snapshot_partial,
+                    local_events_changed,
+                );
                 if let Some(plan) = plan.and_then(|item| plan_entries(&item)) {
                     this.set_plan(plan);
                 }
@@ -3471,9 +3615,21 @@ impl ChatScreen {
             })
     }
 
+    /// Page replacement, navigation and recovery can lose the observed
+    /// boundaries a view-local clock depends on. Omit its time instead of
+    /// assigning elapsed time to a turn whose beginning was not seen.
+    /// A same-task reload may land between `Started` and its user row:
+    /// retain that observed wait. Navigation and recovery clear it through
+    /// `reset_transcript_view` instead.
+    fn invalidate_turn_timing(&mut self) {
+        self.turn_worked.clear();
+        self.run_clocks.clear();
+    }
+
     /// Install a new timeline and reset every per-item structure that is
     /// keyed by its contents.
     fn replace_timeline(&mut self, timeline: Vec<AgentTimelineItem>) {
+        self.invalidate_turn_timing();
         if let Some(session) = self.selected_session.clone() {
             self.reconcile_send_snapshot(&session, &timeline);
         }
@@ -3485,6 +3641,8 @@ impl ChatScreen {
         self.timeline = timeline.into_iter().map(paging::normalize).collect();
         self.pages.weights.clear();
         self.bound_transcript_window(true);
+        self.turns.rebuild(&self.timeline);
+        self.turn_changes.clear();
         self.timeline_index = self
             .timeline
             .iter()
@@ -3519,6 +3677,7 @@ impl ChatScreen {
         self.apply_notification_settings(settings);
         self.summaries_enabled = settings.tool_summaries;
         self.composer_vim_enabled = settings.composer_vim_enabled;
+        self.steer_active_run_messages = settings.steer_active_run_messages;
         if let Some(composer) = self.composer.clone() {
             composer.update(cx, |input, cx| {
                 input.set_vim_enabled(settings.composer_vim_enabled, cx)
@@ -3766,13 +3925,18 @@ impl ChatScreen {
         self.subagent_epoch += 1;
         self.subagents.clear();
         self.tool_summaries.clear();
-        self.attachment_images.clear();
-        self.attachment_previews.clear();
+        self.release_all_pictures();
+        self.picture_rows_read.clear();
         self.attachment_requests.clear();
         self.attachment_failures.clear();
         self.attachment_queue.clear();
         self.attachment_viewport = 0..0;
         self.toggled_tools.clear();
+        self.toggled_chunks.clear();
+        self.invalidate_turn_timing();
+        self.step_permissions.clear();
+        self.turn_changes.clear();
+        self.open_changes.clear();
         if let Some(composer) = self.composer.clone() {
             composer.update(cx, |input, cx| input.reset_vim_context(cx));
         }
@@ -4360,28 +4524,66 @@ impl ChatScreen {
 
     pub fn set_update(&mut self, snapshot: crate::update::Snapshot, cx: &mut Context<Self>) {
         if self.update != snapshot {
+            if snapshot.state != crate::update::State::Checking {
+                self.update_retry = false;
+            }
             self.update = snapshot;
             cx.notify();
         }
     }
 
     /// What the Settings menu says about the updater, when it has
-    /// something for the user: the row label and whether it failed.
-    fn update_notice(&self) -> Option<(SharedString, bool)> {
+    /// something for the user: a title, an optional line under it, and
+    /// whether it failed.
+    fn update_notice(&self) -> Option<(SharedString, Option<SharedString>, bool)> {
+        use crate::update::State;
         let snapshot = &self.update;
+        // The check a Retry started hides the banner; keep the header so
+        // the menu shows it working instead of dropping its first row.
+        if self.update_retry && snapshot.state == State::Checking {
+            return Some((tr("settings-update-checking"), None, true));
+        }
         if !snapshot.show_banner {
             return None;
         }
+        let titled = |key, fallback| match &snapshot.version {
+            Some(version) => self.messages.computed(key, version, || {
+                tr_args(key, [("version", version.as_str().into())])
+            }),
+            None => tr(fallback),
+        };
         Some(match snapshot.state {
-            crate::update::State::Error => (tr("chat-update-error"), true),
-            crate::update::State::RestartRequired => (tr("chat-update-restart"), false),
-            _ => (tr("chat-update-available"), false),
+            State::Error => (
+                tr("chat-update-error"),
+                snapshot.version.as_ref().map(|version| {
+                    self.messages
+                        .computed("chat-update-error-detail", version, || {
+                            tr_args(
+                                "chat-update-error-detail",
+                                [("version", version.as_str().into())],
+                            )
+                        })
+                }),
+                true,
+            ),
+            State::RestartRequired => (tr("chat-update-restart"), None, false),
+            State::Ready => (
+                titled("chat-update-ready", "chat-update-available"),
+                Some(tr("chat-update-ready-detail")),
+                false,
+            ),
+            _ => (
+                titled("chat-update-available-version", "chat-update-available"),
+                Some(tr("chat-update-available-detail")),
+                false,
+            ),
         })
     }
 
     /// A ready update opens the restart confirmation; anything else
     /// (manual download, a failure) opens About, which shows the full
-    /// message and actions.
+    /// message and actions. The shortcut beside Settings does not come
+    /// here for a failure: it opens the menu, whose header offers Retry.
     fn open_update(&mut self, cx: &mut Context<Self>) {
         if self.update.state == crate::update::State::Ready {
             cx.emit(crate::update::UpdateRequested(
@@ -4995,6 +5197,33 @@ impl ChatScreen {
         self.lightbox_attachment = Some(id.to_owned());
     }
 
+    /// Free what GPUI still holds for pictures dropped from the cache: their
+    /// decoded frames and the textures of frames already drawn. A picture
+    /// that is still on screen, such as the open preview, decodes again.
+    fn release_pictures(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut shown = Vec::new();
+        for picture in std::mem::take(&mut self.released_pictures) {
+            // The open preview still draws it: release it once it closes.
+            if self
+                .lightbox
+                .as_ref()
+                .is_some_and(|open| Arc::ptr_eq(open, &picture))
+            {
+                shown.push(picture);
+                continue;
+            }
+            let drawn = self
+                .drawn_pictures
+                .get_mut()
+                .remove(&(Arc::as_ptr(&picture) as usize));
+            if drawn && let Some(decoded) = Arc::clone(&picture).get_render_image(window, cx) {
+                cx.drop_image(decoded, Some(window));
+            }
+            picture.remove_asset(cx);
+        }
+        self.released_pictures = shown;
+    }
+
     fn close_lightbox(&mut self, cx: &mut Context<Self>) {
         self.lightbox = None;
         self.lightbox_attachment = None;
@@ -5472,7 +5701,11 @@ impl ChatScreen {
             model,
             context_limit,
             vision_capable,
-            steer: steer && (run_active || queue_id.is_some()),
+            // Only new messages follow the viewing computer's default. A
+            // queue edit keeps its place unless steering was explicit. The
+            // selected local or remote backend forwards this same request.
+            steer: (steer || (run_active && queue_id.is_none() && self.steer_active_run_messages))
+                && (run_active || queue_id.is_some()),
             queue_id,
             attachments: Vec::new(),
         };
@@ -5732,6 +5965,7 @@ impl ChatScreen {
         cx: &mut Context<Self>,
     ) {
         let item = AgentTimelineItem {
+            call_id: None,
             label: None,
             persisted: None,
             live: None,
@@ -5756,7 +5990,10 @@ impl ChatScreen {
         };
         if let Some(session) = self.selected_session.clone() {
             let id = item.id.clone();
-            if self.apply_timeline_item(&session, item).is_some() {
+            if matches!(
+                self.apply_timeline_item(&session, item),
+                TimelineItemOutcome::Applied(_)
+            ) {
                 // A failed send's message and status leave the slot under
                 // the transcript as its error arrives: the error opens from
                 // all of that space, so nothing above it jumps.
@@ -5806,8 +6043,14 @@ impl ChatScreen {
         let chat = cx.entity().downgrade();
         let question_chat = chat.clone();
         let application_vim_enabled = self.application_vim_enabled;
+        // On a permission request the field is the other way to answer.
+        let placeholder = if self.current_permission().is_some() {
+            "chat-permission-note-placeholder"
+        } else {
+            "chat-answer-placeholder"
+        };
         let input = cx.new(move |cx| {
-            TextInput::localized("chat-answer-placeholder", cx)
+            TextInput::localized(placeholder, cx)
                 .application_vim(application_vim_enabled)
                 .on_application_escape(move |window, cx| {
                     if let Some(chat) = question_chat.upgrade() {
@@ -5902,18 +6145,11 @@ impl ChatScreen {
         if answer.trim().is_empty() {
             return;
         }
+        let permission = self.permission_answer_intent(&answer);
         let request_id = question.request_id.clone();
         let callback_request_id = request_id.clone();
         let backend = self.backend.clone();
         let user_id = self.user_id.clone();
-        // Drop the answered question and its input so the next card starts
-        // fresh; a queued question's event already fired, so the input is
-        // recreated right away when one is showing.
-        self.pending_questions
-            .retain(|queued| queued.request_id != question.request_id);
-        self.reset_question_card(cx);
-        self.sync_sidebar_activity(cx);
-        cx.notify();
         self.call_semantic(
             async move {
                 backend
@@ -5922,31 +6158,65 @@ impl ChatScreen {
                     .map_err(UiFailure::from)
             },
             cx,
-            move |this, result, cx| match result {
-                Ok(true) => {}
-                Ok(false) => {
-                    log::warn!(
-                        "answer for question {} matched nothing pending",
-                        callback_request_id
-                    );
-                    this.notice = Some(UiText::key("chat-no-longer-waiting"));
-                    cx.notify();
-                }
-                Err(message) => {
-                    log::warn!(
-                        "answer for question {} failed: {message:?}",
-                        callback_request_id
-                    );
-                    this.notice = Some(UiText::context(
-                        "chat-answer-failed",
-                        "message",
-                        message.into(),
-                    ));
-                    cx.notify();
-                }
+            move |this, result, cx| {
+                this.finish_question_answer(callback_request_id, permission, result, cx);
             },
         );
     }
+
+    /// Capture the call and what the encoded answer means to the host before
+    /// sending. Neither is committed until `Ok(true)` comes back.
+    fn permission_answer_intent(&self, answer: &str) -> Option<(String, bool)> {
+        let call = self
+            .waiting_step()
+            .and_then(|step| self.timeline.get(step))?
+            .id
+            .clone();
+        // Read the answer as the host's gate reads it, not from which option
+        // index was picked: a typed "Allow once" also allows.
+        Some((call, maple_agent::agent::permission_answer_allows(answer)))
+    }
+
+    /// Complete one answer's RPC. Keep a rejected or failed submission
+    /// intact; a late reply from an earlier card must not erase a newer one.
+    fn finish_question_answer(
+        &mut self,
+        request_id: String,
+        permission: Option<(String, bool)>,
+        result: Result<bool, UiFailure>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(true) => {
+                if let Some((call, allowed)) = permission {
+                    self.settle_permission(call, allowed);
+                }
+                let displayed = self
+                    .current_question()
+                    .is_some_and(|question| question.request_id == request_id);
+                self.pending_questions
+                    .retain(|question| question.request_id != request_id);
+                if displayed {
+                    self.reset_question_card(cx);
+                }
+                self.sync_sidebar_activity(cx);
+            }
+            Ok(false) => {
+                log::warn!("answer for question {request_id} matched nothing pending");
+                self.notice = Some(UiText::key("chat-no-longer-waiting"));
+            }
+            Err(message) => {
+                log::warn!("answer for question {request_id} failed: {message:?}");
+                self.notice = Some(UiText::context(
+                    "chat-answer-failed",
+                    "message",
+                    message.into(),
+                ));
+            }
+        }
+        cx.notify();
+    }
+
     /// Dismiss a question: cancel the run like the Stop button and
     /// unblock the tool with an empty answer if it is still waiting.
     pub(super) fn toggle_question_collapsed(&mut self, cx: &mut Context<Self>) {
@@ -6100,10 +6370,9 @@ impl ChatScreen {
                 .unwrap_or_else(|| self.step_answer(question, step, cx));
             answers.insert(entry.id.clone(), serde_json::json!({ "answers": answer }));
         }
-        let composed = serde_json::json!({ "answers": answers }).to_string();
-        self.question_step_answers.clear();
-        self.question_step = 0;
-        composed
+        // This is only the payload. Keep every saved answer, ordinal and
+        // draft until the host accepts it (or the request resolves elsewhere).
+        serde_json::json!({ "answers": answers }).to_string()
     }
 
     pub(crate) fn sign_out(&mut self, cx: &mut Context<Self>) {
@@ -6256,8 +6525,12 @@ impl ChatScreen {
     /// message/thinking text on the item with the same id; otherwise merge
     /// fields, keeping the previous value when the incoming field is absent.
     ///
-    /// Returns the changed item's index, or None for an older snapshot event.
-    fn apply_timeline_item(&mut self, session_id: &str, item: AgentTimelineItem) -> Option<usize> {
+    /// Apply, ignore, or defer an incoming occurrence while history is open.
+    fn apply_timeline_item(
+        &mut self,
+        session_id: &str,
+        item: AgentTimelineItem,
+    ) -> TimelineItemOutcome {
         let item = paging::normalize(item);
         let alias_index = item.live.as_ref().and_then(|live| {
             self.timeline
@@ -6265,26 +6538,31 @@ impl ChatScreen {
                 .position(|row| row.live.as_ref() == Some(live))
         });
         if item.revision > 0 && item.revision <= self.snapshot_revision {
-            return None;
+            return TimelineItemOutcome::Ignored;
         }
         if self.pages.after && !self.timeline_index.contains_key(&item.id) && alias_index.is_none()
         {
-            // Forward history pages restore committed rows. A paused live row
-            // needs a fresh bounded open, so keep Reload latest available even
-            // after paging reaches the committed tail.
-            self.pages.live_has_more = true;
-            return None;
+            // Forward history restores committed rows. Track the deferred
+            // occurrence through later opens instead of losing it at the tail.
+            self.pages.note_missed_live(item.revision);
+            self.bump_timeline_revision(session_id);
+            // A row the view did not take in: the run can no longer be
+            // timed, as when its task is not the one on screen.
+            if let Some(timed) = self.run_clocks.get_mut(session_id) {
+                timed.stop_timing();
+            }
+            return TimelineItemOutcome::DeferredLive;
         }
         if let Some(index) = alias_index
             && self.timeline[index].id != item.id
         {
             if item.revision > 0 && self.timeline[index].revision >= item.revision {
-                return None;
+                return TimelineItemOutcome::Ignored;
             }
             if let (Some(old), Some(new)) = (&self.timeline[index].persisted, &item.persisted)
                 && old.update_seq > new.update_seq
             {
-                return None;
+                return TimelineItemOutcome::Ignored;
             }
             let old = self.timeline[index].id.clone();
             self.local_error_text.remove(&old);
@@ -6294,21 +6572,22 @@ impl ChatScreen {
             self.timeline_index.insert(item.id.clone(), (index, 0));
             self.rekey_summary(&old, &item.id);
             self.row_motion.rekey(&old, &item.id);
+            self.rekey_turn(&old, &item.id);
         }
         if let Some((index, _)) = self.timeline_index.get(&item.id)
             && let (Some(old), Some(new)) = (&self.timeline[*index].persisted, &item.persisted)
             && old.update_seq > new.update_seq
         {
-            return None;
+            return TimelineItemOutcome::Ignored;
         }
         if item.revision > 0 {
             if let Some((index, _)) = self.timeline_index.get(&item.id)
                 && self.timeline[*index].revision >= item.revision
             {
-                return None;
+                return TimelineItemOutcome::Ignored;
             }
             if item.revision <= self.snapshot_revision {
-                return None;
+                return TimelineItemOutcome::Ignored;
             }
         }
         // A real row update replaces any view-only failure for the same row.
@@ -6330,6 +6609,7 @@ impl ChatScreen {
                     live: incoming_live,
                     truncated: incoming_truncated,
                     revision: incoming_revision,
+                    call_id: incoming_call_id,
                     created_ms: incoming_created,
                     item_type: incoming_type,
                     role: incoming_role,
@@ -6342,6 +6622,8 @@ impl ChatScreen {
                     ..
                 } = item;
                 let existing = &mut self.timeline[index];
+                let part = turn::part(existing);
+                let step_before = turn::step_info(existing);
                 existing.revision = incoming_revision;
                 if let Some(label) = incoming_label {
                     match &mut existing.label {
@@ -6351,6 +6633,7 @@ impl ChatScreen {
                 }
                 existing.persisted = incoming_persisted.or_else(|| existing.persisted.take());
                 existing.live = incoming_live.or_else(|| existing.live.take());
+                existing.call_id = incoming_call_id.or_else(|| existing.call_id.take());
                 existing.truncated = incoming_truncated;
                 // The virtualized list caches item heights; tell it this
                 // one changed. A remeasure keeps the previous height as a
@@ -6377,6 +6660,18 @@ impl ChatScreen {
                     existing.output = incoming_output.or_else(|| existing.output.take());
                     existing.merge = incoming_merge;
                 }
+                if turn::part(&self.timeline[index]) != part {
+                    self.turns.rebuild(&self.timeline);
+                    // A changed boundary can merge or split an earlier
+                    // header. Remeasure without moving the scroll anchor.
+                    self.list_state.remeasure_items(0..self.timeline.len());
+                } else if let Some(lead) = self.turns.update_step(
+                    index,
+                    step_before,
+                    turn::step_info(&self.timeline[index]),
+                ) {
+                    self.list_state.remeasure_items(lead..lead + 1);
+                }
                 index
             }
             None => {
@@ -6387,8 +6682,27 @@ impl ChatScreen {
                     motion::now(),
                     self.list_state.is_following_tail(),
                 );
+                // A message from the user ends the turn before it, whose
+                // reply may now carry the card of what the turn changed.
+                let settled = self.turns.tail_reply().filter(|_| turn::starts_turn(&item));
+                self.turns.push(&item);
                 self.timeline.push(item);
                 self.list_state.splice(index..index, 1);
+                if let Some(reply) = settled {
+                    self.list_state.remeasure_items(reply..reply + 1);
+                }
+                // The step before a new one loses the gap under it, so
+                // the rail joins them: its height changed too.
+                if index > 0
+                    && matches!(self.turns.row(index), turn::TurnRow::Step(_))
+                    && self.turns.row(index - 1) != turn::TurnRow::Plain
+                {
+                    self.list_state.remeasure_items(index - 1..index);
+                }
+                if let turn::TurnRow::Step(lead) = self.turns.row(index) {
+                    self.list_state.remeasure_items(lead..lead + 1);
+                }
+                self.time_arrival(session_id, index);
                 index
             }
         };
@@ -6396,6 +6710,13 @@ impl ChatScreen {
             .timeline_revisions
             .entry(session_id.to_string())
             .or_insert(0) += 1;
+        // A step that arrived or changed may change what its turn's card
+        // lists.
+        if self.turns.row(index) != turn::TurnRow::Plain
+            && let Some(lead) = self.turns.turn_of(index)
+        {
+            self.turn_changes.forget(&self.timeline[lead].id);
+        }
         let id = self.timeline[index].id.clone();
         let anchor = self.scroll_anchor();
         let count = self.timeline.len();
@@ -6403,7 +6724,10 @@ impl ChatScreen {
         if self.timeline.len() != count {
             self.rebuild_window(anchor);
         }
-        self.timeline_index.get(&id).map(|(index, _)| *index)
+        self.timeline_index
+            .get(&id)
+            .map(|(index, _)| TimelineItemOutcome::Applied(*index))
+            .unwrap_or(TimelineItemOutcome::Ignored)
     }
 
     /// Insert or replace a session row; returns whether anything changed.
@@ -6457,7 +6781,7 @@ impl ChatScreen {
     }
 
     /// Whether the slot under the transcript shows something: the message
-    /// being sent or the waiting dots.
+    /// being sent or the turn's line.
     fn waiting_slot_shown(&self) -> bool {
         self.has_send_feedback() || (self.awaiting_first_token && self.is_run_active())
     }
@@ -6479,10 +6803,20 @@ impl ChatScreen {
         let new_row = !self.timeline_index.contains_key(&item.id);
         self.load_attachment_images_for(&item, cx);
         let plan = plan_entries(&item);
-        let Some(index) = self.apply_timeline_item(session_id, item) else {
-            return;
+        let index = match self.apply_timeline_item(session_id, item) {
+            TimelineItemOutcome::Applied(index) => index,
+            TimelineItemOutcome::Ignored => return,
+            TimelineItemOutcome::DeferredLive => {
+                // Deferring the transcript occurrence must not hide its plan.
+                if let Some(plan) = plan {
+                    self.update_live_plan(plan, cx);
+                }
+                return;
+            }
         };
-        // The waiting row (or the sent message's status) leaves the slot
+        // A finished reply that names pictures learns their saved copies.
+        self.read_reply_pictures(index, cx);
+        // The turn's line (or the sent message's status) leaves the slot
         // under the transcript as this row arrives: the row opens from that
         // height, so nothing above it jumps.
         if new_row && self.row_motion.slot_on_screen && !self.waiting_slot_shown() {
@@ -6607,6 +6941,7 @@ impl ChatScreen {
         if self.host_recovery.store_maintenance {
             return;
         }
+        self.invalidate_turn_timing();
         self.host_recovery.epoch += 1;
         let epoch = self.host_recovery.epoch;
         self.host_recovery.unavailable = true;
@@ -6730,7 +7065,7 @@ impl ChatScreen {
                             this.pages.epoch = Some(epoch);
                             this.pages.after = false;
                             this.pages.loading = false;
-                            this.pages.live_has_more = live_has_more;
+                            this.pages.snapshot_partial = live_has_more;
                             if let Some(plan) = plan.and_then(|item| plan_entries(&item)) {
                                 this.set_plan(plan);
                             }
@@ -6804,6 +7139,7 @@ impl ChatScreen {
         });
         // Revisions are scoped to a host incarnation. Even a restarted host
         // with lower revision numbers must supersede the old partial rows.
+        self.pages.reset_live_recovery();
         self.snapshot_revision = 0;
         for item in &mut self.timeline {
             item.revision = 0;
@@ -6985,8 +7321,11 @@ impl ChatScreen {
                     .is_some_and(|question| question.request_id == request_id);
                 self.pending_questions
                     .retain(|question| question.request_id != request_id);
+                // A different request's resolution must not discard a
+                // draft. Resolving the shown request resets every stage,
+                // including saved steps, free text and its placeholder.
                 if showing {
-                    self.question_selected.clear();
+                    self.reset_question_card(cx);
                 }
                 self.sync_sidebar_activity(cx);
             }
@@ -7135,6 +7474,11 @@ impl ChatScreen {
             .timeline_revisions
             .entry(session_id.to_string())
             .or_insert(0) += 1;
+        // A run whose rows this view did not take in is no longer one it
+        // can time: it cannot tell where the run's turns began.
+        if let Some(timed) = self.run_clocks.get_mut(session_id) {
+            timed.stop_timing();
+        }
     }
 
     /// Drop every queued question of a session whose run ended.
@@ -7170,6 +7514,12 @@ impl ChatScreen {
             AgentRunEvent::Started => {
                 self.active_runs
                     .insert(session_id.to_string(), run_id.to_string());
+                // A run begun on another surface must not make the previous
+                // turn live before this turn's canonical user row arrives.
+                if self.is_selected(session_id) {
+                    self.awaiting_first_token = true;
+                }
+                self.run_began(session_id, run_id, cx);
                 // The sections read `active_runs`; keep them in step.
                 self.sync_sidebar(cx);
                 self.start_usage_poller(session_id.to_string(), cx);
@@ -7295,7 +7645,7 @@ impl ChatScreen {
                     self.clear_session_questions(session_id, cx);
                 }
                 if self.is_selected(session_id) {
-                    // Another task finishing must not hide the dots for
+                    // Another task finishing must not hide the line for
                     // the send that is still waiting here.
                     self.awaiting_first_token = false;
                     self.refresh_context_usage(cx);
@@ -7324,6 +7674,16 @@ impl ChatScreen {
                     cx,
                 );
                 self.refresh_sidebar_plan(cx);
+                // One quiet catch-up per finished run; partial output alone
+                // must never start a refresh loop while the run is active.
+                if owns_session
+                    && self.is_selected(session_id)
+                    && !self.pages.after
+                    && self.pages.has_live_gap()
+                    && self.list_state.is_following_tail()
+                {
+                    self.recover_paged_latest(cx);
+                }
             }
             AgentRunEvent::QueueChanged(snapshot) => {
                 if !self.is_selected(session_id) {
@@ -7385,28 +7745,6 @@ fn transcript_list_state() -> gpui::ListState {
     state
 }
 
-/// The update mark beside Settings and on its menu row: a download glyph
-/// on the accent, or a muted alert when the update failed.
-fn update_badge(size: gpui::Pixels, failed: bool) -> Div {
-    let badge = div()
-        .flex_none()
-        .size(size)
-        .rounded_full()
-        .flex()
-        .items_center()
-        .justify_center();
-    if failed {
-        badge
-            .border_1()
-            .border_color(gpui::rgb(theme::border()))
-            .child(icon("circle-alert", size * 0.67, theme::text_muted()))
-    } else {
-        badge
-            .bg(gpui::rgb(theme::accent()))
-            .child(icon("download", size * 0.6, theme::on_accent()))
-    }
-}
-
 impl ChatScreen {
     /// Refresh only presentation derived from locale; keep task, draft, search,
     /// scroll anchors and all backend generations untouched.
@@ -7449,6 +7787,7 @@ fn fit_within(
 
 impl Render for ChatScreen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.release_pictures(window, cx);
         self.refresh_locale(cx);
         // Refreshed every frame; activation changes force a redraw, so
         // this tracks focus closely enough to gate notifications.
@@ -7591,6 +7930,7 @@ impl Render for ChatScreen {
                                 input,
                                 &self.question_selected,
                                 &key_labels,
+                                self.permission_mode,
                                 &self.messages,
                                 cx,
                             ),
@@ -7734,6 +8074,9 @@ impl Render for ChatScreen {
                     ),
             )
             .when_some(self.lightbox.clone(), |root, image| {
+                self.drawn_pictures
+                    .borrow_mut()
+                    .insert(Arc::as_ptr(&image) as usize);
                 // The card is the picture and nothing more, so a click
                 // beside it lands on the backdrop and closes the preview.
                 // Until the picture has decoded its shape is unknown and
@@ -7788,6 +8131,8 @@ impl Render for ChatScreen {
                                 .on_click(|_, _, cx| cx.stop_propagation())
                                 .child(
                                     gpui::img(gpui::ImageSource::Image(image))
+                                        // GPUI plays a GIF only for an image with an id.
+                                        .id("lightbox-image")
                                         .debug_selector(|| "lightbox-image".to_string())
                                         .size_full()
                                         .aspect_ratio(card.width / card.height)
@@ -7858,6 +8203,29 @@ fn embed_cached_view<V: Render>(
         view.cached(style).into_any_element()
     }
 }
+fn update_mark(failed: bool) -> Div {
+    div()
+        .flex_none()
+        .size(px(28.))
+        .rounded(theme::RADIUS_SM)
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(gpui::rgb(if failed {
+            theme::bg_sidebar_pill()
+        } else {
+            theme::accent_container()
+        }))
+        .child(icon(
+            if failed { "circle-alert" } else { "download" },
+            px(16.),
+            if failed {
+                theme::text_muted()
+            } else {
+                theme::accent_ink()
+            },
+        ))
+}
 
 impl ChatScreen {
     fn render_sidebar(
@@ -7905,6 +8273,23 @@ impl ChatScreen {
             .child(self.render_sidebar_settings(expansion, window, cx))
     }
 
+    /// The Settings chevron: points up at the menu above while closed, and
+    /// turns down once it is open.
+    fn settings_menu_chevron(open: bool) -> motion::Animated {
+        motion::animated(
+            "settings-menu-chevron",
+            if open { 1. } else { 0. },
+            motion::TOGGLE,
+            |open| {
+                icon("chevron-down", px(12.), theme::text_muted())
+                    .with_transformation(gpui::Transformation::rotate(gpui::radians(
+                        std::f32::consts::PI * (1. - open),
+                    )))
+                    .into_any_element()
+            },
+        )
+    }
+
     fn render_sidebar_settings(
         &mut self,
         expansion: f32,
@@ -7913,9 +8298,79 @@ impl ChatScreen {
     ) -> Div {
         let expanded = expansion > 0.95;
         let open = self.popup.is_open(&ChatPopup::Settings);
-        let update = self.update_notice();
-        let button = widgets::ghost_button("open-settings")
-            .aria_label(if update.is_some() {
+        let notice = self.update_notice();
+        let inline = expanded && notice.is_some();
+        let stacked = !expanded && notice.is_some();
+        let retryable = notice.as_ref().is_some_and(|(_, _, failed)| *failed);
+        let update_button = notice.map(|(title, _, failed)| {
+            let ready = self.update.state == crate::update::State::Ready;
+            let label = if ready {
+                tr("chat-update-ready-detail")
+            } else {
+                title
+            };
+            widgets::ghost_button("settings-update")
+                .debug_selector(|| "settings-update".to_string())
+                .aria_label(label.clone())
+                .a11y_synthetic_children(move |tree| {
+                    if ready {
+                        tree.parent_node()
+                            .set_has_popup(gpui::accesskit::HasPopup::Dialog);
+                    }
+                })
+                .tooltip(widgets::tooltip(label, None))
+                .tooltip_show_delay(widgets::ICON_TOOLTIP_DELAY)
+                .flex_none()
+                .p_0()
+                .size(px(32.))
+                .rounded(theme::RADIUS_SM)
+                .tab_index(if expanded { 7 } else { 6 })
+                .on_key_down(Self::sidebar_button_key_down)
+                .child(update_mark(failed))
+                .when(!failed, |button| {
+                    button.on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.popup.close(cx);
+                        this.open_update(cx);
+                    }))
+                })
+        });
+        // A failure has nothing to do in one click, so its mark opens the
+        // menu, where the header says what failed and offers Retry.
+        let update_button = update_button.map(|button| {
+            if retryable {
+                self.popup
+                    .trigger(ChatPopup::Settings, button, cx, |this, _, cx| {
+                        this.popup.toggle(ChatPopup::Settings, cx);
+                    })
+                    .into_any_element()
+            } else {
+                button.into_any_element()
+            }
+        });
+        let button = if inline {
+            // The row owns the hover plate; keep Settings' separate target transparent.
+            div()
+                .id("open-settings")
+                .role(gpui::Role::Button)
+                .flex()
+                .items_center()
+                .py_2()
+                .text_sm()
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(gpui::rgb(theme::text_secondary()))
+                .cursor_pointer()
+                .focus_visible(widgets::focus_ring)
+                .hover(|style| style.text_color(gpui::rgb(theme::text_primary())))
+                // The same type as the button below, with no plate of its own.
+                .hover_bg(gpui::transparent_black())
+                .highlighted(false)
+        } else {
+            widgets::ghost_button("open-settings")
+        };
+        let button = button
+            // After a failure nothing is available; the mark beside it says so.
+            .aria_label(if self.update.show_banner && !retryable {
                 tr("chat-settings-menu-update")
             } else {
                 tr("chat-settings-menu")
@@ -7925,66 +8380,89 @@ impl ChatScreen {
                     .set_has_popup(gpui::accesskit::HasPopup::Menu);
             })
             .debug_selector(|| "open-settings".to_string())
-            .w_full()
+            .when(!inline, |button| button.w_full())
             .h(px(40.))
             .px_2()
             .rounded(theme::RADIUS_SM)
-            .tab_index(6)
+            .tab_index(if stacked { 7 } else { 6 })
             .on_key_down(Self::sidebar_button_key_down)
-            .when(open, |button| {
+            .when(open && !inline, |button| {
                 button.bg(gpui::rgb(theme::bg_sidebar_row_hover()))
             })
-            .child(
-                div()
-                    .relative()
-                    .flex_none()
-                    .child(icon("settings", px(16.), theme::text_secondary()))
-                    // Collapsed, a dot on the gear stands in for the badge.
-                    .when(!expanded && update.is_some(), |gear| {
-                        gear.child(
-                            div()
-                                .debug_selector(|| "settings-update-dot".to_string())
-                                .absolute()
-                                .top(px(-2.))
-                                .right(px(-2.))
-                                .size(px(6.))
-                                .rounded_full()
-                                .bg(gpui::rgb(theme::accent())),
-                        )
-                    }),
-            )
+            .child(icon("settings", px(16.), theme::text_secondary()))
             .when(expanded, |button| {
                 button
                     .justify_start()
                     .gap_2()
-                    .child(tr("chat-settings"))
-                    .when_some(update.clone(), |button, (_, failed)| {
-                        button.child(
-                            update_badge(px(18.), failed)
-                                .debug_selector(|| "settings-update-badge".to_string()),
-                        )
+                    .child(gpui::text!(tr("chat-settings")))
+                    .when(!inline, |button| {
+                        button
+                            .child(div().flex_1())
+                            .child(Self::settings_menu_chevron(open))
                     })
-                    .child(div().flex_1())
-                    .child(motion::animated(
-                        "settings-menu-chevron",
-                        if open { 1. } else { 0. },
-                        motion::TOGGLE,
-                        |open| {
-                            // Points up at the menu above while closed, and
-                            // turns down once it is open.
-                            icon("chevron-down", px(12.), theme::text_muted())
-                                .with_transformation(gpui::Transformation::rotate(gpui::radians(
-                                    std::f32::consts::PI * (1. - open),
-                                )))
-                                .into_any_element()
-                        },
-                    ))
             });
         let button = self
             .popup
             .trigger(ChatPopup::Settings, button, cx, |this, _, cx| {
                 this.popup.toggle(ChatPopup::Settings, cx);
             });
+        let controls = if expanded {
+            let row = div()
+                .id("settings-controls")
+                .debug_selector(|| "settings-controls".to_string())
+                .w_full()
+                .h(px(40.))
+                .rounded(theme::RADIUS_SM)
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .when(open, |row| row.bg(gpui::rgb(theme::bg_sidebar_row_hover())));
+            if inline {
+                // Extend Settings' pointer target without another keyboard stop.
+                let tail = div()
+                    .id("settings-pointer-extension")
+                    .debug_selector(|| "settings-pointer-extension".to_string())
+                    .flex_1()
+                    .h_full()
+                    .pr_2()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .cursor_pointer()
+                    .child(Self::settings_menu_chevron(open));
+                let tail = self
+                    .popup
+                    .trigger(ChatPopup::Settings, tail, cx, |this, _, cx| {
+                        this.popup.toggle(ChatPopup::Settings, cx);
+                    });
+                // One plate for the whole row, eased like every other hover.
+                row.active(|style| style.bg(gpui::rgb(theme::bg_sidebar_pill())))
+                    .hover_bg(gpui::rgb(theme::bg_sidebar_row_hover()))
+                    .child(button)
+                    .children(update_button)
+                    .child(tail)
+                    .into_any_element()
+            } else {
+                row.child(button).children(update_button).into_any_element()
+            }
+        } else {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .children(update_button.map(|button| {
+                    div()
+                        .w_full()
+                        .h(px(40.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(button)
+                }))
+                .child(button)
+                .into_any_element()
+        };
         let mut footer = div()
             .absolute()
             .bottom_0()
@@ -7994,13 +8472,13 @@ impl ChatScreen {
             } else {
                 SIDEBAR_RAIL_WIDTH
             })
-            .h(px(54.))
+            .h(px(if stacked { 94. } else { 54. }))
             .px_2()
             .py(px(6.))
             .border_t_1()
             .border_color(gpui::rgb(theme::border_subtle()))
             .bg(gpui::rgb(theme::bg_sidebar()))
-            .child(button);
+            .child(controls);
         if open {
             let usage_label = self.sidebar_plan.as_ref().map_or_else(
                 || tr("chat-usage-unavailable-label"),
@@ -8128,9 +8606,76 @@ impl ChatScreen {
                             .child(tr("chat-usage-unavailable")),
                     )
                 });
-            let menu = Menu::new("settings-menu", SIDEBAR_WIDTH - px(16.))
+            let mut menu = Menu::new("settings-menu", SIDEBAR_WIDTH - px(16.))
                 .label(tr("chat-settings"))
-                .application_vim(self.application_vim_enabled)
+                .application_vim(self.application_vim_enabled);
+            if let Some((title, detail, failed)) = self.update_notice() {
+                let content = div()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    // As tall with one line as with two, so the menu does
+                    // not change height while a retry checks.
+                    .when(failed, |content| content.min_h(px(50.)))
+                    .child(update_mark(failed))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(gpui::text!(title.clone())),
+                            )
+                            .children(detail.map(|detail| {
+                                div()
+                                    .text_xs()
+                                    .text_color(gpui::rgb(theme::text_muted()))
+                                    .child(gpui::text!(detail))
+                            })),
+                    )
+                    .when(!failed, |content| {
+                        content.child(icon("chevron-right", px(12.), theme::text_muted()))
+                    });
+                let header =
+                    MenuItem::new("settings-menu-update", title, |this: &mut Self, _, cx| {
+                        this.open_update(cx);
+                    })
+                    .content(content);
+                // A failed update can be tried again from here; the row
+                // itself still opens About for the full message.
+                let header = if !failed {
+                    header
+                } else if self.update.state == crate::update::State::Checking {
+                    header.trailing(spinner(
+                        "settings-menu-update-checking",
+                        px(14.),
+                        theme::text_muted(),
+                    ))
+                } else {
+                    header.trailing(
+                        widgets::default_button("settings-menu-update-retry")
+                            .debug_selector(|| "settings-menu-update-retry".to_string())
+                            .text_xs()
+                            .py_1()
+                            .px_3()
+                            .child(gpui::text!(tr("settings-settings-retry")))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.update_retry = true;
+                                cx.emit(crate::update::UpdateRequested(
+                                    crate::update::UpdateAction::Check,
+                                ));
+                                cx.notify();
+                            })),
+                    )
+                };
+                menu = menu.item(header).separator();
+            }
+            let menu = menu
                 .item(
                     MenuItem::new("settings-menu-usage", usage_label, |_: &mut Self, _, cx| {
                         cx.emit(OpenSettingsSection(Section::Usage));
@@ -8138,25 +8683,6 @@ impl ChatScreen {
                     .content(usage),
                 )
                 .separator()
-                .items(update.map(|(label, failed)| {
-                    MenuItem::new(
-                        "settings-menu-update",
-                        label.clone(),
-                        |this: &mut Self, _, cx| {
-                            this.open_update(cx);
-                        },
-                    )
-                    .content(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            // The badge overhangs the icon column by 2 px a
-                            // side, so its label lines up with the rows below.
-                            .child(update_badge(px(18.), failed).mx(px(-2.)))
-                            .child(label),
-                    )
-                }))
                 .item(
                     // Shows the label of the Settings section it opens.
                     MenuItem::new(
@@ -8492,10 +9018,6 @@ impl ChatScreen {
                                     frame.region = Some(bounds.size.height);
                                 },
                             )),
-                    )
-                    .when(
-                        self.awaiting_first_token && self.is_run_active(),
-                        |column| column.child(div().mt_6().child(render_waiting_indicator())),
                     )
                     .children(privacy)
                     .when_some(self.runtime_error.clone(), |column, error| {

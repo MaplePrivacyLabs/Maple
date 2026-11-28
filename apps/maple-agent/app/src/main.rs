@@ -86,6 +86,10 @@ struct Cli {
     #[cfg(all(feature = "desktop", target_os = "linux"))]
     #[arg(long, hide = true, conflicts_with_all = ["build_info", "internal_store_integrity_check"])]
     internal_theme_watch: bool,
+    /// Internal Linux file-chooser portal request; never opens application state.
+    #[cfg(all(feature = "desktop", target_os = "linux"))]
+    #[arg(long, hide = true, num_args = 4, allow_hyphen_values = true, value_names = ["KIND", "PARENT", "TITLE", "ACCEPT_LABEL"], conflicts_with_all = ["build_info", "internal_store_integrity_check", "internal_theme_watch"])]
+    internal_file_chooser: Vec<String>,
     /// Credential-free native installer admission before any installed write.
     #[cfg(all(feature = "desktop", target_os = "windows"))]
     #[arg(long, hide = true, value_name = "INSTALL_ROOT", conflicts_with_all = ["build_info", "internal_store_integrity_check", "internal_windows_installer_activate", "internal_windows_uninstall_cleanup", "internal_windows_restart"])]
@@ -563,6 +567,16 @@ fn main() {
         }
         return;
     }
+    #[cfg(all(feature = "desktop", target_os = "linux"))]
+    if !cli.internal_file_chooser.is_empty() {
+        // Like the theme watcher: one portal request from a credential-free
+        // process the portal can identify. It never reaches normal startup.
+        if platform::file_chooser::run_helper(&cli.internal_file_chooser).is_err() {
+            eprintln!("Desktop file chooser unavailable.");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Err(error) = host::hardening::apply() {
         eprintln!("{error}");
         std::process::exit(1);
@@ -575,6 +589,8 @@ fn main() {
         }
         return;
     }
+    // Every later mode may open a store whose checks re-launch this binary.
+    maple_agent::store::integrity::register_checker_entry();
     #[cfg(windows)]
     if let Err(error) = windows_ownership::prepare() {
         init_logging(LogOutput::FileAndStderr);
@@ -1295,5 +1311,33 @@ mod tests {
         assert_eq!(tip("frobnicate"), None);
         // Clap's own suggestion for a top-level typo is kept.
         assert!(tip("remot").is_some_and(|tip| tip.contains("'remote'")));
+    }
+
+    /// Only `main` registers this binary as the store checker. Copies of the
+    /// test harness cannot answer the checker flag and outlived their tests
+    /// (issue 1698). A 1 ms budget cannot fit a launch, so a launch would
+    /// report `Budget` rather than `CheckerUnavailable`.
+    #[test]
+    fn test_harness_never_launches_itself_as_the_store_checker() {
+        use maple_agent::store::integrity::{
+            CheckIncomplete, IntegrityCancellation, IntegrityKind, IntegrityOutcome,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let store =
+            maple_agent::store::Store::open(maple_agent::store::StorePaths::new(root.path()))
+                .unwrap();
+        let report = store
+            .check_integrity(
+                IntegrityKind::Full,
+                std::time::Duration::from_millis(1),
+                &IntegrityCancellation::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            report.outcome,
+            IntegrityOutcome::Partial {
+                reason: CheckIncomplete::CheckerUnavailable
+            }
+        );
     }
 }

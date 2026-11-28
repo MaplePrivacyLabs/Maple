@@ -153,7 +153,19 @@ rgba(0,0,0,.1)`. Active: scale 0.95. Disabled: 40 % opacity. Transition
   `#9c9dab` at 90 % opacity, white glyph centred; sizes 120, 80, 56, 40,
   32 px (the 32 px size uses the single "M" chevron).
 - Favicon 16 px (radius 4) and icon 32 px (radius 8) are a white "M" on
-  Pebble 800; the 64 px app icon (radius 14) uses the avatar gradient.
+  Pebble 800.
+- App icon, from the App Icons board of the Figma file "Maple Brand Kit"
+  (https://www.figma.com/design/d5qqJPUb8fNHDsBBLbfOf2): Maple Work stacks
+  an Ink `#27272e` M on a Maple orange `#f67d57` copy of itself, offset
+  15.6/128 down and right, on a Cloud `#f7f7f9` tile. The M is the
+  wordmark's, 66/128 of the tile wide. Windows and Linux round the tile
+  at 29/128; macOS applies its own mask. Dark mode turns the tile
+  Graphite `#27272e` and the M Cloud; the tinted and clear styles keep
+  the M brightest and the sheet a lighter tone than the tile. Dev builds
+  shrink the mark to 84 %, with a Cloud M on the Graphite tile, above a
+  Warning `#d4a35a` "DEV" pill. The sources are Icon Composer documents
+  in `app/packaging/icon/`, and `scripts/app-icons.py` builds every
+  platform's icon from them.
 
 ## Part 2: how the app applies it
 
@@ -191,12 +203,18 @@ the dark background.
 | `status_success` | `#7b8f4a` | `#8fa35a` | success |
 | `status_warning` | `#b45309` Amber 700 | `#d4a35a` | warning; the kit's `#d4a35a` is 2.3:1 on white |
 | `status_error` | `#d05e41` | `#e07052` | error |
+| `sidebar_running`, `sidebar_running_shine` | `#8c8d96` Pebble 500 / no shine | `#babccb` Pebble 300 / `#f7f7f9` | a running task's breathing dot, and the band across its title on dark |
+| `sidebar_finished` | `#18a44e` | `#4fc298` | the dot of a task that finished unseen |
 | `display_text` | `#474854` Pebble 800 | `#babccb` Pebble 300 | Array titles; large type can sit dimmer than body |
 
 The 60 / 30 / 10 rule maps to: workspace and transcript on `bg_app`;
 sidebar, settings navigation, popups, and hover fills on Pebble; coral only
 on the send button, the composer border, focus rings, the new-task row,
-selected menu items, and primary buttons.
+selected menu items, and primary buttons. Status in the transcript stays
+neutral with a coral glyph at most: the Maple mark on a turn's line is
+Pebble (`status_running`), its blocks pulse one at a time along the M's stroke while
+Maple works, and it rests in coral (`accent_ink`) only while Maple waits
+for the user.
 
 ### Type
 

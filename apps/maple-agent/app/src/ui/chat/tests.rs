@@ -9,7 +9,7 @@ mod state_tests {
     use crate::ui::chat::composer::SideThreadTurn;
     use crate::ui::chat::computers::ProjectTarget;
     use crate::ui::chat::sidebar::{RenameTarget, SidebarEvent, TaskMove, root_display_name};
-    use crate::ui::chat::transcript::{diff_lines_for, tool_label_title};
+    use crate::ui::chat::transcript::{diff_counts, diff_lines_for, tool_label_title};
     use crate::ui::chat::*;
     use gpui::{Context, TestAppContext};
     use maple_agent::agent::{
@@ -201,6 +201,7 @@ mod state_tests {
 
     #[gpui::test]
     fn computer_projects_keep_identical_paths_and_task_ids_separate(cx: &mut TestAppContext) {
+        let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
         use super::super::computers::{Computer, Destination, Navigate, Project};
         use super::super::sidebar::SidebarEntry;
         let chat = screen(cx);
@@ -1053,7 +1054,7 @@ mod state_tests {
                 row_seq: 1,
                 update_seq: 1,
             });
-            assert!(this.apply_timeline_item("s1", old).is_none());
+            assert!(this.apply_timeline_item("s1", old).into_index().is_none());
             assert_eq!(this.timeline[0].id, key);
             assert!(this.timeline[0].persisted.is_none());
             assert_eq!(this.timeline_index.get(&key).map(|entry| entry.0), Some(0));
@@ -1061,9 +1062,7 @@ mod state_tests {
     }
 
     #[gpui::test]
-    fn missed_live_occurrence_keeps_reload_available_at_the_committed_tail(
-        cx: &mut TestAppContext,
-    ) {
+    fn missed_live_occurrence_survives_the_committed_tail_and_reloads(cx: &mut TestAppContext) {
         let chat = screen(cx);
         chat.update(cx, |this, cx| {
             this.replace_timeline(vec![item("history", "message", Some("older history"))]);
@@ -1074,25 +1073,206 @@ mod state_tests {
                 run_id: "run".into(),
                 occurrence: 42,
             });
+            live.input = Some(serde_json::json!({
+                "todos": [{"content": "Deferred plan", "status": "in_progress"}]
+            }));
             this.apply_incoming_item("s1", live, cx);
             assert_eq!(this.timeline.len(), 1);
-            assert!(this.pages.live_has_more);
-            // This is the final forward-page transition. It cannot prove a
-            // paused, uncommitted occurrence was recovered from durable rows.
+            assert!(this.pages.has_missed_live());
+            assert_eq!(this.timeline_revisions.get("s1"), Some(&1));
+            assert_eq!(this.plan.len(), 1, "a deferred row still updates its plan");
+            // Forward paging reaching durable rows cannot by itself prove
+            // that a paused, uncommitted occurrence was recovered.
             this.pages.after = false;
-            assert!(this.pages.live_has_more);
+            assert!(this.pages.has_missed_live());
             let reload = this.reload_generation;
             this.reload_paged_latest(cx);
             assert!(this.reload_generation > reload);
+            let in_flight = this.reload_generation;
+            this.reload_paged_latest(cx);
+            assert_eq!(this.reload_generation, in_flight, "reloads coalesce");
             assert!(
-                this.pages.live_has_more,
-                "only a successful bounded open clears the notice"
+                this.pages.has_missed_live(),
+                "starting an open does not claim the occurrence was recovered"
             );
+        });
+    }
+
+    #[gpui::test]
+    fn run_finish_preserves_a_reader_above_the_tail(cx: &mut TestAppContext) {
+        let chat = screen(cx);
+        chat.update(cx, |this, cx| {
+            this.replace_timeline(vec![item("history", "message", Some("older history"))]);
+            this.pages.snapshot_partial = true;
+            this.list_state.pause_following_tail();
+            this.active_runs.insert("s1".into(), "run-1".to_string());
+            let reload = this.reload_generation;
+            this.handle_run_event(
+                "s1",
+                "run-1",
+                maple_agent::agent::AgentRunEvent::Finished(
+                    maple_agent::agent::AgentRunTerminal::Completed,
+                ),
+                cx,
+            );
+            assert_eq!(this.reload_generation, reload);
+        });
+    }
+
+    #[gpui::test]
+    fn run_finish_recovers_a_live_gap_at_the_tail(cx: &mut TestAppContext) {
+        let chat = screen(cx);
+        chat.update(cx, |this, cx| {
+            this.replace_timeline(vec![item("history", "message", Some("older history"))]);
+            this.pages.snapshot_partial = true;
+            this.active_runs.insert("s1".into(), "run-1".to_string());
+            assert!(this.list_state.is_following_tail());
+            let reload = this.reload_generation;
+            this.handle_run_event(
+                "s1",
+                "run-1",
+                maple_agent::agent::AgentRunEvent::Finished(
+                    maple_agent::agent::AgentRunTerminal::Completed,
+                ),
+                cx,
+            );
+            assert!(this.reload_generation > reload);
+        });
+    }
+
+    #[gpui::test]
+    fn task_selection_releases_a_superseded_reload(cx: &mut TestAppContext) {
+        let chat = screen(cx);
+        chat.update(cx, |this, cx| {
+            this.sessions = vec![summary("s1", "First"), summary("s2", "Second")];
+            for task in ["s2", "s1"] {
+                this.reload_paged_latest(cx);
+                assert!(this.reload_pending);
+                this.select_session(task, cx);
+                assert!(
+                    !this.reload_pending,
+                    "selection must release the superseded request immediately"
+                );
+                let before = this.reload_generation;
+                this.reload_paged_latest(cx);
+                assert!(this.reload_generation > before);
+                assert!(this.reload_pending);
+
+                // A following selection is also protected when this request
+                // fails rather than returning a snapshot.
+                this.select_session(task, cx);
+                assert!(!this.reload_pending);
+            }
+        });
+        cx.run_until_parked();
+        chat.read_with(cx, |this, _cx| {
+            assert!(
+                !this.reload_pending,
+                "stale and failed replies cannot restore pending state"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn automatic_completion_preserves_a_reader_who_paused_in_flight(cx: &mut TestAppContext) {
+        let chat = screen(cx);
+        chat.update(cx, |this, cx| {
+            this.replace_timeline(vec![
+                item("older", "message", Some("Keep reading this")),
+                item("newer", "message", Some("Later text")),
+            ]);
+            this.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 0,
+                offset_in_item: px(7.),
+            });
+            this.list_state.pause_following_tail();
+            this.pages.snapshot_partial = true;
+            this.pages.note_missed_live(100);
+            this.reload_pending = true;
+            let anchor = this.list_state.logical_scroll_top();
+
+            assert!(!this.finish_reload_view_transition("s1", LoadMode::Recover, cx));
+            assert!(!this.reload_pending);
+            assert_eq!(this.list_state.logical_scroll_top(), anchor);
+            assert_eq!(this.timeline[0].text.as_deref(), Some("Keep reading this"));
+            assert!(this.pages.has_live_gap(), "recovery remains available");
+
+            // Deferring the automatic open must not disable explicit Jump.
+            let before = this.reload_generation;
+            this.reload_paged_latest(cx);
+            assert!(this.reload_generation > before);
+        });
+    }
+
+    #[gpui::test]
+    fn forward_tail_rebuild_preserves_its_own_recovery(cx: &mut TestAppContext) {
+        let chat = screen(cx);
+        chat.update(cx, |this, cx| {
+            this.replace_timeline(vec![item("history", "message", Some("Older history"))]);
+            this.timeline.extend([
+                item("forward-1", "message", Some("Forward row")),
+                item("forward-2", "message", Some("Committed tail")),
+            ]);
+            this.pages.note_missed_live(100);
+            this.list_state.set_follow_mode(gpui::FollowMode::Tail);
+            let following_tail = this.list_state.is_following_tail();
+
+            assert!(following_tail);
+            let anchor = this.history_page_anchor(true);
+            this.rebuild_window(anchor);
+            assert!(
+                this.list_state.is_following_tail(),
+                "the page rebuild must not look like reader scrolling"
+            );
+            this.reload_pending = true;
+            assert!(this.finish_reload_view_transition("s1", LoadMode::Recover, cx));
+            assert!(!this.reload_pending);
+        });
+    }
+
+    #[gpui::test]
+    fn automatic_completion_also_defers_inside_history(cx: &mut TestAppContext) {
+        let chat = screen(cx);
+        chat.update(cx, |this, cx| {
+            this.replace_timeline(vec![item("history", "message", Some("Older history"))]);
+            this.pages.after = true;
+            this.pages.snapshot_partial = true;
+            this.reload_pending = true;
+            assert!(this.list_state.is_following_tail());
+
+            assert!(!this.finish_reload_view_transition("s1", LoadMode::Recover, cx));
+            assert!(!this.reload_pending);
+            assert_eq!(this.timeline[0].id, "history");
+            assert!(this.pages.has_live_gap());
+        });
+    }
+
+    #[gpui::test]
+    fn run_finish_preserves_the_bottom_of_a_historical_window(cx: &mut TestAppContext) {
+        let chat = screen(cx);
+        chat.update(cx, |this, cx| {
+            this.replace_timeline(vec![item("history", "message", Some("Older history"))]);
+            this.pages.after = true;
+            this.pages.note_missed_live(100);
+            assert!(this.list_state.is_following_tail());
+            this.active_runs.insert("s1".into(), "run-1".to_string());
+            let reload = this.reload_generation;
+            this.handle_run_event(
+                "s1",
+                "run-1",
+                maple_agent::agent::AgentRunEvent::Finished(
+                    maple_agent::agent::AgentRunTerminal::Completed,
+                ),
+                cx,
+            );
+            assert_eq!(this.reload_generation, reload);
+            assert!(this.pages.has_missed_live());
         });
     }
 
     fn item(id: &str, item_type: &str, text: Option<&str>) -> AgentTimelineItem {
         AgentTimelineItem {
+            call_id: None,
             label: None,
             persisted: None,
             live: None,
@@ -1115,6 +1295,21 @@ mod state_tests {
         AgentTimelineItem {
             role: Some("user".to_string()),
             ..item(id, "message", Some(text))
+        }
+    }
+
+    /// The host's semantic label, not a characteristic shape in the input,
+    /// authorizes file-change accounting.
+    fn file_tool(tool: &str, input: serde_json::Value) -> AgentTimelineItem {
+        AgentTimelineItem {
+            status: Some("completed".to_string()),
+            label: Some(maple_agent::agent::AgentTimelineLabel {
+                kind: "tool".to_string(),
+                name: Some(tool.to_string()),
+                detail: None,
+            }),
+            input: Some(input),
+            ..item(tool, "tool", None)
         }
     }
 
@@ -2110,7 +2305,9 @@ mod state_tests {
         });
     }
 
-    fn permission_event(request_id: &str) -> AgentServiceEvent {
+    /// A permission request about the call with id `call`. `None` is a
+    /// request from a host that names no call.
+    fn permission_event(request_id: &str, call: Option<&str>) -> AgentServiceEvent {
         AgentServiceEvent::Question {
             session_id: "s1".to_string(),
             request_id: request_id.to_string(),
@@ -2126,12 +2323,221 @@ mod state_tests {
                     })
                     .to_vec(),
                 permission: Some(maple_agent::agent::AgentPermissionPrompt {
+                    call_id: call.map(str::to_owned),
                     reason: maple_agent::agent::AgentPermissionReason::SendsOut,
                     tool: "bash".to_string(),
                     action: "git push".to_string(),
                 }),
             }],
         }
+    }
+
+    #[gpui::test]
+    fn permission_waits_for_host_acceptance_and_preserves_an_unsent_answer(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            this.selected_session = Some("s1".into());
+            this.handle_service_event(permission_event("pending", None), cx);
+            this.toggle_question_option(0, 1, cx);
+            assert_eq!(this.pending_questions.len(), 1);
+            assert!(this.step_permissions.is_empty());
+
+            this.finish_question_answer(
+                "pending".into(),
+                Some(("call".into(), false)),
+                Ok(false),
+                cx,
+            );
+            assert_eq!(this.pending_questions.len(), 1);
+            assert!(this.step_permissions.is_empty());
+            this.finish_question_answer(
+                "pending".into(),
+                Some(("call".into(), false)),
+                Err(UiFailure::Local("test answer failed", "connection lost")),
+                cx,
+            );
+            assert_eq!(this.pending_questions.len(), 1);
+            assert!(this.step_permissions.is_empty());
+            assert!(this.question_selected.contains_key(&0));
+
+            this.finish_question_answer(
+                "pending".into(),
+                Some(("call".into(), false)),
+                Ok(true),
+                cx,
+            );
+            assert!(this.pending_questions.is_empty());
+            assert_eq!(this.step_permissions.get("call"), Some(&false));
+        });
+    }
+
+    #[gpui::test]
+    fn a_failed_batch_answer_keeps_every_step_and_the_current_draft(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            this.handle_service_event(one_question("first", "First question"), cx);
+            this.pending_questions[0]
+                .questions
+                .push(maple_agent::agent::AgentQuestion {
+                    multi_select: false,
+                    id: "second".into(),
+                    header: "Second".into(),
+                    question: "Second question".into(),
+                    options: Vec::new(),
+                    permission: None,
+                });
+            let input = this.pending_question_input.clone().expect("first answer");
+            input.update(cx, |input, cx| input.set_text("first response", cx));
+            this.submit_question(cx);
+            assert_eq!(this.question_step, 1);
+            input.update(cx, |input, cx| input.set_text("second response", cx));
+
+            // Exercise the real final submission path, then deliver a
+            // transport failure through the same callback it uses.
+            this.submit_question(cx);
+            this.finish_question_answer(
+                "req-first".into(),
+                None,
+                Err(UiFailure::Local("test answer failed", "connection lost")),
+                cx,
+            );
+            assert_eq!(this.question_step, 1);
+            assert_eq!(
+                this.question_step_answers,
+                std::collections::HashMap::from([
+                    (0, vec!["first response".to_owned()]),
+                    (1, vec!["second response".to_owned()]),
+                ])
+            );
+            assert_eq!(input.read(cx).text(), "second response");
+            assert_eq!(this.pending_questions.len(), 1);
+
+            let answers =
+                serde_json::from_str::<serde_json::Value>(&this.composed_question_answer(cx))
+                    .expect("composed retry");
+            assert_eq!(answers["answers"]["first"]["answers"][0], "first response");
+            assert_eq!(
+                answers["answers"]["second"]["answers"][0],
+                "second response"
+            );
+            this.finish_question_answer("req-first".into(), None, Ok(true), cx);
+            assert!(this.question_step_answers.is_empty());
+            assert_eq!(this.question_step, 0);
+            assert!(this.pending_questions.is_empty());
+            assert!(this.pending_question_input.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn typed_allow_once_records_allow_only_after_acceptance(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            this.selected_session = Some("s1".into());
+            let tool = AgentTimelineItem {
+                id: "push".into(),
+                call_id: Some("functions.bash:0".into()),
+                item_type: "tool".into(),
+                status: Some("running".into()),
+                label: Some(maple_agent::agent::AgentTimelineLabel {
+                    kind: "tool".into(),
+                    name: Some("bash".into()),
+                    detail: Some("git push".into()),
+                }),
+                input: Some(serde_json::json!({"command": "git push"})),
+                ..item("push", "tool", None)
+            };
+            this.replace_timeline(vec![user_item("user", "push it"), tool]);
+            this.handle_service_event(permission_event("typed", Some("functions.bash:0")), cx);
+            let input = this.pending_question_input.clone().expect("answer field");
+            input.update(cx, |input, cx| input.set_text("Allow once", cx));
+            let answer = this.composed_question_answer(cx);
+            let permission = this.permission_answer_intent(&answer);
+            assert_eq!(permission, Some(("push".into(), true)));
+            this.answer_question(answer, cx);
+            assert!(this.step_permissions.is_empty());
+            assert_eq!(input.read(cx).text(), "Allow once");
+            this.finish_question_answer("typed".into(), permission, Ok(true), cx);
+            assert_eq!(this.step_permissions.get("push"), Some(&true));
+            assert!(this.pending_questions.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn stale_question_answers_do_not_cross_into_the_next_request(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let screen = screen(cx);
+        let batch = AgentServiceEvent::Question {
+            session_id: "s1".into(),
+            request_id: "first-request".into(),
+            questions: vec![
+                maple_agent::agent::AgentQuestion {
+                    multi_select: false,
+                    id: "first".into(),
+                    header: "First".into(),
+                    question: "First question".into(),
+                    options: Vec::new(),
+                    permission: None,
+                },
+                maple_agent::agent::AgentQuestion {
+                    multi_select: false,
+                    id: "second".into(),
+                    header: "Second".into(),
+                    question: "Second question".into(),
+                    options: Vec::new(),
+                    permission: None,
+                },
+            ],
+        };
+        screen.update(cx, |this, cx| {
+            this.handle_service_event(batch, cx);
+            this.question_step = 1;
+            this.question_step_answers
+                .insert(0, vec!["an answer from the other card".into()]);
+            this.question_selected.insert(
+                1,
+                QuestionSelection {
+                    cursor: Some(0),
+                    picked: BTreeSet::from([0]),
+                },
+            );
+            let old_input = this.pending_question_input.clone().expect("answer input");
+            old_input.update(cx, |input, cx| input.set_text("stale draft", cx));
+            this.handle_service_event(
+                AgentServiceEvent::QuestionResolved {
+                    request_id: "unrelated-request".into(),
+                },
+                cx,
+            );
+            assert_eq!(old_input.read(cx).text(), "stale draft");
+            this.handle_service_event(
+                AgentServiceEvent::QuestionResolved {
+                    request_id: "first-request".into(),
+                },
+                cx,
+            );
+            assert_eq!(this.question_step, 0);
+            assert!(this.question_step_answers.is_empty());
+            assert!(this.question_selected.is_empty());
+            assert!(this.pending_question_input.is_none());
+
+            this.handle_service_event(one_question("next", "fresh question"), cx);
+            let new_input = this.pending_question_input.clone().expect("fresh input");
+            new_input.update(cx, |input, cx| input.set_text("new answer", cx));
+            this.handle_service_event(
+                AgentServiceEvent::QuestionResolved {
+                    request_id: "another-unrelated-request".into(),
+                },
+                cx,
+            );
+            assert_eq!(new_input.read(cx).text(), "new answer");
+            this.finish_question_answer("first-request".into(), None, Ok(true), cx);
+            assert_eq!(new_input.read(cx).text(), "new answer");
+        });
     }
 
     /// A click answers a permission card at once. Moving the keyboard
@@ -2142,15 +2548,95 @@ mod state_tests {
         let screen = screen(cx);
         screen.update(cx, |this, cx| {
             this.selected_session = Some("s1".to_string());
-            this.handle_service_event(permission_event("p1"), cx);
+            this.handle_service_event(permission_event("p1", None), cx);
             this.focus_question_option(0, 0, cx);
             this.focus_question_option(0, 1, cx);
             assert_eq!(this.pending_questions.len(), 1, "moving answers nothing");
             this.toggle_question_option(0, 0, cx);
-            assert!(
-                this.pending_questions.is_empty(),
-                "a click on an option answers the card"
+            assert_eq!(this.pending_questions.len(), 1, "wait for acceptance");
+            this.finish_question_answer("p1".into(), None, Ok(true), cx);
+            assert!(this.pending_questions.is_empty());
+        });
+    }
+
+    /// A permission request marks the call it names while that call still
+    /// runs, and that call keeps what the user answered.
+    #[gpui::test]
+    fn test_a_call_keeps_what_the_user_said_to_its_permission_request(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            this.selected_session = Some("s1".to_string());
+            let call = |id: &str, call_id: &str, status: &str, command: &str| AgentTimelineItem {
+                status: Some(status.to_string()),
+                call_id: Some(call_id.to_string()),
+                label: Some(maple_agent::agent::AgentTimelineLabel {
+                    kind: "tool".to_string(),
+                    name: Some("bash".to_string()),
+                    detail: Some(command.to_string()),
+                }),
+                input: Some(serde_json::json!({ "command": command })),
+                ..item(id, "tool", None)
+            };
+            // One reply made these calls. All are on screen as running
+            // before any is asked about.
+            this.replace_timeline(vec![
+                user_item("u1", "Push it"),
+                call("read", "functions.bash:0", "completed", "cat notes.txt"),
+                call("push", "functions.bash:1", "running", "git push"),
+                call("list", "functions.bash:2", "running", "ls"),
+            ]);
+            assert_eq!(this.waiting_step(), None, "nothing waits before a request");
+
+            this.handle_service_event(permission_event("p1", Some("functions.bash:1")), cx);
+            assert_eq!(
+                this.waiting_step(),
+                Some(2),
+                "the request marks the call it names, not the newest"
             );
+            this.toggle_question_option(0, 0, cx);
+            this.finish_question_answer("p1".into(), Some(("push".into(), true)), Ok(true), cx);
+            assert_eq!(this.step_permissions.get("push"), Some(&true));
+
+            // Some providers number calls per reply, so a later reply can
+            // reuse an id: the newest row with it is the call that waits,
+            // and the earlier answer stays.
+            this.apply_incoming_item(
+                "s1",
+                call("again", "functions.bash:1", "running", "git push"),
+                cx,
+            );
+            this.handle_service_event(permission_event("p2", Some("functions.bash:1")), cx);
+            assert_eq!(this.waiting_step(), Some(4));
+            this.toggle_question_option(0, 1, cx);
+            this.finish_question_answer("p2".into(), Some(("again".into(), false)), Ok(true), cx);
+            assert_eq!(this.step_permissions.get("again"), Some(&false));
+            assert_eq!(this.step_permissions.get("push"), Some(&true));
+
+            // Two calls that would run the same command: the id decides.
+            this.apply_incoming_item(
+                "s1",
+                call("third", "functions.bash:3", "running", "git push"),
+                cx,
+            );
+            this.apply_incoming_item(
+                "s1",
+                call("fourth", "functions.bash:4", "running", "git push"),
+                cx,
+            );
+            this.handle_service_event(permission_event("p3", Some("functions.bash:3")), cx);
+            assert_eq!(this.waiting_step(), Some(5));
+            let permission = this.permission_answer_intent("Allow once");
+            assert_eq!(permission, Some(("third".into(), true)));
+            this.finish_question_answer("p3".into(), permission, Ok(true), cx);
+            assert_eq!(this.step_permissions.get("third"), Some(&true));
+            assert!(!this.step_permissions.contains_key("fourth"));
+
+            // A host from before call ids names no call: no row is marked,
+            // and no row keeps the answer.
+            this.handle_service_event(permission_event("p4", None), cx);
+            assert_eq!(this.waiting_step(), None);
+            assert_eq!(this.permission_answer_intent("Allow once"), None);
         });
     }
 
@@ -2159,7 +2645,7 @@ mod state_tests {
     #[gpui::test]
     fn test_a_permission_card_and_its_notification_follow_the_language(_cx: &mut TestAppContext) {
         let _locale = crate::ui::i18n::TestLocalizationGuard::enable();
-        let AgentServiceEvent::Question { questions, .. } = permission_event("p3") else {
+        let AgentServiceEvent::Question { questions, .. } = permission_event("p3", None) else {
             unreachable!()
         };
         let entry = &questions[0];
@@ -2206,11 +2692,17 @@ mod state_tests {
         let screen = screen(cx);
         screen.update(cx, |this, cx| {
             this.selected_session = Some("s1".to_string());
-            this.handle_service_event(permission_event("p2"), cx);
+            this.handle_service_event(permission_event("p2", None), cx);
             this.select_question_option(0, 0, cx);
             let answer = this.composed_question_answer(cx);
             let parsed: serde_json::Value = serde_json::from_str(&answer).unwrap();
             assert_eq!(parsed["answers"]["permission"]["answers"][0], "Allow once");
+            // The host's gate reads the card's answer as allowing, as the
+            // card itself records it.
+            assert!(maple_agent::agent::permission_answer_allows(&answer));
+            this.select_question_option(0, 1, cx);
+            let answer = this.composed_question_answer(cx);
+            assert!(!maple_agent::agent::permission_answer_allows(&answer));
         });
     }
 
@@ -2218,6 +2710,7 @@ mod state_tests {
     /// the next new task; a task's own chip changes only that task.
     #[gpui::test]
     fn test_a_new_task_starts_in_the_mode_last_picked_for_one(cx: &mut TestAppContext) {
+        let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
         use maple_agent::agent::AgentPermissionMode;
         cx.executor().allow_parking();
         let screen = screen(cx);
@@ -2604,6 +3097,8 @@ mod state_tests {
             assert!(this.current_question().is_some());
             // The last click answers the whole card.
             this.toggle_question_option(1, 0, cx);
+            assert!(this.current_question().is_some(), "wait for acceptance");
+            this.finish_question_answer("q5".into(), None, Ok(true), cx);
             assert!(this.current_question().is_none());
         });
     }
@@ -2677,6 +3172,146 @@ mod state_tests {
             assert!(this.pending_questions.is_empty());
             assert!(this.question_selected.is_empty());
             assert_eq!(this.sidebar.read(cx).session_activity("s1"), None);
+        });
+    }
+
+    #[gpui::test]
+    fn same_task_reload_preserves_an_observed_started_wait(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            this.replace_timeline(vec![
+                user_item("old-user", "old request"),
+                file_tool(
+                    "edit",
+                    serde_json::json!({
+                        "path": "old",
+                        "edits": [{"oldText": "", "newText": "old"}]
+                    }),
+                ),
+                AgentTimelineItem {
+                    role: Some("assistant".into()),
+                    ..item("old-reply", "message", Some("finished"))
+                },
+            ]);
+            this.handle_run_event(
+                "s1",
+                "new-run",
+                maple_agent::agent::AgentRunEvent::Started,
+                cx,
+            );
+            assert!(this.awaiting_first_token);
+
+            // The reload has not caught up with the run's canonical user
+            // row yet. Losing timing must not resurrect the previous turn.
+            this.replace_timeline(Vec::new());
+            assert!(this.awaiting_first_token);
+            assert!(this.waiting_slot_shown());
+            this.replace_timeline(vec![user_item("new-user", "new request")]);
+            assert!(this.awaiting_first_token);
+            assert!(this.waiting_slot_shown());
+            assert!(this.run_clocks.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn external_started_and_recovery_clocks_never_claim_a_previous_turn(cx: &mut TestAppContext) {
+        use std::time::Duration;
+
+        let line = |chat: &ChatScreen| {
+            let lead = chat
+                .turns
+                .turn_of(chat.timeline.len() - 1)
+                .expect("a file call must have a turn");
+            chat.turn_line(lead, false)
+        };
+        let worked = |chat: &ChatScreen| match line(chat) {
+            turn::Line::Live { worked, .. } | turn::Line::Done { worked } => worked,
+        };
+        struct UiClock;
+        impl Drop for UiClock {
+            fn drop(&mut self) {
+                motion::set_test_now(None);
+            }
+        }
+        let _clock = UiClock;
+        let began = motion::now();
+        motion::set_test_now(Some(began));
+
+        cx.executor().allow_parking();
+        let screen = screen(cx);
+        let mut old_edit = file_tool(
+            "edit",
+            serde_json::json!({
+                "path": "old",
+                "edits": [{"oldText": "", "newText": "old"}]
+            }),
+        );
+        old_edit.id = "old-edit".into();
+        let mut new_edit = file_tool(
+            "edit",
+            serde_json::json!({
+                "path": "new",
+                "edits": [{"oldText": "", "newText": "new"}]
+            }),
+        );
+        new_edit.id = "new-edit".into();
+        screen.update(cx, |this, cx| {
+            this.replace_timeline(vec![
+                user_item("old-user", "old request"),
+                old_edit,
+                AgentTimelineItem {
+                    role: Some("assistant".into()),
+                    ..item("old-reply", "message", Some("finished"))
+                },
+            ]);
+            this.handle_run_event(
+                "s1",
+                "run-2",
+                maple_agent::agent::AgentRunEvent::Started,
+                cx,
+            );
+            assert!(this.awaiting_first_token);
+            assert_eq!(line(this), turn::Line::Done { worked: None });
+            this.handle_run_event(
+                "s1",
+                "run-2",
+                maple_agent::agent::AgentRunEvent::TimelineItem(user_item(
+                    "new-user",
+                    "new request",
+                )),
+                cx,
+            );
+            assert!(this.awaiting_first_token);
+            this.handle_run_event(
+                "s1",
+                "run-2",
+                maple_agent::agent::AgentRunEvent::TimelineItem(new_edit.clone()),
+                cx,
+            );
+            assert!(this.turn_worked.is_empty());
+        });
+        motion::set_test_now(Some(began + Duration::from_secs(9)));
+        screen.update(cx, |this, cx| {
+            assert_eq!(worked(this), Some(Duration::from_secs(9)));
+            // A task replacement is the boundary at which a missed terminal
+            // event can no longer be distinguished from an in-flight edit.
+            this.invalidate_turn_timing();
+            assert!(this.run_clocks.is_empty());
+            assert!(this.turn_worked.is_empty());
+            assert_eq!(worked(this), None);
+            this.replace_timeline(vec![user_item("new-user", "new request"), new_edit]);
+            assert!(this.run_clocks.is_empty());
+            assert!(this.turn_worked.is_empty());
+            this.handle_run_event(
+                "s1",
+                "run-2",
+                maple_agent::agent::AgentRunEvent::Finished(
+                    maple_agent::agent::AgentRunTerminal::Completed,
+                ),
+                cx,
+            );
+            assert_eq!(worked(this), None);
         });
     }
 
@@ -2760,6 +3395,7 @@ mod state_tests {
             // Answer step two: the queue pops and both answers are recorded.
             this.select_question_option(1, 0, cx);
             this.submit_question(cx);
+            this.finish_question_answer("batch".into(), None, Ok(true), cx);
             assert!(this.pending_questions.is_empty());
             assert_eq!(this.question_step, 0);
             assert!(this.question_step_answers.is_empty());
@@ -2796,6 +3432,7 @@ mod state_tests {
             );
             // Answering pops the head and leaves the rest queued.
             this.answer_question("first".to_string(), cx);
+            this.finish_question_answer("q1".into(), None, Ok(true), cx);
             assert_eq!(this.pending_questions.len(), 2);
             assert_eq!(this.pending_questions[0].request_id, "q2");
             // Skipping pops the head too.
@@ -2806,6 +3443,7 @@ mod state_tests {
             // without one is unanswerable.
             assert!(this.pending_question_input.is_some());
             this.answer_question("third".to_string(), cx);
+            this.finish_question_answer("q3".into(), None, Ok(true), cx);
             assert!(this.pending_questions.is_empty());
             assert!(this.pending_question_input.is_none());
             assert_eq!(this.sidebar.read(cx).session_activity("s1"), None);
@@ -3087,7 +3725,7 @@ mod state_tests {
             silent.status = Some("completed".to_string());
             silent.input = Some(serde_json::json!({"q": 1}));
             silent.output = Some(serde_json::json!({"stdout": "  "}));
-            let index = this.apply_timeline_item("s1", silent).unwrap();
+            let index = this.apply_timeline_item("s1", silent).into_index().unwrap();
             this.maybe_summarize_tool(index, cx);
             assert!(this.summary_requests.contains("tool-2"));
             // Off in settings: nothing is asked.
@@ -3300,6 +3938,7 @@ mod state_tests {
             let long_thought = "x".repeat(600);
             let index = this
                 .apply_timeline_item("s1", item("th-1", "thinking", Some(&long_thought)))
+                .into_index()
                 .unwrap();
             // The newest item of an active run is still streaming.
             this.maybe_summarize_thinking(index, cx);
@@ -3323,6 +3962,7 @@ mod state_tests {
             for n in 0..5 {
                 let index = this
                     .apply_timeline_item("s1", long_tool(&format!("t{n}"), "completed"))
+                    .into_index()
                     .unwrap();
                 this.maybe_summarize_tool(index, cx);
             }
@@ -5696,6 +6336,7 @@ mod state_tests {
     /// auto-selects as before.
     #[gpui::test]
     fn test_project_switch_keeps_the_draft(cx: &mut TestAppContext) {
+        let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
         use maple_agent::agent::AgentPermissionMode;
         cx.executor().allow_parking();
         let screen = screen(cx);
@@ -6085,15 +6726,18 @@ mod state_tests {
         let screen = screen(cx);
         screen.update(cx, |this, _cx| {
             assert_eq!(
-                this.apply_timeline_item("s1", item("a", "message", Some("1"))),
+                this.apply_timeline_item("s1", item("a", "message", Some("1")))
+                    .into_index(),
                 Some(0)
             );
             assert_eq!(
-                this.apply_timeline_item("s1", item("b", "message", Some("2"))),
+                this.apply_timeline_item("s1", item("b", "message", Some("2")))
+                    .into_index(),
                 Some(1)
             );
             assert_eq!(
-                this.apply_timeline_item("s1", item("a", "message", Some("3"))),
+                this.apply_timeline_item("s1", item("a", "message", Some("3")))
+                    .into_index(),
                 Some(0)
             );
             assert_eq!(this.timeline_index.get("a"), Some(&(0, 1)));
@@ -6160,15 +6804,161 @@ mod state_tests {
 
     #[test]
     fn test_diff_lines_stop_at_the_cap() {
-        let mut tool = item("edit", "tool", None);
-        tool.input = Some(serde_json::json!({
-            "path": "big.txt",
-            "content": (0..1000).map(|n| n.to_string()).collect::<Vec<_>>().join("\n"),
-        }));
+        let tool = file_tool(
+            "write",
+            serde_json::json!({
+                "path": "big.txt",
+                "content": (0..1000).map(|n| n.to_string()).collect::<Vec<_>>().join("\n"),
+            }),
+        );
         let lines = diff_lines_for(&tool);
         assert_eq!(lines.len(), MAX_DIFF_LINES);
         assert_eq!(lines[0], (' ', SharedString::from("big.txt")));
         assert_eq!(lines[1], ('+', SharedString::from("0")));
+    }
+
+    /// The counts on a step come from the whole edit, not from the lines
+    /// the display keeps.
+    #[test]
+    fn test_changed_line_counts_are_not_cut_at_the_display_cap() {
+        let lines = |count: usize| {
+            (0..count)
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let write = file_tool(
+            "write",
+            serde_json::json!({ "path": "big.txt", "content": lines(1000) }),
+        );
+        assert_eq!(diff_counts(&write), (1000, 0));
+
+        let edit = file_tool(
+            "edit",
+            serde_json::json!({
+                "path": "big.txt",
+                "edits": [
+                    { "oldText": lines(300), "newText": lines(2) },
+                    { "oldText": "one", "newText": "one\ntwo" },
+                ],
+            }),
+        );
+        assert_eq!(diff_counts(&edit), (4, 301));
+    }
+
+    #[test]
+    fn all_accepted_edit_input_shapes_contribute_the_same_diff() {
+        let edit = serde_json::json!({"oldText": "old\nline", "newText": "new\nline\nvalue"});
+        let expected = (3, 2);
+        for edits in [
+            serde_json::json!([edit.clone()]),
+            edit.clone(),
+            serde_json::Value::String(edit.to_string()),
+        ] {
+            let row = file_tool(
+                "edit",
+                serde_json::json!({"path": "file.txt", "edits": edits}),
+            );
+            assert_eq!(diff_counts(&row), expected);
+        }
+        let legacy = file_tool(
+            "edit",
+            serde_json::json!({
+                "path": "file.txt",
+                "oldText": "old\nline",
+                "newText": "new\nline\nvalue"
+            }),
+        );
+        assert_eq!(diff_counts(&legacy), expected);
+        for edits in [
+            serde_json::json!([{"oldText": "a", "newText": "A"}]),
+            serde_json::json!({"oldText": "a", "newText": "A"}),
+            serde_json::json!("[{\"oldText\":\"a\",\"newText\":\"A\"}]"),
+        ] {
+            let mixed = file_tool(
+                "edit",
+                serde_json::json!({
+                    "path": "file.txt",
+                    "edits": edits,
+                    "oldText": "b",
+                    "newText": "B"
+                }),
+            );
+            // The legacy pair is a second replacement, never an alternative
+            // that loses the structured `edits` already accepted by the host.
+            assert_eq!(diff_counts(&mixed), (2, 2), "{edits}");
+            assert_eq!(diff_lines_for(&mixed).len(), 5, "{edits}");
+        }
+        let mixed = file_tool(
+            "edit",
+            serde_json::json!({
+                "path": "file.txt",
+                "edits": [{"oldText": "a", "newText": "A"}],
+                "oldText": "b",
+                "newText": "B"
+            }),
+        );
+        assert_eq!(
+            diff_lines_for(&mixed),
+            vec![
+                (' ', "file.txt".into()),
+                ('-', "a".into()),
+                ('+', "A".into()),
+                ('-', "b".into()),
+                ('+', "B".into())
+            ]
+        );
+        for edits in [serde_json::Value::Null, serde_json::json!("not valid JSON")] {
+            let legacy = file_tool(
+                "edit",
+                serde_json::json!({
+                    "path": "file.txt",
+                    "edits": edits,
+                    "oldText": "b",
+                    "newText": "B"
+                }),
+            );
+            assert_eq!(diff_counts(&legacy), (1, 1));
+            assert_eq!(diff_lines_for(&legacy).len(), 3);
+        }
+        for edits in [
+            serde_json::json!({"old_text": "ignored", "new_text": "also ignored"}),
+            serde_json::Value::String(
+                serde_json::json!({"old_text": "ignored", "new_text": "also ignored"}).to_string(),
+            ),
+        ] {
+            let fallback = file_tool(
+                "edit",
+                serde_json::json!({
+                    "path": "file.txt",
+                    "edits": edits,
+                    "oldText": "b",
+                    "newText": "B"
+                }),
+            );
+            // A malformed object is discarded on the top-level fallback.
+            // Its snake_case fields are not accepted host edit entries.
+            assert_eq!(diff_counts(&fallback), (1, 1));
+            assert_eq!(
+                diff_lines_for(&fallback),
+                vec![' ', '-', '+']
+                    .into_iter()
+                    .zip(["file.txt", "b", "B"])
+                    .map(|(sign, text)| (sign, text.into()))
+                    .collect::<Vec<_>>()
+            );
+        }
+        let unrelated = AgentTimelineItem {
+            label: Some(maple_agent::agent::AgentTimelineLabel {
+                kind: "tool".into(),
+                name: Some("mcp.chart.export".into()),
+                detail: None,
+            }),
+            input: Some(serde_json::json!({"path": "file.txt", "content": "not a file edit"})),
+            ..item("mcp", "tool", None)
+        };
+        assert!(diff_lines_for(&unrelated).is_empty());
+        assert_eq!(diff_counts(&unrelated), (0, 0));
     }
 
     #[test]
@@ -6414,6 +7204,7 @@ mod state_tests {
     /// and project headings provide the context for their task rows.
     #[gpui::test]
     fn test_project_grouping_keeps_container_order(cx: &mut TestAppContext) {
+        let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
         use crate::settings::SidebarView;
         use crate::ui::chat::sidebar::{SidebarEntry, SidebarSection};
         cx.executor().allow_parking();
@@ -6478,6 +7269,7 @@ mod state_tests {
     /// each row, with pinned work above and archived work at the tail.
     #[gpui::test]
     fn test_project_and_list_grouping_choose_contextual_labels(cx: &mut TestAppContext) {
+        let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
         use crate::settings::{SidebarGroup, SidebarView};
         use crate::ui::chat::sidebar::{SidebarEntry, SidebarSection};
         cx.executor().allow_parking();
@@ -6523,6 +7315,7 @@ mod state_tests {
     /// the Projects header folds every group, never the pinned ones.
     #[gpui::test]
     fn test_folders_and_the_project_list_fold(cx: &mut TestAppContext) {
+        let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
         use crate::settings::SidebarView;
         use crate::ui::chat::sidebar::{SidebarEntry, SidebarSection};
         cx.executor().allow_parking();
@@ -6575,6 +7368,7 @@ mod state_tests {
     /// through activity changes; Last updated then restores activity order.
     #[gpui::test]
     fn test_manual_task_order_survives_activity_changes(cx: &mut TestAppContext) {
+        let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
         use crate::settings::{SidebarGroup, SidebarSort, SidebarView};
         use crate::ui::chat::sidebar::SidebarSection;
         cx.executor().allow_parking();
@@ -6649,6 +7443,7 @@ mod state_tests {
     /// and later task activity leaves those container positions intact.
     #[gpui::test]
     fn test_projects_keep_initial_root_order_after_activity(cx: &mut TestAppContext) {
+        let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
         cx.executor().allow_parking();
         let screen = screen(cx);
         screen.update(cx, |this, cx| {
@@ -6680,6 +7475,7 @@ mod state_tests {
     /// list is empty.
     #[gpui::test]
     fn test_folded_folders_are_not_an_empty_list(cx: &mut TestAppContext) {
+        let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
         use crate::settings::SidebarView;
         use crate::ui::chat::sidebar::{SidebarEmpty, SidebarEntry};
         cx.executor().allow_parking();
@@ -7227,6 +8023,7 @@ mod state_tests {
     /// its arrows, j and Enter pick a grouping in a submenu.
     #[gpui::test]
     fn test_application_vim_drives_the_view_menu(cx: &mut TestAppContext) {
+        let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
         use crate::settings::SidebarGroup;
         use crate::ui::chat::navigation::{ChatRegion, SidebarTarget};
         let (chat, cx) = chat_window(cx, |this, cx| {
@@ -7285,6 +8082,7 @@ mod state_tests {
     /// closes the submenu chain and preserves the independent preference.
     #[gpui::test]
     fn test_sidebar_menu_selects_grouping_and_task_order(cx: &mut TestAppContext) {
+        let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
         use crate::settings::{SidebarGroup, SidebarSort};
         let (chat, cx) = chat_window(cx, |this, cx| {
             this.sessions = vec![summary("s1", "One")];
@@ -9130,6 +9928,7 @@ mod state_tests {
     /// menu, whichever view owns either of them.
     #[gpui::test]
     fn test_opening_a_menu_closes_the_open_one(cx: &mut TestAppContext) {
+        let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
         use crate::settings::SidebarView;
         let (chat, cx) = chat_window(cx, |this, cx| {
             this.sessions = vec![summary("s1", "One")];
@@ -9574,6 +10373,7 @@ mod state_tests {
     /// forcing status sections; changing it preserves pinned membership.
     #[gpui::test]
     fn test_paired_scoped_sidebar_preserves_selected_grouping(cx: &mut TestAppContext) {
+        let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
         use crate::settings::{SidebarGroup, SidebarView};
         use sidebar::SidebarSection;
         let chat = screen(cx);
@@ -10575,7 +11375,7 @@ mod state_tests {
     }
 
     #[gpui::test]
-    fn test_another_task_finishing_keeps_the_waiting_dots(cx: &mut TestAppContext) {
+    fn test_another_task_finishing_keeps_the_waiting_line(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let screen = screen(cx);
         screen.update(cx, |this, cx| {
@@ -11348,6 +12148,256 @@ mod state_tests {
         }
     }
 
+    fn reply_with_pictures(id: &str, text: &str, pictures: &[(&str, &str)]) -> AgentTimelineItem {
+        let mut reply = item(id, "message", Some(text));
+        reply.input = Some(serde_json::json!({
+            maple_agent::store::MARKDOWN_IMAGES_KEY: pictures.iter().map(|(source, id)| {
+                serde_json::json!({
+                    "source": source,
+                    "id": id,
+                    "name": "picture.png",
+                    "mimeType": "image/png",
+                    "size": 1024,
+                })
+            }).collect::<Vec<_>>()
+        }));
+        reply
+    }
+
+    #[gpui::test]
+    fn reply_pictures_keep_their_shape_at_every_width(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let wide = sized_image(1200, 600);
+        let tall = sized_image(400, 1600);
+        let small = sized_image(64, 32);
+        let (chat, cx) = chat_window(cx, move |this, cx| {
+            this.sidebar_collapsed = true;
+            this.selected_session = Some("s1".into());
+            this.replace_timeline(vec![
+                reply_with_pictures(
+                    "pictures",
+                    "Before\n\n![The wide chart](out/wide.png)\n\n![tall](tall.png)\n\n\
+                     ![small](small.png)\n\n![not copied](missing.png)\n\n\
+                     | ![in a table](out/wide.png) |\n|---|",
+                    &[
+                        ("out/wide.png", "wide"),
+                        ("tall.png", "tall"),
+                        ("small.png", "small"),
+                    ],
+                ),
+                item("no-list", "message", Some("![No list](out/wide.png)")),
+            ]);
+            this.attachment_viewport = 0..this.timeline.len();
+            for (id, picture, size) in [
+                ("wide", wide, (1200, 600)),
+                ("tall", tall, (400, 1600)),
+                ("small", small, (64, 32)),
+            ] {
+                this.insert_picture(
+                    id,
+                    picture,
+                    crate::ui::chat::attachments::PictureShape {
+                        size: Some(size),
+                        animation_pixels: 0,
+                    },
+                    cx,
+                );
+            }
+        });
+        let ratio = |bounds: gpui::Bounds<gpui::Pixels>| {
+            f32::from(bounds.size.width) / f32::from(bounds.size.height)
+        };
+        for width in [1200., 520.] {
+            cx.simulate_resize(gpui::size(px(width), px(900.)));
+            cx.run_until_parked();
+            let row = cx.debug_bounds("timeline-row-pictures").expect("reply row");
+            let picture = cx
+                .debug_bounds("markdown-image-wide")
+                .expect("a listed picture draws");
+            assert!(picture.size.width <= px(720.), "{picture:?}");
+            assert!(picture.right() <= row.right(), "{picture:?} left {row:?}");
+            assert!((ratio(picture) - 2.).abs() < 0.02, "{picture:?}");
+            let tall = cx.debug_bounds("markdown-image-tall").expect("portrait");
+            assert!(tall.size.height <= px(480.5), "{tall:?}");
+            assert!((ratio(tall) - 0.25).abs() < 0.02, "{tall:?}");
+            let small = cx.debug_bounds("markdown-image-small").expect("small");
+            assert!(small.size.width <= px(64.5), "never enlarged: {small:?}");
+        }
+        cx.simulate_resize(gpui::size(px(1200.), px(900.)));
+        cx.run_until_parked();
+        let tall = cx.debug_bounds("markdown-image-tall").expect("portrait");
+        assert!((tall.size.height - px(480.)).abs() < px(0.5), "{tall:?}");
+        // The table's image and a row without a list keep their text.
+        chat.update(cx, |this, _| {
+            assert_eq!(
+                this.timeline
+                    .iter()
+                    .flat_map(crate::ui::chat::transcript::picture_ids)
+                    .count(),
+                3
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn a_streamed_reply_takes_the_picture_list_of_its_saved_row(cx: &mut TestAppContext) {
+        use crate::ui::chat::paging::wants_reply_pictures;
+        use maple_agent::agent::{AgentLiveRowIdentity, AgentPersistedRowIdentity};
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let mut streamed = item("streamed", "message", Some("Done:\n\n![shot](shot.png)"));
+        streamed.live = Some(AgentLiveRowIdentity {
+            run_id: "run".into(),
+            occurrence: 1,
+        });
+        assert!(!wants_reply_pictures(&streamed), "not saved yet");
+        streamed.persisted = Some(AgentPersistedRowIdentity {
+            task_id: "s1".into(),
+            rows_epoch: 1,
+            row_seq: 2,
+            update_seq: 2,
+        });
+        assert!(wants_reply_pictures(&streamed));
+        let mut from_history = streamed.clone();
+        from_history.live = None;
+        assert!(
+            !wants_reply_pictures(&from_history),
+            "pages carry their list"
+        );
+        let mut no_picture = streamed.clone();
+        no_picture.text = Some("Done.".into());
+        assert!(!wants_reply_pictures(&no_picture));
+        let mut from_user = streamed.clone();
+        from_user.role = Some("user".into());
+        assert!(!wants_reply_pictures(&from_user));
+
+        let saved = reply_with_pictures("saved", "", &[("shot.png", "shot")])
+            .input
+            .unwrap();
+        let (chat, cx) = chat_window(cx, move |this, cx| {
+            this.sidebar_collapsed = true;
+            this.replace_timeline(vec![streamed]);
+            this.attachment_viewport = 0..1;
+            this.insert_picture(
+                "shot",
+                sized_image(800, 400),
+                crate::ui::chat::attachments::PictureShape {
+                    size: Some((800, 400)),
+                    animation_pixels: 0,
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("markdown-image-shot").is_none(),
+            "without its list the reply shows the text"
+        );
+        chat.update(cx, |this, cx| {
+            // Rows are keyed by their view identity, not the item id.
+            let key = this.timeline[0].id.clone();
+            // Another task's row never takes the list.
+            this.apply_reply_pictures(&key, "s2", saved.clone(), cx);
+            assert!(this.timeline[0].input.is_none());
+            this.apply_reply_pictures(&key, "s1", saved, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("markdown-image-shot").is_some());
+    }
+
+    #[gpui::test]
+    fn dropped_pictures_are_released_on_the_next_render(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (chat, cx) = chat_window(cx, |this, cx| {
+            this.sidebar_collapsed = true;
+            this.replace_timeline(vec![reply_with_pictures(
+                "pictures",
+                "![a](a.png)",
+                &[("a.png", "a")],
+            )]);
+            this.attachment_viewport = 0..1;
+            this.insert_attachment_image("a", sized_image(40, 20), cx);
+        });
+        cx.run_until_parked();
+        chat.update(cx, |this, cx| {
+            // A newer copy replaces the cached one; the old one is released.
+            this.insert_attachment_image("a", sized_image(40, 20), cx);
+            assert_eq!(this.released_pictures.len(), 1);
+            this.release_all_pictures();
+            assert_eq!(this.released_pictures.len(), 2);
+            assert!(this.attachment_images.is_empty());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        chat.update(cx, |this, _| assert!(this.released_pictures.is_empty()));
+    }
+
+    #[gpui::test]
+    fn a_picture_in_the_preview_is_released_once_the_preview_closes(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (chat, cx) = chat_window(cx, |this, cx| {
+            this.sidebar_collapsed = true;
+            this.replace_timeline(vec![reply_with_pictures(
+                "pictures",
+                "![a](a.png)",
+                &[("a.png", "a")],
+            )]);
+            this.attachment_viewport = 0..1;
+            this.insert_attachment_image("a", sized_image(40, 20), cx);
+        });
+        cx.run_until_parked();
+        chat.update(cx, |this, cx| {
+            let shown = this.attachment_images["a"].clone();
+            assert!(
+                this.drawn_pictures
+                    .borrow()
+                    .contains(&(Arc::as_ptr(&shown) as usize)),
+                "the reply drew it"
+            );
+            this.open_lightbox(shown, cx);
+            this.release_all_pictures();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        chat.update(cx, |this, cx| {
+            assert_eq!(this.released_pictures.len(), 1, "kept while shown");
+            this.close_lightbox(cx);
+        });
+        cx.run_until_parked();
+        chat.update(cx, |this, _| {
+            assert!(this.released_pictures.is_empty());
+            assert!(this.drawn_pictures.borrow().is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn a_file_link_acts_only_for_the_task_on_screen_and_one_at_a_time(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |this, _| {
+            this.selected_session = Some("s1".into());
+        });
+        chat.update(cx, |this, cx| {
+            let generation = this.pages.generation;
+            this.notice = None;
+            // A click bound to another task, or to an older page of this
+            // one, does nothing.
+            this.open_task_link("s2", generation, "out/report.pdf".into(), cx);
+            this.open_task_link(
+                "s1",
+                generation.wrapping_add(1),
+                "out/report.pdf".into(),
+                cx,
+            );
+            assert!(!this.file_link_pending);
+            assert!(this.notice.is_none());
+            // A second file waits for the first.
+            this.file_link_pending = true;
+            this.open_task_link("s1", generation, "out/report.pdf".into(), cx);
+            assert_eq!(
+                this.notice,
+                Some(crate::ui::i18n::UiText::key("chat-file-busy"))
+            );
+        });
+    }
+
     #[gpui::test]
     fn message_thumbnail_opens_a_fitted_image_and_dismisses_without_clicking_through(
         cx: &mut TestAppContext,
@@ -11538,14 +12588,23 @@ mod state_tests {
         assert_eq!(sent_picture.left(), sending_picture.left());
         assert!(cx.debug_bounds("message-bubble-second").is_none());
 
-        // The stored picture replaces the stand-in when it loads.
+        // The stored picture replaces the stand-in when it loads, and the
+        // stand-in goes to the release queue. (This draft's pictures are
+        // one picture, which "shot" still draws.)
         let stored = sized_image(1600, 900);
         chat.update(cx, |this, cx| {
-            assert!(this.attachment_previews.contains_key("only"));
+            let stand_in = this.attachment_previews["only"].clone();
             this.insert_attachment_image("only", stored.clone(), cx);
             assert!(!this.attachment_previews.contains_key("only"));
             assert!(Arc::ptr_eq(&this.attachment_images["only"], &stored));
+            assert!(
+                this.released_pictures
+                    .iter()
+                    .any(|picture| Arc::ptr_eq(picture, &stand_in))
+            );
         });
+        cx.run_until_parked();
+        chat.update(cx, |this, _| assert!(this.released_pictures.is_empty()));
     }
 
     /// With motion on, the frame on which the row takes over draws its
@@ -12144,6 +13203,11 @@ mod state_tests {
         cx.update(|_window, app| chat.read(app).list_state.is_following_tail())
     }
 
+    fn redraw_chat(chat: &Entity<ChatScreen>, cx: &mut gpui::VisualTestContext) {
+        chat.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+    }
+
     /// In the 1200 px test window the transcript and the composer share
     /// the middle 900 px column. A wheel that nothing under the pointer
     /// takes scrolls the transcript exactly as far as a wheel over the
@@ -12246,6 +13310,88 @@ mod state_tests {
             0,
             "the thumb dragged to the top reaches the first row"
         );
+    }
+
+    /// Reaching the top during a scrollbar drag waits for mouse-up, then
+    /// loads older history without leaving a button above the transcript.
+    #[gpui::test]
+    fn test_scrollbar_drag_defers_older_history_until_release(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            let rows = long_timeline()
+                .into_iter()
+                .enumerate()
+                .map(|(seq, mut item)| {
+                    item.persisted = Some(maple_agent::agent::AgentPersistedRowIdentity {
+                        task_id: "s1".to_string(),
+                        rows_epoch: 1,
+                        row_seq: seq as i64 + 100,
+                        update_seq: 0,
+                    });
+                    item
+                })
+                .collect();
+            chat.replace_timeline(rows);
+            chat.pages.before = true;
+        });
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| {
+            assert!(!chat.pages.loading && chat.pages.top_load.is_none());
+            assert!(chat.notice.is_none());
+        });
+        assert!(cx.debug_bounds("history-older").is_none());
+
+        // A scrollbar drag moves the list without a wheel event.
+        chat.update(cx, |chat, _| {
+            chat.list_state.scrollbar_drag_started();
+            chat.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+        });
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| {
+            assert!(!chat.pages.loading && chat.pages.top_load.is_none());
+            assert!(chat.notice.is_none());
+        });
+
+        // The scrollbar's mouse-up releases the drag and notifies the view.
+        chat.update(cx, |chat, _| chat.list_state.scrollbar_drag_ended());
+        redraw_chat(&chat, cx);
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| {
+            // Still in flight, or already refused by the test backend.
+            assert!(
+                chat.pages.loading || chat.notice.is_some(),
+                "releasing the drag asks for the older page"
+            );
+        });
+    }
+
+    /// A short loaded page is already at the top and cannot scroll to ask.
+    #[gpui::test]
+    fn test_unscrollable_transcript_loads_older_history(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            let mut row = item("m0", "message", Some("Latest loaded message"));
+            row.persisted = Some(maple_agent::agent::AgentPersistedRowIdentity {
+                task_id: "s1".to_string(),
+                rows_epoch: 1,
+                row_seq: 100,
+                update_seq: 0,
+            });
+            chat.replace_timeline(vec![row]);
+            chat.pages.before = true;
+        });
+        redraw_chat(&chat, cx);
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| {
+            assert!(
+                chat.pages.loading || chat.notice.is_some(),
+                "an unscrollable page asks for older history"
+            );
+        });
+        assert!(cx.debug_bounds("history-older").is_none());
     }
 
     /// At the bottom the list's scroll top names no row. A wheel beside
@@ -12740,6 +13886,265 @@ mod state_tests {
             );
             assert!(chat.notice.is_none());
         });
+    }
+
+    /// Each activity chunk is a keyboard row; assistant messages between
+    /// chunks remain readable regardless of either disclosure's state.
+    #[gpui::test]
+    fn test_application_vim_opens_chunks_independently_from_their_lines(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (chat, cx) = chat_window(cx, |chat, cx| {
+            chat.set_application_vim_enabled(false, cx);
+            chat.tool_details = false;
+            chat.replace_timeline(vec![
+                user_item("u1", "question"),
+                AgentTimelineItem {
+                    input: Some(serde_json::json!({"command": "ls"})),
+                    ..item("call", "tool", None)
+                },
+                item("thought", "thinking", Some("reasoning")),
+                item("a1", "message", Some("Interim answer")),
+                item("later", "tool", None),
+                item("later-thought", "thinking", Some("more reasoning")),
+                item("a2", "message", Some("Final answer")),
+            ]);
+            chat.set_application_vim_enabled(true, cx);
+        });
+        let rows = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_window, app| chat.read(app).navigable_timeline_ids())
+        };
+        let selected = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_window, app| chat.read(app).selected_transcript_id().map(str::to_owned))
+        };
+        let messages_shown = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            for id in ["timeline-row-a1", "timeline-row-a2"] {
+                assert!(cx.debug_bounds(id).is_some(), "{id} stays visible");
+            }
+        };
+
+        assert_eq!(rows(cx), ["u1", "call", "a1", "later", "a2"]);
+        assert!(cx.debug_bounds("tool-card").is_none());
+        messages_shown(cx);
+        cx.simulate_keystrokes("g g j l");
+        assert_eq!(rows(cx), ["u1", "call", "thought", "a1", "later", "a2"]);
+        cx.simulate_keystrokes("l");
+        cx.run_until_parked();
+        let detail_height = cx.debug_bounds("tool-card").unwrap().size.height;
+        chat.update(cx, |chat, _| {
+            assert!(chat.toggled_tools.contains("call"));
+            assert!(!chat.chunk_open(4));
+        });
+        cx.simulate_keystrokes("j");
+        assert_eq!(selected(cx).as_deref(), Some("thought"));
+
+        // A pointer fold moves a hidden selection to its own chunk header,
+        // and does not clear the individual tool's disclosure choice.
+        press(cx, "activity-chunk-call");
+        assert_eq!(selected(cx).as_deref(), Some("call"));
+        assert_eq!(rows(cx), ["u1", "call", "a1", "later", "a2"]);
+        assert!(cx.debug_bounds("tool-card").is_none());
+        messages_shown(cx);
+        press(cx, "activity-chunk-later");
+        assert_eq!(
+            rows(cx),
+            ["u1", "call", "a1", "later", "later-thought", "a2"]
+        );
+        chat.update(cx, |chat, _| {
+            assert!(!chat.chunk_open(1));
+            assert!(chat.chunk_open(4));
+            assert!(chat.toggled_tools.contains("call"));
+            assert!(!chat.toggled_tools.contains("later"));
+        });
+        messages_shown(cx);
+
+        cx.simulate_keystrokes("g g 3 j h");
+        assert_eq!(selected(cx).as_deref(), Some("later"));
+        assert_eq!(rows(cx), ["u1", "call", "a1", "later", "a2"]);
+        press(cx, "activity-chunk-call");
+        chat.update(cx, |chat, _| {
+            assert!(chat.chunk_open(1));
+            assert!(!chat.chunk_open(4));
+            assert!(chat.toggled_tools.contains("call"));
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("tool-card").unwrap().size.height,
+            detail_height,
+            "reopening the chunk restores the tool's visible details"
+        );
+        messages_shown(cx);
+    }
+
+    #[gpui::test]
+    fn folded_chunks_keep_live_rows_and_outcomes_under_one_turn_clock(cx: &mut TestAppContext) {
+        use std::time::{Duration, Instant};
+
+        use crate::ui::motion;
+        use maple_agent::agent::{AgentRunEvent, AgentRunTerminal};
+
+        struct ResetClock;
+        impl Drop for ResetClock {
+            fn drop(&mut self) {
+                motion::set_test_now(None);
+            }
+        }
+        let _reset_clock = ResetClock;
+        let began = Instant::now();
+        motion::set_test_now(Some(began));
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (chat, cx) = chat_window(cx, |chat, _| {
+            chat.tool_details = false;
+            chat.summaries_enabled = false;
+            chat.replace_timeline(vec![user_item("u1", "Run the checks")]);
+        });
+        let event = |event| AgentServiceEvent::Run {
+            session_id: "s1".into(),
+            run_id: "run-1".into(),
+            event,
+        };
+        chat.update(cx, |chat, cx| {
+            chat.handle_service_event(event(AgentRunEvent::Started), cx);
+            chat.handle_service_event(
+                event(AgentRunEvent::TimelineItem(item("call", "tool", None))),
+                cx,
+            );
+        });
+        motion::set_test_now(Some(began + Duration::from_secs(5)));
+        chat.update(cx, |chat, cx| {
+            chat.handle_service_event(
+                event(AgentRunEvent::TimelineItem(item(
+                    "a1",
+                    "message",
+                    Some("The first check is done; checking the rest."),
+                ))),
+                cx,
+            );
+            chat.handle_service_event(
+                event(AgentRunEvent::TimelineItem(AgentTimelineItem {
+                    status: Some("running".into()),
+                    ..item("later", "tool", None)
+                })),
+                cx,
+            );
+            assert!(!chat.chunk_open(1));
+            assert!(!chat.chunk_open(3));
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("activity-status-later").is_some());
+        assert!(cx.debug_bounds("timeline-row-a1").is_some());
+        assert!(cx.debug_bounds("tool-card").is_none());
+
+        motion::set_test_now(Some(began + Duration::from_secs(8)));
+        chat.update(cx, |chat, cx| {
+            chat.handle_service_event(
+                event(AgentRunEvent::TimelineItem(item(
+                    "live-thought",
+                    "thinking",
+                    Some("Another row arrives while this chunk is folded."),
+                ))),
+                cx,
+            );
+            assert_eq!(chat.turns.tail(), Some(1));
+            assert!(!chat.chunk_open(3));
+            assert_eq!(chat.navigable_timeline_ids(), ["u1", "call", "a1", "later"]);
+            assert!(
+                chat.turn_worked.is_empty(),
+                "a new chunk does not end the turn"
+            );
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("thinking-title").is_none());
+        assert!(cx.debug_bounds("timeline-row-a1").is_some());
+
+        motion::set_test_now(Some(began + Duration::from_secs(13)));
+        chat.update(cx, |chat, cx| {
+            for (id, status) in [("call", "failed"), ("later", "cancelled")] {
+                chat.handle_service_event(
+                    event(AgentRunEvent::TimelineItem(AgentTimelineItem {
+                        status: Some(status.into()),
+                        ..item(id, "tool", None)
+                    })),
+                    cx,
+                );
+            }
+            chat.handle_service_event(
+                event(AgentRunEvent::TimelineItem(item(
+                    "failure",
+                    "error",
+                    Some("One check failed."),
+                ))),
+                cx,
+            );
+            chat.handle_service_event(
+                event(AgentRunEvent::Finished(AgentRunTerminal::Cancelled)),
+                cx,
+            );
+            assert_eq!(chat.turn_worked.len(), 1);
+            assert_eq!(chat.turn_worked.get("call"), Some(&Duration::from_secs(13)));
+            assert!(!chat.chunk_open(1));
+            assert!(!chat.chunk_open(3));
+            assert_eq!(
+                chat.turns.chunk(1).unwrap().state(false),
+                Some(crate::ui::chat::step::StepState::Failed)
+            );
+            assert_eq!(
+                chat.turns.chunk(3).unwrap().state(false),
+                Some(crate::ui::chat::step::StepState::Stopped)
+            );
+            assert_eq!(
+                chat.navigable_timeline_ids(),
+                ["u1", "call", "a1", "later", "failure"]
+            );
+        });
+        cx.run_until_parked();
+        for selector in [
+            "activity-status-call",
+            "activity-status-later",
+            "timeline-row-a1",
+            "timeline-row-failure",
+        ] {
+            assert!(
+                cx.debug_bounds(selector).is_some(),
+                "{selector} remains visible"
+            );
+        }
+        assert!(cx.debug_bounds("tool-card").is_none());
+        assert!(cx.debug_bounds("thinking-title").is_none());
+    }
+
+    #[test]
+    fn chunk_disclosure_motion_is_independent_and_settles_with_reduced_motion() {
+        use std::time::Instant;
+
+        use crate::ui::chat::transcript::RowMotion;
+        use crate::ui::motion;
+
+        let began = Instant::now();
+        let midway = began + motion::REVEAL.duration / 2;
+        let mut rows = RowMotion::default();
+        rows.disclose("tool", true, began);
+        rows.disclose_chunk("first", true, began);
+        let progress = rows.chunk_disclosure("first", midway, false);
+        assert!(progress > 0. && progress < 1.);
+        assert_eq!(rows.chunk_disclosure("second", midway, false), 1.);
+        rows.disclose_chunk("second", true, midway);
+        assert_eq!(rows.chunk_disclosure("second", midway, false), 0.);
+        assert_eq!(rows.chunk_disclosure("first", midway, false), progress);
+        assert_eq!(rows.disclosure("tool", midway, false), progress);
+
+        rows.rekey("first", "persisted-first");
+        assert_eq!(
+            rows.chunk_disclosure("persisted-first", midway, false),
+            progress
+        );
+        rows.disclose_chunk("second", false, midway);
+        assert_eq!(rows.chunk_disclosure("second", midway, false), 1.);
+        assert_eq!(rows.disclosure("tool", midway, false), progress);
+        assert_eq!(rows.chunk_disclosure("persisted-first", midway, true), 1.);
+        assert!(!rows.settle(midway, true));
+        assert_eq!(rows.chunk_disclosure("persisted-first", midway, false), 1.);
+        assert_eq!(rows.disclosure("tool", midway, false), 1.);
     }
 
     #[gpui::test]
@@ -13513,6 +14918,8 @@ mod state_tests {
                 .insert("tool-1".to_string(), SharedString::from(summary));
             chat.tool_summaries
                 .insert("think-1".to_string(), SharedString::from(summary));
+            // The rows under test are the turn's steps: show them.
+            chat.toggle_chunk("tool-1", cx);
             chat
         });
 
@@ -13540,6 +14947,100 @@ mod state_tests {
             thinking_title.size.width > card.size.width * 0.75,
             "a thinking summary too long for its row must claim the row's \
              width before truncating (title {thinking_title:?}, card {card:?})"
+        );
+    }
+
+    /// A step says what it acted on beside its title, an edit also what it
+    /// changed, and the steps' nodes sit under the mark on the turn's line.
+    #[gpui::test]
+    fn test_a_step_shows_what_it_acted_on_and_what_it_changed(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        struct ChatHost {
+            chat: Entity<ChatScreen>,
+        }
+        impl Render for ChatHost {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .w(px(1200.))
+                    .h(px(800.))
+                    .flex()
+                    .flex_col()
+                    .child(self.chat.clone())
+            }
+        }
+
+        let call = |id: &str, name: &str, acts_on: &str| AgentTimelineItem {
+            label: Some(maple_agent::agent::AgentTimelineLabel {
+                kind: "tool".to_string(),
+                name: Some(name.to_string()),
+                detail: Some(acts_on.to_string()),
+            }),
+            status: Some("completed".to_string()),
+            ..item(id, "tool", None)
+        };
+        let chat = cx.new(|cx| {
+            let _guard = SETTINGS_LOCK.lock();
+            let backend = std::sync::Arc::new(
+                crate::backend::AgentBackend::for_test(
+                    "http://127.0.0.1:9".to_string(),
+                    String::new(),
+                )
+                .expect("backend"),
+            );
+            crate::desktop::register_key_bindings(cx);
+            let mut chat = ChatScreen::new_without_start(backend, "user".to_string(), cx);
+            chat.selected_session = Some("s1".to_string());
+            chat.booting = false;
+            chat.replace_timeline(vec![
+                user_item("u1", "Cap the wait"),
+                call("run", "bash", "cargo test -p net retry"),
+                AgentTimelineItem {
+                    input: Some(serde_json::json!({
+                        "path": "src/net/retry.rs",
+                        "edits": [{
+                            "oldText": "loop {",
+                            "newText": "let deadline = now + MAX;\nloop {",
+                        }],
+                    })),
+                    ..call("edit", "edit", "src/net/retry.rs")
+                },
+            ]);
+            chat.toggle_chunk("run", cx);
+            chat
+        });
+
+        let (_host, cx) = cx.add_window_view(|_window, _cx| ChatHost { chat: chat.clone() });
+        cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+
+        // The edit is the last step drawn, so these are its parts.
+        let title = cx.debug_bounds("tool-title").expect("the step's title");
+        let chip = cx
+            .debug_bounds("step-chip")
+            .expect("the path the edit acts on");
+        let changed = cx
+            .debug_bounds("step-changed")
+            .expect("the lines the edit changed");
+        assert!(
+            title.right() <= chip.left() && chip.right() <= changed.left(),
+            "the title, what it acts on and what it changed read in that order: \
+             {title:?}, {chip:?}, {changed:?}"
+        );
+        assert!(
+            (chip.center().y - title.center().y).abs() <= px(1.)
+                && (changed.center().y - title.center().y).abs() <= px(1.),
+            "on one line: {title:?}, {chip:?}, {changed:?}"
+        );
+        let node = cx.debug_bounds("step-node").expect("the step's node");
+        let mark = cx
+            .debug_bounds("turn-mark")
+            .expect("the mark on the turn's line");
+        assert!(
+            (node.center().x - mark.center().x).abs() <= px(1.),
+            "the nodes sit under the mark: {node:?}, {mark:?}"
         );
     }
 
@@ -13642,16 +15143,27 @@ mod state_tests {
         // A window that does not hold the tail cannot tell what came last:
         // live rows past its budget, or a page back into history.
         chat.update(cx, |chat, cx| {
-            chat.pages.live_has_more = true;
+            chat.pages.snapshot_partial = true;
             cx.notify();
         });
         assert!(!offered(cx));
         chat.update(cx, |chat, cx| {
-            chat.pages.live_has_more = false;
+            chat.pages.snapshot_partial = false;
             chat.pages.after = true;
             cx.notify();
         });
         assert!(!offered(cx));
+        chat.update(cx, |chat, cx| {
+            chat.pages.after = false;
+            chat.pages.note_missed_live(100);
+            cx.notify();
+        });
+        assert!(!offered(cx));
+        chat.update(cx, |chat, cx| {
+            chat.pages.reset_live_recovery();
+            cx.notify();
+        });
+        assert!(offered(cx));
     }
 
     #[gpui::test]
@@ -13763,7 +15275,7 @@ mod state_tests {
     }
 
     #[gpui::test]
-    fn update_badge_marks_settings_and_its_menu_row_routes_by_state(cx: &mut TestAppContext) {
+    fn update_controls_route_by_state_without_opening_settings(cx: &mut TestAppContext) {
         use std::cell::RefCell;
         use std::rc::Rc;
         let (chat, cx) = chat_window(cx, |_, _| {});
@@ -13803,39 +15315,135 @@ mod state_tests {
             cx.run_until_parked();
         };
 
-        assert!(cx.debug_bounds("settings-update-badge").is_none());
+        assert!(cx.debug_bounds("settings-update").is_none());
         press(cx, "open-settings");
         assert!(cx.debug_bounds("settings-menu-update").is_none());
         press(cx, "open-settings");
 
         set(cx, crate::update::State::Ready, true);
-        let badge = cx.debug_bounds("settings-update-badge").expect("badge");
+        let badge = cx.debug_bounds("settings-update").expect("update button");
         let settings = cx.debug_bounds("open-settings").expect("settings button");
-        assert!(
-            badge.left() > settings.left() + px(40.) && badge.right() < settings.center().x,
-            "the badge follows the Settings label: {badge:?}, {settings:?}"
-        );
-        assert!(badge.top() >= settings.top() && badge.bottom() <= settings.bottom());
-        press(cx, "open-settings");
-        assert!(
-            cx.debug_bounds("settings-menu-update").unwrap().top()
-                < cx.debug_bounds("settings-menu-account").unwrap().top()
-        );
-        press(cx, "settings-menu-update");
+        // Separate hit targets prevent a restart click from toggling Settings.
+        assert!(badge.left() >= settings.right());
+        assert_eq!(badge.center().y, settings.center().y);
+        press(cx, "settings-update");
         assert!(cx.debug_bounds("settings-menu").is_none());
         assert_eq!(*actions.borrow(), [crate::update::UpdateAction::Restart]);
 
-        set(cx, crate::update::State::Error, true);
+        press(cx, "settings-pointer-extension");
+        assert!(
+            cx.debug_bounds("settings-menu-update").unwrap().bottom()
+                < cx.debug_bounds("settings-menu-usage").unwrap().top()
+        );
+        press(cx, "settings-pointer-extension");
+        assert!(cx.debug_bounds("settings-menu").is_none());
+        assert_eq!(actions.borrow().len(), 1);
         press(cx, "open-settings");
         press(cx, "settings-menu-update");
-        assert_eq!(*sections.borrow(), [Section::About]);
-        assert_eq!(actions.borrow().len(), 1);
+        assert!(cx.debug_bounds("settings-menu").is_none());
+        assert_eq!(*actions.borrow(), [crate::update::UpdateAction::Restart; 2]);
 
-        // "Later" in About hides both until the next release.
+        // The direct action still works while the menu is already open.
+        press(cx, "open-settings");
+        press(cx, "settings-update");
+        assert!(cx.debug_bounds("settings-menu").is_none());
+        assert_eq!(*actions.borrow(), [crate::update::UpdateAction::Restart; 3]);
+
+        for state in [
+            crate::update::State::Available,
+            crate::update::State::RestartRequired,
+        ] {
+            set(cx, state, true);
+            press(cx, "settings-update");
+            assert!(cx.debug_bounds("settings-menu").is_none());
+            press(cx, "open-settings");
+            press(cx, "settings-menu-update");
+        }
+        assert_eq!(*sections.borrow(), [Section::About; 4]);
+        assert_eq!(actions.borrow().len(), 3);
+
+        // A failure has no one-click fix: its mark opens the menu, where
+        // Retry checks again and leaves the menu open, and the header row
+        // still leads to About.
+        set(cx, crate::update::State::Error, true);
+        press(cx, "settings-update");
+        assert!(cx.debug_bounds("settings-menu").is_some());
+        assert_eq!(sections.borrow().len(), 4);
+        press(cx, "settings-menu-update-retry");
+        assert_eq!(
+            actions.borrow().last(),
+            Some(&crate::update::UpdateAction::Check)
+        );
+        assert!(cx.debug_bounds("settings-menu").is_some());
+        // While that check runs the header stays, without Retry.
+        set(cx, crate::update::State::Checking, false);
+        assert!(cx.debug_bounds("settings-menu-update").is_some());
+        assert!(cx.debug_bounds("settings-menu-update-retry").is_none());
+        set(cx, crate::update::State::Error, true);
+        press(cx, "settings-menu-update");
+        assert!(cx.debug_bounds("settings-menu").is_none());
+        assert_eq!(*sections.borrow(), [Section::About; 5]);
+        assert_eq!(actions.borrow().len(), 4);
+
+        // "Later" in About hides both entry points until the next release.
         set(cx, crate::update::State::Ready, false);
-        assert!(cx.debug_bounds("settings-update-badge").is_none());
+        assert!(cx.debug_bounds("settings-update").is_none());
         press(cx, "open-settings");
         assert!(cx.debug_bounds("settings-menu-update").is_none());
+        cx.simulate_keystrokes("escape");
+        set(cx, crate::update::State::Ready, true);
+
+        let composer = cx.update(|_, app| chat.read(app).composer.clone().unwrap());
+        let composer_focus = cx.update(|_, app| composer.read(app).focus_handle(app));
+        cx.update(|_, app| app.set_reduce_motion(true));
+        for collapsed in [false, true] {
+            chat.update(cx, |chat, cx| chat.set_sidebar_collapsed(collapsed, cx));
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            if collapsed {
+                let badge = cx.debug_bounds("settings-update").expect("rail update");
+                let settings = cx.debug_bounds("open-settings").expect("rail settings");
+                assert!(badge.bottom() <= settings.top());
+                assert_eq!(badge.center().x, settings.center().x);
+            }
+            for key in ["enter", "space"] {
+                composer.update(cx, |input, cx| input.set_text("Unsent draft", cx));
+                cx.update(|window, app| window.focus(&composer_focus, app));
+                let update_tab_index = if collapsed { 6 } else { 7 };
+                for _ in 0..12 {
+                    cx.simulate_keystrokes("tab");
+                    if cx.update(|window, app| {
+                        window
+                            .focused(app)
+                            .is_some_and(|focus| focus.tab_index == update_tab_index)
+                    }) {
+                        break;
+                    }
+                }
+                assert_eq!(
+                    cx.update(|window, app| window.focused(app).unwrap().tab_index),
+                    update_tab_index
+                );
+                let before = actions.borrow().len();
+                cx.simulate_keystrokes(key);
+                cx.update(|window, app| {
+                    window.dispatch_event(
+                        gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
+                            keystroke: gpui::Keystroke::parse(key).unwrap(),
+                        }),
+                        app,
+                    );
+                });
+                cx.run_until_parked();
+                assert_eq!(actions.borrow().len(), before + 1);
+                assert_eq!(
+                    actions.borrow().last(),
+                    Some(&crate::update::UpdateAction::Restart)
+                );
+                assert!(cx.debug_bounds("settings-menu").is_none());
+                assert_eq!(composer.update(cx, |input, _| input.text()), "Unsent draft");
+            }
+        }
     }
 
     #[gpui::test]

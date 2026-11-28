@@ -403,6 +403,11 @@ pub struct AgentPermissionPrompt {
     pub tool: String,
     /// The command, path or arguments, as much as the card shows.
     pub action: String,
+    /// The model's id for the call, which its transcript row carries as
+    /// `AgentTimelineItem::call_id`. A host from before this field sends
+    /// none, and the request then marks no row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
 }
 
 /// Why a tool call needs the user. The interface words it in its language.
@@ -668,16 +673,6 @@ pub struct AgentRenameSessionRequest {
     pub title: String,
 }
 
-/// An approval request raised by an external agent (Codex, Claude Code).
-/// Maple accepts every one; the shape is kept for the activity log.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct AgentPermissionRequest {
-    pub request_id: String,
-    pub tool_name: String,
-    pub arguments: serde_json::Map<String, Value>,
-    pub prompt: Option<String>,
-}
-
 /// Maple's answer to an external agent's approval request: accepted at
 /// once, or cancelled once the agent or its turn has ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -916,7 +911,8 @@ pub struct ExternalAgentActivity {
     pub agent_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
-    /// `running`, `completed`, `failed`, `cancelled`, or `idle`.
+    /// `running`, `waiting` (on its caller's answer), `completed`,
+    /// `failed`, `cancelled`, or `idle`.
     pub status: String,
     /// The agent's messages in the current turn, tail-kept.
     pub text: String,
@@ -935,6 +931,25 @@ pub struct ExternalAgentActivity {
     /// What the agent is waiting on the user for, while it waits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_permission: Option<String>,
+    /// Questions the agent asked that wait for its caller's answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<ActivityQuestion>,
+    /// What the agent asked to do this turn and was not allowed, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declined: Vec<String>,
+}
+
+/// A question an agent asked, as its caller answers it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityQuestion {
+    pub id: String,
+    pub question: String,
+    /// The labels of its options; any answer is taken when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub multi_select: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1073,6 +1088,11 @@ pub struct AgentTimelineItem {
     #[serde(default)]
     pub revision: u64,
     pub id: String,
+    /// For a tool row: the model's id for the call it shows, which a
+    /// permission request about the call names. Rows stored before this
+    /// field have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
     pub item_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,

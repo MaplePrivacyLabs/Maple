@@ -156,33 +156,27 @@ dependencies = [
 
 [[package]]
 name = "agent-client-protocol"
-version = "2.2.0"
+version = "5.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13f780597b2c88ab83d02509bcc3e86366751f86fa12114005e35c55ed691763"
+checksum = "5480352b071301dfa2ba98d36d02132ad95c336116b469548feca2f45eaf0b3d"
 dependencies = [
  "agent-client-protocol-derive",
  "agent-client-protocol-schema",
- "async-io",
- "async-process",
- "blocking",
+ "anyhow",
  "futures",
  "futures-concurrency",
  "rustc-hash 2.1.3",
- "rustix",
- "schemars 1.2.2",
  "serde",
  "serde_json",
- "shell-words",
  "tracing",
  "uuid",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "agent-client-protocol-derive"
-version = "2.2.0"
+version = "5.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4893bfb11e0e193aa5a64611a126ee87567acb1879556519c902722899229de"
+checksum = "a2ff29b1cc0de7ea56df8971f559741872119ddf8d2245bce264a9fb2f577aaf"
 dependencies = [
  "quote",
  "syn 3.0.4",
@@ -190,18 +184,16 @@ dependencies = [
 
 [[package]]
 name = "agent-client-protocol-schema"
-version = "1.9.1"
+version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d595a79e1665d02c91c7dd1bedd118501e75cc0a3d5b1651b5150ec4c5c1e0d"
+checksum = "5d27fec60e79b5682eae06f9c94e028eb7043dfc972a4a38e7008701b4408d21"
 dependencies = [
  "anyhow",
  "derive_more",
- "schemars 1.2.2",
  "serde",
  "serde_json",
  "serde_with",
  "strum",
- "tracing",
 ]
 
 [[package]]
@@ -3421,9 +3413,9 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -5718,7 +5710,7 @@ dependencies = [
 
 [[package]]
 name = "maple-agent"
-version = "0.0.25"
+version = "0.0.27"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -5773,7 +5765,7 @@ dependencies = [
 
 [[package]]
 name = "maple-agent-app"
-version = "0.0.25"
+version = "0.0.27"
 dependencies = [
  "ashpd",
  "axum",
@@ -5842,7 +5834,7 @@ dependencies = [
 
 [[package]]
 name = "maple-agent-updater"
-version = "0.0.25"
+version = "0.0.27"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5872,7 +5864,7 @@ dependencies = [
 
 [[package]]
 name = "maple-billing"
-version = "0.0.25"
+version = "0.0.27"
 dependencies = [
  "reqwest 0.13.4",
  "serde",
@@ -5882,7 +5874,7 @@ dependencies = [
 
 [[package]]
 name = "maple-code-mode"
-version = "0.0.25"
+version = "0.0.27"
 dependencies = [
  "flate2",
  "libc",
@@ -5900,7 +5892,7 @@ dependencies = [
 
 [[package]]
 name = "maple-proxy"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -5921,7 +5913,7 @@ dependencies = [
 
 [[package]]
 name = "maple-sdk"
-version = "4.2.0"
+version = "5.0.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -7690,7 +7682,7 @@ dependencies = [
 
 [[package]]
 name = "pi-agent-core"
-version = "0.0.25"
+version = "0.0.27"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -7703,7 +7695,7 @@ dependencies = [
 
 [[package]]
 name = "pi-ai"
-version = "0.0.25"
+version = "0.0.27"
 dependencies = [
  "async-trait",
  "bytes",
@@ -7720,7 +7712,7 @@ dependencies = [
 
 [[package]]
 name = "pi-coding-agent"
-version = "0.0.25"
+version = "0.0.27"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -9736,12 +9728,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "shell-words"
-version = "1.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc6fe69c597f9c37bfeeeeeb33da3530379845f10be461a66d16d03eca2ded77"
-
-[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10073,7 +10059,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "store-bench"
-version = "0.0.25"
+version = "0.0.27"
 dependencies = [
  "anyhow",
  "maple-agent",
@@ -11262,9 +11248,9 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",

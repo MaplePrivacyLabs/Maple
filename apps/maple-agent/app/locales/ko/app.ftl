@@ -31,6 +31,8 @@ settings-reduce-motion = 동작 줄이기
 settings-reduce-motion-description = 스피너와 깜박이는 점을 멈추고 표시 애니메이션을 생략해요.
 settings-tool-summaries = 도구 호출 요약
 settings-tool-summaries-description = 출력이 긴 완료된 도구 호출은 카드에 한 줄 요약이 표시돼요.
+settings-steer-active-run-messages = 실행 중인 턴에 메시지 바로 전달
+settings-steer-active-run-messages-description = 작업이 진행 중일 때 새 메시지를 다음 턴 대기열에 넣지 않고 현재 턴에 바로 전달해요.
 settings-composer-vim = 메시지 입력창에서 Vim 모드 사용
 settings-composer-vim-description = 기본 채팅 메시지 입력창에서 Normal, Insert, Visual 편집 모드를 사용해요. 다른 텍스트 필드는 바뀌지 않아요.
 settings-application-vim = 앱 전체에서 Vim 탐색 사용
@@ -283,8 +285,8 @@ settings-advanced-remove-password = 비밀번호 제거…
 settings-advanced-erase-local-data = 로컬 데이터 지우기…
 settings-advanced-erase-dialog-title = 로컬 데이터를 지울까요?
 settings-advanced-while-maple-is-locked-your-other-computers-can-t-reach-this-one-a = Maple이 잠겨 있는 동안에는 다른 컴퓨터에서 이 컴퓨터에 접근할 수 없어요. 다시 시작한 후 Maple을 열고 잠금을 해제하면 원격 접근이 다시 켜져요.
-settings-advanced-claude-code-keeps-its-own-copy-of-the-work-maple-hands-it-in-its = Claude Code는 Maple이 넘겨준 작업의 사본을 자체 폴더에 따로 보관하며, Maple의 비밀번호로는 암호화되지 않아요.
-settings-advanced-codex-keeps-its-own-copy-of-the-work-maple-hands-it-in-its-own-fo = Codex는 Maple이 넘겨준 작업의 사본을 자체 폴더에 따로 보관하며, Maple의 비밀번호로는 암호화되지 않아요.
+# $agent is an external coding agent's name, such as Codex or Grok Build, not translated.
+settings-advanced-agent-keeps-its-own-copy-of-the-work-maple-hands-it = { $agent }은(는) Maple이 넘겨준 작업의 사본을 자체 폴더에 따로 보관하며, Maple의 비밀번호로는 암호화되지 않아요.
 settings-advanced-encryption-enabled-on-this-computer = 이 컴퓨터에서 암호화를 켰어요.
 settings-advanced-your-unlock-password-was-changed = 잠금 해제 비밀번호를 변경했어요.
 settings-advanced-your-unlock-password-was-removed = 잠금 해제 비밀번호를 제거했어요.
@@ -1415,6 +1417,11 @@ chat-wait-project = 프로젝트 선택이 완료될 때까지 기다린 후 다
 chat-choose-project = 작업을 만들기 전에 프로젝트를 선택하세요
 chat-compacting = 압축하는 중…
 chat-compacted = 대화가 압축됨
+chat-file-busy = 다른 파일이 열릴 때까지 기다리세요
+chat-file-downloading = { $name } 다운로드하는 중…
+chat-file-saved = { $name }을(를) 다운로드 폴더에 저장했어요
+chat-file-damaged = 파일이 온전하게 도착하지 않았어요. 다시 시도하세요.
+chat-file-not-saved = 파일을 다운로드 폴더에 저장하지 못했어요.
 chat-thinking-still-saving = 사고 수준을 아직 저장하는 중이에요
 chat-runtime-starting = 에이전트 런타임이 아직 시작하는 중이에요
 chat-task-creating = 작업을 아직 생성하는 중이에요
@@ -1467,6 +1474,7 @@ chat-shrink-composer = 메시지 입력창 축소
 chat-expand-composer = 메시지 입력창 확대
 chat-stop-run = 실행 중지
 chat-queue-next-turn = 다음 턴 대기열에 추가
+chat-steer-current-run = 현재 턴에 바로 전달
 chat-send = 보내기
 chat-model = 모델
 # The model panel's sections and the badge on a popular model.
@@ -1516,10 +1524,7 @@ chat-folder-shown = 표시된 폴더: { $path }
 chat-full-output = 전체 출력 보기
 chat-conversation = 대화
 chat-history-loading = 기록 불러오는 중…
-chat-history-older = 이전 메시지 불러오기
 chat-history-newer = 최신 메시지 불러오기
-chat-activity-outside = 이 보기 밖에 진행 중인 활동이 더 있어요
-chat-reload-latest = 최신 내용 다시 불러오기
 chat-jump-latest = 최신으로 이동
 chat-image-unavailable = 이미지를 사용할 수 없음
 chat-background = 백그라운드
@@ -1531,6 +1536,9 @@ chat-question-label = Maple의 질문
 chat-permission-label = 이 동작을 허용할까요?
 chat-permission-allow = 한 번 허용
 chat-permission-deny = 거부
+chat-permission-note-placeholder = 또는 Maple에게 대신 할 일을 알려주세요…
+# $mode is the name of the task's permission mode, for example Auto.
+chat-permission-mode-hint = '{ $mode }' 모드는 이런 동작을 하기 전에 물어봐요
 chat-permission-reason-secrets = 비밀 정보 또는 자격 증명을 읽어요.
 chat-permission-reason-secrets-leaving = 비밀 정보를 이 컴퓨터 밖으로 보낼 수 있어요.
 chat-permission-reason-sends-out = 이 컴퓨터 밖으로 무언가를 보내거나 게시해요.
@@ -1545,6 +1553,18 @@ chat-permission-reason-uncertain = Maple이 이 동작의 안전 여부를 확�
 chat-permission-reason-unavailable = Maple이 이 동작을 검사하지 못했어요.
 chat-permission-reason-too-long = 이 동작은 너무 길어 Maple이 검사할 수 없어요.
 chat-thinking-label = Maple이 생각하는 중이에요
+chat-turn-working = Maple이 작업하는 중이에요
+chat-turn-writing = Maple이 작성하는 중이에요
+chat-turn-waiting = 응답을 기다리고 있어요
+chat-turn-worked = 작업 완료
+# $seconds is a whole number of seconds, under 60.
+chat-turn-worked-seconds = { $seconds }초 동안 작업했어요
+# $minutes is a whole number of minutes; $seconds is the rest, under 60.
+chat-turn-worked-minutes = { $minutes }분 { $seconds }초 동안 작업했어요
+# $count is the number of files a turn changed.
+chat-turn-files-changed = 파일 { $count }개 변경됨
+# $count is the number of tool and thinking steps in one activity chunk.
+chat-activity-steps = 단계 { $count }개
 chat-settings = 설정
 chat-usage = 사용량
 chat-usage-unavailable = 사용량을 확인할 수 없음
@@ -1598,6 +1618,11 @@ chat-connecting = 연결하는 중…
 chat-offline = 오프라인
 chat-project-options = 프로젝트 옵션
 chat-task-options = 작업 옵션
+chat-task-running = 실행 중
+chat-task-needs-you = 답변을 기다리는 중
+chat-task-failed = 마지막 실행 실패
+chat-task-finished-unseen = 완료됨, 아직 열지 않음
+chat-task-status-details = { $status }. { $details }
 chat-more = 더 보기
 chat-rename = 이름 변경
 chat-unpin = 고정 해제
@@ -1646,8 +1671,16 @@ chat-settings-menu-update = 설정 메뉴, 업데이트 사용 가능
 chat-settings-menu = 설정 메뉴
 chat-all-settings = 모든 설정
 chat-update-error = 업데이트 실패
+# $version is the application version, not translated.
+chat-update-error-detail = { $version } 설치 실패
 chat-update-restart = 다시 시작하여 업데이트 완료
 chat-update-available = 업데이트 사용 가능
+# $version is the application version, not translated.
+chat-update-ready = Maple { $version } 준비 완료
+chat-update-ready-detail = 다시 시작하여 설치
+# $version is the application version, not translated.
+chat-update-available-version = Maple { $version } 사용 가능
+chat-update-available-detail = '정보'에서 다운로드하세요.
 chat-store-updating = 로컬 데이터 업데이트하는 중…
 chat-host-unavailable = Maple 호스트를 사용할 수 없어요. 작업을 다시 불러오려면 Maple을 다시 여세요. 다시 전송된 메시지는 없어요.
 # $message is the underlying error, which may be untranslated.
@@ -1659,7 +1692,6 @@ chat-thinking-save-failed = 사고 수준을 저장하지 못했어요: { $error
 chat-composer-placeholder = 이 폴더에서 할 작업을 Maple에 요청하세요…
 chat-side-thread-placeholder = 곁가지 질문을 입력하세요(Esc로 스레드 나가기)…
 chat-queue-edit-placeholder = 대기 중인 메시지를 편집한 뒤 보내면 순서가 유지돼요. Escape를 누르면 취소돼요.
-chat-status-completed = 완료됨
 chat-status-failed = 실패
 chat-status-stopped = 중지됨
 chat-status-running = 실행 중
@@ -1816,6 +1848,8 @@ chat-message-date = { $month } { $day }일 { $time }
 chat-project-integration-save-failed = { $project } 프로젝트에 { $name } 연동을 저장하지 못했어요: { $error }
 # $error is an untranslated diagnostic.
 chat-file-dialog-failed = 파일 대화 상자를 열지 못했어요: { $error }
+file-dialog-open-files = 파일 열기
+file-dialog-open-folder = 폴더 열기
 chat-sidebar-order-too-large = 사이드바 순서가 너무 커서 저장할 수 없어요
 
 # Attachment preparation; name is the original filename, error is an external diagnostic.
@@ -1889,6 +1923,13 @@ runtime-error-remote-permissions-unsupported = 먼저 원격 컴퓨터의 Maple�
 runtime-error-remote-permissions-unconfirmed = 원격 컴퓨터를 확인하지 못했어요. 다시 시도하거나 해당 컴퓨터의 Maple을 업데이트하세요.
 runtime-error-remote-tools-unsupported = 여기에서 원격 컴퓨터의 도구를 선택하려면 해당 컴퓨터의 Maple을 업데이트하세요.
 runtime-error-remote-tools-unconfirmed = 원격 컴퓨터의 도구를 확인하지 못했어요. 다시 시도하거나 해당 컴퓨터의 Maple을 업데이트하세요.
+runtime-error-remote-task-files-unsupported = 원격 컴퓨터에서 파일을 다운로드하려면 해당 컴퓨터의 Maple을 업데이트하세요.
+runtime-error-remote-task-files-unconfirmed = 원격 컴퓨터가 파일을 보낼 수 있는지 확인하지 못했어요. 다시 시도하거나 해당 컴퓨터의 Maple을 업데이트하세요.
+runtime-error-task-file-missing = 작업 폴더에서 이 파일을 찾지 못했어요.
+runtime-error-task-file-outside = Maple은 작업 폴더 안의 파일만 열어요.
+runtime-error-task-file-folder = 다른 컴퓨터의 폴더는 다운로드할 수 없어요.
+runtime-error-task-file-too-large = { $limit_mb }MB보다 큰 파일은 다른 컴퓨터에서 다운로드할 수 없어요.
+runtime-error-task-file-changed = 다운로드하는 동안 파일이 바뀌었어요. 다시 시도하세요.
 
 # $name is a model name, not translated.
 runtime-timeline-model-switched = 모델 전환됨: { $name }
