@@ -4148,18 +4148,24 @@ mod state_tests {
             this.draft = false;
             let started = std::time::Instant::now();
             this.empty_title = crate::ui::empty_title::GlintVisit {
-                started: Some(started),
+                clock: crate::ui::empty_title::GlintClock::Running(started),
                 seen: true,
                 entrance: true,
             };
             let generation = this.selection_generation;
             this.apply_session_list(Vec::new(), generation, cx);
-            assert_eq!(this.empty_title.started, Some(started));
+            assert_eq!(
+                this.empty_title.clock,
+                crate::ui::empty_title::GlintClock::Running(started)
+            );
             assert!(this.empty_title.entrance);
             assert!(this.empty_title.seen);
 
             this.new_session(cx);
-            assert!(this.empty_title.started.is_none());
+            assert_eq!(
+                this.empty_title.clock,
+                crate::ui::empty_title::GlintClock::Ready
+            );
         });
     }
 

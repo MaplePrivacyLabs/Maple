@@ -37,6 +37,12 @@ const GLOW_ALPHA: f32 = 0.42;
 const SLICES: usize = 4;
 /// Samples along the lit span. Enough to read as a falloff, not a stack of bars.
 const BANDS: usize = 8;
+/// One band's share of the line: the lit span split evenly, so the bands
+/// meet with no gap between them.
+const BAND_STEP: f32 = (GLOW_MS - SPARK_LAG_MS) / TRAVEL_MS / BANDS as f32;
+/// Steps the glint's strength is shaped at, so a frame shapes the title a
+/// few times rather than once per band and slice.
+const LEVELS: usize = 32;
 
 /// The empty-state title. `entrance` fades the ink in. A replay passes
 /// `false`, so a title that is already on screen does not blank. `started`
@@ -72,12 +78,21 @@ impl Element for EmptyTitle {
     type RequestLayoutState = ();
     type PrepaintState = ();
 
+    /// The screen's one title: a fixed id puts it in the accessibility tree.
     fn id(&self) -> Option<ElementId> {
-        None
+        Some(ElementId::Name("empty-title-text".into()))
     }
 
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
         None
+    }
+
+    fn a11y_role(&self) -> Option<gpui::Role> {
+        Some(gpui::Role::Heading)
+    }
+
+    fn write_a11y_info(&self, node: &mut gpui::accesskit::Node) {
+        node.set_value(self.text.to_string());
     }
 
     fn request_layout(
@@ -184,8 +199,8 @@ impl Element for EmptyTitle {
                     peak: if light { 0.9 } else { 1. },
                     // On a dark ground the letters catch white light. On a
                     // light one white only fades dark ink, so the light is
-                    // the brand's coral there.
-                    color: Hsla::from(gpui::rgb(if light { theme::accent() } else { 0xf7f7f9 })),
+                    // the brand's coral there (`theme::title_glint`).
+                    color: Hsla::from(gpui::rgb(theme::title_glint())),
                 },
             );
             window.request_animation_frame();
@@ -213,6 +228,9 @@ fn measure_title(
 
 /// Wrap when the pane is narrower than the unwrapped title. `None` means
 /// the line fits. A known width (the laid-out box) wins over indefinite space.
+/// Layout snaps the box's edges to device pixels, which can leave it a
+/// fraction narrower than the line it measured; that still fits, or paint
+/// would wrap the last word out of a one-line box.
 pub(crate) fn wrap_width(
     content: Pixels,
     known: Option<Pixels>,
@@ -222,7 +240,7 @@ pub(crate) fn wrap_width(
         gpui::AvailableSpace::Definite(width) => Some(width),
         gpui::AvailableSpace::MinContent | gpui::AvailableSpace::MaxContent => None,
     });
-    limit.filter(|limit| *limit > px(0.) && *limit < content)
+    limit.filter(|limit| *limit > px(0.) && *limit + px(1.) < content)
 }
 
 fn content_width(
@@ -293,6 +311,10 @@ fn paint_glint(
     lines: &[gpui::WrappedLine],
     glint: &Glint<'_>,
 ) {
+    // The title shaped at each strength this frame uses, shared by every
+    // band and slice: a band's strength depends on its place in the lit
+    // span, not on its row or slice.
+    let mut shaped: Vec<Option<Vec<gpui::WrappedLine>>> = (0..=LEVELS).map(|_| None).collect();
     let mut top = bounds.top();
     for (index, line) in lines.iter().enumerate() {
         let paragraph = Bounds::new(
@@ -304,7 +326,7 @@ fn paint_glint(
                 point(bounds.left(), top + glint.line_height * row as f32),
                 size(bounds.size.width, glint.line_height),
             );
-            paint_row_glint(window, cx, paragraph, row_box, index, glint);
+            paint_row_glint(window, cx, paragraph, row_box, index, glint, &mut shaped);
         }
         top += paragraph.size.height;
     }
@@ -317,10 +339,11 @@ fn paint_row_glint(
     row_box: Bounds<Pixels>,
     index: usize,
     glint: &Glint<'_>,
+    shaped: &mut [Option<Vec<gpui::WrappedLine>>],
 ) {
     let width = row_box.size.width;
     let slice_h = row_box.size.height / SLICES as f32;
-    let band_w = (width * 0.08).max(px(8.));
+    let band_w = width * BAND_STEP;
     for slice in 0..SLICES {
         let y = (slice as f32 + 0.5) / SLICES as f32;
         let lead = x_at(glint.elapsed_ms, y, SPARK_LAG_MS);
@@ -335,21 +358,24 @@ fn paint_row_glint(
             if alpha < 0.04 {
                 continue;
             }
+            let level = ((alpha * LEVELS as f32).round() as usize).min(LEVELS);
             let center = row_box.left() + width * x;
             let clip = Bounds::new(
                 point(center - band_w * 0.5, top),
                 size(band_w, slice_h + px(1.)),
             );
-            let shaped = shape_lines(
-                window,
-                glint.text,
-                glint.font_size,
-                glint.style,
-                glint.color,
-                alpha,
-                glint.wrap,
-            );
-            let Some(line) = shaped.get(index) else {
+            let lines = shaped[level].get_or_insert_with(|| {
+                shape_lines(
+                    window,
+                    glint.text,
+                    glint.font_size,
+                    glint.style,
+                    glint.color,
+                    level as f32 / LEVELS as f32,
+                    glint.wrap,
+                )
+            });
+            let Some(line) = lines.get(index) else {
                 continue;
             };
             window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
@@ -423,26 +449,24 @@ fn elapsed_ms(started: Instant) -> f32 {
         * 1000.
 }
 
-/// End a running glint when motion is paused. A finished or unstarted clock
-/// stays as it is, so leaving pause does not replay it.
-fn settle(started: Option<Instant>, paused: bool) -> Option<Instant> {
-    if paused && started.is_some_and(|started| !sheen_finished(elapsed_ms(started))) {
-        let end = (START_MS + TRAVEL_MS + RAKE_MS + GLOW_MS) as u64 + 1;
-        Some(motion::now() - Duration::from_millis(end))
-    } else {
-        started
-    }
+/// Where one play of the glint is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GlintClock {
+    /// Not played yet: the next frame with motion starts it.
+    Ready,
+    Running(Instant),
+    /// Played, ended by a pause, or given up under reduced motion: the
+    /// title rests, and leaving a pause does not play it again.
+    Done,
 }
 
-/// Start the glint once per play. A clock that already started is kept, so
-/// the title leaving the tree does not replay it. Pause finishes a running
-/// glint and does not start one.
-pub(crate) fn arm_glint(started: Option<Instant>, paused: bool) -> Option<Instant> {
-    let started = settle(started, paused);
-    if started.is_none() && !paused {
-        Some(motion::now())
-    } else {
-        started
+impl GlintClock {
+    /// When the glint on screen started; `None` paints the settled title.
+    pub(crate) fn running(self) -> Option<Instant> {
+        match self {
+            Self::Running(started) => Some(started),
+            Self::Ready | Self::Done => None,
+        }
     }
 }
 
@@ -450,7 +474,7 @@ pub(crate) fn arm_glint(started: Option<Instant>, paused: bool) -> Option<Instan
 /// and kept until that clock is replaced, so the fade is not one frame.
 #[derive(Clone, Copy)]
 pub(crate) struct GlintVisit {
-    pub started: Option<Instant>,
+    pub clock: GlintClock,
     pub seen: bool,
     pub entrance: bool,
 }
@@ -458,26 +482,43 @@ pub(crate) struct GlintVisit {
 impl GlintVisit {
     pub(crate) fn new() -> Self {
         Self {
-            started: None,
+            clock: GlintClock::Ready,
             seen: false,
             entrance: true,
         }
     }
+
+    /// New Task plays the glint again over the title on screen.
+    pub(crate) fn replay(&mut self) {
+        self.clock = GlintClock::Ready;
+    }
 }
 
-/// One frame with the title in the tree.
-pub(crate) fn step_title(mut visit: GlintVisit, paused: bool) -> GlintVisit {
-    if visit.started.is_none() && !paused {
-        visit.entrance = !visit.seen;
-    }
-    visit.started = arm_glint(visit.started, paused);
+/// One frame with the title in the tree. `paused` is a window nobody is
+/// looking at or reduced motion; `reduced` is reduced motion alone.
+pub(crate) fn step_title(mut visit: GlintVisit, paused: bool, reduced: bool) -> GlintVisit {
+    visit.clock = match visit.clock {
+        // Given up, so turning motion back on later does not play it over
+        // a title that has long settled.
+        GlintClock::Ready if reduced => GlintClock::Done,
+        // A window nobody is looking at keeps it for when they do.
+        GlintClock::Ready if paused => GlintClock::Ready,
+        GlintClock::Ready => {
+            visit.entrance = !visit.seen;
+            GlintClock::Running(motion::now())
+        }
+        GlintClock::Running(started) if paused || sheen_finished(elapsed_ms(started)) => {
+            GlintClock::Done
+        }
+        clock => clock,
+    };
     visit.seen = true;
     visit
 }
 
 /// The empty screen went away. The next visit fades in again.
 pub(crate) fn end_visit(mut visit: GlintVisit) -> GlintVisit {
-    visit.started = None;
+    visit.clock = GlintClock::Ready;
     visit.seen = false;
     visit.entrance = true;
     visit
@@ -527,6 +568,13 @@ mod tests {
             wrap_width(px(640.), Some(px(280.)), gpui::AvailableSpace::MaxContent),
             Some(px(280.))
         );
+        // Layout snaps the box's edges to device pixels, so a centred box
+        // can come out up to half a pixel narrower than its line: still one
+        // line, not a wrapped last word painted out of the box.
+        assert_eq!(
+            wrap_width(px(292.4), Some(px(292.)), gpui::AvailableSpace::MaxContent),
+            None
+        );
     }
 
     #[test]
@@ -543,6 +591,10 @@ mod tests {
     struct TitleProbe {
         text: SharedString,
         width: f32,
+        /// Laid out as the empty screen does: centred in a column, at the
+        /// width it measures, rather than stretched to the pane.
+        centred: bool,
+        started: Option<Instant>,
     }
 
     impl gpui::Render for TitleProbe {
@@ -551,22 +603,31 @@ mod tests {
             _: &mut gpui::Window,
             _: &mut gpui::Context<Self>,
         ) -> impl gpui::IntoElement {
+            let title = gpui::div()
+                .debug_selector(|| "empty-title-bounds".to_string())
+                .child(empty_title(self.text.clone(), false, self.started));
             gpui::div()
                 .w(px(self.width))
                 .font_family(crate::assets::FONT_DISPLAY)
                 .text_size(px(36.))
                 .line_height(px(48.))
-                .child(
+                .child(if self.centred {
                     gpui::div()
                         .w_full()
-                        .debug_selector(|| "empty-title-bounds".to_string())
-                        .child(empty_title(self.text.clone(), false, None)),
-                )
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .child(title)
+                } else {
+                    title.w_full()
+                })
         }
     }
 
-    #[gpui::test]
-    fn a_narrow_german_title_keeps_every_wrapped_row(cx: &mut gpui::TestAppContext) {
+    fn probe_window(
+        cx: &mut gpui::TestAppContext,
+        probe: TitleProbe,
+    ) -> (gpui::Entity<TitleProbe>, &mut gpui::VisualTestContext) {
         cx.update(|cx| {
             cx.text_system()
                 .add_fonts(
@@ -577,11 +638,22 @@ mod tests {
                 )
                 .unwrap();
         });
-        let (probe, cx) = cx.add_window_view(|_, _| TitleProbe {
-            text: "Arbeite an allem, was du möchtest…".into(),
-            width: 320.,
-        });
+        let (probe, cx) = cx.add_window_view(|_, _| probe);
         cx.simulate_resize(gpui::size(px(900.), px(700.)));
+        (probe, cx)
+    }
+
+    #[gpui::test]
+    fn a_narrow_german_title_keeps_every_wrapped_row(cx: &mut gpui::TestAppContext) {
+        let (probe, cx) = probe_window(
+            cx,
+            TitleProbe {
+                text: "Arbeite an allem, was du möchtest…".into(),
+                width: 320.,
+                centred: false,
+                started: None,
+            },
+        );
         let narrow = cx.debug_bounds("empty-title-bounds").expect("title");
         assert!(
             narrow.size.height >= px(96.),
@@ -597,15 +669,72 @@ mod tests {
         assert_eq!(wide.size.height, px(48.), "wide title {:?}", wide.size);
     }
 
+    /// A glint in progress paints over the settled title without changing
+    /// its size.
+    #[gpui::test]
+    fn a_running_glint_paints_over_the_title(cx: &mut gpui::TestAppContext) {
+        let start = Instant::now();
+        motion::set_test_now(Some(start + Duration::from_millis(220)));
+        let (_probe, cx) = probe_window(
+            cx,
+            TitleProbe {
+                text: "Work on anything.".into(),
+                width: 720.,
+                centred: true,
+                started: Some(start),
+            },
+        );
+        let title = cx.debug_bounds("empty-title-bounds").expect("title");
+        motion::set_test_now(None);
+        assert_eq!(title.size.height, px(48.));
+    }
+
     #[test]
-    fn a_running_glint_settles_when_motion_is_paused() {
-        let running = std::time::Instant::now();
-        let settled = settle(Some(running), true).expect("clock");
-        assert!(sheen_finished(elapsed_ms(settled)));
-        assert!(!sheen_finished(elapsed_ms(
-            settle(Some(running), false).expect("clock")
-        )));
-        assert!(settle(None, true).is_none());
+    fn the_glints_bands_meet_with_no_gap() {
+        // Neighbouring bands sit one step apart across the lit span, and
+        // each is one step wide.
+        let lead = x_at(300., 0.5, SPARK_LAG_MS);
+        let tail = x_at(300., 0.5, GLOW_MS);
+        let step = (lead - tail) / BANDS as f32;
+        assert!(
+            (step - BAND_STEP).abs() < 1e-6,
+            "step {step} band {BAND_STEP}"
+        );
+    }
+
+    #[test]
+    fn a_pause_ends_a_running_glint_and_leaving_it_does_not_replay() {
+        let start = Instant::now();
+        motion::set_test_now(Some(start));
+        let running = step_title(GlintVisit::new(), false, false);
+        assert_eq!(running.clock, GlintClock::Running(start));
+        let paused = step_title(running, true, false);
+        assert_eq!(paused.clock, GlintClock::Done);
+        assert_eq!(step_title(paused, false, false).clock, GlintClock::Done);
+
+        // A glint that has run its course rests too.
+        motion::set_test_now(Some(start + Duration::from_millis(600)));
+        assert_eq!(step_title(running, false, false).clock, GlintClock::Done);
+        motion::set_test_now(None);
+    }
+
+    /// A window nobody is looking at keeps the glint for when they do.
+    /// Reduced motion gives it up, so turning motion on later does not play
+    /// it over a title that settled long ago.
+    #[test]
+    fn an_unplayed_glint_waits_for_a_window_but_not_for_reduced_motion() {
+        let start = Instant::now();
+        motion::set_test_now(Some(start));
+        let hidden = step_title(GlintVisit::new(), true, false);
+        assert_eq!(hidden.clock, GlintClock::Ready);
+        let looked = step_title(hidden, false, false);
+        assert_eq!(looked.clock, GlintClock::Running(start));
+        assert!(!looked.entrance, "the title was already on screen");
+
+        let reduced = step_title(GlintVisit::new(), true, true);
+        assert_eq!(reduced.clock, GlintClock::Done);
+        assert_eq!(step_title(reduced, false, false).clock, GlintClock::Done);
+        motion::set_test_now(None);
     }
 
     #[test]
@@ -613,38 +742,40 @@ mod tests {
         assert_eq!(ink_alpha(true, Some(0.), false), 0.);
         assert_eq!(ink_alpha(false, Some(0.), false), 1.);
         assert_eq!(ink_alpha(true, None, true), 1.);
-        let started = arm_glint(None, false).expect("start");
-        let again = arm_glint(Some(started), false).expect("kept");
-        assert_eq!(again, started);
-        assert!(arm_glint(None, true).is_none());
-        let settled = arm_glint(Some(started), true).expect("settled");
-        assert!(sheen_finished(elapsed_ms(settled)));
-        assert_eq!(arm_glint(Some(settled), false), Some(settled));
+        let start = Instant::now();
+        motion::set_test_now(Some(start));
+        let first = step_title(GlintVisit::new(), false, false);
+        motion::set_test_now(Some(start + Duration::from_millis(30)));
+        assert_eq!(
+            step_title(first, false, false).clock,
+            GlintClock::Running(start),
+            "a later frame keeps the clock"
+        );
+        motion::set_test_now(None);
     }
 
     #[test]
     fn an_entrance_fade_lasts_past_the_frame_that_started_it() {
-        let first = step_title(GlintVisit::new(), false);
+        let first = step_title(GlintVisit::new(), false, false);
         assert!(first.entrance);
-        let second = step_title(first, false);
+        let second = step_title(first, false, false);
         assert!(second.entrance, "the next frame must keep the fade");
-        assert_eq!(second.started, first.started);
+        assert_eq!(second.clock, first.clock);
         assert!(ink_alpha(second.entrance, Some(16.), false) < 0.99);
 
         let mut replay = second;
-        replay.started = None;
-        let replay = step_title(replay, false);
+        replay.replay();
+        let replay = step_title(replay, false, false);
         assert!(!replay.entrance);
         assert_eq!(ink_alpha(replay.entrance, Some(0.), false), 1.);
-        assert!(!step_title(replay, false).entrance);
+        assert!(!step_title(replay, false, false).entrance);
 
-        let mut boot = end_visit(replay);
-        boot.started = None;
-        let shown = step_title(boot, false);
+        let boot = end_visit(replay);
+        let shown = step_title(boot, false, false);
         assert!(
             shown.entrance,
             "bootstrap before the first paint still fades"
         );
-        assert!(step_title(shown, false).entrance);
+        assert!(step_title(shown, false, false).entrance);
     }
 }

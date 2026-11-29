@@ -2770,7 +2770,7 @@ impl ChatScreen {
         self.permission_mode = self.new_task_permission_mode;
         self.refresh_draft_mcp(cx);
         if replay_glint {
-            self.empty_title.started = None;
+            self.empty_title.replay();
         }
         cx.notify();
     }
@@ -8878,10 +8878,15 @@ impl ChatScreen {
             self.empty_title = crate::ui::empty_title::step_title(
                 self.empty_title,
                 motion::loops_paused(window, cx),
+                cx.reduce_motion(),
             );
+        } else if composer_resize.is_some() {
+            // Folding back in, the title is on screen at full ink, so the
+            // frame the fold ends keeps it and only plays the glint.
+            self.empty_title.seen = true;
         }
         let entrance = self.empty_title.entrance;
-        let started = self.empty_title.started;
+        let started = self.empty_title.clock.running();
         let fills = self.composer_fills();
         let hero = match composer_resize {
             Some((progress, _)) => 1. - progress,

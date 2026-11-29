@@ -263,6 +263,9 @@ tokens! {
     /// Display headings (Array face): pebble-300 on dark, pebble-800 on
     /// light, as the brand kit sets its section titles.
     display_text: 0xbabccb, 0x474854;
+    // The empty-state title's glint: white light on the dark ground; on the
+    // light one white would only fade the ink, so it is the brand's coral.
+    title_glint: 0xf7f7f9, 0xff9771;
 
     /// Send button gradient stops (maple-500 to maple-700).
     send_top: 0xff9771, 0xff9771;
