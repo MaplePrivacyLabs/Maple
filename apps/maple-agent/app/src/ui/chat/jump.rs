@@ -166,8 +166,8 @@ impl Announcer {
         announce
     }
 
-    /// The reader caught up, or the button left: what is unread starts
-    /// over, but the run in progress has still been announced.
+    /// The reader caught up: what is unread starts over, but the run in
+    /// progress has still been announced.
     pub(super) fn reset(&mut self) {
         *self = Self {
             working_run: self.working_run.take(),
@@ -184,9 +184,11 @@ pub(super) struct Glide {
     token: motion::Token,
     /// Lands on the question card: flash it and focus its answer.
     to_card: bool,
-    /// Where it last put the list. Anything else moving the list (keys,
-    /// the scrollbar) takes over from it.
+    /// Where it last put the list, in pixels and as the row on top.
+    /// Anything else moving the list (keys, the scrollbar) moves that row;
+    /// rows above measuring as they lay out only move the pixels.
     at: Pixels,
+    top: gpui::ListOffset,
 }
 
 /// The question card's row at the thread's tail.
@@ -213,6 +215,9 @@ pub(super) struct TailCard {
     /// went too, and then until render can see whether it had the keys.
     answer_left: Option<gpui::FocusHandle>,
     handing_back: Option<Option<gpui::FocusHandle>>,
+    /// The transcript's last press was on the card, so the transcript's
+    /// focus is the card's rather than the reader's elsewhere in it.
+    pressed: bool,
 }
 
 /// When `created_ms` was, on this computer's clock.
@@ -278,7 +283,7 @@ pub(super) struct Floating {
     text: Option<JumpText>,
     close_task: Option<gpui::Task<()>>,
     hover_task: Option<gpui::Task<()>>,
-    shown: Tween,
+    shown: motion::Float,
     opened: Tween,
     width: Tween,
     badge_in_chip: Tween,
@@ -292,7 +297,7 @@ pub(super) struct Floating {
     pub(super) card: TailCard,
     date_until: Option<Instant>,
     date_task: Option<gpui::Task<()>>,
-    date_shown: Tween,
+    date_shown: motion::Float,
     last_top: Option<Pixels>,
     /// The list scrolled since the last render.
     scrolled: bool,
@@ -314,7 +319,7 @@ impl Default for Floating {
             text: None,
             close_task: None,
             hover_task: None,
-            shown: Tween::new(0.),
+            shown: motion::Float::default(),
             opened: Tween::new(0.),
             width: Tween::pixels(BUTTON.as_f32()),
             badge_in_chip: Tween::new(0.),
@@ -328,7 +333,7 @@ impl Default for Floating {
             card: TailCard::default(),
             date_until: None,
             date_task: None,
-            date_shown: Tween::new(0.),
+            date_shown: motion::Float::default(),
             last_top: None,
             scrolled: false,
         }
@@ -767,6 +772,7 @@ impl ChatScreen {
             token: motion::glide(max - from),
             to_card,
             at: from,
+            top: self.list_state.logical_scroll_top(),
         });
     }
 
@@ -787,26 +793,37 @@ impl ChatScreen {
         let Some(glide) = self.floating.glide else {
             return;
         };
-        // Something else moved the list since the last frame: it leads.
-        let top = -self.list_state.scroll_px_offset_for_scrollbar().y;
-        if (top - glide.at).abs() > px(2.) {
+        // Something else moved the list since the last frame, or holds its
+        // scrollbar: it leads.
+        if self.list_state.is_scrollbar_dragging()
+            || (self.list_state.logical_scroll_top() != glide.top
+                && !self.list_state.is_following_tail())
+        {
             self.cancel_glide();
             return;
         }
         let now = motion::now();
         let progress = motion::progress(glide.started, glide.token, now, cx.reduce_motion());
-        if progress >= 1. {
+        // At the end already: the rows below measured shorter than their
+        // estimate, or the last step reached it.
+        if progress >= 1. || self.list_state.is_following_tail() {
             self.floating.glide = None;
             self.list_state.scroll_to_end();
             self.land_glide(glide.to_card, cx);
             return;
         }
+        // Rows above the top measured as they laid out: the same rows are
+        // on screen at another offset, so the glide carries on from there.
+        let top = -self.list_state.scroll_px_offset_for_scrollbar().y;
+        let from = glide.from + (top - glide.at);
         let end = self.list_state.max_offset_for_scrollbar().y;
-        let at = glide.from + (end - glide.from) * (glide.token.easing)(progress);
+        let at = from + (end - from) * (glide.token.easing)(progress);
         self.list_state
             .set_offset_from_scrollbar(gpui::point(px(0.), -at));
         if let Some(glide) = &mut self.floating.glide {
+            glide.from = from;
             glide.at = at;
+            glide.top = self.list_state.logical_scroll_top();
         }
         window.request_animation_frame();
     }
@@ -915,16 +932,25 @@ impl ChatScreen {
     }
 
     /// Whether the closed card had the keys, in its answer box or, after a
-    /// click on it, the transcript around it; asked once, from render.
+    /// press on it, the transcript around it; asked once, from render.
     pub(super) fn answer_had_keys(&mut self, window: &Window) -> bool {
         let Some(answer) = self.floating.card.handing_back.take() else {
             return false;
         };
+        let pressed = std::mem::take(&mut self.floating.card.pressed);
         answer.is_some_and(|answer| answer.is_focused(window))
-            || self
-                .transcript_focus
-                .as_ref()
-                .is_some_and(|transcript| transcript.is_focused(window))
+            || (pressed
+                && self
+                    .transcript_focus
+                    .as_ref()
+                    .is_some_and(|transcript| transcript.is_focused(window)))
+    }
+
+    /// A press on the transcript: on the card, the transcript's focus that
+    /// follows is the card's; anywhere else (selecting older text, say), it
+    /// is the reader's own.
+    pub(super) fn note_transcript_press(&mut self, on_card: bool) {
+        self.floating.card.pressed = on_card;
     }
 
     /// A reset gives every row a fresh item, dropping the card row's focus
@@ -1029,7 +1055,15 @@ impl ChatScreen {
         } else {
             self.floating.card_flash = None;
         }
-        let row = div().child(card);
+        // After the transcript's own capture, which marks a press anywhere
+        // in it as not the card's.
+        let row = div()
+            .capture_any_mouse_down(cx.listener(|this, event: &gpui::MouseDownEvent, _, _| {
+                if event.button == gpui::MouseButton::Left {
+                    this.note_transcript_press(true);
+                }
+            }))
+            .child(card);
         match self.floating.card.arrived {
             Some(at) => {
                 let natural = heights.borrow().get(CARD_ROW).copied();
@@ -1079,15 +1113,7 @@ impl ChatScreen {
         if !want && self.floating.date_until.is_some_and(|until| until <= now) {
             self.floating.date_until = None;
         }
-        let token = if want {
-            motion::FLOAT
-        } else {
-            motion::FLOAT_OUT
-        };
-        let (shown, moving) =
-            self.floating
-                .date_shown
-                .step(if want { 1. } else { 0. }, token, now, reduced);
+        let (shown, drift, moving) = self.floating.date_shown.step(want, now, reduced);
         if moving {
             window.request_animation_frame();
         }
@@ -1145,7 +1171,7 @@ impl ChatScreen {
                 .flex()
                 .justify_center()
                 .debug_selector(|| "date-chip".into())
-                .child(motion::floating(chip, shown, !want, -1.))
+                .child(motion::floating(chip, shown, drift, -1.))
                 .into_any_element(),
         )
     }
@@ -1180,21 +1206,15 @@ impl ChatScreen {
             self.screen_focus_pending = true;
             window.request_animation_frame();
         }
-        let token = if show {
-            motion::FLOAT
-        } else {
-            motion::FLOAT_OUT
-        };
-        let (shown, moving) =
-            self.floating
-                .shown
-                .step(if show { 1. } else { 0. }, token, now, reduced);
+        let (shown, drift, moving) = self.floating.shown.step(show, now, reduced);
         if moving {
             window.request_animation_frame();
         }
         if !show && shown <= 0. {
             // Gone: rest as the plain round button, so it comes back from
-            // a known shape and announces afresh.
+            // a known shape. What it announced stays said until the reader
+            // reaches the end (`caught_up`): a glide that outlasts the
+            // fade and is cancelled does not announce the same news again.
             let floating = &mut self.floating;
             // A button that leaves from under the pointer or the keyboard
             // gets no hover or blur event for it.
@@ -1202,7 +1222,6 @@ impl ChatScreen {
             floating.focused = false;
             if floating.jump.take().is_some() {
                 floating.open = false;
-                floating.announcer.reset();
                 floating.opened = Tween::new(0.);
                 floating.width = Tween::pixels(BUTTON.as_f32());
                 floating.badge_in_chip = Tween::new(0.);
@@ -1507,7 +1526,7 @@ impl ChatScreen {
                         .child(island)
                         .when(badge_shown > 0., |wrap| wrap.child(badge)),
                     shown,
-                    !show,
+                    drift,
                     1.,
                 ))
                 .into_any_element(),

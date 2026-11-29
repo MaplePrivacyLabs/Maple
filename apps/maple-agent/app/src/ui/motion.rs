@@ -632,19 +632,55 @@ where
         .offset(gpui::point(px(0.), RISE * (1. - eased)))
 }
 
-/// Draw a floating control `shown` of the way in (a [`Tween`] stepped on
-/// [`FLOAT`] in and [`FLOAT_OUT`] out): faded, and off its own edge by
-/// [`RISE`] while arriving or half that while leaving. `from` is the side
-/// it comes from: `-1.` above, `1.` below.
-pub fn floating<E>(element: E, shown: f32, leaving: bool, from: f32) -> Shifted<E>
+/// A floating control's way in and out (see [`floating`]): how shown it
+/// is, on [`FLOAT`] in and [`FLOAT_OUT`] out, and how far off its own edge
+/// it sits, [`RISE`] as it starts to arrive and half that as it leaves.
+/// Both retarget from what is drawn, so turning back mid-way carries on
+/// from there.
+#[derive(Clone, Copy, Debug)]
+pub struct Float {
+    shown: Tween,
+    drift: Tween,
+}
+
+impl Default for Float {
+    fn default() -> Self {
+        Self {
+            shown: Tween::new(0.),
+            drift: Tween::pixels(RISE.as_f32()),
+        }
+    }
+}
+
+impl Float {
+    /// Head in, or out: how shown it is now, how far off its edge, and
+    /// whether either still moves.
+    pub fn step(&mut self, show: bool, now: Instant, reduced: bool) -> (f32, Pixels, bool) {
+        let token = if show { FLOAT } else { FLOAT_OUT };
+        let (shown, fading) = self
+            .shown
+            .step(if show { 1. } else { 0. }, token, now, reduced);
+        if !show && shown <= 0. {
+            // Gone: the next arrival starts from its edge.
+            self.drift = Tween::pixels(RISE.as_f32());
+            return (0., RISE, false);
+        }
+        let away = if show { 0. } else { RISE.as_f32() * 0.5 };
+        let (drift, drifting) = self.drift.step(away, token, now, reduced);
+        (shown, px(drift), fading || drifting)
+    }
+}
+
+/// Draw a floating control `shown` of the way in and `drift` off its own
+/// edge (both from a [`Float`]). `from` is the side it comes from: `-1.`
+/// above, `1.` below.
+pub fn floating<E>(element: E, shown: f32, drift: Pixels, from: f32) -> Shifted<E>
 where
     E: IntoElement + Styled + 'static,
 {
-    let shown = shown.clamp(0., 1.);
-    let travel = if leaving { RISE * 0.5 } else { RISE };
     shifted(element)
-        .opacity(shown)
-        .offset(gpui::point(px(0.), travel * from * (1. - shown)))
+        .opacity(shown.clamp(0., 1.))
+        .offset(gpui::point(px(0.), drift * from))
 }
 
 /// Paint an element away from where layout put it, hitbox included,
@@ -1548,6 +1584,48 @@ mod hover_tests {
         fn drop(&mut self) {
             set_test_style(None);
         }
+    }
+
+    /// A floating control that turns back mid-way carries on from where it
+    /// is drawn, though it leaves half as far as it arrives.
+    #[test]
+    fn a_floating_control_turns_back_from_where_it_is_drawn() {
+        for style in [Style::Spring, Style::Eased] {
+            set_test_style(Some(style));
+            let start = Instant::now();
+            let mut float = Float::default();
+            assert_eq!(float.step(true, start, false).1, RISE, "{style:?}");
+            let turn = start + FLOAT.duration / 4;
+            let (_, arriving, _) = float.step(true, turn, false);
+            let (_, leaving, _) = float.step(false, turn, false);
+            assert!(
+                arriving > px(0.) && arriving < RISE,
+                "{style:?}: {arriving:?}"
+            );
+            assert_eq!(leaving, arriving, "{style:?}: turning to leave");
+            let back = turn + FLOAT_OUT.duration / 4;
+            let (_, leaving, _) = float.step(false, back, false);
+            let (_, arriving, _) = float.step(true, back, false);
+            assert_eq!(arriving, leaving, "{style:?}: turning back");
+            // From rest, it leaves at most half as far.
+            let rest = back + FLOAT.settle * 2;
+            assert_eq!(float.step(true, rest, false), (1., px(0.), false));
+            let mut at = rest;
+            let mut gone = false;
+            for _ in 0..200 {
+                let (shown, drift, moving) = float.step(false, at, false);
+                if shown <= 0. {
+                    assert_eq!(drift, RISE, "{style:?}: gone, it rests at its edge");
+                    assert!(!moving);
+                    gone = true;
+                    break;
+                }
+                assert!(drift <= RISE * 0.5 + px(0.01), "{style:?}: {drift:?}");
+                at += Duration::from_millis(8);
+            }
+            assert!(gone, "{style:?}: it leaves");
+        }
+        set_test_style(None);
     }
 
     #[test]

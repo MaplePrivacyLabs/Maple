@@ -3383,6 +3383,11 @@ impl ChatScreen {
         if matches!(mode, LoadMode::Recover)
             && (self.pages.after || !self.list_state.is_following_tail())
         {
+            // As a reload that fails: an answer kept to take the keys when
+            // it landed waits for the next jump, not the next scroll down.
+            if !self.list_state.is_following_tail() {
+                self.question_focus_pending = false;
+            }
             cx.notify();
             return false;
         }
@@ -6070,7 +6075,15 @@ impl ChatScreen {
                     // update first.
                     cx.defer(move |cx| {
                         if let Some(chat) = chat.upgrade() {
-                            chat.update(cx, |chat, cx| chat.submit_question(cx));
+                            chat.update(cx, |chat, cx| {
+                                // Typing still lands in an answer scrolled
+                                // away; Enter brings the card into view
+                                // first, as the answer keys do, and keeps
+                                // the draft.
+                                if !chat.question_out_of_view(cx) {
+                                    chat.submit_question(cx);
+                                }
+                            });
                         }
                     });
                 })

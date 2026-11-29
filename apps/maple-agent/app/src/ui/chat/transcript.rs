@@ -355,6 +355,8 @@ impl ChatScreen {
             .flex_col()
             .min_h_0()
             .capture_any_mouse_down(cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                // The card's row says so when the press is on it.
+                this.note_transcript_press(false);
                 if event.button == gpui::MouseButton::Right
                     && let Some(selection) = &this.selection
                 {
