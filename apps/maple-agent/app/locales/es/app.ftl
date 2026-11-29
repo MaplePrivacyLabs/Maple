@@ -1469,11 +1469,12 @@ chat-history-newer = Cargar mensajes más recientes
 chat-jump-latest = Ir a lo más reciente
 # The jump button's spoken name; $status is what it shows, such as Maple has a question.
 chat-jump-label = Ir a lo más reciente, { $status }
-chat-jump-working = Maple está trabajando
+# $count is how many replies arrived.
 chat-jump-new = { $count ->
     [one] mensaje nuevo
    *[other] mensajes nuevos
 }
+# $count is how many replies arrived since the reader scrolled up.
 chat-jump-new-label = { $count ->
     [one] { $count } mensaje nuevo
    *[other] { $count } mensajes nuevos

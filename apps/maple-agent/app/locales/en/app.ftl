@@ -1584,8 +1584,6 @@ chat-history-newer = Load newer messages
 chat-jump-latest = Jump to latest
 # The jump button's spoken name; $status is what it shows, such as Maple has a question.
 chat-jump-label = Jump to latest, { $status }
-# The jump button over the transcript's bottom edge while Maple runs and the reader has scrolled up.
-chat-jump-working = Maple is working
 # Beside the jump button's count of replies that arrived while the reader was scrolled up; the number shows in a badge before these words.
 # $count is how many replies arrived.
 chat-jump-new = { $count ->

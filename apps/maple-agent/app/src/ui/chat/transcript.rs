@@ -46,7 +46,7 @@ impl ChatScreen {
         self.step_glide(window, cx);
         // A question waiting on the reader is the thread's last row.
         let following = self.list_state.is_following_tail();
-        self.sync_tail_card(following, now, reduced);
+        self.sync_tail_card(following, now, reduced, cx);
         // The list follows its own tail: it snaps to the end on each
         // layout until the user scrolls up, and re-engages when the view
         // returns to the bottom. Every mutation goes through splice or
@@ -55,6 +55,7 @@ impl ChatScreen {
         if self.list_state.item_count() != count {
             self.list_state
                 .reset_with_uniform_height(count, super::TRANSCRIPT_ROW_ESTIMATE);
+            self.restore_card_focus();
         }
         // Load just before the reader reaches the top, however they got
         // there (wheel, scrollbar, keys), or when the loaded rows all fit
@@ -69,10 +70,12 @@ impl ChatScreen {
         } else if self.pages.before
             && !self.pages.loading
             && !self.list_state.is_scrollbar_dragging()
-            && count > 0
-            && self.pages.top_load != Some(count)
+            && !self.timeline.is_empty()
+            && self.pages.top_load != Some(self.timeline.len())
         {
-            self.pages.top_load = Some(count);
+            // Keyed on the timeline, not the list: the card's row coming
+            // or going is not a new visit to the top.
+            self.pages.top_load = Some(self.timeline.len());
             self.load_history_page(true, cx);
         }
         // Where loops hold still, a running turn's line rests too.
@@ -153,7 +156,17 @@ impl ChatScreen {
             }
             // A row that arrived live enters, timed from view state so
             // scrolling it away and back never replays the entrance.
-            let entrance = chat.row_motion.entrance(&item.id, now, reduced);
+            let mut entrance = chat.row_motion.entrance(&item.id, now, reduced);
+            // The first row carries the space above the thread: a row
+            // handed off from the bubble glides from that much higher, so
+            // the message itself starts where the bubble was.
+            if ix == 0
+                && let Some(Entrance {
+                    grow: Some(grow), ..
+                }) = entrance.as_mut()
+            {
+                grow.glide_from = grow.glide_from.map(|from| from - THREAD_START);
+            }
             let body = open.then(|| {
                 let render_ctx = RenderCtx {
                     selection: selection.clone(),
@@ -3657,6 +3670,43 @@ mod motion_tests {
         );
         assert_glides(&tops[0], "the handed-off row");
         assert_glides(&tops[1], "an older row");
+    }
+
+    /// In a new task the first message is the thread's first row, which
+    /// also holds the space above the thread. It still starts exactly where
+    /// the bubble was, rather than that space lower.
+    #[gpui::test]
+    fn a_new_tasks_first_row_takes_over_from_the_bubble_without_a_jump(cx: &mut TestAppContext) {
+        let clock = Clock::start();
+        let (chat, cx) = pane(cx, 0);
+        chat.update(cx, |chat, _| {
+            let preview = sending::SendPreview::new(Some("s1".into()), "hello", &[])
+                .capture_timeline(&chat.timeline);
+            chat.sending_previews.insert("send-1".into(), preview);
+        });
+        redraw(&chat, cx);
+        let start = motion::ENTER.settle * 2;
+        clock.at(start);
+        redraw(&chat, cx);
+        let bubble = bounds(cx, "pending-send-body");
+
+        chat.update(cx, |chat, cx| {
+            chat.handle_service_event(
+                AgentServiceEvent::TimelineItem {
+                    session_id: "s1".into(),
+                    run_id: Some("run-1".into()),
+                    item: user_item("mine", "hello"),
+                },
+                cx,
+            );
+        });
+        let tops = tops_through_entrance(&chat, &clock, start, &["timeline-row-mine"], cx);
+        assert!(
+            (tops[0][0] - bubble.origin.y).abs() <= px(1.),
+            "the row starts where the bubble was: {bubble:?} then {:?}",
+            tops[0]
+        );
+        assert_glides(&tops[0], "the handed-off row");
     }
 
     /// A row from a real host carries a run-local identity, and the

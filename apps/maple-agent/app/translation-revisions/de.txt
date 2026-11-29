@@ -140,7 +140,6 @@ chat-jump-label f3ce8a715feca58c
 chat-jump-latest 7f49bb374f8dbccb
 chat-jump-new 03b9abc7bb3cf0bd
 chat-jump-new-label f99f068e500c6012
-chat-jump-working 439d39d6b3266099
 chat-load-tasks-retry 4918f068cbce4611
 chat-loading-archive-count a8b08804062076de
 chat-loading-archived 538197aecb4268fa

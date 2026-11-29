@@ -1528,8 +1528,9 @@ chat-history-newer = 최신 메시지 불러오기
 chat-jump-latest = 최신으로 이동
 # The jump button's spoken name; $status is what it shows, such as Maple has a question.
 chat-jump-label = 최신으로 이동, { $status }
-chat-jump-working = Maple이 작업하는 중이에요
+# $count is how many replies arrived.
 chat-jump-new = 새 메시지
+# $count is how many replies arrived since the reader scrolled up.
 chat-jump-new-label = 새 메시지 { $count }개
 # $date is the day the task started: Today, Yesterday or a date such as Nov 21.
 chat-history-start = 작업 시작 · { $date }

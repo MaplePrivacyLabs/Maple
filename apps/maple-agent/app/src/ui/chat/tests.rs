@@ -13580,6 +13580,76 @@ mod state_tests {
         );
     }
 
+    /// The answer keeps the keys while the reader scrolls its card out of
+    /// view: the list keeps drawing the row, so typing still lands in it.
+    #[gpui::test]
+    fn test_an_answer_scrolled_away_still_takes_typing(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, cx| {
+            chat.sidebar_collapsed = true;
+            chat.selected_session = Some("s1".to_string());
+            chat.replace_timeline(long_timeline());
+            chat.pending_questions = vec![pending_question("q1", false)];
+            chat.ensure_question_input(cx);
+            chat.question_focus_pending = true;
+        });
+        cx.update(|_, app| app.set_reduce_motion(true));
+        redraw_chat(&chat, cx);
+        redraw_chat(&chat, cx);
+        let input = cx.update(|_, app| chat.read(app).pending_question_input.clone().unwrap());
+        let answer = cx.update(|_, app| input.read(app).focus_handle(app));
+        assert!(
+            cx.update(|window, _| answer.is_focused(window)),
+            "the answer has the keys"
+        );
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        redraw_chat(&chat, cx);
+        assert!(
+            !following_tail(&chat, cx),
+            "the reader scrolled the card away"
+        );
+        cx.simulate_input("abc");
+        redraw_chat(&chat, cx);
+        assert_eq!(cx.update(|_, app| input.read(app).text()), "abc");
+    }
+
+    /// A card that closes by itself hands the keys back only from its
+    /// answer: a field the user moved to meanwhile keeps them.
+    #[gpui::test]
+    fn test_a_card_closing_leaves_keys_it_did_not_have(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, cx| {
+            chat.sidebar_collapsed = true;
+            chat.selected_session = Some("s1".to_string());
+            chat.replace_timeline(long_timeline());
+            chat.pending_questions = vec![pending_question("q1", false)];
+            chat.ensure_question_input(cx);
+            chat.question_focus_pending = true;
+        });
+        cx.update(|_, app| app.set_reduce_motion(true));
+        redraw_chat(&chat, cx);
+        redraw_chat(&chat, cx);
+        let elsewhere = cx.update(|window, app| {
+            let handle = app.focus_handle();
+            window.focus(&handle, app);
+            handle
+        });
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, cx| {
+            chat.handle_service_event(
+                AgentServiceEvent::QuestionResolved {
+                    request_id: "q1".into(),
+                },
+                cx,
+            );
+        });
+        redraw_chat(&chat, cx);
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| assert!(chat.pending_questions.is_empty()));
+        assert!(
+            cx.update(|window, _| elsewhere.is_focused(window)),
+            "the field the user moved to keeps the keys"
+        );
+    }
+
     /// A question is the thread's last row: in view only at the bottom,
     /// scrolled with the rows, and a wheel over it scrolls the thread.
     #[gpui::test]
@@ -13853,8 +13923,8 @@ mod state_tests {
         assert!(cx.debug_bounds("question-card").is_some());
     }
 
-    /// Reaching the top without the wheel (keys, the scrollbar) still loads
-    /// the older page, now that no button asks for it.
+    /// Reaching the top by keys, with no wheel event, still loads the older
+    /// page.
     #[gpui::test]
     fn test_reaching_the_top_without_the_wheel_loads_older_history(cx: &mut TestAppContext) {
         let (chat, cx) = chat_window(cx, |chat, _cx| {
@@ -14117,8 +14187,7 @@ mod state_tests {
         );
     }
 
-    /// There is no button for older history: scrolling back shows when the
-    /// messages in view were sent.
+    /// Scrolling back shows when the messages in view were sent.
     #[gpui::test]
     fn test_scrolling_back_shows_the_date_chip(cx: &mut TestAppContext) {
         let (chat, cx) = chat_window(cx, |chat, _cx| {

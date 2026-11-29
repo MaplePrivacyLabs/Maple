@@ -11,15 +11,15 @@
 //!
 //! A question or permission request is the thread's last item, so it is in
 //! view only at the bottom; the jump button is the way to it. Each floating
-//! control is one element that eases in and out on [`motion::FLOAT`] and
-//! keeps drawing while it leaves, so turning back mid-way carries on from
+//! control is one element that eases in on [`motion::FLOAT`] and out on
+//! [`motion::FLOAT_OUT`], and keeps drawing while it leaves, so turning back mid-way carries on from
 //! where it is drawn.
 
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Context, Div, FontWeight, Hsla, IntoElement, Pixels, SharedString, Window, div,
-    prelude::*, px, rems,
+    AnyElement, Context, Div, Focusable as _, FontWeight, Hsla, IntoElement, Pixels, SharedString,
+    Window, div, prelude::*, px, rems,
 };
 
 use super::ChatScreen;
@@ -212,6 +212,14 @@ pub(super) struct TailCard {
     /// Its natural height, measured as it paints; the transcript's own
     /// row heights are pruned as their entrances end.
     heights: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, Pixels>>>,
+    /// The answer's focus handle, on the card's row: the list keeps drawing
+    /// a row whose handle has the keys, so typing still lands while the
+    /// reader scrolls the card away.
+    focus: Option<gpui::FocusHandle>,
+    /// The answer box that last went, until it is known whether its card
+    /// went too, and then until render can see whether it had the keys.
+    answer_left: Option<gpui::FocusHandle>,
+    handing_back: Option<Option<gpui::FocusHandle>>,
 }
 
 /// When `created_ms` was, on this computer's clock.
@@ -682,13 +690,18 @@ impl ChatScreen {
         if self.floating.focused && !to_card {
             self.screen_focus_pending = true;
         }
+        self.go_to_latest(to_card, cx);
+        cx.notify();
+    }
+
+    /// To the end of the thread: a glide, or a reload of the latest page
+    /// when the window is behind it (a newer page, or live activity it
+    /// missed). The answer still takes the keys once the reader is there.
+    fn go_to_latest(&mut self, to_card: bool, cx: &mut Context<Self>) {
         if self.pages.after
             || self.pages.has_missed_live()
             || (self.pages.snapshot_partial && !self.is_run_active())
         {
-            // The latest page loads in place of a glide, as it does when
-            // live activity was missed; the answer still takes the keys
-            // once the reader is at the end.
             if to_card {
                 self.question_focus_pending = true;
             }
@@ -696,7 +709,6 @@ impl ChatScreen {
         } else {
             self.start_glide(to_card, cx);
         }
-        cx.notify();
     }
 
     /// The question card is the thread's last row. A key that answers it
@@ -746,14 +758,18 @@ impl ChatScreen {
     }
 
     /// Any wheel, press or key on the transcript takes over from a glide.
+    /// The reader is reading now: an answer that was to take the keys on
+    /// landing waits for the next jump.
     pub(super) fn cancel_glide(&mut self) {
-        self.floating.glide = None;
+        if self.floating.glide.take().is_some() {
+            self.question_focus_pending = false;
+        }
     }
 
     /// Advance a glide; called once a frame before the list lays out.
     pub(super) fn step_glide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.floating.reveal_card) {
-            self.start_glide(true, cx);
+            self.go_to_latest(true, cx);
         }
         let Some(glide) = self.floating.glide else {
             return;
@@ -761,7 +777,7 @@ impl ChatScreen {
         // Something else moved the list since the last frame: it leads.
         let top = -self.list_state.scroll_px_offset_for_scrollbar().y;
         if (top - glide.at).abs() > px(2.) {
-            self.floating.glide = None;
+            self.cancel_glide();
             return;
         }
         let now = motion::now();
@@ -798,7 +814,13 @@ impl ChatScreen {
     /// Keep the card's row in the list in step with the question shown:
     /// it is one past the last timeline row while a question waits, and
     /// while an answered card closes at the tail.
-    pub(super) fn sync_tail_card(&mut self, following: bool, now: Instant, reduced: bool) {
+    pub(super) fn sync_tail_card(
+        &mut self,
+        following: bool,
+        now: Instant,
+        reduced: bool,
+        cx: &gpui::App,
+    ) {
         let request = self
             .current_question()
             .map(|question| question.request_id.clone());
@@ -834,14 +856,65 @@ impl ChatScreen {
             card.arrived = None;
         }
         let want = card.request.is_some() || card.closing.is_some();
-        if want != card.in_list {
+        let focus = self
+            .pending_question_input
+            .as_ref()
+            .filter(|_| card.request.is_some())
+            .map(|input| input.read(cx).focus_handle(cx));
+        if want != card.in_list || (want && focus != card.focus) {
             let rows = self.timeline.len();
-            if want {
-                self.list_state.splice(rows..rows, 1);
+            let old = if card.in_list {
+                rows..rows + 1
             } else {
-                self.list_state.splice(rows..rows + 1, 0);
+                rows..rows
+            };
+            if want {
+                self.list_state.splice_focusable(old, [focus.clone()]);
+            } else {
+                self.list_state.splice(old, 0);
             }
-            self.floating.card.in_list = want;
+            card.in_list = want;
+            card.focus = focus.filter(|_| want);
+        }
+    }
+
+    /// The card's answer box is going. Its handle waits to see whether
+    /// another card replaces it.
+    pub(super) fn note_answer_left(&mut self, answer: gpui::FocusHandle) {
+        self.floating.card.answer_left = Some(answer);
+    }
+
+    /// The card closed with nothing after it. If its answer box had the
+    /// keys, the composer takes them back rather than leaving them on a box
+    /// now gone; a field the user moved to meanwhile keeps them.
+    pub(super) fn release_answered_card(&mut self) {
+        let left = self.floating.card.answer_left.take();
+        if self.current_question().is_none() {
+            self.floating.card.handing_back = Some(left);
+        }
+    }
+
+    /// Whether the closed card had the keys, in its answer box or, after a
+    /// click on it, the transcript around it; asked once, from render.
+    pub(super) fn answer_had_keys(&mut self, window: &Window) -> bool {
+        let Some(answer) = self.floating.card.handing_back.take() else {
+            return false;
+        };
+        answer.is_some_and(|answer| answer.is_focused(window))
+            || self
+                .transcript_focus
+                .as_ref()
+                .is_some_and(|transcript| transcript.is_focused(window))
+    }
+
+    /// A reset gives every row a fresh item, dropping the card row's focus
+    /// handle with it: put the handle back.
+    pub(super) fn restore_card_focus(&self) {
+        let card = &self.floating.card;
+        if card.in_list && card.focus.is_some() {
+            let rows = self.timeline.len();
+            self.list_state
+                .splice_focusable(rows..rows + 1, [card.focus.clone()]);
         }
     }
 
@@ -1057,7 +1130,8 @@ impl ChatScreen {
     }
 
     /// The jump button over the transcript's bottom edge (see the module
-    /// docs). `show`: the reader is scrolled up and no glide is under way.
+    /// docs). `show`: the reader is scrolled up, or the window missed live
+    /// activity it must reload, and no glide is under way.
     pub(super) fn render_jump(
         &mut self,
         show: bool,
@@ -1068,12 +1142,14 @@ impl ChatScreen {
         let reduced = cx.reduce_motion();
         // At the end everything below has been read, whether the button
         // is still fading or already gone (a long glide outlasts it).
-        if !show && self.list_state.is_following_tail() {
+        if self.list_state.is_following_tail() {
             self.floating.caught_up();
         }
         // The button leaving from under the keyboard (a wheel to the end, a
         // jump) hands the keys back to the composer.
+        // A jump to the card leaves them for its answer when it lands.
         if !show
+            && !self.floating.glide.is_some_and(|glide| glide.to_card)
             && self
                 .floating
                 .focus
@@ -1428,7 +1504,7 @@ impl ChatScreen {
         // Words: the open chip's lead says the count, so they drop it.
         let words: SharedString = match jump {
             Jump::Latest => tr("chat-jump-latest"),
-            Jump::Working => tr("chat-jump-working"),
+            Jump::Working => tr("chat-turn-working"),
             Jump::New { .. } => {
                 crate::ui::i18n::tr_args("chat-jump-new", [("count", (n as i64).into())])
             }

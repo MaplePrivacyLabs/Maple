@@ -3642,6 +3642,7 @@ impl ChatScreen {
         self.messages = Default::default();
         self.list_state
             .reset_with_uniform_height(self.list_rows(), TRANSCRIPT_ROW_ESTIMATE);
+        self.restore_card_focus();
         if let Some(old_navigation_order) = old_navigation_order {
             self.reconcile_timeline_application_selection(&old_navigation_order);
         }
@@ -3677,7 +3678,7 @@ impl ChatScreen {
             settings.chat_font_size,
         );
         if !self.timeline.is_empty() {
-            self.list_state.remeasure_items(0..self.timeline.len());
+            self.list_state.remeasure_items(0..self.list_rows());
         }
         // Settings is a different mounted entity, so its focus handle becomes
         // stale when Chat is restored even when no preference changed. This
@@ -4048,14 +4049,6 @@ impl ChatScreen {
             .find(|question| question.session_id == selected)
     }
 
-    /// The card the keyboard was on closed with nothing after it: the
-    /// keys go back to the composer rather than to a button now gone.
-    fn release_answered_card(&mut self) {
-        if self.current_question().is_none() {
-            self.screen_focus_pending = true;
-        }
-    }
-
     /// Start the displayed card over: drop the step state and the answer
     /// input, then recreate the input when a question is showing.
     fn reset_question_card(&mut self, cx: &mut Context<Self>) {
@@ -4064,6 +4057,7 @@ impl ChatScreen {
         self.question_step_answers.clear();
         self.question_collapsed = false;
         if let Some(input) = self.pending_question_input.take() {
+            self.note_answer_left(input.read(cx).focus_handle(cx));
             input.update(cx, |input, cx| input.clear(cx));
         }
         if self.current_question().is_some() {
@@ -5342,9 +5336,11 @@ impl ChatScreen {
             // message nobody reads and look like a stall.
             self.notice = Some(UiText::key("chat-answer-first"));
             self.question_collapsed = false;
-            self.question_focus_pending = true;
-            // Further up the thread, the card is below the reader: go to it.
-            self.question_out_of_view(cx);
+            // Further up the thread, the card is below the reader: go to it,
+            // and the landing hands its answer the keys.
+            if !self.question_out_of_view(cx) {
+                self.question_focus_pending = true;
+            }
             cx.notify();
             return;
         }
@@ -7791,7 +7787,7 @@ impl ChatScreen {
         }
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.refresh_locale(cx));
-        self.list_state.remeasure_items(0..self.timeline.len());
+        self.list_state.remeasure_items(0..self.list_rows());
     }
 }
 
@@ -7846,7 +7842,7 @@ impl Render for ChatScreen {
         // items validate as unavailable and shortcuts fall through. The
         // login screen's fields leaving, or a rename field closing, can
         // leave it that way; the screen takes focus back.
-        if window.focused(cx).is_none() {
+        if self.answer_had_keys(window) || window.focused(cx).is_none() {
             self.screen_focus_pending = true;
         }
         if self.screen_focus_pending
