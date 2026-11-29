@@ -105,8 +105,8 @@ pub(crate) const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;
 /// result holds a full screenshot. The transcript keeps tool results
 /// verbatim, so without a bound every screenshot would be re-uploaded on
 /// every later turn.
-const MAX_RETAINED_TOOL_RESULT_IMAGES: usize = 3;
-const SUPERSEDED_IMAGE_MARKER: &str = "[Earlier screenshot omitted from this request. Take a new observation if the current screen matters.]";
+pub(super) const MAX_RETAINED_TOOL_RESULT_IMAGES: usize = 3;
+pub(super) const SUPERSEDED_IMAGE_MARKER: &str = "[Earlier screenshot omitted from this request. Take a new observation if the current screen matters.]";
 
 const KIMI_K3_MODEL_ID: &str = "kimi-k3";
 

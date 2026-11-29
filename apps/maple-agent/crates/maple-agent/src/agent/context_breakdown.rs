@@ -8,11 +8,15 @@ use pi_coding_agent::SessionMessage;
 use pi_coding_agent::compaction::CompactionSettings;
 
 use super::AgentContextBreakdown;
+use super::provider::{MAX_RETAINED_TOOL_RESULT_IMAGES, SUPERSEDED_IMAGE_MARKER};
 
 impl AgentContextBreakdown {
     /// Every category together; `compact_at` is not one.
     pub fn total(&self) -> u64 {
-        self.instructions + self.summary + self.messages + self.tool_results + self.images
+        // A peer's parts are untrusted, so their sum must not overflow.
+        [self.summary, self.messages, self.tool_results, self.images]
+            .into_iter()
+            .fold(self.instructions, u64::saturating_add)
     }
 
     /// The breakdown of a loaded task: `messages`, its model context, on
@@ -23,7 +27,21 @@ impl AgentContextBreakdown {
         model: Option<&Model>,
         compaction: &CompactionSettings,
     ) -> Option<Self> {
-        let image = image_tokens();
+        // A model without image input is sent a short note in place of images.
+        let image = if model.is_none_or(Model::supports_images) {
+            image_tokens()
+        } else {
+            0
+        };
+        // Each request sends only the newest tool images; older ones go as a marker.
+        let mut superseded = messages
+            .iter()
+            .map(|message| match message {
+                SessionMessage::Llm(Message::ToolResult(result)) => image_count(&result.content),
+                _ => 0,
+            })
+            .sum::<u64>()
+            .saturating_sub(MAX_RETAINED_TOOL_RESULT_IMAGES as u64);
         // The transcript's system messages declare the prompt and the
         // tools, and later ones change them. A request sends what they add
         // up to, each tool once, so they count once, as that.
@@ -45,13 +63,18 @@ impl AgentContextBreakdown {
                     breakdown.messages += text;
                     breakdown.images += images * image;
                 }
+                // Every request leaves out a failed or aborted reply.
+                SessionMessage::Llm(Message::Assistant(reply)) if reply.is_failure() => {}
                 SessionMessage::Llm(reply @ Message::Assistant(_)) => {
                     breakdown.messages += estimate_message_tokens(reply);
                 }
                 SessionMessage::Llm(llm @ Message::ToolResult(result)) => {
                     let (text, images) = text_and_images(llm, &result.content);
-                    breakdown.tool_results += text;
-                    breakdown.images += images * image;
+                    let omitted = images.min(superseded);
+                    superseded -= omitted;
+                    breakdown.tool_results +=
+                        text + omitted * estimate_text_tokens(SUPERSEDED_IMAGE_MARKER);
+                    breakdown.images += (images - omitted) * image;
                 }
                 SessionMessage::Custom(custom) => {
                     breakdown.messages += text_tokens(&custom.content);
@@ -125,8 +148,9 @@ fn text_and_images(message: &Message, content: &[Content]) -> (u64, u64) {
 mod tests {
     use pi_ai::faux::{faux_message, faux_tool_call};
     use pi_ai::{
-        AssistantContent, Content, Message, Model, Tool, ToolResultMessage, UserMessage,
-        estimate_message_tokens, estimate_text_tokens, estimate_tool_tokens,
+        AssistantContent, AssistantMessage, Content, InputModality, Message, Model, StopReason,
+        Tool, ToolResultMessage, UserMessage, estimate_message_tokens, estimate_text_tokens,
+        estimate_tool_tokens,
     };
     use pi_coding_agent::SessionMessage;
     use pi_coding_agent::compaction::{
@@ -138,16 +162,30 @@ mod tests {
     use serde_json::json;
 
     use super::AgentContextBreakdown;
+    use crate::agent::provider::{MAX_RETAINED_TOOL_RESULT_IMAGES, SUPERSEDED_IMAGE_MARKER};
 
     /// What Pi's request estimator charges for an image, whatever its size.
     const IMAGE: u64 = 1_372;
 
+    /// A model that reads images.
     fn model(context_window: u64) -> Model {
         serde_json::from_value(json!({
             "id": "glm-5-3", "name": "GLM 5.3", "api": "openai-completions",
             "provider": "maple", "contextWindow": context_window, "maxTokens": 8_000,
+            "input": ["text", "image"],
         }))
         .unwrap()
+    }
+
+    fn screenshot() -> Content {
+        Content::image("iVBORw0KGgo=", "image/png")
+    }
+
+    fn reply(text: &str, stop_reason: StopReason) -> SessionMessage {
+        SessionMessage::Llm(Message::Assistant(AssistantMessage {
+            stop_reason,
+            ..faux_message(vec![AssistantContent::text(text)])
+        }))
     }
 
     fn system(message: serde_json::Value) -> SessionMessage {
@@ -381,6 +419,90 @@ mod tests {
             AgentContextBreakdown::of_session(&[shell(true)], Some(&model), &settings),
             None
         );
+    }
+
+    #[test]
+    fn only_the_newest_tool_images_are_sent_as_images() {
+        let kept = MAX_RETAINED_TOOL_RESULT_IMAGES as u64;
+        let one = || tool_result(vec![Content::text("Took a screenshot"), screenshot()]);
+        // Two more than are kept: the oldest and the first of the pair go as markers.
+        let mut messages = vec![
+            user(vec![Content::text("Like this"), screenshot()]),
+            one(),
+            tool_result(vec![
+                Content::text("Took two screenshots"),
+                screenshot(),
+                screenshot(),
+            ]),
+        ];
+        messages.extend((1..kept).map(|_| one()));
+        let breakdown = AgentContextBreakdown::of_session(
+            &messages,
+            Some(&model(200_000)),
+            &CompactionSettings::default(),
+        )
+        .unwrap();
+        // The user's image is never superseded.
+        assert_eq!(breakdown.images, (1 + kept) * IMAGE);
+        assert_eq!(
+            breakdown.tool_results,
+            kept * estimate_text_tokens("Took a screenshot")
+                + estimate_text_tokens("Took two screenshots")
+                + 2 * estimate_text_tokens(SUPERSEDED_IMAGE_MARKER)
+        );
+        assert_eq!(breakdown.messages, estimate_text_tokens("Like this"));
+    }
+
+    #[test]
+    fn a_model_without_image_input_is_sent_no_images() {
+        let blind = Model {
+            input: vec![InputModality::Text],
+            ..model(200_000)
+        };
+        let messages = [
+            user(vec![Content::text("What is this?"), screenshot()]),
+            tool_result(vec![
+                Content::text("Read image file [image/png]"),
+                screenshot(),
+            ]),
+        ];
+        let breakdown = AgentContextBreakdown::of_session(
+            &messages,
+            Some(&blind),
+            &CompactionSettings::default(),
+        )
+        .unwrap();
+        assert_eq!(breakdown.images, 0);
+        assert_eq!(breakdown.messages, estimate_text_tokens("What is this?"));
+        assert_eq!(
+            breakdown.tool_results,
+            estimate_text_tokens("Read image file [image/png]")
+        );
+    }
+
+    #[test]
+    fn a_failed_or_aborted_reply_is_left_out_as_requests_leave_it_out() {
+        let messages = [
+            user(vec![Content::text("Explain the bug.")]),
+            reply("The bug is in", StopReason::Aborted),
+            user(vec![Content::text("Go on.")]),
+            reply("It looks like the parser", StopReason::Error),
+            reply("The parser drops the last line.", StopReason::Stop),
+        ];
+        let breakdown =
+            AgentContextBreakdown::of_session(&messages, None, &CompactionSettings::default())
+                .unwrap();
+        assert_eq!(
+            breakdown.messages,
+            estimate(&messages[0]) + estimate(&messages[2]) + estimate(&messages[4])
+        );
+    }
+
+    #[test]
+    fn a_peers_parts_total_without_overflowing() {
+        let breakdown: AgentContextBreakdown =
+            serde_json::from_value(json!({"instructions": u64::MAX, "images": 1})).unwrap();
+        assert_eq!(breakdown.total(), u64::MAX);
     }
 
     /// Hosts and viewers of different builds read each other's breakdown:

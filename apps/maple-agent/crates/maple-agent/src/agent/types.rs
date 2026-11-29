@@ -915,11 +915,15 @@ pub struct AgentContextBreakdown {
     /// What compactions and branch summaries left; zero until there is one.
     pub summary: u64,
     /// The user's prompts, the model's replies with their thinking and
-    /// tool calls, and extension messages, without their images.
+    /// tool calls, and extension messages, without their images. A failed
+    /// or aborted reply is not sent, so it does not count.
     pub messages: u64,
-    /// Tool output and the user's own shell commands, without images.
+    /// Tool output and the user's own shell commands, without images, and
+    /// the marker sent in place of each older tool image.
     pub tool_results: u64,
-    /// Every image a prompt, tool result or extension message holds.
+    /// The images a request carries: every prompt's and extension
+    /// message's, and only the newest tool results'. None for a model
+    /// without image input.
     pub images: u64,
     /// The context size past which the task compacts itself, compared
     /// with the meter's count as Pi's compaction check does: the model's
