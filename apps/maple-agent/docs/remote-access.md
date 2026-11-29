@@ -302,6 +302,12 @@ both itself and the page asks for the remote computer to be updated; its tasks
 keep the tools they have. The host needs the same account and pairing
 authority for these calls as for listing and switching integrations, and the
 controller rechecks it after this discovery.
+Reading what fills a task's context window, for the composer's context card,
+requires `context_breakdown_v1`. Agent 0.0.27 and earlier cannot decode the
+call, so a controller refuses it itself with a coded refusal, which the viewer
+reads as no breakdown; the context meter's own call needs no capability. The
+host answers only for a task it has loaded, with the meter's account authority,
+and the controller rechecks account and grant after this discovery.
 
 Pictures in replies need no capability or method. The execution computer copies
 them as it saves the reply and lists them in the reply's row; a controller reads
