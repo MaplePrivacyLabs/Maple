@@ -46,7 +46,9 @@ impl ChatScreen {
         self.step_glide(window, cx);
         // A question waiting on the reader is the thread's last row.
         let following = self.list_state.is_following_tail();
-        self.sync_tail_card(following, now, reduced, cx);
+        if self.sync_tail_card(following, now, reduced, cx) {
+            window.request_animation_frame();
+        }
         // The list follows its own tail: it snaps to the end on each
         // layout until the user scrolls up, and re-engages when the view
         // returns to the bottom. Every mutation goes through splice or

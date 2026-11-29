@@ -513,6 +513,14 @@ fn mark(ids: MarkIds, state: Mark, size: Pixels) -> Div {
 }
 
 impl ChatScreen {
+    /// The reader is at the thread's end, so has read what arrived below.
+    /// The bottom of a window whose newer rows were dropped is not: replies
+    /// counted while scrolled up may be among them. Rows that a window
+    /// missed live were never counted, so its bottom still is.
+    pub(super) fn at_thread_end(&self) -> bool {
+        self.list_state.is_following_tail() && !self.pages.after
+    }
+
     /// What the jump button says now.
     pub(super) fn jump_state(&self) -> Jump {
         if self.reload_pending {
@@ -708,6 +716,8 @@ impl ChatScreen {
             || (self.pages.snapshot_partial && !self.is_run_active())
         {
             if to_card {
+                // As a glide's landing does: a folded card has no answer to focus.
+                self.question_collapsed = false;
                 self.question_focus_pending = true;
             }
             self.reload_paged_latest(cx);
@@ -815,14 +825,15 @@ impl ChatScreen {
 
     /// Keep the card's row in the list in step with the question shown:
     /// it is one past the last timeline row while a question waits, and
-    /// while an answered card closes at the tail.
+    /// while an answered card closes at the tail. True while it grows in
+    /// or closes, so the caller asks for another frame.
     pub(super) fn sync_tail_card(
         &mut self,
         following: bool,
         now: Instant,
         reduced: bool,
         cx: &gpui::App,
-    ) {
+    ) -> bool {
         let request = self
             .current_question()
             .map(|question| question.request_id.clone());
@@ -847,7 +858,7 @@ impl ChatScreen {
         if card
             .closing
             .as_ref()
-            .is_some_and(|(_, _, at)| now.saturating_duration_since(*at) >= motion::PANEL.duration)
+            .is_some_and(|(_, _, at)| motion::progress(*at, motion::PANEL, now, reduced) >= 1.)
         {
             card.closing = None;
         }
@@ -878,6 +889,7 @@ impl ChatScreen {
             card.in_list = want;
             card.focus = focus.filter(|_| want);
         }
+        card.arrived.is_some() || card.closing.is_some()
     }
 
     /// The card's answer box is going. Its handle waits to see whether
@@ -886,13 +898,19 @@ impl ChatScreen {
         self.floating.card.answer_left = Some(answer);
     }
 
-    /// The card closed with nothing after it. If its answer box had the
+    /// The card closed. With nothing after it, if its answer box had the
     /// keys, the composer takes them back rather than leaving them on a box
-    /// now gone; a field the user moved to meanwhile keeps them.
+    /// now gone; a field the user moved to meanwhile keeps them. A queued
+    /// card that takes over further up waits for the jump, as one arriving
+    /// there does, unless a jump is already on its way to it.
     pub(super) fn release_answered_card(&mut self) {
         let left = self.floating.card.answer_left.take();
         if self.current_question().is_none() {
             self.floating.card.handing_back = Some(left);
+        } else {
+            self.question_focus_pending &= self.list_state.is_following_tail()
+                || self.floating.glide.is_some()
+                || self.reload_pending;
         }
     }
 
@@ -940,9 +958,8 @@ impl ChatScreen {
         if let Some((question, step, at)) = &self.floating.card.closing {
             // It closes its space as a panel does, and its content fades
             // faster, as a popover leaves.
-            let t = motion::progress(*at, motion::PANEL, now, false);
-            let fade = motion::progress(*at, motion::REVEAL, now, false);
-            window.request_animation_frame();
+            let t = motion::progress(*at, motion::PANEL, now, reduced);
+            let fade = motion::progress(*at, motion::REVEAL, now, reduced);
             let natural = heights.borrow().get(CARD_ROW).copied();
             let card = render_question_card(
                 question,
@@ -1146,7 +1163,7 @@ impl ChatScreen {
         let reduced = cx.reduce_motion();
         // At the end everything below has been read, whether the button
         // is still fading or already gone (a long glide outlasts it).
-        if self.list_state.is_following_tail() {
+        if self.at_thread_end() {
             self.floating.caught_up();
         }
         // The button leaving from under the keyboard (a wheel to the end, a

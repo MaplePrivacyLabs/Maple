@@ -3466,6 +3466,10 @@ impl ChatScreen {
                     Ok(detail) => detail,
                     Err(message) => {
                         this.finish_loading(&session_id);
+                        // A jump that could not reload leaves the answer for the next jump.
+                        if mode.is_reload() && !this.list_state.is_following_tail() {
+                            this.question_focus_pending = false;
+                        }
                         this.sync_sidebar_selection(cx);
                         this.notice = Some(message.into());
                         cx.notify();
@@ -7624,7 +7628,7 @@ impl ChatScreen {
                     if self.is_selected(session_id) {
                         self.floating.run_finished(
                             matches!(terminal, maple_agent::agent::AgentRunTerminal::Failed),
-                            self.list_state.is_following_tail(),
+                            self.at_thread_end(),
                         );
                     }
                     // The markers follow the latest terminal: a completion
