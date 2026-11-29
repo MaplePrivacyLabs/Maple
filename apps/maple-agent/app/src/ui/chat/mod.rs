@@ -41,6 +41,7 @@ pub(crate) mod computers;
 use computers::{Computer, Destination, Navigate, NavigationChanged};
 mod attachments;
 mod dialogs;
+mod drafts;
 mod effort;
 mod feedback;
 mod navigation;
@@ -577,6 +578,18 @@ pub struct ChatScreen {
     /// Context limit used with the estimate above.
     context_limit: i64,
     composer: Option<Entity<TextInput>>,
+    /// Which draft target the text currently in `self.composer` belongs to.
+    /// Updated only when the composer swaps or transfers, so intermediate
+    /// state transitions (`finish_loading` before `set_active_session`) never
+    /// misattribute one task's text to another.
+    composer_draft_target: crate::settings::ComposerDraftTarget,
+    /// Per-session and new-chat unsent composer text drafts for this computer.
+    composer_drafts: HashMap<crate::settings::ComposerDraftTarget, String>,
+    /// Targets modified locally before initial persisted drafts finish loading.
+    edited_composer_drafts: HashSet<crate::settings::ComposerDraftTarget>,
+    /// True once persisted drafts for this account have been hydrated so edits
+    /// may safely persist without overwriting unread saved drafts.
+    composer_drafts_loaded: bool,
     /// Persisted opt-in for modal editing in this composer only.
     composer_vim_enabled: bool,
     /// Whether new messages steer an active run rather than wait in its queue.
@@ -1087,6 +1100,7 @@ impl ChatScreen {
         cx: &mut Context<Self>,
     ) {
         self.selected_session = selected;
+        self.composer_draft_target = self.active_draft_target();
         self.fill_empty_composer(draft, cx);
         self.booting = false;
     }
@@ -1109,7 +1123,8 @@ impl ChatScreen {
     }
 
     pub fn new(backend: Arc<AgentBackend>, user_id: String, cx: &mut Context<Self>) -> Self {
-        let this = Self::new_mounted(backend, user_id, cx);
+        let mut this = Self::new_mounted(backend, user_id, cx);
+        this.load_composer_drafts(cx);
         this.start(cx);
         this
     }
@@ -1562,8 +1577,8 @@ impl ChatScreen {
     /// The composer text moved: refresh the derived state the render path
     /// reads (send button enablement, slash palette rows).
     fn composer_changed(&mut self, composer: &Entity<TextInput>, cx: &mut Context<Self>) {
-        let input = composer.read(cx);
-        let text = input.text_ref();
+        let text = composer.read(cx).text();
+        self.sync_live_composer_draft(&text, text.is_empty());
         let has_text = !text.trim().is_empty();
         let entries = match text.strip_prefix('/') {
             Some(token) if !token.contains(char::is_whitespace) && !token.contains('/') => {
@@ -1646,6 +1661,10 @@ impl ChatScreen {
             ledger_context_tokens: 0,
             context_limit: 0,
             composer: None,
+            composer_draft_target: crate::settings::ComposerDraftTarget::NewTask,
+            composer_drafts: HashMap::new(),
+            edited_composer_drafts: HashSet::new(),
+            composer_drafts_loaded: false,
             composer_vim_enabled: settings.composer_vim_enabled,
             steer_active_run_messages: settings.steer_active_run_messages,
             application_vim_enabled: settings.application_vim_enabled,
@@ -2213,11 +2232,15 @@ impl ChatScreen {
             // without overriding the newer navigation intent.
             return;
         }
-        self.begin_navigation();
         if self.draft {
+            self.begin_navigation();
             self.sync_sidebar_selection(cx);
         } else {
+            self.abandon_queue_edit(cx);
+            self.begin_navigation();
+            self.loading_session = None;
             self.clear_selected_session_presentation(cx);
+            self.switch_composer_draft(self.active_draft_target(), cx);
         }
         self.set_project_context(Some(project_root), cx);
         // Starting a draft changes no task inventory. Reloading every host's
@@ -2749,10 +2772,12 @@ impl ChatScreen {
         // land on top of the empty screen. It works while the runtime
         // boots too (no task is needed); the boot's own auto-select then
         // yields to it.
+        self.abandon_queue_edit(cx);
         self.begin_navigation();
         self.loading_session = None;
         self.clear_selected_session_presentation(cx);
         self.draft = true;
+        self.switch_composer_draft(self.active_draft_target(), cx);
         // The draft starts from this project's defaults.
         self.permission_mode = self.new_task_permission_mode;
         self.refresh_draft_mcp(cx);
@@ -2948,6 +2973,7 @@ impl ChatScreen {
             .filter(|shown| !shown.trim().is_empty())
             .unwrap_or_else(|| action.text());
         self.remember_prompt(&text);
+        self.set_composer_draft(crate::settings::ComposerDraftTarget::NewTask, "", true);
         if let Some(composer) = self.composer.clone() {
             composer.update(cx, |input, cx| input.clear(cx));
         }
@@ -3403,6 +3429,7 @@ impl ChatScreen {
         if matches!(mode, LoadMode::Select) {
             self.reload_pending = false;
         }
+        let selecting = matches!(mode, LoadMode::Select);
         let generation = match mode {
             LoadMode::Select => {
                 self.project_folder_dialog = None;
@@ -3415,14 +3442,20 @@ impl ChatScreen {
             self.reload_pending = true;
         }
         let revision = *self.timeline_revisions.get(session_id).unwrap_or(&0);
-        if matches!(mode, LoadMode::Select) && !self.is_selected(session_id) {
-            if self.loading_session.as_deref() != Some(session_id) {
-                self.loading_timeline.clear();
-                self.loading_since = Some(motion::now());
-                self.schedule_loading_spinner(cx);
+        if selecting {
+            if !self.is_selected(session_id) {
+                self.abandon_queue_edit(cx);
+                if self.loading_session.as_deref() != Some(session_id) {
+                    self.loading_timeline.clear();
+                    self.loading_since = Some(motion::now());
+                    self.schedule_loading_spinner(cx);
+                }
+                self.loading_session = Some(session_id.to_string());
+                self.loading_generation = self.selection_generation;
+            } else if self.loading_session.is_some() {
+                self.loading_session = None;
             }
-            self.loading_session = Some(session_id.to_string());
-            self.loading_generation = self.selection_generation;
+            self.switch_composer_draft(self.active_draft_target(), cx);
             self.sync_sidebar_selection(cx);
             cx.notify();
         }
@@ -3463,6 +3496,7 @@ impl ChatScreen {
                     Ok(detail) => detail,
                     Err(message) => {
                         this.finish_loading(&session_id);
+                        this.switch_composer_draft(this.active_draft_target(), cx);
                         this.sync_sidebar_selection(cx);
                         this.notice = Some(message.into());
                         cx.notify();
@@ -3921,9 +3955,6 @@ impl ChatScreen {
         self.step_permissions.clear();
         self.turn_changes.clear();
         self.open_changes.clear();
-        if let Some(composer) = self.composer.clone() {
-            composer.update(cx, |input, cx| input.reset_vim_context(cx));
-        }
         // Release the hold while the previous session id is still selected.
         self.abandon_queue_edit(cx);
         self.selected_session = None;
@@ -3979,10 +4010,14 @@ impl ChatScreen {
         stored_summaries: HashMap<String, SharedString>,
         cx: &mut Context<Self>,
     ) {
+        let transferring_first_send = self.pending_first_send.is_some();
+        let changed = self.selected_session.as_deref() != Some(session.id.as_str());
+        if changed && !transferring_first_send {
+            self.abandon_queue_edit(cx);
+        }
         // Every snapshot installation completes the matching open, including
         // recovery and a newly created task. Keep a newer pending open intact.
         self.finish_loading(&session.id);
-        let changed = self.selected_session.as_deref() != Some(session.id.as_str());
         if changed {
             // Everything the previous task showed goes; the new task's own
             // subagents and summaries arrive with the snapshot below.
@@ -4002,6 +4037,13 @@ impl ChatScreen {
         }
         self.selected_session = Some(session.id.clone());
         self.draft = false;
+        if transferring_first_send
+            && self.composer_draft_target == crate::settings::ComposerDraftTarget::NewTask
+        {
+            self.transfer_new_task_draft_to_session(&session.id, cx);
+        } else {
+            self.switch_composer_draft(self.active_draft_target(), cx);
+        }
         self.sync_sidebar(cx);
         let previous_root = self.project_root.clone();
         if self.set_project_context(Some(project_root.clone()), cx) && previous_root.is_some() {
@@ -6756,6 +6798,7 @@ impl ChatScreen {
     /// the sent message then shows in opens from that height, so the
     /// transcript between them holds still instead of dropping.
     fn clear_composer_for_send(&mut self, cx: &mut Context<Self>) {
+        self.set_composer_draft(self.composer_draft_target.clone(), "", true);
         let Some(composer) = self.composer.clone() else {
             return;
         };
@@ -7145,8 +7188,9 @@ impl ChatScreen {
                 self.snapshot_revision = detail.timeline_revision;
                 self.set_active_session(detail.session, detail.timeline, HashMap::new(), cx);
                 self.set_queue(detail.queue.items);
-            } else if self.selected_session.is_some() {
+            } else if let Some(deleted) = self.selected_session.clone() {
                 // The selected task was deleted while this client was away.
+                self.discard_session_draft(&deleted, cx);
                 self.new_session(cx);
             }
         }

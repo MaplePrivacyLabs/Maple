@@ -9775,6 +9775,9 @@ mod state_tests {
             for key in ["enter", "space"] {
                 chat.update(cx, |this, cx| {
                     this.selected_session = Some("s1".to_string());
+                    this.composer_draft_target = crate::settings::ComposerDraftTarget::Session {
+                        id: "s1".to_string(),
+                    };
                     this.draft = false;
                     this.replace_timeline(vec![user_item("u1", "hi")]);
                     this.sync_sidebar(cx);
@@ -9822,8 +9825,17 @@ mod state_tests {
                     assert_eq!(this.timeline.is_empty(), new_task);
                     assert_eq!(this.sessions.len(), 1);
                     assert_eq!(this.project_root.as_deref(), Some("/work/alpha"));
+                    assert_eq!(
+                        this.composer_draft_for_test(
+                            &crate::settings::ComposerDraftTarget::Session { id: "s1".into() }
+                        ),
+                        Some("Unsent draft")
+                    );
                 });
-                assert_eq!(composer.update(cx, |input, _| input.text()), "Unsent draft");
+                assert_eq!(
+                    composer.update(cx, |input, _| input.text()),
+                    if new_task { "" } else { "Unsent draft" }
+                );
             }
         }
     }

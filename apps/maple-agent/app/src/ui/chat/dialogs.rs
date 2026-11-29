@@ -414,7 +414,10 @@ impl ChatScreen {
     /// transcript, the side thread, and the queue. Questions stay queued
     /// per session.
     pub(super) fn leave_selected_session(&mut self, cx: &mut Context<Self>) {
+        self.abandon_queue_edit(cx);
+        self.loading_session = None;
         self.clear_selected_session_presentation(cx);
+        self.switch_composer_draft(self.active_draft_target(), cx);
     }
 
     /// Move one task between active, settled, and archived. The service
@@ -488,6 +491,7 @@ impl ChatScreen {
     /// Forget a task the backend no longer has. A deleted selection
     /// moves to the newest live task in the same root.
     pub(super) fn remove_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        self.discard_session_draft(session_id, cx);
         let sends: Vec<_> = self
             .sending_previews
             .iter()

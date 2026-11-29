@@ -250,6 +250,8 @@ operations! {
     set_remote_sidebar(user_id: (&str), computer: (String), patch: (serde_json::Value)) -> ();
     [dispatch_only] get_sidebar_order(user_id: (&str)) -> crate::settings::SidebarOrder;
     [dispatch_only] set_sidebar_order(user_id: (&str), order: (crate::settings::SidebarOrder)) -> ();
+    [dispatch_only] get_composer_drafts(user_id: (&str)) -> crate::settings::ComposerDrafts;
+    [dispatch_only] set_composer_drafts(user_id: (&str), drafts: (crate::settings::ComposerDrafts)) -> ();
     [dispatch_only] set_task_pinned(user_id: (&str), task: (&str), pinned: (bool)) -> ();
     login(email: (String), password: (String)) -> AuthSession;
     login_guest(account_id: (String), password: (String)) -> AuthSession;
@@ -560,6 +562,8 @@ impl AgentBackend {
                     | "set_remote_sidebar"
                     | "get_sidebar_order"
                     | "set_sidebar_order"
+                    | "get_composer_drafts"
+                    | "set_composer_drafts"
             ) {
             &controller.client
         } else {
@@ -1554,6 +1558,98 @@ mod tests {
                 .unwrap(),
             Some(remote_setting)
         );
+    }
+
+    #[tokio::test]
+    async fn composer_drafts_stay_on_controller_store_and_recover_across_restart() {
+        fn store(path: &std::path::Path) -> Arc<maple_agent::store::Store> {
+            Arc::new(
+                maple_agent::store::Store::open(maple_agent::store::StorePaths::new(path)).unwrap(),
+            )
+        }
+        fn backend(store: Arc<maple_agent::store::Store>) -> AgentBackend {
+            let mut local =
+                LocalBackend::new_with_store("http://127.0.0.1:1".into(), String::new(), store)
+                    .unwrap();
+            local.ui_fixture = true;
+            AgentBackend {
+                runtime: tokio::runtime::Handle::current(),
+                owned_runtime: None,
+                client: BackendClient::InProcess(Box::new(local)),
+                api_url: "http://127.0.0.1:1".into(),
+                controller: None,
+                remote_host: None,
+                retired_after_update: Arc::new(AtomicBool::new(false)),
+                subscription_sequence: AtomicU64::new(0),
+                tool_summary_start: std::sync::OnceLock::new(),
+            }
+        }
+
+        let local_root = tempfile::tempdir().unwrap();
+        let remote_root = tempfile::tempdir().unwrap();
+        let local_store = store(local_root.path());
+        let remote_store = store(remote_root.path());
+        local_store.upsert_account("account", 1).unwrap();
+        let remote_account = remote_store.upsert_account("account", 1).unwrap();
+
+        let controller = Arc::new(backend(local_store.clone()));
+        let mut selected = backend(remote_store.clone());
+        selected.controller = Some(controller.clone());
+        selected.remote_host = Some("peer-1".into());
+
+        let mut drafts = crate::settings::ComposerDrafts::default();
+        drafts.set(
+            crate::settings::ComposerDraftKey {
+                computer: Some("peer-1".into()),
+                target: crate::settings::ComposerDraftTarget::Session { id: "r1".into() },
+            },
+            Some("remote draft".into()),
+            10,
+        );
+        drafts.set(
+            crate::settings::ComposerDraftKey {
+                computer: None,
+                target: crate::settings::ComposerDraftTarget::NewTask,
+            },
+            Some("local new chat".into()),
+            20,
+        );
+        selected
+            .call_presented::<()>("set_composer_drafts", ("account", drafts.clone()))
+            .await
+            .unwrap();
+        assert!(
+            remote_store
+                .account_setting(remote_account, "composer.drafts")
+                .unwrap()
+                .is_none(),
+            "remote computer store must never receive viewer-local composer drafts"
+        );
+
+        drop(selected);
+        drop(controller);
+        drop(local_store);
+        drop(remote_store);
+
+        let reopened_local = store(local_root.path());
+        let reopened_remote = store(remote_root.path());
+        reopened_local.upsert_account("other-account", 2).unwrap();
+        let controller = Arc::new(backend(reopened_local));
+        let mut selected = backend(reopened_remote);
+        selected.controller = Some(controller);
+        selected.remote_host = Some("peer-1".into());
+
+        let restored: crate::settings::ComposerDrafts = selected
+            .call_presented("get_composer_drafts", ("account",))
+            .await
+            .unwrap();
+        assert_eq!(restored, drafts);
+
+        let other: crate::settings::ComposerDrafts = selected
+            .call_presented("get_composer_drafts", ("other-account",))
+            .await
+            .unwrap();
+        assert!(other.entries.is_empty());
     }
 
     #[tokio::test]

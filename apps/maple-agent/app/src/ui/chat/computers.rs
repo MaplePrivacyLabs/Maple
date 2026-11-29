@@ -326,6 +326,7 @@ impl ChatScreen {
         this.navigation_only = true;
         this.visible = false;
         this.booting = false;
+        this.load_composer_drafts(cx);
         this.recover_host(cx);
         this
     }
