@@ -56,15 +56,6 @@ const HOVER_GRACE: Duration = Duration::from_millis(220);
 /// after they start reading down again.
 const DATE_LINGER: Duration = Duration::from_millis(1200);
 const DATE_LEAVE: Duration = Duration::from_millis(400);
-/// The count brightens to Cloud when it changes, then eases back.
-const TICK: Duration = Duration::from_millis(520);
-/// One soft halo when the button turns amber or red.
-const PING: Duration = Duration::from_millis(600);
-/// The question card brightens its edge when the button lands on it.
-const FLASH: Duration = Duration::from_millis(600);
-/// An answered card closes its space, and its content fades faster.
-const CARD_CLOSE: Duration = Duration::from_millis(220);
-const CARD_FADE: Duration = Duration::from_millis(140);
 /// A jump glides at most this share of the viewport: a longer one lands
 /// that far short of the end at once, so a jump from the start of a long
 /// task costs no more than a short one and draws no rows on the way.
@@ -78,6 +69,8 @@ pub(super) const CARD_ROW: &str = "question-card-row";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Jump {
     Latest,
+    /// The latest page is reloading in place of a glide; a click waits.
+    Loading,
     Working,
     /// Replies that arrived below; `running` while Maple still works.
     New {
@@ -188,7 +181,7 @@ impl Announcer {
 pub(super) struct Glide {
     from: Pixels,
     started: Instant,
-    duration: Duration,
+    token: motion::Token,
     /// Lands on the question card: flash it and focus its answer.
     to_card: bool,
     /// Where it last put the list. Anything else moving the list (keys,
@@ -426,24 +419,29 @@ enum Mark {
     Running,
     You,
     Fail,
+    Loading,
 }
 
-/// The element ids of one mark's layers: arrow, running, you, fail, and
-/// the running dot's loop.
-type MarkIds = [&'static str; 5];
+/// The element ids of one mark's layers: arrow, running, you, fail,
+/// loading, the running dot's loop and the loading spinner's.
+type MarkIds = [&'static str; 7];
 const COMPACT_IDS: MarkIds = [
     "jump-compact-arrow",
     "jump-compact-running",
     "jump-compact-you",
     "jump-compact-fail",
+    "jump-compact-loading",
     "jump-compact-breath",
+    "jump-compact-spinner",
 ];
 const LEAD_IDS: MarkIds = [
     "jump-lead-arrow",
     "jump-lead-running",
     "jump-lead-you",
     "jump-lead-fail",
+    "jump-lead-loading",
     "jump-lead-breath",
+    "jump-lead-spinner",
 ];
 
 fn mark(ids: MarkIds, state: Mark, size: Pixels) -> Div {
@@ -455,8 +453,11 @@ fn mark(ids: MarkIds, state: Mark, size: Pixels) -> Div {
                     icon("message-square", size, theme::status_warning()).into_any_element()
                 }
                 Mark::Fail => icon("circle-alert", size, theme::status_error()).into_any_element(),
+                Mark::Loading => {
+                    spinner_with_id(SharedString::new_static(ids[6]), size, theme::text_muted())
+                }
                 Mark::Running => motion::ticker(
-                    SharedString::new_static(ids[4]),
+                    SharedString::new_static(ids[5]),
                     motion::RUNNING_BREATH,
                     |phase| {
                         let grey = gpui::rgb(theme::sidebar_running());
@@ -508,11 +509,15 @@ fn mark(ids: MarkIds, state: Mark, size: Pixels) -> Div {
         .child(layer(ids[1], Mark::Running))
         .child(layer(ids[2], Mark::You))
         .child(layer(ids[3], Mark::Fail))
+        .child(layer(ids[4], Mark::Loading))
 }
 
 impl ChatScreen {
     /// What the jump button says now.
     pub(super) fn jump_state(&self) -> Jump {
+        if self.reload_pending {
+            return Jump::Loading;
+        }
         let ask = self.current_question().map(|question| {
             question
                 .questions
@@ -679,7 +684,7 @@ impl ChatScreen {
         }));
     }
 
-    fn jump_clicked(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn jump_clicked(&mut self, cx: &mut Context<Self>) {
         // A reload of the latest page is already on its way.
         if self.reload_pending {
             return;
@@ -746,12 +751,10 @@ impl ChatScreen {
         } else {
             top
         };
-        let span = (max - from).as_f32();
-        let millis = (180. + span * 0.45).clamp(260., 420.);
         self.floating.glide = Some(Glide {
             from,
             started: motion::now(),
-            duration: Duration::from_millis(millis as u64),
+            token: motion::glide(max - from),
             to_card,
             at: from,
         });
@@ -781,16 +784,15 @@ impl ChatScreen {
             return;
         }
         let now = motion::now();
-        let progress = now.saturating_duration_since(glide.started).as_secs_f32()
-            / glide.duration.as_secs_f32();
-        if progress >= 1. || cx.reduce_motion() {
+        let progress = motion::progress(glide.started, glide.token, now, cx.reduce_motion());
+        if progress >= 1. {
             self.floating.glide = None;
             self.list_state.scroll_to_end();
             self.land_glide(glide.to_card, cx);
             return;
         }
         let end = self.list_state.max_offset_for_scrollbar().y;
-        let at = glide.from + (end - glide.from) * motion::ease_out_quint(progress);
+        let at = glide.from + (end - glide.from) * (glide.token.easing)(progress);
         self.list_state
             .set_offset_from_scrollbar(gpui::point(px(0.), -at));
         if let Some(glide) = &mut self.floating.glide {
@@ -845,7 +847,7 @@ impl ChatScreen {
         if card
             .closing
             .as_ref()
-            .is_some_and(|(_, _, at)| now.saturating_duration_since(*at) >= CARD_CLOSE)
+            .is_some_and(|(_, _, at)| now.saturating_duration_since(*at) >= motion::PANEL.duration)
         {
             card.closing = None;
         }
@@ -936,10 +938,10 @@ impl ChatScreen {
     ) -> AnyElement {
         let heights = self.floating.card.heights.clone();
         if let Some((question, step, at)) = &self.floating.card.closing {
-            let t = (now.saturating_duration_since(*at).as_secs_f32() / CARD_CLOSE.as_secs_f32())
-                .clamp(0., 1.);
-            let fade = (now.saturating_duration_since(*at).as_secs_f32() / CARD_FADE.as_secs_f32())
-                .clamp(0., 1.);
+            // It closes its space as a panel does, and its content fades
+            // faster, as a popover leaves.
+            let t = motion::progress(*at, motion::PANEL, now, false);
+            let fade = motion::progress(*at, motion::REVEAL, now, false);
             window.request_animation_frame();
             let natural = heights.borrow().get(CARD_ROW).copied();
             let card = render_question_card(
@@ -954,7 +956,7 @@ impl ChatScreen {
                 cx,
             );
             let height =
-                natural.map_or(px(0.), |natural| natural * (1. - motion::ease_out_cubic(t)));
+                natural.map_or(px(0.), |natural| natural * (1. - (motion::PANEL.easing)(t)));
             return div()
                 .relative()
                 .h(height)
@@ -965,7 +967,7 @@ impl ChatScreen {
                         .top_0()
                         .left_0()
                         .right_0()
-                        .opacity(1. - motion::ease_out_quint(fade))
+                        .opacity(1. - (motion::REVEAL.easing)(fade))
                         .child(card),
                 )
                 .into_any_element();
@@ -995,8 +997,10 @@ impl ChatScreen {
             &self.messages,
             cx,
         );
-        if let Some(flash) = since(self.floating.card_flash, FLASH, now).filter(|_| !reduced) {
-            let left = 1. - motion::ease_out_quint(flash);
+        if let Some(flash) =
+            since(self.floating.card_flash, motion::ATTENTION.duration, now).filter(|_| !reduced)
+        {
+            let left = 1. - (motion::ATTENTION.easing)(flash);
             let amber = hsla(theme::status_warning());
             card = card
                 .border_color(motion::mix(hsla(theme::border()), amber, left))
@@ -1298,8 +1302,10 @@ impl ChatScreen {
             motion::TOGGLE,
             window,
         );
-        let tick = since(floating.tick, TICK, now).filter(|_| !reduced);
-        let ping = since(floating.ping, PING, now).filter(|_| !reduced);
+        // The count brightens when it changes, and the button gives one soft
+        // halo when it turns amber or red.
+        let tick = since(floating.tick, motion::ATTENTION.duration, now).filter(|_| !reduced);
+        let ping = since(floating.ping, motion::ATTENTION.duration, now).filter(|_| !reduced);
         if tick.is_some() || ping.is_some() {
             window.request_animation_frame();
         }
@@ -1310,6 +1316,7 @@ impl ChatScreen {
         let compact = match jump {
             Jump::Question | Jump::Permission => Mark::You,
             Jump::Failed => Mark::Fail,
+            Jump::Loading => Mark::Loading,
             Jump::Working | Jump::New { running: true, .. } => Mark::Running,
             Jump::Latest | Jump::New { running: false, .. } => Mark::Arrow,
         };
@@ -1343,7 +1350,7 @@ impl ChatScreen {
             } else {
                 theme::status_warning()
             };
-            let eased = motion::ease_out_expo(ping);
+            let eased = (motion::ATTENTION.easing)(ping);
             shadows.push(
                 gpui::BoxShadow::new(px(0.), px(0.), hsla(color).opacity(0.32 * (1. - eased)))
                     .spread_radius(px(8.) * eased),
@@ -1444,7 +1451,7 @@ impl ChatScreen {
         let badge_fill = motion::mix(
             hsla(theme::text_primary()),
             hsla(theme::sidebar_running_shine()),
-            tick.map_or(0., |tick| 1. - motion::ease_out_quint(tick)),
+            tick.map_or(0., |tick| 1. - (motion::ATTENTION.easing)(tick)),
         );
         let badge = div()
             .absolute()
@@ -1504,6 +1511,7 @@ impl ChatScreen {
         // Words: the open chip's lead says the count, so they drop it.
         let words: SharedString = match jump {
             Jump::Latest => tr("chat-jump-latest"),
+            Jump::Loading => tr("chat-history-loading"),
             Jump::Working => tr("chat-turn-working"),
             Jump::New { .. } => {
                 crate::ui::i18n::tr_args("chat-jump-new", [("count", (n as i64).into())])
@@ -1519,8 +1527,9 @@ impl ChatScreen {
             }
             _ => words.clone(),
         };
+        // Loading, it has nowhere to jump yet: it says only that.
         let label: SharedString = match jump {
-            Jump::Latest => words.clone(),
+            Jump::Latest | Jump::Loading => words.clone(),
             _ => {
                 crate::ui::i18n::tr_args("chat-jump-label", [("status", status.to_string().into())])
             }

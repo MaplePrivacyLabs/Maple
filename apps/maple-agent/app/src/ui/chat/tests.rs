@@ -13772,6 +13772,43 @@ mod state_tests {
         );
     }
 
+    /// With live activity missed, the button reloads the latest page rather
+    /// than gliding, and says so while it loads: a second click waits for
+    /// that reload instead of starting another.
+    #[gpui::test]
+    fn test_jump_button_reloads_a_window_that_missed_live_activity(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.selected_session = Some("s1".to_string());
+            chat.replace_timeline(long_timeline());
+        });
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, cx| {
+            chat.pages.note_missed_live(100);
+            let before = chat.reload_generation;
+            chat.jump_clicked(cx);
+            assert!(chat.reload_pending, "the latest page reloads");
+            assert!(chat.floating.glide.is_none(), "rather than a glide");
+            assert_eq!(chat.jump_state(), crate::ui::chat::jump::Jump::Loading);
+            let reload = chat.reload_generation;
+            assert!(reload > before);
+            chat.jump_clicked(cx);
+            assert_eq!(chat.reload_generation, reload, "a second click waits");
+        });
+        chat.update(cx, |chat, cx| {
+            // Shown without the backend's answer, which this fixture never
+            // sends for the reload.
+            chat.reload_pending = true;
+            cx.notify();
+        });
+        redraw_chat(&chat, cx);
+        assert!(
+            cx.debug_bounds("jump-to-latest").is_some(),
+            "the button stays to say it is loading"
+        );
+    }
+
     /// A glide from far up outlasts the button's exit: landing still
     /// counts as having read everything, so scrolling back up afterwards
     /// does not announce the same replies again.

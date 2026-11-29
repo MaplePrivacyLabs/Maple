@@ -108,6 +108,21 @@ pub const FLOAT_OUT: Token = Token {
     easing: ease_out_expo,
     settle: Duration::from_millis(270),
 };
+/// A flourish that draws the eye to a change in place, then fades: the jump
+/// button's count brightening and its one halo, the question card's edge as
+/// a jump lands on it.
+pub const ATTENTION: Token = Token {
+    duration: Duration::from_millis(600),
+    easing: ease_out_quint,
+    settle: Duration::from_millis(900),
+};
+/// The transcript scrolling itself to the end, for the longest stretch it
+/// travels; [`glide`] times shorter ones.
+pub const GLIDE: Token = Token {
+    duration: Duration::from_millis(420),
+    easing: ease_out_quint,
+    settle: Duration::from_millis(630),
+};
 
 /// How every spring is damped. At 1 a spring is the fastest that does not
 /// overshoot from rest; below 1 it overshoots and comes back, above 1 it
@@ -157,6 +172,14 @@ impl Token {
 pub fn resize(distance: Pixels) -> Token {
     let millis = (distance.as_f32().abs() * 2.).clamp(120., PANEL.duration.as_millis() as f32);
     PANEL.scaled(millis / PANEL.duration.as_millis() as f32)
+}
+
+/// Time for the transcript to glide `distance` to its end: 260 ms for a
+/// short stretch, longer by distance up to [`GLIDE`]'s.
+pub fn glide(distance: Pixels) -> Token {
+    let longest = GLIDE.duration.as_millis() as f32;
+    let millis = (180. + distance.as_f32().abs() * 0.45).clamp(260., longest);
+    GLIDE.scaled(millis / longest)
 }
 
 /// Entrances and fades: a fast start and a long settle.
