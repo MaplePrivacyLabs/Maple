@@ -91,8 +91,10 @@ impl Element for EmptyTitle {
         Some(gpui::Role::Heading)
     }
 
+    /// A heading takes its name from its label, at the screen's top level.
     fn write_a11y_info(&self, node: &mut gpui::accesskit::Node) {
-        node.set_value(self.text.to_string());
+        node.set_label(self.text.to_string());
+        node.set_level(1);
     }
 
     fn request_layout(
@@ -595,6 +597,8 @@ mod tests {
         /// width it measures, rather than stretched to the pane.
         centred: bool,
         started: Option<Instant>,
+        /// How often the view has drawn, so a test sees the frames it asks for.
+        renders: usize,
     }
 
     impl gpui::Render for TitleProbe {
@@ -603,6 +607,7 @@ mod tests {
             _: &mut gpui::Window,
             _: &mut gpui::Context<Self>,
         ) -> impl gpui::IntoElement {
+            self.renders += 1;
             let title = gpui::div()
                 .debug_selector(|| "empty-title-bounds".to_string())
                 .child(empty_title(self.text.clone(), false, self.started));
@@ -638,8 +643,12 @@ mod tests {
                 )
                 .unwrap();
         });
+        cx.update(|cx| cx.set_reduce_motion(false));
         let (probe, cx) = cx.add_window_view(|_, _| probe);
         cx.simulate_resize(gpui::size(px(900.), px(700.)));
+        // A window nobody is looking at pauses the glint.
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
         (probe, cx)
     }
 
@@ -652,6 +661,7 @@ mod tests {
                 width: 320.,
                 centred: false,
                 started: None,
+                renders: 0,
             },
         );
         let narrow = cx.debug_bounds("empty-title-bounds").expect("title");
@@ -669,24 +679,49 @@ mod tests {
         assert_eq!(wide.size.height, px(48.), "wide title {:?}", wide.size);
     }
 
-    /// A glint in progress paints over the settled title without changing
-    /// its size.
+    /// A glint in progress paints over the title, keeps its size and asks
+    /// for the next frame; once it has run its course the title asks for none.
     #[gpui::test]
-    fn a_running_glint_paints_over_the_title(cx: &mut gpui::TestAppContext) {
+    fn a_running_glint_asks_for_frames_until_it_ends(cx: &mut gpui::TestAppContext) {
         let start = Instant::now();
         motion::set_test_now(Some(start + Duration::from_millis(220)));
-        let (_probe, cx) = probe_window(
+        let (probe, cx) = probe_window(
             cx,
             TitleProbe {
                 text: "Work on anything.".into(),
                 width: 720.,
                 centred: true,
                 started: Some(start),
+                renders: 0,
             },
         );
-        let title = cx.debug_bounds("empty-title-bounds").expect("title");
+        let renders =
+            |cx: &mut gpui::VisualTestContext| probe.read_with(cx, |probe, _| probe.renders);
+        let frame = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, app| window.simulate_next_frame(app));
+            cx.run_until_parked();
+        };
+        assert_eq!(
+            cx.debug_bounds("empty-title-bounds")
+                .expect("title")
+                .size
+                .height,
+            px(48.)
+        );
+        let before = renders(cx);
+        frame(cx);
+        assert!(
+            renders(cx) > before,
+            "a running glint asks for the next frame"
+        );
+
+        motion::set_test_now(Some(start + Duration::from_secs(2)));
+        frame(cx);
+        let settled = renders(cx);
+        frame(cx);
+        frame(cx);
         motion::set_test_now(None);
-        assert_eq!(title.size.height, px(48.));
+        assert_eq!(renders(cx), settled, "a settled title asks for no frames");
     }
 
     #[test]
@@ -756,6 +791,7 @@ mod tests {
 
     #[test]
     fn an_entrance_fade_lasts_past_the_frame_that_started_it() {
+        motion::set_test_now(Some(Instant::now()));
         let first = step_title(GlintVisit::new(), false, false);
         assert!(first.entrance);
         let second = step_title(first, false, false);
@@ -777,5 +813,6 @@ mod tests {
             "bootstrap before the first paint still fades"
         );
         assert!(step_title(shown, false, false).entrance);
+        motion::set_test_now(None);
     }
 }
