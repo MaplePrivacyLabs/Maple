@@ -90,6 +90,9 @@ impl ChatScreen {
         // jump button brings the reader back (and reloads when it must).
         let show_jump = (self.pages.has_missed_live()
             || (self.pages.snapshot_partial && !self.is_run_active())
+            // The bottom of a window whose newer rows were dropped, with
+            // news counted below it (`at_thread_end`).
+            || (self.pages.after && (self.floating.unseen > 0 || self.floating.failed))
             || (count > 0 && !following))
             && self.floating.glide.is_none();
         self.read_scroll(cx);
@@ -355,6 +358,9 @@ impl ChatScreen {
             .flex_col()
             .min_h_0()
             .capture_any_mouse_down(cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                // Any press on the transcript takes over from a glide, one
+                // that opens its menu too.
+                this.cancel_glide();
                 // The card's row says so when the press is on it.
                 this.note_transcript_press(false);
                 if event.button == gpui::MouseButton::Right
@@ -374,11 +380,6 @@ impl ChatScreen {
                 }),
             )
             .children(self.render_transcript_menu(window, cx))
-            // A press on the transcript takes over from a glide.
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|this, _, _, _| this.cancel_glide()),
-            )
             .child(
                 // The list element does not apply padding itself, so the
                 // gutter lives here. Same column width as the composer. On a

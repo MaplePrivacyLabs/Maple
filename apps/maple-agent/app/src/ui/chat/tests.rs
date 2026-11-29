@@ -14601,6 +14601,44 @@ mod state_tests {
         });
     }
 
+    /// With nothing missed live, the bottom of a trimmed window still
+    /// shows the jump button while it counts replies below.
+    #[gpui::test]
+    fn test_the_bottom_of_a_trimmed_window_keeps_the_button(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.selected_session = Some("s1".to_string());
+            chat.replace_timeline(long_timeline());
+        });
+        cx.update(|_, app| app.set_reduce_motion(true));
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, cx| {
+            chat.apply_incoming_item("s1", assistant("r1", "A reply"), cx);
+            // Older history loaded above dropped the newest rows.
+            chat.pages.after = true;
+            chat.list_state.scroll_to_end();
+        });
+        redraw_chat(&chat, cx);
+        redraw_chat(&chat, cx);
+        assert!(following_tail(&chat, cx), "at the window's bottom");
+        chat.update(cx, |chat, _| {
+            assert!(!chat.pages.has_missed_live());
+            assert!(!chat.pages.snapshot_partial);
+            assert_eq!(
+                chat.jump_state(),
+                crate::ui::chat::jump::Jump::New {
+                    count: 1,
+                    running: false,
+                }
+            );
+        });
+        assert!(
+            cx.debug_bounds("jump-to-latest").is_some(),
+            "the button stays to show the count"
+        );
+    }
+
     /// A jump to a folded question that must reload the latest page
     /// unfolds the card, as a glide's landing does; a reload that fails
     /// leaves the answer for the next jump.
@@ -14792,6 +14830,122 @@ mod state_tests {
             cx.update(|window, _| composer_focus.is_focused(window)),
             "the composer keeps the keys"
         );
+    }
+
+    /// An automatic recovery on its way is no jump to the card: the reader
+    /// scrolling back down before it answers finds the queued card that
+    /// took over with the keys still in the composer.
+    #[gpui::test]
+    fn test_scrolling_back_before_a_recovery_answers_leaves_the_keys(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, cx| {
+            chat.sidebar_collapsed = true;
+            chat.selected_session = Some("s1".to_string());
+            chat.replace_timeline(long_timeline());
+            chat.pending_questions =
+                vec![pending_question("q1", false), pending_question("q2", false)];
+            chat.ensure_question_input(cx);
+        });
+        cx.update(|_, app| app.set_reduce_motion(true));
+        let composer = cx.update(|_, app| chat.read(app).composer.clone().unwrap());
+        let composer_focus = cx.update(|_, app| composer.read(app).focus_handle(app));
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        redraw_chat(&chat, cx);
+        assert!(cx.update(|window, _| composer_focus.is_focused(window)));
+        chat.update(cx, |chat, cx| {
+            // A recovery on its way, whose answer this fixture never sends.
+            chat.reload_pending = true;
+            chat.handle_service_event(
+                AgentServiceEvent::QuestionResolved {
+                    request_id: "q1".into(),
+                },
+                cx,
+            );
+            assert_eq!(
+                chat.current_question()
+                    .map(|question| question.request_id.as_str()),
+                Some("q2")
+            );
+            chat.list_state.scroll_to_end();
+        });
+        redraw_chat(&chat, cx);
+        redraw_chat(&chat, cx);
+        assert!(following_tail(&chat, cx));
+        assert!(cx.debug_bounds("question-card").is_some());
+        assert!(
+            cx.update(|window, _| composer_focus.is_focused(window)),
+            "the composer keeps the keys"
+        );
+    }
+
+    /// A jump to the card that reloads the latest page is on its way to
+    /// it: a queued card taking over meanwhile keeps the keys for its
+    /// answer when the jump lands.
+    #[gpui::test]
+    fn test_a_reloading_jump_keeps_the_keys_for_a_queued_card(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, cx| {
+            chat.sidebar_collapsed = true;
+            chat.selected_session = Some("s1".to_string());
+            chat.replace_timeline(long_timeline());
+            chat.pending_questions =
+                vec![pending_question("q1", false), pending_question("q2", false)];
+            chat.ensure_question_input(cx);
+        });
+        cx.update(|_, app| app.set_reduce_motion(true));
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        chat.update(cx, |chat, cx| {
+            chat.pages.note_missed_live(100);
+            cx.notify();
+        });
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, cx| {
+            assert_eq!(chat.jump_state(), crate::ui::chat::jump::Jump::Question);
+            chat.jump_clicked(cx);
+            assert!(chat.reload_pending, "the latest page reloads");
+            chat.handle_service_event(
+                AgentServiceEvent::QuestionResolved {
+                    request_id: "q1".into(),
+                },
+                cx,
+            );
+            assert!(
+                chat.question_focus_pending,
+                "the next card's answer takes the keys when the jump lands"
+            );
+        });
+    }
+
+    /// An answer key pressed further up while an automatic recovery is on
+    /// its way still brings the card into view: the jump rides on the
+    /// recovery, which lands for it rather than yielding to the reader.
+    #[gpui::test]
+    fn test_a_reveal_rides_on_a_recovery_on_its_way(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.selected_session = Some("s1".to_string());
+            chat.replace_timeline(long_timeline());
+            chat.pending_questions = vec![pending_question("q1", true)];
+        });
+        cx.update(|_, app| app.set_reduce_motion(true));
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        redraw_chat(&chat, cx);
+        assert!(!following_tail(&chat, cx));
+        chat.update(cx, |chat, cx| {
+            // Behind on live activity, its recovery already on its way;
+            // this fixture never sends that recovery's answer.
+            chat.pages.note_missed_live(100);
+            chat.reload_pending = true;
+            chat.pick_and_submit_question_option(0, cx);
+        });
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, cx| {
+            assert_eq!(chat.pending_questions.len(), 1, "nothing was answered");
+            // Its answer arrives with the reader still up the thread.
+            assert!(
+                chat.finish_reload_view_transition("s1", LoadMode::Recover, cx),
+                "the recovery lands for the card"
+            );
+            assert!(chat.question_focus_pending, "and its answer takes the keys");
+        });
     }
 
     /// The transcript's focus after a press on older text is the reader's:
@@ -15003,6 +15157,72 @@ mod state_tests {
         assert!(
             cx.update(|window, _| answer.is_focused(window)),
             "the answer takes the keys"
+        );
+    }
+
+    /// An older page landing mid-glide keeps the row on top in view at a
+    /// new index: no one moved the list, so the glide carries on and lands.
+    #[gpui::test]
+    fn test_an_older_page_landing_keeps_a_glide_going(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(long_timeline());
+        });
+        let start = start_a_glide(&chat, cx);
+        chat.update(cx, |chat, _| {
+            let anchor = chat.scroll_anchor();
+            let mut older: Vec<_> = (0..3)
+                .map(|i| item(&format!("older{i}"), "message", Some("Older")))
+                .collect();
+            older.append(&mut chat.timeline);
+            chat.timeline = older;
+            chat.rebuild_window(anchor);
+        });
+        let mut at = start;
+        while at <= start + std::time::Duration::from_millis(700) {
+            at += std::time::Duration::from_millis(16);
+            motion::set_test_now(Some(at));
+            redraw_chat(&chat, cx);
+        }
+        motion::set_test_now(None);
+        assert!(following_tail(&chat, cx), "it lands on the tail");
+        chat.update(cx, |chat, _| assert!(chat.floating.glide.is_none()));
+    }
+
+    /// A right-click takes over from a glide as a left press does: the
+    /// list stays under the menu it opens, and no landing takes the keys.
+    #[gpui::test]
+    fn test_a_right_click_takes_over_from_a_glide(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(long_timeline());
+            chat.pending_questions = vec![pending_question("q1", false)];
+            chat.ensure_question_input(cx);
+        });
+        let mut at = start_a_glide(&chat, cx);
+        let press = gpui::point(px(600.), px(300.));
+        cx.simulate_mouse_down(press, gpui::MouseButton::Right, gpui::Modifiers::default());
+        cx.simulate_mouse_up(press, gpui::MouseButton::Right, gpui::Modifiers::default());
+        let held = list_top(&chat, cx);
+        for _ in 0..40 {
+            at += std::time::Duration::from_millis(16);
+            motion::set_test_now(Some(at));
+            redraw_chat(&chat, cx);
+        }
+        motion::set_test_now(None);
+        assert_eq!(list_top(&chat, cx), held, "the list stays under the menu");
+        assert!(!following_tail(&chat, cx));
+        chat.update(cx, |chat, _| {
+            assert!(chat.floating.glide.is_none());
+            assert!(chat.floating.card_flash.is_none(), "nothing landed");
+        });
+        let answer = cx.update(|_, app| {
+            let input = chat.read(app).pending_question_input.clone().unwrap();
+            input.read(app).focus_handle(app)
+        });
+        assert!(
+            !cx.update(|window, _| answer.is_focused(window)),
+            "the answer leaves the keys alone"
         );
     }
 

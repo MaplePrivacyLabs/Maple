@@ -3375,12 +3375,15 @@ impl ChatScreen {
         if !mode.is_reload() {
             return true;
         }
+        // A jump to the card that rode on a recovery goes where it asked.
+        let to_card = self.card_reload_pending();
         self.reload_pending = false;
         if !self.is_selected(session_id) {
             cx.notify();
             return false;
         }
         if matches!(mode, LoadMode::Recover)
+            && !to_card
             && (self.pages.after || !self.list_state.is_following_tail())
         {
             // As a reload that fails: an answer kept to take the keys when
@@ -3489,6 +3492,7 @@ impl ChatScreen {
                 let local_events_changed = current != revision;
                 if local_events_changed && retries > 0 {
                     this.load_session(&session_id, mode, retries - 1, cx);
+                    this.carry_card_reload(generation);
                     return;
                 }
                 // The response's cutoff includes live partials. Keep newer

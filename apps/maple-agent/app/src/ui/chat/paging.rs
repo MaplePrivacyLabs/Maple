@@ -413,6 +413,9 @@ impl ChatScreen {
             }
             offset.item_ix = *index;
             self.list_state.scroll_to(offset);
+            // The same row on top at another index is not the reader moving
+            // the list: a glide under way carries on.
+            self.reanchor_glide();
         }
     }
 

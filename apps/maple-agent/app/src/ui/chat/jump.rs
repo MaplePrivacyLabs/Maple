@@ -250,6 +250,39 @@ impl DayName {
     }
 }
 
+/// A row's day words, with the row's time, the day and the language they
+/// were built for.
+type LastLabel = std::cell::RefCell<
+    Option<(
+        u128,
+        chrono::NaiveDate,
+        fluent_templates::LanguageIdentifier,
+        SharedString,
+    )>,
+>;
+
+/// `build`'s words for the row sent at `created_ms`, kept while the row,
+/// the day and the language stay: the date chip and the thread's start
+/// read them on every frame they show.
+fn last_label(
+    last: &LastLabel,
+    created_ms: u128,
+    build: impl FnOnce(chrono::NaiveDate) -> SharedString,
+) -> SharedString {
+    let today = chrono::Local::now().date_naive();
+    let locale = crate::ui::i18n::current_locale();
+    if let Some((at, day, language, words)) = &*last.borrow()
+        && *at == created_ms
+        && *day == today
+        && *language == locale
+    {
+        return words.clone();
+    }
+    let words = build(today);
+    *last.borrow_mut() = Some((created_ms, today, locale, words.clone()));
+    words
+}
+
 /// What the jump button says, kept while its news and the language stay.
 #[derive(Clone)]
 struct JumpText {
@@ -269,6 +302,11 @@ pub(super) struct Floating {
     /// A key answered the question while it was out of view: glide to it
     /// on the next frame instead.
     reveal_card: bool,
+    /// The reload a jump to the card rides on, by its generation. A
+    /// recovery it rides on lands rather than yielding to the reader, and
+    /// a queued card taking over meanwhile keeps the keys for its answer;
+    /// any other reload on its way is no jump.
+    card_reload: Option<u64>,
     announcer: Announcer,
     jump: Option<Jump>,
     open: bool,
@@ -281,6 +319,9 @@ pub(super) struct Floating {
     /// same: (words, count, rem size) and their widths.
     widths: Option<(SharedString, SharedString, Pixels, Pixels, Pixels)>,
     text: Option<JumpText>,
+    /// The date chip's and the thread start's last words.
+    date_text: LastLabel,
+    start_text: LastLabel,
     close_task: Option<gpui::Task<()>>,
     hover_task: Option<gpui::Task<()>>,
     shown: motion::Float,
@@ -309,6 +350,7 @@ impl Default for Floating {
             unseen: 0,
             failed: false,
             reveal_card: false,
+            card_reload: None,
             announcer: Announcer::default(),
             jump: None,
             open: false,
@@ -317,6 +359,8 @@ impl Default for Floating {
             focus: None,
             widths: None,
             text: None,
+            date_text: LastLabel::default(),
+            start_text: LastLabel::default(),
             close_task: None,
             hover_task: None,
             shown: motion::Float::default(),
@@ -551,33 +595,35 @@ impl ChatScreen {
     /// "Start of task" with the day the task's first message was sent.
     /// Built once per row and day, like the hover timestamp.
     pub(super) fn start_label(&self, created_ms: u128) -> SharedString {
-        let today = chrono::Local::now().date_naive();
-        self.messages.computed(
-            "chat-history-start",
-            &format!("{created_ms}:{today}"),
-            || {
-                let day = self.day_label(created_ms);
-                self.messages
-                    .get("chat-history-start", [("date", day.to_string().into())])
-            },
-        )
+        last_label(&self.floating.start_text, created_ms, |today| {
+            self.messages.computed(
+                "chat-history-start",
+                &format!("{created_ms}:{today}"),
+                || {
+                    let day = self.day_label(created_ms);
+                    self.messages
+                        .get("chat-history-start", [("date", day.to_string().into())])
+                },
+            )
+        })
     }
 
     /// The date chip's words for a row: its day and time, as in
     /// `Today · 14:05` or `Nov 21 · 09:30`. Built once per row and day.
     pub(super) fn date_label(&self, created_ms: u128) -> SharedString {
-        let today = chrono::Local::now().date_naive();
-        self.messages
-            .computed("chat-date", &format!("{created_ms}:{today}"), || {
-                let sent = local_time(created_ms);
-                self.messages.get(
-                    "chat-date",
-                    [
-                        ("day", self.day_label(created_ms).to_string().into()),
-                        ("time", sent.format("%H:%M").to_string().into()),
-                    ],
-                )
-            })
+        last_label(&self.floating.date_text, created_ms, |today| {
+            self.messages
+                .computed("chat-date", &format!("{created_ms}:{today}"), || {
+                    let sent = local_time(created_ms);
+                    self.messages.get(
+                        "chat-date",
+                        [
+                            ("day", self.day_label(created_ms).to_string().into()),
+                            ("time", sent.format("%H:%M").to_string().into()),
+                        ],
+                    )
+                })
+        })
     }
 
     /// The day a row was sent: Today, Yesterday or the month and day.
@@ -726,8 +772,26 @@ impl ChatScreen {
                 self.question_focus_pending = true;
             }
             self.reload_paged_latest(cx);
+            // It rides on the reload now on its way, an automatic recovery
+            // already on its way included.
+            if to_card {
+                self.floating.card_reload = Some(self.reload_generation);
+            }
         } else {
             self.start_glide(to_card, cx);
+        }
+    }
+
+    /// A jump to the question card rides on the reload on its way.
+    pub(super) fn card_reload_pending(&self) -> bool {
+        self.reload_pending && self.floating.card_reload == Some(self.reload_generation)
+    }
+
+    /// The reload of generation `from` started over (its snapshot went
+    /// stale): a jump that rode on it rides on the new one.
+    pub(super) fn carry_card_reload(&mut self, from: u64) {
+        if self.reload_pending && self.floating.card_reload == Some(from) {
+            self.floating.card_reload = Some(self.reload_generation);
         }
     }
 
@@ -774,6 +838,15 @@ impl ChatScreen {
             at: from,
             top: self.list_state.logical_scroll_top(),
         });
+    }
+
+    /// The rows were rebuilt around the one on top (`rebuild_window`),
+    /// which may now sit at another index: the glide reads it as its own.
+    pub(super) fn reanchor_glide(&mut self) {
+        let top = self.list_state.logical_scroll_top();
+        if let Some(glide) = &mut self.floating.glide {
+            glide.top = top;
+        }
     }
 
     /// Any wheel, press or key on the transcript takes over from a glide.
@@ -851,14 +924,14 @@ impl ChatScreen {
         reduced: bool,
         cx: &gpui::App,
     ) -> bool {
-        let request = self
+        let changed = self
             .current_question()
-            .map(|question| question.request_id.clone());
-        let current = (request != self.floating.card.request)
-            .then(|| self.current_question().cloned())
-            .flatten();
-        let card = &mut self.floating.card;
-        if request != card.request {
+            .map(|question| question.request_id.as_str())
+            != self.floating.card.request.as_deref();
+        if changed {
+            let current = self.current_question().cloned();
+            let request = current.as_ref().map(|question| question.request_id.clone());
+            let card = &mut self.floating.card;
             let previous = card.last.take();
             card.closing = match previous {
                 Some(previous) if request.is_none() && following && !reduced => {
@@ -919,7 +992,8 @@ impl ChatScreen {
     /// keys, the composer takes them back rather than leaving them on a box
     /// now gone; a field the user moved to meanwhile keeps them. A queued
     /// card that takes over further up waits for the jump, as one arriving
-    /// there does, unless a jump is already on its way to it.
+    /// there does, unless a jump is already on its way to it: a glide, or
+    /// a reload it rides on. An automatic recovery is no jump.
     pub(super) fn release_answered_card(&mut self) {
         let left = self.floating.card.answer_left.take();
         if self.current_question().is_none() {
@@ -927,7 +1001,7 @@ impl ChatScreen {
         } else {
             self.question_focus_pending &= self.list_state.is_following_tail()
                 || self.floating.glide.is_some()
-                || self.reload_pending;
+                || self.card_reload_pending();
         }
     }
 
@@ -1085,9 +1159,13 @@ impl ChatScreen {
                     .child(row)
                     .on_children_prepainted(move |bounds, _, _| {
                         if let Some(row) = bounds.first() {
-                            heights
-                                .borrow_mut()
-                                .insert(CARD_ROW.to_owned(), row.size.height);
+                            let mut heights = heights.borrow_mut();
+                            match heights.get_mut(CARD_ROW) {
+                                Some(height) => *height = row.size.height,
+                                None => {
+                                    heights.insert(CARD_ROW.to_owned(), row.size.height);
+                                }
+                            }
                         }
                     })
                     .into_any_element()
