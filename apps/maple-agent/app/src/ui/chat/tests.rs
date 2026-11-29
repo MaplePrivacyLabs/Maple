@@ -13580,6 +13580,39 @@ mod state_tests {
         );
     }
 
+    /// A new task started from the answer box leaves it behind with its
+    /// task: the new draft's composer takes the keys, so typing lands there.
+    #[gpui::test]
+    fn test_a_new_task_from_the_answer_takes_typing(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(long_timeline());
+            chat.pending_questions = vec![pending_question("q1", false)];
+            chat.ensure_question_input(cx);
+            chat.question_focus_pending = true;
+        });
+        cx.update(|_, app| app.set_reduce_motion(true));
+        redraw_chat(&chat, cx);
+        redraw_chat(&chat, cx);
+        let answer = cx.update(|_, app| {
+            let input = chat.read(app).pending_question_input.clone().unwrap();
+            input.read(app).focus_handle(app)
+        });
+        assert!(
+            cx.update(|window, _| answer.is_focused(window)),
+            "the answer has the keys"
+        );
+        cx.simulate_keystrokes("secondary-n");
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| {
+            assert!(chat.draft, "a new task's draft shows")
+        });
+        cx.simulate_keystrokes("h e l l o");
+        chat.update(cx, |chat, cx| {
+            assert_eq!(chat.composer_text(cx).as_deref(), Some("hello"));
+        });
+    }
+
     /// The answer keeps the keys while the reader scrolls its card out of
     /// view: the list keeps drawing the row, so typing still lands in it.
     #[gpui::test]
@@ -13784,17 +13817,19 @@ mod state_tests {
         });
         wheel_at(cx, 600., 200., wheel_pixels(3000.));
         redraw_chat(&chat, cx);
-        chat.update(cx, |chat, cx| {
-            chat.pages.note_missed_live(100);
-            let before = chat.reload_generation;
-            chat.jump_clicked(cx);
-            assert!(chat.reload_pending, "the latest page reloads");
-            assert!(chat.floating.glide.is_none(), "rather than a glide");
-            assert_eq!(chat.jump_state(), crate::ui::chat::jump::Jump::Loading);
-            let reload = chat.reload_generation;
-            assert!(reload > before);
-            chat.jump_clicked(cx);
-            assert_eq!(chat.reload_generation, reload, "a second click waits");
+        cx.update(|window, app| {
+            chat.update(app, |chat, cx| {
+                chat.pages.note_missed_live(100);
+                let before = chat.reload_generation;
+                chat.jump_clicked(window, cx);
+                assert!(chat.reload_pending, "the latest page reloads");
+                assert!(chat.floating.glide.is_none(), "rather than a glide");
+                assert_eq!(chat.jump_state(), crate::ui::chat::jump::Jump::Loading);
+                let reload = chat.reload_generation;
+                assert!(reload > before);
+                chat.jump_clicked(window, cx);
+                assert_eq!(chat.reload_generation, reload, "a second click waits");
+            })
         });
         chat.update(cx, |chat, cx| {
             // Shown without the backend's answer, which this fixture never
@@ -14662,11 +14697,13 @@ mod state_tests {
         });
         redraw_chat(&chat, cx);
         assert!(cx.update(|window, _| composer_focus.is_focused(window)));
-        chat.update(cx, |chat, cx| {
-            assert_eq!(chat.jump_state(), crate::ui::chat::jump::Jump::Question);
-            chat.jump_clicked(cx);
-            assert!(chat.reload_pending, "the latest page reloads");
-            assert!(!chat.question_collapsed, "the reader came for the card");
+        cx.update(|window, app| {
+            chat.update(app, |chat, cx| {
+                assert_eq!(chat.jump_state(), crate::ui::chat::jump::Jump::Question);
+                chat.jump_clicked(window, cx);
+                assert!(chat.reload_pending, "the latest page reloads");
+                assert!(!chat.question_collapsed, "the reader came for the card");
+            })
         });
         // The fixture's backend has no such task to open.
         wait_until(&chat, cx, "the reload fails", |chat| !chat.reload_pending);
@@ -14897,20 +14934,22 @@ mod state_tests {
             cx.notify();
         });
         redraw_chat(&chat, cx);
-        chat.update(cx, |chat, cx| {
-            assert_eq!(chat.jump_state(), crate::ui::chat::jump::Jump::Question);
-            chat.jump_clicked(cx);
-            assert!(chat.reload_pending, "the latest page reloads");
-            chat.handle_service_event(
-                AgentServiceEvent::QuestionResolved {
-                    request_id: "q1".into(),
-                },
-                cx,
-            );
-            assert!(
-                chat.question_focus_pending,
-                "the next card's answer takes the keys when the jump lands"
-            );
+        cx.update(|window, app| {
+            chat.update(app, |chat, cx| {
+                assert_eq!(chat.jump_state(), crate::ui::chat::jump::Jump::Question);
+                chat.jump_clicked(window, cx);
+                assert!(chat.reload_pending, "the latest page reloads");
+                chat.handle_service_event(
+                    AgentServiceEvent::QuestionResolved {
+                        request_id: "q1".into(),
+                    },
+                    cx,
+                );
+                assert!(
+                    chat.question_focus_pending,
+                    "the next card's answer takes the keys when the jump lands"
+                );
+            })
         });
     }
 
@@ -15224,6 +15263,182 @@ mod state_tests {
             !cx.update(|window, _| answer.is_focused(window)),
             "the answer leaves the keys alone"
         );
+    }
+
+    /// A click into the composer on the way to the question keeps the keys
+    /// there: the glide still lands, and the answer leaves them alone.
+    #[gpui::test]
+    fn test_the_composer_keeps_keys_given_it_during_a_glide(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(long_timeline());
+            chat.pending_questions = vec![pending_question("q1", false)];
+            chat.ensure_question_input(cx);
+        });
+        let mut at = start_a_glide(&chat, cx);
+        let composer = cx.update(|_, app| chat.read(app).composer.clone().unwrap());
+        let composer_focus = cx.update(|_, app| composer.read(app).focus_handle(app));
+        let field = cx.debug_bounds("composer-box").expect("the composer shows");
+        let press = gpui::point(field.left() + px(60.), field.top() + px(22.));
+        cx.simulate_click(press, gpui::Modifiers::default());
+        assert!(
+            cx.update(|window, _| composer_focus.is_focused(window)),
+            "the click gave the composer the keys"
+        );
+        let mut landed = false;
+        for _ in 0..60 {
+            at += std::time::Duration::from_millis(16);
+            motion::set_test_now(Some(at));
+            redraw_chat(&chat, cx);
+            landed |= chat.update(cx, |chat, _| chat.floating.card_flash.is_some());
+        }
+        motion::set_test_now(None);
+        redraw_chat(&chat, cx);
+        assert!(following_tail(&chat, cx));
+        assert!(landed, "the glide lands on the card");
+        assert!(
+            cx.update(|window, _| composer_focus.is_focused(window)),
+            "the composer keeps the keys"
+        );
+    }
+
+    /// A right-click in the answer opens only the field's editing menu: the
+    /// transcript around the card opens none, and the answer gets the keys
+    /// back when it closes.
+    #[gpui::test]
+    fn test_a_right_click_in_the_answer_opens_its_own_menu(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(long_timeline());
+            chat.pending_questions = vec![pending_question("q1", false)];
+            chat.ensure_question_input(cx);
+            chat.question_focus_pending = true;
+        });
+        cx.update(|_, app| app.set_reduce_motion(true));
+        redraw_chat(&chat, cx);
+        redraw_chat(&chat, cx);
+        let answer = cx.update(|_, app| {
+            let input = chat.read(app).pending_question_input.clone().unwrap();
+            input.read(app).focus_handle(app)
+        });
+        let at = cx
+            .debug_bounds("question-answer")
+            .expect("the answer shows")
+            .center();
+        cx.simulate_mouse_move(at, None, gpui::Modifiers::default());
+        cx.simulate_mouse_down(at, gpui::MouseButton::Right, gpui::Modifiers::default());
+        cx.simulate_mouse_up(at, gpui::MouseButton::Right, gpui::Modifiers::default());
+        redraw_chat(&chat, cx);
+        assert!(
+            cx.debug_bounds("text-input-menu").is_some(),
+            "the field's menu"
+        );
+        assert!(cx.debug_bounds("transcript-menu").is_none(), "and no other");
+        chat.update(cx, |chat, _| assert!(chat.popup.open_key().is_none()));
+        cx.simulate_keystrokes("escape");
+        redraw_chat(&chat, cx);
+        assert!(cx.debug_bounds("text-input-menu").is_none());
+        assert!(
+            cx.update(|window, _| answer.is_focused(window)),
+            "the answer has the keys back"
+        );
+    }
+
+    /// A press that lands before a key's reveal of the card has begun still
+    /// takes over: the list stays where the reader is.
+    #[gpui::test]
+    fn test_a_press_cancels_a_reveal_not_yet_begun(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(long_timeline());
+            chat.pending_questions = vec![pending_question("q1", true)];
+        });
+        cx.update(|_, app| app.set_reduce_motion(true));
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        redraw_chat(&chat, cx);
+        let held = list_top(&chat, cx);
+        // In one frame: the key queues the reveal, and the right-click's
+        // capture on the transcript takes over before that frame draws.
+        chat.update(cx, |chat, cx| {
+            chat.pick_and_submit_question_option(0, cx);
+            chat.cancel_glide();
+        });
+        redraw_chat(&chat, cx);
+        redraw_chat(&chat, cx);
+        assert_eq!(list_top(&chat, cx), held, "the list stays");
+        assert!(!following_tail(&chat, cx));
+        chat.update(cx, |chat, _| {
+            assert_eq!(chat.pending_questions.len(), 1, "nothing was answered");
+            assert!(chat.floating.card_flash.is_none(), "nothing landed");
+        });
+    }
+
+    /// A question answered elsewhere before its reveal began leaves
+    /// nothing to bring into view: the list stays where the reader is.
+    #[gpui::test]
+    fn test_a_reveal_of_a_question_gone_stays_put(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(long_timeline());
+            chat.pending_questions = vec![pending_question("q1", true)];
+        });
+        cx.update(|_, app| app.set_reduce_motion(true));
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        redraw_chat(&chat, cx);
+        let held = list_top(&chat, cx);
+        chat.update(cx, |chat, cx| {
+            chat.pick_and_submit_question_option(0, cx);
+            chat.handle_service_event(
+                AgentServiceEvent::QuestionResolved {
+                    request_id: "q1".into(),
+                },
+                cx,
+            );
+        });
+        redraw_chat(&chat, cx);
+        redraw_chat(&chat, cx);
+        assert_eq!(list_top(&chat, cx), held, "the list stays");
+        assert!(!following_tail(&chat, cx));
+    }
+
+    /// An older page arriving on the way past the window's budget pushes
+    /// the newest rows out: the end the glide reaches is not the thread's,
+    /// so the latest page reloads rather than a landing there.
+    #[gpui::test]
+    fn test_a_glide_past_a_trimmed_end_reloads_the_latest(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(long_timeline());
+            chat.pending_questions = vec![pending_question("q1", false)];
+            chat.ensure_question_input(cx);
+        });
+        let start = start_a_glide(&chat, cx);
+        let before = chat.update(cx, |chat, _| {
+            let anchor = chat.scroll_anchor();
+            let room = crate::ui::chat::paging::MAX_ROWS - chat.timeline.len();
+            let mut older: Vec<_> = (0..=room)
+                .map(|i| item(&format!("older{i}"), "message", Some("Older")))
+                .collect();
+            older.append(&mut chat.timeline);
+            chat.timeline = older;
+            // As an older page does: bound the window, keeping its top.
+            chat.bound_transcript_window(false);
+            chat.rebuild_window(anchor);
+            assert!(chat.pages.after, "the newest row went");
+            chat.reload_generation
+        });
+        let mut at = start;
+        while at <= start + std::time::Duration::from_millis(700) {
+            at += std::time::Duration::from_millis(16);
+            motion::set_test_now(Some(at));
+            redraw_chat(&chat, cx);
+        }
+        motion::set_test_now(None);
+        chat.update(cx, |chat, _| {
+            assert!(chat.floating.glide.is_none());
+            assert!(chat.reload_generation > before, "the latest page reloads");
+            assert!(chat.floating.card_flash.is_none(), "no landing short of it");
+        });
     }
 
     /// The button's news stays said while a glide outlasts its fade: a

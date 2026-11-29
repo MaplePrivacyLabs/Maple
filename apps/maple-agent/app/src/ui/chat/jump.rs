@@ -334,6 +334,8 @@ pub(super) struct Floating {
     tick: Option<Instant>,
     ping: Option<Instant>,
     pub(super) glide: Option<Glide>,
+    /// What had the keys as the glide began.
+    glide_keys: Option<gpui::WeakFocusHandle>,
     pub(super) card_flash: Option<Instant>,
     pub(super) card: TailCard,
     date_until: Option<Instant>,
@@ -373,6 +375,7 @@ impl Default for Floating {
             tick: None,
             ping: None,
             glide: None,
+            glide_keys: None,
             card_flash: None,
             card: TailCard::default(),
             date_until: None,
@@ -743,7 +746,7 @@ impl ChatScreen {
         }));
     }
 
-    pub(super) fn jump_clicked(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn jump_clicked(&mut self, window: &Window, cx: &mut Context<Self>) {
         // A reload of the latest page is already on its way.
         if self.reload_pending {
             return;
@@ -754,18 +757,15 @@ impl ChatScreen {
         if self.floating.focused && !to_card {
             self.screen_focus_pending = true;
         }
-        self.go_to_latest(to_card, cx);
+        self.go_to_latest(to_card, window, cx);
         cx.notify();
     }
 
     /// To the end of the thread: a glide, or a reload of the latest page
     /// when the window is behind it (a newer page, or live activity it
     /// missed). The answer still takes the keys once the reader is there.
-    fn go_to_latest(&mut self, to_card: bool, cx: &mut Context<Self>) {
-        if self.pages.after
-            || self.pages.has_missed_live()
-            || (self.pages.snapshot_partial && !self.is_run_active())
-        {
+    fn go_to_latest(&mut self, to_card: bool, window: &Window, cx: &mut Context<Self>) {
+        if self.window_behind() {
             if to_card {
                 // As a glide's landing does: a folded card has no answer to focus.
                 self.question_collapsed = false;
@@ -778,8 +778,16 @@ impl ChatScreen {
                 self.floating.card_reload = Some(self.reload_generation);
             }
         } else {
-            self.start_glide(to_card, cx);
+            self.start_glide(to_card, window, cx);
         }
+    }
+
+    /// The rows loaded stop short of the thread's end: a newer page, or
+    /// live activity the window missed.
+    fn window_behind(&self) -> bool {
+        self.pages.after
+            || self.pages.has_missed_live()
+            || (self.pages.snapshot_partial && !self.is_run_active())
     }
 
     /// A jump to the question card rides on the reload on its way.
@@ -810,7 +818,7 @@ impl ChatScreen {
     /// Glide to the end: only the last stretch moves (see `GLIDE_REACH`),
     /// in a time that grows with the distance, re-reading the end every
     /// frame so rows that arrive or finish measuring move the landing.
-    pub(super) fn start_glide(&mut self, to_card: bool, cx: &mut Context<Self>) {
+    pub(super) fn start_glide(&mut self, to_card: bool, window: &Window, cx: &mut Context<Self>) {
         let max = self.list_state.max_offset_for_scrollbar().y;
         let top = (-self.list_state.scroll_px_offset_for_scrollbar().y)
             .max(px(0.))
@@ -818,9 +826,10 @@ impl ChatScreen {
         let distance = max - top;
         if cx.reduce_motion() || distance < px(2.) {
             self.list_state.scroll_to_end();
-            self.land_glide(to_card, cx);
+            self.land_glide(to_card, true, cx);
             return;
         }
+        self.floating.glide_keys = window.focused(cx).map(|focus| focus.downgrade());
         let reach = self.list_state.viewport_bounds().size.height * GLIDE_REACH;
         let from = if distance > reach {
             let from = max - reach;
@@ -853,6 +862,8 @@ impl ChatScreen {
     /// The reader is reading now: an answer that was to take the keys on
     /// landing waits for the next jump.
     pub(super) fn cancel_glide(&mut self) {
+        // A key's reveal still waiting for its frame yields too.
+        self.floating.reveal_card = false;
         if self.floating.glide.take().is_some() {
             self.question_focus_pending = false;
         }
@@ -860,8 +871,9 @@ impl ChatScreen {
 
     /// Advance a glide; called once a frame before the list lays out.
     pub(super) fn step_glide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.floating.reveal_card) {
-            self.go_to_latest(true, cx);
+        // Unless the question went meanwhile: nothing is left to reveal.
+        if std::mem::take(&mut self.floating.reveal_card) && self.current_question().is_some() {
+            self.go_to_latest(true, window, cx);
         }
         let Some(glide) = self.floating.glide else {
             return;
@@ -881,8 +893,23 @@ impl ChatScreen {
         // estimate, or the last step reached it.
         if progress >= 1. || self.list_state.is_following_tail() {
             self.floating.glide = None;
+            // Keys the reader moved to another field on the way (into the
+            // composer, say) stay there.
+            let keys = window.focused(cx).is_none_or(|focus| {
+                self.floating
+                    .glide_keys
+                    .as_ref()
+                    .is_some_and(|start| *start == focus)
+            });
+            // Older rows arriving on the way pushed newer ones out: this
+            // end is not the thread's, so the latest page reloads instead.
+            if self.window_behind() {
+                self.go_to_latest(glide.to_card, window, cx);
+                self.question_focus_pending &= keys;
+                return;
+            }
             self.list_state.scroll_to_end();
-            self.land_glide(glide.to_card, cx);
+            self.land_glide(glide.to_card, keys, cx);
             return;
         }
         // Rows above the top measured as they laid out: the same rows are
@@ -903,12 +930,15 @@ impl ChatScreen {
 
     /// Runs from a click as well as a frame, so it asks for the next frame
     /// by notifying: a frame request outside paint is not allowed.
-    fn land_glide(&mut self, to_card: bool, cx: &mut Context<Self>) {
+    fn land_glide(&mut self, to_card: bool, keys: bool, cx: &mut Context<Self>) {
+        if !keys {
+            self.question_focus_pending = false;
+        }
         if to_card && self.current_question().is_some() {
             // A folded card has no answer to focus: the reader came for it.
             self.question_collapsed = false;
             self.floating.card_flash = Some(motion::now());
-            self.question_focus_pending = true;
+            self.question_focus_pending = keys;
             cx.notify();
         }
     }
@@ -1510,7 +1540,7 @@ impl ChatScreen {
             .when(show, |island| {
                 island
                     .block_mouse_except_scroll()
-                    .on_click(cx.listener(|this, _, _, cx| this.jump_clicked(cx)))
+                    .on_click(cx.listener(|this, _, window, cx| this.jump_clicked(window, cx)))
                     .on_hover(
                         cx.listener(|this, hovered: &bool, _, cx| this.jump_hovered(*hovered, cx)),
                     )

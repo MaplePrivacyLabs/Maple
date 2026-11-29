@@ -3958,6 +3958,9 @@ impl ChatScreen {
         self.replace_timeline(Vec::new());
         self.reset_transcript_view(cx);
         self.reset_question_card(cx);
+        // The card leaves with its task: an answer box that had the keys
+        // hands them back.
+        self.release_answered_card();
         self.refresh_session_mcp(cx);
         left
     }

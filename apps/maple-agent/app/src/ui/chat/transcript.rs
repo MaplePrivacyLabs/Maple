@@ -2987,7 +2987,16 @@ pub(super) fn render_question_card(
                     px(13.),
                     theme::text_muted(),
                 )))
-                .child(div().flex_1().min_w_0().child(input))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .debug_selector(|| "question-answer".to_string())
+                        // The field's own editing menu answers a right-click
+                        // in it; the transcript around the card opens none.
+                        .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                        .child(input),
+                )
                 .when(!entry.multi_select, |row| {
                     // Enter in the field sends what is typed; the key is
                     // also the way to do it by pointer.

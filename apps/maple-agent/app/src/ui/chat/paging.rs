@@ -11,7 +11,7 @@ use maple_agent::agent::AgentTimelineItem;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
-const MAX_ROWS: usize = 2000;
+pub(super) const MAX_ROWS: usize = 2000;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 /// A finished reply that streamed in and names a picture, but has no list
 /// of saved pictures yet: rows read from history already carry theirs.
