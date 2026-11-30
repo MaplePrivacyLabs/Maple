@@ -27,12 +27,11 @@ percent-encoding = "2.3"
 # Cryptography
 aes-gcm = "0.10"
 chacha20poly1305 = "0.10"
-x25519-dalek = { version = "2.0", features = ["static_secrets", "zeroize"] }
+x25519-dalek = { version = "3", features = ["getrandom", "static_secrets", "zeroize"] }
 hkdf = "0.12"
 p256 = { version = "0.14", default-features = false, features = ["ecdh", "pkcs8", "getrandom", "std"] }
 # Enforce the RUSTSEC-2026-0387 fix for downstream builds without this lockfile.
 crypto-bigint = { version = "0.7.6", default-features = false }
-# X25519 retains its existing RNG traits independently of P-256's newer API.
 rand_core = { version = "0.6.4", features = ["getrandom"] }
 sha2 = "0.10"
 base64 = "0.22"

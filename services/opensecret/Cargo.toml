@@ -49,11 +49,11 @@ bytes = "1.0"
 clru = "=0.6.3"
 sha2 = { version = "0.10", default-features = false }
 hex = "0.4.3"
-ed25519-dalek = "2.2"
+ed25519-dalek = "3"
 base64 = "0.22.1"
 vsock = "0.5.1"
 resend-rs = "0.9.1"
-x25519-dalek = { version = "2.0.1", features = ["zeroize"] }
+x25519-dalek = { version = "3", features = ["getrandom", "zeroize"] }
 rand_core = "0.6"
 serde_cbor = "0.11"
 yasna = "0.5"

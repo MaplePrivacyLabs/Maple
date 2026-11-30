@@ -471,7 +471,6 @@ mod tests {
     use crate::transport_v2::crypto::{
         derive_client_session, derive_server_session, HandshakeTranscript, X25519_PUBLIC_KEY_BYTES,
     };
-    use rand_core::OsRng;
     use std::sync::Barrier;
     use x25519_dalek::{EphemeralSecret, PublicKey};
 
@@ -482,9 +481,9 @@ mod tests {
     }
 
     fn session_at(now: Instant, marker: u8, lifetime: Duration) -> Arc<Session> {
-        let client_secret = EphemeralSecret::random_from_rng(OsRng);
+        let client_secret = EphemeralSecret::random();
         let client_public = PublicKey::from(&client_secret).to_bytes();
-        let server_secret = EphemeralSecret::random_from_rng(OsRng);
+        let server_secret = EphemeralSecret::random();
         let server_public = PublicKey::from(&server_secret).to_bytes();
         let transcript = HandshakeTranscript::new([marker; 32], client_public, server_public);
         let secrets = derive_server_session(server_secret, &transcript).unwrap();
@@ -597,9 +596,9 @@ mod tests {
     #[test]
     fn response_writer_releases_session_memory_but_keeps_exact_binding() {
         let start = Instant::now();
-        let client_secret = EphemeralSecret::random_from_rng(OsRng);
+        let client_secret = EphemeralSecret::random();
         let client_public = PublicKey::from(&client_secret).to_bytes();
-        let server_secret = EphemeralSecret::random_from_rng(OsRng);
+        let server_secret = EphemeralSecret::random();
         let server_public = PublicKey::from(&server_secret).to_bytes();
         let transcript = HandshakeTranscript::new([7; 32], client_public, server_public);
         let client = derive_client_session(client_secret, &transcript).unwrap();
@@ -721,9 +720,9 @@ mod tests {
     #[test]
     fn invalid_session_lifetime_is_rejected() {
         let now = Instant::now();
-        let client_secret = EphemeralSecret::random_from_rng(OsRng);
+        let client_secret = EphemeralSecret::random();
         let client_public = PublicKey::from(&client_secret).to_bytes();
-        let server_secret = EphemeralSecret::random_from_rng(OsRng);
+        let server_secret = EphemeralSecret::random();
         let server_public = PublicKey::from(&server_secret).to_bytes();
         let transcript = HandshakeTranscript::new([3; 32], client_public, server_public);
         let secrets = derive_server_session(server_secret, &transcript).unwrap();
