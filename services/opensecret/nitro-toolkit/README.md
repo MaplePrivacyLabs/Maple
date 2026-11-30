@@ -67,17 +67,19 @@ docker run -d --restart always \
 ### Maintaining the host-side images
 
 The credential requester and logger are separate containers on the parent,
-not part of the application EIF. Their Dockerfiles pin the Python 3.13
-Bookworm multi-architecture image by digest. They install only the complete,
+not part of the application EIF. Their Dockerfiles pin the Python 3.13.18
+Bookworm multi-architecture image by digest, giving both build-time `pip`
+(26.2.2) and runtime HTTPS clients CPython's key-level SPKI denylist against
+the compromised eMudhra intermediates (`CVE-2026-115557`) alongside `pip`'s
+updated `certifi` bundle (`CVE-2026-133949`). They install only the complete,
 hash-locked Python dependency closures in their respective `requirements.txt`
 files; `requirements.in` lists the direct imports and security constraints.
-Both parent helpers pin a reviewed `certifi` CA bundle for Botocore HTTPS
-requests. Their offline image tests verify the installed bundle and default
-Botocore CA path. Both check that the affected eMudhra G3 root is absent; the
-logger test also checks the alternate Comodo AAA trust root. This root-level
-mitigation does not replace CPython's key-level denylist against other
-cross-signs. The previously installed `iproute2` package is not used by either
-helper and is omitted from the refreshed images.
+Both parent helpers pin a reviewed `certifi` CA bundle for Botocore and
+Requests HTTPS calls. Their offline image tests verify the Python 3.13.18+
+runtime floor, the installed `certifi` bundle, the system CA bundle, and the
+default Botocore CA path, checking that both the eMudhra G3 root and the
+alternate Comodo AAA trust root are absent. The previously installed `iproute2`
+package is not used by either helper and is omitted from the refreshed images.
 The build removes pip and its `ensurepip` bootstrap wheel after checking
 dependencies, since the running helpers do not use them.
 
