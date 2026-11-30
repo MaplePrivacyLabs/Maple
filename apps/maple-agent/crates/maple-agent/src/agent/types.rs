@@ -899,13 +899,14 @@ pub struct ExternalAgentRef {
     pub agent_id: String,
 }
 
-/// What fills a loaded task's model context, in tokens, by category in
-/// the order the window holds them. Each part is `pi_ai`'s request
-/// estimate (3.5 characters a token, a fixed size an image, tool
-/// declarations as the JSON they are sent as), so the parts give the
-/// proportions; the context meter's count, which starts from the
-/// provider's reported usage, stays the total. A part a peer leaves out
-/// reads as zero.
+/// What fills a loaded task's model context, in tokens: a total for each
+/// category, in the order a display lists them. Each part is `pi_ai`'s
+/// request estimate (3.5 characters a token, a fixed size an image, tool
+/// declarations as the JSON they are sent as) of what the next request
+/// sends, so the parts give the proportions; the context meter's count,
+/// which starts from the provider's reported usage, stays the total. A
+/// note a request sends in place of an image counts as text in the
+/// image's category. A part a peer leaves out reads as zero.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AgentContextBreakdown {
@@ -914,12 +915,15 @@ pub struct AgentContextBreakdown {
     pub instructions: u64,
     /// What compactions and branch summaries left; zero until there is one.
     pub summary: u64,
-    /// The user's prompts, the model's replies with their thinking and
-    /// tool calls, and extension messages, without their images. A failed
-    /// or aborted reply is not sent, so it does not count.
+    /// The user's prompts, the model's replies with their tool calls, and
+    /// extension messages, without their images. A reply's thinking counts
+    /// only while the model that wrote it is the task's, which alone is
+    /// sent it; a failed or aborted reply is not sent, so it does not count.
     pub messages: u64,
     /// Tool output and the user's own shell commands, without images, and
-    /// the marker sent in place of each older tool image.
+    /// the marker sent in place of each older tool image. A result is sent
+    /// only for a call its reply made, and a call without one is sent a
+    /// stand-in.
     pub tool_results: u64,
     /// The images a request carries: every prompt's and extension
     /// message's, and only the newest tool results'. None for a model

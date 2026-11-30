@@ -511,6 +511,7 @@ async fn a_loaded_task_breaks_down_its_context_and_where_it_compacts() {
         .reserve_tokens;
     assert!(model.context_window > reserve);
     assert_eq!(breakdown.compact_at, Some(model.context_window - reserve));
+    assert_eq!(breakdown.window, model.context_window);
     session.set_auto_compaction_enabled(false);
     let off = harness
         .handle

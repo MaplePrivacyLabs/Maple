@@ -37,6 +37,8 @@ const MAX_PENDING_BYTES: u64 = 300 * 1024 * 1024;
 const STAGING_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 pub const ATTACHMENT_SOURCE_PREFIX: &str = "maple-attachment://";
 pub const UNAVAILABLE_IMAGE_SOURCE: &str = "maple-attachment-unavailable:retired";
+/// What a request sends in place of a historical image it can no longer read.
+pub const UNAVAILABLE_IMAGE_TEXT: &str = "Image no longer available.";
 
 #[derive(Default)]
 pub(crate) struct AttachmentLocks {
@@ -700,7 +702,7 @@ impl Store {
                     if !historical {
                         return Err(StoreError::NotFound);
                     }
-                    *block = Content::text("Image no longer available.");
+                    *block = Content::text(UNAVAILABLE_IMAGE_TEXT);
                     continue;
                 }
                 let Some(id) = image.data.strip_prefix(ATTACHMENT_SOURCE_PREFIX) else {
@@ -737,7 +739,7 @@ impl Store {
                                     | StoreError::Io { .. }
                             ) =>
                     {
-                        *block = Content::text("Image no longer available.")
+                        *block = Content::text(UNAVAILABLE_IMAGE_TEXT)
                     }
                     Err(error) => return Err(error),
                 }

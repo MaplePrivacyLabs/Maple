@@ -52,7 +52,7 @@ pub use attachments::{
     AttachmentUploadMetadata, AttachmentUploadStart, AttachmentUploadStatus,
     AttachmentUploadWriter, ImageUpload, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_RANGE_BYTES,
     MAX_ATTACHMENTS, MAX_UPLOAD_IMAGE_BYTES, PreparedAttachmentUpload, StoredAttachment,
-    UNAVAILABLE_IMAGE_SOURCE,
+    UNAVAILABLE_IMAGE_SOURCE, UNAVAILABLE_IMAGE_TEXT,
     markdown_images::{
         MARKDOWN_IMAGES_KEY, MAX_MARKDOWN_IMAGES, MAX_PICTURE_DESTINATIONS, MarkdownImage,
         REPLY_PICTURES_GUIDANCE, image_destinations,
