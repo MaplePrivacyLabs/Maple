@@ -75,6 +75,7 @@ python-prepare:
 # Run the focused Python protocol/language suite on the prepared interpreter.
 python-test: python-prepare
     python3 scripts/test_prepare_python.py
+    python3 scripts/test_linux_icon.py
     python3 scripts/test-python-worker.py
 
 # Exercise the prepared worker using the same package resolver as the app.

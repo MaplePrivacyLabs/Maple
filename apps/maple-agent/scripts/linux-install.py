@@ -149,13 +149,39 @@ def owned_parents(home, relative):
     return current
 
 
-def layout(home, profile):
+ICON = re.compile(r"usr/share/icons/hicolor/([1-9][0-9]{0,3})x\1/apps/([^/]+)\.png")
+
+
+def bundle_icon(records, bundle_id):
+    """The bundle's one hicolor icon and the fixed-size directory it was staged in.
+
+    The release script picks that directory from the PNG's real size, so the installer
+    reads it from the validated inventory and keeps the same size in the user's theme.
+    """
+    found = [(relative, match.group(1)) for relative in records
+             if (match := ICON.fullmatch(relative)) and match.group(2) == bundle_id]
+    need(len(found) == 1 and records[found[0][0]][0] == "file", "bundle icon is invalid")
+    relative, size = found[0]
+    return relative, size + "x" + size
+
+
+def png_size(data):
+    need(len(data) >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR",
+         "bundle icon is invalid")
+    return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+
+
+def icon_directory(size):
+    return ".local/share/icons/hicolor/" + size + "/apps"
+
+
+def layout(home, profile, icon_size):
     root_name, command, bundle_id, _ = PROFILES[profile]
     return {
         "bundle": home / ".local" / root_name,
         "wrapper": home / ".local/bin" / command,
         "desktop": home / ".local/share/applications" / (bundle_id + ".desktop"),
-        "icon": home / ".local/share/icons/hicolor/256x256/apps" / (bundle_id + ".png"),
+        "icon": home / icon_directory(icon_size) / (bundle_id + ".png"),
         "receipt": home / ".local/share/maple-agent-installer" / (profile + ".json"),
     }
 
@@ -205,23 +231,27 @@ def desktop_argument(value):
 def install(source, home):
     descriptor, expected = validate_bundle(source)
     profile = descriptor["profile"]
-    paths = layout(home, profile)
+    bundle_id, display = PROFILES[profile][2:]
+    icon_relative, icon_size = bundle_icon(expected, bundle_id)
+    paths = layout(home, profile, icon_size)
     for relative in (".local", ".local/bin", ".local/share/applications",
-                     ".local/share/icons/hicolor/256x256/apps", ".local/share/maple-agent-installer"):
+                     icon_directory(icon_size), ".local/share/maple-agent-installer"):
         owned_parents(home, relative)
     need(not any(path.exists() or path.is_symlink() for path in paths.values()),
          "installation or integration path already exists; nothing was replaced")
-    bundle_id, display = PROFILES[profile][2:]
     wrapper = ("#!/bin/sh\n# maple-agent-user-install-v1\nexec "
                + shlex.quote(str(paths["bundle"] / "AppRun")) + ' "$@"\n').encode()
     desktop = ("[Desktop Entry]\nType=Application\n" + f"Name={display}\n"
                + "Exec=" + desktop_argument(str(paths["wrapper"])) + "\n"
                + f"Icon={bundle_id}\nTerminal=false\nCategories=Office;Utility;\n"
                + f"StartupWMClass={bundle_id}\n").encode()
-    icon = source / "usr/share/icons/hicolor/256x256/apps" / (bundle_id + ".png")
+    icon = source / icon_relative
     need(icon.is_file() and not icon.is_symlink() and icon.stat().st_size <= 4 * 1024 * 1024,
          "bundle icon is invalid")
-    outputs = {"wrapper": (wrapper, 0o755), "desktop": (desktop, 0o644), "icon": (icon.read_bytes(), 0o644)}
+    icon_data = icon.read_bytes()
+    width, height = png_size(icon_data)
+    need(f"{width}x{height}" == icon_size, "bundle icon size does not match its icon theme directory")
+    outputs = {"wrapper": (wrapper, 0o755), "desktop": (desktop, 0o644), "icon": (icon_data, 0o644)}
     created, installed_identity = [], None
     try:
         with tempfile.TemporaryDirectory(prefix=".maple-agent-install-", dir=home / ".local") as temporary:

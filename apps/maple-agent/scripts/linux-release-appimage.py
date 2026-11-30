@@ -64,6 +64,15 @@ class PackagingError(RuntimeError):
     pass
 
 
+def png_size(path):
+    """Width and height from a PNG's IHDR chunk."""
+    with path.open("rb") as source:
+        header = source.read(24)
+    if len(header) < 24 or header[:8] != b"\x89PNG\r\n\x1a\n" or header[12:16] != b"IHDR":
+        raise PackagingError(f"Agent package icon is not a PNG: {path}")
+    return int.from_bytes(header[16:20], "big"), int.from_bytes(header[20:24], "big")
+
+
 def run(*args, check=True, env=None, umask=-1):
     result = subprocess.run(
         [str(arg) for arg in args], capture_output=True, text=True, env=env, umask=umask
@@ -297,7 +306,11 @@ def stage_metadata(appdir, component, metadata):
         f"Icon={metadata['bundle_id']}\nTerminal=false\nCategories=Office;Utility;\n"
         f"StartupWMClass={metadata['bundle_id']}\n"
     )
-    staged_icon = appdir / "usr/share/icons/hicolor/256x256/apps" / f"{metadata['bundle_id']}.png"
+    # A hicolor fixed-size directory must hold icons of exactly that size (Icon Theme spec).
+    width, height = png_size(icon)
+    if width != height:
+        raise PackagingError(f"Agent package icon must be square: {icon} is {width}x{height}")
+    staged_icon = appdir / f"usr/share/icons/hicolor/{width}x{height}/apps" / f"{metadata['bundle_id']}.png"
     staged_icon.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(icon, staged_icon)
     (appdir / desktop.name).symlink_to(desktop.relative_to(appdir))
