@@ -923,7 +923,7 @@ pub struct AgentContextBreakdown {
     /// Tool output and the user's own shell commands, without images, and
     /// the marker sent in place of each older tool image. A result is sent
     /// only for a call its reply made, and a call without one is sent a
-    /// stand-in.
+    /// stand-in. The line a request sends tool images under counts here.
     pub tool_results: u64,
     /// The images a request carries: every prompt's and extension
     /// message's, and only the newest tool results'. None for a model

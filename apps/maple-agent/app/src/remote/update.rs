@@ -23,12 +23,12 @@ pub const PERMISSION_MODES_CAPABILITY: &str = "permission_modes_v1";
 /// A paired controller may list and switch the host's tools (Settings →
 /// Tools). Agent 0.0.21 and earlier cannot decode either call.
 pub const TOOL_SWITCHES_CAPABILITY: &str = "tool_switches_v1";
-/// A paired controller may read what fills a task's context window (the
-/// composer's context card). Earlier hosts cannot decode the call.
-pub const CONTEXT_BREAKDOWN_CAPABILITY: &str = "context_breakdown_v1";
 /// A paired controller may download a file a task's reply links, from
 /// inside the task's folder. Agent 0.0.25 and earlier cannot decode it.
 pub const TASK_FILES_CAPABILITY: &str = "task_files_v1";
+/// A paired controller may read what fills a task's context window (the
+/// composer's context card). Agent 0.0.27 and earlier cannot decode it.
+pub const CONTEXT_BREAKDOWN_CAPABILITY: &str = "context_breakdown_v1";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtocolInfo {
@@ -52,8 +52,8 @@ impl ProtocolInfo {
                 DOWNLOAD_CAPABILITY.into(),
                 PERMISSION_MODES_CAPABILITY.into(),
                 TOOL_SWITCHES_CAPABILITY.into(),
-                CONTEXT_BREAKDOWN_CAPABILITY.into(),
                 TASK_FILES_CAPABILITY.into(),
+                CONTEXT_BREAKDOWN_CAPABILITY.into(),
             ],
         }
     }

@@ -4,8 +4,9 @@
 //!
 //! A request is not the transcript. Maple's provider bounds the tool
 //! images and resolves attachments, then pi-ai's Chat Completions
-//! serializer pairs tool results with calls, replays reasoning only to the
-//! model that wrote it, and rewrites what a server would reject. The rules
+//! serializer pairs tool results with calls, sends their images in a
+//! message of their own, replays reasoning only to the model that wrote
+//! it, and rewrites what a server would reject. The rules
 //! followed here cite where they come from, so a change there has a place
 //! to land here.
 
@@ -25,24 +26,32 @@ use crate::store::{UNAVAILABLE_IMAGE_SOURCE, UNAVAILABLE_IMAGE_TEXT};
 // What pi-ai's serializer (crates/pi-ai/src/openai.rs) sends in place of
 // what it rewrites; `the_rewrites_counted_are_what_pi_ai_sends` checks
 // each against a request it builds.
-/// The fields a model's reasoning goes back to it in (openai.rs:37).
+/// The fields a model's reasoning goes back to it in (pi-ai's `REASONING_FIELDS`).
 const REASONING_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_text"];
-/// The result of a call the transcript holds none for (openai.rs:509).
+/// The result of a call the transcript holds none for (`repair_transcript`).
 const NO_RESULT: &str = "No result provided";
-/// Tool output that is only whitespace, without and with images (openai.rs:668-672).
+/// Tool output that is only whitespace, without and with images (`convert_messages`).
 const NO_TOOL_OUTPUT: &str = "(no tool output)";
 const SEE_ATTACHED_IMAGE: &str = "(see attached image)";
-/// A run of images, for a model without image input (openai.rs:718-719).
+/// The text of the user message tool results' images follow in (`images_message`).
+const ATTACHED_TOOL_IMAGES: &str = "Attached image(s) from tool result:";
+/// A run of images, for a model without image input (`downgrade_images`).
 const USER_IMAGE_PLACEHOLDER: &str = "(image omitted: model does not support images)";
 const TOOL_IMAGE_PLACEHOLDER: &str = "(tool image omitted: model does not support images)";
 
 impl AgentContextBreakdown {
-    /// Every category together; `compact_at` is not one.
-    pub fn total(&self) -> u64 {
-        // A peer's parts are untrusted, so their sum must not overflow.
-        [self.summary, self.messages, self.tool_results, self.images]
-            .into_iter()
-            .fold(self.instructions, u64::saturating_add)
+    /// Whether no category holds anything; `compact_at` and `window` are
+    /// not categories.
+    fn is_empty(&self) -> bool {
+        [
+            self.instructions,
+            self.summary,
+            self.messages,
+            self.tool_results,
+            self.images,
+        ]
+        .iter()
+        .all(|part| *part == 0)
     }
 
     /// The breakdown of a loaded task: `messages`, its model context, on
@@ -78,10 +87,7 @@ impl AgentContextBreakdown {
             window: model.map_or(0, |model| model.context_window),
             ..Self::default()
         };
-        // The calls still owed a result, as pi-ai repairs the transcript
-        // (openai.rs:501-546): the next reply or prompt answers those still
-        // owed for them, and a result for a call not owed one is dropped.
-        let mut owed: Vec<&str> = Vec::new();
+        let mut exchange = Exchange::default();
         for message in messages {
             match message {
                 SessionMessage::Llm(Message::System(_)) => {}
@@ -89,8 +95,10 @@ impl AgentContextBreakdown {
                 // the calls it made.
                 SessionMessage::Llm(Message::Assistant(reply)) if reply.is_failure() => {}
                 SessionMessage::Llm(Message::Assistant(reply)) => {
-                    breakdown.tool_results += unanswered(&mut owed);
-                    owed.extend(reply.tool_calls().map(|call| call.id.as_str()));
+                    breakdown.tool_results += exchange.close();
+                    exchange
+                        .owed
+                        .extend(reply.tool_calls().map(|call| call.id.as_str()));
                     breakdown.messages += reply_tokens(reply, model);
                 }
                 SessionMessage::Llm(Message::ToolResult(result)) => {
@@ -102,7 +110,7 @@ impl AgentContextBreakdown {
                         &mut superseded,
                         blind.then_some(TOOL_IMAGE_PLACEHOLDER),
                     );
-                    if answers(&mut owed, &result.tool_call_id) {
+                    if exchange.answers(&result.tool_call_id, &sent) {
                         breakdown.tool_results += sent.tool_text_tokens();
                         breakdown.images += sent.images * image;
                     }
@@ -110,7 +118,7 @@ impl AgentContextBreakdown {
                 // An extension's message is sent as the user's.
                 SessionMessage::Llm(Message::User(UserMessage { content, .. }))
                 | SessionMessage::Custom(CustomMessage { content, .. }) => {
-                    breakdown.tool_results += unanswered(&mut owed);
+                    breakdown.tool_results += exchange.close();
                     // Only tool images are ever superseded.
                     let sent = Sent::of(content, &mut 0, blind.then_some(USER_IMAGE_PLACEHOLDER));
                     breakdown.messages += sent.text_tokens();
@@ -119,17 +127,17 @@ impl AgentContextBreakdown {
                 // A `!!` command never reaches the model.
                 SessionMessage::BashExecution(_) if message.excluded_from_context() => {}
                 SessionMessage::BashExecution(_) => {
-                    breakdown.tool_results += unanswered(&mut owed);
+                    breakdown.tool_results += exchange.close();
                     breakdown.tool_results += estimate_message_tokens(&message.to_llm());
                 }
                 SessionMessage::CompactionSummary(_) | SessionMessage::BranchSummary(_) => {
-                    breakdown.tool_results += unanswered(&mut owed);
+                    breakdown.tool_results += exchange.close();
                     breakdown.summary += estimate_message_tokens(&message.to_llm());
                 }
             }
         }
-        breakdown.tool_results += unanswered(&mut owed);
-        (breakdown.total() > 0).then_some(breakdown)
+        breakdown.tool_results += exchange.close();
+        (!breakdown.is_empty()).then_some(breakdown)
     }
 }
 
@@ -149,28 +157,46 @@ fn model_message(message: &SessionMessage) -> Option<&Message> {
     }
 }
 
-/// Whether a result for the call `id` is sent: only while the call is
-/// owed one, which it then is no longer (openai.rs:529-537).
-fn answers(owed: &mut Vec<&str>, id: &str) -> bool {
-    match owed.iter().position(|owed| *owed == id) {
-        Some(position) => {
-            owed.remove(position);
-            true
-        }
-        None => false,
+/// A reply's calls and their results, as pi-ai repairs the transcript
+/// (`repair_transcript`): the next reply or prompt answers the calls still
+/// owed a result, and a result for a call not owed one is dropped.
+#[derive(Default)]
+struct Exchange<'a> {
+    owed: Vec<&'a str>,
+    /// Whether a result sent carries images, which tool messages cannot.
+    images: bool,
+}
+
+impl Exchange<'_> {
+    /// Whether the result `sent` for the call `id` is sent: only while the
+    /// call is owed one, which it then is no longer.
+    fn answers(&mut self, id: &str, sent: &Sent) -> bool {
+        let Some(position) = self.owed.iter().position(|owed| *owed == id) else {
+            return false;
+        };
+        self.owed.remove(position);
+        self.images |= sent.images > 0;
+        true
+    }
+
+    /// What a request sends as the exchange ends: a result for each call
+    /// still owed one, which pi-ai answers for it, and, after the results
+    /// that carry images, the user message the images follow in
+    /// (`convert_messages`, `images_message`).
+    fn close(&mut self) -> u64 {
+        let calls = self.owed.len() as u64;
+        self.owed.clear();
+        let introduced = if std::mem::take(&mut self.images) {
+            estimate_text_tokens(ATTACHED_TOOL_IMAGES)
+        } else {
+            0
+        };
+        calls * estimate_text_tokens(NO_RESULT) + introduced
     }
 }
 
-/// What a request sends for each call still `owed` a result, which pi-ai
-/// answers for it (openai.rs:504-516).
-fn unanswered(owed: &mut Vec<&str>) -> u64 {
-    let calls = owed.len() as u64;
-    owed.clear();
-    calls * estimate_text_tokens(NO_RESULT)
-}
-
 /// Pi's estimate of `reply` as a request to `model` sends it
-/// (openai.rs:601-655): its text that is more than whitespace, its calls,
+/// (`convert_messages`): its text that is more than whitespace, its calls,
 /// and its reasoning only to the model that wrote it, in a field the
 /// serializer knows. A reply left with no text and no calls is not sent.
 fn reply_tokens(reply: &AssistantMessage, model: Option<&Model>) -> u64 {
@@ -191,7 +217,7 @@ fn reply_tokens(reply: &AssistantMessage, model: Option<&Model>) -> u64 {
                 reasoning += thinking.thinking.chars().count();
                 field = field.or(thinking.thinking_signature.as_deref());
             }
-            // As Pi's estimate counts a call (estimate.rs:64-70).
+            // As Pi's estimate counts a call (`estimate_message_tokens`).
             AssistantContent::ToolCall(call) => {
                 called = true;
                 calls += call.name.chars().count()
@@ -228,7 +254,7 @@ impl Sent {
     /// stands in for them.
     fn of(content: &[Content], superseded: &mut u64, placeholder: Option<&str>) -> Self {
         let mut sent = Self::default();
-        // A run of images goes as one placeholder (openai.rs:723-748).
+        // A run of images goes as one placeholder (`downgrade_images`).
         let mut after_placeholder = false;
         for block in content {
             let text = match block {
@@ -269,7 +295,7 @@ impl Sent {
     }
 
     /// The text of a tool result: output that is only whitespace goes as
-    /// a note (openai.rs:666-672).
+    /// a note (`convert_messages`).
     fn tool_text_tokens(&self) -> u64 {
         match (self.printed, self.images > 0) {
             (true, _) => self.text_tokens(),
@@ -280,7 +306,7 @@ impl Sent {
 }
 
 /// Pi's estimate of a message's `chars` characters: 3.5 a token, rounded
-/// up once for the message (estimate.rs:14-16, :74).
+/// up once for the message (`tokens_for_chars` in `estimate_message_tokens`).
 fn tokens_for_chars(chars: usize) -> u64 {
     (chars as u64 * 2).div_ceil(7)
 }
@@ -318,8 +344,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        AgentContextBreakdown, NO_RESULT, NO_TOOL_OUTPUT, REASONING_FIELDS, SEE_ATTACHED_IMAGE,
-        TOOL_IMAGE_PLACEHOLDER, USER_IMAGE_PLACEHOLDER,
+        ATTACHED_TOOL_IMAGES, AgentContextBreakdown, NO_RESULT, NO_TOOL_OUTPUT, REASONING_FIELDS,
+        SEE_ATTACHED_IMAGE, TOOL_IMAGE_PLACEHOLDER, USER_IMAGE_PLACEHOLDER,
     };
     use crate::agent::provider::{MAX_RETAINED_TOOL_RESULT_IMAGES, SUPERSEDED_IMAGE_MARKER};
     use crate::store::{UNAVAILABLE_IMAGE_SOURCE, UNAVAILABLE_IMAGE_TEXT};
@@ -452,6 +478,11 @@ mod tests {
             .expect("the context holds something")
     }
 
+    /// Pi's estimate of the line an exchange's tool images are sent under.
+    fn introduced() -> u64 {
+        estimate_text_tokens(ATTACHED_TOOL_IMAGES)
+    }
+
     fn read_tool() -> Tool {
         Tool::new(
             "read",
@@ -522,6 +553,7 @@ mod tests {
                     + estimate_text_tokens("Switched to GLM 5.3."),
                 tool_results: estimate_text_tokens("Read image file [image/png]")
                     + estimate(&text_result)
+                    + introduced()
                     + estimate(&shell(false)),
                 images: 2 * IMAGE,
                 compact_at: Some(200_000 - CompactionSettings::default().reserve_tokens),
@@ -529,14 +561,6 @@ mod tests {
             }
         );
         assert!(breakdown.summary > estimate_text_tokens("Read main.rs and found the bug."));
-        assert_eq!(
-            breakdown.total(),
-            breakdown.instructions
-                + breakdown.summary
-                + breakdown.messages
-                + breakdown.tool_results
-                + breakdown.images
-        );
 
         // A branch summary is a summary too.
         let branch = SessionMessage::BranchSummary(BranchSummaryMessage {
@@ -670,11 +694,13 @@ mod tests {
         let breakdown = parts(&messages, &glm);
         // The user's image is never superseded.
         assert_eq!(breakdown.images, (1 + kept) * IMAGE);
+        // Each exchange that still sends an image sends it after its results.
         assert_eq!(
             breakdown.tool_results,
             text_estimate(&["Took a screenshot", SUPERSEDED_IMAGE_MARKER])
                 + text_estimate(&["Took two screenshots", SUPERSEDED_IMAGE_MARKER])
                 + (kept - 1) * estimate_text_tokens("Took a screenshot")
+                + kept * introduced()
         );
         assert_eq!(
             breakdown.messages,
@@ -696,6 +722,7 @@ mod tests {
                     SUPERSEDED_IMAGE_MARKER,
                 ])
                 + (kept - 1) * estimate_text_tokens("Took a screenshot")
+                + (kept - 1) * introduced()
         );
     }
 
@@ -831,6 +858,38 @@ mod tests {
     }
 
     #[test]
+    fn an_exchanges_tool_images_follow_its_results_in_one_message() {
+        let glm = model(200_000);
+        let shot = |id: &str| tool_result(id, vec![text("Took a screenshot"), screenshot()]);
+        let messages = [
+            assistant(written_by(&glm, vec![call("a"), call("b")])),
+            shot("a"),
+            shot("b"),
+            // A dropped result sends no image, so its exchange sends none.
+            calls("c"),
+            tool_result("c", vec![text("fn main() {}")]),
+            shot("never-called"),
+            user(vec![text("Thanks.")]),
+        ];
+        let breakdown = parts(&messages, &glm);
+        assert_eq!(breakdown.images, 2 * IMAGE);
+        assert_eq!(
+            breakdown.tool_results,
+            2 * estimate_text_tokens("Took a screenshot")
+                + estimate_text_tokens("fn main() {}")
+                + introduced()
+        );
+        // A model without image input is sent no images to follow.
+        let to_blind = parts(&messages, &blind());
+        assert_eq!(to_blind.images, 0);
+        assert_eq!(
+            to_blind.tool_results,
+            2 * text_estimate(&["Took a screenshot", TOOL_IMAGE_PLACEHOLDER])
+                + estimate_text_tokens("fn main() {}")
+        );
+    }
+
+    #[test]
     fn a_retired_image_counts_as_the_note_sent_for_it() {
         let glm = model(200_000);
         let retired = || Content::image(UNAVAILABLE_IMAGE_SOURCE, "image/png");
@@ -865,7 +924,7 @@ mod tests {
         assert_eq!(
             superseded.tool_results,
             text_estimate(&["Took a screenshot", SUPERSEDED_IMAGE_MARKER])
-                + kept * estimate_text_tokens("Took a screenshot")
+                + kept * (estimate_text_tokens("Took a screenshot") + introduced())
         );
     }
 
@@ -886,7 +945,9 @@ mod tests {
         let breakdown = parts(&messages, &glm);
         assert_eq!(
             breakdown.tool_results,
-            3 * estimate_text_tokens(NO_TOOL_OUTPUT) + estimate_text_tokens(SEE_ATTACHED_IMAGE)
+            3 * estimate_text_tokens(NO_TOOL_OUTPUT)
+                + estimate_text_tokens(SEE_ATTACHED_IMAGE)
+                + introduced()
         );
         assert_eq!(breakdown.images, IMAGE);
     }
@@ -908,7 +969,10 @@ mod tests {
             ],
             &glm,
         );
-        assert_eq!((result.tool_results, result.images), (2, IMAGE));
+        assert_eq!(
+            (result.tool_results, result.images),
+            (2 + introduced(), IMAGE)
+        );
     }
 
     /// What this module counts in place of what pi-ai rewrites is what a
@@ -971,20 +1035,36 @@ mod tests {
             calls("shot"),
             tool_result("shot", vec![text("\n"), screenshot()]),
         ];
-        assert_eq!(sent(&glm, &pictured)[2]["content"], SEE_ATTACHED_IMAGE);
+        let to_glm = sent(&glm, &pictured);
+        assert_eq!(to_glm[2]["content"], SEE_ATTACHED_IMAGE);
+        assert_eq!(to_glm[3]["content"][0]["text"], ATTACHED_TOOL_IMAGES);
         let to_blind = sent(&blind(), &pictured);
         assert_eq!(to_blind[0]["content"][1]["text"], USER_IMAGE_PLACEHOLDER);
         assert_eq!(
             to_blind[2]["content"],
             format!("\n\n{TOOL_IMAGE_PLACEHOLDER}")
         );
-    }
-
-    #[test]
-    fn a_peers_parts_total_without_overflowing() {
-        let breakdown: AgentContextBreakdown =
-            serde_json::from_value(json!({"instructions": u64::MAX, "images": 1})).unwrap();
-        assert_eq!(breakdown.total(), u64::MAX);
+        assert_eq!(to_blind.len(), 3, "no images follow the results");
+        // One message carries each exchange's images, after its results.
+        let exchanges = [
+            assistant(written_by(&glm, vec![call("a"), call("b")])),
+            tool_result("a", vec![screenshot()]),
+            tool_result("b", vec![screenshot()]),
+            calls("c"),
+            tool_result("c", vec![screenshot()]),
+        ];
+        let body = sent(&glm, &exchanges);
+        let roles = body
+            .iter()
+            .map(|message| match message["content"][0]["text"].as_str() {
+                Some(ATTACHED_TOOL_IMAGES) => "images",
+                _ => message["role"].as_str().unwrap(),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            roles.join(" "),
+            "assistant tool tool images assistant tool images"
+        );
     }
 
     /// Hosts and viewers of different builds read each other's breakdown:
