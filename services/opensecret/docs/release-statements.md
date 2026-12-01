@@ -51,12 +51,10 @@ bundle.
 
 ## Running a release statement workflow
 
-Create and protect `pcr-signing-prod` with required reviewers and the master-only
-rule **before** committing its filled identity. GitHub creates an unprotected
+`pcr-signing-dev` and `pcr-signing-prod` are protected with required reviewers
+and the master-only rule. Keep them that way: GitHub creates an unprotected
 environment when a workflow names an environment that does not exist.
 
-Until the Production identity is filled, builds and Dev approvals work, but
-Production CI approval and Production release statements are unavailable.
 The separately authorized `just update-pcr-prod` recipe remains a manual legacy
 approval path: it builds locally, uses the operator's Bitwarden login and always
 copies the snapshot. It does not approve a CI artifact or create a release statement.
