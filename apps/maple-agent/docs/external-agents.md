@@ -11,9 +11,9 @@ delegation tools and task controls.
 Five tools appear when at least one external agent is selected in the
 composer's Integrations menu. Settings > Integrations controls which providers
 are available to select for this account on this device. Disabled providers
-are hidden from the composer. Enabling a provider in Settings does not select
-it for any task: each task starts with external agents off.
-Choosing on or off in the composer persists that choice for that task.
+are hidden from the composer. Each new desktop task selects every provider
+enabled in Settings by default. Choosing on or off in the composer persists
+that choice for that task, including when Settings later changes.
 Disabling a provider in Settings blocks saved task selections on the next run;
 re-enabling it restores their availability without erasing those choices.
 Changes take effect on its next run; stop an active run before changing

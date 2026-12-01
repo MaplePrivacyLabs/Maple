@@ -178,7 +178,7 @@ settings-agent-instructions = 에이전트 지침
 settings-settings-save = 저장
 settings-settings-clear = 지우기
 settings-settings-integrations = 연동
-settings-settings-manage-integrations-here-enable-coding-agents-to-make-them-availa = 여기에서 연동을 관리해요. 코딩 에이전트를 사용 설정하면 메시지 입력창에서 사용할 수 있고, 작업마다 선택하면 돼요.
+settings-settings-manage-integrations-here-enable-coding-agents-to-make-them-availa = 여기에서 연동을 관리해요. 사용 설정한 코딩 에이전트는 새 작업에 기본으로 선택돼요. 작업별 메시지 입력창에서 선택을 바꿀 수 있어요.
 settings-settings-detecting-integrations = 연동 감지 중…
 settings-settings-no-supported-integrations-detected-on-this-device = 이 기기에서 지원되는 연동을 찾지 못했어요.
 settings-settings-enabled = 사용 중
@@ -2236,6 +2236,8 @@ chat-staging-open-failed = 첨부 파일을 열지 못했어요: { $error }
 chat-subscribe-history-failed = 작업 기록을 구독하지 못했어요: { $error }
 # $error is an untranslated diagnostic.
 chat-mode-change-error = 모드를 변경하지 못했어요: { $error }
+# $error is an untranslated diagnostic when reading the new task's integrations before sending fails.
+chat-new-task-integrations-read-failed = 전송하기 전에 새 작업의 연동을 읽지 못했어요: { $error }
 # $name is an integration name; $error is an untranslated diagnostic.
 chat-integration-change-error = { $name } 연동을 변경하지 못했어요: { $error }
 # $error is an untranslated diagnostic.

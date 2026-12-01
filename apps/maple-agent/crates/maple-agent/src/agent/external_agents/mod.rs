@@ -35,7 +35,7 @@ mod tests;
 mod tools;
 
 pub(in crate::agent) use skills::sync as sync_skills;
-pub(in crate::agent) use task::{session_rows, task_providers};
+pub(in crate::agent) use task::{session_rows, set_chosen_providers, task_providers};
 pub(crate) use tools::{
     ExternalAgentToolsFor, TaskProviders, external_agent_tools, sync_external_agent_tools,
 };

@@ -133,6 +133,119 @@ async fn the_tools_follow_settings_and_the_tasks_choice() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unreadable_integration_settings_leave_new_tasks_without_agents() {
+    let harness = Harness::new().await;
+    let runtime = harness.runtime().await;
+    let store = harness.handle.store().unwrap();
+    store
+        .store()
+        .set_account_setting(
+            store.account(),
+            "agent.integrations",
+            &json!({"version": 2, "integrations": "not an array"}),
+            1,
+        )
+        .unwrap();
+
+    let task = harness.create_task().await;
+    assert_eq!(
+        runtime.store.get(&task).unwrap().unwrap().settings["externalAgents"],
+        json!([])
+    );
+    assert!(declared_agent_tools(&runtime, &task).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_desktop_tasks_snapshot_settings_without_rewriting_existing_tasks() {
+    let mut harness = Harness::new().await;
+    let runtime = harness.runtime().await;
+    let existing = harness.create_task().await;
+    // Tasks from older builds have no externalAgents key. Enabling Settings
+    // later must not reinterpret one as opted in.
+    runtime
+        .store
+        .update(&existing, |row| {
+            row.settings
+                .as_object_mut()
+                .unwrap()
+                .remove("externalAgents");
+        })
+        .unwrap();
+
+    switch_on_in_settings(&harness, &["grok", "codex"]);
+    let new = harness.create_task().await;
+    assert!(declared_agent_tools(&runtime, &existing).await.is_empty());
+    assert_eq!(
+        declared_agent_tools(&runtime, &new).await,
+        EXTERNAL_AGENT_TOOLS
+    );
+    let row = runtime.store.get(&new).unwrap().unwrap();
+    assert_eq!(row.settings["externalAgents"], json!(["codex", "grok"]));
+    assert!(
+        runtime
+            .store
+            .get(&existing)
+            .unwrap()
+            .unwrap()
+            .settings
+            .get("externalAgents")
+            .is_none()
+    );
+
+    // An explicit off survives a Settings round trip and an app restart.
+    choose_for_task(&runtime, &new, &[]);
+    switch_on_in_settings(&harness, &[]);
+    switch_on_in_settings(&harness, &["grok", "codex"]);
+    harness.restart().await;
+    harness.start().await;
+    let runtime = harness.runtime().await;
+    assert!(declared_agent_tools(&runtime, &new).await.is_empty());
+    assert!(declared_agent_tools(&runtime, &existing).await.is_empty());
+    assert_eq!(
+        runtime.store.get(&new).unwrap().unwrap().settings["externalAgents"],
+        json!([])
+    );
+
+    // ACP-created tasks keep their existing no-default external-agent choices.
+    let session = harness
+        .handle
+        .create_surface_session(
+            crate::agent::AgentCreateSessionRequest {
+                project_root: Some(harness.project.path().to_string_lossy().into_owned()),
+                title: None,
+                model: None,
+                context_limit: None,
+                mcp_server_names: None,
+            },
+            vec![],
+        )
+        .await
+        .unwrap();
+    let acp = session.detail.session.id.as_str();
+    assert!(
+        runtime
+            .store
+            .get(acp)
+            .unwrap()
+            .unwrap()
+            .settings
+            .get("externalAgents")
+            .is_none()
+    );
+    assert!(declared_agent_tools(&runtime, acp).await.is_empty());
+    session.lease.discard_created_if_untouched().await;
+
+    // Settings-disabled providers are omitted; no provider names are
+    // hard-coded into the default-selection logic.
+    switch_on_in_settings(&harness, &["codex"]);
+    let next = harness.create_task().await;
+    assert_eq!(
+        runtime.store.get(&next).unwrap().unwrap().settings["externalAgents"],
+        json!(["codex"])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_task_delegates_in_the_background_and_hears_back() {
     let fixtures = Fixtures::new("approve");
     let harness = Harness::new().await;

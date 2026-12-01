@@ -415,6 +415,9 @@ fn same_integration(
 ) -> bool {
     kind == other_kind
         && (name == other_name
+            || (kind == AgentSessionIntegrationKind::Mcp
+                && !is_custom_mcp(name, kind)
+                && !is_custom_mcp(other_name, other_kind))
             || (is_custom_mcp(name, kind)
                 && is_custom_mcp(other_name, other_kind)
                 && AgentMcpServer::key_for_name(name) == AgentMcpServer::key_for_name(other_name)))
@@ -424,8 +427,8 @@ fn same_integration(
 /// start with, laid out as the runtime lays out a task's rows. The
 /// configured servers come first (a custom one spelled like the CUA
 /// integration is shadowed by it, as at creation); then the external
-/// agents enabled in Settings, off until selected for the task; then the
-/// CUA integration, on when it is the default for new tasks.
+/// agents enabled in Settings, on by default; then the CUA integration,
+/// on when it is the default for new tasks.
 fn draft_mcp_rows(
     servers: Vec<AgentMcpServer>,
     integrations: &[AgentIntegration],
@@ -448,7 +451,7 @@ fn draft_mcp_rows(
                 display_name: card.name.clone(),
                 description: card.description.clone(),
                 transport: "external_agent".to_string(),
-                enabled: false,
+                enabled: true,
                 available: card.availability == AgentIntegrationAvailability::Available,
             }),
     );
@@ -2986,7 +2989,6 @@ impl ChatScreen {
         // must keep its subscription even if this create finishes afterward.
         let subscription_intent = backend.next_subscription_intent();
         let user_id = self.user_id.clone();
-        let task_mcp = self.created_task_mcp(request.mcp_server_names.as_deref());
         self.call_semantic(
             async move {
                 backend
@@ -3003,7 +3005,6 @@ impl ChatScreen {
                 Ok(session) => {
                     this.subscribe_new_session(
                         session,
-                        task_mcp,
                         selection_generation,
                         subscription_intent,
                         cx,
@@ -3015,11 +3016,11 @@ impl ChatScreen {
     }
 
     /// A create does not select the connection's transcript subscription. Wait
-    /// for that acknowledgement before any first send can emit message rows.
+    /// for that acknowledgement and the task's actual integration state
+    /// before any first send can emit message rows.
     fn subscribe_new_session(
         &mut self,
         session: AgentSessionSummary,
-        task_mcp: Vec<DraftMcpChange>,
         selection_generation: u64,
         subscription_intent: u64,
         cx: &mut Context<Self>,
@@ -3033,66 +3034,47 @@ impl ChatScreen {
         let session_id = session.id.clone();
         self.call_semantic(
             async move {
-                backend
-                    .subscribe_task_presented(&user_id, &session_id, subscription_intent)
-                    .await
-                    .map_err(UiFailure::from)
+                let (subscribed, task_mcp) = tokio::join!(
+                    backend.subscribe_task_presented(&user_id, &session_id, subscription_intent),
+                    backend.list_session_mcp_servers(&user_id, &session_id)
+                );
+                subscribed.map_err(UiFailure::from).map_err(|failure| {
+                    let fallback = failure
+                        .raw_message()
+                        .map(|raw| format!("Could not subscribe to task history: {raw}"));
+                    failure.with_context("chat-subscribe-history-failed", vec![], fallback)
+                })?;
+                task_mcp.map_err(|message| {
+                    let fallback = format!(
+                        "Could not read the new task's integrations before sending: {message}"
+                    );
+                    UiFailure::from(message.clone()).with_context(
+                        "chat-new-task-integrations-read-failed",
+                        vec![("error", message)],
+                        Some(fallback),
+                    )
+                })
             },
             cx,
             move |this, result, cx| match result {
-                Ok(()) => {
+                Ok(task_mcp) => {
                     this.settle_new_session(session, task_mcp, selection_generation, cx);
                 }
-                Err(message) => this.fail_new_session_setup(
-                    session,
-                    message.context("chat-subscribe-history-failed"),
-                    selection_generation,
-                    cx,
-                ),
+                Err(message) => {
+                    this.fail_new_session_setup(session, message.into(), selection_generation, cx)
+                }
             },
         );
     }
 
-    /// What a task just created from `requested` has for each row of the
-    /// draft's integrations chip: the servers named in the request (or
-    /// the defaults when it named none), and external agents off, which
-    /// no request can switch on.
-    fn created_task_mcp(&self, requested: Option<&[String]>) -> Vec<DraftMcpChange> {
-        let defaults = self.draft_mcp_defaults.as_deref().unwrap_or(&[]);
-        self.session_mcp
-            .iter()
-            .map(|row| {
-                let enabled = match row.kind {
-                    AgentSessionIntegrationKind::Mcp => match requested {
-                        Some(names) => names
-                            .iter()
-                            .any(|name| same_integration(name, row.kind, &row.name, row.kind)),
-                        None => defaults
-                            .iter()
-                            .find(|default| {
-                                same_integration(&default.name, default.kind, &row.name, row.kind)
-                            })
-                            .is_some_and(|default| default.enabled),
-                    },
-                    AgentSessionIntegrationKind::ExternalAgent => false,
-                };
-                DraftMcpChange {
-                    name: row.name.clone(),
-                    kind: row.kind,
-                    enabled,
-                }
-            })
-            .collect()
-    }
-
     /// The settings the composer shows that `session`, just created, does
     /// not have: the mode and the integration rows whose switch differs
-    /// from `task_mcp`. Chips flipped while the create was in flight show
-    /// up here like any other.
+    /// from the actual state just read from its host. Chips flipped while
+    /// the create was in flight show up here like any other.
     fn new_session_changes(
         &self,
         session: &AgentSessionSummary,
-        task_mcp: &[DraftMcpChange],
+        task_mcp: &[AgentSessionMcpServer],
     ) -> NewSessionChanges {
         NewSessionChanges {
             mode: (self.permission_mode != session.permission_mode).then_some(self.permission_mode),
@@ -3100,13 +3082,24 @@ impl ChatScreen {
                 .session_mcp
                 .iter()
                 .filter(|row| {
-                    let has = task_mcp
-                        .iter()
-                        .find(|state| {
-                            same_integration(&state.name, state.kind, &row.name, row.kind)
-                        })
-                        .is_some_and(|state| state.enabled);
-                    row.enabled != has
+                    let actual = task_mcp.iter().find(|state| {
+                        same_integration(&state.name, state.kind, &row.name, row.kind)
+                    });
+                    let has = actual.is_some_and(|state| state.enabled);
+                    // An older host leaves defaults off, and a host whose
+                    // Settings now disable a provider omits its row. Neither
+                    // an omitted row nor an unavailable default is a manual
+                    // enable request: that setup call can only fail closed.
+                    // An actual manual choice still goes through validation.
+                    let automatic_default_enable = row.kind
+                        == AgentSessionIntegrationKind::ExternalAgent
+                        && row.enabled
+                        && !has
+                        && (!row.available || actual.is_none_or(|state| !state.available))
+                        && !self.draft_mcp_changes.iter().any(|change| {
+                            same_integration(&change.name, change.kind, &row.name, row.kind)
+                        });
+                    row.enabled != has && !automatic_default_enable
                 })
                 .map(|row| DraftMcpChange {
                     name: row.name.clone(),
@@ -3126,7 +3119,7 @@ impl ChatScreen {
     fn settle_new_session(
         &mut self,
         session: AgentSessionSummary,
-        task_mcp: Vec<DraftMcpChange>,
+        task_mcp: Vec<AgentSessionMcpServer>,
         selection_generation: u64,
         cx: &mut Context<Self>,
     ) {
@@ -3143,10 +3136,10 @@ impl ChatScreen {
         let backend = self.backend.clone();
         let user_id = self.user_id.clone();
         let fallback = session.clone();
-        let applied = changes.mcp.clone();
         self.call_semantic(
             async move {
                 let mut session = session;
+                let mut task_mcp = task_mcp;
                 if let Some(mode) = changes.mode {
                     session = backend
                         .call_presented::<maple_agent::agent::AgentSessionSummary>(
@@ -3163,7 +3156,7 @@ impl ChatScreen {
                         })?;
                 }
                 for change in &changes.mcp {
-                    backend
+                    task_mcp = backend
                         .call_presented::<Vec<maple_agent::agent::AgentSessionMcpServer>>(
                             "set_session_mcp_server_enabled",
                             (
@@ -3187,18 +3180,11 @@ impl ChatScreen {
                             )
                         })?;
                 }
-                Ok::<_, UiFailure>(session)
+                Ok::<_, UiFailure>((session, task_mcp))
             },
             cx,
             move |this, result, cx| match result {
-                Ok(session) => {
-                    let mut task_mcp = task_mcp;
-                    for change in applied {
-                        task_mcp.retain(|state| {
-                            !same_integration(&state.name, state.kind, &change.name, change.kind)
-                        });
-                        task_mcp.push(change);
-                    }
+                Ok((session, task_mcp)) => {
                     this.settle_new_session(session, task_mcp, selection_generation, cx);
                 }
                 Err(message) => {
@@ -3334,8 +3320,8 @@ impl ChatScreen {
             context_limit: None,
             // The draft's switches decide which servers start with the
             // task; the runtime reads curated MCP integrations (CUA) from
-            // this list too. External agents are not servers and are
-            // applied after creation.
+            // this list too. External agents take the host's Settings
+            // defaults, and any draft overrides are applied after creation.
             mcp_server_names: self.draft_mcp_names(),
         })
     }

@@ -178,7 +178,7 @@ settings-agent-instructions = Agent instructions
 settings-settings-save = Save
 settings-settings-clear = Clear
 settings-settings-integrations = Integrations
-settings-settings-manage-integrations-here-enable-coding-agents-to-make-them-availa = Manage integrations here. Enable coding agents to make them available in the composer, then select them for each task.
+settings-settings-manage-integrations-here-enable-coding-agents-to-make-them-availa = Manage integrations here. Enabled coding agents are selected by default for new tasks. You can change their selection in each task's composer.
 settings-settings-detecting-integrations = Detecting integrations…
 settings-settings-no-supported-integrations-detected-on-this-device = No supported integrations detected on this device.
 settings-settings-enabled = Enabled
@@ -2302,6 +2302,8 @@ chat-staging-open-failed = Could not open the attachment: { $error }
 chat-subscribe-history-failed = Could not subscribe to task history: { $error }
 # $error is an untranslated diagnostic.
 chat-mode-change-error = Could not change the mode: { $error }
+# $error is an untranslated diagnostic when reading the new task's integrations before sending fails.
+chat-new-task-integrations-read-failed = Could not read the new task's integrations before sending: { $error }
 # $name is an integration name; $error is an untranslated diagnostic.
 chat-integration-change-error = Could not change { $name }: { $error }
 # $error is an untranslated diagnostic.
