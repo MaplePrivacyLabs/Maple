@@ -6,7 +6,7 @@ use super::{StoreError, StoreResult};
 
 pub(super) const APPLICATION_ID: i64 = 1_296_126_028;
 pub(super) const SCHEMA_EPOCH: i64 = 1;
-pub(super) const VERSION: i64 = 5;
+pub(super) const VERSION: i64 = 6;
 pub(super) const NESTED_MAPLE_WORKSPACE_KEY: &str = "nested_maple_workspace";
 
 /// Original migration schema, including partial indexes and constraints.
@@ -307,6 +307,22 @@ CREATE TABLE mcp_oauth_credentials (
 ) STRICT;
 "#;
 
+// A global note belongs to the account. A session note inherits both its
+// account and its project from the source task, even if that task moves.
+const MEMORY_DDL: &str = r#"
+CREATE TABLE memories (
+  id TEXT PRIMARY KEY,
+  account_id INTEGER REFERENCES accounts(id) ON DELETE CASCADE,
+  task_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE,
+  body TEXT NOT NULL CHECK (length(CAST(body AS BLOB)) BETWEEN 1 AND 8192),
+  created_ms INTEGER NOT NULL,
+  updated_ms INTEGER NOT NULL,
+  CHECK ((account_id IS NULL) <> (task_id IS NULL))
+) STRICT;
+CREATE INDEX memories_account ON memories(account_id, updated_ms DESC, id) WHERE account_id IS NOT NULL;
+CREATE INDEX memories_task ON memories(task_id, updated_ms DESC, id) WHERE task_id IS NOT NULL;
+"#;
+
 const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -327,6 +343,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 5,
         sql: MCP_OAUTH_DDL,
+    },
+    Migration {
+        version: 6,
+        sql: MEMORY_DDL,
     },
 ];
 
@@ -529,13 +549,34 @@ mod tests {
         migrate(&mut connection, 42).unwrap();
         validate(&connection).unwrap();
         let tables: i64 = connection.query_row("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'", [], |r| r.get(0)).unwrap();
-        assert_eq!(tables, 17);
+        assert_eq!(tables, 18);
         assert_eq!(
             connection
                 .pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))
                 .unwrap(),
             VERSION
         );
+    }
+
+    #[test]
+    fn v5_upgrades_without_changing_existing_tasks_or_creating_notes() {
+        let mut connection = empty();
+        migrate_to_version(&mut connection, 1, 5).unwrap();
+        connection.execute_batch("
+            INSERT INTO accounts(id,user_key,user_id,created_ms,last_seen_ms) VALUES (1,'a','a',1,1);
+            INSERT INTO projects(id,account_id,root,last_used_ms) VALUES (1,1,'/repo',1);
+            INSERT INTO tasks(uuid,account_id,project_id,kind,state,title,title_fold,created_ms,updated_ms)
+            VALUES ('existing',1,1,'desktop','active','Existing','existing',1,1);
+        ").unwrap();
+        assert_eq!(preflight(&connection, false).unwrap(), 5);
+        migrate(&mut connection, 2).unwrap();
+        validate(&connection).unwrap();
+        let counts: (i64, i64) = connection.query_row(
+            "SELECT (SELECT count(*) FROM tasks WHERE uuid='existing'), (SELECT count(*) FROM memories)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(counts, (1, 0));
     }
 
     #[test]

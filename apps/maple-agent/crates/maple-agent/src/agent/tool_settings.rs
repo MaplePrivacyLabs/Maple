@@ -20,8 +20,9 @@ use super::tools::web::WEB_TOOL_NAMES;
 use super::{
     AgentPathLayout, AgentRuntimeHandle, AgentSetToolEnabledRequest, AgentToolSwitch, tools,
 };
+use crate::store::MemoryScope;
 
-const TOOLS_SETTING: &str = "agent.tools";
+pub(crate) const TOOLS_SETTING: &str = "agent.tools";
 const TOOLS_SETTING_VERSION: u32 = 1;
 
 /// A switch of Settings → Tools, in the order the page lists them.
@@ -41,10 +42,12 @@ pub(crate) enum ToolSwitch {
     /// Both web tools, `web_search` and `open_url`.
     Web,
     Python,
+    GlobalMemory,
+    SessionMemory,
 }
 
 impl ToolSwitch {
-    pub(crate) const ALL: [Self; 12] = [
+    pub(crate) const ALL: [Self; 14] = [
         Self::Read,
         Self::Shell,
         Self::Edit,
@@ -57,6 +60,8 @@ impl ToolSwitch {
         Self::RequestUserInput,
         Self::Web,
         Self::Python,
+        Self::GlobalMemory,
+        Self::SessionMemory,
     ];
 
     /// The switches of Pi's built-in tools; the others are Maple's tools.
@@ -86,11 +91,20 @@ impl ToolSwitch {
             Self::RequestUserInput => "request_user_input",
             Self::Web => "web",
             Self::Python => "python",
+            Self::GlobalMemory => "global_memory",
+            Self::SessionMemory => "session_memory",
         }
     }
 
     fn from_id(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|switch| switch.id() == id)
+    }
+
+    pub(super) fn for_memory(scope: MemoryScope) -> Self {
+        match scope {
+            MemoryScope::Global => Self::GlobalMemory,
+            MemoryScope::Session => Self::SessionMemory,
+        }
     }
 
     /// The switch that turns on the tool `name` in a task whose shell tool
@@ -102,10 +116,18 @@ impl ToolSwitch {
     }
 
     /// Whether the switch is on for an account that has not changed it. The
-    /// search tools are off because the shell does what they do, and
-    /// `python` until the user turns it on.
+    /// search tools are off because the shell does what they do. Python
+    /// and each memory tool require the user to opt in.
     pub(crate) fn enabled_by_default(self) -> bool {
-        !matches!(self, Self::Grep | Self::Find | Self::Ls | Self::Python)
+        !matches!(
+            self,
+            Self::Grep
+                | Self::Find
+                | Self::Ls
+                | Self::Python
+                | Self::GlobalMemory
+                | Self::SessionMemory
+        )
     }
 
     /// The tools this switch turns on in a task whose shell tool is `shell`:
@@ -154,10 +176,19 @@ struct StoredTools {
 
 fn load_stored_tools(paths: &AgentPathLayout, user_id: &str) -> Result<ToolSwitches, String> {
     let (store, account) = account_store(paths, user_id).map_err(|error| error.to_string())?;
-    let Some(value) = store
+    let value = store
         .account_setting(account, TOOLS_SETTING)
-        .map_err(|error| error.to_string())?
-    else {
+        .map_err(|error| error.to_string())?;
+    parse_stored_tools(value)
+}
+
+/// The exact settings snapshot from the transaction that reads or writes a memory.
+pub(crate) fn memory_scope_enabled(scope: MemoryScope, value: Option<Value>) -> bool {
+    parse_stored_tools(value).is_ok_and(|switches| switches.enabled(ToolSwitch::for_memory(scope)))
+}
+
+fn parse_stored_tools(value: Option<Value>) -> Result<ToolSwitches, String> {
+    let Some(value) = value else {
         return Ok(ToolSwitches::default());
     };
     let version = value

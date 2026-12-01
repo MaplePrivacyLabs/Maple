@@ -21,6 +21,7 @@ mod integrity_retry;
 pub mod keys;
 pub mod lifecycle;
 mod live_identity;
+mod memory;
 mod paging;
 mod paths;
 mod persistence;
@@ -64,6 +65,9 @@ pub use attachments::{
 };
 pub use error::{DamageReason, RefusalReason, StoreError, StoreResult};
 pub use gc::{CollectionProgress, CollectionStage, DeletedTask};
+pub(crate) use memory::{
+    MAX_MEMORY_BODY_BYTES, MAX_MEMORY_QUERY_BYTES, MAX_MEMORY_ROWS, MemoryRecord, MemoryScope,
+};
 pub use paging::{
     AttachmentRangeReply, HistoryAnchorRequest, HistoryPage, HistoryPageRequest,
     NavigationGetTasksReply, NavigationGroupPage, NavigationGroupQuery, NavigationProjectGroup,

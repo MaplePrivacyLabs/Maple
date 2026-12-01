@@ -2346,3 +2346,7 @@ settings-tools-web = Web
 settings-tools-web-description = Busca en la web y lee páginas públicas.
 settings-tools-python = Python
 settings-tools-python-description = Ejecuta Python en un espacio que conserva sus variables entre llamadas.
+settings-tools-global-memory = Memoria global
+settings-tools-global-memory-description = Guarda y consulta notas entre los proyectos de tu cuenta.
+settings-tools-session-memory = Memoria de sesión
+settings-tools-session-memory-description = Guarda y consulta notas de tareas del mismo proyecto.

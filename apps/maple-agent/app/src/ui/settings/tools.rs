@@ -76,6 +76,14 @@ fn tool_copy(id: &str) -> Option<(SharedString, SharedString)> {
             tr("settings-tools-python"),
             tr("settings-tools-python-description"),
         ),
+        "global_memory" => (
+            tr("settings-tools-global-memory"),
+            tr("settings-tools-global-memory-description"),
+        ),
+        "session_memory" => (
+            tr("settings-tools-session-memory"),
+            tr("settings-tools-session-memory-description"),
+        ),
         _ => return None,
     })
 }
@@ -344,6 +352,13 @@ mod tests {
             let python = switches.iter().find(|switch| switch.id == "python");
             assert!(python.is_some_and(|python| !python.available));
             assert!(screen.visible_tools().all(|switch| switch.id != "python"));
+            for id in ["global_memory", "session_memory"] {
+                let memory = screen
+                    .visible_tools()
+                    .find(|switch| switch.id == id)
+                    .unwrap();
+                assert!(!memory.enabled && !memory.enabled_by_default);
+            }
             assert_eq!(
                 enabled(screen),
                 [

@@ -19,6 +19,9 @@ mod image_persistence_tests;
 #[path = "markdown_image_tests.rs"]
 mod markdown_image_tests;
 
+#[path = "memory_tests.rs"]
+mod memory_tests;
+
 #[path = "shell_tests.rs"]
 mod shell_tests;
 

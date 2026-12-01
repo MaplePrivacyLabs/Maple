@@ -11,16 +11,19 @@
 //! answers (`request_user_input`), and every task gets `web_search` and
 //! `open_url`. For an image, `read` sends a model that cannot see images to
 //! `read_image`, which describes it. A build that bundles CPython also
-//! registers `python`, a persistent scratchpad, off by default. Settings →
+//! registers `python`, a persistent scratchpad, off by default. The account
+//! can also opt into account-wide and same-project memory notes. Settings →
 //! Tools switches each of these, with one switch for both web tools.
 
 mod desktop;
+mod memory;
 mod python;
 mod read_image;
 pub(super) mod shell;
 pub(crate) mod web;
 
 pub(super) use desktop::parse_user_questions;
+pub(super) use memory::memory_tools;
 pub(crate) use python::{
     ARCHIVED_REASON, PROJECT_REMOVED_REASON, PythonWorkers, SWITCHED_OFF_REASON,
     check_bundled as check_bundled_python, python_extension, python_tool,

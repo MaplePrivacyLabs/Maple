@@ -2529,3 +2529,7 @@ settings-tools-web = Web
 settings-tools-web-description = Search the web and read public pages.
 settings-tools-python = Python
 settings-tools-python-description = Run Python in a scratchpad that keeps its variables between calls.
+settings-tools-global-memory = Global memory
+settings-tools-global-memory-description = Save and recall notes across projects in your account.
+settings-tools-session-memory = Session memory
+settings-tools-session-memory-description = Save and recall notes from tasks in the same project.

@@ -120,6 +120,7 @@ pub enum IntegrityTable {
     McpServerSecrets,
     #[serde(rename = "mcp_oauth_credentials")]
     McpOAuthCredentials,
+    Memories,
     Tasks,
     Entries,
     TimelineRows,
@@ -962,6 +963,7 @@ fn classify(message: &str, cipher: bool) -> IntegrityFinding {
         ("mcp_servers", IntegrityTable::McpServers),
         ("mcp_server_secrets", IntegrityTable::McpServerSecrets),
         ("mcp_oauth_credentials", IntegrityTable::McpOAuthCredentials),
+        ("memories", IntegrityTable::Memories),
         ("tasks", IntegrityTable::Tasks),
         ("entries", IntegrityTable::Entries),
         ("timeline_rows", IntegrityTable::TimelineRows),

@@ -98,6 +98,15 @@ fn configure(connection: &Connection, role: Role, created: bool) -> StoreResult<
     connection.pragma_update(None, "checkpoint_fullfsync", true)?;
     connection.pragma_update(None, "wal_autocheckpoint", 0)?;
     connection.set_prepared_statement_cache_capacity(64);
+    // SQLite lower() folds ASCII only. Use Rust's lowercase mapping for note text.
+    connection.create_scalar_function(
+        "maple_text_fold",
+        1,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_INNOCUOUS,
+        |context| Ok(context.get::<String>(0)?.to_lowercase()),
+    )?;
     // SQLite lower() folds ASCII only. Search uses the same Rust Unicode fold
     // as titles, and the same owner-side label projection as runtime/page data.
     // The query supplies the owning store's workspace path. The function

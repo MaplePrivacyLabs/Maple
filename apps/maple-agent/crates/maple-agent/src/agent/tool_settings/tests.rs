@@ -35,7 +35,7 @@ fn on(switches: &[AgentToolSwitch]) -> Vec<&str> {
 }
 
 #[test]
-fn the_defaults_leave_python_and_the_search_tools_off() {
+fn the_defaults_leave_search_python_and_memory_tools_off() {
     let temporary = tempfile::tempdir().unwrap();
     let paths = paths(temporary.path());
     let listed = project_tools(&tool_switches(&paths, "user"), true);
@@ -54,7 +54,9 @@ fn the_defaults_leave_python_and_the_search_tools_off() {
             "todo_write",
             "request_user_input",
             "web",
-            "python"
+            "python",
+            "global_memory",
+            "session_memory"
         ]
     );
     assert_eq!(
@@ -93,6 +95,7 @@ fn only_changes_from_the_defaults_are_saved_and_read_back() {
     let mut switches = tool_switches(&paths, "user");
     switches.set(ToolSwitch::Python, true);
     switches.set(ToolSwitch::Grep, true);
+    switches.set(ToolSwitch::GlobalMemory, true);
     switches.set(ToolSwitch::Shell, false);
     switches.set(ToolSwitch::Web, false);
     // Already the default.
@@ -102,7 +105,7 @@ fn only_changes_from_the_defaults_are_saved_and_read_back() {
         saved(&paths),
         Some(json!({
             "version": 1,
-            "tools": {"grep": true, "python": true, "shell": false, "web": false}
+            "tools": {"global_memory": true, "grep": true, "python": true, "shell": false, "web": false}
         }))
     );
     let read = tool_switches(&paths, "user");
@@ -117,7 +120,8 @@ fn only_changes_from_the_defaults_are_saved_and_read_back() {
             "read_image",
             "todo_write",
             "request_user_input",
-            "python"
+            "python",
+            "global_memory"
         ]
     );
 
@@ -125,11 +129,17 @@ fn only_changes_from_the_defaults_are_saved_and_read_back() {
     switches.set(ToolSwitch::Python, false);
     switches.set(ToolSwitch::Shell, true);
     switches.set(ToolSwitch::Web, true);
+    switches.set(ToolSwitch::GlobalMemory, false);
+    switches.set(ToolSwitch::SessionMemory, true);
     save_stored_tools(&paths, "user", &switches).unwrap();
     assert_eq!(
         saved(&paths),
-        Some(json!({"version": 1, "tools": {"grep": true}}))
+        Some(json!({"version": 1, "tools": {"grep": true, "session_memory": true}}))
     );
+    let read = tool_switches(&paths, "user");
+    assert!(!read.enabled(ToolSwitch::GlobalMemory));
+    assert!(read.enabled(ToolSwitch::SessionMemory));
+    assert!(!tool_switches(&paths, "other").enabled(ToolSwitch::SessionMemory));
 }
 
 #[test]
@@ -278,7 +288,12 @@ async fn new_and_reopened_tasks_are_built_with_the_switches() {
     let harness = Harness::new().await;
     let handle = &harness.handle;
     let runtime = harness.runtime().await;
-    for (id, enabled) in [("grep", true), ("shell", false), ("read_image", false)] {
+    for (id, enabled) in [
+        ("grep", true),
+        ("shell", false),
+        ("read_image", false),
+        ("global_memory", true),
+    ] {
         handle.set_tool_enabled(request(id, enabled)).await.unwrap();
     }
     let task = harness.create_task().await;
@@ -286,10 +301,25 @@ async fn new_and_reopened_tasks_are_built_with_the_switches() {
     let mut run = harness.send(&task, "Look around").await;
     assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
     let first = declared(&harness.faux.requests()[0]);
-    for name in ["read", "edit", "write", "grep", "todo_write"] {
+    for name in [
+        "read",
+        "edit",
+        "write",
+        "grep",
+        "todo_write",
+        "global_memory",
+    ] {
         assert!(has(&first, name), "{first:?}");
     }
-    for name in ["bash", "powershell", "read_image", "find", "ls", "python"] {
+    for name in [
+        "bash",
+        "powershell",
+        "read_image",
+        "find",
+        "ls",
+        "python",
+        "session_memory",
+    ] {
         assert!(!has(&first, name), "{first:?}");
     }
 
@@ -304,6 +334,14 @@ async fn new_and_reopened_tasks_are_built_with_the_switches() {
         .set_tool_enabled(request("shell", true))
         .await
         .unwrap();
+    handle
+        .set_tool_enabled(request("global_memory", false))
+        .await
+        .unwrap();
+    handle
+        .set_tool_enabled(request("session_memory", true))
+        .await
+        .unwrap();
     harness.faux.push_text("Done again.");
     let mut run = harness.send(&task, "Look again").await;
     assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
@@ -314,6 +352,8 @@ async fn new_and_reopened_tasks_are_built_with_the_switches() {
         "{reopened:?}"
     );
     assert!(!has(&reopened, "read_image"), "{reopened:?}");
+    assert!(!has(&reopened, "global_memory"), "{reopened:?}");
+    assert!(has(&reopened, "session_memory"), "{reopened:?}");
 }
 
 #[tokio::test]

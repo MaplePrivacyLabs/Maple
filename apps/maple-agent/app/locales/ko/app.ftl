@@ -2463,3 +2463,7 @@ settings-tools-web = 웹
 settings-tools-web-description = 웹을 검색하고 공개 페이지를 읽어요.
 settings-tools-python = Python
 settings-tools-python-description = 호출 간에 변수가 유지되는 스크래치패드에서 Python을 실행해요.
+settings-tools-global-memory = 전체 메모리
+settings-tools-global-memory-description = 계정의 여러 프로젝트에서 메모를 저장하고 다시 찾아봐요.
+settings-tools-session-memory = 세션 메모리
+settings-tools-session-memory-description = 같은 프로젝트의 작업에서 메모를 저장하고 다시 찾아봐요.

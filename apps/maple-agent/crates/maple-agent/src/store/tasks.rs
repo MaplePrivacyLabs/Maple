@@ -1173,24 +1173,7 @@ impl Store {
 
     pub fn account_setting(&self, account: AccountId, key: &str) -> StoreResult<Option<Value>> {
         validate_setting_key(key)?;
-        let maximum = account_setting_byte_limit(key);
-        self.read(|tx| {
-            let encoded: Option<String> = tx
-                .query_row(
-                    "SELECT value FROM account_settings WHERE account_id = ?1 AND key = ?2",
-                    params![account.0, key],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            encoded
-                .map(|encoded| {
-                    if encoded.len() > maximum {
-                        return Err(StoreError::InvalidInput);
-                    }
-                    Ok(parse_json(0, &encoded)?)
-                })
-                .transpose()
-        })
+        self.read(|tx| account_setting_tx(tx, account, key))
     }
 
     pub fn set_account_setting(
@@ -1372,6 +1355,29 @@ impl Store {
             Ok(deleted)
         })
     }
+}
+
+/// Read a bounded account setting in the same snapshot as its consumer.
+pub(super) fn account_setting_tx(
+    tx: &Transaction<'_>,
+    account: AccountId,
+    key: &str,
+) -> StoreResult<Option<Value>> {
+    let encoded: Option<String> = tx
+        .query_row(
+            "SELECT value FROM account_settings WHERE account_id=?1 AND key=?2",
+            params![account.0, key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    encoded
+        .map(|encoded| {
+            if encoded.len() > account_setting_byte_limit(key) {
+                return Err(StoreError::InvalidInput);
+            }
+            Ok(parse_json(0, &encoded)?)
+        })
+        .transpose()
 }
 
 pub(super) fn writable_account(tx: &Transaction<'_>, account: AccountId) -> StoreResult<()> {
