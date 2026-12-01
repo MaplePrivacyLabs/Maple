@@ -1581,7 +1581,7 @@ mod tests {
         );
         // i03's target carries its own release, which is on no other guest's.
         let i03 = "MaplePrivacyLabs/inference-ergo";
-        let i03_digest = "11fbbed8576b7d7916a4f6a00fa2aaff6b3a12a0addb02c202f3cb821cf37043";
+        let i03_digest = "8bd7f560a241347cb29753994b7ba54e01e14e5c01c1bb9b54d169bc96171d38";
         assert!(policies[2].contains(i03) && policies[2].contains(i03_digest));
         for other in &policies[..2] {
             assert!(!other.contains(i03) && !other.contains(i03_digest));

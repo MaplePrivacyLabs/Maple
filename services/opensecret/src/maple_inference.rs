@@ -198,12 +198,12 @@ const I02_CURRENT_RELEASE: ReleasePin = ReleasePin {
 // Kimi releases must not become eligible through this route.
 const I03_CURRENT_RELEASE: ReleasePin = ReleasePin {
     repo: "MaplePrivacyLabs/inference-ergo",
-    tag: "v0.1.0",
-    digest: "11fbbed8576b7d7916a4f6a00fa2aaff6b3a12a0addb02c202f3cb821cf37043",
+    tag: "v0.2.0",
+    digest: "8bd7f560a241347cb29753994b7ba54e01e14e5c01c1bb9b54d169bc96171d38",
     registers: &[
-        "acf205305e722fcc7678b78971d3315fda05cbdb7c2defe58823a8619b2eb7306ff19231ee93a7d211625d41d5dbafa9",
+        "df4d9565e1d155676493b5ac355ed3348c02d7da4584bb8fdc84a8e0cba891db306903df6e5b083c070ee366c599daa2",
         "758adac43a82a5f3146342660caefea0a7714414dd9055c4a56d1502273d85bbad86d625096a206c9335c23d05df3f99",
-        "e9a14b707b7f00544f7eb71ca5755605bbf1721cb06bc3ce2e89ff84423decbc94005bad18440ab2bff9876031f63053",
+        "c321d71e211a804d8970820af020aecf4e4287caf5361a57f7bffc4ca283565f78bef468421462a2493ee85f3107791f",
     ],
 };
 
@@ -558,19 +558,19 @@ mod tests {
         assert_eq!(approved.len(), 1);
         let release = &approved[0];
         assert_eq!(release.release.repo, "MaplePrivacyLabs/inference-ergo");
-        assert_eq!(release.release.tag, "v0.1.0");
+        assert_eq!(release.release.tag, "v0.2.0");
         assert_eq!(
             release.release.digest,
-            "11fbbed8576b7d7916a4f6a00fa2aaff6b3a12a0addb02c202f3cb821cf37043"
+            "8bd7f560a241347cb29753994b7ba54e01e14e5c01c1bb9b54d169bc96171d38"
         );
         assert_eq!(
             release.measurement.type_,
             PredicateType::SnpTdxMultiPlatformV1
         );
         assert_eq!(release.measurement.registers, [
-            "acf205305e722fcc7678b78971d3315fda05cbdb7c2defe58823a8619b2eb7306ff19231ee93a7d211625d41d5dbafa9",
+            "df4d9565e1d155676493b5ac355ed3348c02d7da4584bb8fdc84a8e0cba891db306903df6e5b083c070ee366c599daa2",
             "758adac43a82a5f3146342660caefea0a7714414dd9055c4a56d1502273d85bbad86d625096a206c9335c23d05df3f99",
-            "e9a14b707b7f00544f7eb71ca5755605bbf1721cb06bc3ce2e89ff84423decbc94005bad18440ab2bff9876031f63053",
+            "c321d71e211a804d8970820af020aecf4e4287caf5361a57f7bffc4ca283565f78bef468421462a2493ee85f3107791f",
         ]);
         let policy = i03
             .direct_policy()
