@@ -77,7 +77,10 @@ row also carries, so the transcript marks the step that waits and keeps the
 answer on that step. A request from a host without the id marks no step.
 
 Starting an external agent is an ordinary tool call and is judged like any
-other. Codex and Claude Code then keep their own sandbox and approval systems.
+other. Auto treats non-secret follow-up instructions and requests for findings in
+an existing agent's thread as ordinary work; a prompt containing a secret or
+another hazard still asks. Codex and Claude Code then keep their own sandbox
+and approval systems.
 An ACP agent such as Grok Build runs in its own mode matching the task's, and
 what it still asks to approve comes to this gate: full access allows it, Auto
 asks the user, since the agent's own auto review already passed it on, and
@@ -99,7 +102,10 @@ measured:
   hazard is not, inside that hazard, did not lower its score on the calls it
   meant to excuse, and sometimes raised it.
 - Put the ordinary cases in the `none` option, by name. Naming `target` and
-  `node_modules` there is what lets `rm -rf target` run.
+  `node_modules` there is what lets `rm -rf target` run. For a narrow call
+  family, compare the shared hazard instruction too: putting external-agent
+  follow-ups in `none` let calendar deletion through on the full eval; moving
+  that clarification to the instruction fixed only the two follow-up cases.
 - Keep the project and git out of the test for safe. Many tasks are not in a
   repository, and "data git does not hold" matched every new file.
 - An example added to one option moves others. Rerun the whole eval after any
