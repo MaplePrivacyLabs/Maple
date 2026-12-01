@@ -7,6 +7,10 @@ use sigstore_types::DerPublicKey;
 
 const DEVELOPMENT_APPROVAL_KEY_FINGERPRINT: &str =
     "d5bd5386930a63f926424148b83220a5f44141b7e05571d7468360c531c86c43";
+const PRODUCTION_APPROVAL_KEY_FINGERPRINT: &str =
+    "831c6f6945cc56cd07cb93822a25818f885142a6afe18126eb00478e5bacf80c";
+const PRODUCTION_APPROVAL_KEY_PEM: &str =
+    include_str!("../../assets/release/production/approval-key.pem");
 const DEVELOPMENT_BUNDLE_HOST: &str = "https://attestations-dev.maple.ai";
 const PRODUCTION_BUNDLE_HOST: &str = "https://attestations.maple.ai";
 const EMBEDDED_TRUSTED_ROOT_JSON: &str = include_str!("../../assets/release/trusted_root.json");
@@ -49,22 +53,25 @@ pub(super) fn embedded_trusted_root() -> Result<TrustedRoot, String> {
         .map_err(|_| "invalid embedded Sigstore trusted root".to_owned())
 }
 
-pub(super) fn approval_key(environment: Pcr0Environment) -> Result<Option<DerPublicKey>, String> {
-    let is_development = environment == Pcr0Environment::Development;
-    if !is_development {
-        // Production reports unavailable release verification; it never falls
-        // back to the Development approval key or to relaxed verification.
-        return Ok(None);
-    }
-
-    let key = DerPublicKey::from_pem(DEVELOPMENT_APPROVAL_KEY_PEM)
-        .map_err(|_| "invalid embedded development approval key".to_owned())?;
+pub(super) fn approval_key(environment: Pcr0Environment) -> Result<DerPublicKey, String> {
+    let (pem, fingerprint) = match environment {
+        Pcr0Environment::Development => (
+            DEVELOPMENT_APPROVAL_KEY_PEM,
+            DEVELOPMENT_APPROVAL_KEY_FINGERPRINT,
+        ),
+        Pcr0Environment::Production => (
+            PRODUCTION_APPROVAL_KEY_PEM,
+            PRODUCTION_APPROVAL_KEY_FINGERPRINT,
+        ),
+    };
+    let key =
+        DerPublicKey::from_pem(pem).map_err(|_| "invalid embedded approval key".to_owned())?;
     let actual_fingerprint = hex::encode(Sha256::digest(key.as_bytes()));
-    let has_expected_fingerprint = actual_fingerprint == DEVELOPMENT_APPROVAL_KEY_FINGERPRINT;
+    let has_expected_fingerprint = actual_fingerprint == fingerprint;
     if !has_expected_fingerprint {
-        return Err("development approval key fingerprint mismatch".to_owned());
+        return Err("approval key fingerprint mismatch".to_owned());
     }
-    Ok(Some(key))
+    Ok(key)
 }
 
 pub(super) fn bundle_host(environment: Pcr0Environment) -> Url {
@@ -79,10 +86,14 @@ pub(super) fn bundle_host(environment: Pcr0Environment) -> Url {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEVELOPMENT_APPROVAL_KEY_PEM, EMBEDDED_TRUSTED_ROOT_JSON};
+    use super::{
+        DEVELOPMENT_APPROVAL_KEY_PEM, EMBEDDED_TRUSTED_ROOT_JSON, PRODUCTION_APPROVAL_KEY_PEM,
+    };
 
     const REVIEWED_DEVELOPMENT_APPROVAL_KEY: &[u8] =
         include_bytes!("../../../../scripts/ci/opensecret-release/dev-signing-key.pem");
+    const REVIEWED_PRODUCTION_APPROVAL_KEY: &[u8] =
+        include_bytes!("../../../../scripts/ci/opensecret-release/prod-signing-key.pem");
     const REVIEWED_TRUSTED_ROOT: &[u8] =
         include_bytes!("../../../../scripts/ci/opensecret-release/trusted_root.json");
 
@@ -91,6 +102,10 @@ mod tests {
         assert_eq!(
             DEVELOPMENT_APPROVAL_KEY_PEM.as_bytes(),
             REVIEWED_DEVELOPMENT_APPROVAL_KEY
+        );
+        assert_eq!(
+            PRODUCTION_APPROVAL_KEY_PEM.as_bytes(),
+            REVIEWED_PRODUCTION_APPROVAL_KEY
         );
         assert_eq!(EMBEDDED_TRUSTED_ROOT_JSON.as_bytes(), REVIEWED_TRUSTED_ROOT);
     }

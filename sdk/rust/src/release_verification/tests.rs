@@ -29,19 +29,19 @@ use wiremock::matchers::{any, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const DEVELOPMENT_BUNDLE: &[u8] = include_bytes!(
-    "../../assets/release/development/b422d5fcb25929a1b76f0eb8aa10c26a78c635a86a58039b48f22eb0dc4dc6f8ae6e646aa2fbbc57db756e6f06cad3dc.json"
+    "../../assets/release/development/9caf0196d84084520477ddb71097be01fedcf2fa9aa18c3864891a6c3b833f549e74720697314986cbe439bffdd3c6ce.json"
 );
 const DEVELOPMENT_PCR0: &str =
-    "b422d5fcb25929a1b76f0eb8aa10c26a78c635a86a58039b48f22eb0dc4dc6f8ae6e646aa2fbbc57db756e6f06cad3dc";
+    "9caf0196d84084520477ddb71097be01fedcf2fa9aa18c3864891a6c3b833f549e74720697314986cbe439bffdd3c6ce";
 const DEVELOPMENT_PCR1: &str =
-    "e83dc536d4cf82daf0e0821e7fdbddf25cd76090602cb67bef7c9d5ab2914417ee6a94bd0c9c1e7ed15a3c3c3bfcc0a3";
+    "fd4f3c58b46537910b09bcc0a8de26f7032d166e9cd6d7ed443405981ec1d4216cbdbee32b5447fc2163622e8fa1734b";
 const DEVELOPMENT_PCR2: &str =
-    "57b7e86919f571beff7539cb8643baafe81ec9f2ffb3434d683268978675a664e0d043dead3367aba14a5d2814a4be97";
+    "6c717c63612ec1850eb0977a1a95959f4eae0c7fcf80f1e067c1c156677d1e01911f07ae0558176c9ad13cee02d9bb36";
 const DEVELOPMENT_REPOSITORY: &str = "https://github.com/MaplePrivacyLabs/Maple";
-const DEVELOPMENT_COMMIT: &str = "bcf6e84476be2cf08b575c5303f5a83d98adbf40";
-const DEVELOPMENT_BUILD_RUN_ID: &str = "44636648269";
+const DEVELOPMENT_COMMIT: &str = "3c5a3ea9622b7dcce427395752c4f5ae59d4d116";
+const DEVELOPMENT_BUILD_RUN_ID: &str = "46558988768";
 const DEVELOPMENT_BUILD_RUN_ATTEMPT: u64 = 1;
-const DEVELOPMENT_LOG_INDEX: u64 = 207746380;
+const DEVELOPMENT_LOG_INDEX: u64 = 225908687;
 const UNSUPPORTED_STATEMENT_TYPE_ALIAS_MEMBER: &str = "payloadType";
 
 struct StubRootRefresher {
@@ -107,7 +107,7 @@ fn document() -> AttestationDocument {
 }
 
 fn development_key() -> DerPublicKey {
-    approval_key(Pcr0Environment::Development).unwrap().unwrap()
+    approval_key(Pcr0Environment::Development).unwrap()
 }
 
 fn unused_host() -> Url {
@@ -118,7 +118,7 @@ fn embedded_verifier() -> ReleaseVerifier {
     let (root_refresher, _) = StubRootRefresher::good_root();
     ReleaseVerifier::for_test(
         Pcr0Environment::Development,
-        Some(development_key()),
+        development_key(),
         unused_host(),
         embedded_trusted_root().unwrap(),
         root_refresher,
@@ -132,7 +132,7 @@ fn remote_verifier(
 ) -> ReleaseVerifier {
     ReleaseVerifier::for_test(
         environment,
-        Some(development_key()),
+        development_key(),
         host,
         embedded_trusted_root().unwrap(),
         root_refresher,
@@ -247,7 +247,7 @@ fn real_development_bundle_verifies_offline_with_verified_tlog() {
         ReleasePolicy::new(Pcr0Environment::Development, measurements()),
     )
     .unwrap();
-    assert_eq!(DEVELOPMENT_BUNDLE.len(), 5517);
+    assert_eq!(DEVELOPMENT_BUNDLE.len(), 5565);
     assert!(evidence.tlog_verified);
     assert_eq!(evidence.repository, DEVELOPMENT_REPOSITORY);
     assert_eq!(evidence.commit, DEVELOPMENT_COMMIT);
@@ -589,28 +589,6 @@ async fn production_cannot_accept_development_bundle_or_use_another_policy_cache
 }
 
 #[tokio::test]
-async fn missing_production_approval_key_never_fetches_or_falls_back() {
-    let server = MockServer::start().await;
-    Mock::given(any())
-        .respond_with(ResponseTemplate::new(500))
-        .expect(0)
-        .mount(&server)
-        .await;
-    let (root_refresher, refresh_calls) = StubRootRefresher::good_root();
-    let verifier = ReleaseVerifier::for_test(
-        Pcr0Environment::Production,
-        None,
-        Url::parse(&server.uri()).unwrap(),
-        embedded_trusted_root().unwrap(),
-        root_refresher,
-    );
-    let result = verifier.observe(&document()).await;
-    assert_eq!(result.category, "approval-key-not-configured");
-    assert_eq!(result.outcome, ReleaseVerificationOutcome::Rejected);
-    assert_eq!(refresh_calls.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
 async fn measurement_mismatch_is_not_cached_as_verified() {
     let verifier = embedded_verifier();
     let mut document = document();
@@ -858,7 +836,7 @@ async fn failed_root_refresh_preserves_failure_and_is_observable() {
     .unwrap();
     let verifier = ReleaseVerifier::for_test(
         Pcr0Environment::Development,
-        Some(development_key()),
+        development_key(),
         unused_host(),
         staging_tsa,
         StubRootRefresher::with_result(Err(())).0,
@@ -879,7 +857,7 @@ async fn failed_verification_refreshes_tuf_root_once_then_retries() {
     let (root_refresher, calls) = StubRootRefresher::good_root();
     let verifier = ReleaseVerifier::for_test(
         Pcr0Environment::Development,
-        Some(development_key()),
+        development_key(),
         unused_host(),
         staging_tsa,
         root_refresher,
@@ -902,7 +880,7 @@ async fn concurrent_verifiers_coalesce_root_refresh_and_share_only_successes() {
     let (root_refresher, calls) = StubRootRefresher::good_root();
     let verifier = Arc::new(ReleaseVerifier::for_test(
         Pcr0Environment::Development,
-        Some(development_key()),
+        development_key(),
         unused_host(),
         staging_tsa,
         root_refresher,
@@ -967,20 +945,10 @@ fn cancelled_observation_never_starts_queued_verification() {
 
 #[test]
 fn embedded_trust_inputs_construct_the_selected_verifier() {
-    assert!(approval_key(Pcr0Environment::Development)
-        .unwrap()
-        .is_some());
+    approval_key(Pcr0Environment::Development).unwrap();
+    approval_key(Pcr0Environment::Production).unwrap();
     embedded_trusted_root().unwrap();
     ReleaseVerifier::new(Pcr0Environment::Development).unwrap();
-}
-
-#[test]
-fn production_verifier_rejects_verification_without_an_approval_key() {
-    let verifier = ReleaseVerifier::new(Pcr0Environment::Production).unwrap();
-    let error = verifier
-        .verify_bundle(b"not evaluated without a key", measurements())
-        .unwrap_err();
-    assert_eq!(error.code(), "approval-key-not-configured");
 }
 
 #[test]
@@ -1017,4 +985,172 @@ fn nested_json_syntax_errors_do_not_look_like_duplicate_members() {
     assert_eq!(nested.code(), "json-syntax-error");
     let duplicate = parse_without_duplicate_keys(r#"{"outer":{"inner":1,"inner":2}}"#).unwrap_err();
     assert_eq!(duplicate.code(), "duplicate-json-key");
+}
+
+const PRODUCTION_BUNDLE: &[u8] = include_bytes!("../../assets/release/production/1441e85edceb363a853f1ced82ba9d4576ff4fa35651efd22619da6657769dab71cdacc3062a6327f948e7d39cb8da05.json");
+
+fn production_measurements() -> MeasurementTuple {
+    MeasurementTuple {
+        pcr0: hex::decode("1441e85edceb363a853f1ced82ba9d4576ff4fa35651efd22619da6657769dab71cdacc3062a6327f948e7d39cb8da05").unwrap().try_into().unwrap(),
+        pcr1: hex::decode("e83dc536d4cf82daf0e0821e7fdbddf25cd76090602cb67bef7c9d5ab2914417ee6a94bd0c9c1e7ed15a3c3c3bfcc0a3").unwrap().try_into().unwrap(),
+        pcr2: hex::decode("8ca95eee5f8da7a7d7f8bc806ec3ebc07a23b1aa16fea4074a2214b1a6cf75b07e547bc21a052f887bdd8ad963e33357").unwrap().try_into().unwrap(),
+    }
+}
+
+#[test]
+fn real_bundles_verify_only_with_their_own_approval_keys() {
+    let root = embedded_trusted_root().unwrap();
+    let development = Pcr0Environment::Development;
+    let production = Pcr0Environment::Production;
+    let dev_key = approval_key(development).unwrap();
+    let prod_key = approval_key(production).unwrap();
+    let cases = [
+        (
+            DEVELOPMENT_BUNDLE,
+            measurements(),
+            development,
+            &dev_key,
+            true,
+        ),
+        (
+            DEVELOPMENT_BUNDLE,
+            measurements(),
+            development,
+            &prod_key,
+            false,
+        ),
+        (
+            PRODUCTION_BUNDLE,
+            production_measurements(),
+            production,
+            &dev_key,
+            false,
+        ),
+        (
+            PRODUCTION_BUNDLE,
+            production_measurements(),
+            production,
+            &prod_key,
+            true,
+        ),
+    ];
+    for (bytes, measurements, environment, key, expected) in cases {
+        let result = super::verify_at(environment, bytes, key, &root, measurements);
+        assert_eq!(result.is_ok(), expected, "{environment:?}: {result:?}");
+    }
+    let dev_in_prod = super::verify_at(
+        production,
+        DEVELOPMENT_BUNDLE,
+        &dev_key,
+        &root,
+        measurements(),
+    );
+    assert_eq!(
+        dev_in_prod.unwrap_err().code(),
+        "statement-environment-mismatch"
+    );
+    let prod_in_dev = super::verify_at(
+        development,
+        PRODUCTION_BUNDLE,
+        &prod_key,
+        &root,
+        production_measurements(),
+    );
+    assert_eq!(
+        prod_in_dev.unwrap_err().code(),
+        "statement-environment-mismatch"
+    );
+}
+
+#[tokio::test]
+async fn real_embedded_bundles_are_environment_scoped_and_cached_without_fetching() {
+    for (environment, measurements) in [
+        (Pcr0Environment::Development, measurements()),
+        (Pcr0Environment::Production, production_measurements()),
+    ] {
+        let (refresher, refresh_calls) = StubRootRefresher::good_root();
+        let verifier = ReleaseVerifier::for_test(
+            environment,
+            approval_key(environment).unwrap(),
+            unused_host(),
+            embedded_trusted_root().unwrap(),
+            refresher,
+        );
+        let mut document = document();
+        document.pcrs.insert(0, measurements.pcr0.to_vec());
+        document.pcrs.insert(1, measurements.pcr1.to_vec());
+        document.pcrs.insert(2, measurements.pcr2.to_vec());
+        let first = verifier.observe(&document).await;
+        assert_eq!(first.outcome, ReleaseVerificationOutcome::Verified);
+        assert_eq!(first.source, ReleaseBundleSource::Embedded);
+        let second = verifier.observe(&document).await;
+        assert_eq!(second.source, ReleaseBundleSource::Cache);
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), 0);
+        let other_environment = match environment {
+            Pcr0Environment::Development => Pcr0Environment::Production,
+            Pcr0Environment::Production => Pcr0Environment::Development,
+        };
+        assert!(
+            super::embedded::embedded_bundle(other_environment, &measurements.pcr0_hex()).is_none()
+        );
+    }
+}
+
+#[test]
+fn embedded_bundle_bytes_match_published_hashes() {
+    use sha2::{Digest, Sha256};
+    let cases = [
+        (
+            DEVELOPMENT_BUNDLE,
+            "e8817638378be53d0abf45af7136f712527fde8027832755bbd77ca5a807a024",
+        ),
+        (
+            PRODUCTION_BUNDLE,
+            "d490d2ce0f700b493790bde90bf138933230a25bdc6fe15ee0a9bb9d012bb187",
+        ),
+    ];
+    for (bundle, expected) in cases {
+        assert_eq!(hex::encode(Sha256::digest(bundle)), expected);
+    }
+}
+
+#[tokio::test]
+async fn refreshed_roots_never_allow_the_other_environments_key_or_cache() {
+    for (environment, bytes, measurements) in [
+        (
+            Pcr0Environment::Production,
+            DEVELOPMENT_BUNDLE,
+            measurements(),
+        ),
+        (
+            Pcr0Environment::Development,
+            PRODUCTION_BUNDLE,
+            production_measurements(),
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let (refresher, refresh_calls) = StubRootRefresher::good_root();
+        let verifier = ReleaseVerifier::for_test(
+            environment,
+            approval_key(environment).unwrap(),
+            Url::parse(&server.uri()).unwrap(),
+            embedded_trusted_root().unwrap(),
+            refresher,
+        );
+        let mut document = document();
+        document.pcrs.insert(0, measurements.pcr0.to_vec());
+        document.pcrs.insert(1, measurements.pcr1.to_vec());
+        document.pcrs.insert(2, measurements.pcr2.to_vec());
+        for _ in 0..2 {
+            let result = verifier.observe(&document).await;
+            assert_eq!(result.outcome, ReleaseVerificationOutcome::Rejected);
+            assert_eq!(verifier.cache_len(), 0);
+        }
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), 2);
+    }
 }

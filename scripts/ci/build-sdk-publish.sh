@@ -33,6 +33,7 @@ root, stage = map(Path, sys.argv[1:])
 # The Rust SDK tests compare their embedded trust inputs with these copies.
 trust_anchors = [
     "scripts/ci/opensecret-release/dev-signing-key.pem",
+    "scripts/ci/opensecret-release/prod-signing-key.pem",
     "scripts/ci/opensecret-release/trusted_root.json",
 ]
 tracked = subprocess.check_output([

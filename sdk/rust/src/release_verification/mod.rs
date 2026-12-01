@@ -138,7 +138,7 @@ impl Drop for CancelObservation {
 
 pub(crate) struct ReleaseVerifier {
     environment: Pcr0Environment,
-    approval_key: Option<DerPublicKey>,
+    approval_key: DerPublicKey,
     bundle_host: Url,
     http: Client,
     trusted_root: RwLock<TrustedRoot>,
@@ -202,12 +202,7 @@ impl ReleaseVerifier {
         document: &AttestationDocument,
         cancelled: Arc<AtomicBool>,
     ) -> ReleaseVerificationResult {
-        let Some(approval_key) = self.approval_key.clone() else {
-            return ReleaseVerificationResult::rejected(
-                "approval-key-not-configured",
-                ReleaseBundleSource::Unavailable,
-            );
-        };
+        let approval_key = self.approval_key.clone();
         let Some(measurements) = measurement_tuple(document) else {
             return ReleaseVerificationResult::rejected(
                 "statement-measurement-mismatch",
@@ -257,11 +252,7 @@ impl ReleaseVerifier {
         if !use_embedded_bundle {
             return None;
         }
-        let is_development = self.environment == Pcr0Environment::Development;
-        if !is_development {
-            return None;
-        }
-        embedded::embedded_development_bundle(&measurements.pcr0_hex())
+        embedded::embedded_bundle(self.environment, &measurements.pcr0_hex())
     }
 
     async fn load_bundle_candidate(
@@ -432,7 +423,7 @@ impl ReleaseVerifier {
     #[cfg(test)]
     fn for_test(
         environment: Pcr0Environment,
-        approval_key: Option<DerPublicKey>,
+        approval_key: DerPublicKey,
         bundle_host: Url,
         trusted_root: TrustedRoot,
         root_refresher: Box<dyn trust::RootRefresher>,
@@ -445,29 +436,6 @@ impl ReleaseVerifier {
         verifier.trusted_root = RwLock::new(trusted_root);
         verifier.root_refresher = root_refresher;
         verifier
-    }
-
-    #[cfg(test)]
-    fn verify_bundle(
-        &self,
-        bytes: &[u8],
-        measurements: MeasurementTuple,
-    ) -> Result<ReleaseVerificationEvidence, VerificationFailure> {
-        let approval_key = self
-            .approval_key
-            .as_ref()
-            .ok_or_else(|| VerificationFailure::policy("approval-key-not-configured"))?;
-        let trusted_root = self
-            .trusted_root
-            .read()
-            .map_err(|_| VerificationFailure::policy("verifier-failed"))?;
-        verify_at(
-            self.environment,
-            bytes,
-            approval_key,
-            &trusted_root,
-            measurements,
-        )
     }
 
     #[cfg(test)]

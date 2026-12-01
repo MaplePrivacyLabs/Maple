@@ -14,7 +14,7 @@ Every vector but four is built from the statement signed for the published
 Development release. `generate.py` makes them; rerun it after changing the
 list:
 
-    python3 -I generate.py ../../../src/lib/releaseEvidence/published/dev-b422d5fc.sigstore.json > vectors.json
+    python3 -I generate.py ../published/dev-b422d5fc.sigstore.json > vectors.json
 
 ## The order of the checks
 
