@@ -1650,6 +1650,32 @@ chat-trust-denied = Dem Projekt wird weiterhin nicht vertraut
 chat-trust-description = Wenn du einem Projekt vertraust, darf Maple dessen Anweisungen und Agent-Skills verwenden. Diese Anweisungen können beeinflussen, wie Agenten arbeiten und Werkzeuge nutzen. Du kannst diese Auswahl später im Projektmenü ändern.
 chat-remove-description = Das Projekt verschwindet aus der Seitenleiste und seine Aufgaben werden archiviert. Dort kannst du sie wiederherstellen. Es werden keine Dateien gelöscht.
 chat-delete-description = Die Aufgabe und ihr Gesprächsverlauf werden dauerhaft gelöscht. Dateien, die der Agent im Projekt geschrieben hat, bleiben an ihrem Speicherort.
+chat-select-task = Aufgabe auswählen
+chat-selected-task-count =
+    { $count } { $count ->
+        [one] Aufgabe
+       *[other] Aufgaben
+    } ausgewählt
+chat-clear-task-selection = Aufgabenauswahl aufheben
+chat-task-selected = Für Mehrfachaktion ausgewählt
+chat-delete-selected-tasks-title = Ausgewählte Aufgaben löschen?
+chat-delete-selected-tasks-description =
+    { $count ->
+        [one] Dadurch wird 1 Aufgabe dauerhaft gelöscht. Dies kann nicht rückgängig gemacht werden.
+       *[other] Dadurch werden { $count } Aufgaben dauerhaft gelöscht. Dies kann nicht rückgängig gemacht werden.
+    }
+chat-delete-selected-tasks =
+    { $count ->
+        [one] 1 Aufgabe löschen
+       *[other] { $count } Aufgaben löschen
+    }
+chat-bulk-delete-in-progress = Eine Mehrfachlöschung läuft bereits.
+chat-bulk-delete-complete =
+    { $count ->
+        [one] 1 Aufgabe gelöscht.
+       *[other] { $count } Aufgaben gelöscht.
+    }
+chat-bulk-delete-incomplete = { $deleted } von { $total } Aufgaben gelöscht; { $failed } fehlgeschlagen. { $error }
 chat-settle = Abschließen
 chat-archive = Archivieren
 chat-unpin-task = Aufgabe nicht mehr anheften

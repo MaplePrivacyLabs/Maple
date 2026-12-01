@@ -1652,6 +1652,37 @@ chat-trust-denied = Project kept untrusted
 chat-trust-description = Trusting a project lets Maple use project-provided guidance, including agent skills. These instructions can influence how agents work and use tools. You can change this choice later from the project's menu.
 chat-remove-description = The project leaves the sidebar and its tasks move to Archived, where you can restore them. No files are deleted.
 chat-delete-description = The task and its transcript are deleted for good. Files the agent wrote in the project stay where they are.
+chat-select-task = Select task
+# $count is the number of selected tasks.
+chat-selected-task-count =
+    { $count } { $count ->
+        [one] task selected
+       *[other] tasks selected
+    }
+chat-clear-task-selection = Clear task selection
+chat-task-selected = Selected for bulk action
+chat-delete-selected-tasks-title = Delete selected tasks?
+# $count is the number of tasks that this confirmation will delete.
+chat-delete-selected-tasks-description =
+    { $count ->
+        [one] This will permanently delete 1 task. This cannot be undone.
+       *[other] This will permanently delete { $count } tasks. This cannot be undone.
+    }
+# $count is the number of tasks that the button will delete.
+chat-delete-selected-tasks =
+    { $count ->
+        [one] Delete 1 task
+       *[other] Delete { $count } tasks
+    }
+chat-bulk-delete-in-progress = A bulk deletion is already in progress.
+# $count is the number of tasks deleted successfully.
+chat-bulk-delete-complete =
+    { $count ->
+        [one] Deleted 1 task.
+       *[other] Deleted { $count } tasks.
+    }
+# $deleted is the number deleted, $total is the selected count, $failed is the number refused or otherwise not deleted, and $error is the first failure detail.
+chat-bulk-delete-incomplete = Deleted { $deleted } of { $total } tasks; { $failed } could not be deleted. { $error }
 chat-settle = Settle
 chat-archive = Archive
 chat-unpin-task = Unpin task

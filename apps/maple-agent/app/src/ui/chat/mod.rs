@@ -1181,6 +1181,13 @@ impl ChatScreen {
             SidebarEvent::ConfirmTaskDelete { target, title } => {
                 self.request_delete_computer_task(target, title, cx);
             }
+            SidebarEvent::ConfirmTasksDelete { targets } => {
+                self.confirm = Some(dialogs::ConfirmDialog::DeleteTasks { targets });
+                self.dialog_focus.get_or_insert_with(|| cx.focus_handle());
+                self.dialog_focus_pending = true;
+                cx.stop_propagation();
+                cx.notify();
+            }
             SidebarEvent::PreferencesChanged => {
                 self.refresh_project_caption(cx);
                 cx.emit(NavigationChanged);
@@ -4938,6 +4945,16 @@ impl ChatScreen {
         if chat_menu || sidebar_menu {
             return;
         }
+        if self.confirm.is_some() {
+            self.dismiss_confirm(cx);
+            return;
+        }
+        if self
+            .sidebar
+            .update(cx, |sidebar, cx| sidebar.clear_task_selection(cx))
+        {
+            return;
+        }
         if self.queue_edit.is_some() {
             self.discard_queue_edit(cx);
             return;
@@ -4955,11 +4972,6 @@ impl ChatScreen {
         if let Some(status) = self.trust_prompt.as_ref() {
             let path = status.path.clone();
             self.set_project_trust(path, false, cx);
-            return;
-        }
-        if self.confirm.is_some() {
-            self.confirm = None;
-            cx.notify();
             return;
         }
         if self.current_question().is_some() {

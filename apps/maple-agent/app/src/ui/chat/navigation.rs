@@ -492,6 +492,15 @@ impl ChatScreen {
     }
 
     pub(super) fn application_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A focused draft composer would otherwise consume Escape only to
+        // return focus to the sidebar, leaving the destructive selection armed.
+        if self.confirm.is_none()
+            && self
+                .sidebar
+                .update(cx, |sidebar, cx| sidebar.clear_task_selection(cx))
+        {
+            return;
+        }
         if self.application_vim_ordinary_input_focused(window, cx) {
             self.focus_application_vim(window, cx);
             return;
