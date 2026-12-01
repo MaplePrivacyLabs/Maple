@@ -385,6 +385,14 @@ protocol on purpose:
 - Account operations and whole-host administration, as
   [remote security](remote-security.md) describes.
 
+Bulk deletion in the Work sidebar uses the existing per-task `delete_session`
+operation on each owning computer. It needs no new method or capability, and
+older paired hosts keep their current running-task and external-surface
+protections. The viewer runs at most one delete per computer at a time, pins
+that computer's original owner and grant for the batch, and stops its queue if
+the account, owner, grant, or connection changes. Other computers continue; a
+failed task stays selected for retry.
+
 A new backend operation is not remotely callable until it is added to `Method`
 in `app/src/remote/wire.rs`. A released host fails to decode a request whose
 method it does not know and drops that stream, so every new method also gets a

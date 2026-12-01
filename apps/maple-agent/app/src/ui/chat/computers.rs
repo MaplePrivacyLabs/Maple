@@ -113,6 +113,13 @@ pub(crate) struct TaskActionRequest {
     pub action: TaskAction,
 }
 
+/// One viewer-confirmed deletion set. Each key stays scoped to its owning
+/// computer so identical task UUIDs on different computers cannot collide.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BulkTaskDeleteRequest {
+    pub targets: Vec<crate::settings::SidebarItemKey>,
+}
+
 pub(crate) struct NavigationChanged;
 
 #[derive(Clone)]
@@ -158,6 +165,7 @@ impl Computer {
 impl EventEmitter<Navigate> for ChatScreen {}
 impl EventEmitter<ProjectRenameRequest> for ChatScreen {}
 impl EventEmitter<TaskActionRequest> for ChatScreen {}
+impl EventEmitter<BulkTaskDeleteRequest> for ChatScreen {}
 impl EventEmitter<NavigationChanged> for ChatScreen {}
 
 impl ChatScreen {
@@ -228,6 +236,23 @@ impl ChatScreen {
         cx.notify();
     }
 
+    /// Delete the open task after its owner's other queued tasks, so an early
+    /// fallback cannot navigate into another task that is about to be deleted.
+    pub(crate) fn open_session_for_task_actions(&self) -> Option<&str> {
+        self.selected_session
+            .as_deref()
+            .or(self.loading_session.as_deref())
+    }
+
+    pub(crate) fn forget_sidebar_task_target(
+        &mut self,
+        target: &crate::settings::SidebarItemKey,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar
+            .update(cx, |sidebar, cx| sidebar.forget_selected_task(target, cx));
+    }
+
     pub(crate) fn refresh_sidebar_task_actions(&mut self, cx: &mut Context<Self>) {
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.refresh_computer_pages(cx));
@@ -244,6 +269,11 @@ impl ChatScreen {
     #[cfg(test)]
     pub(crate) fn scratch_send_pending_for_test(&self) -> bool {
         self.scratch_creation.is_some() && self.pending_first_send.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_navigation_ready_for_test(&mut self) {
+        self.navigation_ready = true;
     }
 
     #[cfg(test)]

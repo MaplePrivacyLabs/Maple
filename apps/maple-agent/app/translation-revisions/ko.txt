@@ -24,12 +24,16 @@ chat-attachment-text bb831d4cb5bc45f9
 chat-background 43e43374ca2ff01f
 chat-billing-open 2742dff6ccc09b78
 chat-btw-question 429cfbcba974d75b
+chat-bulk-delete-complete 555e17079f8bb6bc
+chat-bulk-delete-in-progress a0f2723ede174b7a
+chat-bulk-delete-incomplete 4479fcab4012a259
 chat-cancel ab19decdab4115a3
 chat-checking-send 13ae0e39d789574e
 chat-choose-folder ebe6800ffff596d0
 chat-choose-folder-menu 0a156270a988ae9b
 chat-choose-project 8afc6dab74e013e7
 chat-clear-search 3cddadc352e9880e
+chat-clear-task-selection f476acacb68fdf29
 chat-close 13d547f7505df8cd
 chat-command-exit a3d9bacf6a917945
 chat-commands a2c75578d665185b
@@ -49,6 +53,9 @@ chat-copy-link dddbb5b57e95b4a8
 chat-creating-task 56cf0adaaff8ab2d
 chat-delete 14c763a6f81dc3bd
 chat-delete-description da3b63413276b86e
+chat-delete-selected-tasks 8e54ea5f699f3a5a
+chat-delete-selected-tasks-description 8fdd008df9bf320f
+chat-delete-selected-tasks-title fb619289e3c15901
 chat-delete-task c34f60d6df892bcc
 chat-delete-title 6050693f1a848384
 chat-dictate 2178ffdb2c070d39
@@ -294,6 +301,8 @@ chat-search-again 6ed13f117284abd4
 chat-search-tasks 85b21c72756c0476
 chat-search-unavailable 750c56519515d1c2
 chat-select-all 59ee1a4e8d330ee4
+chat-select-task b8703e302a2763c0
+chat-selected-task-count 1b03d4dafe59456e
 chat-send 674bedd4be71d8ff
 chat-send-failed-heading cd3d46c4db36fb35
 chat-send-failed-restored 3c3b843b6b33ac05
@@ -379,6 +388,7 @@ chat-task-finished-unseen 5a6b5ec6b84a1cc0
 chat-task-needs-you f4d20e20814b295d
 chat-task-options 77f2f2d494397278
 chat-task-running 1652a6ab704d99c1
+chat-task-selected 46d64f67e064f5f6
 chat-task-status-details 6cd6bbbd0091eb32
 chat-tasks 2e8ded459c3711e1
 chat-thinking 7218df9687f2fbed

@@ -7804,6 +7804,59 @@ mod state_tests {
         });
     }
 
+    #[gpui::test]
+    fn task_selection_survives_filters_and_browse_restoration(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            this.sessions = vec![
+                summary_at("s1", "Match one", "/work/one"),
+                summary_at("s2", "Other", "/work/two"),
+                summary_at("s3", "Match three", "/work/three"),
+            ];
+            this.sync_sidebar(cx);
+            let key = |id: &str| crate::settings::SidebarItemKey {
+                computer: None,
+                id: id.into(),
+            };
+            this.sidebar.update(cx, |sidebar, cx| {
+                sidebar.select_task_target_for_test(Arc::new(key("s1")), false, cx);
+                sidebar.select_task_target_for_test(Arc::new(key("s2")), false, cx);
+            });
+            assert_eq!(
+                this.sidebar.read(cx).selected_task_targets(),
+                vec![key("s1"), key("s2")]
+            );
+
+            // s2 holds the range anchor but the filter hides it. A hidden
+            // anchor falls back to a single toggle and must not drop s2.
+            this.sidebar.update(cx, |sidebar, cx| {
+                sidebar.set_filter_for_test("match", cx);
+                sidebar.select_task_target_for_test(Arc::new(key("s3")), true, cx);
+            });
+            assert_eq!(
+                this.sidebar.read(cx).selected_task_targets(),
+                vec![key("s1"), key("s2"), key("s3")]
+            );
+            let saved = this.sidebar_browse_state(cx);
+            this.sidebar
+                .update(cx, |sidebar, cx| sidebar.clear_task_selection(cx));
+            assert!(this.sidebar.read(cx).selected_task_targets().is_empty());
+            this.restore_sidebar_browse_state(saved, cx);
+            assert_eq!(
+                this.sidebar.read(cx).selected_task_targets(),
+                vec![key("s1"), key("s2"), key("s3")]
+            );
+
+            this.sidebar
+                .update(cx, |sidebar, cx| sidebar.forget_tasks(&["s1".into()], cx));
+            assert_eq!(
+                this.sidebar.read(cx).selected_task_targets(),
+                vec![key("s2"), key("s3")]
+            );
+        });
+    }
+
     /// Deleting asks first; the confirmation names the task.
     #[gpui::test]
     fn test_delete_task_asks_before_it_runs(cx: &mut TestAppContext) {
@@ -10542,6 +10595,191 @@ mod state_tests {
             assert!(this.confirm.is_none());
             assert!(this.draft);
             assert!(this.selected_session.is_none());
+            assert_eq!(this.composer_text(cx).as_deref(), Some("Keep my draft"));
+        });
+    }
+
+    #[gpui::test]
+    fn hovered_checkbox_starts_selection_without_navigation(cx: &mut TestAppContext) {
+        use crate::settings::SidebarItemKey;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let (chat, cx) = inactive_task_window(cx);
+        chat.update(cx, |this, cx| {
+            set_computer_snapshots(this, identical_path_project_catalog(), cx);
+            let mut computers = this.computers.as_ref().clone();
+            let east = computers
+                .iter_mut()
+                .find(|computer| computer.key.as_deref() == Some("east"))
+                .expect("east fixture");
+            east.activity.running.insert("same-id".into());
+            assert_eq!(east.activity.of("same-id"), Some(SessionActivity::Running));
+            set_computer_snapshots(this, Arc::new(computers), cx);
+        });
+        let sidebar = chat.update(cx, |this, _| this.sidebar.clone());
+        let navigation = Rc::new(RefCell::new(Vec::new()));
+        let observed = navigation.clone();
+        let _navigation = cx.update(|_, app| {
+            app.subscribe(&sidebar, move |_, event: &SidebarEvent, _| {
+                if matches!(event, SidebarEvent::Navigate(_) | SidebarEvent::Select(_)) {
+                    observed.borrow_mut().push(event.clone());
+                }
+            })
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let checkbox = cx
+            .debug_bounds("select-session-computer-task-Some(\"east\")-same-id")
+            .expect("running grouped-task checkbox");
+        cx.simulate_mouse_move(checkbox.center(), None, gpui::Modifiers::default());
+        cx.run_until_parked();
+        let checkbox = cx
+            .debug_bounds("select-session-computer-task-Some(\"east\")-same-id")
+            .expect("hovered grouped-task checkbox");
+        cx.simulate_click(checkbox.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(navigation.borrow().is_empty());
+        chat.update(cx, |this, cx| {
+            assert_eq!(
+                this.sidebar.read(cx).selected_task_targets(),
+                [SidebarItemKey {
+                    computer: Some("east".into()),
+                    id: "same-id".into()
+                }]
+            );
+            assert!(this.draft);
+            assert!(this.selected_session.is_none());
+            assert_eq!(this.composer_text(cx).as_deref(), Some("Keep my draft"));
+        });
+    }
+
+    #[gpui::test]
+    fn bulk_selection_ranges_and_confirmation_are_computer_scoped(cx: &mut TestAppContext) {
+        use crate::settings::SidebarItemKey;
+        use crate::ui::chat::computers::BulkTaskDeleteRequest;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let (chat, cx) = inactive_task_window(cx);
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let observed = requests.clone();
+        let _subscription = cx.update(|_, app| {
+            app.subscribe(&chat, move |_, request: &BulkTaskDeleteRequest, _| {
+                observed.borrow_mut().push(request.clone());
+            })
+        });
+        let navigation = Rc::new(RefCell::new(Vec::new()));
+        let observed = navigation.clone();
+        let sidebar = chat.update(cx, |this, _| this.sidebar.clone());
+        let _navigation = cx.update(|_, app| {
+            app.subscribe(&sidebar, move |_, event: &SidebarEvent, _| {
+                if matches!(event, SidebarEvent::Navigate(_) | SidebarEvent::Select(_)) {
+                    observed.borrow_mut().push(event.clone());
+                }
+            })
+        });
+
+        // Start with a checkbox, then use the visible range. Headings do not
+        // participate and the same task UUID on three hosts stays three keys.
+        press(cx, "select-session-same-id");
+        cx.run_until_parked();
+        press(cx, "select-session-computer-task-Some(\"east\")-same-id");
+        cx.run_until_parked();
+        let west = cx
+            .debug_bounds("computer-task-Some(\"west\")-same-id")
+            .expect("west task row");
+        cx.simulate_click(
+            west.center(),
+            gpui::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        );
+        cx.run_until_parked();
+        assert!(navigation.borrow().is_empty());
+        press(cx, "delete-selected-tasks");
+        cx.run_until_parked();
+        let expected = vec![
+            SidebarItemKey {
+                computer: None,
+                id: "same-id".into(),
+            },
+            SidebarItemKey {
+                computer: Some("east".into()),
+                id: "same-id".into(),
+            },
+            SidebarItemKey {
+                computer: Some("west".into()),
+                id: "same-id".into(),
+            },
+        ];
+        chat.update(cx, |this, cx| {
+            assert_eq!(
+                this.confirm,
+                Some(dialogs::ConfirmDialog::DeleteTasks {
+                    targets: expected.clone(),
+                })
+            );
+            assert_eq!(
+                this.messages
+                    .get(
+                        "chat-delete-selected-tasks-description",
+                        [("count", 3.into())],
+                    )
+                    .as_ref(),
+                "This will permanently delete 3 tasks. This cannot be undone."
+            );
+            assert!(this.draft);
+            assert!(this.selected_session.is_none());
+            assert_eq!(this.composer_text(cx).as_deref(), Some("Keep my draft"));
+        });
+        assert!(requests.borrow().is_empty());
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(
+            requests.borrow().as_slice(),
+            [BulkTaskDeleteRequest { targets: expected }]
+        );
+        chat.update(cx, |this, cx| {
+            assert!(this.confirm.is_none());
+            assert!(this.draft);
+            assert_eq!(this.composer_text(cx).as_deref(), Some("Keep my draft"));
+        });
+        // The viewer owns completion; selection stays put until confirmed
+        // deletions return from their respective owners.
+        assert!(cx.debug_bounds("task-selection-bar").is_some());
+    }
+
+    #[gpui::test]
+    fn escape_cancels_bulk_confirmation_then_clears_selection(cx: &mut TestAppContext) {
+        use crate::ui::chat::computers::BulkTaskDeleteRequest;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let (_chat, cx) = inactive_task_window(cx);
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let observed = requests.clone();
+        let _subscription = cx.update(|_, app| {
+            app.subscribe(&_chat, move |_, request: &BulkTaskDeleteRequest, _| {
+                observed.borrow_mut().push(request.clone());
+            })
+        });
+        press(cx, "select-session-same-id");
+        cx.run_until_parked();
+        press(cx, "delete-selected-tasks");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        _chat.update(cx, |this, _| assert!(this.confirm.is_none()));
+        assert!(cx.debug_bounds("task-selection-bar").is_some());
+        assert!(requests.borrow().is_empty());
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("task-selection-bar").is_none());
+        assert!(cx.debug_bounds("select-session-same-id").is_some());
+        _chat.update(cx, |this, cx| {
+            assert!(this.draft);
             assert_eq!(this.composer_text(cx).as_deref(), Some("Keep my draft"));
         });
     }

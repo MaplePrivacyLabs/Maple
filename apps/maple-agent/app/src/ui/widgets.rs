@@ -279,9 +279,6 @@ pub fn checkbox(
     label: impl Into<SharedString>,
 ) -> Stateful<Div> {
     let label = label.into();
-    let unchecked_border: Hsla = gpui::rgb(theme::text_muted()).into();
-    let unchecked_fill: Hsla = gpui::rgb(theme::bg_input()).into();
-    let accent = accent();
     div()
         .id(id)
         .role(Role::CheckBox)
@@ -301,33 +298,44 @@ pub fn checkbox(
         .focus_visible(focus_ring)
         .hover(|style| style.cursor_pointer())
         .active(|style| style.opacity(0.85))
-        .child(motion::animated(
-            "checkbox-mark",
-            if checked { 1. } else { 0. },
-            motion::TOGGLE,
-            move |checked| {
-                let scale = 0.6 + 0.4 * checked;
-                div()
-                    .flex_none()
-                    .size(px(18.))
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(motion::mix(unchecked_border, accent, checked))
-                    .bg(motion::mix(unchecked_fill, accent, checked))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(checked > 0., |square| {
-                        square.child(div().flex().opacity(checked).child(
-                            icon("check", px(14.), theme::on_accent()).with_transformation(
-                                gpui::Transformation::scale(gpui::size(scale, scale)),
-                            ),
-                        ))
-                    })
-                    .into_any_element()
-            },
-        ))
+        .child(checkbox_mark(checked))
         .child(label)
+}
+
+/// The visual mark alone, for a compact selection control whose hit area is
+/// larger than the mark. The enclosing element owns the role and input handling.
+/// Its fill cross-fades and the check scales in over [`motion::TOGGLE`].
+pub fn checkbox_mark(checked: bool) -> AnyElement {
+    let unchecked_border: Hsla = gpui::rgb(theme::text_muted()).into();
+    let unchecked_fill: Hsla = gpui::rgb(theme::bg_input()).into();
+    let accent = accent();
+    motion::animated(
+        "checkbox-mark",
+        if checked { 1. } else { 0. },
+        motion::TOGGLE,
+        move |checked| {
+            let scale = 0.6 + 0.4 * checked;
+            div()
+                .flex_none()
+                .size(px(18.))
+                .rounded(px(4.))
+                .border_1()
+                .border_color(motion::mix(unchecked_border, accent, checked))
+                .bg(motion::mix(unchecked_fill, accent, checked))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(checked > 0., |square| {
+                    square.child(div().flex().opacity(checked).child(
+                        icon("check", px(14.), theme::on_accent()).with_transformation(
+                            gpui::Transformation::scale(gpui::size(scale, scale)),
+                        ),
+                    ))
+                })
+                .into_any_element()
+        },
+    )
+    .into_any_element()
 }
 
 /// How far a [`switch`] knob travels: the track's width, less its padding

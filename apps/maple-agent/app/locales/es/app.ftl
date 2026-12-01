@@ -1535,6 +1535,32 @@ chat-trust-denied = Se mantuvo el proyecto como no confiable
 chat-trust-description = Confiar en un proyecto permite que Maple use las instrucciones que incluye, como las habilidades de los agentes. Estas instrucciones pueden influir en cómo trabajan los agentes y usan las herramientas. Puedes cambiar esta opción después desde el menú del proyecto.
 chat-remove-description = El proyecto se quita de la barra lateral y sus tareas se mueven a Archivadas, donde puedes restaurarlas. No se elimina ningún archivo.
 chat-delete-description = La tarea y su transcripción se eliminan permanentemente. Los archivos que el agente creó en el proyecto permanecen donde están.
+chat-select-task = Seleccionar tarea
+chat-selected-task-count =
+    { $count } { $count ->
+        [one] tarea seleccionada
+       *[other] tareas seleccionadas
+    }
+chat-clear-task-selection = Borrar selección de tareas
+chat-task-selected = Seleccionada para una acción múltiple
+chat-delete-selected-tasks-title = ¿Eliminar las tareas seleccionadas?
+chat-delete-selected-tasks-description =
+    { $count ->
+        [one] Se eliminará permanentemente 1 tarea. Esta acción no se puede deshacer.
+       *[other] Se eliminarán permanentemente { $count } tareas. Esta acción no se puede deshacer.
+    }
+chat-delete-selected-tasks =
+    { $count ->
+        [one] Eliminar 1 tarea
+       *[other] Eliminar { $count } tareas
+    }
+chat-bulk-delete-in-progress = Ya hay una eliminación múltiple en curso.
+chat-bulk-delete-complete =
+    { $count ->
+        [one] 1 tarea eliminada.
+       *[other] { $count } tareas eliminadas.
+    }
+chat-bulk-delete-incomplete = { $deleted } de { $total } tareas eliminadas; { $failed } con errores. { $error }
 chat-settle = Finalizar
 chat-archive = Archivar
 chat-unpin-task = Desfijar tarea
