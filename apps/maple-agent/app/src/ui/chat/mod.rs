@@ -1128,11 +1128,13 @@ impl ChatScreen {
         this.application_focus = Some(cx.focus_handle());
         this.initialize_application_vim_surface();
         this.list_state.set_scroll_handler(move |event, _, cx| {
-            if let Some(chat) = weak.upgrade() {
-                chat.update(cx, |chat, cx| {
-                    chat.transcript_scrolled(event.visible_range.start, event.visible_range.end, cx)
-                });
-            }
+            let (start, end) = (event.visible_range.start, event.visible_range.end);
+            let chat = weak.clone();
+            // ListState is still borrowed while its scroll handler runs.
+            cx.defer(move |cx| {
+                chat.update(cx, |chat, cx| chat.transcript_scrolled(start, end, cx))
+                    .ok();
+            });
         });
         this
     }

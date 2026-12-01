@@ -13341,6 +13341,58 @@ mod state_tests {
         });
     }
 
+    /// After a completed top-load attempt, a list wheel retries older history
+    /// only after GPUI releases the list's mutable borrow.
+    #[gpui::test]
+    fn test_wheel_retry_does_not_reenter_transcript_list(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            let rows = long_timeline()
+                .into_iter()
+                .enumerate()
+                .map(|(seq, mut item)| {
+                    item.persisted = Some(maple_agent::agent::AgentPersistedRowIdentity {
+                        task_id: "s1".to_string(),
+                        rows_epoch: 1,
+                        row_seq: seq as i64 + 100,
+                        update_seq: 0,
+                    });
+                    item
+                })
+                .collect();
+            chat.replace_timeline(rows);
+            chat.pages.before = true;
+        });
+        redraw_chat(&chat, cx);
+
+        // Render will not repeat the attempt for this row count, but the
+        // list's own scroll callback still asks when its visible range is
+        // near the top. Set this after the first layout so an earlier render
+        // at the tail cannot clear the attempt marker.
+        chat.update(cx, |chat, _| {
+            chat.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+            chat.pages.top_load = Some(chat.timeline.len());
+        });
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| {
+            assert_eq!(chat.pages.top_load, Some(chat.timeline.len()));
+            assert!(!chat.pages.loading);
+            assert!(chat.notice.is_none());
+        });
+
+        wheel_at(cx, 600., 300., wheel_pixels(100.));
+
+        chat.update(cx, |chat, _| {
+            assert!(
+                chat.pages.loading || chat.notice.is_some(),
+                "the wheel retries older history after the list borrow is released"
+            );
+        });
+    }
+
     /// A short loaded page is already at the top and cannot scroll to ask.
     #[gpui::test]
     fn test_unscrollable_transcript_loads_older_history(cx: &mut TestAppContext) {
