@@ -153,10 +153,6 @@ async function resolveAndVerify(
     return failure(input, "statement-measurement-mismatch");
   }
   const publicKeyPem = approvalKeyPem(input.environment);
-  const keyConfigured = publicKeyPem !== undefined;
-  if (!keyConfigured) {
-    return failure(input, "approval-key-not-configured");
-  }
 
   const cached = getCachedPass(cacheKey(input.environment, input.pcr0, input.pcr1, input.pcr2));
   const hasCachedPass = cached !== undefined;

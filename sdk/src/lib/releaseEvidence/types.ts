@@ -6,8 +6,6 @@ import type { PcrEnvironment } from "../pcr";
  * The Rust SDK uses the same names.
  */
 export type ReleaseEvidenceFailureCategory =
-  // The configured environment has no approval key.
-  | "approval-key-not-configured"
   // Bundle lookup failed before a verified result was available.
   | "bundle-fetch-failed"
   // Bundle lookup exceeded its network deadline.

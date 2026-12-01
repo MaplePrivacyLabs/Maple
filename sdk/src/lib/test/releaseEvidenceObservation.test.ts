@@ -28,7 +28,7 @@ const SDK_ROOT = resolve(import.meta.dir, "../../..");
 const REPO_ROOT = resolve(SDK_ROOT, "..");
 const PUBLISHED_BUNDLE_PATH = resolve(
   SDK_ROOT,
-  "src/lib/releaseEvidence/published/dev-b422d5fc.sigstore.json"
+  "src/lib/releaseEvidence/published/development.sigstore.json"
 );
 // The reviewed copy the release pipeline signs with. The SDK lane stages it
 // next to the SDK.
@@ -41,9 +41,9 @@ const PUBLISHED_BUNDLE = readFileSync(PUBLISHED_BUNDLE_PATH, "utf8");
 // The measurements the published Dev release statement approves.
 const DEV_RELEASE: ReleaseEvidenceObservation = {
   environment: "development",
-  pcr0: "b422d5fcb25929a1b76f0eb8aa10c26a78c635a86a58039b48f22eb0dc4dc6f8ae6e646aa2fbbc57db756e6f06cad3dc",
-  pcr1: "e83dc536d4cf82daf0e0821e7fdbddf25cd76090602cb67bef7c9d5ab2914417ee6a94bd0c9c1e7ed15a3c3c3bfcc0a3",
-  pcr2: "57b7e86919f571beff7539cb8643baafe81ec9f2ffb3434d683268978675a664e0d043dead3367aba14a5d2814a4be97"
+  pcr0: "9caf0196d84084520477ddb71097be01fedcf2fa9aa18c3864891a6c3b833f549e74720697314986cbe439bffdd3c6ce",
+  pcr1: "fd4f3c58b46537910b09bcc0a8de26f7032d166e9cd6d7ed443405981ec1d4216cbdbee32b5447fc2163622e8fa1734b",
+  pcr2: "6c717c63612ec1850eb0977a1a95959f4eae0c7fcf80f1e067c1c156677d1e01911f07ae0558176c9ad13cee02d9bb36"
 };
 // A measurement no bundle approves, so lookups for it miss the embedded bundles.
 const UNKNOWN_RELEASE: ReleaseEvidenceObservation = { ...DEV_RELEASE, pcr0: "cd".repeat(48) };
@@ -108,8 +108,11 @@ describe("approval keys", () => {
     expect(approvalKeyPem("development")).toBe(readFileSync(REVIEWED_DEV_KEY_PATH, "utf8"));
   });
 
-  test("production has no key and never falls back to Dev", () => {
-    expect(approvalKeyPem("production")).toBeUndefined();
+  test("the Production key is the reviewed signing key and differs from Dev", () => {
+    expect(approvalKeyPem("production")).toBe(
+      readFileSync(resolve(REPO_ROOT, "scripts/ci/opensecret-release/prod-signing-key.pem"), "utf8")
+    );
+    expect(approvalKeyPem("production")).not.toBe(approvalKeyPem("development"));
   });
 });
 
@@ -135,7 +138,7 @@ describe("observeReleaseEvidence", () => {
     expect(result).toMatchObject({
       outcome: "pass",
       source: "embedded",
-      identity: { buildRunId: "44636648269", buildRunAttempt: 1, logIndex: "207746380" }
+      identity: { buildRunId: "46558988768", buildRunAttempt: 1, logIndex: "225908687" }
     });
   });
 
@@ -145,22 +148,22 @@ describe("observeReleaseEvidence", () => {
       await observeReleaseEvidence(DEV_RELEASE, { fetchImpl: networkForbidden });
       const line = String(info.mock.calls[0]?.[0]);
       expect(line).toContain("repository=https://github.com/MaplePrivacyLabs/Maple");
-      expect(line).toContain("commit=bcf6e84476be2cf08b575c5303f5a83d98adbf40");
-      expect(line).toContain("buildRun=44636648269/1");
-      expect(line).toContain("logIndex=207746380");
+      expect(line).toContain("commit=3c5a3ea9622b7dcce427395752c4f5ae59d4d116");
+      expect(line).toContain("buildRun=46558988768/1");
+      expect(line).toContain("logIndex=225908687");
     } finally {
       info.mockRestore();
     }
   });
 
-  test("reports approval-key-not-configured for production and does not fetch", async () => {
+  test("a Production lookup cannot accept a Dev bundle", async () => {
     const lookup = countingFetch(() => new Response(PUBLISHED_BUNDLE, { status: 200 }));
     const result = await observeReleaseEvidence(
       { ...DEV_RELEASE, environment: "production" },
       { fetchImpl: lookup.fetchImpl }
     );
-    expect(result).toMatchObject({ outcome: "fail", category: "approval-key-not-configured" });
-    expect(lookup.calls()).toBe(0);
+    expect(result).toMatchObject({ outcome: "fail", category: "dsse-signature-invalid" });
+    expect(lookup.calls()).toBe(1);
   });
 
   test("reports a missing or short PCR as statement-measurement-mismatch", async () => {
@@ -389,7 +392,7 @@ describe("session wiring", () => {
     expect(getLastReleaseEvidenceResult()).toMatchObject({ outcome: "pass", source: "embedded" });
   });
 
-  test("a production session reports approval-key-not-configured", async () => {
+  test("a Production session cannot use the Dev embedded bundle", async () => {
     const dependencies = sessionDependencies(document, (observation) =>
       observeReleaseEvidence(observation, { fetchImpl: networkForbidden })
     );
@@ -398,7 +401,7 @@ describe("session wiring", () => {
     expect(getLastReleaseEvidenceResult()).toMatchObject({
       outcome: "fail",
       environment: "production",
-      category: "approval-key-not-configured"
+      category: "bundle-fetch-failed"
     });
   });
 

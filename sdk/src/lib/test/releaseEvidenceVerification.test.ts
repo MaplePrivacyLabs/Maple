@@ -18,7 +18,10 @@ import {
 const SDK_ROOT = resolve(import.meta.dir, "../../..");
 const REPO_ROOT = resolve(SDK_ROOT, "..");
 const RELEASE_EVIDENCE = resolve(SDK_ROOT, "src/lib/releaseEvidence");
-const PUBLISHED_BUNDLE_PATH = resolve(RELEASE_EVIDENCE, "published/dev-b422d5fc.sigstore.json");
+const PUBLISHED_BUNDLE_PATH = resolve(
+  SDK_ROOT,
+  "test/fixtures/published/dev-b422d5fc.sigstore.json"
+);
 // The reviewed copies the release pipeline signs and verifies with. The SDK
 // lane stages both next to the SDK.
 const REVIEWED_DEV_KEY_PATH = resolve(

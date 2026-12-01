@@ -6,10 +6,8 @@ import type { PcrEnvironment } from "../pcr";
  * from the network, carried in a bundle or listed in a snapshot can add or
  * replace one.
  *
- * The Dev key is the signing pipeline's reviewed key; a test compares it with
- * scripts/ci/opensecret-release/dev-signing-key.pem. Production has no key
- * yet, so Production verification fails as "approval-key-not-configured" and
- * never falls back to the Dev key.
+ * Each key is compared with the signing pipeline’s reviewed copy in tests.
+ * Local policy selects exactly one key; neither environment falls back.
  */
 
 const DEV_APPROVAL_KEY_PEM = `-----BEGIN PUBLIC KEY-----
@@ -19,12 +17,19 @@ Bh96GUQzovL4yGvEYriCf3BY0m2+GtZv
 -----END PUBLIC KEY-----
 `;
 
-/** The environment's approval key as SPKI PEM, or undefined when it has none. */
-export function approvalKeyPem(environment: PcrEnvironment): string | undefined {
+const PROD_APPROVAL_KEY_PEM = `-----BEGIN PUBLIC KEY-----
+MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEVd4rmG1OqQa0bthwJsLgMTnJbU5JzDy9
+lzStnHS6b2I/KNwOqfFxqxC/nkky76VDnERE4gIhVLfDK7hXklYdnlR3c4wrCXzL
+GPfK9JprhAQmG7VUFSWsNt/dWW38bk7T
+-----END PUBLIC KEY-----
+`;
+
+/** The locally selected environment’s approval key as SPKI PEM. */
+export function approvalKeyPem(environment: PcrEnvironment): string {
   switch (environment) {
     case "development":
       return DEV_APPROVAL_KEY_PEM;
     case "production":
-      return undefined;
+      return PROD_APPROVAL_KEY_PEM;
   }
 }

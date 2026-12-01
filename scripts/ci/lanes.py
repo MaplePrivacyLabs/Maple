@@ -324,6 +324,7 @@ LANES: Tuple[Lane, ...] = (
                              "scripts/ci/check-sdk-package-consumers.py",
                              "scripts/ci/check-sdk-packed-release-evidence.py",
                              "scripts/ci/opensecret-release/dev-signing-key.pem",
+                             "scripts/ci/opensecret-release/prod-signing-key.pem",
                              "scripts/ci/opensecret-release/trusted_root.json"),
          runner=GITHUB, run='./scripts/ci/build-sdk-publish.sh npm "$(mktemp -d)"', hook="sdk_ts"),
     Lane("sdk-rust", ("sdk/rust/**", "sdk/rust-toolchain.toml", "sdk/flake.*", "scripts/ci/build-sdk-publish.sh",

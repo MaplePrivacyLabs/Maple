@@ -32,6 +32,7 @@ import sys
 root, stage = map(Path, sys.argv[1:])
 # The SDK's tests compare its embedded trust inputs with these reviewed copies.
 trust_anchors = ["scripts/ci/opensecret-release/dev-signing-key.pem",
+                 "scripts/ci/opensecret-release/prod-signing-key.pem",
                  "scripts/ci/opensecret-release/trusted_root.json"]
 tracked = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z", "sdk", *trust_anchors])
 for raw in tracked.split(b"\0"):

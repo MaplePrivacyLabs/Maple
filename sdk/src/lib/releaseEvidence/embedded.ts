@@ -1,5 +1,6 @@
 import type { PcrEnvironment } from "../pcr";
-import devB422d5fc from "./published/dev-b422d5fc.sigstore.json?raw";
+import development from "./published/development.sigstore.json?raw";
+import production from "./published/production.sigstore.json?raw";
 
 /*
  * Release bundles shipped with the SDK, so a session can verify its release
@@ -19,8 +20,13 @@ export interface EmbeddedBundle {
 export const EMBEDDED_BUNDLES: readonly EmbeddedBundle[] = [
   {
     environment: "development",
-    pcr0: "b422d5fcb25929a1b76f0eb8aa10c26a78c635a86a58039b48f22eb0dc4dc6f8ae6e646aa2fbbc57db756e6f06cad3dc",
-    bundleText: devB422d5fc
+    pcr0: "9caf0196d84084520477ddb71097be01fedcf2fa9aa18c3864891a6c3b833f549e74720697314986cbe439bffdd3c6ce",
+    bundleText: development
+  },
+  {
+    environment: "production",
+    pcr0: "1441e85edceb363a853f1ced82ba9d4576ff4fa35651efd22619da6657769dab71cdacc3062a6327f948e7d39cb8da05",
+    bundleText: production
   }
 ];
 

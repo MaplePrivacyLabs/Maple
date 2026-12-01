@@ -160,6 +160,7 @@ class LaneTableTests(unittest.TestCase):
     def test_reviewed_release_trust_inputs_select_the_typescript_sdk(self):
         # The SDK lane compares its embedded copies with these reviewed files.
         for path in ("scripts/ci/opensecret-release/dev-signing-key.pem",
+                     "scripts/ci/opensecret-release/prod-signing-key.pem",
                      "scripts/ci/opensecret-release/trusted_root.json"):
             for event in (PR, PUSH):
                 with self.subTest(path=path, event=event):
