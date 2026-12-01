@@ -178,7 +178,7 @@ settings-agent-instructions = Instrucciones del agente
 settings-settings-save = Guardar
 settings-settings-clear = Borrar
 settings-settings-integrations = Integraciones
-settings-settings-manage-integrations-here-enable-coding-agents-to-make-them-availa = Administra las integraciones aquí. Activa los agentes de programación para que estén disponibles en el cuadro de mensaje y selecciónalos para cada tarea.
+settings-settings-manage-integrations-here-enable-coding-agents-to-make-them-availa = Administra las integraciones aquí. Los agentes de programación activados están seleccionados de forma predeterminada para las tareas nuevas. Puedes cambiar su selección en el cuadro de mensaje de cada tarea.
 settings-settings-detecting-integrations = Detectando integraciones…
 settings-settings-no-supported-integrations-detected-on-this-device = No se detectaron integraciones compatibles en este dispositivo.
 settings-settings-enabled = Activado
@@ -2156,6 +2156,8 @@ chat-staging-prepare-failed = No se pudo preparar la carpeta temporal de archivo
 chat-staging-open-failed = No se pudo abrir el archivo adjunto: { $error }
 chat-subscribe-history-failed = No fue posible suscribirse al historial de la tarea: { $error }
 chat-mode-change-error = No se pudo cambiar el modo: { $error }
+# $error is an untranslated diagnostic when reading the new task's integrations before sending fails.
+chat-new-task-integrations-read-failed = No se pudieron leer las integraciones de la nueva tarea antes de enviar: { $error }
 chat-integration-change-error = No se pudo cambiar { $name }: { $error }
 chat-project-integrations-load-failed = No se pudieron cargar las integraciones del proyecto: { $error }
 chat-output-full-budget = La salida completa supera el límite actual de visualización de 32 MiB.

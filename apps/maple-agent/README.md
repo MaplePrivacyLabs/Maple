@@ -228,9 +228,10 @@ screenshot blocks removed before the primary-model request. Maple owns the
 task-scoped session lifecycle and prevents models from mixing standalone CLI or
 other MCP session identities into the embedded transport.
 
-Enabling an integration sets a device-local default for new tasks. A new task
-records its own CUA choice once CUA is set up on the device, and keeps it as an
-independent per-task switch in the composer; a task with no choice has it off.
+Enabling an integration sets a device-local default for new tasks. A new
+desktop task records every external coding agent enabled in Settings and keeps
+that independent per-task list in the composer. It likewise records its own
+CUA choice once CUA is set up on the device; a task with no CUA choice has it off.
 Maple no longer looks for a separately installed CuaDriver application: a
 custom server under one of CUA's names never runs for a task, and a device
 setting that selected the external backend reads as not set up. Custom STDIO

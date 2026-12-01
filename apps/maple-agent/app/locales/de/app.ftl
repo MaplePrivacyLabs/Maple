@@ -178,7 +178,7 @@ settings-agent-instructions = Agentenanweisungen
 settings-settings-save = Speichern
 settings-settings-clear = Leeren
 settings-settings-integrations = Integrationen
-settings-settings-manage-integrations-here-enable-coding-agents-to-make-them-availa = Verwalte hier Integrationen. Aktiviere Programmieragenten, um sie im Eingabefeld verfügbar zu machen, und wähle sie dann für jede Aufgabe aus.
+settings-settings-manage-integrations-here-enable-coding-agents-to-make-them-availa = Verwalte hier Integrationen. Aktivierte Programmieragenten sind für neue Aufgaben standardmäßig ausgewählt. Du kannst ihre Auswahl im Eingabefeld jeder Aufgabe ändern.
 settings-settings-detecting-integrations = Integrationen werden erkannt…
 settings-settings-no-supported-integrations-detected-on-this-device = Keine unterstützten Integrationen auf diesem Gerät erkannt.
 settings-settings-enabled = Aktiviert
@@ -2326,6 +2326,8 @@ chat-staging-open-failed = Anhang konnte nicht geöffnet werden: { $error }
 chat-subscribe-history-failed = Aufgabenverlauf konnte nicht abonniert werden: { $error }
 # $error is an untranslated diagnostic.
 chat-mode-change-error = Modus konnte nicht geändert werden: { $error }
+# $error is an untranslated diagnostic when reading the new task's integrations before sending fails.
+chat-new-task-integrations-read-failed = Integrationen der neuen Aufgabe konnten vor dem Senden nicht gelesen werden: { $error }
 # $name is an integration name; $error is an untranslated diagnostic.
 chat-integration-change-error = { $name } konnte nicht geändert werden: { $error }
 # $error is an untranslated diagnostic.

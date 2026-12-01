@@ -4582,7 +4582,6 @@ mod state_tests {
             let intent = this.backend.next_subscription_intent();
             this.subscribe_new_session(
                 summary_at("created", "New Task", &root),
-                Vec::new(),
                 generation,
                 intent,
                 cx,
@@ -4647,9 +4646,9 @@ mod state_tests {
     }
 
     /// The created task is compared with the composer before anything is
-    /// sent: a server switched on after Enter, and an external agent, which
-    /// no request switches on. With a difference the send waits for the
-    /// apply; with none it goes out at once.
+    /// sent: a custom server switched on after Enter, and a default-on
+    /// external agent explicitly switched off. With a difference the send
+    /// waits for the apply; with none it goes out at once.
     #[gpui::test]
     fn test_first_send_applies_the_composer_before_sending(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
@@ -4668,7 +4667,7 @@ mod state_tests {
                     display_name: "Codex".to_string(),
                     description: String::new(),
                     transport: "external_agent".to_string(),
-                    enabled: false,
+                    enabled: true,
                     available: true,
                 },
             ]);
@@ -4678,7 +4677,7 @@ mod state_tests {
             assert!(this.session_setup_pending);
             let generation = this.selection_generation;
 
-            // While the create is in flight: wiki on, Codex on.
+            // While the create is in flight: wiki on, Codex off.
             this.toggle_session_mcp(
                 "wiki".to_string(),
                 AgentSessionIntegrationKind::Mcp,
@@ -4688,33 +4687,18 @@ mod state_tests {
             this.toggle_session_mcp(
                 "codex".to_string(),
                 AgentSessionIntegrationKind::ExternalAgent,
-                true,
+                false,
                 cx,
             );
 
-            // The create lands with what it was asked for.
+            // The host reports the created task's saved settings, not a
+            // prediction from an earlier draft load.
             let created = summary_at("created", "New Task", "/work/alpha");
-            let task_mcp = this.created_task_mcp(request.mcp_server_names.as_deref());
-            assert_eq!(
-                task_mcp,
-                vec![
-                    DraftMcpChange {
-                        name: "docs".to_string(),
-                        kind: AgentSessionIntegrationKind::Mcp,
-                        enabled: true,
-                    },
-                    DraftMcpChange {
-                        name: "wiki".to_string(),
-                        kind: AgentSessionIntegrationKind::Mcp,
-                        enabled: false,
-                    },
-                    DraftMcpChange {
-                        name: "codex".to_string(),
-                        kind: AgentSessionIntegrationKind::ExternalAgent,
-                        enabled: false,
-                    },
-                ]
-            );
+            let task_mcp = vec![
+                draft_mcp_row(mcp_server("docs", true)),
+                draft_mcp_row(mcp_server("wiki", false)),
+                external_agent_row("codex", true, true),
+            ];
             assert_eq!(
                 this.new_session_changes(&created, &task_mcp),
                 NewSessionChanges {
@@ -4728,17 +4712,10 @@ mod state_tests {
                         DraftMcpChange {
                             name: "codex".to_string(),
                             kind: AgentSessionIntegrationKind::ExternalAgent,
-                            enabled: true,
+                            enabled: false,
                         },
                     ],
                 }
-            );
-            // A request that named no servers means the task took the
-            // defaults: docs on, wiki off.
-            assert_eq!(
-                this.created_task_mcp(None)[..2],
-                task_mcp[..2],
-                "no names: the defaults"
             );
 
             this.settle_new_session(created.clone(), task_mcp.clone(), generation, cx);
@@ -4750,13 +4727,173 @@ mod state_tests {
             // Once the task matches the composer the send goes out.
             let mut task_mcp = task_mcp;
             task_mcp[1].enabled = true;
-            task_mcp[2].enabled = true;
+            task_mcp[2].enabled = false;
             assert!(this.new_session_changes(&created, &task_mcp).is_empty());
             this.settle_new_session(created, task_mcp, generation, cx);
             assert!(!this.session_setup_pending);
             assert!(this.pending_first_send.is_none());
             assert_eq!(this.selected_session.as_deref(), Some("created"));
             assert!(this.awaiting_first_token, "the send was dispatched");
+        });
+    }
+
+    /// The host's saved choices, not a capability guess, decide whether
+    /// an explicit draft opt-out needs an idempotent disable.
+    #[gpui::test]
+    fn test_first_send_reconciles_opt_out_with_the_created_tasks_choices(cx: &mut TestAppContext) {
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            this.selected_session = None;
+            this.draft = true;
+            this.set_draft_mcp_defaults(vec![external_agent_row("codex", true, true)]);
+            this.toggle_session_mcp(
+                "codex".to_string(),
+                AgentSessionIntegrationKind::ExternalAgent,
+                false,
+                cx,
+            );
+            let created = summary_at("created", "New Task", "/work/alpha");
+
+            // This is the important current-host case, including a remote
+            // host while optional discovery is unavailable: it seeded ON.
+            let current = vec![external_agent_row("codex", true, true)];
+            assert_eq!(
+                this.new_session_changes(&created, &current).mcp,
+                vec![DraftMcpChange {
+                    name: "codex".into(),
+                    kind: AgentSessionIntegrationKind::ExternalAgent,
+                    enabled: false,
+                }]
+            );
+            // An older host is already off; sending the disable would also
+            // be harmless, but is unnecessary.
+            let legacy = vec![external_agent_row("codex", false, true)];
+            assert!(this.new_session_changes(&created, &legacy).is_empty());
+        });
+    }
+
+    /// Reconciling a default with an older host does not turn setup into
+    /// a blocker. A deliberate manual enable retains the existing error.
+    #[gpui::test]
+    fn test_first_send_does_not_treat_an_unavailable_default_as_an_opt_in(cx: &mut TestAppContext) {
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            this.selected_session = None;
+            this.draft = true;
+            let created = summary_at("created", "New Task", "/work/alpha");
+
+            // Available defaults are still explicitly selected on an older
+            // host, preserving the compatible implementation of the feature.
+            this.set_draft_mcp_defaults(vec![external_agent_row("codex", true, true)]);
+            let legacy = vec![external_agent_row("codex", false, true)];
+            assert_eq!(
+                this.new_session_changes(&created, &legacy).mcp,
+                vec![DraftMcpChange {
+                    name: "codex".into(),
+                    kind: AgentSessionIntegrationKind::ExternalAgent,
+                    enabled: true,
+                }]
+            );
+
+            this.set_draft_mcp_defaults(vec![external_agent_row("codex", true, false)]);
+            let unavailable = vec![external_agent_row("codex", false, false)];
+            assert!(
+                this.new_session_changes(&created, &unavailable).is_empty(),
+                "a non-seeding host's off row is left off, rather than failing setup"
+            );
+            // The provider can also become unavailable after the older
+            // host's draft was populated; its fresh row is authoritative.
+            this.set_draft_mcp_defaults(vec![external_agent_row("codex", true, true)]);
+            assert!(
+                this.new_session_changes(&created, &unavailable).is_empty(),
+                "a stale available draft does not try to enable an unavailable provider"
+            );
+            this.set_draft_mcp_defaults(vec![external_agent_row("codex", true, false)]);
+            this.toggle_session_mcp(
+                "codex".to_string(),
+                AgentSessionIntegrationKind::ExternalAgent,
+                false,
+                cx,
+            );
+            this.toggle_session_mcp(
+                "codex".to_string(),
+                AgentSessionIntegrationKind::ExternalAgent,
+                true,
+                cx,
+            );
+            assert_eq!(
+                this.new_session_changes(&created, &unavailable).mcp,
+                vec![DraftMcpChange {
+                    name: "codex".into(),
+                    kind: AgentSessionIntegrationKind::ExternalAgent,
+                    enabled: true,
+                }],
+                "a deliberate enable retains its setup validation"
+            );
+        });
+    }
+
+    /// A fast send can finish creating before the draft's defaults land.
+    /// Those late rows describe defaults, not new manual enable requests.
+    #[gpui::test]
+    fn test_defaults_arriving_during_create_do_not_override_the_host_snapshot(
+        cx: &mut TestAppContext,
+    ) {
+        let screen = screen(cx);
+        screen.update(cx, |this, _cx| {
+            this.selected_session = None;
+            this.draft = true;
+            this.session_setup_pending = true;
+            this.draft_mcp_defaults = None;
+            this.session_mcp.clear();
+            this.set_draft_mcp_defaults(vec![external_agent_row("codex", true, false)]);
+            assert!(this.draft_mcp_changes.is_empty());
+
+            let created = summary_at("created", "New Task", "/work/alpha");
+            let seeded = vec![external_agent_row("codex", true, false)];
+            assert!(this.new_session_changes(&created, &seeded).is_empty());
+        });
+    }
+
+    /// Settings may have disabled a provider since the draft loaded. The
+    /// host omits its row; that is not an instruction to enable it again.
+    #[gpui::test]
+    fn test_first_send_leaves_a_host_disabled_external_default_off(cx: &mut TestAppContext) {
+        let screen = screen(cx);
+        screen.update(cx, |this, _cx| {
+            this.selected_session = None;
+            this.draft = true;
+            this.set_draft_mcp_defaults(vec![external_agent_row("codex", true, true)]);
+            let created = summary_at("created", "New Task", "/work/alpha");
+            assert!(this.new_session_changes(&created, &[]).is_empty());
+        });
+    }
+
+    /// A legacy custom CUA spelling normalizes to the real host identity.
+    /// Installing the returned rows must finish reconciliation, not loop.
+    #[gpui::test]
+    fn test_first_send_cua_aliases_converge_on_the_host_row(cx: &mut TestAppContext) {
+        let screen = screen(cx);
+        screen.update(cx, |this, _cx| {
+            this.selected_session = None;
+            this.draft = true;
+            // With no integration catalog, the legacy custom name remains.
+            this.set_draft_mcp_defaults(draft_mcp_rows(vec![mcp_server("Cua Driver", true)], &[]));
+            let created = summary_at("created", "New Task", "/work/alpha");
+            let disabled = vec![draft_mcp_row(mcp_server("cua-driver", false))];
+            assert_eq!(
+                this.new_session_changes(&created, &disabled).mcp,
+                vec![DraftMcpChange {
+                    name: "Cua Driver".into(),
+                    kind: AgentSessionIntegrationKind::Mcp,
+                    enabled: true,
+                }]
+            );
+            let enabled = vec![draft_mcp_row(mcp_server("cua-driver", true))];
+            assert!(
+                this.new_session_changes(&created, &enabled).is_empty(),
+                "the host's canonical row satisfies the alias, so the next settle sends"
+            );
         });
     }
 
@@ -5298,6 +5435,19 @@ mod state_tests {
         });
     }
 
+    /// An external-agent row, as the draft defaults or created task reports it.
+    fn external_agent_row(name: &str, enabled: bool, available: bool) -> AgentSessionMcpServer {
+        AgentSessionMcpServer {
+            name: name.to_string(),
+            kind: AgentSessionIntegrationKind::ExternalAgent,
+            display_name: name.to_uppercase(),
+            description: String::new(),
+            transport: "external_agent".to_string(),
+            enabled,
+            available,
+        }
+    }
+
     /// A configured MCP server, as the settings page saves it.
     fn mcp_server(name: &str, enabled: bool) -> AgentMcpServer {
         AgentMcpServer {
@@ -5428,7 +5578,11 @@ mod state_tests {
                 "distinct server keys remain separate"
             );
             assert_eq!(this.draft_mcp_names(), Some(vec!["docsextra".into()]));
-            let task_mcp = this.created_task_mcp(Some(&["Docs".into(), "docsextra".into()]));
+            let task_mcp = vec![
+                draft_mcp_row(mcp_server("D o c s", true)),
+                draft_mcp_row(mcp_server("docs-extra", false)),
+                draft_mcp_row(mcp_server("docsextra", true)),
+            ];
             assert_eq!(
                 this.new_session_changes(&summary_at("created", "New Task", &root), &task_mcp)
                     .mcp,
@@ -5655,11 +5809,10 @@ mod state_tests {
     }
 
     /// The draft's rows are the rows a new task would get: the configured
-    /// servers, the external agents enabled in Settings (off until
-    /// selected for the task, available when installed), and the CUA
-    /// integration under its own id, on when it is the default. Before,
-    /// only custom servers were listed, so Codex, Claude Code and CUA
-    /// could not be enabled for the first turn.
+    /// servers, the external agents enabled in Settings (on by default,
+    /// available when installed), and the CUA integration under its own id,
+    /// on when it is the default. Before, only custom servers were listed,
+    /// so Codex, Claude Code and CUA could not be enabled for the first turn.
     #[test]
     fn test_draft_rows_include_the_curated_integrations() {
         use maple_agent::agent::{AgentIntegrationAvailability, AgentIntegrationBackend};
@@ -5707,14 +5860,14 @@ mod state_tests {
                 (
                     "codex",
                     AgentSessionIntegrationKind::ExternalAgent,
-                    false,
+                    true,
                     true,
                     "external_agent"
                 ),
                 (
                     "claude",
                     AgentSessionIntegrationKind::ExternalAgent,
-                    false,
+                    true,
                     false,
                     "external_agent"
                 ),

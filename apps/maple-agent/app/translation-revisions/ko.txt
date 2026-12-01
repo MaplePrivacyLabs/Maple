@@ -192,6 +192,7 @@ chat-new-project-on f94ce976fd5d274f
 chat-new-project-on-computer f95fd7399d807a56
 chat-new-task 59debb0ad92aa0f6
 chat-new-task-in 8ef58787fc42bea0
+chat-new-task-integrations-read-failed 410ca54b316deee8
 chat-new-task-title 1e6bf6ce064725c5
 chat-next f0b62f2df1246d81
 chat-no-annotations c7ec4e610ec42f08
@@ -1634,7 +1635,7 @@ settings-settings-keep-both c312d5998c4fb703
 settings-settings-key-value-pairs-separated-by-semicolons-existing-values-use-the-c a032ccfb4c535a21
 settings-settings-keyboard-shortcuts 6e45e31053c9ec55
 settings-settings-later 9d66e47714e083be
-settings-settings-manage-integrations-here-enable-coding-agents-to-make-them-availa 498d8dd220d79e5e
+settings-settings-manage-integrations-here-enable-coding-agents-to-make-them-availa dc84e791950fa50c
 settings-settings-menus b132a7e4b2f8f196
 settings-settings-modified 26ca80a8016adb66
 settings-settings-my-server e0c4cc187e6eee17
