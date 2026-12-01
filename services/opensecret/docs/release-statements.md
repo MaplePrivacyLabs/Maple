@@ -11,8 +11,7 @@ keyed by PCR0.
 Dev and Production use separate reviewer-gated workflows:
 `opensecret-release-statement-dev.yml` and
 `opensecret-release-statement-prod.yml`. Each approves both the legacy PCR0
-signature and the release statement. Production refuses to start until its
-placeholder signing identity is replaced with reviewed resources.
+signature and the release statement.
 
 ## Statement
 
@@ -188,9 +187,8 @@ and their tokens.
 
 The workflow fails closed until all of the following exist.
 
-Each workflow fixes its own identity. Production currently has `REPLACE_ME`
-ARNs and no public key; preflight refuses before credentials or signing.
-Commit the reviewed Production resources before using it:
+Each workflow fixes its own identity. Preflight refuses before credentials or
+signing unless these reviewed resources are committed for its environment:
 
 | Value | Where |
 | --- | --- |

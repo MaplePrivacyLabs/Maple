@@ -887,12 +887,14 @@ class PrepareTests(unittest.TestCase):
                 with self.assertRaisesRegex(release.EvidenceError, "Candidate was built for"):
                     release.prepare(opposite, str(work.run_id), work.candidate, work.release)
 
-    def test_production_preflight_refuses_the_workflows_placeholders(self):
+    def test_production_preflight_refuses_a_placeholder_identity(self):
         config = workflows()["opensecret-release-statement-prod.yml"]
         identity = config["jobs"]["sign"]["env"]
-        with mock.patch.dict(os.environ, identity, clear=True):
-            with self.assertRaisesRegex(release.EvidenceError, "placeholder"):
-                release.preflight("prod")
+        for name in ("SIGNING_KEY_ARN", "SIGNER_ROLE_ARN"):
+            unfilled = {**identity, name: f"REPLACE_ME_PROD_{name}"}
+            with self.subTest(name=name), mock.patch.dict(os.environ, unfilled, clear=True):
+                with self.assertRaisesRegex(release.EvidenceError, "placeholder"):
+                    release.preflight("prod")
 
     def test_candidate_is_exactly_the_build_scripts_output(self):
         with workspace() as work:
