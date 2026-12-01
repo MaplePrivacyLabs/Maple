@@ -131,14 +131,14 @@ fn maple_instance_routes_keep_shared_cache_namespace_and_billing_identity() {
     assert_eq!(route_keys.len(), 2);
 }
 
-/// Stock Kimi on each of its production routes, end to end through the
-/// request rewrite a send applies and the usage event billing prices. The
-/// model turn is the same on both; only the provider's cache field, the
-/// dedicated node's sanitizer and the billed provider family differ.
+/// Dedicated Ergo on i03 and stock Kimi on shared Tinfoil, end to end through
+/// the request rewrite a send applies and the usage event billing prices.
 #[test]
-fn stock_kimi_routes_send_the_same_turn_and_bill_their_own_provider_family() {
-    let model = crate::model_config::KIMI_K3_1_PRO_MODEL_ID;
-    assert_eq!(model, "kimi-k3-1-pro");
+fn ergo_i03_and_stock_kimi_routes_rewrite_and_bill_their_own_provider_family() {
+    let ergo = crate::model_config::ERGO_MODEL_ID;
+    let kimi = crate::model_config::KIMI_K3_1_PRO_MODEL_ID;
+    assert_eq!(ergo, "ergo");
+    assert_eq!(kimi, "kimi-k3-1-pro");
     let i03 = ProviderId::Maple(MapleInstanceId::I03);
     let proxies = ProxyRouter::new(
         "http://continuum.invalid".to_owned(),
@@ -150,10 +150,9 @@ fn stock_kimi_routes_send_the_same_turn_and_bill_their_own_provider_family() {
         &[MapleInstanceId::I03],
     ));
 
-    // Account bucket 17 is one of i03's ninety-nine; bucket 0 is shared Tinfoil's.
-    for (user, expected_provider) in [
-        (Uuid::from_u128(17), i03),
-        (Uuid::from_u128(0), ProviderId::Tinfoil),
+    for (model, user, expected_provider, top_p) in [
+        (ergo, Uuid::from_u128(17), i03, 0.99),
+        (kimi, Uuid::from_u128(17), ProviderId::Tinfoil, 0.95),
     ] {
         let cache = CompletionCachePolicy(derive_provider_cache_namespaces(
             &CacheNamespaceRoot::from_bytes([0x42; 32]),
@@ -190,10 +189,8 @@ fn stock_kimi_routes_send_the_same_turn_and_bill_their_own_provider_family() {
                         "url": "data:image/png;base64,AA=="
                     }}
                 ]}],
-                "reasoning_effort": "high",
                 "temperature": 1.0,
-                "top_p": 0.95,
-                "chat_template_kwargs": {"preserve_thinking": true},
+                "top_p": top_p,
                 "cache_salt": "caller-controlled",
                 "user_cache_secret": "caller-controlled",
                 "priority": -1000,
@@ -212,15 +209,9 @@ fn stock_kimi_routes_send_the_same_turn_and_bill_their_own_provider_family() {
                 crate::maple_inference::sanitize_completion_request(&mut body);
             }
 
-            // Both routes receive the stock name and the same model turn.
-            assert_eq!(body["model"], "kimi-k3-1-pro");
-            assert_eq!(body["reasoning_effort"], "high");
+            assert_eq!(body["model"], model);
             assert_eq!(body["temperature"], 1.0);
-            assert_eq!(body["top_p"], 0.95);
-            assert_eq!(
-                body["chat_template_kwargs"],
-                json!({"preserve_thinking": true})
-            );
+            assert_eq!(body["top_p"], top_p);
             assert_eq!(body["stream_options"], json!({"include_usage": true}));
             assert_eq!(body["messages"][0]["content"][0]["text"], "synthetic");
 
@@ -260,7 +251,7 @@ fn stock_kimi_routes_send_the_same_turn_and_bill_their_own_provider_family() {
                 &BillingContext::new(auth, route.public_model_id.clone(), None),
             );
             assert_eq!(event.provider_name, route.provider.family_name());
-            assert_eq!(event.model_name, "kimi-k3-1-pro");
+            assert_eq!(event.model_name, model);
             assert_eq!(event.input_tokens, 100);
             assert_eq!(event.output_tokens, 20);
             assert_eq!(event.cached_input_tokens, Some(42));
@@ -269,7 +260,7 @@ fn stock_kimi_routes_send_the_same_turn_and_bill_their_own_provider_family() {
             // Either provider's name for the model is already the public one.
             let mut response = json!({"model": route.provider_model_id, "choices": []});
             canonicalize_response_model(&mut response, &route.response_model_id);
-            assert_eq!(response["model"], "kimi-k3-1-pro");
+            assert_eq!(response["model"], model);
         }
     }
 }

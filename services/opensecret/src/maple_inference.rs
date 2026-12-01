@@ -33,9 +33,9 @@ const I02_ENDPOINT: MapleEndpoint = MapleEndpoint {
     current_release: Some(&I02_CURRENT_RELEASE),
     staged_releases: &[],
 };
-// i03 serves stock Kimi K3.1 Pro and nothing else. Only that guest's own
-// release is approved here: no other guest's pin applies to it, and its pin
-// approves nothing on another guest.
+// i03 serves Amazon Ergo and nothing else. Only that guest's own release is
+// approved here: no other guest's pin applies to it, and its pin approves
+// nothing on another guest.
 const I03_ENDPOINT: MapleEndpoint = MapleEndpoint {
     instance: MapleInstanceId::I03,
     host: "i03.tfinf.maple.ai",
@@ -192,18 +192,18 @@ const I02_CURRENT_RELEASE: ReleasePin = ReleasePin {
     ],
 };
 
-// The published, measured artifact that serves the stock Kimi K3.1 Pro
-// checkpoint (moonshotai/Kimi-K3.1-Pro) as `kimi-k3-1-pro`. It is the only
+// The published, measured artifact that serves Amazon Ergo
+// (Amazon-FMR/Ergo-mxfp8 + Amazon-FMR/Ergo-dspark) as `ergo`. It is the only
 // release i03 may run, and it belongs to no other guest. The guest's former
-// uncensored release must not become eligible through this stock route.
+// Kimi releases must not become eligible through this route.
 const I03_CURRENT_RELEASE: ReleasePin = ReleasePin {
-    repo: "MaplePrivacyLabs/inference-kimi-k3-1-pro",
-    tag: "v0.2.5",
-    digest: "04f20127da49f217f38ab77811fbc28569d3d3449a3e9d3df60a6d013619df48",
+    repo: "MaplePrivacyLabs/inference-ergo",
+    tag: "v0.1.0",
+    digest: "11fbbed8576b7d7916a4f6a00fa2aaff6b3a12a0addb02c202f3cb821cf37043",
     registers: &[
-        "abf70017eeafe941c049b3b49c04619a7d34d8827fe1ea8026e00205b638d96319fa4525f7aa468e7c4f09650c9deb13",
+        "acf205305e722fcc7678b78971d3315fda05cbdb7c2defe58823a8619b2eb7306ff19231ee93a7d211625d41d5dbafa9",
         "758adac43a82a5f3146342660caefea0a7714414dd9055c4a56d1502273d85bbad86d625096a206c9335c23d05df3f99",
-        "dccca72bf432e2d6d1cb4002c0ab7020d05467d6328f4f8152e2cb7d7ebd7aeef69850bcef2ac301433906ea53273955",
+        "e9a14b707b7f00544f7eb71ca5755605bbf1721cb06bc3ce2e89ff84423decbc94005bad18440ab2bff9876031f63053",
     ],
 };
 
@@ -550,42 +550,39 @@ mod tests {
     }
 
     #[test]
-    fn kimi_i03_approves_only_its_published_release() {
+    fn ergo_i03_approves_only_its_published_release() {
         let i03 = endpoint(MapleInstanceId::I03);
         assert_eq!(i03.host, "i03.tfinf.maple.ai");
         assert!(i03.staged_releases.is_empty());
         let approved = approved_releases(i03);
         assert_eq!(approved.len(), 1);
         let release = &approved[0];
-        assert_eq!(
-            release.release.repo,
-            "MaplePrivacyLabs/inference-kimi-k3-1-pro"
-        );
-        assert_eq!(release.release.tag, "v0.2.5");
+        assert_eq!(release.release.repo, "MaplePrivacyLabs/inference-ergo");
+        assert_eq!(release.release.tag, "v0.1.0");
         assert_eq!(
             release.release.digest,
-            "04f20127da49f217f38ab77811fbc28569d3d3449a3e9d3df60a6d013619df48"
+            "11fbbed8576b7d7916a4f6a00fa2aaff6b3a12a0addb02c202f3cb821cf37043"
         );
         assert_eq!(
             release.measurement.type_,
             PredicateType::SnpTdxMultiPlatformV1
         );
         assert_eq!(release.measurement.registers, [
-            "abf70017eeafe941c049b3b49c04619a7d34d8827fe1ea8026e00205b638d96319fa4525f7aa468e7c4f09650c9deb13",
+            "acf205305e722fcc7678b78971d3315fda05cbdb7c2defe58823a8619b2eb7306ff19231ee93a7d211625d41d5dbafa9",
             "758adac43a82a5f3146342660caefea0a7714414dd9055c4a56d1502273d85bbad86d625096a206c9335c23d05df3f99",
-            "dccca72bf432e2d6d1cb4002c0ab7020d05467d6328f4f8152e2cb7d7ebd7aeef69850bcef2ac301433906ea53273955",
+            "e9a14b707b7f00544f7eb71ca5755605bbf1721cb06bc3ce2e89ff84423decbc94005bad18440ab2bff9876031f63053",
         ]);
         let policy = i03
             .direct_policy()
             .expect("the pin is a well-formed policy")
             .expect("a pinned guest is configured");
         let serialized = format!("{policy:?}");
-        assert!(serialized.contains("MaplePrivacyLabs/inference-kimi-k3-1-pro"));
+        assert!(serialized.contains("MaplePrivacyLabs/inference-ergo"));
         assert!(serialized.contains(&release.release.digest));
     }
 
     /// Copying another guest's pin onto i03, or i03's onto another guest, must
-    /// fail: the Kimi checkpoint has its own artifact and its own measurement.
+    /// fail: the Ergo checkpoint has its own artifact and its own measurement.
     #[test]
     fn i03_pin_is_not_another_guests_pin() {
         let i03 = &approved_releases(endpoint(MapleInstanceId::I03))[0];
@@ -712,6 +709,10 @@ mod tests {
                         "1d92cd06f7b47179bf81612f6a41fdb0a329253affef1803f0cdeb5175cc80c4",
                         "b391ea9621062080c01c3686bb70e8889148f6d6c7ca71eec6c149f4132b50f7b47e251f113a9a0861f05e546203aa39",
                     ),
+                    (
+                        "04f20127da49f217f38ab77811fbc28569d3d3449a3e9d3df60a6d013619df48",
+                        "abf70017eeafe941c049b3b49c04619a7d34d8827fe1ea8026e00205b638d96319fa4525f7aa468e7c4f09650c9deb13",
+                    ),
                 ] {
                     assert_ne!(approved.release.digest, retired_digest);
                     assert_ne!(approved.measurement.registers[0], retired_snp);
@@ -724,7 +725,13 @@ mod tests {
     fn retired_release_is_not_approved_on_either_guest() {
         for instance in MapleInstanceId::ALL {
             for approved in approved_releases(endpoint(instance)) {
-                assert_ne!(approved.release.tag, "v0.1.0");
+                assert_ne!(
+                    (
+                        approved.release.repo.as_str(),
+                        approved.release.tag.as_str()
+                    ),
+                    ("MaplePrivacyLabs/inference-deepseek", "v0.1.0")
+                );
                 assert_ne!(
                     approved.release.digest,
                     "2d69e8544e5b2706d0e6004bc0ac925dc9abd79cb284f9400c26c9d145e25b00"

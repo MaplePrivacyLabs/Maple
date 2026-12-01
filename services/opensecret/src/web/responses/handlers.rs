@@ -3479,7 +3479,7 @@ mod tests {
     }
 
     /// The complete Kimi model turn, before the send adds the backend-owned
-    /// cache field. Dedicated i03 and shared Tinfoil receive the same turn.
+    /// cache field. Shared Tinfoil receives this turn.
     #[test]
     fn kimi_model_turn_carries_its_sampling_reasoning_and_replayed_history() {
         let prompt = [
@@ -3538,6 +3538,44 @@ mod tests {
         // on arrival; the turn builder itself only ever clamps.
         assert_eq!(turn(Some("none"), false)["reasoning_effort"], "low");
         assert_eq!(turn(Some("medium"), false)["reasoning_effort"], "high");
+    }
+
+    /// The complete Amazon Ergo model turn for dedicated i03: temperature 1.0,
+    /// top_p 0.99, no extra chat_template_kwargs, and fixed mandatory high effort.
+    #[test]
+    fn ergo_model_turn_carries_its_sampling_and_fixed_reasoning() {
+        let prompt = [
+            json!({"role": "system", "content": "Be terse."}),
+            json!({"role": "user", "content": "hello"}),
+        ];
+        let turn = |effort: Option<&str>| {
+            let mut body = match effort {
+                Some(effort) => responses_request_with_effort("ergo", effort),
+                None => responses_request_for_model("ergo"),
+            };
+            body.max_output_tokens = Some(4096);
+            build_model_turn_request(&body, &prompt, false)
+        };
+
+        assert_eq!(
+            turn(None),
+            json!({
+                "model": "ergo",
+                "messages": prompt,
+                "max_tokens": 4096,
+                "stream": true,
+                "stream_options": {"include_usage": true},
+                "repetition_detection": {
+                    "max_pattern_size": 64, "min_pattern_size": 4, "min_count": 16
+                },
+                "temperature": 1.0,
+                "top_p": 0.99,
+            })
+        );
+        assert!(turn(None).get("chat_template_kwargs").is_none());
+        assert_eq!(turn(Some("high"))["reasoning_effort"], "high");
+        assert_eq!(turn(Some("none"))["reasoning_effort"], "high");
+        assert_eq!(turn(Some("low"))["reasoning_effort"], "high");
     }
 
     #[test]

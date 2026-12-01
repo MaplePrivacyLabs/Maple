@@ -238,14 +238,15 @@ fn rename_developer_role(body: &mut Map<String, Value>) {
 mod tests {
     use super::*;
     use crate::model_config::{
-        DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
+        DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID, ERGO_MODEL_ID,
         GLM_5_3_FLASH_MODEL_ID, GLM_5_3_MODEL_ID, GPT_OSS_120B_MODEL_ID, KIMI_K3_1_PRO_MODEL_ID,
     };
 
-    const REASONING_MODELS: [&str; 8] = [
+    const REASONING_MODELS: [&str; 9] = [
         GPT_OSS_120B_MODEL_ID,
         "gpt-oss-safeguard-120b",
         "gemma4-31b",
+        ERGO_MODEL_ID,
         KIMI_K3_1_PRO_MODEL_ID,
         GLM_5_3_MODEL_ID,
         GLM_5_3_FLASH_MODEL_ID,
@@ -498,6 +499,7 @@ mod tests {
     #[test]
     fn mandatory_models_drop_thinking_off_switches_and_keep_the_rest() {
         for model in [
+            ERGO_MODEL_ID,
             GLM_5_3_MODEL_ID,
             GLM_5_3_FLASH_MODEL_ID,
             GPT_OSS_120B_MODEL_ID,
@@ -585,5 +587,13 @@ mod tests {
             EffectiveReasoningEffort::Unchanged,
         );
         assert_eq!(gpt_oss["messages"][0]["role"], "developer");
+
+        let mut ergo = body(json!({"model": ERGO_MODEL_ID, "messages": messages}));
+        apply_model_request_policy(
+            &mut ergo,
+            ERGO_MODEL_ID,
+            EffectiveReasoningEffort::Unchanged,
+        );
+        assert_eq!(ergo["messages"][0]["role"], "developer");
     }
 }

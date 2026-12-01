@@ -1580,8 +1580,8 @@ mod tests {
             ]
         );
         // i03's target carries its own release, which is on no other guest's.
-        let i03 = "MaplePrivacyLabs/inference-kimi-k3-1-pro";
-        let i03_digest = "04f20127da49f217f38ab77811fbc28569d3d3449a3e9d3df60a6d013619df48";
+        let i03 = "MaplePrivacyLabs/inference-ergo";
+        let i03_digest = "11fbbed8576b7d7916a4f6a00fa2aaff6b3a12a0addb02c202f3cb821cf37043";
         assert!(policies[2].contains(i03) && policies[2].contains(i03_digest));
         for other in &policies[..2] {
             assert!(!other.contains(i03) && !other.contains(i03_digest));
