@@ -620,6 +620,17 @@ pub(super) fn render_line(line: Line, key: &str, messages: &MessageCache) -> Div
         .child(button.role(gpui::Role::Status))
 }
 
+/// How far a folded chunk with nothing to report recedes at rest.
+const QUIET_CHUNK_OPACITY: f32 = 0.5;
+
+/// A folded chunk with nothing to report (no step running, waiting,
+/// failed, stopped or refused) recedes behind the words around it until
+/// the pointer or the keyboard reaches it. One that reports a state, or
+/// is open, stays at full strength.
+pub(super) fn chunk_rest_opacity(open: bool, state: Option<step::StepState>) -> Option<f32> {
+    (!open && state.is_none()).then_some(QUIET_CHUNK_OPACITY)
+}
+
 pub(super) fn render_chunk(
     lead: &str,
     chunk: &Chunk,
@@ -651,6 +662,7 @@ pub(super) fn render_chunk(
             .text_color(gpui::rgb(ink))
             .child(gpui::text!(tr(key)))
     });
+    let quiet = chunk_rest_opacity(open, state);
     let debug = format!("activity-chunk-{lead}");
     let target = chat.clone();
     let key = lead.to_owned();
@@ -667,7 +679,7 @@ pub(super) fn render_chunk(
                 .aria_expanded(open)
                 .tab_index(0)
                 .on_key_down(ChatScreen::sidebar_button_key_down)
-                .focus_visible(widgets::focus_ring)
+                .focus_visible(|style| widgets::focus_ring(style).opacity(1.))
                 .min_h(px(32.))
                 .max_w_full()
                 .px_2()
@@ -680,6 +692,7 @@ pub(super) fn render_chunk(
                 .text_sm()
                 .text_color(gpui::rgb(theme::text_secondary()))
                 .hover_bg(theme::overlay_hover())
+                .quiet(quiet)
                 .hover(|style| {
                     style
                         .cursor_pointer()
@@ -1065,6 +1078,22 @@ mod tests {
         turns.rebuild(&[item("message", Some("user")), item("tool", None), reply]);
         assert!(turns.complete_turn(1));
         assert_eq!(turns.reply_of(2), Some(1));
+    }
+
+    #[test]
+    fn only_a_folded_chunk_with_nothing_to_report_recedes() {
+        use step::StepState;
+        assert_eq!(chunk_rest_opacity(false, None), Some(QUIET_CHUNK_OPACITY));
+        assert_eq!(chunk_rest_opacity(true, None), None, "open steps stay full");
+        for state in [
+            StepState::Running,
+            StepState::Waiting,
+            StepState::Failed,
+            StepState::Stopped,
+            StepState::Denied,
+        ] {
+            assert_eq!(chunk_rest_opacity(false, Some(state)), None, "{state:?}");
+        }
     }
 
     #[test]

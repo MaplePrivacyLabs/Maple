@@ -1135,6 +1135,7 @@ fn hover_background(
         hover,
         highlighted: None,
         revealed: None,
+        quiet: None,
         instant: false,
         #[cfg(test)]
         observed: None,
@@ -1149,6 +1150,8 @@ pub struct HoverBackground {
     hover: gpui::Hsla,
     highlighted: Option<bool>,
     revealed: Option<bool>,
+    /// Opacity at rest; the pointer eases it to full on the hover tween.
+    quiet: Option<f32>,
     instant: bool,
     #[cfg(test)]
     observed: Option<std::rc::Rc<RefCell<gpui::Fill>>>,
@@ -1175,6 +1178,15 @@ impl HoverBackground {
     /// Native focus styles can still reveal a keyboard target immediately.
     pub fn revealed(mut self, visible: bool) -> Self {
         self.revealed = Some(visible);
+        self
+    }
+
+    /// Rest at `opacity` and ease to full under the pointer with the
+    /// background, for a control that should recede until it is wanted.
+    /// Pair it with `.focus_visible(|style| style.opacity(1.))` so the
+    /// keyboard finds it at full strength too.
+    pub fn quiet(mut self, opacity: Option<f32>) -> Self {
+        self.quiet = opacity;
         self
     }
 
@@ -1289,6 +1301,9 @@ impl Element for HoverBackground {
             },
         );
         self.element.style().background = Some(mix(self.rest, self.hover, amount).into());
+        if let Some(rest) = self.quiet {
+            self.element.style().opacity = Some(rest + (1. - rest) * amount);
+        }
         let reveal_animating = if let Some(visible) = self.revealed {
             let target = if visible { 1. } else { 0. };
             let (opacity, animating) = window.with_element_state(
@@ -1723,6 +1738,72 @@ mod hover_tests {
         cx.run_until_parked();
         assert_eq!(observed.get(), 1., "keyboard focus reveals immediately");
         assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
+        set_test_now(None);
+    }
+
+    /// A quiet control rests dim, eases to full under the pointer and back
+    /// on the hover tween, and the keyboard finds it at full strength.
+    #[gpui::test]
+    fn quiet_rests_dim_and_comes_up_under_the_pointer_and_focus(cx: &mut gpui::TestAppContext) {
+        use gpui::{Modifiers, div, prelude::*, px};
+        use std::{cell::Cell, rc::Rc};
+        struct Host {
+            now: Instant,
+            focus: gpui::FocusHandle,
+            observed: Rc<Cell<f32>>,
+        }
+        impl gpui::Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                let mut button = super::super::widgets::secondary_button("quiet-test")
+                    .debug_selector(|| "quiet-test".into())
+                    .track_focus(&self.focus)
+                    .focus_visible(|style| style.opacity(1.))
+                    .quiet(Some(0.5))
+                    .child("Steps");
+                button.observed_opacity = Some(self.observed.clone());
+                set_test_now(Some(self.now));
+                div().size_full().p(px(20.)).child(button)
+            }
+        }
+        let observed = Rc::new(Cell::new(0.));
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let (host, cx) = cx.add_window_view(|_, cx| Host {
+            now: Instant::now(),
+            focus: cx.focus_handle(),
+            observed: observed.clone(),
+        });
+        cx.run_until_parked();
+        assert_eq!(observed.get(), 0.5, "rests dim, with no fade on mount");
+        let frame_after = |duration, cx: &mut gpui::VisualTestContext| {
+            host.update(cx, |host, cx| {
+                host.now += duration;
+                cx.notify();
+            });
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+            });
+            cx.run_until_parked();
+        };
+        let bounds = cx.debug_bounds("quiet-test").unwrap();
+        cx.simulate_mouse_move(bounds.center(), None, Modifiers::default());
+        assert!(observed.get() < 1., "the pointer eases it up, not a snap");
+        frame_after(HOVER.settle / 4, cx);
+        assert!(observed.get() > 0.5 && observed.get() < 1.);
+        frame_after(HOVER.settle, cx);
+        assert_eq!(observed.get(), 1.);
+        cx.simulate_mouse_move(
+            bounds.bottom_right() + gpui::point(px(40.), px(40.)),
+            None,
+            Modifiers::default(),
+        );
+        frame_after(HOVER.settle * 2, cx);
+        assert_eq!(observed.get(), 0.5, "eases back when the pointer leaves");
+
+        let focus = host.update(cx, |host, _| host.focus.clone());
+        cx.simulate_keystrokes("tab");
+        cx.update(|window, cx| focus.focus(window, cx));
+        cx.run_until_parked();
+        assert_eq!(observed.get(), 1., "keyboard focus shows it at full");
         set_test_now(None);
     }
 
