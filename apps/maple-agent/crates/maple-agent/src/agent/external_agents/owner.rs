@@ -696,6 +696,17 @@ impl AgentInfo {
             "External agent {} could not reach its task: {error}",
             self.agent_id
         );
+        self.leave_for_next_prompt(context, custom_type, for_model);
+    }
+
+    /// Leave a message the task could not take now for its next prompt, and
+    /// tell the user to send one.
+    pub(super) fn leave_for_next_prompt(
+        &self,
+        context: &ExtensionContext,
+        custom_type: &'static str,
+        for_model: String,
+    ) {
         context.send_message(
             CustomMessageDraft {
                 custom_type: custom_type.to_string(),
@@ -730,17 +741,6 @@ async fn report_turn_end(
     let Some(runtime) = info.host.runtime.upgrade() else {
         return;
     };
-    let result_text = render_activity(&activity, &completion_guidance(&activity));
-    let for_model = background_result_message(
-        "A background agent has finished. Its result is included below; continue the task using this result without fetching it again.",
-        &format!("external agent {} ({})", info.agent_id, info.provider),
-        outcome.status(),
-        &result_text,
-        &format!(
-            "Use {AGENT_STATUS_TOOL}(provider: \"{}\", agent_id: \"{}\") only if you need to inspect its current state again.",
-            info.provider, info.agent_id
-        ),
-    );
     // The task's session takes the notices; a task closed meanwhile is
     // opened again, one deleted is gone with its agents.
     let session = match runtime.side_question_session(&info.session_id).await {
@@ -753,8 +753,34 @@ async fn report_turn_end(
             return;
         }
     };
-    // The notices first, so a run the result starts follows them.
     let context = session.extension_context();
+    let for_model = leave_turn_end(&info, &context, activity, row_id, outcome);
+    info.deliver(&runtime, &context, BACKGROUND_RESULT_MESSAGE, for_model)
+        .await;
+}
+
+/// Leave a background turn's end in its task: the entry the transcript
+/// projects onto the turn's row, and the notice. Returns the result the
+/// model is to be handed, which follows them.
+pub(super) fn leave_turn_end(
+    info: &AgentInfo,
+    context: &ExtensionContext,
+    activity: ExternalAgentActivity,
+    row_id: String,
+    outcome: TurnOutcome,
+) -> String {
+    let result_text = render_activity(&activity, &completion_guidance(&activity));
+    let for_model = background_result_message(
+        "A background agent has finished. Its result is included below; continue the task using this result without fetching it again.",
+        &format!("external agent {} ({})", info.agent_id, info.provider),
+        outcome.status(),
+        &result_text,
+        &format!(
+            "Use {AGENT_STATUS_TOOL}(provider: \"{}\", agent_id: \"{}\") only if you need to inspect its current state again.",
+            info.provider, info.agent_id
+        ),
+    );
+    // The notices first, so a run the result starts follows them.
     context.append_entry(
         TURN_END_ENTRY,
         Some(json!({
@@ -775,7 +801,7 @@ async fn report_turn_end(
     }));
     info.emit_item(row);
     info.notice(
-        &context,
+        context,
         "end",
         &format!(
             "External agent {} ({}) {}.",
@@ -789,8 +815,7 @@ async fn report_turn_end(
             detail: Some(info.entry.name.clone()),
         },
     );
-    info.deliver(&runtime, &context, BACKGROUND_RESULT_MESSAGE, for_model)
-        .await;
+    for_model
 }
 
 /// A background agent asked a question: hand it to the model that called
