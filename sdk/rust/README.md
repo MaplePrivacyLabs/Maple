@@ -455,6 +455,13 @@ above for an explicitly configured endpoint and project; keep token material
 out of logs. This example is not an application launch profile or a smoke test
 for an endpoint selected through environment variables.
 
+## Release evidence
+
+Release evidence is report-only. The SDK ships separate Development and Production
+approval keys and each environment’s published bundle. Embedded lookup and verified
+caches stay scoped to the locally selected environment; neither key falls back to
+the other. Measurements absent from the embedded set use the fixed bundle host.
+
 ## Security Considerations
 
 1. **Always verify attestation** in production environments
