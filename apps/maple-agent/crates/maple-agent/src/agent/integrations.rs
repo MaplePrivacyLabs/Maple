@@ -48,6 +48,9 @@ pub(in crate::agent) const CUA_DESCRIPTION: &str = "Let Maple see your screen an
 /// in. Sign-in is reported but does not gate enabling: the CLI itself says
 /// what to do when it is missing.
 fn agent_detail(entry: &CatalogEntry, detection: &CliDetection) -> Option<String> {
+    if entry.transport == catalog::Transport::Native {
+        return None;
+    }
     let detail = match (&detection.executable, &detection.problem) {
         (None, _) => entry.text.not_installed.as_str(),
         (Some(_), Some(problem)) => return Some(problem.clone()),
@@ -70,6 +73,9 @@ fn agent_card(
         name: entry.name.clone(),
         description: entry.description.clone(),
         availability: match (&detection.executable, &detection.problem) {
+            _ if entry.transport == catalog::Transport::Native => {
+                AgentIntegrationAvailability::Available
+            }
             (None, _) => AgentIntegrationAvailability::NotDetected,
             (Some(_), Some(_)) => AgentIntegrationAvailability::SetupRequired,
             (Some(_), None) => AgentIntegrationAvailability::Available,

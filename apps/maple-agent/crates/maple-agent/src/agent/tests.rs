@@ -33,7 +33,7 @@ pub(crate) struct ScriptedClassifier {
 }
 
 impl ScriptedClassifier {
-    fn set_hazard(&self, hazard: Option<&'static str>) {
+    pub(super) fn set_hazard(&self, hazard: Option<&'static str>) {
         *self.hazard.lock().unwrap() = hazard;
     }
 
@@ -1758,7 +1758,7 @@ async fn pasted_foreign_file_listing_does_not_poison_later_requests() {
 }
 
 /// The pending permission card of `task`, with what it says.
-async fn permission_card(
+pub(super) async fn permission_card(
     harness: &Harness,
     task: &str,
     seen: usize,
@@ -3268,7 +3268,14 @@ async fn integrations_list_and_refuse_what_cannot_be_enabled() {
     let ids: Vec<&str> = cards.iter().map(|card| card.id.as_str()).collect();
     assert_eq!(
         ids,
-        ["cua-driver", "codex", "claude", "grok", "antigravity"]
+        [
+            "cua-driver",
+            "codex",
+            "claude",
+            "grok",
+            "antigravity",
+            "maple"
+        ]
     );
     // Built-in CUA reads as this device has it: not available without the
     // SDK, and needing setup until every permission is granted.

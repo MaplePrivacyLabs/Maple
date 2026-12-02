@@ -65,11 +65,11 @@ pub(super) struct AgentInfo {
     /// The first line of its first prompt.
     pub(super) task: String,
     pub(super) cwd: PathBuf,
-    started: Instant,
+    pub(super) started: Instant,
     /// Ends the agent. Derived from the runtime's lifetime, so logout and
     /// runtime stop end it too.
     pub(super) cancel: CancellationToken,
-    host: ExternalAgentHost,
+    pub(super) host: ExternalAgentHost,
 }
 
 /// The tasks whose agents are working: starting a turn, in one, or
@@ -82,7 +82,7 @@ pub(super) struct Admission {
 
 impl Admission {
     /// Count one agent of the task as working until the guard goes.
-    fn enter(self: &Arc<Self>, session_id: &str) -> Working {
+    pub(super) fn enter(self: &Arc<Self>, session_id: &str) -> Working {
         *lock(&self.working)
             .entry(session_id.to_string())
             .or_default() += 1;
@@ -112,7 +112,7 @@ impl Admission {
 }
 
 /// One agent counted as working.
-struct Working {
+pub(super) struct Working {
     admission: Arc<Admission>,
     session_id: String,
 }
@@ -580,7 +580,7 @@ impl ExternalAgent {
 }
 
 impl AgentInfo {
-    fn emit_subagent_started(&self, background: bool) {
+    pub(super) fn emit_subagent_started(&self, background: bool) {
         self.emit_run_event(AgentRunEvent::SubagentStarted {
             id: subagent_row_id(&self.agent_id),
             task: self.task.clone(),
@@ -592,14 +592,14 @@ impl AgentInfo {
         });
     }
 
-    fn emit_subagent_activity(&self, tool: String) {
+    pub(super) fn emit_subagent_activity(&self, tool: String) {
         self.emit_run_event(AgentRunEvent::SubagentActivity {
             id: subagent_row_id(&self.agent_id),
             tool,
         });
     }
 
-    fn emit_subagent_finished(&self) {
+    pub(super) fn emit_subagent_finished(&self) {
         self.emit_run_event(AgentRunEvent::SubagentFinished {
             id: subagent_row_id(&self.agent_id),
         });
@@ -616,7 +616,7 @@ impl AgentInfo {
         );
     }
 
-    fn emit_item(&self, mut item: AgentTimelineItem) {
+    pub(super) fn emit_item(&self, mut item: AgentTimelineItem) {
         if item.revision == 0 {
             item.revision = super::super::runs::next_timeline_revision();
         }
@@ -631,7 +631,7 @@ impl AgentInfo {
         );
     }
 
-    fn decorate_live_item(&self, item: &mut AgentTimelineItem) {
+    pub(super) fn decorate_live_item(&self, item: &mut AgentTimelineItem) {
         if item.live.is_none() {
             return;
         }
@@ -1607,9 +1607,13 @@ async fn launch(
             old.child.kill_and_wait().await;
         }
         let entry = info.entry;
-        let executable =
-            super::super::integrations::find_executable(&entry.executable, login_path.as_deref())
-                .ok_or_else(|| entry.text.launch_missing.clone())?;
+        let executable = entry
+            .executable
+            .as_deref()
+            .and_then(|name| {
+                super::super::integrations::find_executable(name, login_path.as_deref())
+            })
+            .ok_or_else(|| entry.text.launch_missing.clone())?;
         let launch = entry.launch(
             thread_id.as_deref(),
             model.as_deref(),

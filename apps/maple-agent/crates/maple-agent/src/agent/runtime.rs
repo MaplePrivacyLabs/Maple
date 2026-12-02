@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use pi_agent_core::QueueMode;
 use pi_ai::{Model, ThinkingLevel};
 use pi_coding_agent::resources::Resources;
-use pi_coding_agent::session::EntryKind;
+use pi_coding_agent::session::{EntryKind, SessionManager};
 use pi_coding_agent::settings::{RetrySettings, Settings};
 use pi_coding_agent::{AgentSession, AgentSessionOptions, ModelRegistry};
 use tokio_util::sync::CancellationToken;
@@ -37,7 +37,7 @@ use super::store::{TaskKind, TaskRow, TaskStore};
 use super::surface::{AgentSurfaceAccess, SurfaceTask, with_surface_servers};
 use super::switch_compaction::{OfferedModel, switch_compaction_extension};
 use super::timeline::{MAPLE_NOTICE_ENTRY, notice_item};
-use super::tool_settings::{ToolSwitch, tool_switches};
+use super::tool_settings::{ToolSwitch, ToolSwitches, tool_switches};
 use super::{
     AgentRuntimeStatus, AgentServiceEvent, AgentTimelineItem, AgentTimelineLabel,
     MapleAgentHostResources, emit_agent_event, login_path, tools,
@@ -821,49 +821,6 @@ impl AgentRuntime {
             Some(id) => self.pi_model(id, None, None).await,
             None => model.clone(),
         };
-        // Registered first, so a resumed session finds the model it names.
-        self.models.register_models([initial.clone()]);
-        // A model that cannot see images gets them described.
-        let describe = !initial.supports_images();
-        let attachments = Arc::new(super::attachments::AgentAttachmentStore::new(
-            Arc::clone(self.store.store()),
-            self.store.account(),
-        ));
-        let task_models = self.attachment_models(&row.id);
-        let mut options =
-            AgentSessionOptions::new(&row.project_root, APP_NAME, manager, task_models);
-        options.model = Some(initial);
-        options.settings = self.settings();
-        options.resources = resources.unwrap_or_default();
-
-        let output_dir = crate::store::spill::SpillRoot::new(self.store.store().paths())
-            .and_then(|spills| spills.output_dir(&row.id))
-            .map_err(|error| error.to_string())?;
-        // Read under the sessions' lock, under which a changed switch reaches
-        // the loaded sessions, so a session built during a change has it.
-        let switches = tool_switches(&self.host.paths, &self.user_id);
-        let python_on = switches.enabled(ToolSwitch::Python);
-        let mut tools = tools::task_tools(tools::TaskToolsFor {
-            session_id: row.id.clone(),
-            kind: TaskKind::Desktop,
-            login_path: search_path.clone(),
-            questions: self.questions.clone(),
-            web: self.api.clone(),
-            read_image: tools::ReadImageFor {
-                session_id: row.id.clone(),
-                cwd: PathBuf::from(&row.project_root),
-                attachments,
-                models: self.models.clone(),
-                describe,
-            },
-            switches,
-        });
-        let shell = tools.shell;
-        tools.options.output_dir = Some(output_dir.clone());
-        options.tool_options = tools.options;
-        options.builtin_tools = Some(tools.builtin);
-        options.tools = tools.maple;
-        options.extensions.push(tools.extension);
         let agents = TaskProviders::default();
         // One gate judges the task's own calls and what its agents ask to do.
         let permissions = TaskPermissions::new(row.permission_mode());
@@ -873,6 +830,29 @@ impl AgentRuntime {
             models: self.models.clone(),
             questions: self.questions.clone(),
         };
+        // Register before building the task's model registry, so Pi can
+        // resolve the saved model of a resumed task.
+        self.models.register_models([initial.clone()]);
+        let mut options = AgentSessionOptions::new(
+            &row.project_root,
+            APP_NAME,
+            manager,
+            self.attachment_models(&row.id),
+        );
+        options.model = Some(initial);
+        options.resources = resources.unwrap_or_default();
+        // Read under the sessions' lock, under which a changed switch reaches
+        // the loaded sessions, so a session built during a change has it.
+        let switches = tool_switches(&self.host.paths, &self.user_id);
+        let python_on = switches.enabled(ToolSwitch::Python);
+        let shell = self.configure_core_session(
+            &mut options,
+            &gate,
+            search_path.clone(),
+            switches,
+            Some(self.questions.clone()),
+        )?;
+        let output_dir = options.tool_options.output_dir.clone();
         options
             .tools
             .extend(external_agent_tools(ExternalAgentToolsFor {
@@ -896,18 +876,14 @@ impl AgentRuntime {
                 .push(tools::python_tool(Arc::clone(&python), python_on));
             options.extensions.push(tools::python_extension(python));
         }
-        let mcp = TaskMcp::new_with_output_dir(
-            Path::new(&row.project_root),
-            search_path,
-            Some(output_dir),
-        );
+        let mcp =
+            TaskMcp::new_with_output_dir(Path::new(&row.project_root), search_path, output_dir);
         mcp.set_oauth_context(super::mcp::oauth::OAuthAccountContext::new(
             self.store.clone(),
         ));
         options.extensions.push(mcp.extension());
         let task_cua = TaskCua::new(&self.account_scope, &row.id, self.models.clone());
         options.extensions.push(task_cua.extension());
-        options.extensions.push(permission_extension(gate));
         // After a switch to a smaller window, the previous model summarizes.
         options
             .extensions
@@ -948,6 +924,104 @@ impl AgentRuntime {
         self.external_agents.reconcile(&session, &row.id).await;
         self.evict_idle_tasks(&row.id).await;
         Ok((session, switched))
+    }
+
+    fn configure_core_session(
+        &self,
+        options: &mut AgentSessionOptions,
+        gate: &PermissionGate,
+        search_path: Option<String>,
+        switches: ToolSwitches,
+        questions: Option<QuestionBroker>,
+    ) -> Result<&'static str, String> {
+        let model = options.model.as_ref().expect("the runtime selects a model");
+        options.settings = self.settings();
+        let mut tools = tools::task_tools(tools::TaskToolsFor {
+            session_id: gate.session_id.clone(),
+            kind: TaskKind::Desktop,
+            login_path: search_path,
+            questions,
+            web: self.api.clone(),
+            read_image: tools::ReadImageFor {
+                session_id: gate.session_id.clone(),
+                cwd: options.cwd.clone(),
+                attachments: Arc::new(super::attachments::AgentAttachmentStore::new(
+                    Arc::clone(self.store.store()),
+                    self.store.account(),
+                )),
+                models: self.models.clone(),
+                describe: !model.supports_images(),
+            },
+            switches,
+        });
+        tools.options.output_dir = Some(
+            crate::store::spill::SpillRoot::new(self.store.store().paths())
+                .and_then(|spills| spills.output_dir(&gate.session_id))
+                .map_err(|error| error.to_string())?,
+        );
+        options.tool_options = tools.options;
+        options.builtin_tools = Some(tools.builtin);
+        options.tools = tools.maple;
+        options.extensions.push(tools.extension);
+        options.extensions.push(permission_extension(gate.clone()));
+        Ok(tools.shell)
+    }
+
+    pub(super) async fn subagent_model(&self, id: &str) -> Result<(Model, ThinkingLevel), String> {
+        let catalog = self.api.model_catalog().await.map_err(|_| {
+            "Maple's model catalog is unavailable. Omit model to use your current model."
+                .to_string()
+        })?;
+        let entry = catalog_entry(&catalog, id).ok_or_else(|| {
+            let available = catalog
+                .data
+                .iter()
+                .map(|model| model.id.as_str())
+                .chain(catalog.aliases.iter().map(|alias| alias.id.as_str()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("Unknown Maple model '{id}'. Available Maple models: {available}")
+        })?;
+        let model = maple_model(id, Some(&entry), context_limit_override());
+        let level = recommended_thinking_level(&model, Some(&entry));
+        Ok((model, level))
+    }
+
+    pub(super) async fn subagent_session(
+        &self,
+        call: &super::external_agents::ExternalAgentCall,
+        cwd: &Path,
+        model: Model,
+        level: ThinkingLevel,
+    ) -> Result<AgentSession, String> {
+        let cwd_string = path_string(cwd);
+        let mut options = AgentSessionOptions::new(
+            cwd,
+            APP_NAME,
+            SessionManager::in_memory(cwd_string),
+            self.attachment_models(&call.session_id),
+        );
+        options.models.register_models([model.clone()]);
+        options.model = Some(model);
+        options.resources = self
+            .resources(&path_string(&call.working_dir))
+            .await
+            .unwrap_or_default();
+        self.configure_core_session(
+            &mut options,
+            &call.permissions,
+            call.login_path.clone(),
+            tool_switches(&self.host.paths, &self.user_id),
+            None,
+        )?;
+        options.settings.append_system_prompt.get_or_insert_with(String::new).push_str(
+            "\n\nYou are a subagent working for another agent. Work from its briefing and finish with a concise report, including any questions or blockers for the calling agent.",
+        );
+        let session = AgentSession::new(options)
+            .await
+            .map_err(|error| format!("Failed to start the Maple subagent: {error}"))?;
+        session.set_thinking_level(level).await;
+        Ok(session)
     }
 
     /// Bring a switch of Settings → Tools to every loaded task that

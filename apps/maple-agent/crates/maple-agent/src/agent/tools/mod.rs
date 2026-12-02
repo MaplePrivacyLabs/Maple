@@ -66,7 +66,7 @@ pub(crate) struct TaskToolsFor {
     /// The login shell's PATH, when it could be read.
     pub(crate) login_path: Option<String>,
     /// Takes the questions the user answers.
-    pub(crate) questions: QuestionBroker,
+    pub(crate) questions: Option<QuestionBroker>,
     /// Maple's web provider.
     pub(crate) web: Arc<dyn MapleWebTransport>,
     pub(crate) read_image: ReadImageFor,

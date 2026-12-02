@@ -237,19 +237,19 @@ fn declarations() -> [(Action, Tool, String); 6] {
             Tool::new(
                 AGENT_START_TOOL,
                 format!(
-                    "Hand a self-contained piece of work to an external coding agent (an installed harness such as {names}) that runs in the project with its own context and its own account. \
+                    "Hand a self-contained piece of work to a coding agent with its own context. Installed harnesses such as {names} use their own accounts. \
 The new agent knows nothing about this conversation: write a complete briefing with the task, relevant files, current state, what was tried, decisions made, acceptance criteria, and constraints. \
 Some agents run under their own sandbox and approval settings, and Maple accepts their approval requests; others follow this task's permission mode, so the user or Maple may refuse what they ask, and the result lists what was not allowed. {LIST_AGENT_PROVIDERS_TOOL} says which. \
-Blocking by default: the call returns the agent's result. With background=true the call returns at once and Maple tells you when the agent finishes; do not poll. \
+Blocking by default: the call returns the agent's result. For providers that support background=true, Maple tells you when the agent finishes; do not poll. \
 When the agent asks a question, the call returns with status waiting and the question; answer it with {AGENT_SEND_TOOL}, deciding yourself when you can and asking the user only when the answer is theirs to give. \
-Call {LIST_AGENT_PROVIDERS_TOOL} first when unsure what is installed, and call {LIST_AGENT_MODELS_TOOL}(provider) before passing a specific `model` or `effort` instead of guessing model IDs."
+Call {LIST_AGENT_PROVIDERS_TOOL} to see which providers this task may use and what they support, and call {LIST_AGENT_MODELS_TOOL}(provider) before passing a specific `model` or `effort` instead of guessing model IDs."
                 ),
                 json!({
                     "type": "object",
                     "properties": {
                         "provider": {
                             "type": "string",
-                            "description": format!("Which external agent to use, from {LIST_AGENT_PROVIDERS_TOOL} (for example {ids})")
+                            "description": format!("Which agent to use, from {LIST_AGENT_PROVIDERS_TOOL} (for example {ids})")
                         },
                         "prompt": {
                             "type": "string",
@@ -334,7 +334,7 @@ When the agent asked a question, this answers it: the prompt answers a single qu
             Action::ListProviders,
             Tool::new(
                 LIST_AGENT_PROVIDERS_TOOL,
-                "List the external coding agents installed on this computer that a task may delegate to, with their version and sign-in state.",
+                "List the coding agents this task may delegate to, with version and sign-in state for CLI providers.",
                 json!({
                     "type": "object",
                     "properties": {}
