@@ -26,6 +26,7 @@ mod acp_fixture;
 mod acp_live;
 mod claude_fixture;
 mod end_to_end;
+mod native;
 mod restart;
 
 const FIXTURE_MARKER: &str = "MAPLE_FAKE_AGENT";

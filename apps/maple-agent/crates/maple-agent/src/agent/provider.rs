@@ -425,6 +425,14 @@ impl StreamFn for AttachmentStreamFn {
         mut context: Context,
         options: StreamOptions,
     ) -> AssistantMessageStream {
+        // Pi can finish a cancelled tool batch by asking for one more
+        // reply. Settle that request before it reaches the transport.
+        if options.cancel.is_cancelled() {
+            let (sender, stream) = AssistantMessageStream::channel();
+            pi_ai::AssistantMessageBuilder::new(sender, model)
+                .fail(pi_ai::StopReason::Aborted, "Request cancelled");
+            return stream;
+        }
         bound_tool_result_images(&mut context.messages);
         let has_attachments = context.messages.iter().any(|message| {
             let content = match message {
@@ -451,6 +459,7 @@ impl StreamFn for AttachmentStreamFn {
                 Ok::<_, String>(context)
             });
             let prepared = tokio::select! {
+                biased;
                 _ = options.cancel.cancelled() => {
                     pi_ai::AssistantMessageBuilder::new(sender, &model).fail(pi_ai::StopReason::Aborted, "Request cancelled");
                     return;

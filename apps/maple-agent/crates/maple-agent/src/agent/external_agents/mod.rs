@@ -1,4 +1,4 @@
-//! External coding agents a task can hand work to.
+//! Coding agents a task can hand work to.
 //!
 //! A task delegates through `agent_start`, `agent_send`, `agent_status`,
 //! `agent_cancel`, and `list_agent_providers`. Each external agent is a
@@ -8,12 +8,13 @@
 //! approval requests go through the task's permission gate when Maple sets
 //! its mode and are accepted otherwise, its questions go to the model that
 //! called it, and its progress streams into the transcript row of the tool
-//! call that started the turn.
+//! call that started the turn. Maple subagents run a foreground turn in a
+//! fresh in-process session using the same rows and result shape.
 //!
 //! Which agents exist, and how each is found, started and spoken to, is
 //! data in [`catalog`]. Codex uses its app-server; Claude Code its
 //! stream-json protocol, as Goose's Claude Code provider speaks it; the
-//! rest speak the Agent Client Protocol, as Paseo drives them. Each
+//! remaining CLI agents speak the Agent Client Protocol, as Paseo drives them. Each
 //! transport turns its wire into [`driver`]'s terms, which is all the
 //! activity, permission, and lifecycle host speaks. A background turn's result reaches the task as a message the user
 //! does not see, behind its run or in a run of its own, and stays on the
@@ -26,6 +27,7 @@ mod claude;
 mod codex;
 mod driver;
 mod machine;
+mod native;
 mod owner;
 mod records;
 mod skills;
@@ -70,7 +72,7 @@ use super::{
     AgentEventDispatcher, AgentQuestion, AgentRuntimeHandle, AgentServiceEvent, AgentSubagent,
     AgentTimelineItem, AgentTimelineLabel, emit_agent_event,
 };
-use catalog::CatalogEntry;
+use catalog::{CatalogEntry, Transport};
 use driver::{FileChangeEntry, TodoEntry};
 use owner::{Admission, ExternalAgent};
 
@@ -335,6 +337,7 @@ pub(crate) struct AgentRefParams {
 #[derive(Default)]
 struct SessionAgents {
     agents: HashMap<String, Arc<ExternalAgent>>,
+    native: HashMap<String, Arc<native::NativeAgent>>,
 }
 
 /// The external agents of every task of the running runtime.
@@ -482,7 +485,14 @@ impl ExternalAgentRegistry {
             .lock()
             .await
             .get(session_id)
-            .map(|session| session.agents.keys().cloned().collect())
+            .map(|session| {
+                session
+                    .agents
+                    .keys()
+                    .chain(session.native.keys())
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default();
         let stopped: Vec<records::AgentRecord> = session
             .with_session(records::latest)
@@ -622,6 +632,14 @@ impl ExternalAgentRegistry {
             .iter()
             .filter(|entry| providers.contains(&entry.id))
         {
+            if entry.transport == Transport::Native {
+                let _ = writeln!(
+                    out,
+                    "- {}: {} is installed. {} Pass a Maple catalog model or omit `model` to use your current model. Use `effort` to choose a supported thinking level.",
+                    entry.id, entry.name, entry.summary
+                );
+                continue;
+            }
             let detection = super::integrations::detect(entry, call.login_path.as_deref()).await;
             let detail = match (&detection.executable, detection.problem) {
                 (None, _) => entry.text.launch_missing.clone(),
@@ -665,6 +683,9 @@ impl ExternalAgentRegistry {
             return Err("prompt must not be empty".to_string());
         }
         let cwd = Self::resolve_cwd(&call, params.cwd.as_deref())?;
+        if entry.transport == Transport::Native {
+            return self.start_native(call, params, entry, prompt, cwd).await;
+        }
         // Numbers continue past the agents the task already has, which an
         // earlier run of Maple may have started.
         if let Some(highest) = self.highest_recorded(&call.session_id).await {
@@ -674,7 +695,7 @@ impl ExternalAgentRegistry {
         let agent = {
             let mut sessions = self.sessions.lock().await;
             let session = sessions.entry(call.session_id.clone()).or_default();
-            if session.agents.len() >= MAX_AGENTS_PER_SESSION {
+            if session.agents.len() + session.native.len() >= MAX_AGENTS_PER_SESSION {
                 return Err(format!(
                     "This task already has {MAX_AGENTS_PER_SESSION} external agents. Reuse one with {AGENT_SEND_TOOL} or wait for one to finish."
                 ));
@@ -724,7 +745,7 @@ impl ExternalAgentRegistry {
         call: ExternalAgentCall,
         params: AgentSendParams,
     ) -> Result<AgentToolResult, String> {
-        Self::require_provider(&params.provider)?;
+        require_cli_turns(&params.provider)?;
         let prompt = params.prompt.trim().to_string();
         if prompt.is_empty() && params.answers.is_empty() {
             return Err("prompt must not be empty".to_string());
@@ -762,6 +783,7 @@ impl ExternalAgentRegistry {
         call: &ExternalAgentCall,
         params: AgentRefParams,
     ) -> Result<AgentToolResult, String> {
+        require_cli_turns(&params.provider)?;
         let agent = self
             .agent_of(call, &params.provider, &params.agent_id)
             .await?;
@@ -779,19 +801,31 @@ impl ExternalAgentRegistry {
         call: &ExternalAgentCall,
         params: AgentRefParams,
     ) -> Result<AgentToolResult, String> {
+        require_cli_turns(&params.provider)?;
         self.agent_of(call, &params.provider, &params.agent_id)
             .await?;
         let activity = self.cancel(&call.session_id, &params.agent_id).await?;
         Ok(activity_result(&activity, &completion_guidance(&activity)))
     }
 
-    /// Stop the agent's current turn and its process. The agent stays
-    /// resumable: the next send starts a fresh process on the same thread.
+    /// Stop the agent's current turn. A CLI agent keeps its thread.
     pub(crate) async fn cancel(
         &self,
         session_id: &str,
         agent_id: &str,
     ) -> Result<ExternalAgentActivity, String> {
+        let native = self
+            .sessions
+            .lock()
+            .await
+            .get(session_id)
+            .and_then(|session| session.native.get(agent_id.trim()))
+            .cloned();
+        if let Some(native) = native {
+            native.info.cancel.cancel();
+            native.done.cancelled().await;
+            return Ok(native.activity());
+        }
         let Some(agent) = self.agent(session_id, agent_id).await else {
             return Err(unknown_agent(agent_id));
         };
@@ -802,82 +836,110 @@ impl ExternalAgentRegistry {
     /// The agents of a task that are still working, for a caller that
     /// opens the task after the run that started them ended.
     pub(crate) async fn snapshot(&self, session_id: &str) -> Vec<AgentSubagent> {
-        let agents = match self.sessions.lock().await.get(session_id) {
-            Some(session) => session.agents.values().cloned().collect::<Vec<_>>(),
-            None => return Vec::new(),
-        };
+        let (agents, native) = self.live_agents(session_id).await;
         let mut rows = agents
             .iter()
             .filter_map(|agent| agent.subagent_row())
+            .chain(native.iter().filter_map(|agent| agent.subagent_row()))
             .collect::<Vec<_>>();
         rows.sort_by_key(|row| std::cmp::Reverse(row.elapsed_ms));
         rows
     }
 
-    /// The transcript rows of the task's turns in progress, as they stand,
-    /// for a reload while an agent works: the task's session has them only
-    /// once the turn ends.
+    async fn live_agents(
+        &self,
+        session_id: &str,
+    ) -> (Vec<Arc<ExternalAgent>>, Vec<Arc<native::NativeAgent>>) {
+        let sessions = self.sessions.lock().await;
+        sessions
+            .get(session_id)
+            .map(|session| {
+                (
+                    session.agents.values().cloned().collect(),
+                    session.native.values().cloned().collect(),
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    /// The transcript rows of the task's turns in progress.
     pub(crate) async fn live_rows(&self, session_id: &str) -> Vec<AgentTimelineItem> {
-        let agents = match self.sessions.lock().await.get(session_id) {
-            Some(session) => session.agents.values().cloned().collect::<Vec<_>>(),
-            None => return Vec::new(),
-        };
-        agents.iter().filter_map(|agent| agent.live_row()).collect()
+        let (agents, native) = self.live_agents(session_id).await;
+        agents
+            .iter()
+            .filter_map(|agent| agent.live_row())
+            .chain(native.iter().filter_map(|agent| agent.live_row()))
+            .collect()
     }
 
     pub(crate) async fn live_revision(&self, session_id: &str) -> u64 {
-        let agents = match self.sessions.lock().await.get(session_id) {
-            Some(session) => session.agents.values().cloned().collect::<Vec<_>>(),
-            None => return 0,
-        };
+        let (agents, native) = self.live_agents(session_id).await;
         agents
             .iter()
             .map(|agent| agent.last_row_revision())
+            .chain(native.iter().map(|agent| agent.last_row_revision()))
             .max()
             .unwrap_or(0)
     }
 
     /// End a task's agents, as when the task is deleted.
     pub(crate) async fn shutdown_session(&self, session_id: &str) {
-        let agents = self
+        let session = self
             .sessions
             .lock()
             .await
             .remove(session_id)
-            .map(|session| session.agents.into_values().collect::<Vec<_>>())
             .unwrap_or_default();
-        end_agents(agents, SESSION_SHUTDOWN_TIMEOUT).await;
+        end_agents([session], SESSION_SHUTDOWN_TIMEOUT).await;
     }
 
     /// End every agent, within `graceful_timeout` all told.
     pub(crate) async fn shutdown_all(&self, graceful_timeout: Duration) {
-        let agents = std::mem::take(&mut *self.sessions.lock().await)
-            .into_values()
-            .flat_map(|session| session.agents.into_values())
-            .collect::<Vec<_>>();
-        end_agents(agents, graceful_timeout).await;
+        let sessions = std::mem::take(&mut *self.sessions.lock().await);
+        end_agents(sessions.into_values(), graceful_timeout).await;
     }
 }
 
-/// End `agents`: each stops its turn and its process, within `timeout` all
-/// told. An agent's owner that runs out of time is aborted, which drops its
-/// processes and kills their process groups.
-async fn end_agents(agents: Vec<Arc<ExternalAgent>>, timeout: Duration) {
+async fn end_agents(sessions: impl IntoIterator<Item = SessionAgents>, timeout: Duration) {
+    let mut agents = Vec::new();
+    let mut native = Vec::new();
+    for session in sessions {
+        agents.extend(session.agents.into_values());
+        native.extend(session.native.into_values());
+    }
     for agent in &agents {
         agent.cancel.cancel();
+    }
+    for agent in &native {
+        agent.info.cancel.cancel();
     }
     let mut owners = agents
         .iter()
         .filter_map(|agent| agent.take_owner())
         .collect::<Vec<_>>();
-    let graceful = futures_util::future::join_all(owners.iter_mut());
+    let graceful = async {
+        tokio::join!(
+            futures_util::future::join_all(owners.iter_mut()),
+            futures_util::future::join_all(native.iter().map(|agent| agent.done.cancelled())),
+        );
+    };
     if tokio::time::timeout(timeout, graceful).await.is_err() {
         for owner in &owners {
             owner.abort();
         }
         let _ = futures_util::future::join_all(owners).await;
-        log::warn!("External agents did not shut down in time; their process groups were killed");
+        log::warn!("Delegated agents did not shut down in time");
     }
+}
+
+fn require_cli_turns(provider: &str) -> Result<(), String> {
+    let entry = ExternalAgentRegistry::require_provider(provider)?;
+    if entry.transport == Transport::Native {
+        return Err(format!(
+            "Maple subagents only support foreground {AGENT_START_TOOL} calls. Use Stop on the row to interrupt one."
+        ));
+    }
+    Ok(())
 }
 
 fn unknown_agent(agent_id: &str) -> String {
@@ -909,7 +971,7 @@ impl AgentRuntimeHandle {
         }
     }
 
-    /// Stop what an external agent of a task is doing. It keeps its thread.
+    /// Stop a running agent of the task.
     pub async fn cancel_external_agent(
         &self,
         session_id: &str,
