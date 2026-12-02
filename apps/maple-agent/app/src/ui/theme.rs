@@ -239,8 +239,25 @@ tokens! {
     permission_border: 0x784a38, 0xffbaa2;
 
     /// Panel docked inside the composer (the out-of-usage notice): half a
-    /// step above the composer's well.
+    /// step above the composer's well. In a conversation it also fills the
+    /// frame around the composer.
     bg_composer_tray: 0x222228, 0xf7f7f9;
+    /// The hairline around a conversation's composer frame: quieter than
+    /// `border` on dark, where the tray already sets the frame apart.
+    composer_frame_border: 0x2c2c34, 0xe8e8ed;
+    /// The composer's border while it holds focus: Maple coral, a step
+    /// deeper on white so the line still reads.
+    composer_focus: 0xff9771, 0xf67d57;
+    /// The context bar: its track, and its fill while the window has room.
+    /// Grey until the window nears its limit, when status colors take over.
+    meter_track: 0x3a3a44, 0xe3e3e9;
+    meter_quiet: 0x8b8c99, 0xa1a1aa;
+    /// The words of a context window near full, its percentage and
+    /// Compact: `status_error` on dark; a step deeper on light, where
+    /// `status_error` is 3.7:1 on the tray, under the 4.5:1 small text needs.
+    context_full_ink: 0xe07052, 0xb93f22;
+    /// A firmer hairline for a hovered well, such as the attach drop zone.
+    border_strong: 0x4a4a56, 0xd1d2dc;
 
     user_bubble_border: 0x3a3a44, 0xe8e8ed;
 
@@ -442,6 +459,19 @@ mod contrast_tests {
                     if ratio < 3. {
                         failures.push(format!("{name}: {role} on {surface} is {ratio:.2}:1"));
                     }
+                }
+            }
+            // The context bar's words near the limit are small text on
+            // the tray.
+            for (role, color) in [
+                ("status_warning", palette.status_warning),
+                ("context_full_ink", palette.context_full_ink),
+            ] {
+                let ratio = contrast(color, palette.bg_composer_tray);
+                if ratio < 4.5 {
+                    failures.push(format!(
+                        "{name}: {role} on bg_composer_tray is {ratio:.2}:1"
+                    ));
                 }
             }
             let ratio = contrast(palette.badge_text, palette.badge_fill);

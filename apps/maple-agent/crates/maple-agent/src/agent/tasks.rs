@@ -33,6 +33,9 @@ pub(super) const DEFAULT_AGENT_SESSION_TITLE: &str = "New task";
 pub(super) const ACP_SESSION_FALLBACK_TITLE: &str = "Maple ACP";
 /// Why `/compact` did nothing: the history is all recent enough to keep.
 pub const NOTHING_TO_COMPACT_ERROR: &str = "There is nothing to compact yet";
+/// Why `/compact` did nothing: the task is compacting at a request already,
+/// such as another window's.
+pub const ALREADY_COMPACTING_ERROR: &str = "This Agent task is already compacting";
 const HISTORY_PREPARATION_BUDGET: Duration = Duration::from_secs(5);
 /// What a controller on an older build hears when it switches web access
 /// for one task: it is one switch for all tasks now.
@@ -922,6 +925,10 @@ impl AgentRuntimeHandle {
         if runtime.runs.is_running(&session_id) {
             return Err("This Agent task is already running".to_string());
         }
+        // A second request would abort the first's summary.
+        let Some(_compaction) = runtime.runs.begin_compaction(&session_id) else {
+            return Err(ALREADY_COMPACTING_ERROR.to_string());
+        };
         let row = runtime
             .store
             .get(&session_id)?
