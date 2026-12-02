@@ -56,7 +56,7 @@ async fn live_acp_agents() {
     };
     for provider in providers.split(',').map(str::trim) {
         let harness = Harness::new("live");
-        harness.gate.mode.set(AgentPermissionMode::ReadOnly);
+        harness.gate.mode.set(AgentPermissionMode::ReadOnly, 0);
         let cards = answer_cards(
             &harness,
             r#"{"answers":{"permission":{"answers":["Allow once"]}}}"#,
@@ -105,7 +105,7 @@ async fn live_acp_agents() {
         assert!(!asked.is_empty());
 
         // Full access: Grok starts again with its own, on the same session.
-        harness.gate.mode.set(AgentPermissionMode::FullAccess);
+        harness.gate.mode.set(AgentPermissionMode::FullAccess, 0);
         let shown = cards.lock().unwrap().len();
 
         // A question: the call returns waiting, or the agent asks in words.
@@ -170,7 +170,7 @@ async fn live_acp_agents() {
             .await;
         println!("--- stopped\n{}", result_text(&stopped));
         assert!(result_text(&stopped).starts_with("Status: cancelled"));
-        harness.gate.mode.set(AgentPermissionMode::Auto);
+        harness.gate.mode.set(AgentPermissionMode::Auto, 0);
         let resumed = harness
             .registry
             .send(
@@ -212,7 +212,7 @@ fn live_harness(
     answer: &'static str,
 ) -> (Harness, Arc<StdMutex<Vec<AgentQuestion>>>) {
     let harness = Harness::new("live");
-    harness.gate.mode.set(mode);
+    harness.gate.mode.set(mode, 0);
     let cards = answer_cards(&harness, answer);
     std::process::Command::new("git")
         .args(["init", "-q"])

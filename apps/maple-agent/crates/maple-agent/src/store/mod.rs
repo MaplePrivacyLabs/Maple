@@ -64,6 +64,7 @@ pub use attachments::{
 };
 pub use error::{DamageReason, RefusalReason, StoreError, StoreResult};
 pub use gc::{CollectionProgress, CollectionStage, DeletedTask};
+pub(crate) use paging::MAX_PERMISSION_MODE_REVISION;
 pub use paging::{
     AttachmentRangeReply, HistoryAnchorRequest, HistoryPage, HistoryPageRequest,
     NavigationGetTasksReply, NavigationGroupPage, NavigationGroupQuery, NavigationProjectGroup,
@@ -599,10 +600,12 @@ impl Store {
         if let Some(change) = change {
             let _ = self.changes.send(change);
         }
+        // The write has committed: telling the checkpointer is best effort,
+        // and never answers a committed write as failed.
         if let Some(worker) = self
             .checkpoint_worker
             .lock()
-            .map_err(|_| StoreError::Busy)?
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
         {
             let _ = worker.sender.send(CheckpointMessage::Committed);

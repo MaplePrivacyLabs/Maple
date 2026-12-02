@@ -91,7 +91,7 @@ fn answer_cards(harness: &Harness, answer: &'static str) -> Arc<StdMutex<Vec<Age
 fn task_gate(mode: AgentPermissionMode, events: AgentEventDispatcher) -> PermissionGate {
     PermissionGate {
         session_id: "task".to_string(),
-        mode: crate::agent::permissions::TaskPermissions::new(mode),
+        mode: crate::agent::permissions::TaskPermissions::new(mode, 0),
         models: pi_coding_agent::ModelRegistry::new(Arc::new(crate::agent::provider::NoKeys)),
         questions: crate::agent::questions::QuestionBroker::new(events),
     }

@@ -121,8 +121,9 @@ chunks and the assistant's explanations alone. Tool details keep their own
 disclosure state. Chunk headers use the same hover and chevron motion as
 other controls; they do not add another looping indicator.
 
-Loading spinners for work that usually finishes quickly (opening a task)
-appear only after 300 ms, so fast loads never flash a spinner.
+Loading spinners for work that usually finishes quickly (opening a task,
+saving a mode change) appear only after 300 ms, so fast loads never flash a
+spinner.
 
 ## Implementation
 

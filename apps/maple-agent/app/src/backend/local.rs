@@ -3466,7 +3466,7 @@ impl LocalBackend {
         user_id: &str,
         session_id: &str,
         mode: maple_agent::agent::AgentPermissionMode,
-    ) -> Result<AgentSessionSummary, String> {
+    ) -> Result<AgentSessionSummary, HostFailure> {
         self.service
             .handle_for_user(user_id)
             .await?
@@ -3475,6 +3475,7 @@ impl LocalBackend {
                 mode,
             })
             .await
+            .map_err(permission_mode_failure)
     }
 
     /// Compact a session's history now; reload the session afterwards.
@@ -3954,6 +3955,16 @@ fn credit_amount_failure(error: crate::billing::CreditAmountError) -> HostFailur
     failure
 }
 
+/// A refused mode change, coded so the app can say in its language that the
+/// task's mode can no longer change.
+fn permission_mode_failure(error: String) -> HostFailure {
+    if error == maple_agent::agent::PERMISSION_MODE_CHANGES_EXHAUSTED {
+        HostFailure::new("permission-mode-changes-exhausted", error)
+    } else {
+        HostFailure::from(error)
+    }
+}
+
 /// A refused compaction, coded so the app can tell a task with nothing old
 /// enough to summarize yet from a compaction that failed.
 fn compaction_failure(error: String) -> HostFailure {
@@ -3973,6 +3984,19 @@ mod project_names_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mode_with_no_change_left_keeps_its_own_code() {
+        let used_up =
+            permission_mode_failure(maple_agent::agent::PERMISSION_MODE_CHANGES_EXHAUSTED.into());
+        assert_eq!(used_up.code, "permission-mode-changes-exhausted");
+        assert_eq!(
+            used_up.message,
+            maple_agent::agent::PERMISSION_MODE_CHANGES_EXHAUSTED
+        );
+        let other = permission_mode_failure("Failed to load Agent task".into());
+        assert_eq!(other.code, "unknown", "any other refusal keeps its words");
+    }
 
     #[test]
     fn nothing_to_compact_keeps_its_own_code() {
