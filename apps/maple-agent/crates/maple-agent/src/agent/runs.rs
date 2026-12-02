@@ -765,6 +765,30 @@ async fn runtime_marker(runtime: &AgentRuntime, task: &str) -> Option<super::Age
     )
 }
 
+/// A run registered to start that has not launched yet. Dropped before it
+/// launches, as when its caller is cancelled while it waits on the task, it
+/// forgets the run, which would otherwise keep the task busy with nothing to
+/// end it.
+struct Unlaunched<'a> {
+    runtime: &'a AgentRuntime,
+    run_id: Option<String>,
+}
+
+impl Unlaunched<'_> {
+    /// The run is launching: its own task ends it from here.
+    fn launched(mut self) {
+        self.run_id = None;
+    }
+}
+
+impl Drop for Unlaunched<'_> {
+    fn drop(&mut self) {
+        if let Some(run_id) = self.run_id.take() {
+            self.runtime.forget_run(&run_id);
+        }
+    }
+}
+
 impl AgentRuntimeHandle {
     /// A run marker without loading Pi or reading transcript payloads.
     pub async fn live_task_marker(
@@ -1434,17 +1458,17 @@ impl AgentRuntime {
                     }
                 }
                 Plan::Start(run) => {
-                    let session = match self.loaded_session(session_id).await {
-                        Some(session) => session,
-                        None => {
-                            self.forget_run(&run.run_id);
-                            return Err(format!("Agent task {session_id} is not open"));
-                        }
+                    // Registered before the task is looked up, so an unload
+                    // sees the task busy; dropped here, the run goes too.
+                    let unlaunched = Unlaunched {
+                        runtime: self,
+                        run_id: Some(run.run_id.clone()),
                     };
-                    if let Err(error) = self.wake(session_id) {
-                        self.forget_run(&run.run_id);
-                        return Err(error);
-                    }
+                    let Some(session) = self.loaded_session(session_id).await else {
+                        return Err(format!("Agent task {session_id} is not open"));
+                    };
+                    self.wake(session_id)?;
+                    unlaunched.launched();
                     return self.launch_run(session_id, run, session).map(|_| ());
                 }
             }
@@ -1935,7 +1959,7 @@ async fn with_steering(
 /// Run one prompt. Stop aborts it, and keeps aborting until the prompt
 /// returns: an abort that lands while Pi is still setting the run up would
 /// otherwise be forgotten when the run starts.
-async fn until_stopped(
+pub(super) async fn until_stopped(
     session: &AgentSession,
     stopped: &CancellationToken,
     prompt: impl std::future::Future<Output = Result<PromptOutcome, AgentSessionError>>,

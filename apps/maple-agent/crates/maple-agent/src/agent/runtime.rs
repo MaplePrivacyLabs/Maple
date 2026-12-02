@@ -296,10 +296,37 @@ impl AgentRuntime {
                 UnloadingTask(Arc::clone(&task.unloading)),
             )
         };
+        // Its Maple subagents' sessions live in memory beside its own and
+        // judge their calls by its gate, so they end with it.
+        self.external_agents.end_subagents(session_id).await;
         session.shutdown().await;
         flush_session(&session).await?;
         self.sessions.lock().await.remove(session_id);
         Ok(())
+    }
+
+    /// Mark a loaded task as unloading, as `unload_task` does first, until the
+    /// result is dropped: for tests of what may reach a task that is closing.
+    #[cfg(test)]
+    pub(super) async fn mark_unloading(&self, session_id: &str) -> impl Sized + use<> {
+        let sessions = self.sessions.lock().await;
+        let task = sessions.get(session_id).expect("the task is loaded");
+        task.unloading.store(true, Ordering::Release);
+        UnloadingTask(Arc::clone(&task.unloading))
+    }
+
+    /// A loaded task's permission gate, as its tools hold it, for tests that
+    /// call the external agents' registry directly.
+    #[cfg(test)]
+    pub(super) async fn task_gate(&self, session_id: &str) -> Option<PermissionGate> {
+        let sessions = self.sessions.lock().await;
+        let task = sessions.get(session_id)?;
+        Some(PermissionGate {
+            session_id: session_id.to_string(),
+            mode: task.permissions.clone(),
+            models: self.models.clone(),
+            questions: self.questions.clone(),
+        })
     }
 
     /// Keep at most eight idle contexts. Active runs, detached external work and
@@ -318,7 +345,14 @@ impl AgentRuntime {
             if self.sessions.lock().await.len() <= 8 {
                 break;
             }
-            if self.runs.is_running(&id) || !self.external_agents.snapshot(&id).await.is_empty() {
+            // An agent still working, or delivering what it finished, keeps
+            // its task loaded.
+            let agents_working = !self.external_agents.snapshot(&id).await.is_empty()
+                || self
+                    .external_agents
+                    .while_session_idle(&id, || Ok(()))
+                    .is_err();
+            if self.runs.is_running(&id) || agents_working {
                 continue;
             }
             if let Err(error) = self.unload_task(&id).await {
@@ -343,6 +377,23 @@ impl AgentRuntime {
         }
         task.last_used = Instant::now();
         Some(task.session.clone())
+    }
+
+    /// Write into a loaded task's session under the lock an unload takes to
+    /// mark the task, so the write lands before the unload starts or not at
+    /// all. Writes nothing to a task that is not loaded or is unloading, or
+    /// when `write` declines.
+    pub(super) async fn write_loaded_session<T>(
+        &self,
+        session_id: &str,
+        write: impl FnOnce(&AgentSession) -> Option<T>,
+    ) -> Option<T> {
+        let sessions = self.sessions.lock().await;
+        let task = sessions.get(session_id)?;
+        if task.unloading.load(Ordering::Acquire) {
+            return None;
+        }
+        write(&task.session)
     }
 
     /// Read only while run/external admission is held. A failed source append
@@ -926,6 +977,9 @@ impl AgentRuntime {
         Ok((session, switched))
     }
 
+    /// Give a session the core tools, their options and the permission
+    /// extension holding `gate`, as a task and its Maple subagents share
+    /// them. Returns the name of the shell tool it got.
     fn configure_core_session(
         &self,
         options: &mut AgentSessionOptions,
@@ -967,6 +1021,8 @@ impl AgentRuntime {
         Ok(tools.shell)
     }
 
+    /// A Maple catalog model a subagent call names, with the thinking level
+    /// its catalog entry recommends.
     pub(super) async fn subagent_model(&self, id: &str) -> Result<(Model, ThinkingLevel), String> {
         let catalog = self.api.model_catalog().await.map_err(|_| {
             "Maple's model catalog is unavailable. Omit model to use your current model."
@@ -987,13 +1043,17 @@ impl AgentRuntime {
         Ok((model, level))
     }
 
+    /// A Maple subagent's session: in memory, in `cwd`, on `model` at
+    /// `level`, with the calling task's project resources, core tools and
+    /// permission gate, and no question tool. Returns it with the name of
+    /// its shell tool.
     pub(super) async fn subagent_session(
         &self,
         call: &super::external_agents::ExternalAgentCall,
         cwd: &Path,
         model: Model,
         level: ThinkingLevel,
-    ) -> Result<AgentSession, String> {
+    ) -> Result<(AgentSession, &'static str), String> {
         let cwd_string = path_string(cwd);
         let mut options = AgentSessionOptions::new(
             cwd,
@@ -1007,7 +1067,7 @@ impl AgentRuntime {
             .resources(&path_string(&call.working_dir))
             .await
             .unwrap_or_default();
-        self.configure_core_session(
+        let shell = self.configure_core_session(
             &mut options,
             &call.permissions,
             call.login_path.clone(),
@@ -1021,7 +1081,19 @@ impl AgentRuntime {
             .await
             .map_err(|error| format!("Failed to start the Maple subagent: {error}"))?;
         session.set_thinking_level(level).await;
-        Ok(session)
+        Ok((session, shell))
+    }
+
+    /// Give a Maple subagent's session the account's switches of Settings →
+    /// Tools as they are now. A tool it was never given stays off. Read and
+    /// applied under the lock a switch's change takes to reach the sessions,
+    /// so an older reading never replaces a newer change.
+    pub(super) async fn apply_tool_switches(&self, session: &AgentSession, shell: &'static str) {
+        let _sessions = self.sessions.lock().await;
+        let switches = tool_switches(&self.host.paths, &self.user_id);
+        for switch in ToolSwitch::ALL {
+            tools::set_tools_active(session, &switch.tool_names(shell), switches.enabled(switch));
+        }
     }
 
     /// Bring a switch of Settings → Tools to every loaded task that
@@ -1037,6 +1109,9 @@ impl AgentRuntime {
             for task in sessions.values() {
                 tools::set_tools_active(&task.session, &switch.tool_names(task.shell), enabled);
             }
+            self.external_agents
+                .set_subagent_tools(switch, enabled)
+                .await;
             enabled
         };
         // Off means off: no interpreter, and no background work an earlier
