@@ -55,6 +55,16 @@ pub(super) fn take_requests_for_test() -> Vec<SidebarItemKey> {
     .collect()
 }
 
+/// The deletes sent so far, whole, as a reply would complete them.
+#[cfg(test)]
+pub(super) fn take_pending_for_test() -> Vec<PendingBulkDeleteStep> {
+    std::mem::take(
+        &mut *TEST_REQUESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+}
+
 /// Mutable controller state lives on `MapleApp`, not in a worker future. Every
 /// step rechecks authority before it starts the next delete.
 pub(super) struct ActiveBulkDelete {
@@ -76,6 +86,10 @@ pub(super) struct PendingBulkDeleteStep {
     pub(super) account: String,
     pub(super) owner: gpui::EntityId,
     pub(super) grant: Option<[u8; 16]>,
+    /// The owner's connection when the delete went out (`host_epoch`): a
+    /// reply from an earlier one removes nothing by itself, as a single
+    /// delete's does not.
+    pub(super) epoch: u64,
 }
 
 impl MapleApp {
@@ -219,6 +233,7 @@ impl MapleApp {
             account: batch.account.clone(),
             owner: owner.entity_id(),
             grant,
+            epoch: owner.read(cx).host_epoch(),
         };
         #[cfg(test)]
         if TEST_PAUSED.load(std::sync::atomic::Ordering::Acquire) {
@@ -276,7 +291,13 @@ impl MapleApp {
             && outcome.is_ok()
         {
             owner.0.update(cx, |chat, cx| {
-                chat.apply_sidebar_task_action(&pending.target.id, &TaskAction::Delete, None, cx);
+                chat.apply_sidebar_task_action(
+                    &pending.target.id,
+                    &TaskAction::Delete,
+                    None,
+                    pending.epoch,
+                    cx,
+                );
             });
             self.forget_deleted_task_target(&pending.target, cx);
         }

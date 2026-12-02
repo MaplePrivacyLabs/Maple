@@ -1746,6 +1746,7 @@ fn session_summary(id: &str) -> AgentSessionSummary {
         thinking_level: None,
         web_enabled: false,
         permission_mode: Default::default(),
+        permission_mode_revision: None,
         state: AgentTaskState::Active,
         acp: false,
     }

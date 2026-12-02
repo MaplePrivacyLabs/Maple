@@ -35,6 +35,7 @@ mod tests {
             thinking_level: None,
             web_enabled: true,
             permission_mode: Default::default(),
+            permission_mode_revision: None,
             state,
             acp: false,
         }
@@ -52,6 +53,7 @@ mod tests {
             pinned_ms: None,
             web_enabled: summary.web_enabled,
             permission_mode: None,
+            permission_mode_revision: None,
             model: summary.model,
             thinking_level: None,
             message_count: summary.message_count as u64,
@@ -600,6 +602,63 @@ mod tests {
         });
     }
 
+    /// A task page and a pushed row of the same task merge with the newer
+    /// of their modes, whichever came first: an older Read only push never
+    /// hides the Full access a page numbered later, nor the other way round.
+    #[gpui::test]
+    fn a_page_and_a_pushed_row_keep_the_newer_mode(cx: &mut gpui::TestAppContext) {
+        use maple_agent::agent::AgentPermissionMode::{FullAccess, ReadOnly};
+        let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
+        cx.executor().allow_parking();
+        let backend =
+            Arc::new(AgentBackend::for_test("http://127.0.0.1:9".into(), String::new()).unwrap());
+        let chat = cx.new(|cx| ChatScreen::new_without_start(backend, "user".into(), cx));
+        let sidebar = chat.read_with(cx, |chat, _| chat.sidebar.clone());
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.reset_persisted_for_test();
+            let mode_of = |sidebar: &Sidebar| {
+                sidebar
+                    .sessions
+                    .iter()
+                    .find(|row| row.id == "task")
+                    .map(|row| (row.permission_mode, row.permission_mode_revision))
+            };
+            let pushed = AgentSessionSummary {
+                permission_mode: ReadOnly,
+                permission_mode_revision: Some(3),
+                ..summary("task", AgentTaskState::Active)
+            };
+            let page = TaskSummary {
+                permission_mode: Some("fullAccess".into()),
+                permission_mode_revision: Some(4),
+                ..page_summary("task")
+            };
+            for order in ["push, page", "page, push", "page, screen's row"] {
+                sidebar.pages = SidebarPages {
+                    enabled: true,
+                    started: HashSet::from([PageKind::Active]),
+                    ..SidebarPages::default()
+                };
+                sidebar.sessions.clear();
+                match order {
+                    "push, page" => {
+                        sidebar.apply_live_summary(pushed.clone(), cx);
+                        sidebar.apply_task_page(PageKind::Active, vec![page.clone()], false);
+                    }
+                    "page, push" => {
+                        sidebar.apply_task_page(PageKind::Active, vec![page.clone()], false);
+                        sidebar.apply_live_summary(pushed.clone(), cx);
+                    }
+                    _ => {
+                        sidebar.apply_task_page(PageKind::Active, vec![page.clone()], false);
+                        sidebar.merge_live_sessions(vec![pushed.clone()], cx);
+                    }
+                }
+                assert_eq!(mode_of(sidebar), Some((FullAccess, Some(4))), "{order}");
+            }
+        });
+    }
+
     /// Folder projection must not consume cursors or strand tasks between pages.
     #[gpui::test]
     fn folder_pages_preserve_continuations_and_fold_boundaries(cx: &mut gpui::TestAppContext) {
@@ -877,8 +936,20 @@ impl SidebarPages {
     pub(super) fn any_loading(&self) -> bool {
         !self.loading.is_empty()
     }
+    /// A pushed row of the task, if any, else `summary`; with the newer of
+    /// their modes either way.
     pub(super) fn latest_summary(&self, summary: AgentSessionSummary) -> AgentSessionSummary {
-        self.live.get(&summary.id).cloned().unwrap_or(summary)
+        match self.live.get(&summary.id) {
+            Some(live) => {
+                let mut live = live.clone();
+                super::keep_newer_mode(&mut live, &summary);
+                live
+            }
+            None => summary,
+        }
+    }
+    pub(super) fn live_mut(&mut self) -> impl Iterator<Item = &mut AgentSessionSummary> {
+        self.live.values_mut()
     }
     pub(super) fn is_deleted(&self, id: &str) -> bool {
         self.deleted.contains(id)
@@ -1078,12 +1149,14 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) {
         let mut changed = false;
-        for summary in summaries {
+        for mut summary in summaries {
             if let Some(current) = self
                 .sessions
                 .iter_mut()
                 .find(|current| current.id == summary.id)
             {
+                // A page row the screen has not heard yet may be newer.
+                super::keep_newer_mode(&mut summary, current);
                 if !session_summary_eq(current, &summary) {
                     *current = summary;
                     changed = true;
@@ -1236,6 +1309,7 @@ impl Sidebar {
         let cursor = self.pages.next.get(&kind).cloned();
         let append = self.pages.retain_loaded || self.pages.started.contains(&kind);
         let generation = self.pages.generation;
+        let host_epoch = self.host_epoch;
         self.pages.failed.remove(&kind);
         self.pages.loading.insert(kind);
         self.pages.started.insert(kind);
@@ -1345,7 +1419,7 @@ impl Sidebar {
                         if let Some(cursor) = page.next_cursor {
                             this.pages.next.insert(kind, cursor);
                         }
-                        this.apply_task_page(kind, page.tasks, append);
+                        this.take_task_page(kind, page.tasks, append, host_epoch, cx);
                         // Pins are a complete preference projection, fetched using
                         // bounded replies rather than a first-200 cutoff.
                         if kind == PageKind::Pinned && this.pages.has_more(kind) {
@@ -1374,6 +1448,22 @@ impl Sidebar {
         );
     }
 
+    /// A page of task rows read on connection `epoch`: their mode numbers
+    /// go with that connection (`admit_rows`), their tasks' modes go to the
+    /// screen (`report_modes`), and the rows here.
+    pub(super) fn take_task_page(
+        &mut self,
+        kind: PageKind,
+        mut rows: Vec<TaskSummary>,
+        append: bool,
+        epoch: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.admit_rows(epoch, &mut rows);
+        self.report_modes(&rows, epoch, cx);
+        self.apply_task_page(kind, rows, append);
+    }
+
     fn apply_task_page(&mut self, kind: PageKind, rows: Vec<TaskSummary>, append: bool) {
         let rows: Vec<_> = rows
             .into_iter()
@@ -1398,17 +1488,9 @@ impl Sidebar {
             rows.iter()
                 .map(|row| (row.project_root.clone(), row.project_display_name.clone())),
         );
-        self.merge_page_sessions(
-            rows.iter()
-                .map(|row| {
-                    self.pages
-                        .live
-                        .get(&row.uuid)
-                        .cloned()
-                        .unwrap_or_else(|| session_from_summary(row))
-                })
-                .collect(),
-        );
+        // A pushed row of a task stands in for its page row, with the
+        // newer of their modes (`merge_page_sessions`).
+        self.merge_page_sessions(rows.iter().map(session_from_summary).collect());
         self.trim_page_cache();
     }
 
@@ -1527,6 +1609,7 @@ impl Sidebar {
         let backend = self.backend.clone();
         let user = self.user_id.clone();
         let generation = self.pages.generation;
+        let host_epoch = self.host_epoch;
         let retry_ids = ids.clone();
         self.pages.loading.insert(PageKind::Pinned);
         self.call_semantic(
@@ -1551,7 +1634,7 @@ impl Sidebar {
                         if !reply.remaining_ids.is_empty() {
                             this.pages.pin_batches.push_front(reply.remaining_ids);
                         }
-                        this.apply_task_page(PageKind::Pinned, reply.tasks, true);
+                        this.take_task_page(PageKind::Pinned, reply.tasks, true, host_epoch, cx);
                         this.load_remote_pin_batch(cx);
                     }
                     Err(message) => {
@@ -1705,6 +1788,7 @@ mod merged_prefix_tests {
             pinned_ms: None,
             web_enabled: false,
             permission_mode: None,
+            permission_mode_revision: None,
             model: None,
             thinking_level: None,
             message_count: 1,

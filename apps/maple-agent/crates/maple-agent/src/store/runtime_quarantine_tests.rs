@@ -100,6 +100,30 @@ fn operational_read_and_write_errors_do_not_persist_database_damage() {
     }
 }
 
+/// A write that committed is answered as committed even when its notice to
+/// the checkpointer cannot go, as with that worker's lock poisoned: a
+/// caller that took it for a failure would undo what it had made of the
+/// write, such as a task's restricted mode.
+#[test]
+fn a_committed_write_stands_when_the_checkpointer_cannot_hear_of_it() {
+    for keyed in [false, true] {
+        let (_directory, _paths, store) = fixture(keyed);
+        std::thread::scope(|scope| {
+            let poisoned = scope.spawn(|| {
+                let _worker = store.checkpoint_worker.lock().unwrap();
+                panic!("poison the checkpoint worker's lock");
+            });
+            assert!(poisoned.join().is_err());
+        });
+        assert!(store.checkpoint_worker.is_poisoned());
+        let saved = store.upsert_account("after-poison", 2);
+        assert!(saved.is_ok(), "{saved:?}");
+        assert_eq!(store.account_id("after-poison").unwrap(), saved.ok());
+        store.checkpoint_worker.clear_poison();
+        store.close().unwrap();
+    }
+}
+
 #[test]
 fn checkpoint_corruption_exits_its_worker_and_quarantines_without_joining_itself() {
     for keyed in [false, true] {

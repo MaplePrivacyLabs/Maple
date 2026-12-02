@@ -67,6 +67,7 @@ pub use questions::QuestionResponder;
 pub use runs::AgentRunHandle;
 use runtime::AgentRuntime;
 pub use side_models::thinking_summary_input;
+pub use store::PERMISSION_MODE_CHANGES_EXHAUSTED;
 use store::TaskStore;
 pub use surface::{
     AGENT_SURFACE_INACTIVE_ERROR, AgentSurfaceAccess, AgentSurfaceLease, AgentSurfaceSession,

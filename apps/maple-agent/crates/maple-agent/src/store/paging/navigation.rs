@@ -17,12 +17,32 @@ use crate::store::{
 const MAX_ROWS: u16 = 200;
 const MAX_TEXT_BYTES: usize = 16 * 1024;
 // SQLite bounds even anomalously long model/title values before Rust allocates.
+// The saved mode reads as the task's gate reads it: none when there is no
+// mode (Full access), a mode only when the whole text is one, and anything
+// else there, null included, as an unknown mode (Auto). Like the gate's
+// JSON reader, and unlike `json_extract`, a member named twice reads as the
+// last one, so the page and the gate never take different modes or numbers
+// from one row.
 const TASK_COLUMNS: &str = "id,uuid,project_id,substr(title,1,4096),state,kind,pinned_ms,web_enabled,\
     substr(model,1,1024),message_count,created_ms,updated_ms,\
     (length(title)>4096 OR coalesce(length(model)>1024,0)),\
-    substr(json_extract(settings,'$.permissionMode'),1,32),substr(thinking_level,1,32)";
+    (SELECT CASE mode.type WHEN 'text' THEN CASE mode.value \
+    WHEN 'readOnly' THEN 'readOnly' WHEN 'auto' THEN 'auto' WHEN 'fullAccess' THEN 'fullAccess' \
+    ELSE '' END ELSE '' END FROM json_each(settings) AS mode \
+    WHERE mode.key='permissionMode' ORDER BY mode.id DESC LIMIT 1),\
+    substr(thinking_level,1,32),\
+    (SELECT CASE number.type WHEN 'integer' THEN number.value END \
+    FROM json_each(settings) AS number \
+    WHERE number.key='permissionModeRevision' ORDER BY number.id DESC LIMIT 1)";
+
 const PROJECT_COLUMNS: &str = "id,root,substr(display_name,1,4096),position,last_used_ms,\
     coalesce(length(display_name)>4096,0),name_revision";
+
+/// The highest number a task's mode change can take. A task's gate keeps
+/// the number beside the mode in one word, and a task page reads it as one
+/// of SQLite's integers; this fits both. A saved number that is not a whole
+/// number from 0 to this reads as 0, for the task's row and its page alike.
+pub(crate) const MAX_PERMISSION_MODE_REVISION: u64 = u64::MAX >> 2;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TaskSummary {
@@ -39,6 +59,10 @@ pub struct TaskSummary {
     /// The saved mode; none on a task from before modes existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
+    /// The number of the change that set the mode, 0 before any; none from
+    /// a host that predates the numbers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode_revision: Option<u64>,
     pub model: Option<String>,
     /// The level the task last recorded, which goes with `model`; none
     /// before its first message.
@@ -918,6 +942,14 @@ fn read_summary(row: &Row<'_>) -> rusqlite::Result<SummaryRow> {
     let message_count: i64 = row.get(9)?;
     let message_count = u64::try_from(message_count)
         .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(9, message_count))?;
+    // A whole number up to the highest; anything else reads as 0.
+    let mode_revision = match row.get_ref(15)? {
+        rusqlite::types::ValueRef::Integer(number) => u64::try_from(number)
+            .ok()
+            .filter(|number| *number <= MAX_PERMISSION_MODE_REVISION)
+            .unwrap_or(0),
+        _ => 0,
+    };
     Ok(SummaryRow {
         key: row.get(0)?,
         project: row.get(2)?,
@@ -931,6 +963,7 @@ fn read_summary(row: &Row<'_>) -> rusqlite::Result<SummaryRow> {
             pinned_ms: row.get(6)?,
             web_enabled: row.get(7)?,
             permission_mode: row.get(13)?,
+            permission_mode_revision: Some(mode_revision),
             model: row.get(8)?,
             thinking_level: row.get(14)?,
             message_count,

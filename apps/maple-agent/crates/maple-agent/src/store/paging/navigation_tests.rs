@@ -192,6 +192,109 @@ fn navigation_omits_large_settings_and_context_and_uses_selected_projects() {
     assert!(!encoded.contains("context_base"));
 }
 
+/// A row carries the number of its task's latest mode change: 0 before
+/// any, and 0 for anything saved there that is not a whole number from 0
+/// to the ceiling the task's gate shares, so a bad value never costs the
+/// page.
+#[test]
+fn a_rows_mode_number_is_a_whole_number_or_none() {
+    use crate::store::MAX_PERMISSION_MODE_REVISION as MAX;
+    let (_dir, store, alice, _bob) = fixture();
+    let id = task(&store, alice, 1, &root("work"), "numbered");
+    let number = |store: &Store| {
+        store
+            .get_task_summaries(alice, std::slice::from_ref(&id), PageTransport::Local)
+            .unwrap()
+            .tasks[0]
+            .permission_mode_revision
+    };
+    assert_eq!(number(&store), Some(0));
+    for (saved, read) in [
+        (json!(7), 7),
+        (json!(-5), 0),
+        (json!(1.5), 0),
+        (json!("7"), 0),
+        (json!(null), 0),
+        (json!(true), 0),
+        (json!(MAX), MAX),
+        (json!(MAX + 1), 0),
+        (json!(i64::MAX), 0),
+        (json!(u64::MAX), 0),
+        (json!(1e30), 0),
+    ] {
+        store
+            .update_task(
+                alice,
+                &id,
+                &TaskPatch {
+                    settings: Some(
+                        json!({"permissionMode": "auto", "permissionModeRevision": saved}),
+                    ),
+                    ..TaskPatch::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(number(&store), Some(read), "{saved}");
+    }
+}
+
+/// Raw stored settings can name a member twice, which only a restored or
+/// hand-edited row has. A task page then reads the mode and its number as
+/// the task's own row does, which the gate and a save read: the last one,
+/// so a page never publishes a number a save would number below.
+#[test]
+fn a_page_reads_a_member_named_twice_as_the_tasks_row_does() {
+    let (_dir, store, alice, _bob) = fixture();
+    let id = task(&store, alice, 1, &root("work"), "doubled");
+    for (raw, mode, revision) in [
+        (
+            r#"{"permissionModeRevision":100,"permissionMode":"readOnly","permissionModeRevision":1,"permissionMode":"fullAccess"}"#,
+            Some("fullAccess"),
+            1,
+        ),
+        (
+            r#"{"permissionMode":"fullAccess","permissionModeRevision":"7","permissionMode":"readOnly","permissionModeRevision":7}"#,
+            Some("readOnly"),
+            7,
+        ),
+        (
+            r#"{"permissionMode":"auto","permissionModeRevision":7,"permissionMode":5,"permissionModeRevision":"7"}"#,
+            Some(""),
+            0,
+        ),
+    ] {
+        store
+            .write(crate::store::Durability::Durable, |tx| {
+                tx.execute(
+                    "UPDATE tasks SET settings=?1 WHERE uuid=?2",
+                    rusqlite::params![raw, id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let row = store.task(alice, &id).unwrap().unwrap();
+        let page = store
+            .get_task_summaries(alice, std::slice::from_ref(&id), PageTransport::Local)
+            .unwrap()
+            .tasks
+            .remove(0);
+        assert_eq!(page.permission_mode.as_deref(), mode, "{raw}");
+        assert_eq!(page.permission_mode_revision, Some(revision), "{raw}");
+        // The row reads the same members.
+        let saved = &row.settings;
+        assert_eq!(
+            saved["permissionMode"].as_str().unwrap_or_default(),
+            mode.unwrap_or_default(),
+            "{raw}"
+        );
+        assert_eq!(
+            saved["permissionModeRevision"].as_u64().unwrap_or(0),
+            revision,
+            "{raw}"
+        );
+    }
+}
+
 #[test]
 fn search_is_unicode_folded_and_cursor_binds_search_terms() {
     let (_dir, store, alice, _bob) = fixture();
@@ -514,6 +617,7 @@ fn summary_fit_preserves_exact_identity_and_marks_shortened_metadata() {
         pinned_ms: None,
         web_enabled: true,
         permission_mode: None,
+        permission_mode_revision: None,
         model: Some("test".repeat(1024)),
         thinking_level: None,
         message_count: 1,

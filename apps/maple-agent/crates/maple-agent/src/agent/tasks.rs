@@ -806,20 +806,33 @@ impl AgentRuntimeHandle {
     }
 
     /// Set what a task may do without asking, from its next tool call.
+    /// Each change gets the next number of the task's
+    /// `permission_mode_revision`, in the reply and in the event alike, so
+    /// a window can tell which of two it heard is the newer. A running
+    /// task's gate takes a restriction before anyone can read it, and a
+    /// widening once saved.
     pub async fn set_session_permission_mode(
         &self,
         request: AgentSetSessionPermissionModeRequest,
     ) -> Result<AgentSessionSummary, String> {
+        // Held from choosing the runtime through the save, as a start holds
+        // it to publish one: a runtime that starts meanwhile builds its
+        // sessions from the saved mode, and the gates of the one chosen
+        // follow the save.
+        let _lifecycle = self.service.state.lifecycle.lock().await;
         self.verify_generation().await?;
         self.ensure_accepting_new_work()?;
         let session_id = session_id_argument(&request.session_id)?;
-        let row = self
-            .store()?
-            .update(&session_id, |row| row.set_permission_mode(request.mode))?
-            .ok_or_else(|| format!("Failed to load Agent task: {session_id} was not found"))?;
-        if let Some(runtime) = self.current_runtime().await? {
-            runtime.set_permission_mode(&session_id, request.mode).await;
+        let store = self.store()?;
+        let row = match self.current_runtime().await? {
+            Some(runtime) => {
+                runtime
+                    .change_permission_mode(&store, &session_id, request.mode)
+                    .await?
+            }
+            None => super::runtime::save_permission_mode(&store, &session_id, request.mode, None)?,
         }
+        .ok_or_else(|| format!("Failed to load Agent task: {session_id} was not found"))?;
         // Every window showing the task follows, here and on paired computers.
         let summary = row.summary();
         emit_agent_event(

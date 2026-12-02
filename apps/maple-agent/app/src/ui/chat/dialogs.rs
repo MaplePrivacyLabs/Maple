@@ -4,7 +4,7 @@
 //! the canonical session list and the project context, which live here.
 
 use gpui::{Context, Div, div, prelude::*, px};
-use maple_agent::agent::{AgentProjectTrustStatus, AgentTaskState};
+use maple_agent::agent::{AgentProjectTrustStatus, AgentSessionSummary, AgentTaskState};
 
 use crate::ui::i18n::{UiText, tr};
 
@@ -456,6 +456,7 @@ impl ChatScreen {
         let user_id = self.user_id.clone();
         let session_id = session_id.to_string();
         let changed_id = session_id.clone();
+        let epoch = self.host_recovery.epoch;
         self.call(
             async move {
                 backend
@@ -464,31 +465,46 @@ impl ChatScreen {
             },
             cx,
             move |this, result, cx| {
-                match result {
-                    Ok(session) => {
-                        let root = session.project_root.clone();
-                        this.upsert_session(session, cx);
-                        if state == AgentTaskState::Archived
-                            && this.selected_session.as_deref() == Some(&*changed_id)
-                        {
-                            this.leave_selected_session(cx);
-                            let next = this
-                                .sessions
-                                .iter()
-                                .find(|s| {
-                                    s.state != AgentTaskState::Archived && s.project_root == root
-                                })
-                                .map(|s| s.id.clone());
-                            if let Some(id) = next {
-                                this.select_session(&id, cx);
-                            }
-                        }
-                    }
-                    Err(error) => this.notice = Some(error.into()),
-                }
-                cx.notify();
+                this.finish_session_state(&changed_id, state, epoch, result, cx)
             },
         );
+    }
+
+    /// The computer answered a move of a task to `state`, asked on
+    /// connection `epoch`.
+    pub(super) fn finish_session_state(
+        &mut self,
+        session_id: &str,
+        state: AgentTaskState,
+        epoch: u64,
+        result: Result<AgentSessionSummary, String>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(mut session) => {
+                let root = session.project_root.clone();
+                if !self.admit_task_result(&mut session, epoch, false, cx) {
+                    cx.notify();
+                    return;
+                }
+                self.upsert_session(session, cx);
+                if state == AgentTaskState::Archived
+                    && self.selected_session.as_deref() == Some(session_id)
+                {
+                    self.leave_selected_session(cx);
+                    let next = self
+                        .sessions
+                        .iter()
+                        .find(|s| s.state != AgentTaskState::Archived && s.project_root == root)
+                        .map(|s| s.id.clone());
+                    if let Some(id) = next {
+                        self.select_session(&id, cx);
+                    }
+                }
+            }
+            Err(error) => self.notice = Some(error.into()),
+        }
+        cx.notify();
     }
 
     /// Delete one task for good. The runtime refuses while it runs, so
@@ -498,17 +514,31 @@ impl ChatScreen {
         let user_id = self.user_id.clone();
         let session_id = session_id.to_string();
         let deleted_id = session_id.clone();
+        let epoch = self.host_recovery.epoch;
         self.call(
             async move { backend.delete_session(&user_id, &session_id).await },
             cx,
             move |this, result, cx| {
                 match result {
-                    Ok(()) => this.remove_session(&deleted_id, cx),
+                    Ok(()) => this.task_deleted(&deleted_id, epoch, cx),
                     Err(error) => this.notice = Some(error.into()),
                 }
                 cx.notify();
             },
         );
+    }
+
+    /// The computer deleted a task at a request sent on connection
+    /// `epoch`. From an earlier connection, the snapshot since may list
+    /// the task, as a computer restored from a backup does, or may have
+    /// been read before the delete: the computer is asked for the task
+    /// rather than the row going, or the screen leaving it, on an old word.
+    pub(super) fn task_deleted(&mut self, session_id: &str, epoch: u64, cx: &mut Context<Self>) {
+        if epoch == self.host_recovery.epoch {
+            self.remove_session(session_id, cx);
+        } else {
+            self.reconcile_task(session_id, cx);
+        }
     }
 
     /// Forget a task the backend no longer has. A deleted selection
