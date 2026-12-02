@@ -82,7 +82,14 @@ fn the_catalog_lists_cua_then_the_external_agents() {
     let ids: Vec<&str> = cards.iter().map(|card| card.id.as_str()).collect();
     assert_eq!(
         ids,
-        ["cua-driver", "codex", "claude", "grok", "antigravity"]
+        [
+            "cua-driver",
+            "codex",
+            "claude",
+            "grok",
+            "antigravity",
+            "maple"
+        ]
     );
     let cua = &cards[0];
     assert_eq!(cua.name, "Computer use");

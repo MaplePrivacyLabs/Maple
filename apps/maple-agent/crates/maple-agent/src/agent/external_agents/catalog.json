@@ -128,5 +128,14 @@
       "versionFailed": "Maple could not run `agy --version`: {error}",
       "signInHint": "Antigravity is not signed in. Sign in to Antigravity on this computer, then try again."
     }
+  },
+  {
+    "id": "maple",
+    "name": "Maple",
+    "description": "Delegate a job to another Maple model in your task.",
+    "summary": "Runs one foreground turn with project and web tools under this task's permission mode.",
+    "icon": "icons/maple-mark.svg",
+    "transport": "native",
+    "approvals": "task"
   }
 ]

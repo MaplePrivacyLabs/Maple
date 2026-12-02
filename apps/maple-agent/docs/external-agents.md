@@ -1,10 +1,9 @@
 # External agents
 
-A Maple task can hand work to an external coding agent that is installed on
-the same computer. Supported providers are Codex (`codex`), Claude Code
-(`claude`), Grok Build (`grok`) and Antigravity (`antigravity`, its command
-is `agy`). All use the same
-delegation tools and task controls.
+A Maple task can hand work to a built-in Maple subagent (`maple`) or an
+installed coding agent on the same computer. The CLI providers are Codex
+(`codex`), Claude Code (`claude`), Grok Build (`grok`) and Antigravity
+(`antigravity`, whose command is `agy`).
 
 ## What the task sees
 
@@ -21,8 +20,8 @@ its selection. CUA and custom MCP servers have independent switches.
 
 An integration enabled in Settings but unavailable on the device remains
 visible in the composer and links to Settings for setup.
-The runtime checks installation before enabling a provider and again when
-launching it. External agents work in the desktop app's tasks; a task
+The runtime checks CLI installation before enabling a provider and again
+when launching it. Maple is built in and has no version or sign-in probe. External agents work in the desktop app's tasks; a task
 started over ACP does not get them.
 
 The tools are:
@@ -36,10 +35,11 @@ The tools are:
 | `agent_cancel` | Stop an agent's current turn and its process. The thread stays on disk; the next `agent_send` resumes it in a fresh process. |
 
 All tools except `list_agent_providers` take `provider` (`"codex"`,
-`"claude"`, `"grok"` or `"antigravity"`). `agent_start` also takes optional
+`"claude"`, `"grok"` or `"antigravity"`). `agent_start` also accepts
+`"maple"` and takes optional
 `model`, `effort`, and `cwd`. `cwd` must be inside the project root.
 
-A result has Paseo's shape: a status line, the agent ID and thread ID, the
+A result has Paseo's shape: a status line, the agent ID, an optional thread ID, the
 files changed and commands run, the agent's last message inside an
 `<agent-response>` block cut at 4,000 characters, and one line of guidance.
 
@@ -49,6 +49,25 @@ sandbox and approval settings, and Maple accepts the approval requests they
 send back. An ACP agent runs in its own mode matching the task's, and what it
 asks to approve goes through the task's permission gate (see
 [Approvals](#approvals)).
+
+## Maple subagents
+
+Enable Maple in Settings > Integrations and select it for the task to list
+it in `list_agent_providers`. Call `agent_start` with `provider: "maple"` and
+a self-contained briefing. The subagent runs one foreground turn in a fresh
+in-memory session. It uses the task's current model unless `model` names a
+Maple catalog model. Its requests use the Maple API, and `effort` is clamped
+to the selected model's supported thinking levels.
+
+The subagent gets project instructions and skills, the enabled core and web
+tools, image reading, and `todo_write`. Its calls share the task's permission
+mode and any approval cards appear under the parent task. It reports any
+questions in its reply to the calling model.
+
+The tool row shows text, shell commands, changed files, and todos while the
+subagent works. Stop on the row ends the child and returns a cancelled result
+to the parent. Stopping the parent run also stops the child. Background
+turns, follow-up tools, and resumption are available only for CLI providers.
 
 ## Skills
 
@@ -339,7 +358,7 @@ that was closed.
   agent whose command could not start does not count; the others last until
   the task is deleted or the runtime stops. Agents opened again from their
   records after a restart count too, but are never refused.
-- Flatpak builds report external agents as unsupported.
+- Flatpak builds report CLI agents as unsupported.
 - Codex 0.143 or newer is required.
 - Maple cannot sign Codex in. The Integrations card says when a sign-in is
   missing; run `codex login` in a terminal.

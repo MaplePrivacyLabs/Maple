@@ -37,7 +37,11 @@ pub(in crate::agent) async fn detect(
     entry: &CatalogEntry,
     search_path: Option<&str>,
 ) -> CliDetection {
-    let Some(executable) = find_executable(&entry.executable, search_path) else {
+    let Some(executable) = entry
+        .executable
+        .as_deref()
+        .and_then(|name| find_executable(name, search_path))
+    else {
         return CliDetection::default();
     };
     let version = match probe_version(entry, &executable, search_path).await {
@@ -55,9 +59,11 @@ pub(in crate::agent) async fn detect(
         .as_deref()
         .and_then(|minimum| version_problem(&entry.name, &version, minimum));
     let signed_in = match entry.sign_in_probe {
-        SignInProbe::CodexAuthFile => Some(codex_auth_file_exists()),
-        SignInProbe::ClaudeAuthStatus => probe_claude_auth(entry, &executable, search_path).await,
-        SignInProbe::None => None,
+        Some(SignInProbe::CodexAuthFile) => Some(codex_auth_file_exists()),
+        Some(SignInProbe::ClaudeAuthStatus) => {
+            probe_claude_auth(entry, &executable, search_path).await
+        }
+        Some(SignInProbe::None) | None => None,
     };
     CliDetection {
         executable: Some(executable),
