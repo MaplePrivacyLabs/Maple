@@ -2627,6 +2627,16 @@ pub(super) fn permission_reason_key(reason: AgentPermissionReason) -> &'static s
     }
 }
 
+/// The mode a permission request came from, which its card names: the one
+/// its call was judged in, which the task may have left while the request
+/// waits. A host that does not say leaves it unnamed: the mode in force now
+/// may not be the one that asked.
+pub(super) fn asking_mode(
+    permission: &maple_agent::agent::AgentPermissionPrompt,
+) -> Option<maple_agent::agent::AgentPermissionMode> {
+    permission.mode
+}
+
 /// The card for a question or a permission request. Every kind keeps the
 /// same three parts at every width: the line that names it and folds the
 /// card, the body, and a footer of actions. Nothing moves beside anything
@@ -2639,7 +2649,6 @@ pub(super) fn render_question_card(
     input: Option<Entity<TextInput>>,
     selected: &HashMap<usize, QuestionSelection>,
     key_labels: &[SharedString],
-    mode: maple_agent::agent::AgentPermissionMode,
     messages: &MessageCache,
     cx: &mut Context<ChatScreen>,
 ) -> Div {
@@ -2665,10 +2674,10 @@ pub(super) fn render_question_card(
     let permission = entry.and_then(|entry| entry.permission.as_ref());
     // A request comes from the task's mode: the footer says which one
     // asked. Full access never asks, so it has nothing to say.
-    let mode_hint = match mode {
-        maple_agent::agent::AgentPermissionMode::ReadOnly => Some(tr("chat-mode-read-only")),
-        maple_agent::agent::AgentPermissionMode::Auto => Some(tr("chat-mode-auto")),
-        maple_agent::agent::AgentPermissionMode::FullAccess => None,
+    let mode_hint = match permission.and_then(asking_mode) {
+        Some(maple_agent::agent::AgentPermissionMode::ReadOnly) => Some(tr("chat-mode-read-only")),
+        Some(maple_agent::agent::AgentPermissionMode::Auto) => Some(tr("chat-mode-auto")),
+        Some(maple_agent::agent::AgentPermissionMode::FullAccess) | None => None,
     }
     .map(|mode| {
         messages.get(
@@ -2991,7 +3000,9 @@ pub(super) fn render_question_card(
                     })
                 })
                 .when_some(permission.and(mode_hint), |hint, text| {
-                    hint.child(gpui::text!(text))
+                    let named = text.clone();
+                    hint.debug_selector(move || format!("question-card-mode-hint: {named}"))
+                        .child(gpui::text!(text))
                 }),
         )
         .child(

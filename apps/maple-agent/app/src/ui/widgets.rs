@@ -39,6 +39,15 @@ pub fn focus_ring(style: StyleRefinement) -> StyleRefinement {
     ])
 }
 
+/// The focus ring for a labeled control with no opaque fill at rest. The
+/// halo's shadow paints under the whole control, so without a fill its
+/// label would sit on solid coral; the control takes `fill` while focused
+/// and the coral shows only as the ring around it.
+pub fn focus_ring_on(fill: impl Into<Hsla>) -> impl FnOnce(StyleRefinement) -> StyleRefinement {
+    let fill = fill.into();
+    move |style| focus_ring(style.bg(fill))
+}
+
 /// The pressed state's depth: a faint inset shadow along the top edge,
 /// the brand's "physical" press without any motion.
 fn press_depth(style: StyleRefinement) -> StyleRefinement {
@@ -136,8 +145,9 @@ pub fn secondary_button(id: impl Into<ElementId>) -> HoverBackground {
 }
 
 /// A key named beside the control it works: one fixed height, so a row of
-/// them shares a baseline with its labels whatever each one holds.
-pub fn keycap(label: impl Into<gpui::SharedString>) -> Div {
+/// them shares a baseline with its labels whatever each one holds. A key
+/// that is part of the message itself takes a `gpui::text!` label.
+pub fn keycap(label: impl IntoElement) -> Div {
     div()
         .flex_none()
         .h(px(18.))
@@ -155,7 +165,7 @@ pub fn keycap(label: impl Into<gpui::SharedString>) -> Div {
         .text_size(px(10.5))
         .line_height(px(16.))
         .text_color(gpui::rgb(theme::text_muted()))
-        .child(label.into())
+        .child(label)
 }
 
 /// Text-only button for low-emphasis actions: no fill, no border, and

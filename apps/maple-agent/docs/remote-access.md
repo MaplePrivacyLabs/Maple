@@ -297,7 +297,9 @@ earlier hosts have no modes, so a controller refuses the change itself and asks
 for the remote computer to be updated; their tasks keep the mode they have.
 Answering a permission request needs no capability, since it is an ordinary
 question. The call id a request names is an optional field: a controller marks
-no step for a host that leaves it out. A controller rechecks account and grant authority after this
+no step for a host that leaves it out. So is the mode the call was judged in
+(`mode`): a controller names no mode for a host that leaves it out, and reads
+one it does not know as none. A controller rechecks account and grant authority after this
 discovery, as it does for folders.
 Listing and switching tools in Settings → Tools requires `tool_switches_v1`.
 Agent 0.0.21 and earlier cannot decode either call, so a controller refuses
@@ -305,6 +307,12 @@ both itself and the page asks for the remote computer to be updated; its tasks
 keep the tools they have. The host needs the same account and pairing
 authority for these calls as for listing and switching integrations, and the
 controller rechecks it after this discovery.
+A compaction that ends without a summary, because it failed or was stopped,
+stays on the host: released controllers cannot decode that event and would
+close the session on it. A paired controller stops showing that compaction
+when the run finishes. A second Compact on a task whose Compact still runs, as
+from another computer, is refused with the code `already-compacting` rather
+than stopping the first; a host from before the code compacts again.
 
 Pictures in replies need no capability or method. The execution computer copies
 them as it saves the reply and lists them in the reply's row; a controller reads

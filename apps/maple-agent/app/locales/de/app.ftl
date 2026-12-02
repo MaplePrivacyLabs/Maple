@@ -1494,9 +1494,9 @@ chat-new-task = Neue Aufgabe
 chat-integrations = Integrationen
 chat-mode = Berechtigungen
 chat-mode-read-only = Nur lesen
-chat-mode-read-only-note = Lesen und Builds werden ausgeführt. Vor allem anderen fragt Maple nach.
+chat-mode-read-only-note = Lesen und Builds laufen. Alles andere erst nach Rückfrage.
 chat-mode-auto = Automatisch
-chat-mode-auto-note = Die meisten Arbeiten werden ausgeführt. Vor riskanten Aktionen fragt Maple nach.
+chat-mode-auto-note = Das meiste läuft. Bei Riskantem fragt Maple vorher nach.
 chat-mode-full-access = Vollzugriff
 chat-mode-full-access-note = Alles wird ohne Rückfrage ausgeführt.
 chat-mode-read-only-chip = Berechtigungen: Nur lesen
@@ -1510,8 +1510,37 @@ chat-choose-folder-menu = Vorhandenen Ordner verwenden…
 chat-recent-projects = Zuletzt verwendete Projekte
 chat-scratch-switched-computers = Nachricht nicht gesendet: Du hast den Computer gewechselt. Sende sie erneut, um fortzufahren.
 chat-no-integrations = Für diese Aufgabe sind keine Integrationen verfügbar.
+chat-integrations-loading = Integrationen werden geladen…
+chat-integrations-unavailable = Integrationen konnten nicht aufgelistet werden. Öffne +, um es erneut zu versuchen.
 chat-setup-integrations = Unter Einstellungen → Integrationen einrichten
 chat-manage-integrations = Integrationen verwalten…
+# $count is the number of integrations turned on for the task. Shown beside a
+# puzzle icon in the composer; as it changes only the number should change.
+chat-integrations-on = { $count ->
+    [0] Keine Integrationen
+    [one] { $count } Integration
+   *[other] { $count } Integrationen
+}
+# $names is the comma-separated list of integrations turned on for the task.
+chat-integrations-on-tooltip = Für diese Aufgabe aktiv: { $names }
+chat-integrations-turn-on = Integrationen für diese Aufgabe aktivieren
+chat-integrations-for-task = Integrationen für diese Aufgabe
+chat-integrations-summary-none = Keine
+# $count is the number of integrations turned on, beside "Integrations" in the + menu.
+chat-integrations-summary-on = { $count } aktiv
+chat-add = Berechtigungen, Integrationen und Dateien
+chat-attach-drop-hint = Oder zieh sie irgendwo auf das Eingabefeld
+chat-attach-drop = Zum Anhängen loslassen
+chat-attach-or-drop = oder hierher ziehen
+chat-attach-paste = Bild einfügen mit
+chat-queue = Einreihen
+chat-listening = Hört zu
+chat-transcribing = Wird transkribiert…
+# $percent is how much of the model's context window the task uses, such as 48%.
+chat-context-used = Genutzter Kontext: { $percent }
+# $percent is how much of the model's context window the task uses, such as 92%.
+chat-context-near-limit = { $percent } des Kontexts genutzt, fast am Limit
+chat-compact = Komprimieren
 chat-side-thread-hint = Nebengespräch; Nachrichten bleiben bis Esc hier
 chat-thinking = Denkt nach…
 chat-external-agents = Externe Agenten
@@ -1539,11 +1568,6 @@ chat-model-new-row = { $model }, neu
 chat-model-popular = Beliebt
 # $model is the model's name. The model row's accessible name when it carries the Popular badge.
 chat-model-popular-row = { $model }, beliebt
-# $count is the number of integrations.
-chat-integration-count = { $count ->
-    [one] 1 Integration
-   *[other] { $count } Integrationen
-}
 # $count is the number of running agents.
 chat-agents-running = { $count } aktiv
 chat-folder-choose = Projektordner wählen
@@ -1744,12 +1768,15 @@ chat-send-failed-retained = Der fehlgeschlagene Entwurf wird aufbewahrt. Du kann
 chat-send-unknown = Das Sendeergebnis ist noch unbekannt. Deine Nachricht und Dateien werden aufbewahrt; Maple prüft nach dem Wiederverbinden erneut.
 # $message is the underlying error, which may be untranslated.
 chat-compaction-failed = Komprimierung fehlgeschlagen: { $message }
+chat-nothing-to-compact = Noch nichts zu komprimieren
+chat-already-compacting = Diese Aufgabe wird bereits komprimiert
 # $query is the text the user typed.
 chat-no-model-match = Kein Modell entspricht „{ $query }“
 # $message is the underlying error, which may be untranslated.
 chat-answer-failed = Antwort konnte nicht zugestellt werden: { $message }
 # $message is the underlying error, which may be untranslated.
 chat-mode-failed = Modus konnte nicht geändert werden: { $message }
+chat-mode-unconfirmed = Die Modusänderung konnte nicht bestätigt werden: { $message }
 chat-copy-link = Link kopieren
 chat-copy = Kopieren
 chat-select-all = Alles auswählen
@@ -1777,6 +1804,8 @@ chat-host-reload-failed = Hostzustand konnte nicht neu geladen werden: { $error 
 # $error is an untranslated diagnostic.
 chat-thinking-save-failed = Denkstufe konnte nicht gespeichert werden: { $error }
 chat-composer-placeholder = Bitte Maple, in diesem Ordner zu arbeiten…
+chat-composer-placeholder-reply = Maple antworten…
+chat-composer-placeholder-queue = Folgenachricht einreihen…
 chat-side-thread-placeholder = Stelle eine Nebenfrage (Esc verlässt das Gespräch)…
 chat-queue-edit-placeholder = Bearbeite die eingereihte Nachricht und sende sie, um ihren Platz zu behalten. Escape verwirft sie.
 chat-status-failed = fehlgeschlagen

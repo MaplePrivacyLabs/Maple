@@ -70,7 +70,7 @@ use store::TaskStore;
 pub use surface::{
     AGENT_SURFACE_INACTIVE_ERROR, AgentSurfaceAccess, AgentSurfaceLease, AgentSurfaceSession,
 };
-pub use tasks::NOTHING_TO_COMPACT_ERROR;
+pub use tasks::{ALREADY_COMPACTING_ERROR, NOTHING_TO_COMPACT_ERROR};
 
 /// Run one cell in this build's bundled CPython, unpacking it first where it
 /// travels inside the executable, and return the interpreter's version and

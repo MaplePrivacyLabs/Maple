@@ -502,6 +502,22 @@ pub(super) struct Runs {
     state: Mutex<RunsState>,
     /// Notified whenever a run ends.
     finished: Notify,
+    /// The tasks compacting at the user's request (`compact_session`),
+    /// which no run owns. One at a time per task, so a second request,
+    /// from another window, cannot stop the first.
+    compactions: Mutex<HashSet<String>>,
+}
+
+/// A task's compaction at the user's request, until it ends.
+pub(super) struct ManualCompaction<'a> {
+    runs: &'a Runs,
+    session_id: String,
+}
+
+impl Drop for ManualCompaction<'_> {
+    fn drop(&mut self) {
+        lock(&self.runs.compactions).remove(&self.session_id);
+    }
 }
 
 #[derive(Default)]
@@ -674,6 +690,17 @@ impl Runs {
 
     pub(super) fn is_running(&self, session_id: &str) -> bool {
         self.state().run_of(session_id).is_some()
+    }
+
+    /// Mark `session_id` as compacting at the user's request, unless it
+    /// already is; the mark goes with the answer.
+    pub(super) fn begin_compaction(&self, session_id: &str) -> Option<ManualCompaction<'_>> {
+        lock(&self.compactions)
+            .insert(session_id.to_string())
+            .then(|| ManualCompaction {
+                runs: self,
+                session_id: session_id.to_string(),
+            })
     }
 
     pub(super) fn queue_snapshot(&self, session_id: &str) -> AgentDesktopQueueSnapshot {
@@ -2082,9 +2109,14 @@ impl RunWatch {
                 events.publish(AgentRunEvent::Compacted);
                 events.publish(AgentRunEvent::HistoryReplaced);
             }
-            AgentSessionEvent::CompactionEnd {
-                error: Some(error), ..
-            } => log::warn!("Agent compaction failed: {error}"),
+            // A compaction that failed, or that Stop or an extension cancelled,
+            // still ends: the desktop stops saying it is under way.
+            AgentSessionEvent::CompactionEnd { error, .. } => {
+                if let Some(error) = error {
+                    log::warn!("Agent compaction failed: {error}");
+                }
+                events.publish(AgentRunEvent::CompactionStopped);
+            }
             AgentSessionEvent::PersistenceError(_) => {
                 // Store adapters latch the typed failure for visible retry.
                 // Pi's generic error string can contain paths or values.
@@ -2138,6 +2170,48 @@ mod tests {
     use super::*;
     use crate::agent::attachments::split_attachment_prompt;
     use crate::agent::tests::{Harness, eventually, finished};
+
+    /// Every compaction that starts says how it ended: a failed or stopped
+    /// one too, so the desktop stops saying it is under way.
+    #[test]
+    fn every_compaction_that_starts_reports_its_end() {
+        use pi_coding_agent::CompactionReason;
+        let (events, mut receiver) = RunEvents::new(
+            crate::agent::AgentEventDispatcher::new(Arc::new(
+                crate::agent::tests::Recorder::default(),
+            )),
+            "task",
+            "run",
+        );
+        let watch = RunWatch {
+            state: Arc::default(),
+            shells: ShellProgress::new(None),
+        };
+        let live = Mutex::new(LiveTimeline::default());
+        let start = AgentSessionEvent::CompactionStart {
+            reason: CompactionReason::Threshold,
+        };
+        let ends = [(Some("the model refused".to_string()), false), (None, true)];
+        for (error, aborted) in ends {
+            watch.observe(&start, &live, &events);
+            watch.observe(
+                &AgentSessionEvent::CompactionEnd {
+                    reason: CompactionReason::Threshold,
+                    result: None,
+                    aborted,
+                    will_retry: false,
+                    error,
+                },
+                &live,
+                &events,
+            );
+            assert!(matches!(receiver.try_recv(), Ok(AgentRunEvent::Compacting)));
+            assert!(
+                matches!(receiver.try_recv(), Ok(AgentRunEvent::CompactionStopped)),
+                "aborted: {aborted}"
+            );
+        }
+    }
 
     #[test]
     fn external_only_markers_retain_revision_after_a_turn_finishes() {
