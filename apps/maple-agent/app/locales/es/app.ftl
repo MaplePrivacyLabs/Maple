@@ -1467,6 +1467,26 @@ chat-conversation = Conversación
 chat-history-loading = Cargando historial…
 chat-history-newer = Cargar mensajes más recientes
 chat-jump-latest = Ir a lo más reciente
+# The jump button's spoken name; $status is what it shows, such as Maple has a question.
+chat-jump-label = Ir a lo más reciente, { $status }
+# $count is how many replies arrived.
+chat-jump-new = { $count ->
+    [one] mensaje nuevo
+   *[other] mensajes nuevos
+}
+# $count is how many replies arrived since the reader scrolled up.
+chat-jump-new-label = { $count ->
+    [one] { $count } mensaje nuevo
+   *[other] { $count } mensajes nuevos
+}
+# $date is the day the task started: Today, Yesterday or a date such as Nov 21.
+chat-history-start = Inicio de la tarea · { $date }
+chat-day-today = Hoy
+chat-day-yesterday = Ayer
+# $month is a translated short month name; $day is a number.
+chat-day = { $day } { $month }
+# $day is Today, Yesterday or a date such as Nov 21; $time is the time as HH:MM.
+chat-date = { $day } · { $time }
 chat-image-unavailable = Imagen no disponible
 chat-background = en segundo plano
 chat-stop = Detener

@@ -43,6 +43,7 @@ mod attachments;
 mod dialogs;
 mod effort;
 mod feedback;
+mod jump;
 mod navigation;
 mod paging;
 mod project_folder;
@@ -70,9 +71,7 @@ use self::navigation::ApplicationVimState;
 #[cfg(test)]
 use self::sidebar::SessionActivity;
 use self::sidebar::{Sidebar, SidebarEvent, TaskActivity, session_summary_eq};
-use self::transcript::{
-    ActiveSubagent, PlanEntry, PlanStatus, plan_entries, plan_finished, render_question_card,
-};
+use self::transcript::{ActiveSubagent, PlanEntry, PlanStatus, plan_entries, plan_finished};
 
 gpui::actions!(
     chat,
@@ -876,6 +875,9 @@ pub struct ChatScreen {
     /// Live row entrances and reveals in the transcript, kept here so a
     /// row scrolled away and back never replays them.
     row_motion: transcript::RowMotion,
+    /// The date chip, the jump button and the question card's row at the
+    /// transcript's tail.
+    floating: jump::Floating,
     /// When the task in `loading_session` started opening, for the header
     /// spinner's delay.
     loading_since: Option<std::time::Instant>,
@@ -1783,6 +1785,7 @@ impl ChatScreen {
             transcript_focus: None,
             awaiting_first_token: false,
             row_motion: transcript::RowMotion::default(),
+            floating: jump::Floating::default(),
             loading_since: None,
             toggled_tools: HashSet::new(),
             turns: turn::Turns::default(),
@@ -3367,14 +3370,22 @@ impl ChatScreen {
         if !mode.is_reload() {
             return true;
         }
+        // A jump to the card that rode on a recovery goes where it asked.
+        let to_card = self.card_reload_pending();
         self.reload_pending = false;
         if !self.is_selected(session_id) {
             cx.notify();
             return false;
         }
         if matches!(mode, LoadMode::Recover)
+            && !to_card
             && (self.pages.after || !self.list_state.is_following_tail())
         {
+            // As a reload that fails: an answer kept to take the keys when
+            // it landed waits for the next jump, not the next scroll down.
+            if !self.list_state.is_following_tail() {
+                self.question_focus_pending = false;
+            }
             cx.notify();
             return false;
         }
@@ -3458,6 +3469,10 @@ impl ChatScreen {
                     Ok(detail) => detail,
                     Err(message) => {
                         this.finish_loading(&session_id);
+                        // A jump that could not reload leaves the answer for the next jump.
+                        if mode.is_reload() && !this.list_state.is_following_tail() {
+                            this.question_focus_pending = false;
+                        }
                         this.sync_sidebar_selection(cx);
                         this.notice = Some(message.into());
                         cx.notify();
@@ -3472,6 +3487,7 @@ impl ChatScreen {
                 let local_events_changed = current != revision;
                 if local_events_changed && retries > 0 {
                     this.load_session(&session_id, mode, retries - 1, cx);
+                    this.carry_card_reload(generation);
                     return;
                 }
                 // The response's cutoff includes live partials. Keep newer
@@ -3526,6 +3542,7 @@ impl ChatScreen {
                         this.set_active_session(detail.session, detail.timeline, summaries, cx);
                         if switching {
                             this.row_motion.switch_task(motion::now());
+                            this.floating.reset();
                         }
                         // A different existing root is persisted by set_active_session;
                         // explicit opens in the same root also count as recent use.
@@ -3632,7 +3649,8 @@ impl ChatScreen {
         self.derived.clear();
         self.messages = Default::default();
         self.list_state
-            .reset_with_uniform_height(self.timeline.len(), TRANSCRIPT_ROW_ESTIMATE);
+            .reset_with_uniform_height(self.list_rows(), TRANSCRIPT_ROW_ESTIMATE);
+        self.restore_card_focus();
         if let Some(old_navigation_order) = old_navigation_order {
             self.reconcile_timeline_application_selection(&old_navigation_order);
         }
@@ -3668,7 +3686,7 @@ impl ChatScreen {
             settings.chat_font_size,
         );
         if !self.timeline.is_empty() {
-            self.list_state.remeasure_items(0..self.timeline.len());
+            self.list_state.remeasure_items(0..self.list_rows());
         }
         // Settings is a different mounted entity, so its focus handle becomes
         // stale when Chat is restored even when no preference changed. This
@@ -3898,6 +3916,7 @@ impl ChatScreen {
             self.withdraw_first_send(cx);
         }
         let left = self.selected_session.clone();
+        self.floating.reset();
         if self.btw.is_some() {
             self.close_side_thread(cx);
         }
@@ -3934,6 +3953,9 @@ impl ChatScreen {
         self.replace_timeline(Vec::new());
         self.reset_transcript_view(cx);
         self.reset_question_card(cx);
+        // The card leaves with its task: an answer box that had the keys
+        // hands them back.
+        self.release_answered_card();
         self.refresh_session_mcp(cx);
         left
     }
@@ -4046,6 +4068,7 @@ impl ChatScreen {
         self.question_step_answers.clear();
         self.question_collapsed = false;
         if let Some(input) = self.pending_question_input.take() {
+            self.note_answer_left(input.read(cx).focus_handle(cx));
             input.update(cx, |input, cx| input.clear(cx));
         }
         if self.current_question().is_some() {
@@ -4878,6 +4901,9 @@ impl ChatScreen {
 
     /// Ctrl-1 to Ctrl-9 submits a single choice or toggles a multi-select option.
     fn pick_and_submit_question_option(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.question_out_of_view(cx) {
+            return;
+        }
         let Some(question) = self.current_question() else {
             return;
         };
@@ -4961,7 +4987,11 @@ impl ChatScreen {
             return;
         }
         if self.current_question().is_some() {
-            self.skip_question(cx);
+            // Never skip, or deny, a card the reader cannot see: Escape
+            // brings it into view first, as the answer keys do.
+            if !self.question_out_of_view(cx) {
+                self.skip_question(cx);
+            }
             return;
         }
         if let Some(selection) = self.selection.clone()
@@ -5322,7 +5352,11 @@ impl ChatScreen {
             // message nobody reads and look like a stall.
             self.notice = Some(UiText::key("chat-answer-first"));
             self.question_collapsed = false;
-            self.question_focus_pending = true;
+            // Further up the thread, the card is below the reader: go to it,
+            // and the landing hands its answer the keys.
+            if !self.question_out_of_view(cx) {
+                self.question_focus_pending = true;
+            }
             cx.notify();
             return;
         }
@@ -6048,7 +6082,15 @@ impl ChatScreen {
                     // update first.
                     cx.defer(move |cx| {
                         if let Some(chat) = chat.upgrade() {
-                            chat.update(cx, |chat, cx| chat.submit_question(cx));
+                            chat.update(cx, |chat, cx| {
+                                // Typing still lands in an answer scrolled
+                                // away; Enter brings the card into view
+                                // first, as the answer keys do, and keeps
+                                // the draft.
+                                if !chat.question_out_of_view(cx) {
+                                    chat.submit_question(cx);
+                                }
+                            });
                         }
                     });
                 })
@@ -6182,6 +6224,7 @@ impl ChatScreen {
                     .retain(|question| question.request_id != request_id);
                 if displayed {
                     self.reset_question_card(cx);
+                    self.release_answered_card();
                 }
                 self.sync_sidebar_activity(cx);
             }
@@ -6218,6 +6261,7 @@ impl ChatScreen {
         self.pending_questions
             .retain(|queued| queued.request_id != question.request_id);
         self.reset_question_card(cx);
+        self.release_answered_card();
         self.sync_sidebar_activity(cx);
         cx.notify();
         let backend = self.backend.clone();
@@ -6661,11 +6705,13 @@ impl ChatScreen {
             None => {
                 let index = self.timeline.len();
                 self.timeline_index.insert(item.id.clone(), (index, 0));
-                self.row_motion.arrive(
-                    &item.id,
-                    motion::now(),
-                    self.list_state.is_following_tail(),
-                );
+                let following = self.list_state.is_following_tail();
+                self.row_motion.arrive(&item.id, motion::now(), following);
+                // Read from up the thread, it counts on the jump button.
+                if !following {
+                    self.floating
+                        .note_arrival(&item.item_type, item.role.as_deref());
+                }
                 // A message from the user ends the turn before it, whose
                 // reply may now carry the card of what the turn changed.
                 let settled = self.turns.tail_reply().filter(|_| turn::starts_turn(&item));
@@ -7309,7 +7355,10 @@ impl ChatScreen {
                 // draft. Resolving the shown request resets every stage,
                 // including saved steps, free text and its placeholder.
                 if showing {
+                    // Answered elsewhere (a paired computer): the card goes
+                    // as if answered here, keys and all.
                     self.reset_question_card(cx);
+                    self.release_answered_card();
                 }
                 self.sync_sidebar_activity(cx);
             }
@@ -7410,7 +7459,11 @@ impl ChatScreen {
                     self.question_selected.clear();
                     self.question_collapsed = false;
                     self.ensure_question_input(cx);
-                    self.question_focus_pending = true;
+                    // Only at the end: arriving further up, it waits for
+                    // the jump, so scrolling down later does not move the
+                    // keys out of the composer mid-word.
+                    self.question_focus_pending =
+                        self.list_state.is_following_tail() || self.floating.glide.is_some();
                 }
             }
             AgentServiceEvent::Run {
@@ -7473,6 +7526,7 @@ impl ChatScreen {
         if self.pending_questions.len() != before {
             if self.is_selected(session_id) {
                 self.reset_question_card(cx);
+                self.release_answered_card();
             }
             self.sync_sidebar_activity(cx);
         }
@@ -7591,6 +7645,12 @@ impl ChatScreen {
                     .is_none_or(|active| active == run_id);
                 if owns_session {
                     self.active_runs.remove(session_id);
+                    if self.is_selected(session_id) {
+                        self.floating.run_finished(
+                            matches!(terminal, maple_agent::agent::AgentRunTerminal::Failed),
+                            self.at_thread_end(),
+                        );
+                    }
                     // The markers follow the latest terminal: a completion
                     // or a failure off screen sets one; a stop sets none.
                     // Opening the task (`set_active_session`) is the only
@@ -7751,7 +7811,7 @@ impl ChatScreen {
         }
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.refresh_locale(cx));
-        self.list_state.remeasure_items(0..self.timeline.len());
+        self.list_state.remeasure_items(0..self.list_rows());
     }
 }
 
@@ -7806,7 +7866,7 @@ impl Render for ChatScreen {
         // items validate as unavailable and shortcuts fall through. The
         // login screen's fields leaving, or a rename field closing, can
         // leave it that way; the screen takes focus back.
-        if window.focused(cx).is_none() {
+        if self.answer_had_keys(window) || window.focused(cx).is_none() {
             self.screen_focus_pending = true;
         }
         if self.screen_focus_pending
@@ -7823,9 +7883,12 @@ impl Render for ChatScreen {
                 window.focus(&handle, cx);
             }
         }
+        // A question is the thread's last row: its answer takes focus once
+        // the reader is at the end, not while they read further up.
         if self.question_focus_pending
             && self.project_folder_dialog.is_none()
             && self.lightbox.is_none()
+            && (self.list_state.is_following_tail() || self.current_question().is_none())
         {
             self.question_focus_pending = false;
             if self.application_vim_enabled {
@@ -7883,46 +7946,6 @@ impl Render for ChatScreen {
                 .on_scroll(cx.listener(Self::scroll_transcript_from_pane))
                 .child(self.render_transcript(window, cx))
                 .children(self.render_under_transcript(window, cx))
-                .when_some(self.current_question(), |container, question| {
-                    let input = self.pending_question_input.clone();
-                    let step = self.question_step;
-                    let enter = gpui::ElementId::Name(
-                        format!("question-card-enter-{}", question.request_id).into(),
-                    );
-                    // Each option shows the key bound to it right now. One
-                    // keymap lookup per option on show; a card has a handful.
-                    let key_labels = question
-                        .questions
-                        .get(step.min(question.questions.len().saturating_sub(1)))
-                        .filter(|entry| entry.permission.is_none())
-                        .map(|entry| {
-                            (0..entry.options.len().min(9))
-                                .map(|index| question_key_label(index, window))
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default();
-                    // Same column and gutter as the composer under it. Like
-                    // the cards above the composer, a new question rises in
-                    // and leaves at once.
-                    container.child(motion::slide_in(
-                        div().w_full().max_w(CONTENT_WIDTH).mx_auto().px_6().child(
-                            render_question_card(
-                                question,
-                                step,
-                                self.question_collapsed,
-                                input,
-                                &self.question_selected,
-                                &key_labels,
-                                self.permission_mode,
-                                &self.messages,
-                                cx,
-                            ),
-                        ),
-                        enter,
-                        motion::ENTER,
-                        rise,
-                    ))
-                })
                 .child(
                     div()
                         .relative()

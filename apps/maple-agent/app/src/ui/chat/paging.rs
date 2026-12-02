@@ -11,7 +11,7 @@ use maple_agent::agent::AgentTimelineItem;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
-const MAX_ROWS: usize = 2000;
+pub(super) const MAX_ROWS: usize = 2000;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 /// A finished reply that streamed in and names a picture, but has no list
 /// of saved pictures yet: rows read from history already carry theirs.
@@ -33,6 +33,8 @@ pub(super) struct TranscriptPages {
     pub after: bool,
     pub epoch: Option<i64>,
     pub loading: bool,
+    /// The page in flight is older history, not newer.
+    pub loading_older: bool,
     /// The row count older history was last requested for near the top.
     /// Leaving the top rearms it, so a failure is not retried every frame.
     pub top_load: Option<usize>,
@@ -215,6 +217,7 @@ pub(super) fn item_bytes(item: &AgentTimelineItem) -> usize {
 
 impl ChatScreen {
     pub(super) fn transcript_scrolled(&mut self, start: usize, end: usize, cx: &mut Context<Self>) {
+        self.note_transcript_scroll(cx);
         self.request_visible_attachment_images(start, end, cx);
         if start < 5 && self.pages.before {
             self.load_history_page(true, cx);
@@ -244,6 +247,7 @@ impl ChatScreen {
         };
         let Some(identity) = identity else { return };
         self.pages.loading = true;
+        self.pages.loading_older = older;
         let generation = self.pages.generation;
         let backend = self.backend.clone();
         let user = self.user_id.clone();
@@ -360,6 +364,7 @@ impl ChatScreen {
     }
 
     pub(super) fn rebuild_window(&mut self, anchor: Option<(String, ListOffset)>) {
+        self.floating.forget_scroll();
         self.timeline_index = self
             .timeline
             .iter()
@@ -391,12 +396,26 @@ impl ChatScreen {
             .weights
             .retain(|id| self.timeline_index.contains_key(id));
         self.list_state
-            .reset_with_uniform_height(self.timeline.len(), super::TRANSCRIPT_ROW_ESTIMATE);
+            .reset_with_uniform_height(self.list_rows(), super::TRANSCRIPT_ROW_ESTIMATE);
+        self.restore_card_focus();
         if let Some((id, mut offset)) = anchor
             && let Some((index, _)) = self.timeline_index.get(&id)
         {
+            // The first row carries the space above the thread; a row that
+            // gains or loses that place keeps its content where it was.
+            let start = super::transcript::THREAD_START;
+            match (offset.item_ix == 0, *index == 0) {
+                (true, false) => {
+                    offset.offset_in_item = (offset.offset_in_item - start).max(gpui::px(0.))
+                }
+                (false, true) => offset.offset_in_item += start,
+                _ => {}
+            }
             offset.item_ix = *index;
             self.list_state.scroll_to(offset);
+            // The same row on top at another index is not the reader moving
+            // the list: a glide under way carries on.
+            self.reanchor_glide();
         }
     }
 
@@ -772,9 +791,11 @@ mod tests {
             chat.replace_timeline(vec![stored(100, "Current")]);
             chat.pages.epoch = Some(0);
             chat.pages.before = true;
+            // The first row also holds the space above the thread, which
+            // the anchored row gives up once older rows come before it.
             chat.list_state.scroll_to(ListOffset {
                 item_ix: 0,
-                offset_in_item: gpui::px(23.),
+                offset_in_item: super::super::transcript::THREAD_START + gpui::px(23.),
             });
             let anchored = chat.timeline[0].id.clone();
 
