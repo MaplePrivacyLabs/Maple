@@ -517,7 +517,7 @@ mod tests {
     };
     use crate::model_config::{
         ModelAliasTargets, ModelPlan, AUTO_POWERFUL_MODEL_ID, AUTO_QUICK_MODEL_ID,
-        DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
+        DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID, ERGO_MODEL_ID,
         GLM_5_3_FLASH_MODEL_ID, GLM_5_3_MODEL_ID, KIMI_K3_1_PRO_MODEL_ID, QUICK_MODEL_ID,
     };
     use crate::provider_registry::{
@@ -788,22 +788,22 @@ mod tests {
                 expected_source: RouteSelectionSource::StaticSplit,
             },
             Case {
-                name: "explicit K3.1 Pro is independent of the auto target",
-                selector: KIMI_K3_1_PRO_MODEL_ID,
+                name: "explicit Ergo routes exclusively to dedicated i03",
+                selector: ERGO_MODEL_ID,
                 plan: ModelPlan::Paid,
                 bucket: 73,
                 continuum_available: true,
                 expected_access: true,
-                expected_public_model: KIMI_K3_1_PRO_MODEL_ID,
+                expected_public_model: ERGO_MODEL_ID,
                 expected_provider: "maple-i03",
-                expected_provider_model: KIMI_K3_1_PRO_MODEL_ID,
+                expected_provider_model: ERGO_MODEL_ID,
                 expected_source: RouteSelectionSource::StaticSplit,
             },
             Case {
-                name: "explicit K3.1 Pro shared Tinfoil bucket",
+                name: "explicit K3.1 Pro routes on shared Tinfoil",
                 selector: KIMI_K3_1_PRO_MODEL_ID,
                 plan: ModelPlan::Paid,
-                bucket: 0,
+                bucket: 73,
                 continuum_available: true,
                 expected_access: true,
                 expected_public_model: KIMI_K3_1_PRO_MODEL_ID,
@@ -821,7 +821,7 @@ mod tests {
                 expected_public_model: KIMI_K3_1_PRO_MODEL_ID,
                 expected_provider: "tinfoil",
                 expected_provider_model: KIMI_K3_1_PRO_MODEL_ID,
-                expected_source: RouteSelectionSource::Fallback,
+                expected_source: RouteSelectionSource::StaticSplit,
             },
             Case {
                 name: "explicit GLM 5.3 Tinfoil bucket",
@@ -919,8 +919,7 @@ mod tests {
                 case.name
             );
             let weighted_model = case.expected_public_model == GLM_5_3_MODEL_ID
-                || case.expected_public_model == QUICK_MODEL_ID
-                || case.expected_public_model == KIMI_K3_1_PRO_MODEL_ID;
+                || case.expected_public_model == QUICK_MODEL_ID;
             let expected_bucket = if weighted_model && case.continuum_available {
                 Some(case.bucket)
             } else {
@@ -2537,17 +2536,14 @@ mod tests {
     }
 
     #[test]
-    fn stock_kimi_uses_ready_i03_and_falls_back_to_shared_tinfoil() {
+    fn ergo_uses_ready_i03_without_shared_fallback_and_kimi_uses_shared_tinfoil() {
         let i03 = ProviderId::Maple(MapleInstanceId::I03);
-        let model = KIMI_K3_1_PRO_MODEL_ID;
+        let model = ERGO_MODEL_ID;
         let i03_route = RouteKey {
             provider: i03,
             provider_model_id: model.to_owned(),
         };
-        let shared_route = RouteKey {
-            provider: ProviderId::Tinfoil,
-            provider_model_id: model.to_owned(),
-        };
+        let i03_only = ConfiguredProviders::none().with_provider(i03);
         let shared_only = ConfiguredProviders::none().with_provider(ProviderId::Tinfoil);
         // i03 with its approved release withheld: the client builds no direct
         // target or transport for it, so it is never ready, while every other
@@ -2582,24 +2578,37 @@ mod tests {
             request.account_uuid = uuid_for_bucket(75);
             request.surface = surface;
 
-            // Until i03 attests against its approved release, shared Tinfoil
-            // serves every account, including one whose bucket is i03's.
+            let mut kimi_request = intent(KIMI_K3_1_PRO_MODEL_ID, KIMI_K3_1_PRO_MODEL_ID);
+            kimi_request.account_uuid = uuid_for_bucket(75);
+            kimi_request.surface = surface;
+
+            // Until i03 attests against its approved release, Ergo has no
+            // eligible route, while Kimi serves directly from shared Tinfoil.
             for proxies in [
                 &unconfigured,
                 &proxy_router_with_both_providers(),
                 &proxy_router_with_both_providers()
                     .with_maple_api_key(Some("test-key".to_string())),
             ] {
-                let shared = router
-                    .select_active_completion_route(proxies, &request)
-                    .unwrap();
-                assert_eq!(shared.provider, ProviderId::Tinfoil);
-                assert_eq!(shared.selection_source, RouteSelectionSource::Fallback);
-                assert_eq!(shared.public_model_id, model);
-                assert_eq!(shared.provider_model_id, model);
-                assert_eq!(shared.response_model_id, model);
+                assert_eq!(
+                    router
+                        .select_active_completion_route(proxies, &request)
+                        .unwrap_err(),
+                    ProviderRoutingError::NoEligibleRoute(model.to_owned())
+                );
                 assert_eq!(
                     router.model_availability(proxies, &[model])[model],
+                    ModelAvailability::NotConfigured
+                );
+
+                let kimi = router
+                    .select_active_completion_route(proxies, &kimi_request)
+                    .unwrap();
+                assert_eq!(kimi.provider, ProviderId::Tinfoil);
+                assert_eq!(kimi.selection_source, RouteSelectionSource::StaticSplit);
+                assert_eq!(
+                    router.model_availability(proxies, &[KIMI_K3_1_PRO_MODEL_ID])
+                        [KIMI_K3_1_PRO_MODEL_ID],
                     ModelAvailability::Available(shared_only)
                 );
             }
@@ -2615,7 +2624,7 @@ mod tests {
             assert_eq!(dedicated.public_model_id, model);
             assert_eq!(dedicated.provider_model_id, model);
             assert_eq!(dedicated.response_model_id, model);
-            assert_eq!(dedicated.bucket, Some(75));
+            assert_eq!(dedicated.bucket, None);
             assert_eq!(
                 dedicated.selection_source,
                 RouteSelectionSource::StaticSplit
@@ -2623,7 +2632,7 @@ mod tests {
             assert_eq!(dedicated.identity().route_key(), i03_route);
             assert_eq!(
                 router.model_availability(&ready, &[model])[model],
-                ModelAvailability::Available(shared_only.with_provider(i03))
+                ModelAvailability::Available(i03_only)
             );
             assert_eq!(
                 router
@@ -2631,112 +2640,43 @@ mod tests {
                     .unwrap()
                     .eligible_routes
                     .len(),
-                2
+                1
             );
 
-            let mut counts = [0; 2];
-            let mut fresh = request.clone();
-            for bucket in 0..100u8 {
-                fresh.account_uuid = Uuid::from_u128(u128::from(bucket) + 200);
-                let selected = router
-                    .select_active_completion_route(&ready, &fresh)
-                    .unwrap();
-                counts[usize::from(selected.provider == i03)] += 1;
-                assert_eq!(
-                    selected.provider,
-                    if bucket == 0 {
-                        ProviderId::Tinfoil
-                    } else {
-                        i03
-                    }
-                );
-                assert_eq!(selected.proxy.provider_name, selected.provider.as_str());
-                assert_eq!(selected.provider_model_id, model);
-            }
-            assert_eq!(counts, [1, 99]);
+            // Even with i03 ready, Kimi stays exclusively on shared Tinfoil.
+            let kimi = router
+                .select_active_completion_route(&ready, &kimi_request)
+                .unwrap();
+            assert_eq!(kimi.provider, ProviderId::Tinfoil);
+            assert_eq!(kimi.selection_source, RouteSelectionSource::StaticSplit);
+            assert_eq!(
+                router.model_availability(&ready, &[KIMI_K3_1_PRO_MODEL_ID])
+                    [KIMI_K3_1_PRO_MODEL_ID],
+                ModelAvailability::Available(shared_only)
+            );
 
-            // An account warmed on shared Tinfoil keeps that route while it
-            // stays eligible.
-            let mut warmed = request.clone();
-            warmed.account_uuid = uuid_for_bucket(175);
-            let shared = router
-                .select_active_completion_route(&unconfigured, &warmed)
-                .unwrap();
-            router.remember_route(&warmed, &shared);
-            let sticky = router
-                .select_active_completion_route(&ready, &warmed)
-                .unwrap();
-            assert_eq!(sticky.provider, ProviderId::Tinfoil);
-            assert_eq!(sticky.selection_source, RouteSelectionSource::Sticky);
-
-            // A planned but unsent attempt on i03 may move to shared Tinfoil,
-            // the same model, and no further.
-            let retry = router
-                .select_active_completion_route_excluding(
-                    &ready,
-                    &request,
-                    &HashSet::from([i03_route.clone()]),
-                )
-                .unwrap();
-            assert_eq!(retry.provider, ProviderId::Tinfoil);
-            assert_eq!(retry.selection_source, RouteSelectionSource::Fallback);
+            // Excluding i03 leaves no fallback route for Ergo.
             assert_eq!(
                 router
                     .select_active_completion_route_excluding(
                         &ready,
                         &request,
-                        &HashSet::from([i03_route.clone(), shared_route.clone()])
+                        &HashSet::from([i03_route.clone()]),
                     )
                     .unwrap_err(),
                 ProviderRoutingError::NoEligibleRoute(model.to_owned())
             );
 
-            // A saturated or failing i03 moves new requests to shared Tinfoil.
+            // A saturated or failing i03 reports capacity; no shared provider
+            // or other guest stands in for Ergo.
             open_route_with_capacity_failure(&router, i03, model, model, 503, 60);
-            let fallback = router
-                .select_active_completion_route(&ready, &request)
-                .unwrap();
-            assert_eq!(fallback.provider, ProviderId::Tinfoil);
-            assert_eq!(fallback.selection_source, RouteSelectionSource::Fallback);
-            assert_eq!(fallback.public_model_id, model);
-            assert_eq!(
-                router.model_availability(&ready, &[model])[model],
-                ModelAvailability::Available(shared_only)
-            );
-
-            // Shared capacity is a separate resource: its failure leaves i03
-            // serving, including the one shared bucket.
-            let other_router = ProviderRouter::default();
-            open_route_with_capacity_failure(
-                &other_router,
-                ProviderId::Tinfoil,
-                model,
-                model,
-                429,
-                60,
-            );
-            let mut shared_bucket = request.clone();
-            shared_bucket.account_uuid = uuid_for_bucket(0);
-            let moved = other_router
-                .select_active_completion_route(&ready, &shared_bucket)
-                .unwrap();
-            assert_eq!(moved.provider, i03);
-            assert_eq!(moved.selection_source, RouteSelectionSource::Fallback);
-            assert_eq!(
-                other_router.model_availability(&ready, &[model])[model],
-                ModelAvailability::Available(ConfiguredProviders::none().with_provider(i03))
-            );
-
-            // With both routes unavailable the model reports capacity. No
-            // other model or guest stands in.
-            open_route_with_capacity_failure(&other_router, i03, model, model, 503, 60);
             assert!(matches!(
-                other_router.select_active_completion_route(&ready, &request),
+                router.select_active_completion_route(&ready, &request),
                 Err(ProviderRoutingError::CapacityUnavailable { model: unavailable, .. })
                     if unavailable == model
             ));
             assert!(matches!(
-                other_router.model_availability(&ready, &[model])[model],
+                router.model_availability(&ready, &[model])[model],
                 ModelAvailability::Unavailable { .. }
             ));
         }
