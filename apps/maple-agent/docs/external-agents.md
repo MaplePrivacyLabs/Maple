@@ -21,8 +21,9 @@ its selection. CUA and custom MCP servers have independent switches.
 An integration enabled in Settings but unavailable on the device remains
 visible in the composer and links to Settings for setup.
 The runtime checks CLI installation before enabling a provider and again
-when launching it. Maple is built in and has no version or sign-in probe. External agents work in the desktop app's tasks; a task
-started over ACP does not get them.
+when launching it. Maple is built in and has no version or sign-in probe.
+External agents work in the desktop app's tasks; a task started over ACP
+does not get them.
 
 The tools are:
 
@@ -32,12 +33,12 @@ The tools are:
 | `agent_start` | Start an agent on a self-contained briefing. Blocking by default; `background: true` returns at once. |
 | `agent_send` | Give a started agent more instructions in the same thread. |
 | `agent_status` | Read an agent's status, last message, changed files, and commands. |
-| `agent_cancel` | Stop an agent's current turn and its process. The thread stays on disk; the next `agent_send` resumes it in a fresh process. |
+| `agent_cancel` | Stop an agent's current turn. A CLI agent's process ends and its thread stays on disk, so the next `agent_send` resumes it in a fresh process; a Maple subagent keeps its session in memory. |
 
 All tools except `list_agent_providers` take `provider` (`"codex"`,
-`"claude"`, `"grok"` or `"antigravity"`). `agent_start` also accepts
-`"maple"` and takes optional
-`model`, `effort`, and `cwd`. `cwd` must be inside the project root.
+`"claude"`, `"grok"`, `"antigravity"` or `"maple"`). `agent_start` also
+takes optional `model`, `effort`, and `cwd`, and `agent_send` optional
+`model` and `effort` for its turn. `cwd` must be inside the project root.
 
 A result has Paseo's shape: a status line, the agent ID, an optional thread ID, the
 files changed and commands run, the agent's last message inside an
@@ -54,20 +55,34 @@ asks to approve goes through the task's permission gate (see
 
 Enable Maple in Settings > Integrations and select it for the task to list
 it in `list_agent_providers`. Call `agent_start` with `provider: "maple"` and
-a self-contained briefing. The subagent runs one foreground turn in a fresh
-in-memory session. It uses the task's current model unless `model` names a
-Maple catalog model. Its requests use the Maple API, and `effort` is clamped
-to the selected model's supported thinking levels.
+a self-contained briefing. The subagent is a Maple model session in the
+task's own process. It uses the task's current model and thinking level
+unless `model` names a Maple catalog model, which starts at the level its
+catalog entry recommends. Its requests use the Maple API, and `effort` is
+clamped to the selected model's supported thinking levels. A blank `model`
+or `effort` counts as omitted.
 
 The subagent gets project instructions and skills, the enabled core and web
 tools, image reading, and `todo_write`. Its calls share the task's permission
-mode and any approval cards appear under the parent task. It reports any
-questions in its reply to the calling model.
+mode and any approval cards appear under the parent task. It has no question
+tool: it reports any questions in its reply, and the calling model answers
+with `agent_send`. `answers` does not apply to it.
+
+Under the five tools a Maple subagent works as a CLI agent does: blocking or
+`background: true` turns, the notice and hidden result when a background
+turn ends, `agent_status`, `agent_cancel`, the tool row, the row above the
+composer with Stop, and the cap of four agents per task. `agent_send` starts
+the next turn in the same session, so the subagent keeps its conversation;
+the call's `model` and `effort` apply from that turn on. A send while a turn
+runs is refused, as for a CLI agent. Stop and `agent_cancel` end the turn,
+withdrawing any approval card it waits on, and keep the session for the next
+send. Stopping the parent run stops a subagent it waits on.
 
 The tool row shows text, shell commands, changed files, and todos while the
-subagent works. Stop on the row ends the child and returns a cancelled result
-to the parent. Stopping the parent run also stops the child. Background
-turns, follow-up tools, and resumption are available only for CLI providers.
+subagent works. Its session lives in memory: it ends, without a report, when
+its task is unloaded or deleted and when Maple stops. After that, `agent_send`
+and `agent_status` refuse it and say to start a new agent. Saving subagent
+sessions so they can be resumed is not built yet.
 
 ## Skills
 
@@ -297,25 +312,27 @@ task ends its agents without a report.
 
 ## Restarts
 
-An agent's process ends when Maple stops, but its session lives on with its
-vendor, and the task keeps a record of each agent: an entry in its session
+A CLI agent's process ends when Maple stops, but its session lives on with
+its vendor, and the task keeps a record of each agent, Maple subagents too: an entry in its session
 that the model and the transcript never see, written when a turn starts,
 when the agent's session is confirmed, and when the turn ends. It holds the
 agent's ID, provider, session ID, folder and last activity, and goes with
 the task, on whichever computer runs it. As Paseo does with its agents:
 
-- `agent_send` or `agent_status` for an agent this run of Maple has not
+- `agent_send` or `agent_status` for a CLI agent this run of Maple has not
   seen opens it again from its latest record on the task's current branch.
   Nothing starts until its next turn, which resumes its session in the
   task's current mode. An agent whose session was never confirmed cannot be
-  resumed.
+  resumed. Both tools refuse a Maple subagent known only from its record:
+  its session is not kept yet, so the model is told to start a new agent.
 - New agents are numbered past the ones the task has recorded.
 - When a task next runs after a restart (a message, or anything else that
   loads it to run), an agent its records leave working or waiting did not
   finish its turn. Maple records it as cancelled, shows the same notice as a
   stopped turn ("External agent grok-1 (Grok Build) was interrupted."), and
   gives the model one message it reads with that run, naming each such
-  agent. One that never had a session is named as one to start again.
+  agent. One that never had a session, and any Maple subagent, is named
+  as one to start again.
   Nothing resumes on its own: the model decides whether to continue.
 - A question or approval the agent was waiting on went with its process.
 
@@ -352,12 +369,32 @@ a turn, in one or stopping, and none starts meanwhile. Deleting a task ends
 its agents within 15 seconds, and an agent going away never reopens a task
 that was closed.
 
+A Maple subagent has a smaller owner of its own (`external_agents/native.rs`)
+with no process or state machine: it holds the child session, takes turns
+and Stops one at a time in the order they come, and translates the session's
+events into the same activity. It writes the same records, and a background
+turn's end leaves the same result entry, notice and hidden message as a CLI
+agent's. It never opens its task again. Each of its writes into the task is
+made under the lock an unload takes to mark the task, so it lands before the
+unload begins or not at all, and closing the task ends the subagent along
+with any report still on its way. A Stop that arrives while a turn is being
+set up is taken before the turn's prompt is first polled, so the prompt never
+starts. A turn whose calling tool is stopped, or whose subagent ends, while
+the turn is being set up is refused before it is recorded or shown; once
+accepted, a blocking turn still stops with its caller and a background turn
+works on without it. A Stop during the prompt keeps aborting it until it
+settles, as Stop does for the task's own run. A turn's tool settings are
+read and applied under the same lock as a change from Settings > Tools, so
+an older reading never replaces a newer change.
+
 ## Limits
 
-- One task may start at most four external agents in one run of Maple. An
-  agent whose command could not start does not count; the others last until
-  the task is deleted or the runtime stops. Agents opened again from their
-  records after a restart count too, but are never refused.
+- One task keeps at most four agents at a time, Maple subagents included.
+  An agent whose command could not start does not count. A CLI agent keeps
+  its place until the task is deleted or the runtime stops, and a Maple
+  subagent until its task is unloaded too, which frees its place. Agents
+  opened again from their records after a restart count too, but are never
+  refused.
 - Flatpak builds report CLI agents as unsupported.
 - Codex 0.143 or newer is required.
 - Maple cannot sign Codex in. The Integrations card says when a sign-in is

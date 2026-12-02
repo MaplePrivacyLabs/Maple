@@ -575,13 +575,6 @@ impl AgentMachine {
         self.activity.pending_permission = self.judging.last().map(|(_, _, label)| label.clone());
     }
 
-    fn busy_message(&self) -> String {
-        format!(
-            "Agent {} is still working on its previous turn. Wait for Maple's notice, or check with {AGENT_STATUS_TOOL}.",
-            self.agent_id
-        )
-    }
-
     fn start(&mut self, call: CallId, spec: StartSpec) {
         if self.shutting_down || matches!(self.phase, Phase::Gone) {
             return self.push(Effect::Started {
@@ -590,7 +583,7 @@ impl AgentMachine {
             });
         }
         if !matches!(self.phase, Phase::Idle) {
-            let busy = self.busy_message();
+            let busy = busy_message(&self.agent_id);
             return self.push(Effect::Started {
                 call,
                 result: Err(busy),
@@ -1568,6 +1561,13 @@ impl AgentMachine {
     }
 }
 
+/// What a caller hears when it gives an agent a turn while one runs.
+pub(super) fn busy_message(agent_id: &str) -> String {
+    format!(
+        "Agent {agent_id} is still working on its previous turn. Wait for Maple's notice, or check with {AGENT_STATUS_TOOL}."
+    )
+}
+
 /// How long the agent has existed at `now`, as its activity says it.
 pub(super) fn elapsed_ms(started: Instant, now: Instant) -> u64 {
     now.duration_since(started)
@@ -1682,7 +1682,7 @@ impl ExternalAgentActivity {
             .collect();
     }
 
-    fn begin_turn(&mut self) {
+    pub(super) fn begin_turn(&mut self) {
         self.status = "running".to_string();
         self.text.clear();
         self.questions.clear();
