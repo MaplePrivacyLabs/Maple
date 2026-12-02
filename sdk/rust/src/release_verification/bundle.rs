@@ -99,10 +99,10 @@ impl VerificationFailure {
         }
     }
 
-    fn verifier(code: &'static str) -> Self {
+    fn verifier(error: &SigstoreError) -> Self {
         Self {
-            code,
-            refreshable: true,
+            code: reason_code(error),
+            refreshable: root_can_cure_verifier_error(error),
         }
     }
 }
@@ -250,11 +250,13 @@ fn verify<'artifact>(
 
     let policy =
         PublicKeyVerificationPolicy::new(approval_key.clone()).require_checkpoint_log_binding();
+    // Installed-root construction failure is distinct from a bundle
+    // verification failure and does not initiate a refresh.
     let verifier = Verifier::new(trusted_root)
-        .map_err(|error| VerificationFailure::verifier(reason_code(&error)))?;
+        .map_err(|error| VerificationFailure::policy(reason_code(&error)))?;
     let result = verifier
         .verify(artifact, &bundle, &policy)
-        .map_err(|error| VerificationFailure::verifier(reason_code(&error)))?;
+        .map_err(|error| VerificationFailure::verifier(&error))?;
     let has_verified_tlog = result.tlog_verified();
     if !has_verified_tlog {
         return Err(VerificationFailure::policy("verification-incomplete"));
@@ -724,6 +726,50 @@ pub(super) fn decode_release_statement(
         .map_err(|_| VerificationFailure::policy("json-syntax-error"))?;
     let statement = ReleaseStatement::from_value(&payload)?;
     Ok((payload, statement))
+}
+
+fn root_can_cure_verifier_error(error: &SigstoreError) -> bool {
+    match error {
+        // This variant is returned before signature verification when the
+        // entry's Rekor key is absent or has not reached its validity start.
+        SigstoreError::TransparencyLog(TransparencyLogError::UnknownLog { .. }) => true,
+        SigstoreError::TransparencyLog(TransparencyLogError::Checkpoint(message)) => {
+            checkpoint_trust_failure(message)
+        }
+        // Signed time was authenticated by a trusted TSA, but that authority's
+        // window excluded it. A corrected authority window can cure this.
+        SigstoreError::Timestamp(TimestampError::OutsideAuthorityValidity { .. }) => true,
+        // sigstore-tsa erases its error type into this string. Only the
+        // documented trust-material failures below are refreshable; token
+        // parsing, message imprints and signature damage are not. The pinned
+        // verifier keeps only the last authority error, so authority order can
+        // cause one ambiguous refresh per cooldown while verification still
+        // fails closed.
+        SigstoreError::Timestamp(TimestampError::Invalid(message)) => {
+            timestamp_trust_failure(message)
+        }
+        _ => false,
+    }
+}
+
+fn checkpoint_trust_failure(message: &str) -> bool {
+    // An origin mismatch is deliberately excluded: it can also be validly
+    // signed for another log, which a newer root would not make acceptable.
+    message.starts_with("trusted root has no valid base URL for the entry's log ")
+}
+
+pub(super) fn timestamp_trust_failure(message: &str) -> bool {
+    // UnknownIssuer can be repaired by replacing the issuer chain. Expiry and
+    // EKU failures are deliberately not matched: the erased error boundary
+    // cannot reliably distinguish a stale chain from a bad signing leaf.
+    const TRUST_FAILURES: &[&str] = &[
+        "no timestamp authorities configured in trusted root",
+        "CMS signer does not match any trusted TSA certificate",
+        "TSA certificate chain validation failed: UnknownIssuer",
+    ];
+    TRUST_FAILURES
+        .iter()
+        .any(|fragment| message.contains(fragment))
 }
 
 fn reason_code(error: &SigstoreError) -> &'static str {

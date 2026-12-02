@@ -12,16 +12,18 @@ use futures::StreamExt;
 use reqwest::{Client, StatusCode, Url};
 use sigstore_trust_root::TrustedRoot;
 use sigstore_types::DerPublicKey;
+use sigstore_verify::Verifier;
 use std::collections::HashMap;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 
 const DEFAULT_BUNDLE_FETCH_TIMEOUT: Duration = Duration::from_secs(3);
 pub(super) const DEFAULT_ROOT_REFRESH_TIMEOUT: Duration = Duration::from_secs(4);
+pub(super) const DEFAULT_ROOT_REFRESH_COOLDOWN: Duration = Duration::from_secs(15 * 60);
 const DEFAULT_OBSERVATION_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,6 +127,11 @@ impl Default for ObservationTimeouts {
     }
 }
 
+#[derive(Default)]
+struct RootRefreshState {
+    last_attempt: Option<Instant>,
+}
+
 /// Dropping the observation future prevents queued cryptographic work from
 /// starting. Work that already started may finish; its result is discarded
 /// with the cancelled future rather than becoming a later observation result.
@@ -144,13 +151,16 @@ pub(crate) struct ReleaseVerifier {
     trusted_root: RwLock<TrustedRoot>,
     root_generation: AtomicU64,
     root_refresher: Box<dyn trust::RootRefresher>,
-    refresh_lock: AsyncMutex<()>,
+    refresh_lock: AsyncMutex<RootRefreshState>,
+    root_refresh_clock: Arc<dyn Fn() -> Instant + Send + Sync>,
     verified_cache: Mutex<HashMap<MeasurementTuple, ReleaseVerificationResult>>,
     timeouts: ObservationTimeouts,
     #[cfg(test)]
     use_embedded_bundle: bool,
     #[cfg(test)]
     worker_start_counter: Option<Arc<AtomicUsize>>,
+    #[cfg(test)]
+    refresh_wait_counter: Option<Arc<AtomicUsize>>,
 }
 
 impl ReleaseVerifier {
@@ -167,13 +177,16 @@ impl ReleaseVerifier {
             trusted_root: RwLock::new(trust::embedded_trusted_root()?),
             root_generation: AtomicU64::new(0),
             root_refresher: Box::new(trust::SigstoreTufRefresher),
-            refresh_lock: AsyncMutex::new(()),
+            refresh_lock: AsyncMutex::new(RootRefreshState::default()),
+            root_refresh_clock: Arc::new(Instant::now),
             verified_cache: Mutex::new(HashMap::new()),
             timeouts: ObservationTimeouts::default(),
             #[cfg(test)]
             use_embedded_bundle: true,
             #[cfg(test)]
             worker_start_counter: None,
+            #[cfg(test)]
+            refresh_wait_counter: None,
         })
     }
 
@@ -340,29 +353,16 @@ impl ReleaseVerifier {
             return ReleaseVerificationResult::rejected(first_error.code(), source);
         }
 
-        let _refresh_guard = self.refresh_lock.lock().await;
-        let needs_root_refresh = self.root_generation.load(Ordering::Acquire) == generation;
-        if needs_root_refresh {
-            let refresh_failed = || {
+        let should_retry = match self.prepare_root_retry(generation).await {
+            Ok(should_retry) => should_retry,
+            Err(refresh_error) => {
                 let mut result = ReleaseVerificationResult::rejected(first_error.code(), source);
-                result.refresh_error = Some("trust-refresh-failed");
-                result
-            };
-            let refreshed_root = match tokio::time::timeout(
-                self.timeouts.root_refresh,
-                self.root_refresher.refresh(),
-            )
-            .await
-            {
-                Ok(Ok(refreshed_root)) => refreshed_root,
-                Ok(Err(())) | Err(_) => return refresh_failed(),
-            };
-            let mut root = match self.trusted_root.write() {
-                Ok(root) => root,
-                Err(_) => return refresh_failed(),
-            };
-            *root = refreshed_root;
-            self.root_generation.fetch_add(1, Ordering::AcqRel);
+                result.refresh_error = Some(refresh_error.code());
+                return result;
+            }
+        };
+        if !should_retry {
+            return ReleaseVerificationResult::rejected(first_error.code(), source);
         }
 
         // At most one retry, either with this task's refreshed root or with
@@ -374,6 +374,60 @@ impl ReleaseVerifier {
             Ok(evidence) => ReleaseVerificationResult::verified(source, evidence),
             Err(error) => ReleaseVerificationResult::rejected(error.code(), source),
         }
+    }
+
+    /// Return whether to retry against a newly installed root. `Ok(false)`
+    /// skips an attempt during cooldown; `Err` records a failed attempt.
+    async fn prepare_root_retry(&self, generation: u64) -> Result<bool, VerificationFailure> {
+        #[cfg(test)]
+        if let Some(counter) = &self.refresh_wait_counter {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+        let mut refresh_state = self.refresh_lock.lock().await;
+        let root_changed = self.root_generation.load(Ordering::Acquire) != generation;
+        if root_changed {
+            return Ok(true);
+        }
+
+        let now = (self.root_refresh_clock)();
+        let cooldown_active = refresh_state.last_attempt.is_some_and(|last_attempt| {
+            now.saturating_duration_since(last_attempt) < DEFAULT_ROOT_REFRESH_COOLDOWN
+        });
+        if cooldown_active {
+            return Ok(false);
+        }
+
+        self.attempt_root_refresh(&mut refresh_state).await?;
+        Ok(true)
+    }
+
+    async fn attempt_root_refresh(
+        &self,
+        refresh_state: &mut RootRefreshState,
+    ) -> Result<(), VerificationFailure> {
+        // Record the start before awaiting the network so errors, timeouts and
+        // cancellation all throttle the next attempt.
+        refresh_state.last_attempt = Some((self.root_refresh_clock)());
+        let refreshed_root =
+            match tokio::time::timeout(self.timeouts.root_refresh, self.root_refresher.refresh())
+                .await
+            {
+                Ok(Ok(refreshed_root)) => refreshed_root,
+                Ok(Err(())) | Err(_) => return Err(VerificationFailure::refresh()),
+            };
+
+        // Do not publish a root that cannot build the verifier. The installed
+        // root and its generation change together only after this succeeds.
+        if Verifier::new(&refreshed_root).is_err() {
+            return Err(VerificationFailure::refresh());
+        }
+        let mut installed_root = match self.trusted_root.write() {
+            Ok(root) => root,
+            Err(_) => return Err(VerificationFailure::refresh()),
+        };
+        *installed_root = refreshed_root;
+        self.root_generation.fetch_add(1, Ordering::AcqRel);
+        Ok(())
     }
 
     async fn verify_once(
@@ -454,6 +508,15 @@ impl ReleaseVerifier {
     }
 
     #[cfg(test)]
+    fn with_root_refresh_clock(
+        mut self,
+        clock: impl Fn() -> Instant + Send + Sync + 'static,
+    ) -> Self {
+        self.root_refresh_clock = Arc::new(clock);
+        self
+    }
+
+    #[cfg(test)]
     fn without_embedded_bundle(mut self) -> Self {
         self.use_embedded_bundle = false;
         self
@@ -462,6 +525,12 @@ impl ReleaseVerifier {
     #[cfg(test)]
     fn with_worker_start_counter(mut self, counter: Arc<AtomicUsize>) -> Self {
         self.worker_start_counter = Some(counter);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_refresh_wait_counter(mut self, counter: Arc<AtomicUsize>) -> Self {
+        self.refresh_wait_counter = Some(counter);
         self
     }
 
@@ -498,6 +567,10 @@ fn fetch_error_code(error: &reqwest::Error) -> &'static str {
 impl VerificationFailure {
     fn fetch(code: &'static str) -> Self {
         Self::policy(code)
+    }
+
+    fn refresh() -> Self {
+        Self::policy("trust-refresh-failed")
     }
 }
 

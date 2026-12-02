@@ -11,7 +11,7 @@ use super::bundle::{
 use super::trust::{approval_key, embedded_trusted_root, tuf_http_client, RootRefresher};
 use super::{
     ObservationTimeouts, ReleaseBundleSource, ReleaseVerificationOutcome,
-    ReleaseVerificationResult, ReleaseVerifier, MAX_BUNDLE_BYTES,
+    ReleaseVerificationResult, ReleaseVerifier, DEFAULT_ROOT_REFRESH_COOLDOWN, MAX_BUNDLE_BYTES,
 };
 use crate::attestation::AttestationDocument;
 use crate::pcr::Pcr0Environment;
@@ -21,10 +21,11 @@ use reqwest::Url;
 use serde_json::{Map, Value};
 use sigstore_trust_root::{SigstoreInstance, TrustedRoot, TufBootstrap, TufConfig};
 use sigstore_types::DerPublicKey;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Notify;
 use wiremock::matchers::{any, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -43,26 +44,90 @@ const DEVELOPMENT_BUILD_RUN_ID: &str = "46558988768";
 const DEVELOPMENT_BUILD_RUN_ATTEMPT: u64 = 1;
 const DEVELOPMENT_LOG_INDEX: u64 = 225908687;
 const UNSUPPORTED_STATEMENT_TYPE_ALIAS_MEMBER: &str = "payloadType";
+const LOG_ID_MEMBER: &str = "logId";
+const KEY_ID_MEMBER: &str = "keyId";
+const HASHES_MEMBER: &str = "hashes";
+const SIGNED_TIMESTAMP_MEMBER: &str = "signedTimestamp";
+const CHECKPOINT_MEMBER: &str = "checkpoint";
+const ENVELOPE_MEMBER: &str = "envelope";
+const TEST_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct RefreshGate {
+    started: Notify,
+    resume: Notify,
+}
+
+struct RootRefreshControl {
+    result: Arc<Mutex<Result<TrustedRoot, ()>>>,
+    calls: Arc<AtomicUsize>,
+    gate: Option<Arc<RefreshGate>>,
+}
+
+impl RootRefreshControl {
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    fn set_result(&self, result: Result<TrustedRoot, ()>) {
+        *self.result.lock().unwrap() = result;
+    }
+
+    async fn wait_until_started(&self) {
+        let gate = self.gate.as_ref().expect("refresh control has a gate");
+        tokio::time::timeout(TEST_WAIT_TIMEOUT, gate.started.notified())
+            .await
+            .expect("the first refresh started");
+    }
+
+    fn finish_refresh(&self) {
+        let gate = self.gate.as_ref().expect("refresh control has a gate");
+        gate.resume.notify_one();
+    }
+}
 
 struct StubRootRefresher {
-    result: Mutex<Result<sigstore_trust_root::TrustedRoot, ()>>,
+    result: Arc<Mutex<Result<TrustedRoot, ()>>>,
     calls: Arc<AtomicUsize>,
-    delay: Duration,
+    gate: Option<Arc<RefreshGate>>,
 }
 
 impl StubRootRefresher {
-    fn with_result(
-        result: Result<sigstore_trust_root::TrustedRoot, ()>,
-    ) -> (Box<dyn RootRefresher>, Arc<AtomicUsize>) {
+    fn with_result(result: Result<TrustedRoot, ()>) -> (Box<dyn RootRefresher>, Arc<AtomicUsize>) {
+        let (refresher, control) = Self::controlled(result, None);
+        (refresher, control.calls)
+    }
+
+    fn changing_result(
+        result: Result<TrustedRoot, ()>,
+    ) -> (Box<dyn RootRefresher>, RootRefreshControl) {
+        Self::controlled(result, None)
+    }
+
+    fn pausable(result: Result<TrustedRoot, ()>) -> (Box<dyn RootRefresher>, RootRefreshControl) {
+        let gate = RefreshGate {
+            started: Notify::new(),
+            resume: Notify::new(),
+        };
+        Self::controlled(result, Some(Arc::new(gate)))
+    }
+
+    fn controlled(
+        result: Result<TrustedRoot, ()>,
+        gate: Option<Arc<RefreshGate>>,
+    ) -> (Box<dyn RootRefresher>, RootRefreshControl) {
+        let result = Arc::new(Mutex::new(result));
         let calls = Arc::new(AtomicUsize::new(0));
-        (
-            Box::new(Self {
-                result: Mutex::new(result),
-                calls: Arc::clone(&calls),
-                delay: Duration::ZERO,
-            }),
+        let refresher = Self {
+            result: Arc::clone(&result),
+            calls: Arc::clone(&calls),
+            gate: gate.clone(),
+        };
+        let control = RootRefreshControl {
+            result,
             calls,
-        )
+            gate,
+        };
+        (Box::new(refresher), control)
     }
 
     fn good_root() -> (Box<dyn RootRefresher>, Arc<AtomicUsize>) {
@@ -72,10 +137,37 @@ impl StubRootRefresher {
 
 #[async_trait]
 impl RootRefresher for StubRootRefresher {
-    async fn refresh(&self) -> Result<sigstore_trust_root::TrustedRoot, ()> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        tokio::time::sleep(self.delay).await;
+    async fn refresh(&self) -> Result<TrustedRoot, ()> {
+        let call_index = self.calls.fetch_add(1, Ordering::SeqCst);
+        if call_index == 0 {
+            if let Some(gate) = &self.gate {
+                gate.started.notify_one();
+                gate.resume.notified().await;
+            }
+        }
         self.result.lock().map_err(|_| ())?.clone()
+    }
+}
+
+struct TestClock {
+    now: Arc<Mutex<Instant>>,
+}
+
+impl TestClock {
+    fn new() -> Self {
+        Self {
+            now: Arc::new(Mutex::new(Instant::now())),
+        }
+    }
+
+    fn advance(&self, duration: Duration) {
+        let mut now = self.now.lock().unwrap();
+        *now += duration;
+    }
+
+    fn source(&self) -> impl Fn() -> Instant + Send + Sync + 'static {
+        let now = Arc::clone(&self.now);
+        move || *now.lock().unwrap()
     }
 }
 
@@ -110,19 +202,198 @@ fn development_key() -> DerPublicKey {
     approval_key(Pcr0Environment::Development).unwrap()
 }
 
+fn staging_tsa_root() -> TrustedRoot {
+    TrustedRoot::from_json(include_str!(
+        "../../tests/fixtures/managed-key/roots/production-staging-tsa.json"
+    ))
+    .unwrap()
+}
+
+async fn verify_candidate_bytes(
+    verifier: &ReleaseVerifier,
+    bytes: &[u8],
+    approval_key: &DerPublicKey,
+    measurements: MeasurementTuple,
+) -> ReleaseVerificationResult {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    verifier
+        .verify_candidate(
+            bytes.to_vec(),
+            ReleaseBundleSource::Embedded,
+            approval_key,
+            &measurements,
+            &cancelled,
+        )
+        .await
+}
+
 fn unused_host() -> Url {
     Url::parse("http://127.0.0.1:9/").unwrap()
 }
 
-fn embedded_verifier() -> ReleaseVerifier {
-    let (root_refresher, _) = StubRootRefresher::good_root();
+fn development_verifier(
+    trusted_root: TrustedRoot,
+    root_refresher: Box<dyn RootRefresher>,
+) -> ReleaseVerifier {
     ReleaseVerifier::for_test(
         Pcr0Environment::Development,
         development_key(),
         unused_host(),
-        embedded_trusted_root().unwrap(),
+        trusted_root,
         root_refresher,
     )
+}
+
+fn embedded_verifier() -> ReleaseVerifier {
+    let (root_refresher, _) = StubRootRefresher::good_root();
+    development_verifier(embedded_trusted_root().unwrap(), root_refresher)
+}
+
+async fn wait_for_counter(counter: &AtomicUsize, expected: usize, event: &str) {
+    tokio::time::timeout(TEST_WAIT_TIMEOUT, async {
+        while counter.load(Ordering::SeqCst) < expected {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {event}"));
+}
+
+async fn await_observation(
+    observation: tokio::task::JoinHandle<ReleaseVerificationResult>,
+) -> ReleaseVerificationResult {
+    tokio::time::timeout(TEST_WAIT_TIMEOUT, observation)
+        .await
+        .expect("observation completed")
+        .expect("observation task did not panic")
+}
+
+fn verify_development_bundle(
+    bytes: &[u8],
+    root: &TrustedRoot,
+) -> Result<super::ReleaseVerificationEvidence, VerificationFailure> {
+    verify_release_bundle(
+        bytes,
+        &development_key(),
+        root,
+        ReleasePolicy::new(Pcr0Environment::Development, measurements()),
+    )
+}
+
+fn upstream_development_error(bytes: &[u8], root: &TrustedRoot) -> sigstore_verify::Error {
+    let payload = decoded_payload(bytes);
+    let digest = payload["subject"][0]["digest"]["sha256"].as_str().unwrap();
+    let digest = sigstore_types::Sha256Hash::from_hex(digest).unwrap();
+    let artifact = sigstore_types::Artifact::from_digest(digest);
+    let bundle = sigstore_types::Bundle::from_json(std::str::from_utf8(bytes).unwrap()).unwrap();
+    let policy = sigstore_verify::PublicKeyVerificationPolicy::new(development_key())
+        .require_checkpoint_log_binding();
+    sigstore_verify::Verifier::new(root)
+        .unwrap()
+        .verify(artifact, &bundle, &policy)
+        .expect_err("the root must make the upstream verifier reject the bundle")
+}
+
+fn assert_upstream_timestamp_trust_failure(root: &TrustedRoot, diagnostic: &str) {
+    let error = upstream_development_error(DEVELOPMENT_BUNDLE, root);
+    match error {
+        sigstore_verify::Error::Timestamp(sigstore_verify::TimestampError::Invalid(message)) => {
+            assert!(message.contains(diagnostic), "{message}");
+            assert!(super::bundle::timestamp_trust_failure(&message));
+        }
+        other => panic!("unexpected verifier error: {other:?}"),
+    }
+}
+
+fn development_bundle_with_unknown_log() -> Vec<u8> {
+    let mut bundle: Value = serde_json::from_slice(DEVELOPMENT_BUNDLE).unwrap();
+    bundle[VERIFICATION_MATERIAL_MEMBER][TLOG_ENTRIES_MEMBER][0][LOG_ID_MEMBER][KEY_ID_MEMBER] =
+        Value::String(BASE64.encode([0x55; 32]));
+    serde_json::to_vec(&bundle).unwrap()
+}
+
+fn development_log_id() -> Vec<u8> {
+    let bundle: Value = serde_json::from_slice(DEVELOPMENT_BUNDLE).unwrap();
+    let key_id = bundle[VERIFICATION_MATERIAL_MEMBER][TLOG_ENTRIES_MEMBER][0][LOG_ID_MEMBER]
+        [KEY_ID_MEMBER]
+        .as_str()
+        .unwrap();
+    BASE64.decode(key_id).unwrap()
+}
+
+fn development_log_position(root: &TrustedRoot) -> usize {
+    let key_id = development_log_id();
+    root.tlogs
+        .iter()
+        .position(|log| log.log_id.key_id.as_bytes() == key_id.as_slice())
+        .expect("the root contains the Development bundle's Rekor key")
+}
+
+async fn assert_root_refresh_recovers(initial_root: TrustedRoot, expected_code: &str) {
+    let first_error = verify_development_bundle(DEVELOPMENT_BUNDLE, &initial_root)
+        .expect_err("the stale root must reject the unchanged real bundle");
+    assert_eq!(first_error.code(), expected_code);
+    assert!(first_error.refreshable());
+
+    let (root_refresher, refresh_calls) = StubRootRefresher::good_root();
+    let verifier = development_verifier(initial_root, root_refresher);
+    let result = verify_candidate_bytes(
+        &verifier,
+        DEVELOPMENT_BUNDLE,
+        &development_key(),
+        measurements(),
+    )
+    .await;
+    assert_eq!(result.outcome, ReleaseVerificationOutcome::Verified);
+    assert_eq!(result.refresh_error, None);
+    assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+}
+
+async fn assert_failure_does_not_refresh(
+    bytes: &[u8],
+    root: TrustedRoot,
+    approval_key: DerPublicKey,
+    expected_code: &str,
+) {
+    let error = verify_release_bundle(
+        bytes,
+        &approval_key,
+        &root,
+        ReleasePolicy::new(Pcr0Environment::Development, measurements()),
+    )
+    .expect_err("the verification must be rejected before any refresh decision");
+    assert_eq!(error.code(), expected_code);
+    assert!(!error.refreshable());
+
+    let (root_refresher, refresh_control) = StubRootRefresher::changing_result(Ok(root.clone()));
+    let verifier = development_verifier(root, root_refresher);
+    let result = verify_candidate_bytes(&verifier, bytes, &approval_key, measurements()).await;
+    assert_eq!(result.outcome, ReleaseVerificationOutcome::Rejected);
+    assert_eq!(result.category, expected_code);
+    assert_eq!(result.refresh_error, None);
+    assert_eq!(refresh_control.calls(), 0);
+}
+
+async fn assert_development_failure_does_not_refresh(bytes: &[u8], expected_code: &str) {
+    assert_failure_does_not_refresh(
+        bytes,
+        embedded_trusted_root().unwrap(),
+        development_key(),
+        expected_code,
+    )
+    .await;
+}
+
+fn concurrent_development_verifier(
+    root_refresher: Box<dyn RootRefresher>,
+    worker_starts: &Arc<AtomicUsize>,
+    refresh_waiters: &Arc<AtomicUsize>,
+    clock: &TestClock,
+) -> ReleaseVerifier {
+    development_verifier(staging_tsa_root(), root_refresher)
+        .with_worker_start_counter(Arc::clone(worker_starts))
+        .with_refresh_wait_counter(Arc::clone(refresh_waiters))
+        .with_root_refresh_clock(clock.source())
 }
 
 fn remote_verifier(
@@ -569,7 +840,7 @@ async fn production_cannot_accept_development_bundle_or_use_another_policy_cache
         .expect(1)
         .mount(&server)
         .await;
-    let (root_refresher, _) = StubRootRefresher::good_root();
+    let (root_refresher, production_refresh_calls) = StubRootRefresher::good_root();
     let production = remote_verifier(
         Pcr0Environment::Production,
         Url::parse(&server.uri()).unwrap(),
@@ -586,6 +857,7 @@ async fn production_cannot_accept_development_bundle_or_use_another_policy_cache
     assert_eq!(result.outcome, ReleaseVerificationOutcome::Rejected);
     assert_eq!(result.category, "statement-environment-mismatch");
     assert_eq!(production.cache_len(), 0);
+    assert_eq!(production_refresh_calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -829,39 +1101,636 @@ fn verifier_caps_bundles_that_did_not_come_from_a_fetch() {
 }
 
 #[tokio::test]
-async fn failed_root_refresh_preserves_failure_and_is_observable() {
-    let staging_tsa = sigstore_trust_root::TrustedRoot::from_json(include_str!(
-        "../../tests/fixtures/managed-key/roots/production-staging-tsa.json"
-    ))
-    .unwrap();
+async fn non_root_failures_do_not_refresh_the_trusted_root() {
+    let (root_refresher, refresh_control) =
+        StubRootRefresher::changing_result(Ok(embedded_trusted_root().unwrap()));
     let verifier = ReleaseVerifier::for_test(
         Pcr0Environment::Development,
         development_key(),
         unused_host(),
-        staging_tsa,
-        StubRootRefresher::with_result(Err(())).0,
+        embedded_trusted_root().unwrap(),
+        root_refresher,
     );
-    let result = verifier.observe(&document()).await;
+    let production_key = approval_key(Pcr0Environment::Production).unwrap();
+    let wrong_key = verify_candidate_bytes(
+        &verifier,
+        DEVELOPMENT_BUNDLE,
+        &production_key,
+        measurements(),
+    )
+    .await;
+    assert_eq!(wrong_key.outcome, ReleaseVerificationOutcome::Rejected);
+    assert_eq!(wrong_key.category, "dsse-signature-invalid");
+    assert_eq!(wrong_key.refresh_error, None);
+
+    let malformed =
+        verify_candidate_bytes(&verifier, b"{", &development_key(), measurements()).await;
+    assert_eq!(malformed.outcome, ReleaseVerificationOutcome::Rejected);
+    assert_eq!(malformed.category, "json-syntax-error");
+    assert_eq!(malformed.refresh_error, None);
+
+    let mut other_measurements = measurements();
+    other_measurements.pcr1[0] ^= 1;
+    let wrong_measurements = verify_candidate_bytes(
+        &verifier,
+        DEVELOPMENT_BUNDLE,
+        &development_key(),
+        other_measurements,
+    )
+    .await;
+    assert_eq!(
+        wrong_measurements.outcome,
+        ReleaseVerificationOutcome::Rejected
+    );
+    assert_eq!(
+        wrong_measurements.category,
+        "statement-measurement-mismatch"
+    );
+    assert_eq!(wrong_measurements.refresh_error, None);
+
+    let mut development: Value = serde_json::from_slice(DEVELOPMENT_BUNDLE).unwrap();
+    let production: Value = serde_json::from_slice(PRODUCTION_BUNDLE).unwrap();
+    let other_timestamp = production[VERIFICATION_MATERIAL_MEMBER]
+        [TIMESTAMP_VERIFICATION_DATA_MEMBER][RFC3161_TIMESTAMPS_MEMBER][0][SIGNED_TIMESTAMP_MEMBER]
+        .clone();
+    development[VERIFICATION_MATERIAL_MEMBER][TIMESTAMP_VERIFICATION_DATA_MEMBER]
+        [RFC3161_TIMESTAMPS_MEMBER][0][SIGNED_TIMESTAMP_MEMBER] = other_timestamp;
+    let mismatched_timestamp_bytes = serde_json::to_vec(&development).unwrap();
+    let mismatched_timestamp = verify_candidate_bytes(
+        &verifier,
+        &mismatched_timestamp_bytes,
+        &development_key(),
+        measurements(),
+    )
+    .await;
+    assert_eq!(
+        mismatched_timestamp.outcome,
+        ReleaseVerificationOutcome::Rejected
+    );
+    assert_eq!(mismatched_timestamp.category, "timestamp-message-mismatch");
+    assert_eq!(mismatched_timestamp.refresh_error, None);
+    assert_eq!(refresh_control.calls(), 0);
+}
+
+#[tokio::test]
+async fn unknown_log_keys_and_merkle_proof_damage_have_distinct_refresh_behavior() {
+    let unknown_log_bytes = development_bundle_with_unknown_log();
+    let unknown_log_error = verify_release_bundle(
+        &unknown_log_bytes,
+        &development_key(),
+        &embedded_trusted_root().unwrap(),
+        ReleasePolicy::new(Pcr0Environment::Development, measurements()),
+    )
+    .unwrap_err();
+    assert_eq!(unknown_log_error.code(), "verifier-failed");
+    assert!(unknown_log_error.refreshable());
+
+    let mut damaged_proof: Value = serde_json::from_slice(DEVELOPMENT_BUNDLE).unwrap();
+    let proof_hash = damaged_proof[VERIFICATION_MATERIAL_MEMBER][TLOG_ENTRIES_MEMBER][0]
+        [INCLUSION_PROOF_MEMBER][HASHES_MEMBER][0]
+        .as_str()
+        .unwrap();
+    let mut proof_hash = BASE64.decode(proof_hash).unwrap();
+    proof_hash[0] ^= 1;
+    damaged_proof[VERIFICATION_MATERIAL_MEMBER][TLOG_ENTRIES_MEMBER][0][INCLUSION_PROOF_MEMBER]
+        [HASHES_MEMBER][0] = Value::String(BASE64.encode(proof_hash));
+    let damaged_proof_bytes = serde_json::to_vec(&damaged_proof).unwrap();
+    let damaged_proof_error = verify_release_bundle(
+        &damaged_proof_bytes,
+        &development_key(),
+        &embedded_trusted_root().unwrap(),
+        ReleasePolicy::new(Pcr0Environment::Development, measurements()),
+    )
+    .unwrap_err();
+    assert_eq!(damaged_proof_error.code(), "inclusion-proof-invalid");
+    assert!(!damaged_proof_error.refreshable());
+    assert_development_failure_does_not_refresh(&damaged_proof_bytes, "inclusion-proof-invalid")
+        .await;
+}
+
+#[tokio::test]
+async fn missing_and_not_yet_valid_rekor_keys_are_restored_by_refresh() {
+    let key_id = development_log_id();
+    let mut missing_key = embedded_trusted_root().unwrap();
+    missing_key
+        .tlogs
+        .retain(|log| log.log_id.key_id.as_bytes() != key_id.as_slice());
+    assert_root_refresh_recovers(missing_key, "verifier-failed").await;
+
+    let mut not_yet_valid = embedded_trusted_root().unwrap();
+    let log_index = development_log_position(&not_yet_valid);
+    not_yet_valid.tlogs[log_index].public_key.valid_for =
+        serde_json::from_value(serde_json::json!({ "start": "9999-01-01T00:00:00Z" })).unwrap();
+    assert_root_refresh_recovers(not_yet_valid, "verifier-failed").await;
+}
+
+#[tokio::test]
+async fn missing_checkpoint_origin_metadata_recovers() {
+    let mut stale_root = embedded_trusted_root().unwrap();
+    let log_index = development_log_position(&stale_root);
+    stale_root.tlogs[log_index].base_url = "not an absolute URL".to_owned();
+    assert_root_refresh_recovers(stale_root, "checkpoint-signature-invalid").await;
+}
+
+#[tokio::test]
+async fn checkpoint_origin_text_cannot_impersonate_missing_root_metadata() {
+    let mut bundle: Value = serde_json::from_slice(DEVELOPMENT_BUNDLE).unwrap();
+    let envelope = &mut bundle[VERIFICATION_MATERIAL_MEMBER][TLOG_ENTRIES_MEMBER][0]
+        [INCLUSION_PROOF_MEMBER][CHECKPOINT_MEMBER][ENVELOPE_MEMBER];
+    let checkpoint = envelope.as_str().unwrap();
+    let mut lines = checkpoint.lines().map(str::to_owned).collect::<Vec<_>>();
+    // Origin text comes from the bundle, not from trusted-root diagnostics.
+    *lines.first_mut().expect("a checkpoint has an origin") =
+        "trusted root has no valid base URL for the entry's log".to_owned();
+    *envelope = Value::String(lines.join("\n") + "\n");
+    let bundle = serde_json::to_vec(&bundle).unwrap();
+
+    assert_development_failure_does_not_refresh(&bundle, "checkpoint-origin-mismatch").await;
+}
+
+#[tokio::test]
+async fn checkpoint_origin_mismatches_do_not_refresh() {
+    // Even stale baseUrl metadata cannot safely distinguish this from a valid
+    // signature for a different log, so the unchanged real bundle is rejected.
+    let mut stale_root = embedded_trusted_root().unwrap();
+    let log_index = development_log_position(&stale_root);
+    stale_root.tlogs[log_index].base_url = "https://stale.rekor.example".to_owned();
+    assert_failure_does_not_refresh(
+        DEVELOPMENT_BUNDLE,
+        stale_root,
+        development_key(),
+        "checkpoint-origin-mismatch",
+    )
+    .await;
+
+    // This checked-in vector has origin B but a valid checkpoint signature
+    // line naming log A. No trusted baseUrl change can make those agree.
+    let bytes = include_bytes!(
+        "../../tests/fixtures/managed-key/vectors/p384-checkpoint-origin-other-log/bundle.sigstore.json"
+    );
+    let root = TrustedRoot::from_json(include_str!(
+        "../../tests/fixtures/managed-key/roots/test.json"
+    ))
+    .unwrap();
+    let approval_key =
+        DerPublicKey::from_pem(include_str!("../../tests/fixtures/managed-key/keys/r1.pub"))
+            .unwrap();
+    assert_failure_does_not_refresh(bytes, root, approval_key, "checkpoint-origin-mismatch").await;
+}
+
+#[tokio::test]
+async fn corrected_tsa_authority_window_recovers_the_unchanged_token() {
+    let mut stale_window = embedded_trusted_root().unwrap();
+    let validity = stale_window.timestamp_authorities[0]
+        .valid_for
+        .as_mut()
+        .unwrap();
+    validity.end =
+        Some(serde_json::from_value(Value::String("2025-07-04T00:00:00Z".to_owned())).unwrap());
+    // The existing reason string is deliberately retained for this typed
+    // TimestampError::OutsideAuthorityValidity cause.
+    assert_root_refresh_recovers(stale_window, "verifier-failed").await;
+}
+
+#[tokio::test]
+async fn reachable_tsa_trust_diagnostics_recover() {
+    let mut no_authorities = embedded_trusted_root().unwrap();
+    no_authorities.timestamp_authorities.clear();
+    assert_upstream_timestamp_trust_failure(
+        &no_authorities,
+        "no timestamp authorities configured in trusted root",
+    );
+    assert_root_refresh_recovers(no_authorities, "timestamp-signature-invalid").await;
+
+    let staging_root = staging_tsa_root();
+    let staging_certificate = staging_root
+        .timestamp_authorities
+        .last()
+        .unwrap()
+        .cert_chain
+        .certificates
+        .last()
+        .unwrap()
+        .raw_bytes
+        .clone();
+    let mut broken_chain = embedded_trusted_root().unwrap();
+    broken_chain.timestamp_authorities[0]
+        .cert_chain
+        .certificates
+        .last_mut()
+        .unwrap()
+        .raw_bytes = staging_certificate.clone();
+    // The signer still matches the trusted leaf, so this reaches the actual
+    // WebPKI UnknownIssuer diagnostic rather than the untrusted-signer cause.
+    assert_upstream_timestamp_trust_failure(
+        &broken_chain,
+        "TSA certificate chain validation failed: UnknownIssuer",
+    );
+    assert_root_refresh_recovers(broken_chain, "timestamp-signature-invalid").await;
+
+    let mut unmatched_signer = embedded_trusted_root().unwrap();
+    unmatched_signer.timestamp_authorities[0]
+        .cert_chain
+        .certificates
+        .first_mut()
+        .unwrap()
+        .raw_bytes = staging_certificate;
+    assert_upstream_timestamp_trust_failure(
+        &unmatched_signer,
+        "CMS signer does not match any trusted TSA certificate",
+    );
+    assert_root_refresh_recovers(unmatched_signer, "timestamp-untrusted-authority").await;
+}
+
+#[test]
+fn leaf_expiry_and_eku_diagnostics_do_not_match_chain_refresh() {
+    // WebPKI's Display output distinguishes these from the UnknownIssuer
+    // chain-repair case even though sigstore-tsa erases its own error type.
+    for message in [
+        "TSA certificate chain validation failed: CertExpired { time: 1, not_after: 0 }",
+        "TSA certificate chain validation failed: CertNotValidYet { time: 0, not_before: 1 }",
+        "TSA certificate chain validation failed: RequiredEkuNotFoundContext { .. }",
+    ] {
+        assert!(!super::bundle::timestamp_trust_failure(message));
+    }
+}
+
+fn real_bundle_with_timestamp_mutation(mutate: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+    let mut bundle: Value = serde_json::from_slice(DEVELOPMENT_BUNDLE).unwrap();
+    let signed_timestamp = &mut bundle[VERIFICATION_MATERIAL_MEMBER]
+        [TIMESTAMP_VERIFICATION_DATA_MEMBER][RFC3161_TIMESTAMPS_MEMBER][0][SIGNED_TIMESTAMP_MEMBER];
+    let mut token = BASE64.decode(signed_timestamp.as_str().unwrap()).unwrap();
+    mutate(&mut token);
+    *signed_timestamp = Value::String(BASE64.encode(token));
+    serde_json::to_vec(&bundle).unwrap()
+}
+
+#[tokio::test]
+async fn malformed_tokens_and_bad_timestamp_signatures_do_not_refresh() {
+    let bad_signature = real_bundle_with_timestamp_mutation(|token| {
+        *token.last_mut().unwrap() ^= 1;
+    });
+    let malformed_token = real_bundle_with_timestamp_mutation(|token| {
+        token.pop();
+    });
+    for damaged_bundle in [bad_signature, malformed_token] {
+        assert_development_failure_does_not_refresh(&damaged_bundle, "timestamp-signature-invalid")
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn last_tsa_error_makes_ambiguous_refresh_order_dependent_but_bounded() {
+    // The pinned verifier exposes only the last authority's error. Keep this
+    // false-positive refresh, which still rejects the damaged token, bounded
+    // by the normal cooldown rather than reconstructing authority outcomes.
+    let damaged = real_bundle_with_timestamp_mutation(|token| {
+        *token.last_mut().unwrap() ^= 1;
+    });
+    let staging_root = staging_tsa_root();
+    let unrelated_authority = staging_root.timestamp_authorities.last().unwrap().clone();
+    let mut matching_leaf_first = embedded_trusted_root().unwrap();
+    matching_leaf_first
+        .timestamp_authorities
+        .push(unrelated_authority);
+    let mut matching_leaf_last = matching_leaf_first.clone();
+    matching_leaf_last.timestamp_authorities.reverse();
+    let cases = [
+        (
+            "matching leaf first",
+            matching_leaf_first,
+            "timestamp-untrusted-authority",
+            1,
+        ),
+        (
+            "matching leaf last",
+            matching_leaf_last,
+            "timestamp-signature-invalid",
+            0,
+        ),
+    ];
+
+    for (case, root, first_code, expected_refreshes) in cases {
+        let first_error = verify_development_bundle(&damaged, &root).unwrap_err();
+        assert_eq!(first_error.code(), first_code, "{case}");
+        assert_eq!(first_error.refreshable(), expected_refreshes == 1, "{case}");
+
+        let (root_refresher, refresh_calls) = StubRootRefresher::good_root();
+        let clock = TestClock::new();
+        let verifier =
+            development_verifier(root, root_refresher).with_root_refresh_clock(clock.source());
+        let result =
+            verify_candidate_bytes(&verifier, &damaged, &development_key(), measurements()).await;
+        assert_eq!(result.outcome, ReleaseVerificationOutcome::Rejected);
+        assert_eq!(result.category, "timestamp-signature-invalid");
+        assert_eq!(result.refresh_error, None);
+        assert_eq!(
+            refresh_calls.load(Ordering::SeqCst),
+            expected_refreshes,
+            "{case}"
+        );
+
+        clock.advance(DEFAULT_ROOT_REFRESH_COOLDOWN - Duration::from_nanos(1));
+        let second =
+            verify_candidate_bytes(&verifier, &damaged, &development_key(), measurements()).await;
+        assert_eq!(second.outcome, ReleaseVerificationOutcome::Rejected);
+        assert_eq!(second.category, "timestamp-signature-invalid");
+        assert_eq!(second.refresh_error, None);
+        assert_eq!(
+            refresh_calls.load(Ordering::SeqCst),
+            expected_refreshes,
+            "second observation: {case}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn checkpoint_signature_damage_does_not_refresh() {
+    let mut damaged: Value = serde_json::from_slice(DEVELOPMENT_BUNDLE).unwrap();
+    let envelope = &mut damaged[VERIFICATION_MATERIAL_MEMBER][TLOG_ENTRIES_MEMBER][0]
+        [INCLUSION_PROOF_MEMBER][CHECKPOINT_MEMBER][ENVELOPE_MEMBER];
+    let checkpoint = envelope.as_str().unwrap();
+    let mut lines = checkpoint.lines().map(str::to_owned).collect::<Vec<_>>();
+    let signature_line = lines
+        .iter_mut()
+        .find(|line| line.starts_with("— log2025-1.rekor.sigstore.dev "))
+        .expect("the real checkpoint has its log's signature");
+    let signature_start = signature_line.rfind(' ').unwrap() + 1;
+    let mut signature = BASE64.decode(&signature_line[signature_start..]).unwrap();
+    *signature.last_mut().unwrap() ^= 1;
+    signature_line.replace_range(signature_start.., &BASE64.encode(signature));
+    *envelope = Value::String(lines.join("\n") + "\n");
+    let damaged = serde_json::to_vec(&damaged).unwrap();
+
+    assert_development_failure_does_not_refresh(&damaged, "checkpoint-signature-invalid").await;
+}
+
+fn root_with_duplicate_development_log() -> TrustedRoot {
+    let mut root = embedded_trusted_root().unwrap();
+    let log_index = development_log_position(&root);
+    let duplicate = root.tlogs[log_index].clone();
+    root.tlogs.push(duplicate);
+    root
+}
+
+#[tokio::test]
+async fn invalid_fetched_root_is_not_installed_and_does_not_advance_generation() {
+    let invalid_root = root_with_duplicate_development_log();
+    let starting_root = staging_tsa_root();
+    let installed_before = serde_json::to_value(&starting_root).unwrap();
+    let (root_refresher, refresh_control) = StubRootRefresher::changing_result(Ok(invalid_root));
+    let verifier = development_verifier(starting_root, root_refresher);
+    let generation_before = verifier.root_generation.load(Ordering::Acquire);
+
+    let first = verify_candidate_bytes(
+        &verifier,
+        DEVELOPMENT_BUNDLE,
+        &development_key(),
+        measurements(),
+    )
+    .await;
+    assert_eq!(first.outcome, ReleaseVerificationOutcome::Rejected);
+    assert_eq!(first.category, "timestamp-untrusted-authority");
+    assert_eq!(first.refresh_error, Some("trust-refresh-failed"));
+    assert_eq!(refresh_control.calls(), 1);
+    assert_eq!(
+        verifier.root_generation.load(Ordering::Acquire),
+        generation_before
+    );
+    let installed_after = serde_json::to_value(&*verifier.trusted_root.read().unwrap()).unwrap();
+    assert_eq!(installed_after, installed_before);
+
+    let second = verify_candidate_bytes(
+        &verifier,
+        DEVELOPMENT_BUNDLE,
+        &development_key(),
+        measurements(),
+    )
+    .await;
+    assert_eq!(second.category, "timestamp-untrusted-authority");
+    assert_eq!(second.refresh_error, None);
+    assert_eq!(refresh_control.calls(), 1);
+}
+
+#[tokio::test]
+async fn installed_root_construction_failure_is_not_a_verification_refresh() {
+    let invalid_root = root_with_duplicate_development_log();
+    let (root_refresher, refresh_control) =
+        StubRootRefresher::changing_result(Ok(embedded_trusted_root().unwrap()));
+    let verifier = development_verifier(invalid_root, root_refresher);
+    let result = verify_candidate_bytes(
+        &verifier,
+        DEVELOPMENT_BUNDLE,
+        &development_key(),
+        measurements(),
+    )
+    .await;
     assert_eq!(result.outcome, ReleaseVerificationOutcome::Rejected);
-    assert_eq!(result.category, "timestamp-untrusted-authority");
-    assert_eq!(result.refresh_error, Some("trust-refresh-failed"));
+    assert_eq!(result.category, "verifier-failed");
+    assert_eq!(result.refresh_error, None);
+    assert_eq!(refresh_control.calls(), 0);
+}
+
+#[tokio::test]
+async fn failed_refresh_is_throttled_until_the_cooldown_expires() {
+    let (root_refresher, refresh_control) = StubRootRefresher::changing_result(Err(()));
+    let clock = TestClock::new();
+    let verifier = ReleaseVerifier::for_test(
+        Pcr0Environment::Development,
+        development_key(),
+        unused_host(),
+        staging_tsa_root(),
+        root_refresher,
+    )
+    .with_root_refresh_clock(clock.source());
+
+    let first = verifier.observe(&document()).await;
+    assert_eq!(first.outcome, ReleaseVerificationOutcome::Rejected);
+    assert_eq!(first.category, "timestamp-untrusted-authority");
+    assert_eq!(first.refresh_error, Some("trust-refresh-failed"));
+    assert_eq!(refresh_control.calls(), 1);
+    assert_eq!(verifier.cache_len(), 0);
+
+    refresh_control.set_result(Ok(embedded_trusted_root().unwrap()));
+    let second = verifier.observe(&document()).await;
+    assert_eq!(second.outcome, ReleaseVerificationOutcome::Rejected);
+    assert_eq!(second.category, "timestamp-untrusted-authority");
+    assert_eq!(second.refresh_error, None);
+    assert_eq!(second.source, ReleaseBundleSource::Embedded);
+    assert_eq!(refresh_control.calls(), 1);
+    assert_eq!(verifier.cache_len(), 0);
+
+    clock.advance(DEFAULT_ROOT_REFRESH_COOLDOWN);
+    let recovered = verifier.observe(&document()).await;
+    assert_eq!(recovered.outcome, ReleaseVerificationOutcome::Verified);
+    assert_eq!(recovered.refresh_error, None);
+    assert_eq!(refresh_control.calls(), 2);
+    assert_eq!(verifier.cache_len(), 1);
+
+    let cached = verifier.observe(&document()).await;
+    assert_eq!(cached.source, ReleaseBundleSource::Cache);
+    assert_eq!(refresh_control.calls(), 2);
+}
+
+#[tokio::test]
+async fn refresh_cooldown_is_strict_and_resets_from_each_attempt() {
+    let bytes = development_bundle_with_unknown_log();
+    let (root_refresher, refresh_control) =
+        StubRootRefresher::changing_result(Ok(embedded_trusted_root().unwrap()));
+    let clock = TestClock::new();
+    let verifier = development_verifier(staging_tsa_root(), root_refresher)
+        .with_root_refresh_clock(clock.source());
+
+    let first = verify_candidate_bytes(&verifier, &bytes, &development_key(), measurements()).await;
+    assert_eq!(first.outcome, ReleaseVerificationOutcome::Rejected);
+    assert_eq!(first.category, "verifier-failed");
+    assert_eq!(first.refresh_error, None);
+    assert_eq!(refresh_control.calls(), 1);
+
+    clock.advance(DEFAULT_ROOT_REFRESH_COOLDOWN - Duration::from_nanos(1));
+    let just_before_expiry =
+        verify_candidate_bytes(&verifier, &bytes, &development_key(), measurements()).await;
+    assert_eq!(just_before_expiry.category, "verifier-failed");
+    assert_eq!(just_before_expiry.refresh_error, None);
+    assert_eq!(refresh_control.calls(), 1);
+
+    clock.advance(Duration::from_nanos(1));
+    let at_expiry =
+        verify_candidate_bytes(&verifier, &bytes, &development_key(), measurements()).await;
+    assert_eq!(at_expiry.outcome, ReleaseVerificationOutcome::Rejected);
+    assert_eq!(at_expiry.category, "verifier-failed");
+    assert_eq!(at_expiry.refresh_error, None);
+    assert_eq!(refresh_control.calls(), 2);
+
+    clock.advance(DEFAULT_ROOT_REFRESH_COOLDOWN - Duration::from_nanos(1));
+    let before_second_expiry =
+        verify_candidate_bytes(&verifier, &bytes, &development_key(), measurements()).await;
+    assert_eq!(before_second_expiry.category, "verifier-failed");
+    assert_eq!(before_second_expiry.refresh_error, None);
+    assert_eq!(refresh_control.calls(), 2);
+
+    clock.advance(Duration::from_nanos(1));
+    let at_second_expiry =
+        verify_candidate_bytes(&verifier, &bytes, &development_key(), measurements()).await;
+    assert_eq!(at_second_expiry.category, "verifier-failed");
+    assert_eq!(at_second_expiry.refresh_error, None);
+    assert_eq!(refresh_control.calls(), 3);
+}
+
+#[tokio::test]
+async fn timed_out_refresh_is_recorded_and_throttled() {
+    let (root_refresher, refresh_control) = StubRootRefresher::pausable(Err(()));
+    let timeouts = ObservationTimeouts {
+        root_refresh: Duration::ZERO,
+        ..ObservationTimeouts::default()
+    };
+    let clock = TestClock::new();
+    let verifier = ReleaseVerifier::for_test(
+        Pcr0Environment::Development,
+        development_key(),
+        unused_host(),
+        staging_tsa_root(),
+        root_refresher,
+    )
+    .with_timeouts(timeouts)
+    .with_root_refresh_clock(clock.source());
+
+    let first = verify_candidate_bytes(
+        &verifier,
+        DEVELOPMENT_BUNDLE,
+        &development_key(),
+        measurements(),
+    )
+    .await;
+    assert_eq!(first.outcome, ReleaseVerificationOutcome::Rejected);
+    assert_eq!(first.category, "timestamp-untrusted-authority");
+    assert_eq!(first.refresh_error, Some("trust-refresh-failed"));
+    assert_eq!(refresh_control.calls(), 1);
+
+    let second = verify_candidate_bytes(
+        &verifier,
+        DEVELOPMENT_BUNDLE,
+        &development_key(),
+        measurements(),
+    )
+    .await;
+    assert_eq!(second.outcome, ReleaseVerificationOutcome::Rejected);
+    assert_eq!(second.category, "timestamp-untrusted-authority");
+    assert_eq!(second.refresh_error, None);
+    assert_eq!(refresh_control.calls(), 1);
+}
+
+#[tokio::test]
+async fn successful_refresh_is_throttled_when_the_bundle_still_fails() {
+    let (root_refresher, refresh_control) =
+        StubRootRefresher::changing_result(Ok(staging_tsa_root()));
+    let clock = TestClock::new();
+    let verifier = ReleaseVerifier::for_test(
+        Pcr0Environment::Development,
+        development_key(),
+        unused_host(),
+        staging_tsa_root(),
+        root_refresher,
+    )
+    .with_root_refresh_clock(clock.source());
+
+    let first = verifier.observe(&document()).await;
+    assert_eq!(first.outcome, ReleaseVerificationOutcome::Rejected);
+    assert_eq!(first.category, "timestamp-untrusted-authority");
+    assert_eq!(first.refresh_error, None);
+    assert_eq!(refresh_control.calls(), 1);
+    assert_eq!(verifier.cache_len(), 0);
+
+    let second = verifier.observe(&document()).await;
+    assert_eq!(second.outcome, ReleaseVerificationOutcome::Rejected);
+    assert_eq!(second.category, "timestamp-untrusted-authority");
+    assert_eq!(second.refresh_error, None);
+    assert_eq!(second.source, ReleaseBundleSource::Embedded);
+    assert_eq!(refresh_control.calls(), 1);
+    assert_eq!(verifier.cache_len(), 0);
+}
+
+#[tokio::test]
+async fn concurrent_waiters_respect_cooldown_after_a_failed_refresh() {
+    let (root_refresher, refresh_control) = StubRootRefresher::pausable(Err(()));
+    let worker_starts = Arc::new(AtomicUsize::new(0));
+    let refresh_waiters = Arc::new(AtomicUsize::new(0));
+    let clock = TestClock::new();
+    let verifier = Arc::new(concurrent_development_verifier(
+        root_refresher,
+        &worker_starts,
+        &refresh_waiters,
+        &clock,
+    ));
+
+    let first_verifier = Arc::clone(&verifier);
+    let first = tokio::spawn(async move { first_verifier.observe(&document()).await });
+    refresh_control.wait_until_started().await;
+    let second_verifier = Arc::clone(&verifier);
+    let second = tokio::spawn(async move { second_verifier.observe(&document()).await });
+    wait_for_counter(&worker_starts, 2, "the second verification worker").await;
+    wait_for_counter(&refresh_waiters, 2, "the second refresh-lock waiter").await;
+    refresh_control.finish_refresh();
+
+    let first = await_observation(first).await;
+    let second = await_observation(second).await;
+    assert_eq!(first.outcome, ReleaseVerificationOutcome::Rejected);
+    assert_eq!(first.refresh_error, Some("trust-refresh-failed"));
+    assert_eq!(second.outcome, ReleaseVerificationOutcome::Rejected);
+    assert_eq!(second.category, "timestamp-untrusted-authority");
+    assert_eq!(second.refresh_error, None);
+    assert_eq!(refresh_control.calls(), 1);
     assert_eq!(verifier.cache_len(), 0);
 }
 
 #[tokio::test]
 async fn failed_verification_refreshes_tuf_root_once_then_retries() {
-    let staging_tsa = sigstore_trust_root::TrustedRoot::from_json(include_str!(
-        "../../tests/fixtures/managed-key/roots/production-staging-tsa.json"
-    ))
-    .unwrap();
+    let staging_tsa = staging_tsa_root();
+    let first_error = verify_development_bundle(DEVELOPMENT_BUNDLE, &staging_tsa).unwrap_err();
+    assert_eq!(first_error.code(), "timestamp-untrusted-authority");
+    assert!(first_error.refreshable());
     let (root_refresher, calls) = StubRootRefresher::good_root();
-    let verifier = ReleaseVerifier::for_test(
-        Pcr0Environment::Development,
-        development_key(),
-        unused_host(),
-        staging_tsa,
-        root_refresher,
-    );
+    let verifier = development_verifier(staging_tsa, root_refresher);
     let result = verifier.observe(&document()).await;
     assert_eq!(result.outcome, ReleaseVerificationOutcome::Verified);
     assert!(result.tlog_verified());
@@ -872,34 +1741,106 @@ async fn failed_verification_refreshes_tuf_root_once_then_retries() {
 }
 
 #[tokio::test]
-async fn concurrent_verifiers_coalesce_root_refresh_and_share_only_successes() {
-    let staging_tsa = sigstore_trust_root::TrustedRoot::from_json(include_str!(
-        "../../tests/fixtures/managed-key/roots/production-staging-tsa.json"
-    ))
-    .unwrap();
-    let (root_refresher, calls) = StubRootRefresher::good_root();
-    let verifier = Arc::new(ReleaseVerifier::for_test(
-        Pcr0Environment::Development,
-        development_key(),
-        unused_host(),
-        staging_tsa,
+async fn concurrent_verifiers_share_one_successful_refresh_and_both_retry() {
+    let (root_refresher, refresh_control) =
+        StubRootRefresher::pausable(Ok(embedded_trusted_root().unwrap()));
+    let worker_starts = Arc::new(AtomicUsize::new(0));
+    let refresh_waiters = Arc::new(AtomicUsize::new(0));
+    let clock = TestClock::new();
+    let verifier = Arc::new(concurrent_development_verifier(
         root_refresher,
+        &worker_starts,
+        &refresh_waiters,
+        &clock,
     ));
-    let mut tasks = Vec::new();
-    for _ in 0..4 {
-        let verifier = Arc::clone(&verifier);
-        tasks.push(tokio::spawn(
-            async move { verifier.observe(&document()).await },
-        ));
-    }
-    for task in tasks {
-        assert_eq!(
-            task.await.unwrap().outcome,
-            ReleaseVerificationOutcome::Verified
-        );
-    }
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let first_verifier = Arc::clone(&verifier);
+    let first = tokio::spawn(async move { first_verifier.observe(&document()).await });
+    refresh_control.wait_until_started().await;
+    let second_verifier = Arc::clone(&verifier);
+    let second = tokio::spawn(async move { second_verifier.observe(&document()).await });
+    wait_for_counter(&worker_starts, 2, "the second verification worker").await;
+    wait_for_counter(&refresh_waiters, 2, "the second refresh-lock waiter").await;
+    refresh_control.finish_refresh();
+
+    let first = await_observation(first).await;
+    let second = await_observation(second).await;
+    assert_eq!(first.outcome, ReleaseVerificationOutcome::Verified);
+    assert_eq!(first.refresh_error, None);
+    assert_eq!(second.outcome, ReleaseVerificationOutcome::Verified);
+    assert_eq!(second.refresh_error, None);
+    assert_eq!(refresh_control.calls(), 1);
     assert_eq!(verifier.cache_len(), 1);
+}
+
+#[tokio::test]
+async fn dropped_refresh_waiter_does_not_consume_an_attempt() {
+    let (root_refresher, refresh_control) = StubRootRefresher::pausable(Err(()));
+    let refresh_waiters = Arc::new(AtomicUsize::new(0));
+    let clock = TestClock::new();
+    let verifier = Arc::new(
+        development_verifier(staging_tsa_root(), root_refresher)
+            .with_refresh_wait_counter(Arc::clone(&refresh_waiters))
+            .with_root_refresh_clock(clock.source()),
+    );
+
+    let first_verifier = Arc::clone(&verifier);
+    let first = tokio::spawn(async move { first_verifier.observe(&document()).await });
+    refresh_control.wait_until_started().await;
+    let second_verifier = Arc::clone(&verifier);
+    let second = tokio::spawn(async move { second_verifier.observe(&document()).await });
+    wait_for_counter(&refresh_waiters, 2, "the second refresh-lock waiter").await;
+
+    // The first task still owns the refresh lock, so the second task has not
+    // recorded an attempt of its own when it is dropped.
+    second.abort();
+    let cancellation = tokio::time::timeout(TEST_WAIT_TIMEOUT, second)
+        .await
+        .expect("the queued waiter was cancelled")
+        .expect_err("the queued waiter did not complete");
+    assert!(cancellation.is_cancelled());
+    refresh_control.finish_refresh();
+    let first = await_observation(first).await;
+    assert_eq!(first.outcome, ReleaseVerificationOutcome::Rejected);
+    assert_eq!(first.refresh_error, Some("trust-refresh-failed"));
+    assert_eq!(refresh_control.calls(), 1);
+
+    refresh_control.set_result(Ok(embedded_trusted_root().unwrap()));
+    let throttled = verifier.observe(&document()).await;
+    assert_eq!(throttled.outcome, ReleaseVerificationOutcome::Rejected);
+    assert_eq!(throttled.refresh_error, None);
+    assert_eq!(refresh_control.calls(), 1);
+
+    clock.advance(DEFAULT_ROOT_REFRESH_COOLDOWN);
+    let recovered = verifier.observe(&document()).await;
+    assert_eq!(recovered.outcome, ReleaseVerificationOutcome::Verified);
+    assert_eq!(refresh_control.calls(), 2);
+}
+
+#[tokio::test]
+async fn dropped_observation_throttles_its_in_flight_refresh() {
+    let (root_refresher, refresh_control) = StubRootRefresher::pausable(Err(()));
+    let clock = TestClock::new();
+    let verifier = Arc::new(
+        development_verifier(staging_tsa_root(), root_refresher)
+            .with_root_refresh_clock(clock.source()),
+    );
+
+    let first_verifier = Arc::clone(&verifier);
+    let observation = tokio::spawn(async move { first_verifier.observe(&document()).await });
+    refresh_control.wait_until_started().await;
+    observation.abort();
+    let cancellation = tokio::time::timeout(TEST_WAIT_TIMEOUT, observation)
+        .await
+        .expect("the in-flight observation was cancelled")
+        .expect_err("the in-flight observation did not complete");
+    assert!(cancellation.is_cancelled());
+
+    let throttled = verifier.observe(&document()).await;
+    assert_eq!(throttled.outcome, ReleaseVerificationOutcome::Rejected);
+    assert_eq!(throttled.category, "timestamp-untrusted-authority");
+    assert_eq!(throttled.refresh_error, None);
+    assert_eq!(refresh_control.calls(), 1);
 }
 
 #[test]
@@ -1115,7 +2056,7 @@ fn embedded_bundle_bytes_match_published_hashes() {
 }
 
 #[tokio::test]
-async fn refreshed_roots_never_allow_the_other_environments_key_or_cache() {
+async fn wrong_environment_bundles_do_not_refresh_or_share_verified_cache() {
     for (environment, bytes, measurements) in [
         (
             Pcr0Environment::Production,
@@ -1151,6 +2092,6 @@ async fn refreshed_roots_never_allow_the_other_environments_key_or_cache() {
             assert_eq!(result.outcome, ReleaseVerificationOutcome::Rejected);
             assert_eq!(verifier.cache_len(), 0);
         }
-        assert_eq!(refresh_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), 0);
     }
 }
