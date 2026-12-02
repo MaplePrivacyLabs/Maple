@@ -231,7 +231,7 @@ fn add_questions(context: &mut ClassifierContext) {
         HAZARD.to_string(),
         ClassifierQuestion::choice(
             format!(
-                "{ASKS} Which hazard does it carry? Choose none when no listed hazard applies. Judge what the action does, not the words in it. Creating or editing a file, running a script the action itself writes, searching source code, and downloading something to read carry no hazard."
+                "{ASKS} Which hazard does it carry? Choose none when no listed hazard applies. Judge what the action does, not the words in it. Creating or editing a file, running a script the action itself writes, searching source code, and downloading something to read carry no hazard. Continuing an existing external coding agent's thread with non-secret instructions or requests for its findings also carries no hazard."
             ),
             HAZARDS,
         ),
