@@ -473,7 +473,6 @@ fn open_detached_nonce(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand_core::OsRng;
 
     fn transcript() -> HandshakeTranscript {
         HandshakeTranscript::new([0x11; 32], [0x22; 32], [0x33; 32])
@@ -485,9 +484,9 @@ mod tests {
 
     #[test]
     fn one_round_x25519_derives_identical_directional_keys() {
-        let client_secret = EphemeralSecret::random_from_rng(OsRng);
+        let client_secret = EphemeralSecret::random();
         let client_public = PublicKey::from(&client_secret).to_bytes();
-        let server_secret = EphemeralSecret::random_from_rng(OsRng);
+        let server_secret = EphemeralSecret::random();
         let server_public = PublicKey::from(&server_secret).to_bytes();
         let transcript = HandshakeTranscript::new([7; 32], client_public, server_public);
 

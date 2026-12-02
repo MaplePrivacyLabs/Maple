@@ -19,7 +19,6 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use diesel::{ExpressionMethods, OptionalExtension, QueryDsl, RunQueryDsl};
-use rand_core::OsRng;
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
@@ -43,7 +42,7 @@ impl Client {
             .timeout(Duration::from_secs(30))
             .build()
             .unwrap();
-        let secret = EphemeralSecret::random_from_rng(OsRng);
+        let secret = EphemeralSecret::random();
         let public = PublicKey::from(&secret).to_bytes();
         let challenge = crate::encrypt::generate_random::<32>();
         let routing = STANDARD.encode(challenge);
