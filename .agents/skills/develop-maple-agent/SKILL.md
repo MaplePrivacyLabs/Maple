@@ -113,8 +113,11 @@ Packaged Prod builds check a signed per-platform update feed; Dev and unpackaged
 builds have no updater. A release is one dispatch of `agent-desktop-build.yml`
 with `release=true` after a version bump: it builds, signs and publishes every
 platform ([Agent updates](../../../apps/maple-agent/docs/updates.md)). Releasing
-is a production action, so run it only when the owner asks. Installed clients
-parse the feed strictly; keep the wire contract in that doc unchanged. See
+is a production action, so run it only when the owner asks. Its publish job waits
+for a required reviewer on `updates-production`; follow the monitoring and
+approval steps in Agent updates, and verify the exact source SHA before
+approving. Installed clients parse the feed strictly; keep the wire contract in
+that doc unchanged. See
 [desktop builds](../../../apps/maple-agent/docs/desktop-builds.md) for packaging.
 
 ## Localization
