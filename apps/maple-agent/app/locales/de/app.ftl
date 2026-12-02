@@ -1502,6 +1502,16 @@ chat-mode-full-access-note = Alles wird ohne Rückfrage ausgeführt.
 chat-mode-read-only-chip = Berechtigungen: Nur lesen
 chat-mode-auto-chip = Berechtigungen: Automatisch
 chat-mode-full-access-chip = Berechtigungen: Vollzugriff
+# The mode chip's accessible name while a change to the mode is being saved.
+# $mode is the mode picked, such as Read only.
+chat-mode-changing-chip = Berechtigungen: Wechsel zu { $mode }…
+# The mode chip's tooltip and accessible description while a change is being saved.
+# $mode is the mode the task keeps until then, such as Auto.
+chat-mode-changing-note = Bis die Änderung gespeichert ist, gilt weiter { $mode }.
+# The mode chip's tooltip and accessible description while an earlier change is
+# still being saved before the one picked: the task may run in that one meanwhile.
+# $mode is the mode of the earlier change, such as Full access.
+chat-mode-changing-between-note = Bis die Änderung gespeichert ist, kann { $mode } gelten.
 chat-attach = Dateien oder Bilder anhängen
 chat-stop-recording = Aufnahme stoppen
 chat-dictate = Diktieren
@@ -1759,6 +1769,10 @@ chat-send-switched-restored = Nachricht nicht gesendet: Eine andere Aufgabe wurd
 chat-commands-help = Gib / ein, um Befehle aufzulisten. Integriert: /btw, /compact, /new, /pin, /model, /help. Skills erscheinen als /name.
 chat-skill-send-restored = Skill nicht gesendet, während der vorherige Sendevorgang abgeschlossen wird. Der Befehl wurde wiederhergestellt; sende ihn erneut, sobald alles bereit ist.
 chat-skill-send-retained = Skill nicht gesendet, während der vorherige Sendevorgang abgeschlossen wird. Der Befehl wird aufbewahrt; drücke im leeren Eingabefeld die Pfeiltaste nach oben, um ihn zurückzuholen.
+chat-skill-mode-changed-restored = Skill nicht gesendet: Der Modus der Aufgabe hat sich geändert, während er vorbereitet wurde. Der Befehl wurde wiederhergestellt; sende ihn erneut, sobald alles bereit ist.
+chat-skill-mode-changed-retained = Skill nicht gesendet: Der Modus der Aufgabe hat sich geändert, während er vorbereitet wurde. Der Befehl wird aufbewahrt; drücke im leeren Eingabefeld die Pfeiltaste nach oben, um ihn zurückzuholen.
+chat-skill-mode-unconfirmed-restored = Skill nicht gesendet: Der Modus der Aufgabe konnte nach dem erneuten Verbinden nicht bestätigt werden. Der Befehl wurde wiederhergestellt; sende ihn erneut, sobald alles bereit ist.
+chat-skill-mode-unconfirmed-retained = Skill nicht gesendet: Der Modus der Aufgabe konnte nach dem erneuten Verbinden nicht bestätigt werden. Der Befehl wird aufbewahrt; drücke im leeren Eingabefeld die Pfeiltaste nach oben, um ihn zurückzuholen.
 chat-wait-upload = Warte auf den aktuellen Datei-Upload oder brich ihn ab, bevor du weitere Dateien sendest. Text kann weiterhin eingereiht oder an die laufende Aufgabe gesendet werden.
 chat-checking-send = Der vorherige Sendevorgang wird geprüft, bevor eine weitere Nachricht gesendet werden kann.
 chat-send-interrupted-restored = Der Host wurde neu gestartet, bevor das Ergebnis dieses Sendevorgangs aufgezeichnet wurde. Er könnte wirksam geworden sein. Dein Entwurf wurde wiederhergestellt; prüfe die Aufgabe, bevor du erneut sendest.
@@ -1777,6 +1791,7 @@ chat-answer-failed = Antwort konnte nicht zugestellt werden: { $message }
 # $message is the underlying error, which may be untranslated.
 chat-mode-failed = Modus konnte nicht geändert werden: { $message }
 chat-mode-unconfirmed = Die Modusänderung konnte nicht bestätigt werden: { $message }
+chat-mode-pick-dropped = Modus konnte nicht geändert werden: Die Verbindung ist abgebrochen, bevor die Änderung gesendet wurde. Wähle ihn erneut.
 chat-copy-link = Link kopieren
 chat-copy = Kopieren
 chat-select-all = Alles auswählen
@@ -2040,6 +2055,7 @@ runtime-error-host-updated = Maple wurde aktualisiert. Beende Maple und öffne e
 runtime-error-local-desktop = Befehle zum Datenspeicher-Lebenszyklus benötigen den lokalen Desktop
 runtime-error-remote-permissions-unsupported = Aktualisiere zuerst Maple auf dem entfernten Computer.
 runtime-error-remote-permissions-unconfirmed = Der entfernte Computer konnte nicht geprüft werden. Versuche es erneut oder aktualisiere Maple dort.
+runtime-error-permission-mode-changes-exhausted = Der Modus dieser Aufgabe wurde zu oft geändert, um ihn noch einmal zu ändern.
 runtime-error-remote-tools-unsupported = Aktualisiere Maple auf dem entfernten Computer, um seine Werkzeuge von hier aus auszuwählen.
 runtime-error-remote-tools-unconfirmed = Die Werkzeuge des entfernten Computers konnten nicht geprüft werden. Versuche es erneut oder aktualisiere Maple dort.
 runtime-error-remote-task-files-unsupported = Aktualisiere Maple auf dem entfernten Computer, um Dateien von dort herunterzuladen.
@@ -2375,6 +2391,8 @@ chat-sidebar-order-changed = Die Seitenleistenreihenfolge hat sich geändert; ak
 chat-search-unavailable = Suche ist nicht verfügbar
 chat-sidebar-order-save-failed = Seitenleistenreihenfolge konnte nicht gespeichert werden
 chat-upload-cancelled-unsent = Upload abgebrochen. Es wurde keine Nachricht gesendet.
+chat-upload-mode-changed-unsent = Der Modus der Aufgabe hat sich geändert, während ihre Dateien hochgeladen wurden. Es wurde keine Nachricht gesendet.
+chat-upload-mode-unconfirmed-unsent = Der Modus der Aufgabe konnte nach dem erneuten Verbinden nicht bestätigt werden. Es wurde keine Nachricht gesendet.
 chat-upload-retained-unconfirmed = Der aufbewahrte Datei-Upload konnte nicht bestätigt werden. Dein Entwurf wird aufbewahrt; versuche es erneut, sobald die Verbindung wiederhergestellt ist.
 chat-upload-receipt-cancelled = Der Datei-Upload wurde abgebrochen. Dein Entwurf wird aufbewahrt.
 chat-upload-retained-pending = Der aufbewahrte Datei-Upload läuft noch. Dein Entwurf wird aufbewahrt; versuche es nach Abschluss erneut.

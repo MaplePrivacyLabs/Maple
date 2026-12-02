@@ -153,6 +153,7 @@ pub fn summary_to_session(summary: TaskSummary) -> AgentSessionSummary {
         permission_mode: maple_agent::agent::AgentPermissionMode::from_saved(
             summary.permission_mode.as_deref(),
         ),
+        permission_mode_revision: summary.permission_mode_revision,
         state: match summary.state.as_str() {
             "settled" => AgentTaskState::Settled,
             "archived" => AgentTaskState::Archived,

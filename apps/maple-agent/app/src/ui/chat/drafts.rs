@@ -247,6 +247,7 @@ mod tests {
             model: None,
             thinking_level: None,
             permission_mode: AgentPermissionMode::default(),
+            permission_mode_revision: None,
             web_enabled: false,
             acp: false,
         }
@@ -431,10 +432,12 @@ mod tests {
                 text: "First prompt".into(),
                 steer: false,
             });
+            let epoch = this.host_epoch();
             this.fail_new_session_setup(
                 task("created", "Created"),
                 "mode failed".into(),
                 generation,
+                epoch,
                 cx,
             );
             assert_eq!(this.selected_session.as_deref(), Some("created"));

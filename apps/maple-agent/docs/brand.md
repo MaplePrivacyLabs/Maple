@@ -321,5 +321,7 @@ the integrations, the permission mode, the context bar and Compact, in
 12 px text whose buttons fill only under the pointer; the bar is a status,
 not a button. Every control's menu opens from the control itself. Full
 access stays `accent_ink` wherever it shows, since it runs everything
-without asking. The context bar stays grey until the window nears its
-limit; the round button's coral gradient is kept for Send.
+without asking, once the task has it: a mode change on its way shows
+`text_muted` until the computer saves it, and after 300 ms a spinner in
+place of the mode's icon. The context bar stays grey until the window
+nears its limit; the round button's coral gradient is kept for Send.

@@ -3721,6 +3721,7 @@ mod motion_tests {
                 AgentSessionSummary {
                     web_enabled: true,
                     permission_mode: Default::default(),
+                    permission_mode_revision: None,
                     state: maple_agent::agent::AgentTaskState::Active,
                     acp: false,
                     id: "s2".to_string(),

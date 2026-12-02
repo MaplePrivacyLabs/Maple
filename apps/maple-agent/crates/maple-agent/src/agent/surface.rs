@@ -355,6 +355,7 @@ impl AgentRuntimeHandle {
                     permission_mode: super::AgentPermissionMode::from_saved(
                         summary.permission_mode.as_deref(),
                     ),
+                    permission_mode_revision: summary.permission_mode_revision,
                     state,
                     acp: summary.kind == "acp",
                     thinking_level: summary
