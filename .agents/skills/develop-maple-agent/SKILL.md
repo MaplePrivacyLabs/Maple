@@ -82,8 +82,9 @@ For composer integrations and external providers, read
 `apps/maple-agent/docs/external-agents.md`. Keep provider metadata in the
 runtime catalog and pass typed selection kinds through the UI bridge so
 user-controlled MCP names cannot shadow provider IDs. External providers must
-be enabled in Settings before appearing in the composer, and each task must
-explicitly select them. A saved task choice cannot bypass Settings. Preserve
+be enabled in Settings before appearing in the composer. New desktop tasks
+select every Settings-enabled provider by default; each task then owns its
+choices, including explicit off. A saved task choice cannot bypass Settings. Preserve
 CUA's existing backend metadata.
 Exercise warm and cold session tool catalogs and ACP exclusion when changing
 run-boundary admission. Claude Code uses a native Rust transport adapted from

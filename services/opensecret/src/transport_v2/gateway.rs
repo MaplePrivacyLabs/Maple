@@ -21,7 +21,6 @@ use axum::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use futures::Stream;
-use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 use tower::ServiceExt;
@@ -248,7 +247,7 @@ async fn create_session(
     let client_public_key =
         decode_canonical_fixed::<X25519_PUBLIC_KEY_BYTES>(&payload.client_public_key)?;
 
-    let server_secret = EphemeralSecret::random_from_rng(OsRng);
+    let server_secret = EphemeralSecret::random();
     let server_public_key = PublicKey::from(&server_secret).to_bytes();
     let transcript = HandshakeTranscript::new(challenge, client_public_key, server_public_key);
     let secrets =
@@ -835,9 +834,9 @@ mod tests {
         replay_capacity: usize,
         process_capacity: usize,
     ) -> TestSession {
-        let client_secret = EphemeralSecret::random_from_rng(OsRng);
+        let client_secret = EphemeralSecret::random();
         let client_public_key = PublicKey::from(&client_secret).to_bytes();
-        let server_secret = EphemeralSecret::random_from_rng(OsRng);
+        let server_secret = EphemeralSecret::random();
         let server_public_key = PublicKey::from(&server_secret).to_bytes();
         let transcript =
             HandshakeTranscript::new([marker; 32], client_public_key, server_public_key);

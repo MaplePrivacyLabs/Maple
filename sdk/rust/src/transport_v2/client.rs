@@ -316,7 +316,7 @@ impl TransportV2Client {
         let started_at = Instant::now();
         let challenge = fresh_challenge()?;
         let encoded_routing_key = STANDARD.encode(challenge);
-        let client_secret = EphemeralSecret::random_from_rng(OsRng);
+        let client_secret = EphemeralSecret::random();
         let client_public_key = PublicKey::from(&client_secret).to_bytes();
         let request = CreateSessionRequest {
             version: VERSION,

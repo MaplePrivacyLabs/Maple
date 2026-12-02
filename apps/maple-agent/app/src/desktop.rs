@@ -14,8 +14,8 @@ actions!(maple_app, [QuitApp, Hide, HideOthers, ShowAll]);
 use crate::backend::AgentBackend;
 use crate::ui;
 use crate::ui::chat::computers::{
-    Computer, Destination, Navigate, NavigationChanged, ProjectRenameRequest, ProjectTarget,
-    TaskAction, TaskActionRequest,
+    BulkTaskDeleteRequest, Computer, Destination, Navigate, NavigationChanged,
+    ProjectRenameRequest, ProjectTarget, TaskAction, TaskActionRequest,
 };
 use crate::ui::chat::{ChatScreen, LoggedOut, SignOutFailed};
 use crate::ui::i18n::{UiText, tr, tr_args};
@@ -26,6 +26,7 @@ use crate::ui::settings::{
 };
 use crate::ui::titlebar::TitleBar;
 
+mod bulk_delete;
 mod remote_updates;
 
 enum Screen {
@@ -230,6 +231,9 @@ struct MapleApp {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     tray: Option<crate::tray::StatusIcon>,
     remote_bridges: std::cell::RefCell<Vec<gpui::Task<()>>>,
+    /// One viewer-confirmed cross-computer deletion batch at a time.
+    bulk_delete: Option<bulk_delete::ActiveBulkDelete>,
+    next_bulk_delete_id: u64,
     settings: crate::settings::AppSettings,
     updater: crate::update::Controller,
     restart_prompt_pending: bool,
@@ -1915,6 +1919,9 @@ impl MapleApp {
                         cx,
                     );
                 });
+                if matches!(pending.request.action, TaskAction::Delete) {
+                    self.forget_deleted_task_target(&pending.request.target, cx);
+                }
                 self.sync_computers(cx);
             }),
             None => Err(UiText::key("native-task-connection-changed")),
@@ -2257,6 +2264,10 @@ impl MapleApp {
         .detach();
         cx.subscribe(chat, |app, source, request: &TaskActionRequest, cx| {
             app.task_action(source, request.clone(), cx)
+        })
+        .detach();
+        cx.subscribe(chat, |app, source, request: &BulkTaskDeleteRequest, cx| {
+            app.bulk_task_delete(source, request.clone(), cx)
         })
         .detach();
         cx.subscribe(
@@ -4775,6 +4786,8 @@ pub fn run() {
                         #[cfg(any(target_os = "linux", target_os = "windows"))]
                         tray,
                         remote_bridges: std::cell::RefCell::new(Vec::new()),
+                        bulk_delete: None,
+                        next_bulk_delete_id: 0,
                         settings: root_settings,
                         updater: root_updater,
                         restart_prompt_pending: false,
@@ -6143,6 +6156,8 @@ mod tests {
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
                 tray: None,
                 remote_bridges: Default::default(),
+                bulk_delete: None,
+                next_bulk_delete_id: 0,
                 settings,
                 updater: crate::update::Controller::new(true),
                 restart_prompt_pending: false,
@@ -6822,6 +6837,7 @@ mod tests {
         ] {
             let (owner, _) = app.computer_owner(computer).unwrap();
             owner.update(cx, |chat, cx| {
+                chat.mark_navigation_ready_for_test();
                 chat.apply_sidebar_task_action(
                     "same-task",
                     &TaskAction::Rename(title.into()),
@@ -6870,6 +6886,367 @@ mod tests {
                     && chat.read(cx).navigation_generation() == navigation));
             assert_eq!(app.selected_host.as_deref(), Some("east"));
             assert!(app.requested_navigation.is_none());
+        });
+    }
+
+    fn bulk_target(computer: Option<&str>, id: &str) -> crate::settings::SidebarItemKey {
+        crate::settings::SidebarItemKey {
+            computer: computer.map(str::to_owned),
+            id: id.into(),
+        }
+    }
+
+    fn bulk_attempt(
+        app: &MapleApp,
+        computer: Option<&str>,
+        id: &str,
+        batch_id: u64,
+    ) -> bulk_delete::PendingBulkDeleteStep {
+        let (owner, grant) = app.computer_owner(computer).unwrap();
+        bulk_delete::PendingBulkDeleteStep {
+            batch_id,
+            target: bulk_target(computer, id),
+            account: "user".into(),
+            owner: owner.entity_id(),
+            grant,
+        }
+    }
+
+    fn task_exists(app: &MapleApp, computer: Option<&str>, id: &str, cx: &App) -> bool {
+        let (owner, _) = app.computer_owner(computer).unwrap();
+        owner
+            .read(cx)
+            .computer_snapshot("Fixture".into(), cx)
+            .sessions
+            .into_iter()
+            .any(|session| session.id == id)
+    }
+
+    #[gpui::test]
+    fn bulk_delete_serializes_each_computer_and_continues_after_a_refusal(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _pause = bulk_delete::pause_for_test();
+        let app = project_shell(cx);
+        app.update(cx, |app, cx| {
+            seed_task_owners(app, cx);
+            let (east, _) = app.computer_owner(Some("east")).unwrap();
+            east.update(cx, |chat, cx| {
+                let mut second = task_summary("East second");
+                second.id = "east-second".into();
+                chat.apply_sidebar_task_action(
+                    "east-second",
+                    &TaskAction::Rename(second.title.clone()),
+                    Some(second),
+                    cx,
+                );
+            });
+            let source = app.local_chat.as_ref().unwrap().clone();
+            let targets = vec![
+                bulk_target(None, "same-task"),
+                bulk_target(Some("east"), "same-task"),
+                bulk_target(Some("east"), "east-second"),
+                bulk_target(Some("west"), "same-task"),
+                // Duplicate confirmation targets cannot schedule two deletes.
+                bulk_target(Some("east"), "same-task"),
+            ];
+            app.bulk_task_delete(source.clone(), BulkTaskDeleteRequest { targets }, cx);
+            assert_eq!(
+                bulk_delete::take_requests_for_test(),
+                vec![
+                    bulk_target(None, "same-task"),
+                    bulk_target(Some("east"), "same-task"),
+                    bulk_target(Some("west"), "same-task"),
+                ]
+            );
+            let batch_id = app.bulk_delete.as_ref().unwrap().id;
+            let batch = app.bulk_delete.as_ref().unwrap();
+            assert_eq!(batch.remaining, 4);
+            assert_eq!(batch.in_flight.len(), 3);
+            assert!(batch.in_flight.contains(&None));
+            assert!(batch.in_flight.contains(&Some("east".into())));
+            assert!(batch.in_flight.contains(&Some("west".into())));
+            assert_eq!(batch.queues[&Some("east".into())].len(), 1);
+
+            // A host refusal is one failed result, not the end of the batch.
+            // East is idle before the second host request is admitted.
+            let first = bulk_attempt(app, Some("east"), "same-task", batch_id);
+            app.complete_bulk_delete_step(first, Err("Task is running".into()), cx);
+            assert_eq!(
+                bulk_delete::take_requests_for_test(),
+                vec![bulk_target(Some("east"), "east-second")]
+            );
+            let batch = app.bulk_delete.as_ref().unwrap();
+            assert_eq!(batch.failed, 1);
+            assert_eq!(batch.deleted, 0);
+            assert_eq!(batch.remaining, 3);
+            assert!(batch.queues[&Some("east".into())].is_empty());
+            assert!(batch.in_flight.contains(&Some("east".into())));
+
+            let second = bulk_attempt(app, Some("east"), "east-second", batch_id);
+            app.complete_bulk_delete_step(second, Ok(()), cx);
+            let west = bulk_attempt(app, Some("west"), "same-task", batch_id);
+            app.complete_bulk_delete_step(west, Ok(()), cx);
+            let local = bulk_attempt(app, None, "same-task", batch_id);
+            app.complete_bulk_delete_step(local, Ok(()), cx);
+            assert!(app.bulk_delete.is_none());
+            assert_eq!(task_title(app, Some("east"), cx), "East task");
+            assert!(!task_exists(app, Some("east"), "east-second", cx));
+            assert!(!task_exists(app, Some("west"), "same-task", cx));
+            assert!(!task_exists(app, None, "same-task", cx));
+
+            // A duplicate request never admitted another operation.
+            app.bulk_task_delete(
+                source,
+                BulkTaskDeleteRequest {
+                    targets: vec![bulk_target(Some("east"), "same-task")],
+                },
+                cx,
+            );
+            assert_eq!(
+                bulk_delete::take_requests_for_test(),
+                vec![bulk_target(Some("east"), "same-task")]
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn bulk_delete_finishes_each_hosts_open_task_last(cx: &mut gpui::TestAppContext) {
+        let _pause = bulk_delete::pause_for_test();
+        let app = project_shell(cx);
+        app.update(cx, |app, cx| {
+            seed_task_owners(app, cx);
+            for (computer, other_id, title) in [
+                (None, "local-next", "Local next"),
+                (Some("east"), "east-next", "East next"),
+            ] {
+                let (owner, _) = app.computer_owner(computer).unwrap();
+                owner.update(cx, |chat, cx| {
+                    let mut other = task_summary(title);
+                    other.id = other_id.into();
+                    chat.apply_sidebar_task_action(
+                        other_id,
+                        &TaskAction::Rename(other.title.clone()),
+                        Some(other),
+                        cx,
+                    );
+                    chat.select_session("same-task", cx);
+                });
+                assert_eq!(
+                    owner.read(cx).open_session_for_task_actions(),
+                    Some("same-task")
+                );
+            }
+            let source = app.local_chat.as_ref().unwrap().clone();
+            app.bulk_task_delete(
+                source,
+                BulkTaskDeleteRequest {
+                    targets: vec![
+                        bulk_target(None, "local-next"),
+                        bulk_target(None, "same-task"),
+                        bulk_target(Some("east"), "east-next"),
+                        bulk_target(Some("east"), "same-task"),
+                    ],
+                },
+                cx,
+            );
+            // Neither queue makes its active task the first deletion. The
+            // batches still progress independently on their two computers.
+            assert_eq!(
+                bulk_delete::take_requests_for_test(),
+                vec![
+                    bulk_target(None, "local-next"),
+                    bulk_target(Some("east"), "east-next"),
+                ]
+            );
+            let batch_id = app.bulk_delete.as_ref().unwrap().id;
+            for (computer, other_id) in [(None, "local-next"), (Some("east"), "east-next")] {
+                let first = bulk_attempt(app, computer, other_id, batch_id);
+                app.complete_bulk_delete_step(first, Ok(()), cx);
+                assert_eq!(
+                    bulk_delete::take_requests_for_test(),
+                    vec![bulk_target(computer, "same-task")]
+                );
+                let last = bulk_attempt(app, computer, "same-task", batch_id);
+                app.complete_bulk_delete_step(last, Ok(()), cx);
+                assert!(!task_exists(app, computer, "same-task", cx));
+                assert!(!task_exists(app, computer, other_id, cx));
+            }
+            assert!(app.bulk_delete.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn bulk_delete_stops_a_computer_queue_when_its_grant_changes(cx: &mut gpui::TestAppContext) {
+        let _pause = bulk_delete::pause_for_test();
+        let app = project_shell(cx);
+        app.update(cx, |app, cx| {
+            seed_task_owners(app, cx);
+            let (east, _) = app.computer_owner(Some("east")).unwrap();
+            east.update(cx, |chat, cx| {
+                let mut second = task_summary("East second");
+                second.id = "east-second".into();
+                chat.apply_sidebar_task_action(
+                    "east-second",
+                    &TaskAction::Rename(second.title.clone()),
+                    Some(second),
+                    cx,
+                );
+            });
+            let source = app.local_chat.as_ref().unwrap().clone();
+            app.bulk_task_delete(
+                source,
+                BulkTaskDeleteRequest {
+                    targets: vec![
+                        bulk_target(None, "same-task"),
+                        bulk_target(Some("east"), "same-task"),
+                        bulk_target(Some("east"), "east-second"),
+                    ],
+                },
+                cx,
+            );
+            let batch_id = app.bulk_delete.as_ref().unwrap().id;
+            let pending = bulk_attempt(app, Some("east"), "same-task", batch_id);
+            assert_eq!(
+                bulk_delete::take_requests_for_test(),
+                vec![
+                    bulk_target(None, "same-task"),
+                    bulk_target(Some("east"), "same-task"),
+                ]
+            );
+            app.remote_computers.get_mut("east").unwrap().grant = [9; 16];
+            // A success from the retired grant neither mutates the new owner
+            // nor lets East's second request resume under the replacement.
+            app.complete_bulk_delete_step(pending, Ok(()), cx);
+            let batch = app.bulk_delete.as_ref().unwrap();
+            assert_eq!(batch.failed, 2);
+            assert_eq!(batch.remaining, 1);
+            assert!(!batch.queues.contains_key(&Some("east".into())));
+            assert!(bulk_delete::take_requests_for_test().is_empty());
+            assert!(task_exists(app, Some("east"), "same-task", cx));
+            assert!(task_exists(app, Some("east"), "east-second", cx));
+
+            let local = bulk_attempt(app, None, "same-task", batch_id);
+            app.complete_bulk_delete_step(local, Ok(()), cx);
+            assert!(app.bulk_delete.is_none());
+            assert!(!task_exists(app, None, "same-task", cx));
+            assert_eq!(app.next_connection_attempt, 0);
+        });
+    }
+
+    #[gpui::test]
+    fn bulk_delete_disconnected_computer_does_not_hold_other_hosts(cx: &mut gpui::TestAppContext) {
+        let _pause = bulk_delete::pause_for_test();
+        let app = project_shell(cx);
+        app.update(cx, |app, cx| {
+            seed_task_owners(app, cx);
+            let (east, _) = app.computer_owner(Some("east")).unwrap();
+            east.update(cx, |chat, cx| {
+                let mut second = task_summary("East second");
+                second.id = "east-second".into();
+                chat.apply_sidebar_task_action(
+                    "east-second",
+                    &TaskAction::Rename(second.title.clone()),
+                    Some(second),
+                    cx,
+                );
+            });
+            app.remote_computers.get_mut("east").unwrap().chat = None;
+            let source = app.local_chat.as_ref().unwrap().clone();
+            app.bulk_task_delete(
+                source,
+                BulkTaskDeleteRequest {
+                    targets: vec![
+                        bulk_target(None, "same-task"),
+                        bulk_target(Some("east"), "same-task"),
+                        bulk_target(Some("east"), "east-second"),
+                        bulk_target(Some("west"), "same-task"),
+                    ],
+                },
+                cx,
+            );
+            assert_eq!(
+                bulk_delete::take_requests_for_test(),
+                vec![
+                    bulk_target(None, "same-task"),
+                    bulk_target(Some("west"), "same-task"),
+                ]
+            );
+            let batch_id = app.bulk_delete.as_ref().unwrap().id;
+            let batch = app.bulk_delete.as_ref().unwrap();
+            assert_eq!(batch.failed, 2);
+            assert_eq!(batch.remaining, 2);
+            assert!(!batch.in_flight.contains(&Some("east".into())));
+            assert!(!batch.queues.contains_key(&Some("east".into())));
+            assert_eq!(app.next_connection_attempt, 0);
+
+            let local = bulk_attempt(app, None, "same-task", batch_id);
+            app.complete_bulk_delete_step(local, Ok(()), cx);
+            let west = bulk_attempt(app, Some("west"), "same-task", batch_id);
+            app.complete_bulk_delete_step(west, Ok(()), cx);
+            assert!(app.bulk_delete.is_none());
+            assert_eq!(
+                east.read(cx)
+                    .computer_snapshot("East".into(), cx)
+                    .sessions
+                    .len(),
+                2
+            );
+            assert!(!task_exists(app, None, "same-task", cx));
+            assert!(!task_exists(app, Some("west"), "same-task", cx));
+        });
+    }
+
+    #[gpui::test]
+    fn bulk_delete_account_replacement_cancels_all_queued_work(cx: &mut gpui::TestAppContext) {
+        let _pause = bulk_delete::pause_for_test();
+        let app = project_shell(cx);
+        app.update(cx, |app, cx| {
+            seed_task_owners(app, cx);
+            let (east, _) = app.computer_owner(Some("east")).unwrap();
+            east.update(cx, |chat, cx| {
+                let mut second = task_summary("East second");
+                second.id = "east-second".into();
+                chat.apply_sidebar_task_action(
+                    "east-second",
+                    &TaskAction::Rename(second.title.clone()),
+                    Some(second),
+                    cx,
+                );
+            });
+            let source = app.local_chat.as_ref().unwrap().clone();
+            app.bulk_task_delete(
+                source,
+                BulkTaskDeleteRequest {
+                    targets: vec![
+                        bulk_target(None, "same-task"),
+                        bulk_target(Some("east"), "same-task"),
+                        bulk_target(Some("east"), "east-second"),
+                    ],
+                },
+                cx,
+            );
+            let batch_id = app.bulk_delete.as_ref().unwrap().id;
+            let pending = bulk_attempt(app, Some("east"), "same-task", batch_id);
+            assert_eq!(
+                bulk_delete::take_requests_for_test(),
+                vec![
+                    bulk_target(None, "same-task"),
+                    bulk_target(Some("east"), "same-task"),
+                ]
+            );
+            app.user_id = Some("another-account".into());
+            app.complete_bulk_delete_step(pending, Err("retired connection".into()), cx);
+            assert!(app.bulk_delete.is_none());
+            assert!(bulk_delete::take_requests_for_test().is_empty());
+            assert!(task_exists(app, Some("east"), "same-task", cx));
+            assert!(task_exists(app, Some("east"), "east-second", cx));
+            assert!(task_exists(app, None, "same-task", cx));
+
+            // Late completions cannot repopulate the retired batch.
+            let local = bulk_attempt(app, None, "same-task", batch_id);
+            app.complete_bulk_delete_step(local, Ok(()), cx);
+            assert!(task_exists(app, None, "same-task", cx));
         });
     }
 

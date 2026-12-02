@@ -763,6 +763,22 @@ impl Sidebar {
             });
         }
         self.computers = computers;
+        if owners_changed {
+            self.selected_tasks.retain(|target| {
+                target.computer.is_none()
+                    || self
+                        .computers
+                        .iter()
+                        .any(|computer| computer.key == target.computer)
+            });
+            if self
+                .selection_anchor
+                .as_ref()
+                .is_some_and(|target| !self.selected_tasks.contains(target))
+            {
+                self.selection_anchor = None;
+            }
+        }
         if self.view.group == SidebarGroup::Connection && !self.connection_grouping_available() {
             self.view.group = SidebarGroup::Project;
             let view = self.view;
@@ -2249,7 +2265,11 @@ impl Sidebar {
                 SharedString::default()
             };
             let id: SharedString = format!("computer-task-{:?}-{}", computer.key, task.uuid).into();
-            let mut row = SidebarRow::build_scoped(&session, "", "", &id);
+            let target = Arc::new(SidebarItemKey {
+                computer: computer.key.clone(),
+                id: task.uuid.clone(),
+            });
+            let mut row = SidebarRow::build_scoped(&session, "", "", target.clone(), &id);
             row.title =
                 one_line(latest.map_or(task.title.as_str(), |session| session.title.as_str()));
             row.metadata = metadata.clone();
@@ -2265,10 +2285,7 @@ impl Sidebar {
                 TaskRung::Active
             };
             self.other_tasks.push(OtherTask {
-                target: Arc::new(SidebarItemKey {
-                    computer: computer.key.clone(),
-                    id: task.uuid.clone(),
-                }),
+                target,
                 row,
                 rung,
                 archived,
@@ -2442,7 +2459,15 @@ impl Sidebar {
             SidebarEntry::OtherTask(index) => {
                 let task = &self.other_tasks[index];
                 let row = &task.row;
+                let bulk_selected = self.selected_tasks.contains(task.target.as_ref());
+                let hover_bg = if selected || bulk_selected {
+                    theme::bg_sidebar_row_selected_hover()
+                } else {
+                    theme::bg_sidebar_row_hover()
+                };
                 let request = task.request.clone();
+                let selection_key = task.target.clone();
+                let long_press_key = task.target.clone();
                 let rename_field = self.other_task_rename_field(&task.target, cx);
                 let renaming = rename_field.is_some();
                 let pin_target = TaskTarget::Other(task.target.clone());
@@ -2452,6 +2477,8 @@ impl Sidebar {
                     .is_open(&SidebarPopup::OtherTask(task.target.clone()));
                 let row_bg = if menu_open {
                     hover_bg
+                } else if bulk_selected {
+                    theme::bg_sidebar_row_selected()
                 } else if selected {
                     theme::bg_sidebar_row_hover()
                 } else {
@@ -2462,14 +2489,19 @@ impl Sidebar {
                     .relative()
                     .id(task.id.clone())
                     .debug_selector(|| task.id.to_string())
-                    .group(task.id.clone())
+                    // The task scope belongs in .id. Every hover-only
+                    // adornment, including selection, listens on row.group.
+                    .group(row.group.clone())
                     .role(gpui::Role::ListBoxOption)
                     .aria_label(task.title.clone())
                     .when_some(
                         self.activity_description(task.activity, &task.metadata),
                         |row, text| row.aria_description(text),
                     )
-                    .aria_selected(false)
+                    .aria_selected(bulk_selected)
+                    .when(bulk_selected, |row| {
+                        row.aria_description(tr("chat-task-selected"))
+                    })
                     .mx_2()
                     .my(px(1.))
                     .pl(task_row_padding(window))
@@ -2481,9 +2513,13 @@ impl Sidebar {
                     .rounded(ROW_RADIUS)
                     .text_sm()
                     .text_color(gpui::rgb(theme::text_sidebar()))
-                    .when(selected, |row| {
-                        row.aria_active_descendant()
-                            .bg(gpui::rgb(theme::bg_sidebar_row_hover()))
+                    .when(selected, |row| row.aria_active_descendant())
+                    .when(selected || bulk_selected, |row| {
+                        row.bg(gpui::rgb(if bulk_selected {
+                            theme::bg_sidebar_row_selected()
+                        } else {
+                            theme::bg_sidebar_row_hover()
+                        }))
                     })
                     .hover_bg(gpui::rgb(hover_bg))
                     .when(dragging || renaming, |row| row.highlighted(false))
@@ -2491,8 +2527,17 @@ impl Sidebar {
                     .when(!(dragging || renaming), |row| {
                         row.hover(|style| style.cursor_pointer())
                     })
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(SidebarEvent::Navigate(request.clone()))
+                    .on_click(cx.listener(move |this, event, _, cx| {
+                        if this.task_selection_click(&selection_key, event, cx) {
+                            cx.stop_propagation();
+                        } else {
+                            cx.emit(SidebarEvent::Navigate(request.clone()))
+                        }
+                    }))
+                    .on_aux_click(cx.listener(move |this, event, _, cx| {
+                        if this.task_selection_long_press(&long_press_key, event, cx) {
+                            cx.stop_propagation();
+                        }
                     }))
                     .child(
                         div()
@@ -2523,7 +2568,7 @@ impl Sidebar {
                     .when_some(task.activity, |row, activity| {
                         row.child(activity_indicator(&task.id, activity))
                     })
-                    .when(task.pinned, |row| {
+                    .when(task.pinned && self.selected_tasks.is_empty(), |row| {
                         row.child(
                             row_button(
                                 task.row.pin_id.clone(),
@@ -2542,16 +2587,22 @@ impl Sidebar {
                             )),
                         )
                     })
-                    .when(!renaming && !dragging, |element| {
-                        element.child(self.task_hover_actions(
-                            row,
-                            TaskTarget::Other(task.target.clone()),
-                            (task.pinned, task.rung),
-                            hover_bg,
-                            window,
-                            cx,
-                        ))
-                    })
+                    .when(
+                        !renaming && !dragging && self.selected_tasks.is_empty(),
+                        |element| {
+                            element.child(self.task_hover_actions(
+                                row,
+                                TaskTarget::Other(task.target.clone()),
+                                (task.pinned, task.rung),
+                                hover_bg,
+                                window,
+                                cx,
+                            ))
+                        },
+                    )
+                    // Keep this absolute overlay above the row's title and
+                    // ordinary actions for both painting and hit-testing.
+                    .child(self.selection_checkbox(row, bulk_selected, cx))
                     .into_any_element()
             }
             SidebarEntry::Computer(index) => {

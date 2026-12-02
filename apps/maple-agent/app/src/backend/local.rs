@@ -134,6 +134,48 @@ fn validate_sidebar_order(order: &crate::settings::SidebarOrder) -> Result<(), S
     Ok(())
 }
 
+fn validate_composer_drafts(drafts: &crate::settings::ComposerDrafts) -> Result<(), String> {
+    const MAX_TASK_ID_BYTES: usize = 256;
+    const MAX_COMPUTER_BYTES: usize = 128;
+    if drafts.entries.len() > crate::settings::MAX_COMPOSER_DRAFTS {
+        return Err("Composer drafts are too large".into());
+    }
+    let mut seen = HashSet::new();
+    for entry in &drafts.entries {
+        if entry.updated_ms < 0 {
+            return Err("Invalid composer draft timestamp".into());
+        }
+        if entry.text.is_empty()
+            || entry.text.len() > crate::settings::MAX_COMPOSER_DRAFT_TEXT_BYTES
+        {
+            return Err("Invalid composer draft text".into());
+        }
+        if let Some(computer) = &entry.key.computer
+            && (computer.is_empty()
+                || computer.len() > MAX_COMPUTER_BYTES
+                || computer.chars().any(char::is_control))
+        {
+            return Err("Invalid composer draft computer".into());
+        }
+        if let crate::settings::ComposerDraftTarget::Session { id } = &entry.key.target
+            && (id.is_empty() || id.len() > MAX_TASK_ID_BYTES || id.chars().any(char::is_control))
+        {
+            return Err("Invalid composer draft session".into());
+        }
+        if !seen.insert(&entry.key) {
+            return Err("Duplicate composer draft".into());
+        }
+    }
+    if serde_json::to_vec(drafts)
+        .map_err(|_| "Could not encode composer drafts".to_string())?
+        .len()
+        > crate::settings::MAX_COMPOSER_DRAFTS_BYTES
+    {
+        return Err("Composer drafts are too large".into());
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SelectedProject {
@@ -1470,6 +1512,54 @@ impl LocalBackend {
         })
         .await
         .map_err(|_| "Could not save sidebar order".to_string())?
+    }
+
+    /// Composer drafts are account-owned controller state, stored only on the
+    /// viewing desktop and never sent over the remote protocol.
+    pub async fn get_composer_drafts(
+        &self,
+        user_id: &str,
+    ) -> Result<crate::settings::ComposerDrafts, String> {
+        let (store, account) = self.presentation_account(user_id)?;
+        tokio::task::spawn_blocking(move || {
+            let drafts = match store
+                .account_setting(account, "composer.drafts")
+                .map_err(|error| error.to_string())?
+            {
+                Some(value) => serde_json::from_value(value)
+                    .map_err(|_| "Saved composer drafts are invalid".to_string())?,
+                None => crate::settings::ComposerDrafts::default(),
+            };
+            validate_composer_drafts(&drafts)?;
+            Ok(drafts)
+        })
+        .await
+        .map_err(|_| "Could not read composer drafts".to_string())?
+    }
+
+    pub async fn set_composer_drafts(
+        &self,
+        user_id: &str,
+        drafts: crate::settings::ComposerDrafts,
+    ) -> Result<(), String> {
+        validate_composer_drafts(&drafts)?;
+        // Host dispatch already holds the account read gate. Reuse the
+        // presentation writer gate without taking a nested account read lock.
+        let _gate = self.ui_settings_gate.lock().await;
+        let (store, account) = self.presentation_account(user_id)?;
+        tokio::task::spawn_blocking(move || {
+            store
+                .set_account_setting(
+                    account,
+                    "composer.drafts",
+                    &serde_json::to_value(drafts)
+                        .map_err(|_| "Could not encode composer drafts".to_string())?,
+                    crate::settings::timestamp_ms(),
+                )
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|_| "Could not save composer drafts".to_string())?
     }
 
     pub async fn set_task_pinned(

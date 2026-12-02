@@ -9,6 +9,9 @@ ignore = [
     # EHBP 93cc1fa1ad61e19f9a34fb23cb5b5d5635d3edb0. This exception is local
     # to the backend; an advisory-ID ignore does not enforce these source pins.
     { id = "RUSTSEC-2026-0387", reason = "Pinned Tinfoil f0fef79 uses crypto-bigint 0.5.5 only for public-input P-256/P-384 attestation and Sigstore verification. Production EHBP key agreement uses X25519/dalek. Re-review when Tinfoil/EHBP pins, crypto consumers or HPKE suite selection change; remove after upgrading the affected dependency." },
+    # Tinfoil EHBP's HPKE 0.13 pulls in 4.1.3 through x25519-dalek 2.
+    # Remove with the Dalek bans below once this path can use Dalek 5.1 or later.
+    { id = "RUSTSEC-2026-0620", reason = "OpenSecret builds with stable Rust, where curve25519-dalek 4.1.3 cannot select its affected nightly-only AVX-512 backend. The remaining HPKE path uses X25519, which the advisory excludes." },
 ]
 
 [bans]
@@ -30,4 +33,9 @@ deny = [
     { crate = "proc-macro-en", reason = "Malicious crate: RUSTSEC-2026-0264" },
     { crate = "proc-macro1", reason = "Malicious crate: RUSTSEC-2026-0265" },
     { crate = "aovine", reason = "Campaign-associated malicious crate removed from crates.io" },
+
+    # The advisory ignore above applies by ID. Keep other affected releases blocked.
+    # Use ":" so cargo-deny preserves the full version range.
+    { crate = "curve25519-dalek:>=1.1.0, <4.1.3", reason = "RUSTSEC-2026-0620 exception covers only 4.1.3" },
+    { crate = "curve25519-dalek:>4.1.3, <5.1.0", reason = "RUSTSEC-2026-0620 exception covers only 4.1.3" },
 ]

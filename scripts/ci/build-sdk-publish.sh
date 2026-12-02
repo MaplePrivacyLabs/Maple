@@ -83,7 +83,13 @@ nix develop --no-update-lock-file "${package_flake}" -c bash -euo pipefail -c '
       # GHSA-fc5q-39xc-vjpf: picomatch ReDoS with no fixed release, reached only
       # through build and lint tooling. Drop the flag here and in nightly.yml
       # once a fixed picomatch is published.
-      bun --no-env-file audit --audit-level=high --ignore=GHSA-fc5q-39xc-vjpf
+      # GHSA-ghv9-86vm-4v8m: cross-spawn command injection when spawning
+      # batch files on Windows, reached only through lint tooling.
+      # Fixed releases are inside the seven-day minimum release age. Once a
+      # patched release is seven days old (7.1.2 on December 6, 2026), bump
+      # cross-spawn and drop the flag here and in nightly.yml.
+      bun --no-env-file audit --audit-level=high \
+        --ignore=GHSA-fc5q-39xc-vjpf --ignore=GHSA-ghv9-86vm-4v8m
       bun --no-env-file run format:check
       bun --no-env-file run build
       VITE_OPEN_SECRET_API_URL=http://127.0.0.1:3000 \

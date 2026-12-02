@@ -9,7 +9,7 @@ use maple_agent::agent::{AgentProjectTrustStatus, AgentTaskState};
 use crate::ui::i18n::{UiText, tr};
 
 use super::ChatScreen;
-use super::computers::{TaskAction, TaskActionRequest};
+use super::computers::{BulkTaskDeleteRequest, TaskAction, TaskActionRequest};
 use crate::settings::SidebarItemKey;
 use crate::ui::theme;
 use crate::ui::widgets;
@@ -26,6 +26,8 @@ pub(super) enum ConfirmDialog {
         target: SidebarItemKey,
         title: String,
     },
+    /// One confirmation for the complete viewer-scoped task selection.
+    DeleteTasks { targets: Vec<SidebarItemKey> },
 }
 
 /// The words a confirmation shows.
@@ -248,6 +250,14 @@ impl ChatScreen {
         cx.notify();
     }
 
+    /// Dismiss the modal and put the next render's keyboard focus back on
+    /// the screen instead of leaving it on a removed focus node.
+    pub(super) fn dismiss_confirm(&mut self, cx: &mut Context<Self>) {
+        self.confirm = None;
+        self.screen_focus_pending = true;
+        cx.notify();
+    }
+
     /// The user said yes to the open confirmation.
     pub(super) fn accept_confirm(&mut self, cx: &mut Context<Self>) {
         match self.confirm.take() {
@@ -259,8 +269,12 @@ impl ChatScreen {
                     action: TaskAction::Delete,
                 });
             }
+            Some(ConfirmDialog::DeleteTasks { targets }) => {
+                cx.emit(BulkTaskDeleteRequest { targets });
+            }
             None => {}
         }
+        self.screen_focus_pending = true;
         cx.notify();
     }
 
@@ -297,6 +311,18 @@ impl ChatScreen {
                 detail: title.clone(),
                 confirm_label: tr("chat-delete"),
             },
+            ConfirmDialog::DeleteTasks { targets } => ConfirmCopy {
+                title: tr("chat-delete-selected-tasks-title"),
+                body: self.messages.get(
+                    "chat-delete-selected-tasks-description",
+                    [("count", targets.len().into())],
+                ),
+                detail: String::new(),
+                confirm_label: self.messages.get(
+                    "chat-delete-selected-tasks",
+                    [("count", targets.len().into())],
+                ),
+            },
         }
     }
 
@@ -327,8 +353,7 @@ impl ChatScreen {
             .items_center()
             .justify_center()
             .on_click(cx.listener(|this, _event, _window, cx| {
-                this.confirm = None;
-                cx.notify();
+                this.dismiss_confirm(cx);
             }))
             .child(widgets::dialog_scrim())
             .child(widgets::dialog_card(
@@ -349,8 +374,7 @@ impl ChatScreen {
                                     cx.stop_propagation();
                                 }
                                 Some(DialogKey::Cancel) => {
-                                    this.confirm = None;
-                                    cx.notify();
+                                    this.dismiss_confirm(cx);
                                     cx.stop_propagation();
                                 }
                                 None => {}
@@ -396,8 +420,7 @@ impl ChatScreen {
                             .child(button("confirm-cancel", tr("chat-cancel"), false).on_click(
                                 cx.listener(|this, _event, _window, cx| {
                                     cx.stop_propagation();
-                                    this.confirm = None;
-                                    cx.notify();
+                                    this.dismiss_confirm(cx);
                                 }),
                             ))
                             .child(button("confirm-ok", copy.confirm_label, true).on_click(
@@ -414,7 +437,10 @@ impl ChatScreen {
     /// transcript, the side thread, and the queue. Questions stay queued
     /// per session.
     pub(super) fn leave_selected_session(&mut self, cx: &mut Context<Self>) {
+        self.abandon_queue_edit(cx);
+        self.loading_session = None;
         self.clear_selected_session_presentation(cx);
+        self.switch_composer_draft(self.active_draft_target(), cx);
     }
 
     /// Move one task between active, settled, and archived. The service
@@ -488,6 +514,7 @@ impl ChatScreen {
     /// Forget a task the backend no longer has. A deleted selection
     /// moves to the newest live task in the same root.
     pub(super) fn remove_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        self.discard_session_draft(session_id, cx);
         let sends: Vec<_> = self
             .sending_previews
             .iter()

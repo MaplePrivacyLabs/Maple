@@ -68,9 +68,10 @@ impl UploadHost {
                                 continue;
                             }
                             let result = match request.method.as_str() {
-                                "cancel_run" | "cancel_attachment_upload" | "set_ui_settings" | "set_remote_sidebar" | "flush_ui_settings" | "logout_and_clear" | "detach" => Ok(Value::Null),
+                                "cancel_run" | "cancel_attachment_upload" | "set_ui_settings" | "set_remote_sidebar" | "set_composer_drafts" | "flush_ui_settings" | "logout_and_clear" | "detach" => Ok(Value::Null),
                                 "get_ui_settings" => Ok(serde_json::to_value(crate::settings::AppSettings::default()).unwrap()),
                                 "get_remote_sidebars" => Ok(json!({})),
+                                "get_composer_drafts" => Ok(serde_json::to_value(crate::settings::ComposerDrafts::default()).unwrap()),
                                 "list_slash_commands" => Ok(json!([])),
                                 _ => Err("Optional upload fixture operation unavailable".into()),
                             };

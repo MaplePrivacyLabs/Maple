@@ -7,6 +7,10 @@ use serde_json::{json, Value};
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ModelConfig {
     pub context_window: usize,
+    /// Maximum output tokens the served model can generate in a single request
+    /// (including reasoning tokens). Defaults to `context_window` when the
+    /// engine sets no separate output cap, or the model's lower generation cap.
+    pub max_completion_tokens: usize,
     pub responses: ResponsesModelConfig,
     /// How the model exposes reasoning effort; `None` for models that never
     /// reason and for models outside the catalog.
@@ -477,6 +481,7 @@ pub const GLM_5_3_MODEL_ID: &str = "glm-5-3";
 pub const GLM_5_3_FLASH_MODEL_ID: &str = "glm-5-3-flash";
 pub const POWERFUL_MODEL_ID: &str = GLM_5_3_MODEL_ID;
 pub const INKLING_2_SMALL_MODEL_ID: &str = "inkling-2-small";
+pub const ERGO_MODEL_ID: &str = "ergo";
 pub const KIMI_K3_1_PRO_MODEL_ID: &str = "kimi-k3-1-pro";
 pub const DEEPSEEK_V4_1_FLASH_MODEL_ID: &str = "deepseek-v4-1-flash";
 /// The Quick tier's preferred model on every plan.
@@ -609,6 +614,7 @@ impl ModelConfigEntry {
             sort_order,
             config: ModelConfig {
                 context_window,
+                max_completion_tokens: context_window,
                 responses,
                 reasoning: None,
                 developer_role_as_system: false,
@@ -652,6 +658,7 @@ impl ModelConfigEntry {
             sort_order,
             config: ModelConfig {
                 context_window,
+                max_completion_tokens: context_window,
                 responses,
                 reasoning: None,
                 developer_role_as_system: false,
@@ -680,6 +687,11 @@ impl ModelConfigEntry {
         self
     }
 
+    const fn with_max_completion_tokens(mut self, max_completion_tokens: usize) -> Self {
+        self.config.max_completion_tokens = max_completion_tokens;
+        self
+    }
+
     const fn with_developer_role_as_system(mut self) -> Self {
         self.config.developer_role_as_system = true;
         self
@@ -702,10 +714,11 @@ impl ModelConfigEntry {
         self
     }
 
-    /// vLLM has no output cap of its own: input and output share the context
-    /// window, so the most a request can receive is the window less its prompt.
+    /// Maximum output tokens a single request can generate (including
+    /// reasoning). Defaults to the context window when vLLM sets no separate
+    /// output cap, and uses the model's generation cap when one is configured.
     const fn max_completion_tokens(self) -> usize {
-        self.config.context_window
+        self.config.max_completion_tokens
     }
 
     /// Catalog fields shared by the public catalog and the OpenAI models list.
@@ -907,6 +920,9 @@ impl ModelAliasEntry {
         let context_window = target
             .map(|entry| entry.config.context_window)
             .unwrap_or(DEFAULT_CONTEXT_WINDOW);
+        let max_completion_tokens = target
+            .map(|entry| entry.config.max_completion_tokens)
+            .unwrap_or(context_window);
         let mut value = json!({
             "id": self.id,
             "label": self.label,
@@ -916,7 +932,7 @@ impl ModelAliasEntry {
             "access": target.map(|entry| entry.access.as_str()).unwrap_or("free"),
             "capabilities": target.map(|entry| entry.capabilities.json()).unwrap_or_else(|| ModelCapabilities::chat(false, false).json()),
             "context_window": context_window,
-            "max_completion_tokens": context_window,
+            "max_completion_tokens": max_completion_tokens,
         });
         if let Some(reasoning) = alias_reasoning(self.id, plan) {
             value["reasoning"] = reasoning.json();
@@ -927,6 +943,7 @@ impl ModelAliasEntry {
 
 const DEFAULT_MODEL_CONFIG: ModelConfig = ModelConfig {
     context_window: DEFAULT_CONTEXT_WINDOW,
+    max_completion_tokens: DEFAULT_CONTEXT_WINDOW,
     responses: UNCATALOGED_RESPONSES_MODEL_CONFIG,
     reasoning: None,
     developer_role_as_system: false,
@@ -948,6 +965,17 @@ const GPT_OSS_REASONING: ModelReasoning = ModelReasoning::tiers(
 // Gemma 4 only has a thinking switch: `none` keeps it off, any other effort
 // turns it on, and the model itself defaults to off.
 const GEMMA4_REASONING: ModelReasoning = ModelReasoning::toggle(false);
+
+// Amazon-FMR/Ergo-mxfp8 README: reasoning is always on at a fixed effort with
+// no off switch or multiple effort tiers in `chat_template.jinja`. Publishing a
+// single mandatory tier (`high`) matches the shipped Maple Work single-level
+// locked UI and ensures OpenSecret strips `enable_thinking: false` and rejects
+// `none`.
+const ERGO_REASONING: ModelReasoning = ModelReasoning::tiers(
+    true,
+    ReasoningEffortSet::of(&[ReasoningEffort::High]),
+    ReasoningEffort::High,
+);
 
 // moonshotai/Kimi-K3.1-Pro model card and quickstart: low/high/max, default max,
 // and thinking is always on. Tinfoil's pinned build still passes `medium`, which
@@ -1053,6 +1081,14 @@ const GLM_5_3_RESPONSES_MODEL_CONFIG: ResponsesModelConfig = ResponsesModelConfi
     ReasoningHistoryStrategy::GlmClearThinking,
 );
 
+// Amazon-FMR/Ergo-mxfp8 generation_config.json (commit badd2eca):
+// temperature 1.0, top_p 0.99. Ergo's chat_template.jinja drops reasoning from
+// prior turns and keeps reasoning within the current turn's tool calls.
+const ERGO_RESPONSES_MODEL_CONFIG: ResponsesModelConfig = ResponsesModelConfig::recommended(
+    SamplingConfig::new(1.0, 0.99),
+    ReasoningHistoryStrategy::CurrentTurn,
+);
+
 // moonshotai/Kimi-K3.1-Pro quickstart: temperature 1.0 and top_p 0.95 are fixed
 // for every task, and each later turn needs the complete assistant message,
 // reasoning included. vLLM's default top_p is 1.0, so 0.95 is sent explicitly.
@@ -1140,6 +1176,33 @@ const MODEL_CONFIGS: &[ModelConfigEntry] = &[
         &["text"],
         None,
         None,
+    )),
+    ModelConfigEntry::new(
+        ERGO_MODEL_ID,
+        "Amazon Ergo",
+        "Ergo",
+        "Fast, high-capacity reasoning and tool-use model.",
+        ModelAccessTier::Pro,
+        ModelCapabilities::chat(true, false),
+        &["New"],
+        true,
+        true,
+        false,
+        26,
+        1_048_576,
+        ERGO_RESPONSES_MODEL_CONFIG,
+    )
+    // Amazon-FMR/Ergo generation_config.json and inference-ergo's
+    // --override-generation-config cap single-run generation at 128K tokens.
+    .with_max_completion_tokens(131_072)
+    .with_reasoning(ERGO_REASONING)
+    .in_group(ModelGroup::Fast)
+    .with_catalog_provider("maple", ERGO_MODEL_ID)
+    .with_catalog_metadata(ModelCatalogMetadata::new(
+        &["text"],
+        &["text"],
+        Some("1.1T"),
+        Some("55B"),
     )),
     ModelConfigEntry::new(
         INKLING_2_SMALL_MODEL_ID,
@@ -1586,6 +1649,7 @@ mod tests {
         assert_eq!(model_context_window("gemma4-31b"), 262_144);
         assert_eq!(model_context_window("glm-5-3"), 262_144);
         assert_eq!(model_context_window("glm-5-3-flash"), 1_048_576);
+        assert_eq!(model_context_window(ERGO_MODEL_ID), 1_048_576);
         assert_eq!(model_context_window("kimi-k3-1-pro"), 262_144);
         assert_eq!(model_context_window(INKLING_2_SMALL_MODEL_ID), 524_288);
         assert_eq!(model_context_window("deepseek-v4-1-flash"), 1_048_576);
@@ -1601,6 +1665,7 @@ mod tests {
             ("gemma4-31b", 1.0, 0.95, None, Some(64)),
             ("glm-5-3", 1.0, 0.95, None, None),
             ("glm-5-3-flash", 1.0, 0.95, None, None),
+            (ERGO_MODEL_ID, 1.0, 0.99, None, None),
             ("kimi-k3-1-pro", 1.0, 0.95, None, None),
             (INKLING_2_SMALL_MODEL_ID, 1.0, 1.0, None, None),
             ("deepseek-v4-1-flash", 1.0, 1.0, None, None),
@@ -1660,6 +1725,7 @@ mod tests {
             ("gemma4-31b", ReasoningHistoryStrategy::CurrentTurn),
             ("glm-5-3", ReasoningHistoryStrategy::GlmClearThinking),
             ("glm-5-3-flash", ReasoningHistoryStrategy::GlmClearThinking),
+            (ERGO_MODEL_ID, ReasoningHistoryStrategy::CurrentTurn),
             (
                 "kimi-k3-1-pro",
                 ReasoningHistoryStrategy::KimiPreserveThinking,
@@ -1692,6 +1758,7 @@ mod tests {
             ("gemma4-31b", CurrentTurn, CurrentTurn),
             ("glm-5-3", CurrentTurn, CurrentTurn),
             ("glm-5-3-flash", CurrentTurn, CurrentTurn),
+            (ERGO_MODEL_ID, CurrentTurn, CurrentTurn),
             ("kimi-k3-1-pro", All, All),
             ("deepseek-v4-1-flash", None, All),
             ("llama3-3-70b", None, None),
@@ -1786,6 +1853,7 @@ mod tests {
             resolve_public_model_id("kimi-k3-1-pro"),
             Some("kimi-k3-1-pro")
         );
+        assert_eq!(resolve_public_model_id(ERGO_MODEL_ID), Some(ERGO_MODEL_ID));
         assert_eq!(resolve_public_model_id("glm-5-3"), Some("glm-5-3"));
         assert_eq!(
             resolve_public_model_id("glm-5-3-flash"),
@@ -1918,6 +1986,7 @@ mod tests {
             (KIMI_K3_1_PRO_MODEL_ID, "capable"),
             (DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID, "uncensored"),
             (DEEPSEEK_V4_1_FLASH_MODEL_ID, "fast"),
+            (ERGO_MODEL_ID, "fast"),
         ] {
             assert_eq!(catalog_model(&catalog, id)["group"], group, "{id}");
         }
@@ -2028,6 +2097,7 @@ mod tests {
             "gpt-oss-safeguard-120b",
             "llama3-3-70b",
             "gemma4-31b",
+            ERGO_MODEL_ID,
             "kimi-k3-1-pro",
             DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
             "glm-5-3",
@@ -2227,6 +2297,36 @@ mod tests {
     }
 
     #[test]
+    fn ergo_catalog_is_fast_new_text_only_and_paid() {
+        for plan in [ModelPlan::Free, ModelPlan::Paid] {
+            let catalog = model_catalog_response(plan);
+            let ergo = catalog_model(&catalog, ERGO_MODEL_ID);
+            assert_eq!(ergo["provider"], "maple");
+            assert_eq!(ergo["provider_id"], ERGO_MODEL_ID);
+            assert_eq!(ergo["display_name"], "Amazon Ergo");
+            assert_eq!(ergo["short_name"], "Ergo");
+            assert_eq!(ergo["group"], "fast");
+            assert_eq!(ergo["badges"], json!(["New"]));
+            assert_eq!(ergo["access"], "pro");
+            assert_eq!(ergo["context_window"], 1_048_576);
+            assert_eq!(ergo["max_completion_tokens"], 131_072);
+            assert_eq!(ergo["input_modalities"], json!(["text"]));
+            assert_eq!(ergo["output_modalities"], json!(["text"]));
+            assert_eq!(ergo["parameter_size"], "1.1T");
+            assert_eq!(ergo["active_parameter_size"], "55B");
+            assert_eq!(ergo["capabilities"]["chat"], true);
+            assert_eq!(ergo["capabilities"]["vision"], false);
+            assert_eq!(ergo["capabilities"]["reasoning"], true);
+            assert_eq!(ergo["capabilities"]["tool_use"], true);
+            assert_eq!(ergo["tasks"], json!(["generate"]));
+            assert_eq!(ergo["available_in_agent"], true);
+        }
+        assert!(!model_config(ERGO_MODEL_ID).developer_role_as_system);
+        assert!(!ModelPlan::Free.allows_model(ERGO_MODEL_ID));
+        assert!(ModelPlan::Paid.allows_model(ERGO_MODEL_ID));
+    }
+
+    #[test]
     fn inkling_catalog_is_fast_new_multimodal_and_paid() {
         let catalog = model_catalog_response(ModelPlan::Paid);
         let inkling = catalog_model(&catalog, INKLING_2_SMALL_MODEL_ID);
@@ -2244,6 +2344,7 @@ mod tests {
     #[test]
     fn test_new_badges_match_the_currently_launched_models() {
         let expected = vec![
+            ERGO_MODEL_ID.to_string(),
             INKLING_2_SMALL_MODEL_ID.to_string(),
             KIMI_K3_1_PRO_MODEL_ID.to_string(),
         ];
@@ -2311,7 +2412,7 @@ mod tests {
             Option<&'static [&'static str]>,
             Option<&'static str>,
         );
-        let expected: [Expected; 10] = [
+        let expected: [Expected; 11] = [
             (
                 "gpt-oss-120b",
                 true,
@@ -2327,6 +2428,7 @@ mod tests {
                 Some("medium"),
             ),
             ("gemma4-31b", false, false, None, None),
+            (ERGO_MODEL_ID, true, true, Some(&["high"]), Some("high")),
             (
                 INKLING_2_SMALL_MODEL_ID,
                 true,
@@ -2382,9 +2484,14 @@ mod tests {
                 .iter()
                 .find(|listed| listed["id"] == model)
                 .expect("listed model");
+            assert!(
+                entry.config.max_completion_tokens > 0
+                    && entry.config.max_completion_tokens <= entry.config.context_window,
+                "{model}"
+            );
             assert_eq!(
                 listed["max_completion_tokens"],
-                json!(entry.config.context_window),
+                json!(entry.config.max_completion_tokens),
                 "{model}"
             );
             match entry.config.reasoning {
@@ -2483,6 +2590,16 @@ mod tests {
             ]
         );
 
+        let ergo = model_reasoning(ERGO_MODEL_ID).unwrap();
+        assert!(ergo.mandatory);
+        assert!(ergo.default_enabled);
+        assert!(!ergo.accepts(ReasoningEffort::None));
+        assert!(ergo.accepts(ReasoningEffort::High));
+        assert_eq!(ergo.accepted_efforts(), vec![ReasoningEffort::High]);
+        for effort in ReasoningEffort::ALL {
+            assert_eq!(ergo.clamp(effort), ReasoningEffort::High, "{effort:?}");
+        }
+
         let gemma = model_reasoning("gemma4-31b").unwrap();
         for effort in ReasoningEffort::ALL {
             assert!(gemma.accepts(effort), "{effort:?}");
@@ -2571,6 +2688,7 @@ mod tests {
             assert_eq!(
                 model_ids_with_badge(&catalog, "New"),
                 vec![
+                    ERGO_MODEL_ID.to_string(),
                     INKLING_2_SMALL_MODEL_ID.to_string(),
                     KIMI_K3_1_PRO_MODEL_ID.to_string()
                 ]
