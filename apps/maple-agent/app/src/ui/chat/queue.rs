@@ -9,7 +9,7 @@ use gpui::{
 };
 use maple_agent::agent::AgentQueuedMessage;
 
-use super::{COMPOSER_PLACEHOLDER, ChatScreen, QUEUE_EDIT_PLACEHOLDER, QueueEdit};
+use super::{ChatScreen, QueueEdit};
 use crate::backend::QueuedMessageRequest;
 use crate::ui::i18n::{UiText, tr};
 use crate::ui::icons::icon;
@@ -28,11 +28,16 @@ impl ChatScreen {
     }
 
     /// Send a queued chip into the active run now.
-    fn steer_queued(&mut self, queue_id: &str, cx: &mut Context<Self>) {
+    pub(super) fn steer_queued(&mut self, queue_id: &str, cx: &mut Context<Self>) {
         let Some(session_id) = self.selected_session.clone() else {
             return;
         };
         if self.queue_busy || !self.queue.iter().any(|item| item.queue_id == queue_id) {
+            return;
+        }
+        // Like Send, Steer waits while the task's mode change is on its
+        // way; its button shows it.
+        if self.mode_change_pending(&session_id) {
             return;
         }
         // Open-task replies may contain only a queue preview. Fetch the full
@@ -61,22 +66,36 @@ impl ChatScreen {
                     .map_err(UiFailure::from)
             },
             cx,
-            move |this, result, cx| {
-                this.queue_busy = false;
-                if this.selection_generation != generation || !this.is_selected(&target) {
-                    cx.notify();
-                    return;
-                }
-                match result {
-                    Ok(item) if item.session_id == target && item.queue_id == queued => {
-                        this.send_to_session(&target, item.text, true, Some(queued), cx);
-                    }
-                    Ok(_) => this.notice = Some(UiText::key("chat-queue-changed")),
-                    Err(message) => this.notice = Some(message.into()),
-                }
-                cx.notify();
-            },
+            move |this, result, cx| this.land_queued_steer(generation, &target, queued, result, cx),
         );
+        cx.notify();
+    }
+
+    /// The full queued message a Steer fetched, for `target` at selection
+    /// `generation`.
+    pub(super) fn land_queued_steer(
+        &mut self,
+        generation: u64,
+        target: &str,
+        queued: String,
+        result: Result<AgentQueuedMessage, UiFailure>,
+        cx: &mut Context<Self>,
+    ) {
+        self.queue_busy = false;
+        if self.selection_generation != generation || !self.is_selected(target) {
+            cx.notify();
+            return;
+        }
+        match result {
+            // A mode change begun meanwhile refuses the steer before it asks
+            // the host for anything; the message stays queued and its Steer
+            // waits, disabled, for the change.
+            Ok(item) if item.session_id == target && item.queue_id == queued => {
+                self.send_to_session(target, item.text, true, Some(queued), cx);
+            }
+            Ok(_) => self.notice = Some(UiText::key("chat-queue-changed")),
+            Err(message) => self.notice = Some(message.into()),
+        }
         cx.notify();
     }
 
@@ -219,11 +238,9 @@ impl ChatScreen {
                             draft,
                         });
                         if let Some(composer) = this.composer.clone() {
-                            composer.update(cx, |input, cx| {
-                                input.set_text(&text, cx);
-                                input.set_placeholder_key(QUEUE_EDIT_PLACEHOLDER, cx);
-                            });
+                            composer.update(cx, |input, cx| input.set_text(&text, cx));
                         }
+                        this.sync_composer_placeholder(cx);
                     }
                     Ok(None) => {
                         if this.selection_generation == generation && this.is_selected(&target) {
@@ -266,11 +283,9 @@ impl ChatScreen {
             return;
         };
         if let Some(composer) = self.composer.clone() {
-            composer.update(cx, |input, cx| {
-                input.set_text(&edit.draft, cx);
-                input.set_placeholder_key(COMPOSER_PLACEHOLDER, cx);
-            });
+            composer.update(cx, |input, cx| input.set_text(&edit.draft, cx));
         }
+        self.sync_composer_placeholder(cx);
         cx.notify();
     }
 
@@ -319,11 +334,17 @@ impl ChatScreen {
             return None;
         }
         let busy = self.queue_busy;
-        let action = |id: String, icon_name: &'static str, label: &'static str| {
+        // Steer waits, disabled, while the task's mode change is on its way.
+        let steer_waits = self.selected_mode_change_pending();
+        let action = |id: String, icon_name: &'static str, label: &'static str, waits: bool| {
+            let busy = busy || waits;
             div()
                 .id(SharedString::from(id))
                 .role(gpui::Role::Button)
                 .aria_label(tr(label))
+                .when(waits, |button| {
+                    button.a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
+                })
                 .tooltip(crate::ui::widgets::tooltip(tr(label), None))
                 .size_5()
                 .flex()
@@ -401,6 +422,7 @@ impl ChatScreen {
                                     format!("queue-steer-{}", item.queue_id),
                                     "arrow-up",
                                     "chat-queue-send-now",
+                                    steer_waits,
                                 )
                                 .on_click(cx.listener(
                                     move |this, _event, _window, cx| {
@@ -413,6 +435,7 @@ impl ChatScreen {
                                     format!("queue-edit-{}", item.queue_id),
                                     "pencil",
                                     "chat-queue-edit",
+                                    false,
                                 )
                                 .on_click(cx.listener(
                                     move |this, _event, _window, cx| {
@@ -425,6 +448,7 @@ impl ChatScreen {
                                     format!("queue-remove-{}", item.queue_id),
                                     "x",
                                     "chat-queue-remove",
+                                    false,
                                 )
                                 .on_click(cx.listener(
                                     move |this, _event, _window, cx| {
@@ -439,6 +463,7 @@ impl ChatScreen {
                                     format!("queue-discard-{}", item.queue_id),
                                     "x",
                                     "chat-queue-discard",
+                                    false,
                                 )
                                 .on_click(cx.listener(
                                     |this, _event, _window, cx| {

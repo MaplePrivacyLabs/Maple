@@ -1424,8 +1424,8 @@ mod tests {
     }
 
     /// The General pane starts at Appearance: there is no "Default
-    /// permission mode" row because the composer's chip remembers the mode,
-    /// and no web row because Settings → Tools has the web switch.
+    /// permission mode" row because the `+` menu and the strip remember the
+    /// mode, and no web row because Settings → Tools has the web switch.
     #[gpui::test]
     fn general_settings_have_no_permission_row(cx: &mut TestAppContext) {
         let (settings, cx) = dropdown_window(cx, true);

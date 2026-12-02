@@ -529,12 +529,13 @@ enum PermissionSource<'a> {
 }
 
 /// The question's plain text is a fallback for interfaces that do not read
-/// the structured permission prompt.
+/// the structured permission prompt. `mode` is the one the call was judged in.
 fn card_question(
     tool: &str,
     input: &Value,
     source: PermissionSource<'_>,
     reason: AgentPermissionReason,
+    mode: AgentPermissionMode,
 ) -> Result<AgentQuestion, Refusal> {
     let action = card_action(tool, input);
     let (call_id, subagent) = match source {
@@ -562,6 +563,7 @@ fn card_question(
             action,
             call_id,
             subagent,
+            mode: Some(mode),
         }),
     })
 }
@@ -774,7 +776,7 @@ impl PermissionGate {
         if cancel.is_cancelled() {
             return Err(Refusal::Stopped);
         }
-        let question = card_question(tool, input, source, reason)?;
+        let question = card_question(tool, input, source, reason, mode)?;
         let _waiting = match (
             source,
             question
