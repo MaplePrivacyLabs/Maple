@@ -1168,7 +1168,7 @@ const MODEL_CONFIGS: &[ModelConfigEntry] = &[
         "Fast, high-capacity reasoning and tool-use model.",
         ModelAccessTier::Pro,
         ModelCapabilities::chat(true, false),
-        &["Beta"],
+        &["New"],
         true,
         true,
         false,
@@ -2278,7 +2278,7 @@ mod tests {
     }
 
     #[test]
-    fn ergo_catalog_is_fast_beta_text_only_and_paid() {
+    fn ergo_catalog_is_fast_new_text_only_and_paid() {
         for plan in [ModelPlan::Free, ModelPlan::Paid] {
             let catalog = model_catalog_response(plan);
             let ergo = catalog_model(&catalog, ERGO_MODEL_ID);
@@ -2287,7 +2287,7 @@ mod tests {
             assert_eq!(ergo["display_name"], "Amazon Ergo");
             assert_eq!(ergo["short_name"], "Ergo");
             assert_eq!(ergo["group"], "fast");
-            assert_eq!(ergo["badges"], json!(["Beta"]));
+            assert_eq!(ergo["badges"], json!(["New"]));
             assert_eq!(ergo["access"], "pro");
             assert_eq!(ergo["context_window"], 1_048_576);
             assert_eq!(ergo["input_modalities"], json!(["text"]));
@@ -2301,14 +2301,6 @@ mod tests {
             assert_eq!(ergo["tasks"], json!(["generate"]));
             assert_eq!(ergo["available_in_agent"], true);
         }
-        assert_eq!(
-            model_ids_with_badge(&model_catalog_response(ModelPlan::Free), "Beta"),
-            vec![ERGO_MODEL_ID.to_string()]
-        );
-        assert_eq!(
-            model_ids_with_badge(&openai_models_response(), "Beta"),
-            vec![ERGO_MODEL_ID.to_string()]
-        );
         assert!(!model_config(ERGO_MODEL_ID).developer_role_as_system);
         assert!(!ModelPlan::Free.allows_model(ERGO_MODEL_ID));
         assert!(ModelPlan::Paid.allows_model(ERGO_MODEL_ID));
@@ -2332,6 +2324,7 @@ mod tests {
     #[test]
     fn test_new_badges_match_the_currently_launched_models() {
         let expected = vec![
+            ERGO_MODEL_ID.to_string(),
             INKLING_2_SMALL_MODEL_ID.to_string(),
             KIMI_K3_1_PRO_MODEL_ID.to_string(),
         ];
@@ -2670,6 +2663,7 @@ mod tests {
             assert_eq!(
                 model_ids_with_badge(&catalog, "New"),
                 vec![
+                    ERGO_MODEL_ID.to_string(),
                     INKLING_2_SMALL_MODEL_ID.to_string(),
                     KIMI_K3_1_PRO_MODEL_ID.to_string()
                 ]
