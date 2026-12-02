@@ -217,8 +217,8 @@ Each model accepts a subset, published on its `/v1/models` entry as a
 - A model without `supported_efforts` has no tiers: any effort other than
   `none` turns reasoning on.
 - Models that never reason have no `reasoning` object and ignore the field.
-- `max_completion_tokens` is the most a request can receive; input and output
-  share the context window, so the effective limit is that less the prompt.
+- `max_completion_tokens` is the most a single request can generate (capped by
+  both this value and the remaining context window after the prompt).
   Reasoning tokens count against `max_completion_tokens` (and `max_tokens`).
 
 An unsupported value on an explicit model is rejected before any provider is

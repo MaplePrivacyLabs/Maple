@@ -7,6 +7,10 @@ use serde_json::{json, Value};
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ModelConfig {
     pub context_window: usize,
+    /// Maximum output tokens the served model can generate in a single request
+    /// (including reasoning tokens). Defaults to `context_window` when the
+    /// engine sets no separate output cap, or the model's lower generation cap.
+    pub max_completion_tokens: usize,
     pub responses: ResponsesModelConfig,
     /// How the model exposes reasoning effort; `None` for models that never
     /// reason and for models outside the catalog.
@@ -610,6 +614,7 @@ impl ModelConfigEntry {
             sort_order,
             config: ModelConfig {
                 context_window,
+                max_completion_tokens: context_window,
                 responses,
                 reasoning: None,
                 developer_role_as_system: false,
@@ -653,6 +658,7 @@ impl ModelConfigEntry {
             sort_order,
             config: ModelConfig {
                 context_window,
+                max_completion_tokens: context_window,
                 responses,
                 reasoning: None,
                 developer_role_as_system: false,
@@ -681,6 +687,11 @@ impl ModelConfigEntry {
         self
     }
 
+    const fn with_max_completion_tokens(mut self, max_completion_tokens: usize) -> Self {
+        self.config.max_completion_tokens = max_completion_tokens;
+        self
+    }
+
     const fn with_developer_role_as_system(mut self) -> Self {
         self.config.developer_role_as_system = true;
         self
@@ -703,10 +714,11 @@ impl ModelConfigEntry {
         self
     }
 
-    /// vLLM has no output cap of its own: input and output share the context
-    /// window, so the most a request can receive is the window less its prompt.
+    /// Maximum output tokens a single request can generate (including
+    /// reasoning). Defaults to the context window when vLLM sets no separate
+    /// output cap, and uses the model's generation cap when one is configured.
     const fn max_completion_tokens(self) -> usize {
-        self.config.context_window
+        self.config.max_completion_tokens
     }
 
     /// Catalog fields shared by the public catalog and the OpenAI models list.
@@ -908,6 +920,9 @@ impl ModelAliasEntry {
         let context_window = target
             .map(|entry| entry.config.context_window)
             .unwrap_or(DEFAULT_CONTEXT_WINDOW);
+        let max_completion_tokens = target
+            .map(|entry| entry.config.max_completion_tokens)
+            .unwrap_or(context_window);
         let mut value = json!({
             "id": self.id,
             "label": self.label,
@@ -917,7 +932,7 @@ impl ModelAliasEntry {
             "access": target.map(|entry| entry.access.as_str()).unwrap_or("free"),
             "capabilities": target.map(|entry| entry.capabilities.json()).unwrap_or_else(|| ModelCapabilities::chat(false, false).json()),
             "context_window": context_window,
-            "max_completion_tokens": context_window,
+            "max_completion_tokens": max_completion_tokens,
         });
         if let Some(reasoning) = alias_reasoning(self.id, plan) {
             value["reasoning"] = reasoning.json();
@@ -928,6 +943,7 @@ impl ModelAliasEntry {
 
 const DEFAULT_MODEL_CONFIG: ModelConfig = ModelConfig {
     context_window: DEFAULT_CONTEXT_WINDOW,
+    max_completion_tokens: DEFAULT_CONTEXT_WINDOW,
     responses: UNCATALOGED_RESPONSES_MODEL_CONFIG,
     reasoning: None,
     developer_role_as_system: false,
@@ -1176,6 +1192,9 @@ const MODEL_CONFIGS: &[ModelConfigEntry] = &[
         1_048_576,
         ERGO_RESPONSES_MODEL_CONFIG,
     )
+    // Amazon-FMR/Ergo generation_config.json and inference-ergo's
+    // --override-generation-config cap single-run generation at 128K tokens.
+    .with_max_completion_tokens(131_072)
     .with_reasoning(ERGO_REASONING)
     .in_group(ModelGroup::Fast)
     .with_catalog_provider("maple", ERGO_MODEL_ID)
@@ -2290,6 +2309,7 @@ mod tests {
             assert_eq!(ergo["badges"], json!(["New"]));
             assert_eq!(ergo["access"], "pro");
             assert_eq!(ergo["context_window"], 1_048_576);
+            assert_eq!(ergo["max_completion_tokens"], 131_072);
             assert_eq!(ergo["input_modalities"], json!(["text"]));
             assert_eq!(ergo["output_modalities"], json!(["text"]));
             assert_eq!(ergo["parameter_size"], "1.1T");
@@ -2464,9 +2484,14 @@ mod tests {
                 .iter()
                 .find(|listed| listed["id"] == model)
                 .expect("listed model");
+            assert!(
+                entry.config.max_completion_tokens > 0
+                    && entry.config.max_completion_tokens <= entry.config.context_window,
+                "{model}"
+            );
             assert_eq!(
                 listed["max_completion_tokens"],
-                json!(entry.config.context_window),
+                json!(entry.config.max_completion_tokens),
                 "{model}"
             );
             match entry.config.reasoning {
