@@ -5,10 +5,9 @@
 //! and Stops one at a time, so a second turn never overlaps the first and
 //! the conversation carries from one turn to the next. The session's events
 //! feed the activity that callers, the row and `agent_status` read without
-//! waiting on the owner. The session lives in memory: it ends with its task's
-//! loaded session, the task, or the runtime, and is not resumable after that.
+//! waiting on the owner. Its session is saved as a hidden child of its task.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -41,7 +40,8 @@ use super::{
     unix_ms, unknown_agent,
 };
 use crate::agent::runs::{next_timeline_revision, until_stopped};
-use crate::agent::runtime::AgentRuntime;
+use crate::agent::runtime::{AgentRuntime, flush_session};
+use crate::agent::store::TaskStore;
 use crate::agent::tool_settings::ToolSwitch;
 use crate::agent::tools::set_tools_active;
 use crate::agent::{AgentLiveRowIdentity, AgentSubagent, AgentTimelineItem, ExternalAgentRef};
@@ -64,6 +64,7 @@ impl ExternalAgentRegistry {
         entry: &'static CatalogEntry,
         prompt: String,
         cwd: PathBuf,
+        recorded: &HashSet<String>,
     ) -> Result<AgentToolResult, String> {
         let runtime = self.host.runtime.upgrade().ok_or("Agent runtime stopped")?;
         if self
@@ -71,22 +72,33 @@ impl ExternalAgentRegistry {
             .lock()
             .await
             .get(&call.session_id)
-            .is_some_and(|session| session.full())
+            .map_or(recorded.len() >= super::MAX_AGENTS_PER_SESSION, |session| {
+                session.full(recorded)
+            })
         {
             return Err(too_many_agents());
         }
-        let child = tokio::select! {
-            result = prepare(&runtime, &call, &params, &cwd) => result?,
+        let (parent, load) = runtime
+            .subagent_parent(&call.session_id)
+            .await
+            .ok_or("Parent task is closed")?;
+        let (child, shell, pending) = tokio::select! {
+            biased;
             () = call.cancel_token.cancelled() => return Err(START_CANCELLED.into()),
             () = self.host.lifetime.cancelled() => return Err("Agent runtime stopped".into()),
+            result = prepare(&runtime, &call, &params, &cwd, &parent) => result?,
         };
         let agent = {
+            let _parent = runtime
+                .lock_subagent_parent(&call.session_id, &load)
+                .await
+                .ok_or("Parent task is closed")?;
             let mut sessions = self.sessions.lock().await;
             if call.cancel_token.is_cancelled() || self.host.lifetime.is_cancelled() {
                 return Err(START_CANCELLED.into());
             }
             let session = sessions.entry(call.session_id.clone()).or_default();
-            if session.full() {
+            if session.full(recorded) {
                 return Err(too_many_agents());
             }
             let agent_id = format!(
@@ -105,12 +117,20 @@ impl ExternalAgentRegistry {
                 cancel: self.host.lifetime.child_token(),
                 host: self.host.clone(),
             };
-            let (child, shell) = child;
+            let activity = ExternalAgentActivity {
+                provider: info.provider.clone(),
+                agent_id: info.agent_id.clone(),
+                status: "idle".into(),
+                ..Default::default()
+            };
+            let child_id = pending.id().to_owned();
+            let shared = Shared::new(info, activity, child_id);
             let agent = Arc::new(NativeAgent::spawn(
-                info,
+                shared,
                 child,
                 shell,
                 Arc::clone(&self.admission),
+                Some(pending),
             ));
             session.native.insert(agent_id, Arc::clone(&agent));
             agent
@@ -120,16 +140,7 @@ impl ExternalAgentRegistry {
             background: params.background,
             options: TurnOptions::default(),
         };
-        let result = agent.run_turn(&call, turn).await;
-        // A subagent whose first turn never started, as when its caller
-        // was stopped meanwhile, does not keep one of the task's places.
-        if result.is_err() && agent.never_ran() {
-            if let Some(session) = self.sessions.lock().await.get_mut(&call.session_id) {
-                session.native.remove(&agent.info().agent_id);
-            }
-            agent.shutdown().await;
-        }
-        result
+        agent.run_turn(&call, turn).await
     }
 
     /// Give a Maple subagent its next turn in the same session.
@@ -143,7 +154,7 @@ impl ExternalAgentRegistry {
             return Err(NO_OPEN_QUESTION.to_string());
         }
         let agent = self
-            .native_of(&call.session_id, &params.provider, &params.agent_id)
+            .native_of(&call, &params.provider, &params.agent_id)
             .await?;
         // Refused before the catalog is asked, so instructions sent while it
         // works never run once it is done; the owner checks again for sends
@@ -167,12 +178,10 @@ impl ExternalAgentRegistry {
         agent.run_turn(&call, turn).await
     }
 
-    /// A Maple subagent of the task. One the task recorded but this process
-    /// does not hold ended with an earlier session of the task, or with an
-    /// earlier run of Maple, and cannot be continued.
+    /// Reopen a child whose last owner ended with the task or runtime.
     pub(super) async fn native_of(
         &self,
-        session_id: &str,
+        call: &ExternalAgentCall,
         provider: &str,
         agent_id: &str,
     ) -> Result<Arc<NativeAgent>, String> {
@@ -181,21 +190,85 @@ impl ExternalAgentRegistry {
             .sessions
             .lock()
             .await
-            .get(session_id)
+            .get(&call.session_id)
             .and_then(|session| session.native.get(agent_id))
             .cloned();
-        if let Some(agent) = live {
-            return Ok(agent);
+        match live {
+            Some(agent) => Ok(agent),
+            None => self.restore_native(call, provider, agent_id).await,
         }
-        match self.record_of(session_id, agent_id).await {
-            Some(record) if record.activity.provider != provider.trim() => {
-                Err("This agent belongs to a different provider.".to_string())
-            }
-            Some(_) => Err(format!(
-                "Maple subagent {agent_id} is not running any more, so it cannot be continued. Start a new agent with {AGENT_START_TOOL} if the work is still needed."
-            )),
-            None => Err(unknown_agent(agent_id)),
+    }
+
+    async fn restore_native(
+        &self,
+        call: &ExternalAgentCall,
+        provider: &str,
+        agent_id: &str,
+    ) -> Result<Arc<NativeAgent>, String> {
+        let runtime = self.host.runtime.upgrade().ok_or("Agent runtime stopped")?;
+        let (parent, load) = runtime
+            .subagent_parent(&call.session_id)
+            .await
+            .ok_or("Parent task is closed")?;
+        let record = parent
+            .with_session(super::records::latest)
+            .into_iter()
+            .find(|record| record.activity.agent_id == agent_id)
+            .ok_or_else(|| unknown_agent(agent_id))?;
+        if record.activity.provider != provider.trim() {
+            return Err("This agent belongs to a different provider.".into());
         }
+        let entry = Self::require_provider(provider)?;
+        let mut activity = super::records::after_restart(record.activity);
+        let unavailable = || {
+            format!(
+                "Maple subagent {agent_id} has no available saved session. Start a new agent with {AGENT_START_TOOL} if the work is still needed."
+            )
+        };
+        let child_id = activity.thread_id.take().ok_or_else(unavailable)?;
+        let cwd = record
+            .cwd
+            .to_str()
+            .ok_or("Invalid Maple subagent working folder")?;
+        let cwd = Self::resolve_cwd(call, Some(cwd))?;
+        let (child, shell) = tokio::select! {
+            result = runtime.subagent_session(call, &parent, &child_id, &cwd, None) => {
+                result.map_err(|error| format!("{} ({error})", unavailable()))?
+            },
+            () = call.cancel_token.cancelled() => return Err(START_CANCELLED.into()),
+            () = self.host.lifetime.cancelled() => return Err(SHUT_DOWN.into()),
+        };
+        let _parent = runtime
+            .lock_subagent_parent(&call.session_id, &load)
+            .await
+            .ok_or("Parent task is closed")?;
+        let mut sessions = self.sessions.lock().await;
+        if call.cancel_token.is_cancelled() || self.host.lifetime.is_cancelled() {
+            return Err(START_CANCELLED.into());
+        }
+        let agents = &mut sessions.entry(call.session_id.clone()).or_default().native;
+        let agent = agents.entry(agent_id.to_owned()).or_insert_with(|| {
+            let info = AgentInfo {
+                entry,
+                agent_id: agent_id.to_owned(),
+                provider: entry.id.clone(),
+                session_id: call.session_id.clone(),
+                task: record.task,
+                cwd,
+                started: Instant::now(),
+                cancel: self.host.lifetime.child_token(),
+                host: self.host.clone(),
+            };
+            let shared = Shared::new(info, activity, child_id);
+            Arc::new(NativeAgent::spawn(
+                shared,
+                child,
+                shell,
+                Arc::clone(&self.admission),
+                None,
+            ))
+        });
+        Ok(Arc::clone(agent))
     }
 
     /// Bring a switch of Settings → Tools to every Maple subagent's session,
@@ -212,23 +285,83 @@ impl ExternalAgentRegistry {
     }
 }
 
-/// Build the child session for a start: the parent's model and level unless
-/// the call names others.
+/// A child created for a start that has yet to write its first parent record.
+/// It can be dropped while the blocking create is returning or while the
+/// session is being prepared, so cleanup belongs to its temporary owner.
+struct PendingChild {
+    store: Arc<TaskStore>,
+    parent: String,
+    id: Option<String>,
+}
+
+impl PendingChild {
+    fn id(&self) -> &str {
+        self.id
+            .as_deref()
+            .expect("the pending child still owns its task")
+    }
+
+    fn keep(mut self) {
+        self.id.take();
+    }
+
+    fn cleanup(&mut self) -> Option<JoinHandle<()>> {
+        let id = self.id.take()?;
+        let store = Arc::clone(&self.store);
+        let parent = self.parent.clone();
+        Some(tokio::task::spawn_blocking(move || {
+            let result = store.ensure_current().and_then(|()| {
+                store
+                    .store()
+                    .discard_child_task(store.account(), &parent, &id)
+            });
+            if let Err(error) = result {
+                log::warn!("Failed to retire a Maple subagent that did not start: {error}");
+            }
+        }))
+    }
+}
+
+impl Drop for PendingChild {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+/// Build a new child on the parent's model and level unless the call names others.
 async fn prepare(
     runtime: &AgentRuntime,
     call: &ExternalAgentCall,
     params: &AgentStartParams,
     cwd: &Path,
-) -> Result<(AgentSession, &'static str), String> {
-    let parent = runtime
-        .loaded_session(&call.session_id)
-        .await
-        .ok_or("Parent task is closed")?;
+    parent: &AgentSession,
+) -> Result<(AgentSession, &'static str, PendingChild), String> {
     let options =
         TurnOptions::resolve(runtime, params.model.as_deref(), params.effort.as_deref()).await?;
     let current = parent.model().ok_or("Parent task has no model")?;
     let (model, level) = options.over(current, parent.thinking_level());
-    runtime.subagent_session(call, cwd, model, level).await
+    let store = Arc::clone(&runtime.store);
+    let parent_id = call.session_id.clone();
+    let model_id = model.id.clone();
+    let pending = tokio::task::spawn_blocking(move || {
+        store.ensure_current().map_err(|error| error.to_string())?;
+        let id = uuid::Uuid::new_v4().to_string();
+        store
+            .store()
+            .create_child_task(store.account(), &parent_id, &id, &model_id, pi_ai::now_ms())
+            .map_err(|error| format!("Failed to create Maple subagent task: {error}"))?;
+        Ok::<_, String>(PendingChild {
+            store,
+            parent: parent_id,
+            id: Some(id),
+        })
+    })
+    .await
+    .map_err(|error| format!("Maple subagent task worker did not complete: {error}"))??;
+    let (child, shell) = runtime
+        .subagent_session(call, parent, pending.id(), cwd, Some((model, level)))
+        .await?;
+    Ok((child, shell, pending))
 }
 
 /// A non-blank optional argument, as `cwd` takes one.
@@ -336,12 +469,13 @@ pub(super) struct NativeAgent {
 
 impl NativeAgent {
     fn spawn(
-        info: AgentInfo,
+        shared: Shared,
         child: AgentSession,
         shell: &'static str,
         admission: Arc<Admission>,
+        pending: Option<PendingChild>,
     ) -> Self {
-        let shared = Arc::new(Shared::new(info));
+        let shared = Arc::new(shared);
         let (inbox, commands) = mpsc::unbounded_channel();
         let owner = Owner {
             shared: Arc::clone(&shared),
@@ -349,6 +483,7 @@ impl NativeAgent {
             shell,
             inbox: commands,
             admission,
+            pending,
             turn: None,
             reports: JoinSet::new(),
         };
@@ -367,10 +502,6 @@ impl NativeAgent {
 
     pub(super) fn activity(&self) -> ExternalAgentActivity {
         self.shared.activity()
-    }
-
-    fn never_ran(&self) -> bool {
-        self.activity().turns == 0
     }
 
     fn is_working(&self) -> bool {
@@ -464,17 +595,13 @@ impl NativeAgent {
         stopped.await.unwrap_or_else(|_| self.activity())
     }
 
+    pub(super) async fn flush(&self) -> Result<(), String> {
+        flush_session(&self.child).await
+    }
+
     /// The owner task, for a caller that bounds how long it waits for it.
     pub(super) fn take_owner(&self) -> Option<JoinHandle<()>> {
         lock(&self.owner).take()
-    }
-
-    /// End the subagent and its session.
-    async fn shutdown(&self) {
-        self.info().cancel.cancel();
-        if let Some(owner) = self.take_owner() {
-            let _ = owner.await;
-        }
     }
 }
 
@@ -482,6 +609,7 @@ impl NativeAgent {
 /// is, and what it is doing.
 struct Shared {
     info: Arc<AgentInfo>,
+    child_id: String,
     view: Mutex<NativeView>,
 }
 
@@ -499,15 +627,10 @@ struct NativeView {
 }
 
 impl Shared {
-    fn new(info: AgentInfo) -> Self {
-        let activity = ExternalAgentActivity {
-            provider: info.provider.clone(),
-            agent_id: info.agent_id.clone(),
-            status: "idle".into(),
-            ..Default::default()
-        };
+    fn new(info: AgentInfo, activity: ExternalAgentActivity, child_id: String) -> Self {
         Self {
             info: Arc::new(info),
+            child_id,
             view: Mutex::new(NativeView {
                 activity,
                 row_id: String::new(),
@@ -570,6 +693,7 @@ impl Shared {
         let reply_error = view.reply_error.take();
         let (outcome, error) = match ended {
             Ended::Stopped => (TurnOutcome::Cancelled, None),
+            Ended::SaveFailed(error) => (TurnOutcome::Failed, Some(error)),
             Ended::Ran(result) => {
                 let error = result.err().map(|error| error.to_string()).or(reply_error);
                 let outcome = if error.is_some() {
@@ -651,6 +775,7 @@ impl Shared {
 
 /// How a turn's prompt ended.
 pub(super) enum Ended {
+    SaveFailed(String),
     Ran(Result<PromptOutcome, AgentSessionError>),
     /// Stop, or the end of the subagent, aborted it or kept it from starting.
     Stopped,
@@ -700,6 +825,7 @@ struct Owner {
     shell: &'static str,
     inbox: mpsc::UnboundedReceiver<Command>,
     admission: Arc<Admission>,
+    pending: Option<PendingChild>,
     turn: Option<Turn>,
     /// Reports of turns nobody waited on, on their way to the model. Each
     /// keeps its turn counted as working until it is delivered, and goes
@@ -753,6 +879,27 @@ impl Owner {
         while self.reports.join_next().await.is_some() {}
         self.child.unsubscribe(listener);
         self.child.shutdown().await;
+        self.discard_pending_child().await;
+    }
+
+    async fn discard_pending_child(&mut self) {
+        let Some(mut pending) = self.pending.take() else {
+            return;
+        };
+        if let Some(cleanup) = pending.cleanup() {
+            let _ = cleanup.await;
+        }
+        let info = &self.shared.info;
+        if let Some(runtime) = info.host.runtime.upgrade()
+            && let Some(session) = runtime
+                .external_agents
+                .sessions
+                .lock()
+                .await
+                .get_mut(&info.session_id)
+        {
+            session.native.remove(&info.agent_id);
+        }
     }
 
     async fn command(&mut self, command: Command) {
@@ -764,6 +911,12 @@ impl Owner {
                 reply,
             } => {
                 let started = self.begin_turn(*turn, row_id, &caller).await;
+                if started.is_err() && self.pending.is_some() {
+                    // The owner retires an unaccepted child even when the
+                    // tool future that started it has already gone away.
+                    self.shared.info.cancel.cancel();
+                    self.discard_pending_child().await;
+                }
                 let _ = reply.send(started);
             }
             Command::Stop { turn, reply } => match self.turn.as_mut() {
@@ -806,18 +959,20 @@ impl Owner {
         // subagent ended, is neither recorded nor started, and nothing of it
         // shows.
         let activity = self.shared.next_activity();
-        record_start(&info, &activity, caller).await;
-        if info.cancel.is_cancelled() {
-            return Err(SHUT_DOWN.to_string());
+        if !record_start(&self.shared, &activity, caller).await {
+            return Err(START_CANCELLED.into());
         }
-        if caller.is_cancelled() {
-            return Err(START_CANCELLED.to_string());
+        if let Some(pending) = self.pending.take() {
+            pending.keep();
         }
         let number = self.shared.begin(row_id, turn.background, activity.clone());
         log::info!("Maple subagent {} turn starts", info.agent_id);
         info.emit_subagent_started(turn.background);
         self.shared.publish(None, false);
         let stop = info.cancel.child_token();
+        if caller.is_cancelled() {
+            stop.cancel();
+        }
         // A blocking turn stops with its caller; a background turn, once
         // accepted, works on without it.
         let blocking_caller = (!turn.background).then(|| caller.clone());
@@ -872,6 +1027,10 @@ impl Owner {
         } else {
             ended
         };
+        let ended = match flush_session(&self.child).await {
+            Ok(()) => ended,
+            Err(error) => Ended::SaveFailed(error),
+        };
         let (outcome, activity, row_id) = self.shared.finish(ended);
         log::info!(
             "Maple subagent {} turn ended: {}",
@@ -882,7 +1041,7 @@ impl Owner {
         let caller = caller.filter(|caller| !caller.is_closed());
         let waited_on = caller.is_some();
         let writes = async {
-            record(&info, &activity).await;
+            record(&self.shared, &activity).await;
             if waited_on {
                 keep_row(&info, &activity, &row_id, &result_text).await;
             }
@@ -935,11 +1094,11 @@ async fn write_parent<T>(info: &AgentInfo, write: impl FnOnce(&AgentSession) -> 
 
 /// Leave the subagent's record in its task, as a CLI agent's: a restart
 /// reads it.
-async fn record(info: &AgentInfo, activity: &ExternalAgentActivity) {
-    let Some(data) = record_entry(info, activity) else {
+async fn record(shared: &Shared, activity: &ExternalAgentActivity) {
+    let Some(data) = record_entry(shared, activity) else {
         return;
     };
-    write_parent(info, |parent| {
+    write_parent(&shared.info, |parent| {
         parent
             .extension_context()
             .append_entry(AGENT_RECORD_ENTRY, Some(data));
@@ -947,31 +1106,37 @@ async fn record(info: &AgentInfo, activity: &ExternalAgentActivity) {
     .await;
 }
 
-/// Record a turn about to start, unless its caller stopped while the record
-/// waited for the task.
+/// Admit the turn only if its record could be added to the loaded parent.
 async fn record_start(
-    info: &AgentInfo,
+    shared: &Shared,
     activity: &ExternalAgentActivity,
     caller: &CancellationToken,
-) {
-    let Some(data) = record_entry(info, activity) else {
-        return;
+) -> bool {
+    let Some(data) = record_entry(shared, activity) else {
+        return false;
     };
-    write_parent(info, |parent| {
-        if !caller.is_cancelled() {
-            parent
-                .extension_context()
-                .append_entry(AGENT_RECORD_ENTRY, Some(data));
+    write_parent(&shared.info, |parent| {
+        if caller.is_cancelled() {
+            return false;
         }
+        parent
+            .extension_context()
+            .append_entry(AGENT_RECORD_ENTRY, Some(data));
+        true
     })
-    .await;
+    .await
+    .unwrap_or(false)
 }
 
-fn record_entry(info: &AgentInfo, activity: &ExternalAgentActivity) -> Option<Value> {
+fn record_entry(shared: &Shared, activity: &ExternalAgentActivity) -> Option<Value> {
+    // The thread field in a saved record identifies the child. Visible
+    // activity carries only the agent ID the caller uses.
+    let mut activity = activity.clone();
+    activity.thread_id = Some(shared.child_id.clone());
     let record = AgentRecord {
-        task: info.task.clone(),
-        cwd: info.cwd.clone(),
-        activity: activity.clone(),
+        task: shared.info.task.clone(),
+        cwd: shared.info.cwd.clone(),
+        activity,
     };
     serde_json::to_value(&record).ok()
 }
