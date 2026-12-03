@@ -1,7 +1,7 @@
 use crate::{error::Error, Result};
+use aws_lc_rs::signature;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use reqwest::{redirect::Policy, Client, Url};
-use ring::signature;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::time::Duration;

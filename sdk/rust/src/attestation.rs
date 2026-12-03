@@ -1,7 +1,7 @@
 use crate::cbor::{self, Value as CborValue};
 use crate::error::{Error, Result};
+use aws_lc_rs::signature;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-use ring::signature;
 use serde::{Deserialize, Serialize};
 use x509_parser::prelude::*;
 
@@ -512,7 +512,7 @@ impl AttestationVerifier {
         let tbs_cert = cert.tbs_certificate.as_ref();
         let signature = cert.signature_value.as_ref();
 
-        // Verify the signature using ring
+        // Verify the signature using aws-lc-rs
         let verification_alg = if sig_oid == "1.2.840.10045.4.3.3" {
             &signature::ECDSA_P384_SHA384_ASN1
         } else {
