@@ -248,6 +248,67 @@ const TASK_COLUMNS: &str = "id, uuid, project_id, kind, state, provisional, titl
 const PROJECT_COLUMNS: &str = "id, root, display_name, position, last_used_ms, removed_ms, trusted, mcp_defaults, name_revision";
 
 impl Store {
+    pub(crate) fn create_child_task(
+        &self,
+        account: AccountId,
+        parent: &str,
+        uuid: &str,
+        model: &str,
+        now_ms: i64,
+    ) -> StoreResult<()> {
+        validate_uuid(parent)?;
+        validate_uuid(uuid)?;
+        validate_text(model)?;
+        self.write(Durability::Durable, |tx| {
+            writable_account(tx, account)?;
+            let inserted = tx.execute(
+                "INSERT INTO tasks (uuid,account_id,project_id,kind,state,title,title_fold,
+                    created_ms,updated_ms,model,parent_task_id)
+                 SELECT ?3,account_id,project_id,'desktop','active','Maple subagent','maple subagent',
+                    ?5,?5,?4,id FROM tasks
+                 WHERE account_id=?1 AND uuid=?2 AND parent_task_id IS NULL
+                    AND kind='desktop' AND deleted_ms IS NULL AND state<>'archived'",
+                params![account.0, parent, uuid, model, now_ms],
+            )?;
+            if inserted == 0 {
+                return Err(StoreError::NotFound);
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn child_task_exists(
+        &self,
+        account: AccountId,
+        parent: &str,
+        uuid: &str,
+    ) -> StoreResult<bool> {
+        match self.read(|tx| child_task_key_tx(tx, account, parent, uuid)) {
+            Ok(_) => Ok(true),
+            Err(StoreError::NotFound) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Retire a child whose first turn was never accepted. The regular
+    /// collector owns physical cleanup, including after an interrupted quit.
+    pub(crate) fn discard_child_task(
+        &self,
+        account: AccountId,
+        parent: &str,
+        uuid: &str,
+    ) -> StoreResult<()> {
+        self.write(Durability::Durable, |tx| {
+            tx.execute(
+                "UPDATE tasks SET deleted_ms=?4 WHERE account_id=?1 AND uuid=?2
+                 AND deleted_ms IS NULL AND parent_task_id=(
+                    SELECT id FROM tasks WHERE account_id=?1 AND uuid=?3)",
+                params![account.0, uuid, parent, pi_ai::now_ms()],
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn create_task(&self, account: AccountId, task: &NewTask) -> StoreResult<TaskRecord> {
         self.create_task_with_patch(account, task, &TaskPatch::default())
     }
@@ -357,6 +418,20 @@ impl Store {
                     patch.model.as_ref().or(row.facts.model.as_ref())
                 ],
             )?;
+            if let Some(state) = patch.state {
+                let archived = state == TaskState::Archived;
+                if archived != (row.state == TaskState::Archived) {
+                    let child_state = if archived {
+                        TaskState::Archived
+                    } else {
+                        TaskState::Active
+                    };
+                    tx.execute(
+                        "UPDATE tasks SET state=?2 WHERE parent_task_id=?1 AND deleted_ms IS NULL",
+                        params![row.key.0, child_state.as_str()],
+                    )?;
+                }
+            }
             Ok((
                 task_by_uuid(tx, account, uuid)?,
                 Some(task_change(account, uuid)),
@@ -377,7 +452,7 @@ impl Store {
         self.read(|tx| {
             let mut sql = format!(
                 "SELECT {TASK_COLUMNS} FROM tasks INDEXED BY tasks_account
-                WHERE account_id=? AND deleted_ms IS NULL"
+                WHERE account_id=? AND deleted_ms IS NULL AND parent_task_id IS NULL"
             );
             let mut values = vec![rusqlite::types::Value::Integer(account.0)];
             if let Some(project) = project {
@@ -420,7 +495,7 @@ impl Store {
             writable_account(tx, account)?;
             let changed = tx.execute(
                 "UPDATE tasks SET pinned_ms = CASE WHEN ?3 THEN coalesce(pinned_ms, ?4) ELSE NULL END
-                 WHERE account_id = ?1 AND uuid = ?2 AND deleted_ms IS NULL",
+                 WHERE account_id = ?1 AND uuid = ?2 AND deleted_ms IS NULL AND parent_task_id IS NULL",
                 params![account.0, uuid, pinned, now_ms],
             )? != 0;
             Ok((changed, changed.then(|| task_change(account,uuid))))
@@ -450,7 +525,7 @@ impl Store {
                 "UPDATE tasks SET model = ?3, thinking_level = ?4, message_count = ?5,
                     context_usage = ?6, context_estimate = ?7, context_start_seq = ?8,
                     context_base = ?9, updated_ms = max(updated_ms, coalesce(?10, updated_ms))
-                 WHERE account_id = ?1 AND uuid = ?2 AND deleted_ms IS NULL",
+                 WHERE account_id = ?1 AND uuid = ?2 AND deleted_ms IS NULL AND parent_task_id IS NULL",
                 params![
                     account.0,
                     uuid,
@@ -477,12 +552,15 @@ impl Store {
         validate_uuid(uuid)?;
         let result = self.write_with_change(Durability::Durable, |tx| {
             writable_account(tx, account)?;
-            let changed = tx.execute(
-                "UPDATE tasks SET deleted_ms = ?3
-                 WHERE account_id = ?1 AND uuid = ?2 AND deleted_ms IS NULL",
-                params![account.0, uuid, now_ms],
-            )? != 0;
-            Ok((changed, changed.then(|| task_change(account, uuid))))
+            let Some(parent) = task_by_uuid(tx, account, uuid)? else {
+                return Ok((false, None));
+            };
+            tx.execute(
+                "UPDATE tasks SET deleted_ms=?2
+                 WHERE (id=?1 OR parent_task_id=?1) AND deleted_ms IS NULL",
+                params![parent.key.0, now_ms],
+            )?;
+            Ok((true, Some(task_change(account, uuid))))
         });
         // Drain outside the writer: readers may enter source quarantine.
         if let Err(error) = self.cancel_task_replays(account, uuid) {
@@ -504,7 +582,8 @@ impl Store {
             writable_account(tx, account)?;
             let changed = tx.execute(
                 "UPDATE tasks SET deleted_ms=?3 WHERE account_id=?1 AND uuid=?2
-                 AND deleted_ms IS NULL AND provisional=1 AND title_user_set=0
+                 AND deleted_ms IS NULL AND parent_task_id IS NULL AND provisional=1 AND title_user_set=0
+                 AND NOT EXISTS (SELECT 1 FROM tasks child WHERE child.parent_task_id=tasks.id)
                  AND message_count=0 AND last_seq=0
                  AND NOT EXISTS (SELECT 1 FROM entries e WHERE e.task_id=tasks.id)
                  AND NOT EXISTS (SELECT 1 FROM file_attachments a WHERE a.task_id=tasks.id)",
@@ -555,7 +634,8 @@ impl Store {
             };
             let mut sql = String::from(
                 "SELECT id,uuid,updated_ms,provisional,state,deleted_ms IS NULL
-                FROM tasks INDEXED BY tasks_project WHERE project_id=?1 AND account_id=?2",
+                FROM tasks INDEXED BY tasks_project WHERE project_id=?1 AND account_id=?2
+                    AND parent_task_id IS NULL",
             );
             let mut values = vec![
                 rusqlite::types::Value::Integer(project),
@@ -606,7 +686,7 @@ impl Store {
         self.read(|tx| {
             let sql = format!(
                 "SELECT {TASK_COLUMNS} FROM tasks WHERE account_id = ?1
-                AND uuid IN (SELECT value FROM json_each(?2)) AND deleted_ms IS NULL
+                AND uuid IN (SELECT value FROM json_each(?2)) AND deleted_ms IS NULL AND parent_task_id IS NULL
                 ORDER BY updated_ms DESC, id DESC"
             );
             let mut statement = tx.prepare_cached(&sql)?;
@@ -635,6 +715,7 @@ impl Store {
         self.read(|tx| {
             let sql = format!("SELECT {TASK_COLUMNS} FROM tasks INDEXED BY tasks_recent
                 WHERE account_id = ?1 AND provisional = 0 AND deleted_ms IS NULL AND message_count > 0
+                AND parent_task_id IS NULL
                 AND (instr(title_fold, ?2) > 0 OR project_id IN
                     (SELECT id FROM projects WHERE account_id = ?1 AND root IN (SELECT value FROM json_each(?3))))
                 ORDER BY updated_ms DESC, id DESC LIMIT ?4");
@@ -930,7 +1011,7 @@ impl Store {
                 "UPDATE projects SET last_used_ms=max(last_used_ms,?3)
                 WHERE account_id=?1 AND position IS NOT NULL AND removed_ms IS NULL
                 AND id=(SELECT project_id FROM tasks WHERE account_id=?1 AND uuid=?2
-                    AND deleted_ms IS NULL)",
+                    AND deleted_ms IS NULL AND parent_task_id IS NULL)",
                 params![account.0, task, now_ms],
             )?;
             Ok(())
@@ -1018,7 +1099,7 @@ impl Store {
             let sql = format!("SELECT {PROJECT_COLUMNS} FROM projects p WHERE account_id=?1 AND root=?2
                 AND removed_ms IS NULL AND (position IS NOT NULL OR EXISTS
                     (SELECT 1 FROM tasks t WHERE t.account_id=?1 AND t.project_id=p.id AND t.provisional=0
-                        AND t.message_count>0 AND t.deleted_ms IS NULL))");
+                        AND t.message_count>0 AND t.deleted_ms IS NULL AND t.parent_task_id IS NULL))");
             Ok(tx.query_row(&sql, params![account.0,root], read_project).optional()?)
         })
     }
@@ -1096,7 +1177,7 @@ impl Store {
                 WHERE p.account_id = ?1 AND p.removed_ms IS NULL AND EXISTS
                 (SELECT 1 FROM tasks t WHERE t.account_id = ?1 AND t.project_id = p.id
                     AND t.state IN ('active','settled') AND t.provisional = 0
-                    AND t.message_count > 0 AND t.deleted_ms IS NULL)");
+                    AND t.message_count > 0 AND t.deleted_ms IS NULL AND t.parent_task_id IS NULL)");
             let mut values = vec![rusqlite::types::Value::Integer(account.0)];
             if let Some(cursor) = cursor {
                 sql.push_str(" AND (p.position IS NULL, coalesce(p.position,0), p.root, p.id) > (?2,?3,?4,?5)");
@@ -1113,7 +1194,8 @@ impl Store {
             projects.truncate(usize::from(limit));
             let next = more.then(|| projects.last().map(project_position)).flatten();
             let archived_count: i64 = tx.query_row("SELECT count(*) FROM tasks WHERE account_id = ?1
-                AND state = 'archived' AND provisional = 0 AND message_count > 0 AND deleted_ms IS NULL",
+                AND state = 'archived' AND provisional = 0 AND message_count > 0 AND deleted_ms IS NULL
+                AND parent_task_id IS NULL",
                 [account.0], |row| row.get(0))?;
             Ok(ProjectPage { projects, next, archived_count: archived_count as u64 })
         })
@@ -1146,7 +1228,7 @@ impl Store {
             let sql = format!("SELECT {PROJECT_COLUMNS} FROM projects AS p WHERE account_id = ?1
                 AND removed_ms IS NULL AND (position IS NOT NULL OR EXISTS
                     (SELECT 1 FROM tasks t WHERE t.account_id = ?1 AND t.project_id = p.id AND t.provisional = 0
-                        AND t.message_count > 0 AND t.deleted_ms IS NULL))
+                        AND t.message_count > 0 AND t.deleted_ms IS NULL AND t.parent_task_id IS NULL))
                 ORDER BY position IS NULL, position, root, id LIMIT ?2");
             let mut statement = tx.prepare_cached(&sql)?;
             Ok(statement.query_map(params![account.0, limit], read_project)?.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -1360,7 +1442,8 @@ impl Store {
             writable_account(tx, account)?;
             let deleted = tx.execute("DELETE FROM tasks WHERE id IN (SELECT t.id FROM tasks t
                 WHERE t.account_id=?1 AND t.provisional=1 AND t.title_user_set=0 AND t.last_seq=0 AND t.message_count=0
-                AND t.updated_ms<?2 AND t.deleted_ms IS NULL
+                AND t.updated_ms<?2 AND t.deleted_ms IS NULL AND t.parent_task_id IS NULL
+                AND NOT EXISTS (SELECT 1 FROM tasks child WHERE child.parent_task_id=t.id)
                 AND NOT EXISTS (SELECT 1 FROM entries e WHERE e.task_id=t.id)
                 AND NOT EXISTS (SELECT 1 FROM file_attachments a WHERE a.task_id=t.id)
                 ORDER BY t.updated_ms,t.id LIMIT ?3)", params![account.0, before_ms, limit])?;
@@ -1405,8 +1488,26 @@ pub(super) fn task_key_tx(
     uuid: &str,
 ) -> StoreResult<TaskKey> {
     tx.query_row(
-        "SELECT id FROM tasks WHERE account_id=?1 AND uuid=?2 AND deleted_ms IS NULL",
+        "SELECT id FROM tasks WHERE account_id=?1 AND uuid=?2 AND deleted_ms IS NULL AND parent_task_id IS NULL",
         params![account.0, uuid],
+        |row| row.get(0).map(TaskKey),
+    )
+    .optional()?
+    .ok_or(StoreError::NotFound)
+}
+
+pub(super) fn child_task_key_tx(
+    tx: &Transaction<'_>,
+    account: AccountId,
+    parent: &str,
+    uuid: &str,
+) -> StoreResult<TaskKey> {
+    tx.query_row(
+        "SELECT child.id FROM tasks child JOIN tasks parent ON child.parent_task_id=parent.id
+         WHERE child.account_id=?1 AND child.uuid=?3 AND child.deleted_ms IS NULL
+           AND parent.account_id=?1 AND parent.uuid=?2 AND parent.deleted_ms IS NULL
+           AND parent.parent_task_id IS NULL",
+        params![account.0, parent, uuid],
         |row| row.get(0).map(TaskKey),
     )
     .optional()?
@@ -1419,7 +1520,7 @@ fn task_by_uuid(
     uuid: &str,
 ) -> StoreResult<Option<TaskRecord>> {
     let sql = format!(
-        "SELECT {TASK_COLUMNS} FROM tasks WHERE account_id=?1 AND uuid=?2 AND deleted_ms IS NULL"
+        "SELECT {TASK_COLUMNS} FROM tasks WHERE account_id=?1 AND uuid=?2 AND deleted_ms IS NULL AND parent_task_id IS NULL"
     );
     Ok(tx
         .query_row(&sql, params![account.0, uuid], read_task)
@@ -1440,7 +1541,7 @@ fn list_tasks_tx(
     };
     let mut sql = format!(
         "SELECT {TASK_COLUMNS} FROM tasks INDEXED BY {index}
-        WHERE account_id=? AND provisional=0 AND deleted_ms IS NULL"
+        WHERE account_id=? AND provisional=0 AND deleted_ms IS NULL AND parent_task_id IS NULL"
     );
     let mut values = vec![rusqlite::types::Value::Integer(account.0)];
     match query.section {

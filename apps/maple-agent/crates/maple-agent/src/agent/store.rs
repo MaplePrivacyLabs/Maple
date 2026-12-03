@@ -378,6 +378,20 @@ impl TaskStore {
         Ok(loaded.into_manager(cwd))
     }
 
+    pub(super) fn open_child_session(
+        &self,
+        parent: &str,
+        id: &str,
+        cwd: &str,
+    ) -> Result<SessionManager, String> {
+        self.ensure_current().map_err(|error| error.to_string())?;
+        let loaded = self
+            .store
+            .load_child_session(self.account, parent, id, crate::store::SessionLoad::Context)
+            .map_err(|error| error.to_string())?;
+        Ok(loaded.into_manager(cwd))
+    }
+
     pub(crate) fn source_receipts(&self, id: &str) -> Option<SourceReceipts> {
         self.ensure_current().ok()?;
         self.sources
