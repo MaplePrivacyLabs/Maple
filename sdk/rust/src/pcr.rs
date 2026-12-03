@@ -202,7 +202,10 @@ impl Pcr0TrustPolicy {
         // URL validation applies to the complete network request. Do not let a
         // valid HTTPS history location redirect to HTTP, loopback, or another
         // destination that has not passed `parse_remote_history_url`.
-        let history_client = Client::builder().redirect(Policy::none()).build()?;
+        let history_client = Client::builder()
+            .use_preconfigured_tls(crate::tls::http2_client_config())
+            .redirect(Policy::none())
+            .build()?;
         for url in &self.remote_history_urls {
             let history = match fetch_remote_history(&history_client, url).await {
                 Ok(history) => history,

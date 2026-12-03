@@ -10,6 +10,7 @@ mod release_verification;
 pub mod remote;
 pub mod session;
 pub mod system_one;
+mod tls;
 pub mod types;
 
 mod transport_v2;
