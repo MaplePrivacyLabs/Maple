@@ -47,6 +47,10 @@ const DEV_RELEASE: ReleaseEvidenceObservation = {
 };
 // A measurement no bundle approves, so lookups for it miss the embedded bundles.
 const UNKNOWN_RELEASE: ReleaseEvidenceObservation = { ...DEV_RELEASE, pcr0: "cd".repeat(48) };
+const PRODUCTION_RELEASE: ReleaseEvidenceObservation = {
+  ...DEV_RELEASE,
+  environment: "production"
+};
 
 const REMOTE_API_URL = "https://enclave.example.test";
 const LOOPBACK_API_URL = "http://127.0.0.1:3000";
@@ -62,6 +66,29 @@ function countingFetch(respond: () => Response): { fetchImpl: FetchBundle; calls
     return respond();
   };
   return { fetchImpl, calls: () => calls };
+}
+
+type CapturedRequest = { url: string; init: RequestInit };
+
+function captureFetch(response: Response): {
+  fetchImpl: FetchBundle;
+  captured: () => CapturedRequest | undefined;
+} {
+  let captured: CapturedRequest | undefined;
+  const fetchImpl: FetchBundle = async (url, init) => {
+    captured = { url, init };
+    return response;
+  };
+  return { fetchImpl, captured: () => captured };
+}
+
+const notFound = () => new Response("not found", { status: 404 });
+
+// A 404 keeps the fetch on its early-return path, so no bundle fixture is needed.
+async function bundleRequestInit(): Promise<RequestInit | undefined> {
+  const { fetchImpl, captured } = captureFetch(notFound());
+  await fetchReleaseBundle("https://example.invalid", UNKNOWN_RELEASE.pcr0, fetchImpl);
+  return captured()?.init;
 }
 
 // The published bundle with a UTF-8 byte order mark in front, as a host
@@ -158,10 +185,9 @@ describe("observeReleaseEvidence", () => {
 
   test("a Production lookup cannot accept a Dev bundle", async () => {
     const lookup = countingFetch(() => new Response(PUBLISHED_BUNDLE, { status: 200 }));
-    const result = await observeReleaseEvidence(
-      { ...DEV_RELEASE, environment: "production" },
-      { fetchImpl: lookup.fetchImpl }
-    );
+    const result = await observeReleaseEvidence(PRODUCTION_RELEASE, {
+      fetchImpl: lookup.fetchImpl
+    });
     expect(result).toMatchObject({ outcome: "fail", category: "dsse-signature-invalid" });
     expect(lookup.calls()).toBe(1);
   });
@@ -269,6 +295,18 @@ describe("observeReleaseEvidence", () => {
     expect(result).toMatchObject({ outcome: "fail", category: "statement-measurement-mismatch" });
   });
 
+  test("requests the development host for the development environment", async () => {
+    const { fetchImpl, captured } = captureFetch(notFound());
+    await observeReleaseEvidence(DEV_RELEASE, { fetchImpl, embeddedBundles: [] });
+    expect(captured()?.url).toBe(`https://attestations-dev.maple.ai/${DEV_RELEASE.pcr0}.json`);
+  });
+
+  test("requests the production host for the production environment", async () => {
+    const { fetchImpl, captured } = captureFetch(notFound());
+    await observeReleaseEvidence(PRODUCTION_RELEASE, { fetchImpl, embeddedBundles: [] });
+    expect(captured()?.url).toBe(`https://attestations.maple.ai/${PRODUCTION_RELEASE.pcr0}.json`);
+  });
+
   describe("on a host without a global fetch", () => {
     const originalFetch = globalThis.fetch;
     beforeEach(() => {
@@ -291,6 +329,28 @@ describe("observeReleaseEvidence", () => {
 });
 
 describe("fetchReleaseBundle", () => {
+  test("requests the bundle with GET and an application/json accept header", async () => {
+    const init = await bundleRequestInit();
+    expect(init?.method).toBe("GET");
+    const headers = new Headers(init?.headers);
+    expect(headers.get("accept")).toBe("application/json");
+  });
+
+  test("omits credentials on the bundle request", async () => {
+    const init = await bundleRequestInit();
+    expect(init?.credentials).toBe("omit");
+  });
+
+  test("refuses redirects on the bundle request", async () => {
+    const init = await bundleRequestInit();
+    expect(init?.redirect).toBe("error");
+  });
+
+  test("passes an abort signal on the bundle request", async () => {
+    const init = await bundleRequestInit();
+    expect(init?.signal).toBeInstanceOf(AbortSignal);
+  });
+
   test("stops at its deadline as bundle-timeout", async () => {
     const hanging: FetchBundle = (_url, init) =>
       new Promise<Response>((_resolve, reject) => {
