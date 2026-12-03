@@ -602,6 +602,7 @@ fn main() {
     unsafe { maple_agent::prepare_process_environment() };
     #[cfg(feature = "desktop")]
     let _ = PROCESS_START.set(std::time::Instant::now());
+    install_rustls_crypto_provider();
     match cli.mode {
         Some(Mode::Host { command }) => {
             init_logging(LogOutput::FileOnly);
@@ -695,6 +696,36 @@ fn main() {
             #[cfg(not(feature = "desktop"))]
             disabled_mode("(desktop)", "desktop");
         }
+    }
+}
+
+fn provider_prefers_post_quantum(provider: &rustls::crypto::CryptoProvider) -> bool {
+    let first_kx_group = provider.kx_groups.first().map(|group| group.name());
+    first_kx_group == Some(rustls::NamedGroup::X25519MLKEM768)
+}
+
+/// Install `aws-lc-rs` (with post-quantum `X25519MLKEM768` preferred) as the
+/// process-global rustls provider before any networking, HTTP client, or Iroh
+/// endpoint initializes TLS.
+fn install_rustls_crypto_provider() {
+    if let Some(existing) = rustls::crypto::CryptoProvider::get_default() {
+        assert!(
+            provider_prefers_post_quantum(existing),
+            "rustls default crypto provider was installed without post-quantum key exchange"
+        );
+        return;
+    }
+
+    if rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .is_err()
+    {
+        let existing = rustls::crypto::CryptoProvider::get_default()
+            .expect("rustls default crypto provider should be set after install race");
+        assert!(
+            provider_prefers_post_quantum(existing),
+            "rustls default crypto provider was installed without post-quantum key exchange"
+        );
     }
 }
 
@@ -1339,5 +1370,27 @@ mod tests {
                 reason: CheckIncomplete::CheckerUnavailable
             }
         );
+    }
+
+    #[test]
+    fn install_rustls_crypto_provider_installs_post_quantum_default() {
+        super::install_rustls_crypto_provider();
+        super::install_rustls_crypto_provider();
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .expect("rustls default crypto provider should be installed");
+        assert!(super::provider_prefers_post_quantum(provider));
+        assert!(
+            provider
+                .kx_groups
+                .iter()
+                .any(|group| group.name() == rustls::NamedGroup::X25519)
+        );
+    }
+
+    #[test]
+    fn provider_check_rejects_classical_only_provider() {
+        let mut classical_only = rustls::crypto::aws_lc_rs::default_provider();
+        classical_only.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+        assert!(!super::provider_prefers_post_quantum(&classical_only));
     }
 }
