@@ -158,6 +158,11 @@ class LaneTableTests(unittest.TestCase):
         # SDK tests are not Research build inputs.
         self.assertNotIn("research-web", selected(["sdk/src/lib/test/ai.test.ts"], PR))
 
+    def test_npm_package_notices_select_sdk_ts(self):
+        for event in (PR, PUSH):
+            with self.subTest(event=event):
+                self.assertEqual(selected(["sdk/THIRD_PARTY_NOTICES.md"], event), {"sdk-ts"})
+
     def test_reviewed_release_trust_inputs_select_both_sdks(self):
         # Each SDK lane compares its embedded copies with these reviewed files.
         for path in ("scripts/ci/opensecret-release/dev-signing-key.pem",

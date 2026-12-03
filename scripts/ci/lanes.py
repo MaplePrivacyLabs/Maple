@@ -330,7 +330,8 @@ LANES: Tuple[Lane, ...] = (
     # The SDK's tests compare its embedded release-approval trust inputs with the
     # reviewed copies under opensecret-release/, so a change to either selects it.
     Lane("sdk-ts", SDK_TS + ("sdk/.prettierrc.json", "sdk/.prettierignore", "sdk/eslint.config.js", "sdk/justfile",
-                             "sdk/.env.example", "sdk/LICENSE.md", "scripts/ci/build-sdk-publish.sh",
+                             "sdk/.env.example", "sdk/LICENSE.md", "sdk/THIRD_PARTY_NOTICES.md",
+                             "scripts/ci/build-sdk-publish.sh",
                              "scripts/ci/check-sdk-package-consumers.py",
                              "scripts/ci/check-sdk-packed-release-evidence.py",
                              "scripts/ci/opensecret-release/dev-signing-key.pem",
