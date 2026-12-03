@@ -286,8 +286,7 @@ fn upstream_development_error(bytes: &[u8], root: &TrustedRoot) -> sigstore_veri
     let digest = sigstore_types::Sha256Hash::from_hex(digest).unwrap();
     let artifact = sigstore_types::Artifact::from_digest(digest);
     let bundle = sigstore_types::Bundle::from_json(std::str::from_utf8(bytes).unwrap()).unwrap();
-    let policy = sigstore_verify::PublicKeyVerificationPolicy::new(development_key())
-        .require_checkpoint_log_binding();
+    let policy = sigstore_verify::PublicKeyVerificationPolicy::new(development_key());
     sigstore_verify::Verifier::new(root)
         .unwrap()
         .verify(artifact, &bundle, &policy)
@@ -1182,7 +1181,7 @@ async fn unknown_log_keys_and_merkle_proof_damage_have_distinct_refresh_behavior
         ReleasePolicy::new(Pcr0Environment::Development, measurements()),
     )
     .unwrap_err();
-    assert_eq!(unknown_log_error.code(), "verifier-failed");
+    assert_eq!(unknown_log_error.code(), "checkpoint-signature-invalid");
     assert!(unknown_log_error.refreshable());
 
     let mut damaged_proof: Value = serde_json::from_slice(DEVELOPMENT_BUNDLE).unwrap();
@@ -1215,13 +1214,13 @@ async fn missing_and_not_yet_valid_rekor_keys_are_restored_by_refresh() {
     missing_key
         .tlogs
         .retain(|log| log.log_id.key_id.as_bytes() != key_id.as_slice());
-    assert_root_refresh_recovers(missing_key, "verifier-failed").await;
+    assert_root_refresh_recovers(missing_key, "checkpoint-signature-invalid").await;
 
     let mut not_yet_valid = embedded_trusted_root().unwrap();
     let log_index = development_log_position(&not_yet_valid);
     not_yet_valid.tlogs[log_index].public_key.valid_for =
         serde_json::from_value(serde_json::json!({ "start": "9999-01-01T00:00:00Z" })).unwrap();
-    assert_root_refresh_recovers(not_yet_valid, "verifier-failed").await;
+    assert_root_refresh_recovers(not_yet_valid, "checkpoint-signature-invalid").await;
 }
 
 #[tokio::test]
@@ -1583,14 +1582,14 @@ async fn refresh_cooldown_is_strict_and_resets_from_each_attempt() {
 
     let first = verify_candidate_bytes(&verifier, &bytes, &development_key(), measurements()).await;
     assert_eq!(first.outcome, ReleaseVerificationOutcome::Rejected);
-    assert_eq!(first.category, "verifier-failed");
+    assert_eq!(first.category, "checkpoint-signature-invalid");
     assert_eq!(first.refresh_error, None);
     assert_eq!(refresh_control.calls(), 1);
 
     clock.advance(DEFAULT_ROOT_REFRESH_COOLDOWN - Duration::from_nanos(1));
     let just_before_expiry =
         verify_candidate_bytes(&verifier, &bytes, &development_key(), measurements()).await;
-    assert_eq!(just_before_expiry.category, "verifier-failed");
+    assert_eq!(just_before_expiry.category, "checkpoint-signature-invalid");
     assert_eq!(just_before_expiry.refresh_error, None);
     assert_eq!(refresh_control.calls(), 1);
 
@@ -1598,21 +1597,24 @@ async fn refresh_cooldown_is_strict_and_resets_from_each_attempt() {
     let at_expiry =
         verify_candidate_bytes(&verifier, &bytes, &development_key(), measurements()).await;
     assert_eq!(at_expiry.outcome, ReleaseVerificationOutcome::Rejected);
-    assert_eq!(at_expiry.category, "verifier-failed");
+    assert_eq!(at_expiry.category, "checkpoint-signature-invalid");
     assert_eq!(at_expiry.refresh_error, None);
     assert_eq!(refresh_control.calls(), 2);
 
     clock.advance(DEFAULT_ROOT_REFRESH_COOLDOWN - Duration::from_nanos(1));
     let before_second_expiry =
         verify_candidate_bytes(&verifier, &bytes, &development_key(), measurements()).await;
-    assert_eq!(before_second_expiry.category, "verifier-failed");
+    assert_eq!(
+        before_second_expiry.category,
+        "checkpoint-signature-invalid"
+    );
     assert_eq!(before_second_expiry.refresh_error, None);
     assert_eq!(refresh_control.calls(), 2);
 
     clock.advance(Duration::from_nanos(1));
     let at_second_expiry =
         verify_candidate_bytes(&verifier, &bytes, &development_key(), measurements()).await;
-    assert_eq!(at_second_expiry.category, "verifier-failed");
+    assert_eq!(at_second_expiry.category, "checkpoint-signature-invalid");
     assert_eq!(at_second_expiry.refresh_error, None);
     assert_eq!(refresh_control.calls(), 3);
 }

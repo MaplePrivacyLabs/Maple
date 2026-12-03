@@ -7,9 +7,10 @@ use sigstore_types::{
     Artifact, Bundle, DerPublicKey, MediaType, Sha256Hash, SignatureContent,
     VerificationMaterialContent,
 };
+use sigstore_verify::bundle::Error as BundleError;
 use sigstore_verify::{
-    Error as SigstoreError, PublicKeyVerificationPolicy, TimestampError, TransparencyLogError,
-    Verifier,
+    Error as SigstoreError, PublicKeyVerificationPolicy, SignedContent, TimestampError,
+    TransparencyLogError, Verifier,
 };
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -248,10 +249,9 @@ fn verify<'artifact>(
     }
     let artifact = prepare_artifact(&raw_bundle)?;
 
-    let policy =
-        PublicKeyVerificationPolicy::new(approval_key.clone()).require_checkpoint_log_binding();
-    // Installed-root construction failure is distinct from a bundle
-    // verification failure and does not initiate a refresh.
+    // The verifier binds the checkpoint to the entry's own log.
+    let policy = PublicKeyVerificationPolicy::new(approval_key.clone());
+    // Installed-root construction failures do not initiate a refresh.
     let verifier = Verifier::new(trusted_root)
         .map_err(|error| VerificationFailure::policy(reason_code(&error)))?;
     let result = verifier
@@ -487,9 +487,10 @@ fn unverified_subject_digest(raw_bundle: &Value) -> Result<Sha256Hash, Verificat
         .map_err(|_| VerificationFailure::policy("statement-malformed"))?;
     let payload_text = std::str::from_utf8(&payload)
         .map_err(|_| VerificationFailure::policy("statement-malformed"))?;
-    // The fork parses the payload as a statement with a subject digest before
-    // checking the signature. All SDK statement-policy checks wait for verified
-    // evidence.
+    // sigstore-verify parses the payload as an in-toto statement before
+    // checking the signature, so the artifact passed to it is the subject
+    // digest from the unverified payload. All SDK statement-policy checks
+    // wait for verified evidence.
     let payload = parse_complete_json(payload_text)
         .map_err(|_| VerificationFailure::policy("json-syntax-error"))?;
     let digest = payload
@@ -730,9 +731,10 @@ pub(super) fn decode_release_statement(
 
 fn root_can_cure_verifier_error(error: &SigstoreError) -> bool {
     match error {
-        // This variant is returned before signature verification when the
-        // entry's Rekor key is absent or has not reached its validity start.
-        SigstoreError::TransparencyLog(TransparencyLogError::UnknownLog { .. }) => true,
+        // The trusted root has no key for this log valid at the required time.
+        SigstoreError::TransparencyLog(
+            TransparencyLogError::UnknownLog { .. } | TransparencyLogError::LogKeyNotValidAt { .. },
+        ) => true,
         SigstoreError::TransparencyLog(TransparencyLogError::Checkpoint(message)) => {
             checkpoint_trust_failure(message)
         }
@@ -772,115 +774,107 @@ pub(super) fn timestamp_trust_failure(message: &str) -> bool {
         .any(|fragment| message.contains(fragment))
 }
 
+// sigstore-verify gives most verification failures a typed variant, so most
+// arms below match on the variant. A few sub-kinds share a variant (which
+// check rejected the checkpoint, which part of the log entry mismatched,
+// which TSA check failed); those match on the payload text. The shared corpus
+// guards the mapping, and unrecognized errors stay verification failures
+// rather than widening acceptance.
 fn reason_code(error: &SigstoreError) -> &'static str {
-    // Until every failure has a typed upstream variant, this compatibility
-    // boundary depends on English message fragments. The complete 56-vector
-    // corpus guards the mapping; unrecognized messages stay verification
-    // failures rather than widening acceptance.
-    let message = error.to_string();
-    if let Some(code) = reason_for_message(&message) {
-        return code;
-    }
     match error {
-        SigstoreError::SignatureInvalid(_) => "message-signature-invalid",
-        SigstoreError::ArtifactMismatch(_) => "artifact-mismatch",
-        SigstoreError::TransparencyLog(TransparencyLogError::InclusionProof(_)) => {
+        SigstoreError::SignatureInvalid { content, .. } => match content {
+            SignedContent::DsseEnvelope => "dsse-signature-invalid",
+            _ => "message-signature-invalid",
+        },
+        SigstoreError::ArtifactMismatch { .. } => "artifact-mismatch",
+        SigstoreError::TransparencyLog(TransparencyLogError::InclusionProof(_))
+        | SigstoreError::TransparencyLog(TransparencyLogError::CheckpointRootMismatch { .. }) => {
             "inclusion-proof-invalid"
+        }
+        SigstoreError::TransparencyLog(TransparencyLogError::MissingInclusionPromise) => {
+            "inclusion-promise-missing"
         }
         SigstoreError::TransparencyLog(TransparencyLogError::InclusionPromise(_)) => {
             "inclusion-promise-invalid"
         }
-        SigstoreError::TransparencyLog(TransparencyLogError::Checkpoint(_)) => {
+        SigstoreError::TransparencyLog(TransparencyLogError::Checkpoint(message)) => {
+            checkpoint_reason(message)
+        }
+        SigstoreError::TransparencyLog(TransparencyLogError::LogKeyNotValidAt { .. })
+        | SigstoreError::TransparencyLog(TransparencyLogError::UnknownLog { .. }) => {
             "checkpoint-signature-invalid"
         }
-        SigstoreError::Timestamp(TimestampError::Invalid(_)) => "timestamp-signature-invalid",
+        SigstoreError::TransparencyLog(TransparencyLogError::EntryMismatch(message)) => {
+            entry_mismatch_reason(message)
+        }
+        SigstoreError::TransparencyLog(TransparencyLogError::MalformedEntry(message)) => {
+            malformed_entry_reason(message)
+        }
+        SigstoreError::Timestamp(TimestampError::Invalid(message)) => timestamp_reason(message),
         SigstoreError::Timestamp(TimestampError::NoVerifiedTimestamp(_)) => "timestamp-count",
+        SigstoreError::Bundle(BundleError::MissingInclusionProof(_)) => "inclusion-proof-missing",
+        SigstoreError::Bundle(BundleError::MissingInclusionPromise(_)) => {
+            "inclusion-promise-missing"
+        }
+        SigstoreError::Bundle(BundleError::CheckpointRootMismatch) => "inclusion-proof-invalid",
         _ => "verifier-failed",
     }
 }
 
-fn reason_for_message(message: &str) -> Option<&'static str> {
-    // Prefer the longest matching fragment so general suffixes cannot mask a
-    // more specific failure from the corpus profile.
+fn checkpoint_reason(message: &str) -> &'static str {
+    let names_another_log = message.contains("does not match the entry's log");
+    if names_another_log {
+        "checkpoint-origin-mismatch"
+    } else {
+        "checkpoint-signature-invalid"
+    }
+}
+
+fn entry_mismatch_reason(message: &str) -> &'static str {
     const REASONS: &[(&str, &str)] = &[
-        (
-            "DSSE signature verification failed",
-            "dsse-signature-invalid",
-        ),
-        (
-            "inclusion proof verification failed",
-            "inclusion-proof-invalid",
-        ),
-        (
-            "bundle must have an inclusion proof",
-            "inclusion-proof-missing",
-        ),
-        (
-            "No valid Rekor signature found on checkpoint",
-            "checkpoint-signature-invalid",
-        ),
-        (
-            "No matching Rekor key found for checkpoint signature",
-            "checkpoint-signature-invalid",
-        ),
-        (
-            "checkpoint has no valid signature from the entry's log",
-            "checkpoint-signature-invalid",
-        ),
-        (
-            "does not match the entry's log",
-            "checkpoint-origin-mismatch",
-        ),
-        (
-            "Failed to verify timestamp signature",
-            "timestamp-signature-invalid",
-        ),
-        (
-            "CMS signer does not match any trusted TSA certificate",
-            "timestamp-untrusted-authority",
-        ),
-        (
-            "Timestamp message hash mismatch",
-            "timestamp-message-mismatch",
-        ),
-        (
-            "invalid type: null, expected a protobuf int64",
-            "bundle-malformed",
-        ),
-        ("SET verification failed", "inclusion-promise-invalid"),
-        (
-            "bundles must have an inclusion promise",
-            "inclusion-promise-missing",
-        ),
         ("do not match its", "tlog-key-details-mismatch"),
         (
             "does not match key details",
             "tlog-digest-algorithm-mismatch",
         ),
-        ("digest is 32 bytes, expected 48", "tlog-digest-malformed"),
-        (
-            "artifact hash mismatch for hashedrekord entry",
-            "tlog-digest-mismatch",
-        ),
+        ("hashedrekord digest mismatch", "tlog-digest-mismatch"),
         (
             "public key in Rekor entry does not match managed key",
             "tlog-key-mismatch",
         ),
         (
-            "message digest in bundle does not match artifact hash",
-            "artifact-mismatch",
-        ),
-        ("signature verification failed", "message-signature-invalid"),
-        (
-            "DSSE signature in bundle does not match signature in Rekor entry",
+            "signature in bundle does not match signature in Rekor entry",
             "tlog-signature-mismatch",
         ),
     ];
     REASONS
         .iter()
-        .filter(|(fragment, _)| message.contains(fragment))
-        .max_by_key(|(fragment, _)| fragment.len())
+        .find(|(fragment, _)| message.contains(fragment))
         .map(|(_, code)| *code)
+        .unwrap_or("verifier-failed")
+}
+
+fn malformed_entry_reason(message: &str) -> &'static str {
+    let is_wrong_length_digest =
+        message.contains(" digest is ") && message.contains(" bytes, expected ");
+    if is_wrong_length_digest {
+        "tlog-digest-malformed"
+    } else {
+        "verifier-failed"
+    }
+}
+
+fn timestamp_reason(message: &str) -> &'static str {
+    let is_hash_mismatch = message.contains("timestamp message hash mismatch");
+    let is_untrusted_authority =
+        message.contains("CMS signer does not match any trusted TSA certificate");
+    if is_hash_mismatch {
+        "timestamp-message-mismatch"
+    } else if is_untrusted_authority {
+        "timestamp-untrusted-authority"
+    } else {
+        "timestamp-signature-invalid"
+    }
 }
 
 pub(super) fn parse_without_duplicate_keys(input: &str) -> Result<(), VerificationFailure> {
