@@ -75,7 +75,7 @@ pub enum ProviderClientError {
     #[error("failed to build provider HTTP client: {0}")]
     Client(#[from] reqwest::Error),
 
-    #[error("failed to install the required Ring crypto provider")]
+    #[error("failed to install the required Rustls aws-lc-rs crypto provider")]
     CryptoProvider,
 
     #[error("invalid compiled Maple inference attestation policy")]
@@ -833,7 +833,7 @@ pub struct ProviderClient {
 
 impl ProviderClient {
     pub async fn new(tinfoil_api_key: String) -> Result<Self, ProviderClientError> {
-        crate::http_client::install_ring_crypto_provider()
+        crate::http_client::install_crypto_provider()
             .map_err(|_| ProviderClientError::CryptoProvider)?;
 
         let secure_transport = Arc::new(SecureTinfoilTransport::new(
@@ -871,7 +871,7 @@ impl ProviderClient {
 
     #[cfg(test)]
     fn uninitialized_for_test() -> Result<Self, ProviderClientError> {
-        crate::http_client::install_ring_crypto_provider()
+        crate::http_client::install_crypto_provider()
             .map_err(|_| ProviderClientError::CryptoProvider)?;
 
         Ok(Self {
@@ -895,7 +895,7 @@ impl ProviderClient {
 
     #[cfg(test)]
     pub fn for_test(base_url: String) -> Result<Self, ProviderClientError> {
-        crate::http_client::install_ring_crypto_provider()
+        crate::http_client::install_crypto_provider()
             .map_err(|_| ProviderClientError::CryptoProvider)?;
         let client = test_http_client()?;
 

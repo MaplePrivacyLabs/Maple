@@ -845,7 +845,12 @@ pub async fn oauth_callback(
         (token, Some(id_token))
     } else {
         // For other providers, use the standard OAuth client
+        crate::http_client::install_crypto_provider().map_err(|_| {
+            error!("Failed to configure Rustls aws-lc-rs crypto provider");
+            ApiError::InternalServerError
+        })?;
         let http_client = oauth2::reqwest::ClientBuilder::new()
+            .use_rustls_tls()
             // OAuth token endpoints must not follow redirects: doing so could
             // send client credentials to an attacker-controlled destination.
             .redirect(oauth2::reqwest::redirect::Policy::none())

@@ -196,7 +196,7 @@ pub enum Error {
     #[error(transparent)]
     TryInit(#[from] tracing_subscriber::util::TryInitError),
 
-    #[error("failed to install the required Ring crypto provider")]
+    #[error("failed to install the required Rustls aws-lc-rs crypto provider")]
     CryptoProvider,
 
     #[error("Database error: {0}")]
@@ -3856,7 +3856,7 @@ fn public_routes(
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     dotenv::dotenv().ok();
-    http_client::install_ring_crypto_provider().map_err(|_| Error::CryptoProvider)?;
+    http_client::install_crypto_provider().map_err(|_| Error::CryptoProvider)?;
 
     let app_mode = std::env::var("APP_MODE")
         .unwrap_or_else(|_| "local".to_string())
