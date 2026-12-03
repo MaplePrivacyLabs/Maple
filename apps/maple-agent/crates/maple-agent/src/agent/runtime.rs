@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use pi_agent_core::QueueMode;
 use pi_ai::{Model, ThinkingLevel};
 use pi_coding_agent::resources::Resources;
-use pi_coding_agent::session::{EntryKind, SessionManager};
+use pi_coding_agent::session::EntryKind;
 use pi_coding_agent::settings::{RetrySettings, Settings};
 use pi_coding_agent::{AgentSession, AgentSessionOptions, ModelRegistry};
 use tokio_util::sync::CancellationToken;
@@ -296,9 +296,9 @@ impl AgentRuntime {
                 UnloadingTask(Arc::clone(&task.unloading)),
             )
         };
-        // Its Maple subagents' sessions live in memory beside its own and
-        // judge their calls by its gate, so they end with it.
-        self.external_agents.end_subagents(session_id).await;
+        // Child owners use this load's permission gate. Drain them before
+        // releasing the parent so a reload can reopen their saved sessions.
+        self.external_agents.end_subagents(session_id).await?;
         session.shutdown().await;
         flush_session(&session).await?;
         self.sessions.lock().await.remove(session_id);
@@ -377,6 +377,33 @@ impl AgentRuntime {
         }
         task.last_used = Instant::now();
         Some(task.session.clone())
+    }
+
+    pub(super) async fn subagent_parent(
+        &self,
+        session_id: &str,
+    ) -> Option<(AgentSession, Arc<AtomicBool>)> {
+        let sessions = self.sessions.lock().await;
+        let task = sessions.get(session_id)?;
+        if task.unloading.load(Ordering::Acquire) {
+            return None;
+        }
+        Some((task.session.clone(), Arc::clone(&task.unloading)))
+    }
+
+    /// Keep the parent loaded while registering a prepared child. A reload
+    /// has a different permission gate even when its task ID is the same.
+    pub(super) async fn lock_subagent_parent<'a>(
+        &'a self,
+        session_id: &str,
+        load: &Arc<AtomicBool>,
+    ) -> Option<impl Sized + use<'a>> {
+        let sessions = self.sessions.lock().await;
+        let task = sessions.get(session_id)?;
+        if !Arc::ptr_eq(&task.unloading, load) || load.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(sessions)
     }
 
     /// Write into a loaded task's session under the lock an unload takes to
@@ -899,6 +926,7 @@ impl AgentRuntime {
         let shell = self.configure_core_session(
             &mut options,
             &gate,
+            &row.id,
             search_path.clone(),
             switches,
             Some(self.questions.clone()),
@@ -984,6 +1012,7 @@ impl AgentRuntime {
         &self,
         options: &mut AgentSessionOptions,
         gate: &PermissionGate,
+        session_id: &str,
         search_path: Option<String>,
         switches: ToolSwitches,
         questions: Option<QuestionBroker>,
@@ -991,13 +1020,13 @@ impl AgentRuntime {
         let model = options.model.as_ref().expect("the runtime selects a model");
         options.settings = self.settings();
         let mut tools = tools::task_tools(tools::TaskToolsFor {
-            session_id: gate.session_id.clone(),
+            session_id: session_id.to_owned(),
             kind: TaskKind::Desktop,
             login_path: search_path,
             questions,
             web: self.api.clone(),
             read_image: tools::ReadImageFor {
-                session_id: gate.session_id.clone(),
+                session_id: session_id.to_owned(),
                 cwd: options.cwd.clone(),
                 attachments: Arc::new(super::attachments::AgentAttachmentStore::new(
                     Arc::clone(self.store.store()),
@@ -1010,7 +1039,7 @@ impl AgentRuntime {
         });
         tools.options.output_dir = Some(
             crate::store::spill::SpillRoot::new(self.store.store().paths())
-                .and_then(|spills| spills.output_dir(&gate.session_id))
+                .and_then(|spills| spills.output_dir(session_id))
                 .map_err(|error| error.to_string())?,
         );
         options.tool_options = tools.options;
@@ -1043,26 +1072,41 @@ impl AgentRuntime {
         Ok((model, level))
     }
 
-    /// A Maple subagent's session: in memory, in `cwd`, on `model` at
-    /// `level`, with the calling task's project resources, core tools and
-    /// permission gate, and no question tool. Returns it with the name of
-    /// its shell tool.
+    /// Open a child's saved session with its current parent's resources and gate.
     pub(super) async fn subagent_session(
         &self,
         call: &super::external_agents::ExternalAgentCall,
+        parent: &AgentSession,
+        child_id: &str,
         cwd: &Path,
-        model: Model,
-        level: ThinkingLevel,
+        initial: Option<(Model, ThinkingLevel)>,
     ) -> Result<(AgentSession, &'static str), String> {
-        let cwd_string = path_string(cwd);
-        let mut options = AgentSessionOptions::new(
-            cwd,
-            APP_NAME,
-            SessionManager::in_memory(cwd_string),
-            self.attachment_models(&call.session_id),
+        let store = Arc::clone(&self.store);
+        let (parent_id, id, cwd_string) = (
+            call.session_id.clone(),
+            child_id.to_owned(),
+            path_string(cwd),
         );
+        let mut manager = tokio::task::spawn_blocking(move || {
+            store.open_child_session(&parent_id, &id, &cwd_string)
+        })
+        .await
+        .map_err(|error| format!("Failed to open Maple subagent history: {error}"))??;
+        let model = if let Some((model, _)) = &initial {
+            model.clone()
+        } else if let Some((_, id)) = manager.projection().model {
+            self.pi_model(&id, None, None).await
+        } else {
+            parent.model().ok_or("Parent task has no model")?
+        };
+        if let Some((_, level)) = &initial {
+            manager.append_model_change(&model.provider, &model.id);
+            manager.append_thinking_level_change(model.clamp_thinking_level(*level));
+        }
+        let mut options =
+            AgentSessionOptions::new(cwd, APP_NAME, manager, self.attachment_models(child_id));
         options.models.register_models([model.clone()]);
-        options.model = Some(model);
+        options.model = Some(model.clone());
         options.resources = self
             .resources(&path_string(&call.working_dir))
             .await
@@ -1070,6 +1114,7 @@ impl AgentRuntime {
         let shell = self.configure_core_session(
             &mut options,
             &call.permissions,
+            child_id,
             call.login_path.clone(),
             tool_switches(&self.host.paths, &self.user_id),
             None,
@@ -1079,8 +1124,10 @@ impl AgentRuntime {
         );
         let session = AgentSession::new(options)
             .await
-            .map_err(|error| format!("Failed to start the Maple subagent: {error}"))?;
-        session.set_thinking_level(level).await;
+            .map_err(|error| format!("Failed to open the Maple subagent: {error}"))?;
+        if let Some((_, level)) = initial {
+            session.set_thinking_level(level).await;
+        }
         Ok((session, shell))
     }
 
@@ -1301,7 +1348,7 @@ impl AgentRuntime {
             .values()
             .map(|task| task.session.clone())
             .collect::<Vec<_>>();
-        let mut first_error = None;
+        let mut first_error = self.external_agents.flush_subagents().await.err();
         for session in sessions {
             if let Err(error) = flush_session(&session).await {
                 first_error.get_or_insert(error);
@@ -1360,7 +1407,7 @@ impl AgentRuntime {
     /// every retained session is durable.
     pub(super) async fn finish_shutdown(&self) -> Result<(), String> {
         self.flush_loaded_sessions().await?;
-        self.sessions.lock().await.clear();
+        self.discard_drained_sessions().await;
         Ok(())
     }
 
@@ -1369,6 +1416,7 @@ impl AgentRuntime {
     /// No second Pi shutdown fires.
     pub(super) async fn discard_drained_sessions(&self) {
         self.sessions.lock().await.clear();
+        self.external_agents.clear_drained().await;
     }
 }
 
@@ -1381,7 +1429,7 @@ fn context_limit_override() -> Option<u64> {
 
 /// SQLite runs off the async executor; the session mutex serializes the retry
 /// against any final external append.
-async fn flush_session(session: &AgentSession) -> Result<(), String> {
+pub(super) async fn flush_session(session: &AgentSession) -> Result<(), String> {
     let session = session.clone();
     tokio::task::spawn_blocking(move || {
         session

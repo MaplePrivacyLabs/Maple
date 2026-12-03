@@ -831,7 +831,7 @@ async fn agent_cancel_withdraws_a_background_subagents_card() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fifth_agent_of_any_provider_is_refused_before_a_child_starts() {
     let fixtures = Fixtures::new("approve");
-    let harness = Harness::new().await;
+    let mut harness = Harness::new().await;
     let task = maple_task(&harness).await;
     load(&harness, &task).await;
     let runtime = harness.runtime().await;
@@ -884,7 +884,31 @@ async fn a_fifth_agent_of_any_provider_is_refused_before_a_child_starts() {
         .map(|activity| activity.agent_id)
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(ids.len(), 4, "{ids:?}");
-    registry.shutdown_all(WAIT).await;
+    drop(runtime);
+
+    harness.restart().await;
+    harness.start().await;
+    load(&harness, &task).await;
+    let runtime = harness.runtime().await;
+    let registry = &runtime.external_agents;
+    let refused = registry
+        .start(
+            direct_call(&harness, &task, "row-restart").await,
+            maple_start("Still over the cap", false),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused, too_many_agents());
+    let status = registry
+        .status(
+            &direct_call(&harness, &task, "row-status").await,
+            AgentRefParams {
+                provider: "maple".into(),
+                agent_id: "maple-2".into(),
+            },
+        )
+        .await;
+    assert!(result_text(&status).starts_with("Status: completed"));
 }
 
 /// A loaded task whose Maple subagent works in the background, waiting on
@@ -941,63 +965,74 @@ async fn deleting_a_task_ends_its_subagents_without_a_report() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn after_a_restart_the_model_hears_once_that_its_subagent_cannot_continue() {
+async fn restart_reports_an_interrupted_child_once_and_agent_send_continues_its_history() {
     let mut harness = Harness::new().await;
-    let task = maple_task(&harness).await;
-    load(&harness, &task).await;
+    let task = task_with_an_idle_subagent(&harness).await;
     let runtime = harness.runtime().await;
     harness.faux.push_hang();
     let started = runtime
         .external_agents
-        .start(
-            direct_call(&harness, &task, "row-1").await,
-            maple_start("A long job", true),
+        .send(
+            direct_call(&harness, &task, "row-2").await,
+            maple_send("Keep working", true),
         )
         .await;
     assert!(result_text(&started).starts_with("Status: running"));
-    eventually(|| harness.faux.requests().len() == 2).await;
+    eventually(|| harness.faux.requests().len() == 3).await;
     drop(runtime);
 
     harness.restart().await;
     harness.start().await;
-    // Quitting ended the child, and told nobody.
-    let requests = harness.faux.requests();
-    assert_eq!(requests.len(), 2);
-    assert!(requests[1].options.cancel.is_cancelled());
+    assert!(harness.faux.requests()[2].options.cancel.is_cancelled());
 
+    harness.faux.push_tool_call(
+        AGENT_STATUS_TOOL,
+        json!({"provider": "maple", "agent_id": "maple-1"}),
+    );
     harness.faux.push_tool_call(
         AGENT_SEND_TOOL,
         json!({"provider": "maple", "agent_id": "maple-1", "prompt": "Carry on"}),
     );
-    harness.faux.push_message(vec![start("Start over")]);
-    harness.faux.push_text("Started over.");
-    harness.faux.push_text("A new agent took it.");
+    harness.faux.push_text("I continued.");
+    harness.faux.push_message(vec![start("A new job")]);
+    harness.faux.push_text("New job done.");
+    harness.faux.push_text("Both done.");
     let mut run = harness.send(&task, "How is the agent doing?").await;
     assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+
     harness.faux.push_text("Fine.");
     let mut run = harness.send(&task, "And now?").await;
     assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
 
     let requests = harness.faux.requests();
-    let refusal = &tool_results(&requests[3])[0];
+    let status = &tool_results(&requests[4])[0];
+    assert!(status.starts_with("Status: cancelled"), "{status}");
+    assert!(status.contains("agent_send continues it"), "{status}");
+    let resumed = &requests[5];
+    assert_eq!(last_user_text(resumed), "Carry on");
     assert!(
-        refusal.contains("maple-1 is not running any more, so it cannot be continued"),
-        "{refusal}"
+        user_texts(resumed)
+            .iter()
+            .any(|text| text == "Keep working")
     );
-    // New agents are numbered past the recorded one.
-    assert!(tool_results(&requests[5])[1].contains("Agent ID: maple-2\n"));
+    assert!(user_texts(resumed).iter().any(|text| text == "Begin"));
+    assert!(resumed.context.messages.iter().any(|message| matches!(
+        message, Message::Assistant(reply) if reply.text() == "Started."
+    )));
+    assert!(
+        tool_results(&requests[8])
+            .last()
+            .unwrap()
+            .contains("Agent ID: maple-2\n")
+    );
     let told: Vec<String> = user_texts(requests.last().unwrap())
         .into_iter()
-        .filter(|text| text.starts_with("Maple stopped before these external agents"))
+        .filter(|text| text.starts_with("Maple stopped while these external agents"))
         .collect();
     assert_eq!(told.len(), 1, "{told:?}");
-    assert!(
-        told[0].contains(r#"maple-1 (provider: "maple")"#),
-        "{}",
-        told[0]
-    );
-    assert!(told[0].contains("Start a new agent with agent_start"));
-    let detail = harness.handle.load_session(task.clone()).await.unwrap();
+    assert!(told[0].contains(r#"maple-1 (provider: "maple")"#));
+    assert!(told[0].contains("agent_send with its provider and agent ID continues it"));
+    let detail = harness.handle.load_session(task).await.unwrap();
     let notices = detail
         .timeline
         .iter()
@@ -1006,17 +1041,89 @@ async fn after_a_restart_the_model_hears_once_that_its_subagent_cannot_continue(
         })
         .count();
     assert_eq!(notices, 1);
-    // agent_status refuses it the same way.
+}
+
+#[tokio::test]
+async fn an_unloaded_child_reopens_with_current_tool_settings() {
+    let harness = Harness::new().await;
+    let task = task_with_an_idle_subagent(&harness).await;
     let runtime = harness.runtime().await;
-    let status = runtime
-        .external_agents
-        .status(&direct_call(&harness, &task, "row-9").await, maple_1())
+    runtime.unload_task(&task).await.unwrap();
+    harness
+        .handle
+        .set_tool_enabled(AgentSetToolEnabledRequest {
+            id: "web".into(),
+            enabled: false,
+        })
         .await
-        .unwrap_err();
+        .unwrap();
+    load(&harness, &task).await;
+    harness.faux.push_text("I remember.");
+    let sent = runtime
+        .external_agents
+        .send(
+            direct_call(&harness, &task, "row-2").await,
+            maple_send("Continue", false),
+        )
+        .await;
+    assert!(result_text(&sent).starts_with("Status: completed"));
+    let requests = harness.faux.requests();
+    let child = requests.last().unwrap();
+    assert!(user_texts(child).iter().any(|text| text == "Begin"));
+    let tools = offered_tools(child);
     assert!(
-        status.contains("maple-1 is not running any more, so it cannot be continued"),
-        "{status}"
+        !tools
+            .iter()
+            .any(|tool| matches!(tool.as_str(), "web_search" | "open_url"))
     );
+}
+
+#[tokio::test]
+async fn restoring_a_child_refuses_missing_deleted_and_foreign_task_ids() {
+    use crate::agent::external_agents::records::{AGENT_RECORD_ENTRY, AgentRecord};
+
+    let harness = Harness::new().await;
+    let task = maple_task(&harness).await;
+    let other = harness.create_task().await;
+    load(&harness, &task).await;
+    let runtime = harness.runtime().await;
+    let store = runtime.store.store();
+    let account = runtime.store.account();
+    let foreign = uuid::Uuid::new_v4().to_string();
+    let deleted = uuid::Uuid::new_v4().to_string();
+    let missing = uuid::Uuid::new_v4().to_string();
+    store
+        .create_child_task(account, &other, &foreign, "glm-5-3", 1)
+        .unwrap();
+    store
+        .create_child_task(account, &task, &deleted, "glm-5-3", 1)
+        .unwrap();
+    store.discard_child_task(account, &task, &deleted).unwrap();
+
+    let parent = runtime.loaded_session(&task).await.unwrap();
+    for child_id in [foreign, deleted, missing, other] {
+        let record = AgentRecord {
+            task: "Wrong task".into(),
+            cwd: harness.project.path().to_path_buf(),
+            activity: ExternalAgentActivity {
+                agent_id: "maple-1".into(),
+                provider: "maple".into(),
+                thread_id: Some(child_id),
+                status: "completed".into(),
+                ..Default::default()
+            },
+        };
+        parent
+            .extension_context()
+            .append_entry(AGENT_RECORD_ENTRY, Some(json!(record)));
+        let error = runtime
+            .external_agents
+            .status(&direct_call(&harness, &task, "row-1").await, maple_1())
+            .await
+            .unwrap_err();
+        assert!(error.contains("has no available saved session"), "{error}");
+    }
+    assert_eq!(harness.faux.requests().len(), 1);
 }
 
 /// The names of the tools a request offered the model.
@@ -1034,12 +1141,26 @@ async fn a_turn_stopped_before_its_prompt_begins_never_starts_it() {
     load(&harness, &task).await;
     let runtime = harness.runtime().await;
     let parent = runtime.loaded_session(&task).await.unwrap();
+    let model = parent.model().unwrap();
+    let child_id = uuid::Uuid::new_v4().to_string();
+    runtime
+        .store
+        .store()
+        .create_child_task(
+            runtime.store.account(),
+            &task,
+            &child_id,
+            &model.id,
+            pi_ai::now_ms(),
+        )
+        .unwrap();
     let (child, _) = runtime
         .subagent_session(
             &direct_call(&harness, &task, "row-1").await,
+            &parent,
+            &child_id,
             harness.project.path(),
-            parent.model().unwrap(),
-            parent.thinking_level(),
+            Some((model, parent.thinking_level())),
         )
         .await
         .unwrap();

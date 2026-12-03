@@ -8,6 +8,8 @@ mod attachment_migration;
 mod attachments;
 #[cfg(feature = "store-bench")]
 pub mod bench;
+#[cfg(test)]
+mod child_task_tests;
 mod codec;
 mod connection;
 #[cfg(test)]

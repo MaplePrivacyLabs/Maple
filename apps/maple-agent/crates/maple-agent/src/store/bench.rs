@@ -385,11 +385,11 @@ impl Store {
         self.read(|tx| {
             let task=super::tasks::task_key_tx(tx,account,uuid)?;
             let tests=[
-                ("list", "tasks_section", "SELECT id FROM tasks WHERE account_id=?1 AND state='active' AND provisional=0 AND message_count>0 AND deleted_ms IS NULL ORDER BY updated_ms DESC,id DESC LIMIT 50",account.0),
+                ("list", "tasks_section", "SELECT id FROM tasks WHERE account_id=?1 AND state='active' AND provisional=0 AND message_count>0 AND deleted_ms IS NULL AND parent_task_id IS NULL ORDER BY updated_ms DESC,id DESC LIMIT 50",account.0),
                 ("source", "entries_seq", "SELECT payload FROM entries WHERE task_id=?1 AND seq>=1 ORDER BY seq LIMIT 128",task.0),
-                ("project-section", "tasks_project_section", "SELECT id FROM tasks WHERE account_id=?1 AND project_id=1 AND state='active' AND provisional=0 AND message_count>0 AND deleted_ms IS NULL ORDER BY updated_ms DESC,id DESC LIMIT 50",account.0),
-                ("pinned", "tasks_pinned", "SELECT id FROM tasks WHERE account_id=?1 AND pinned_ms IS NOT NULL AND state<>'archived' AND provisional=0 AND message_count>0 AND deleted_ms IS NULL ORDER BY updated_ms DESC,id DESC LIMIT 50",account.0),
-                ("title-search", "tasks_recent", "SELECT id FROM tasks INDEXED BY tasks_recent WHERE account_id=?1 AND provisional=0 AND deleted_ms IS NULL AND message_count>0 AND instr(title_fold,'synthetic')>0 ORDER BY updated_ms DESC,id DESC LIMIT 100",account.0),
+                ("project-section", "tasks_project_section", "SELECT id FROM tasks WHERE account_id=?1 AND project_id=1 AND state='active' AND provisional=0 AND message_count>0 AND deleted_ms IS NULL AND parent_task_id IS NULL ORDER BY updated_ms DESC,id DESC LIMIT 50",account.0),
+                ("pinned", "tasks_pinned", "SELECT id FROM tasks WHERE account_id=?1 AND pinned_ms IS NOT NULL AND state<>'archived' AND provisional=0 AND message_count>0 AND deleted_ms IS NULL AND parent_task_id IS NULL ORDER BY updated_ms DESC,id DESC LIMIT 50",account.0),
+                ("title-search", "tasks_recent", "SELECT id FROM tasks INDEXED BY tasks_recent WHERE account_id=?1 AND provisional=0 AND deleted_ms IS NULL AND parent_task_id IS NULL AND message_count>0 AND instr(title_fold,'synthetic')>0 ORDER BY updated_ms DESC,id DESC LIMIT 100",account.0),
                 ("projects", "projects_navigation", "SELECT id FROM projects WHERE account_id=?1 AND removed_ms IS NULL ORDER BY position IS NULL,coalesce(position,0),root,id LIMIT 50",account.0),
                 ("history", "timeline_rows_seq", "SELECT item FROM timeline_rows WHERE task_id=?1 AND epoch=0 AND hidden=0 AND row_seq<40000 ORDER BY row_seq DESC LIMIT 200",task.0),
                 ("merge", "timeline_rows_key", "SELECT id FROM timeline_rows WHERE task_id=?1 AND epoch=0 AND row_key='key' AND hidden=0 ORDER BY row_seq LIMIT 1",task.0),
