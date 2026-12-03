@@ -1961,7 +1961,7 @@ dependencies = [
  "anstream",
  "anstyle",
  "env_filter 1.0.0",
- "jiff",
+ "jiff 0.2.34",
  "log",
 ]
 
@@ -3358,8 +3358,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e184d09547b80eb7e20d141ba2fb1fbac843ca53f4cf1b31210adc4c1adc6e16"
 dependencies = [
  "defmt",
- "jiff-core",
- "jiff-static",
+ "jiff-core 0.1.0",
+ "jiff-static 0.2.34",
+ "log",
+ "portable-atomic",
+ "portable-atomic-util",
+ "serde_core",
+]
+
+[[package]]
+name = "jiff"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "379ed44bd4e16d3926160e2b3a78b79ca0952ef5c037f124f554842ba272ef92"
+dependencies = [
+ "jiff-core 1.1.0",
+ "jiff-static 1.1.0",
  "jiff-tzdb-platform",
  "log",
  "portable-atomic",
@@ -3378,28 +3392,49 @@ dependencies = [
 ]
 
 [[package]]
+name = "jiff-core"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0df46fc314b4f458aee614afcd8676ed6cb3637413aa359d47d2646cbc038b79"
+dependencies = [
+ "log",
+]
+
+[[package]]
 name = "jiff-static"
 version = "0.2.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "323da076b7a6faf914dc677cb05a4b907742ff7375c8322c9e7f5061e5e0e9de"
 dependencies = [
- "jiff-core",
+ "jiff-core 0.1.0",
  "proc-macro2",
  "quote",
  "syn 2.0.108",
 ]
 
 [[package]]
-name = "jiff-tzdb"
-version = "0.1.10"
+name = "jiff-static"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0980fca2cc272465bd60e82397607ba9f33add9e48defd77923301bbd03808f2"
+checksum = "27b729c549d3efb5855b3c80b0ee8ee1850d56330a127382fe2760965741c1f3"
+dependencies = [
+ "jiff-core 1.1.0",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "jiff-tzdb"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12e71a1b68a875a44a33bb7a1dd84392cb77145a3367a552a3cfe6a4f5cf3afc"
 
 [[package]]
 name = "jiff-tzdb-platform"
-version = "0.1.3"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "875a5a69ac2bab1a891711cf5eccbec1ce0341ea805560dcd90b7a2e925132e8"
+checksum = "dc65b284afcfa8f6cf189c7274c805505314a7ab975c60e1f548bff56525420e"
 dependencies = [
  "jiff-tzdb",
 ]
@@ -3758,7 +3793,6 @@ dependencies = [
  "hex",
  "hkdf 0.12.4",
  "http",
- "maple-sigstore-verify",
  "p256",
  "percent-encoding",
  "pin-project",
@@ -3770,6 +3804,7 @@ dependencies = [
  "sha2 0.10.9",
  "sigstore-trust-root",
  "sigstore-types",
+ "sigstore-verify",
  "subtle",
  "thiserror 2.0.18",
  "tokio",
@@ -3779,52 +3814,6 @@ dependencies = [
  "x509-parser",
  "yasna",
  "zeroize",
-]
-
-[[package]]
-name = "maple-sigstore-rekor"
-version = "0.17.0-maple.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "78d27104139b240be5e858a1c0cbd03ca6c6c90e11fb7ee9cb8e2c97ccd37352"
-dependencies = [
- "base64 0.23.1",
- "hex",
- "jiff",
- "serde",
- "serde_json",
- "sigstore-merkle",
- "sigstore-types",
- "thiserror 2.0.18",
-]
-
-[[package]]
-name = "maple-sigstore-verify"
-version = "0.17.0-maple.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1fab11431dda7a4038a6f5fcce3736ab95522531a153a01f4981eec6019c857"
-dependencies = [
- "base64 0.23.1",
- "const-oid 0.9.6",
- "futures-io",
- "hex",
- "jiff",
- "maple-sigstore-rekor",
- "rustls-pki-types",
- "rustls-webpki",
- "serde",
- "serde_json",
- "serde_json_canonicalizer",
- "sigstore-bundle",
- "sigstore-crypto",
- "sigstore-merkle",
- "sigstore-trust-root",
- "sigstore-tsa",
- "sigstore-types",
- "thiserror 2.0.18",
- "tls_codec",
- "tracing",
- "url",
- "x509-cert",
 ]
 
 [[package]]
@@ -6406,27 +6395,27 @@ dependencies = [
 
 [[package]]
 name = "sigstore-bundle"
-version = "0.17.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ecfbb7645777e68567ddfc81a07d57071c36246ff57cd52613224e34ed82e65"
+checksum = "8f566bcfd6630cfa42b19ad511d8cfe81ce91eed1811c38606219c8c9456ed80"
 dependencies = [
- "jiff",
+ "jiff 1.1.0",
  "sigstore-types",
  "thiserror 2.0.18",
 ]
 
 [[package]]
 name = "sigstore-crypto"
-version = "0.17.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b3876f3dcd98b7ce983e017e3c2dea6392fefdc2f076d61df4a045e38f53054"
+checksum = "3695e014665c4951dc11a505c069df18962fd0c8cc23684990382390afae92c9"
 dependencies = [
  "aws-lc-rs",
  "const-oid 0.9.6",
  "curve25519-dalek",
  "der 0.7.10",
  "futures-io",
- "jiff",
+ "jiff 1.1.0",
  "rustls-pki-types",
  "sigstore-types",
  "spki 0.7.3",
@@ -6436,9 +6425,9 @@ dependencies = [
 
 [[package]]
 name = "sigstore-merkle"
-version = "0.17.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "966b4f6e66a447826e8afef42fccd645032aee1a152c4751f2651335221d091d"
+checksum = "013cc52e6b748768944282e8a20c557beffc403511bb76a9ed62d62e0f79e07d"
 dependencies = [
  "sigstore-crypto",
  "sigstore-types",
@@ -6446,13 +6435,28 @@ dependencies = [
 ]
 
 [[package]]
-name = "sigstore-trust-root"
-version = "0.17.0"
+name = "sigstore-rekor"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2be7d164a8d5137fce8915e76d2b5d67d1db0e2308ad4555f0a9921bc5479b67"
+checksum = "0dfe4061268da46a96463bd43082ec2bc42c90b0ab9b9fac1fff6486b866ce4d"
+dependencies = [
+ "base64 0.23.1",
+ "hex",
+ "jiff 1.1.0",
+ "serde",
+ "serde_json",
+ "sigstore-types",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "sigstore-trust-root"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c32b0a309a9ed243ca413958d4086fcbec948a99f66b1b8be7192fae67cb7102"
 dependencies = [
  "directories",
- "jiff",
+ "jiff 1.1.0",
  "serde",
  "serde_json",
  "sigstore-crypto",
@@ -6464,15 +6468,15 @@ dependencies = [
 
 [[package]]
 name = "sigstore-tsa"
-version = "0.17.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "071266fa194f8ebc5fecbfac40fd6bed4373f8af229b55bf79253f1789869544"
+checksum = "c98cf5c29ddb37a85e62e9a357c19fe4b04e2b16149e3f2a65480bd02004bfe0"
 dependencies = [
  "cms",
  "const-oid 0.9.6",
  "der 0.7.10",
  "hex",
- "jiff",
+ "jiff 1.1.0",
  "rustls-pki-types",
  "rustls-webpki",
  "sigstore-crypto",
@@ -6484,13 +6488,13 @@ dependencies = [
 
 [[package]]
 name = "sigstore-tuf"
-version = "0.17.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "55fcdb90054c5ab76f4122d72406127780dbb595adab417382efb7721ebf5990"
+checksum = "b1e2fce219f35114652eb3a78e3a9727e22e36da16cc59787f7f834fb219cbde"
 dependencies = [
  "glob",
  "hex",
- "jiff",
+ "jiff 1.1.0",
  "reqwest 0.13.2",
  "serde",
  "serde_json",
@@ -6504,17 +6508,48 @@ dependencies = [
 
 [[package]]
 name = "sigstore-types"
-version = "0.17.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b7f9226a4d3c1c187ccdc874536a0e581e009427837659519148f57869bb9be"
+checksum = "caca510dea05b62c4f5a974cde221ed724e72ec8831a47111dba2fe79263153d"
 dependencies = [
  "base64 0.23.1",
  "hex",
- "jiff",
+ "jiff 1.1.0",
  "pem",
  "serde",
  "serde_json",
+ "serde_json_canonicalizer",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "sigstore-verify"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bec26e8b9116962a6ed8424a5c24b28c00cf1691364ad5f38f6e00a946d2cfe0"
+dependencies = [
+ "base64 0.23.1",
+ "const-oid 0.9.6",
+ "futures-io",
+ "hex",
+ "jiff 1.1.0",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "serde_json_canonicalizer",
+ "sigstore-bundle",
+ "sigstore-crypto",
+ "sigstore-merkle",
+ "sigstore-rekor",
+ "sigstore-trust-root",
+ "sigstore-tsa",
+ "sigstore-types",
+ "thiserror 2.0.18",
+ "tls_codec",
+ "tracing",
+ "url",
+ "x509-cert",
 ]
 
 [[package]]
@@ -6774,6 +6809,17 @@ name = "syn"
 version = "2.0.108"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da58917d35242480a05c2897064da0a80589a2a0476c9a3f2fdc83b53502e917"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "unicode-ident",
+]
+
+[[package]]
+name = "syn"
+version = "3.0.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
 dependencies = [
  "proc-macro2",
  "quote",
