@@ -222,8 +222,40 @@ fn handle_deep_link_event(url: &str, app: &tauri::AppHandle) {
     }
 }
 
+fn provider_prefers_post_quantum(provider: &rustls::crypto::CryptoProvider) -> bool {
+    let first_kx_group = provider.kx_groups.first().map(|group| group.name());
+    first_kx_group == Some(rustls::NamedGroup::X25519MLKEM768)
+}
+
+/// Install `aws-lc-rs` (with post-quantum `X25519MLKEM768` preferred) as the
+/// process-global rustls provider before any Tauri plugin (notably
+/// `tauri-plugin-updater`) initializes TLS and could otherwise install `ring`.
+fn install_rustls_crypto_provider() {
+    if let Some(existing) = rustls::crypto::CryptoProvider::get_default() {
+        assert!(
+            provider_prefers_post_quantum(existing),
+            "rustls default crypto provider was installed without post-quantum key exchange"
+        );
+        return;
+    }
+
+    if rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .is_err()
+    {
+        let existing = rustls::crypto::CryptoProvider::get_default()
+            .expect("rustls default crypto provider should be set after install race");
+        assert!(
+            provider_prefers_post_quantum(existing),
+            "rustls default crypto provider was installed without post-quantum key exchange"
+        );
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    install_rustls_crypto_provider();
+
     #[cfg(desktop)]
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
@@ -1159,5 +1191,30 @@ mod updater_policy_tests {
             validate_update_ready_to_restart(None),
             Err("No installed update is waiting for Maple to restart".to_string())
         );
+    }
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::{install_rustls_crypto_provider, provider_prefers_post_quantum};
+
+    #[test]
+    fn default_rustls_provider_prefers_post_quantum_key_exchange() {
+        install_rustls_crypto_provider();
+        install_rustls_crypto_provider();
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .expect("rustls default crypto provider should be installed");
+        assert!(provider_prefers_post_quantum(provider));
+        assert!(provider
+            .kx_groups
+            .iter()
+            .any(|group| group.name() == rustls::NamedGroup::X25519));
+    }
+
+    #[test]
+    fn provider_check_rejects_classical_only_provider() {
+        let mut classical_only = rustls::crypto::aws_lc_rs::default_provider();
+        classical_only.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+        assert!(!provider_prefers_post_quantum(&classical_only));
     }
 }

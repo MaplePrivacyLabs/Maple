@@ -54,6 +54,7 @@ zip = { version = "=9.0.5", default-features = false, features = ["deflate"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 base64 = "0.22"
 reqwest = { version = "0.13", features = ["stream"] }
+rustls = { version = "0.23.27", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 futures-util = "0.3"
 sha2 = "0.10"
 rand = "0.8.6"
@@ -88,7 +89,6 @@ ort = { version = "=2.0.0-rc.11", default-features = false, features = ["std", "
 
 [target.'cfg(target_os = "android")'.dependencies]
 openssl = { version = "0.10.80", default-features = false, features = ["vendored"] }
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 webpki-roots = "1"
 
 [target.'cfg(target_os = "windows")'.dependencies]

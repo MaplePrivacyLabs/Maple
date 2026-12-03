@@ -141,11 +141,13 @@ fn configure_download_tls(
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let tls = rustls::ClientConfig::builder_with_provider(provider)
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("Failed to configure Android OCR download TLS: {e}"))?
         .with_root_certificates(roots)
         .with_no_client_auth();
+    // `tls_backend_preconfigured` bypasses reqwest's automatic ALPN setup.
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(builder.tls_backend_preconfigured(tls))
 }
 
