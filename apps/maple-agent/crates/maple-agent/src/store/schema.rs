@@ -6,7 +6,7 @@ use super::{StoreError, StoreResult};
 
 pub(super) const APPLICATION_ID: i64 = 1_296_126_028;
 pub(super) const SCHEMA_EPOCH: i64 = 1;
-pub(super) const VERSION: i64 = 5;
+pub(super) const VERSION: i64 = 6;
 pub(super) const NESTED_MAPLE_WORKSPACE_KEY: &str = "nested_maple_workspace";
 
 /// Original migration schema, including partial indexes and constraints.
@@ -307,6 +307,11 @@ CREATE TABLE mcp_oauth_credentials (
 ) STRICT;
 "#;
 
+const CHILD_TASKS_DDL: &str = r#"
+ALTER TABLE tasks ADD COLUMN parent_task_id INTEGER REFERENCES tasks(id);
+CREATE INDEX tasks_parent ON tasks(parent_task_id) WHERE parent_task_id IS NOT NULL;
+"#;
+
 const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -328,12 +333,24 @@ const MIGRATIONS: &[Migration] = &[
         version: 5,
         sql: MCP_OAUTH_DDL,
     },
+    Migration {
+        version: 6,
+        sql: CHILD_TASKS_DDL,
+    },
 ];
 
 /// Check a declared schema using only reads before writer tuning or migrations.
 /// Only a genuinely empty, unowned file may complete interrupted initialization.
 /// `allow_uninitialized` is reserved for that first host-open admission.
 pub(super) fn preflight(connection: &Connection, allow_uninitialized: bool) -> StoreResult<i64> {
+    preflight_for_version(connection, allow_uninitialized, VERSION)
+}
+
+pub(super) fn preflight_for_version(
+    connection: &Connection,
+    allow_uninitialized: bool,
+    supported: i64,
+) -> StoreResult<i64> {
     let application: i64 = connection.pragma_query_value(None, "application_id", |r| r.get(0))?;
     let version: i64 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if application != APPLICATION_ID && !(allow_uninitialized && application == 0 && version == 0) {
@@ -341,10 +358,10 @@ pub(super) fn preflight(connection: &Connection, allow_uninitialized: bool) -> S
     }
     // Future versions can change store_meta itself. Do not query an unknown
     // layout or run our append-only migrations against it.
-    if version > VERSION {
+    if version > supported {
         return Err(StoreError::NewerVersion {
             found: version,
-            supported: VERSION,
+            supported,
         });
     }
     if version < 0 {

@@ -246,7 +246,7 @@ impl Store {
         self.read(|tx| {
             let sql = format!(
                 "SELECT {TASK_COLUMNS} FROM tasks WHERE account_id=?1
-                AND uuid IN (SELECT value FROM json_each(?2)) AND deleted_ms IS NULL"
+                AND uuid IN (SELECT value FROM json_each(?2)) AND deleted_ms IS NULL AND parent_task_id IS NULL"
             );
             let mut statement = tx.prepare_cached(&sql)?;
             let mut rows = statement
@@ -316,7 +316,7 @@ impl Store {
             }
             let mut sql = format!(
                 "SELECT {TASK_COLUMNS} FROM tasks INDEXED BY tasks_recent
-                WHERE account_id=? AND provisional=0 AND deleted_ms IS NULL AND message_count>0
+                WHERE account_id=? AND provisional=0 AND deleted_ms IS NULL AND parent_task_id IS NULL AND message_count>0
                 AND (instr(title_fold,?)>0 OR project_id IN
                     (SELECT id FROM projects WHERE account_id=? AND
                         (root IN (SELECT value FROM json_each(?)) OR
@@ -454,7 +454,7 @@ impl Store {
             )?;
             let archived_count: i64 = tx.query_row(
                 "SELECT count(*) FROM tasks WHERE account_id=?1
-                AND state='archived' AND provisional=0 AND message_count>0 AND deleted_ms IS NULL",
+                AND state='archived' AND provisional=0 AND message_count>0 AND deleted_ms IS NULL AND parent_task_id IS NULL",
                 [account.0],
                 |row| row.get(0),
             )?;
@@ -597,7 +597,7 @@ fn task_rows(
     };
     let mut sql = format!(
         "SELECT {TASK_COLUMNS} FROM tasks INDEXED BY {index}
-        WHERE account_id=? AND provisional=0 AND deleted_ms IS NULL"
+        WHERE account_id=? AND provisional=0 AND deleted_ms IS NULL AND parent_task_id IS NULL"
     );
     let mut values = vec![rusqlite::types::Value::Integer(account.0)];
     match section {
@@ -688,7 +688,7 @@ fn project_rows(
     }
     base.push_str(
         "EXISTS (SELECT 1 FROM tasks t WHERE t.account_id=p.account_id AND t.project_id=p.id
-        AND t.provisional=0 AND t.message_count>0 AND t.deleted_ms IS NULL",
+        AND t.provisional=0 AND t.message_count>0 AND t.deleted_ms IS NULL AND t.parent_task_id IS NULL",
     );
     if groups {
         base.push_str(" AND t.state IN ('active','settled')");
@@ -864,7 +864,7 @@ pub(super) fn task_summary_tx(
 ) -> StoreResult<Option<TaskSummary>> {
     validate_uuid(uuid)?;
     let sql = format!(
-        "SELECT {TASK_COLUMNS} FROM tasks WHERE account_id=?1 AND uuid=?2 AND deleted_ms IS NULL"
+        "SELECT {TASK_COLUMNS} FROM tasks WHERE account_id=?1 AND uuid=?2 AND deleted_ms IS NULL AND parent_task_id IS NULL"
     );
     let row = tx
         .query_row(&sql, params![account.0, uuid], read_summary)

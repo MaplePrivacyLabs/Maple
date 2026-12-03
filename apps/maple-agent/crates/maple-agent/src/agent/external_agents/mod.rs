@@ -43,7 +43,7 @@ pub(crate) use tools::{
     ExternalAgentToolsFor, TaskProviders, external_agent_tools, sync_external_agent_tools,
 };
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -344,8 +344,14 @@ struct SessionAgents {
 impl SessionAgents {
     /// Whether the task has all the agents it may: CLI agents and Maple
     /// subagents share one cap.
-    fn full(&self) -> bool {
-        self.agents.len() + self.native.len() >= MAX_AGENTS_PER_SESSION
+    fn full(&self, recorded: &HashSet<String>) -> bool {
+        let unrecorded = self
+            .agents
+            .keys()
+            .chain(self.native.keys())
+            .filter(|id| !recorded.contains(*id))
+            .count();
+        recorded.len() + unrecorded >= MAX_AGENTS_PER_SESSION
     }
 }
 
@@ -449,8 +455,8 @@ impl ExternalAgentRegistry {
         let record = self.record_of(session_id, agent_id).await?;
         record.activity.thread_id.as_ref()?;
         let entry = catalog::entry(&record.activity.provider)?;
-        // A Maple subagent's session lived in the process that ran it; it
-        // has no process to start again.
+        // Native sessions open through restore_native with the current
+        // task's permission gate and a parent-scoped store lookup.
         if entry.transport == Transport::Native {
             return None;
         }
@@ -477,18 +483,6 @@ impl ExternalAgentRegistry {
             .with_session(records::latest)
             .into_iter()
             .find(|record| record.activity.agent_id == agent_id)
-    }
-
-    /// The highest agent number the task has recorded, so new agents are
-    /// numbered past the ones it already has.
-    async fn highest_recorded(&self, session_id: &str) -> Option<u64> {
-        let runtime = self.host.runtime.upgrade()?;
-        let session = runtime.loaded_session(session_id).await?;
-        session
-            .with_session(records::latest)
-            .iter()
-            .filter_map(|record| records::number(&record.activity.agent_id))
-            .max()
     }
 
     /// A task opened after Maple restarted: agents its records leave mid-turn
@@ -523,10 +517,29 @@ impl ExternalAgentRegistry {
         if stopped.is_empty() {
             return;
         }
+        let Some(runtime) = self.host.runtime.upgrade() else {
+            return;
+        };
         let context = session.extension_context();
         let mut resumable = Vec::new();
         let mut unresumable = Vec::new();
         for mut record in stopped {
+            if let Some(id) = record.activity.thread_id.as_deref()
+                && catalog::entry(&record.activity.provider)
+                    .is_some_and(|entry| entry.transport == Transport::Native)
+            {
+                let store = Arc::clone(&runtime.store);
+                let (parent, child) = (session_id.to_owned(), id.to_owned());
+                let exists = tokio::task::spawn_blocking(move || {
+                    store
+                        .store()
+                        .child_task_exists(store.account(), &parent, &child)
+                })
+                .await;
+                if matches!(exists, Ok(Ok(false))) {
+                    record.activity.thread_id = None;
+                }
+            }
             record.activity = records::after_restart(record.activity);
             let agent_id = record.activity.agent_id.clone();
             let provider = record.activity.provider.clone();
@@ -702,19 +715,37 @@ impl ExternalAgentRegistry {
             return Err("prompt must not be empty".to_string());
         }
         let cwd = Self::resolve_cwd(&call, params.cwd.as_deref())?;
-        // Numbers continue past the agents the task already has, which an
-        // earlier run of Maple may have started.
-        if let Some(highest) = self.highest_recorded(&call.session_id).await {
+        let recorded = match self.host.runtime.upgrade() {
+            Some(runtime) => runtime
+                .loaded_session(&call.session_id)
+                .await
+                .map(|session| session.with_session(records::latest))
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        // Preserve numbering even for records left before a session was confirmed.
+        if let Some(highest) = recorded
+            .iter()
+            .filter_map(|record| records::number(&record.activity.agent_id))
+            .max()
+        {
             self.next_agent
                 .fetch_max(highest.saturating_add(1), Ordering::Relaxed);
         }
+        let resumable = recorded
+            .into_iter()
+            .filter(|record| record.activity.thread_id.is_some())
+            .map(|record| record.activity.agent_id)
+            .collect();
         if entry.transport == Transport::Native {
-            return self.start_native(call, params, entry, prompt, cwd).await;
+            return self
+                .start_native(call, params, entry, prompt, cwd, &resumable)
+                .await;
         }
         let agent = {
             let mut sessions = self.sessions.lock().await;
             let session = sessions.entry(call.session_id.clone()).or_default();
-            if session.full() {
+            if session.full(&resumable) {
                 return Err(too_many_agents());
             }
             let agent_id = format!(
@@ -805,7 +836,7 @@ impl ExternalAgentRegistry {
     ) -> Result<AgentToolResult, String> {
         let entry = Self::require_provider(&params.provider)?;
         let activity = if entry.transport == Transport::Native {
-            self.native_of(&call.session_id, &params.provider, &params.agent_id)
+            self.native_of(call, &params.provider, &params.agent_id)
                 .await?
                 .activity()
         } else {
@@ -828,7 +859,7 @@ impl ExternalAgentRegistry {
     ) -> Result<AgentToolResult, String> {
         let entry = Self::require_provider(&params.provider)?;
         if entry.transport == Transport::Native {
-            self.native_of(&call.session_id, &params.provider, &params.agent_id)
+            self.native_of(call, &params.provider, &params.agent_id)
                 .await?;
         } else {
             self.agent_of(call, &params.provider, &params.agent_id)
@@ -926,28 +957,60 @@ impl ExternalAgentRegistry {
         end_agents([session], SESSION_SHUTDOWN_TIMEOUT).await;
     }
 
-    /// End a task's Maple subagents, whose sessions live in memory beside
-    /// the task's own, as when the task is unloaded. Its CLI agents keep
-    /// their processes until the task is deleted.
-    pub(crate) async fn end_subagents(&self, session_id: &str) {
+    /// Drain a task's Maple subagents on unload. Keep their sessions available
+    /// for a save retry if persistence fails.
+    pub(crate) async fn end_subagents(&self, session_id: &str) -> Result<(), String> {
         let native = self
             .sessions
             .lock()
             .await
-            .get_mut(session_id)
-            .map(|session| std::mem::take(&mut session.native))
+            .get(session_id)
+            .map(|session| session.native.clone())
             .unwrap_or_default();
-        let session = SessionAgents {
-            agents: HashMap::new(),
-            native,
-        };
-        end_agents([session], SESSION_SHUTDOWN_TIMEOUT).await;
+        end_agents(
+            [SessionAgents {
+                agents: HashMap::new(),
+                native: native.clone(),
+            }],
+            SESSION_SHUTDOWN_TIMEOUT,
+        )
+        .await;
+        flush_native(native.into_values()).await?;
+        if let Some(session) = self.sessions.lock().await.get_mut(session_id) {
+            session.native.clear();
+        }
+        Ok(())
     }
 
-    /// End every agent, within `graceful_timeout` all told.
+    pub(super) async fn flush_subagents(&self) -> Result<(), String> {
+        let native = self
+            .sessions
+            .lock()
+            .await
+            .values()
+            .flat_map(|session| session.native.values().cloned())
+            .collect::<Vec<_>>();
+        flush_native(native).await
+    }
+
+    /// End every agent, within `graceful_timeout` all told. Child sessions
+    /// stay until the runtime finishes saving or explicitly discards them.
     pub(crate) async fn shutdown_all(&self, graceful_timeout: Duration) {
-        let sessions = std::mem::take(&mut *self.sessions.lock().await);
-        end_agents(sessions.into_values(), graceful_timeout).await;
+        let drained = self
+            .sessions
+            .lock()
+            .await
+            .values_mut()
+            .map(|session| SessionAgents {
+                agents: std::mem::take(&mut session.agents),
+                native: session.native.clone(),
+            })
+            .collect::<Vec<_>>();
+        end_agents(drained, graceful_timeout).await;
+    }
+
+    pub(super) async fn clear_drained(&self) {
+        self.sessions.lock().await.clear();
     }
 }
 
@@ -988,6 +1051,18 @@ async fn end_agents(sessions: impl IntoIterator<Item = SessionAgents>, timeout: 
         ended.await;
         log::warn!("Delegated agents did not shut down in time; their owners were aborted");
     }
+}
+
+async fn flush_native(
+    agents: impl IntoIterator<Item = Arc<native::NativeAgent>>,
+) -> Result<(), String> {
+    let mut first_error = None;
+    for agent in agents {
+        if let Err(error) = agent.flush().await {
+            first_error.get_or_insert(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
 fn too_many_agents() -> String {
