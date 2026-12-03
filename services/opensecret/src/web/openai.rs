@@ -72,11 +72,23 @@ use uuid::Uuid;
 mod maple_tests;
 
 // Timeout constants for provider requests
-// Request timeout (generous for large non-streaming responses).
-const REQUEST_TIMEOUT_SECS: u64 = 120;
+// Response-start timeout for models, embeddings, and streaming chat completions.
+const PROVIDER_RESPONSE_START_TIMEOUT_SECS: u64 = 120;
+// Non-streaming chat completions do not return headers until generation is
+// complete, so long-reasoning responses need a larger response-start budget.
+const NON_STREAMING_CHAT_COMPLETION_RESPONSE_START_TIMEOUT_SECS: u64 = 300;
 // Providers may buffer a complete tool call before emitting its arguments.
 // This is an idle read limit for every provider/model, not a total generation deadline.
 const STREAM_CHUNK_TIMEOUT_SECS: u64 = 300;
+
+fn chat_completion_response_start_timeout(is_streaming: bool) -> Duration {
+    Duration::from_secs(if is_streaming {
+        PROVIDER_RESPONSE_START_TIMEOUT_SECS
+    } else {
+        NON_STREAMING_CHAT_COMPLETION_RESPONSE_START_TIMEOUT_SECS
+    })
+}
+
 const TTS_BILLING_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 const TTS_PROVIDER_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_TTS_INPUT_CHARS: usize = 100_000;
@@ -3023,6 +3035,7 @@ async fn get_chat_completion_response_with_options(
             &proxy_config,
             request_body_json,
             headers,
+            chat_completion_response_start_timeout(is_streaming),
             |upstream| terminal_guard.retain_known_upstream_failure(upstream),
         )
         .await;
@@ -3667,7 +3680,7 @@ async fn fetch_provider_models(
             ProviderRequest::new(
                 Method::GET,
                 "/v1/models",
-                Duration::from_secs(REQUEST_TIMEOUT_SECS),
+                Duration::from_secs(PROVIDER_RESPONSE_START_TIMEOUT_SECS),
             ),
         )
         .await
@@ -4108,7 +4121,7 @@ async fn proxy_embeddings(
             ProviderRequest::new(
                 Method::POST,
                 "/v1/embeddings",
-                Duration::from_secs(REQUEST_TIMEOUT_SECS),
+                Duration::from_secs(PROVIDER_RESPONSE_START_TIMEOUT_SECS),
             )
             .content_type("application/json")
             .body(request_body.into_bytes()),
@@ -4211,7 +4224,19 @@ async fn try_provider(
     body_json: String,
     headers: &HeaderMap,
 ) -> ProviderSendTrace {
-    try_provider_observing(client, proxy_config, body_json, headers, |_| {}).await
+    let is_streaming = serde_json::from_str::<Value>(&body_json)
+        .ok()
+        .and_then(|body| body.get("stream").and_then(Value::as_bool))
+        .unwrap_or(false);
+    try_provider_observing(
+        client,
+        proxy_config,
+        body_json,
+        headers,
+        chat_completion_response_start_timeout(is_streaming),
+        |_| {},
+    )
+    .await
 }
 
 async fn try_provider_observing(
@@ -4219,6 +4244,7 @@ async fn try_provider_observing(
     proxy_config: &ProxyConfig,
     body_json: String,
     headers: &HeaderMap,
+    response_start_timeout: Duration,
     observe_error_headers: impl FnOnce(&UpstreamProviderError),
 ) -> ProviderSendTrace {
     debug!("Making request to {}", proxy_config.provider_name);
@@ -4229,16 +4255,12 @@ async fn try_provider_observing(
     } = client
         .send_traced(
             proxy_config,
-            ProviderRequest::new(
-                Method::POST,
-                "/v1/chat/completions",
-                Duration::from_secs(REQUEST_TIMEOUT_SECS),
-            )
-            .source_headers(headers)
-            .content_type("application/json")
-            // `Bytes::from(String)` reuses the serialized request allocation;
-            // retry templates then clone that buffer by reference.
-            .body(body_json),
+            ProviderRequest::new(Method::POST, "/v1/chat/completions", response_start_timeout)
+                .source_headers(headers)
+                .content_type("application/json")
+                // `Bytes::from(String)` reuses the serialized request allocation;
+                // retry templates then clone that buffer by reference.
+                .body(body_json),
         )
         .await;
 
@@ -5472,6 +5494,7 @@ mod tests {
                         &proxy,
                         "{}".to_string(),
                         &HeaderMap::new(),
+                        chat_completion_response_start_timeout(false),
                         |upstream| {
                             guard.retain_known_upstream_failure(upstream);
                             known_tx.send(()).unwrap();
