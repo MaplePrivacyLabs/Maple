@@ -33,6 +33,12 @@ def cache_store(label: str) -> str:
     return "blacksmith" if label.startswith("blacksmith-") else "github"
 
 
+SIGNING_TEST_RUN = (
+    "nix shell --no-update-lock-file --impure --file scripts/ci/signing-test-tools.nix"
+    " -c env CI=true PYTHONDONTWRITEBYTECODE=1 python3 -B -I -m unittest discover"
+    " -s scripts/ci -p test_opensecret_legacy_signing.py"
+)
+
 # The override variables are unset; set one to fail over during an outage.
 LINUX = Runner("blacksmith-8vcpu-ubuntu-2404", "CI_LINUX_RUNNER")
 LINUX_HEAVY = Runner("blacksmith-32vcpu-ubuntu-2404", "CI_LINUX_HEAVY_RUNNER")
@@ -88,7 +94,7 @@ NOT_YET_TRACKED = frozenset({"sdk/rust/build.rs", "proxy/build.rs"})
 # What Research builds from the in-tree TypeScript SDK.
 SDK_TS_BUILD = ("sdk/src/**", "!sdk/src/lib/test/**", "sdk/package.json", "sdk/bun.lock",
                 "sdk/bunfig.toml", "sdk/tsconfig*.json", "sdk/vite.config.ts", "sdk/.npmrc")
-SDK_TS = ("sdk/src/**", "sdk/package.json", "sdk/bun.lock", "sdk/bunfig.toml",
+SDK_TS = ("sdk/src/**", "sdk/test/fixtures/**", "sdk/package.json", "sdk/bun.lock", "sdk/bunfig.toml",
           "sdk/tsconfig*.json", "sdk/vite.config.ts", "sdk/.npmrc", "sdk/flake.*")
 
 AGENT = ("apps/maple-agent/**",)
@@ -307,22 +313,37 @@ LANES: Tuple[Lane, ...] = (
          run=WINDOWS_PACKAGE,
          env=(("MAPLE_WINDOWS_ARCH", "aarch64"), ("RUSTFLAGS", "-D warnings -C target-feature=+crt-static")) + FAST_RELEASE,
          timeout=120, gate=False),
-    # Every root flake check: actionlint, workflow policy and contracts, CI script
-    # tests, the release gates, and release metadata (read from the version files).
+    # Root flake checks cover workflows, CI contracts, release gates and metadata.
+    # Legacy signing also runs with explicit cached tools; missing tools fail CI.
     Lane("repo", (
         ".github/**", "scripts/ci/**", ".githooks/**", "flake.nix", "flake.lock", "justfile", "setup-hooks.sh",
         ".agents/skills/release-maple/scripts/**",
         "scripts/update-version.py", "proxy/Cargo.toml", "proxy/justfile",
         RESEARCH + "package.json", TAURI + "Cargo.toml", TAURI + "tauri.conf.json",
-    ), runner=GITHUB, run="nix flake check --no-update-lock-file --print-build-logs", timeout=15, hook="repo"),
+        "services/opensecret/scripts/ci_sign_pcr.sh", "services/opensecret/justfile",
+        "services/opensecret/scripts/pcr_compatibility.py", "services/opensecret/pcr_sign.js",
+    ), runner=GITHUB,
+         run="nix flake check --no-update-lock-file --print-build-logs && " + SIGNING_TEST_RUN,
+         timeout=15, hook="repo"),
 
     # The SDKs, proxy and container. build-sdk-publish.sh is the publishers' own builder.
-    Lane("sdk-ts", SDK_TS + ("sdk/.prettierrc.json", "sdk/eslint.config.js", "sdk/justfile", "sdk/.env.example",
-                             "sdk/LICENSE.md", "scripts/ci/build-sdk-publish.sh",
-                             "scripts/ci/check-sdk-package-consumers.py"),
+    # The SDK's tests compare its embedded release-approval trust inputs with the
+    # reviewed copies under opensecret-release/, so a change to either selects it.
+    Lane("sdk-ts", SDK_TS + ("sdk/.prettierrc.json", "sdk/.prettierignore", "sdk/eslint.config.js", "sdk/justfile",
+                             "sdk/.env.example", "sdk/LICENSE.md", "sdk/THIRD_PARTY_NOTICES.md",
+                             "scripts/ci/build-sdk-publish.sh",
+                             "scripts/ci/check-sdk-package-consumers.py",
+                             "scripts/ci/check-sdk-packed-release-evidence.py",
+                             "scripts/ci/opensecret-release/dev-signing-key.pem",
+                             "scripts/ci/opensecret-release/prod-signing-key.pem",
+                             "scripts/ci/opensecret-release/trusted_root.json"),
          runner=GITHUB, run='./scripts/ci/build-sdk-publish.sh npm "$(mktemp -d)"', hook="sdk_ts"),
+    # The SDK tests compare their embedded trust inputs with these reviewed copies.
     Lane("sdk-rust", ("sdk/rust/**", "sdk/rust-toolchain.toml", "sdk/flake.*", "scripts/ci/build-sdk-publish.sh",
-                      "scripts/ci/sdk_crates_upload.py"),
+                      "scripts/ci/sdk_crates_upload.py",
+                      "scripts/ci/opensecret-release/dev-signing-key.pem",
+                      "scripts/ci/opensecret-release/prod-signing-key.pem",
+                      "scripts/ci/opensecret-release/trusted_root.json"),
          runner=GITHUB, flake=".#pages", run=SDK_CRATE, hook="sdk_rust"),  # .#pages: a Python with tomllib
     Lane("proxy", ("proxy/**", "!proxy/Dockerfile"), also=RUST_SDK, runner=GITHUB, flake="./proxy",
          workdir="proxy", run='just check && RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features'

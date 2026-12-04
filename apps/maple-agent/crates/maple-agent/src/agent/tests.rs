@@ -4440,3 +4440,18 @@ async fn an_older_builds_saved_model_is_adopted_as_the_pick_once() {
         Some("kimi-k3")
     );
 }
+
+#[tokio::test]
+async fn earlier_built_in_defaults_are_not_adopted_as_explicit_picks() {
+    for legacy_default in ["glm-5-3", "deepseek-v4-1-flash", DEFAULT_AGENT_MODEL] {
+        let harness = Harness::new().await;
+        let mut config = harness.handle.load_config().await.unwrap();
+        config.default_model = legacy_default.into();
+        harness.handle.save_config(config).await.unwrap();
+        assert_eq!(
+            harness.handle.model_choice().await.unwrap(),
+            None,
+            "{legacy_default} is a built-in default, not an explicit pick"
+        );
+    }
+}

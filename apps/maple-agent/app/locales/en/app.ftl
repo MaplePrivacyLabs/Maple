@@ -178,7 +178,7 @@ settings-agent-instructions = Agent instructions
 settings-settings-save = Save
 settings-settings-clear = Clear
 settings-settings-integrations = Integrations
-settings-settings-manage-integrations-here-enable-coding-agents-to-make-them-availa = Manage integrations here. Enable coding agents to make them available in the composer, then select them for each task.
+settings-settings-manage-integrations-here-enable-coding-agents-to-make-them-availa = Manage integrations here. Enabled coding agents are selected by default for new tasks. You can change their selection in each task's composer.
 settings-settings-detecting-integrations = Detecting integrations…
 settings-settings-no-supported-integrations-detected-on-this-device = No supported integrations detected on this device.
 settings-settings-enabled = Enabled
@@ -1675,6 +1675,37 @@ chat-trust-denied = Project kept untrusted
 chat-trust-description = Trusting a project lets Maple use project-provided guidance, including agent skills. These instructions can influence how agents work and use tools. You can change this choice later from the project's menu.
 chat-remove-description = The project leaves the sidebar and its tasks move to Archived, where you can restore them. No files are deleted.
 chat-delete-description = The task and its transcript are deleted for good. Files the agent wrote in the project stay where they are.
+chat-select-task = Select task
+# $count is the number of selected tasks.
+chat-selected-task-count =
+    { $count } { $count ->
+        [one] task selected
+       *[other] tasks selected
+    }
+chat-clear-task-selection = Clear task selection
+chat-task-selected = Selected for bulk action
+chat-delete-selected-tasks-title = Delete selected tasks?
+# $count is the number of tasks that this confirmation will delete.
+chat-delete-selected-tasks-description =
+    { $count ->
+        [one] This will permanently delete 1 task. This cannot be undone.
+       *[other] This will permanently delete { $count } tasks. This cannot be undone.
+    }
+# $count is the number of tasks that the button will delete.
+chat-delete-selected-tasks =
+    { $count ->
+        [one] Delete 1 task
+       *[other] Delete { $count } tasks
+    }
+chat-bulk-delete-in-progress = A bulk deletion is already in progress.
+# $count is the number of tasks deleted successfully.
+chat-bulk-delete-complete =
+    { $count ->
+        [one] Deleted 1 task.
+       *[other] Deleted { $count } tasks.
+    }
+# $deleted is the number deleted, $total is the selected count, $failed is the number refused or otherwise not deleted, and $error is the first failure detail.
+chat-bulk-delete-incomplete = Deleted { $deleted } of { $total } tasks; { $failed } could not be deleted. { $error }
 chat-settle = Settle
 chat-archive = Archive
 chat-unpin-task = Unpin task
@@ -2325,6 +2356,8 @@ chat-staging-open-failed = Could not open the attachment: { $error }
 chat-subscribe-history-failed = Could not subscribe to task history: { $error }
 # $error is an untranslated diagnostic.
 chat-mode-change-error = Could not change the mode: { $error }
+# $error is an untranslated diagnostic when reading the new task's integrations before sending fails.
+chat-new-task-integrations-read-failed = Could not read the new task's integrations before sending: { $error }
 # $name is an integration name; $error is an untranslated diagnostic.
 chat-integration-change-error = Could not change { $name }: { $error }
 # $error is an untranslated diagnostic.

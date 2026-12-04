@@ -178,7 +178,7 @@ settings-agent-instructions = Instrucciones del agente
 settings-settings-save = Guardar
 settings-settings-clear = Borrar
 settings-settings-integrations = Integraciones
-settings-settings-manage-integrations-here-enable-coding-agents-to-make-them-availa = Administra las integraciones aquí. Activa los agentes de programación para que estén disponibles en el cuadro de mensaje y selecciónalos para cada tarea.
+settings-settings-manage-integrations-here-enable-coding-agents-to-make-them-availa = Administra las integraciones aquí. Los agentes de programación activados están seleccionados de forma predeterminada para las tareas nuevas. Puedes cambiar su selección en el cuadro de mensaje de cada tarea.
 settings-settings-detecting-integrations = Detectando integraciones…
 settings-settings-no-supported-integrations-detected-on-this-device = No se detectaron integraciones compatibles en este dispositivo.
 settings-settings-enabled = Activado
@@ -1555,6 +1555,32 @@ chat-trust-denied = Se mantuvo el proyecto como no confiable
 chat-trust-description = Confiar en un proyecto permite que Maple use las instrucciones que incluye, como las habilidades de los agentes. Estas instrucciones pueden influir en cómo trabajan los agentes y usan las herramientas. Puedes cambiar esta opción después desde el menú del proyecto.
 chat-remove-description = El proyecto se quita de la barra lateral y sus tareas se mueven a Archivadas, donde puedes restaurarlas. No se elimina ningún archivo.
 chat-delete-description = La tarea y su transcripción se eliminan permanentemente. Los archivos que el agente creó en el proyecto permanecen donde están.
+chat-select-task = Seleccionar tarea
+chat-selected-task-count =
+    { $count } { $count ->
+        [one] tarea seleccionada
+       *[other] tareas seleccionadas
+    }
+chat-clear-task-selection = Borrar selección de tareas
+chat-task-selected = Seleccionada para una acción múltiple
+chat-delete-selected-tasks-title = ¿Eliminar las tareas seleccionadas?
+chat-delete-selected-tasks-description =
+    { $count ->
+        [one] Se eliminará permanentemente 1 tarea. Esta acción no se puede deshacer.
+       *[other] Se eliminarán permanentemente { $count } tareas. Esta acción no se puede deshacer.
+    }
+chat-delete-selected-tasks =
+    { $count ->
+        [one] Eliminar 1 tarea
+       *[other] Eliminar { $count } tareas
+    }
+chat-bulk-delete-in-progress = Ya hay una eliminación múltiple en curso.
+chat-bulk-delete-complete =
+    { $count ->
+        [one] 1 tarea eliminada.
+       *[other] { $count } tareas eliminadas.
+    }
+chat-bulk-delete-incomplete = { $deleted } de { $total } tareas eliminadas; { $failed } con errores. { $error }
 chat-settle = Finalizar
 chat-archive = Archivar
 chat-unpin-task = Desfijar tarea
@@ -2150,6 +2176,8 @@ chat-staging-prepare-failed = No se pudo preparar la carpeta temporal de archivo
 chat-staging-open-failed = No se pudo abrir el archivo adjunto: { $error }
 chat-subscribe-history-failed = No fue posible suscribirse al historial de la tarea: { $error }
 chat-mode-change-error = No se pudo cambiar el modo: { $error }
+# $error is an untranslated diagnostic when reading the new task's integrations before sending fails.
+chat-new-task-integrations-read-failed = No se pudieron leer las integraciones de la nueva tarea antes de enviar: { $error }
 chat-integration-change-error = No se pudo cambiar { $name }: { $error }
 chat-project-integrations-load-failed = No se pudieron cargar las integraciones del proyecto: { $error }
 chat-output-full-budget = La salida completa supera el límite actual de visualización de 32 MiB.

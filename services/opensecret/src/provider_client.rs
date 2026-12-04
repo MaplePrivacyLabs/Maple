@@ -910,6 +910,23 @@ impl ProviderClient {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_test_maple(
+        mut self,
+        instance: MapleInstanceId,
+        base_url: String,
+    ) -> Result<Self, ProviderClientError> {
+        self.maple.insert(
+            instance,
+            TinfoilTransport::Plain {
+                client: test_http_client()?,
+                base_url,
+                api_key: "test-maple-key".to_string(),
+            },
+        );
+        Ok(self)
+    }
+
     pub(crate) fn maple_readiness(&self) -> MapleReadiness {
         MapleReadiness {
             transports: self.maple.clone(),
@@ -1580,8 +1597,8 @@ mod tests {
             ]
         );
         // i03's target carries its own release, which is on no other guest's.
-        let i03 = "MaplePrivacyLabs/inference-kimi-k3-1-pro";
-        let i03_digest = "04f20127da49f217f38ab77811fbc28569d3d3449a3e9d3df60a6d013619df48";
+        let i03 = "MaplePrivacyLabs/inference-ergo";
+        let i03_digest = "8bd7f560a241347cb29753994b7ba54e01e14e5c01c1bb9b54d169bc96171d38";
         assert!(policies[2].contains(i03) && policies[2].contains(i03_digest));
         for other in &policies[..2] {
             assert!(!other.contains(i03) && !other.contains(i03_digest));

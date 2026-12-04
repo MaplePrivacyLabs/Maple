@@ -34,12 +34,23 @@ jobs:
           # GHSA-fc5q-39xc-vjpf: picomatch ReDoS with no fixed release, reached only
           # through build and lint tooling. Drop the flag here and in
           # build-sdk-publish.sh once a fixed picomatch is published.
+          # GHSA-ghv9-86vm-4v8m and GHSA-m6qr-m48x-3xhh: cross-spawn command
+          # and argument injection on Windows, reached only through build and lint tooling.
+          # Fixed releases are inside the seven-day minimum release age. Once
+          # 7.1.2 clears the gate on December 6, 2026 at 03:57 UTC, bump
+          # cross-spawn and drop both exceptions here and in build-sdk-publish.sh.
           # shellcheck disable=SC2016 # The child shell expands its own variables.
           nix develop --no-update-lock-file .#ci -c bash -uo pipefail -c '
             status=0
             for project in sdk apps/maple-research/frontend apps/maple-auth services/updates services/agent-updates; do
               echo "::group::$project"
-              (cd "$project" && bun --no-env-file audit --audit-level=high --ignore=GHSA-fc5q-39xc-vjpf) || status=1
+              audit_ignores=(--ignore=GHSA-fc5q-39xc-vjpf)
+              case "$project" in
+                sdk|apps/maple-research/frontend|apps/maple-auth)
+                  audit_ignores+=(--ignore=GHSA-ghv9-86vm-4v8m --ignore=GHSA-m6qr-m48x-3xhh)
+                  ;;
+              esac
+              (cd "$project" && bun --no-env-file audit --audit-level=high "${audit_ignores[@]}") || status=1
               echo "::endgroup::"
             done
             exit "$status"'

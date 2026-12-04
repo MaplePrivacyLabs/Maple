@@ -269,6 +269,12 @@ raw probabilities). Rejections carry the backend's status (422 for schema
 problems, 413 for size limits, chat's statuses for quota and capacity) and
 its `x-opensecret-error-code`.
 
+### Release evidence
+
+Release evidence is report-only. The TypeScript SDK ships separate Development and
+Production approval keys and each environment’s published bundle. Lookup and
+verified caches include the local environment; neither key falls back to the other.
+
 ### Development
 
 Use the pinned Nix shell and Bun version. `bun.lock` is the supported dependency

@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-pub const ENDPOINT: &str = "https://maple-feedback.mutiny-waitlist.workers.dev/v1/feedback";
+pub const ENDPOINT: &str = "https://feedback.maple.ai/v1/feedback";
 pub const MAX_MESSAGE: usize = 5000;
 
 #[derive(Clone, Serialize, PartialEq, Debug)]

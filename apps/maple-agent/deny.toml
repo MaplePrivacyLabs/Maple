@@ -45,6 +45,13 @@ ignore = [
     { id = "RUSTSEC-2026-0580", reason = "heapless 0.7.17 via postcard: pool and the treiber stack are unused" },
     { id = "RUSTSEC-2026-0581", reason = "heapless 0.7.17 via postcard: Deque is unused" },
     { id = "RUSTSEC-2026-0582", reason = "heapless 0.7.17 via postcard: IndexMap is unused outside postcard's own tests" },
+    # curve25519-dalek 4.1.3, which has no patched 4.x release (the fix is
+    # 5.1.0, which the 5.x copy is on). Its dependents are ed25519-dalek 2,
+    # x25519-dalek 2 and pake-cpace. The bug is only in the AVX-512 backend,
+    # which 4.x selects only on a nightly compiler; Agent builds on stable and
+    # sets no curve25519_dalek_backend cfg or AVX-512 target features. Remove
+    # when those dependents move to curve25519-dalek 5.
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3: the AVX-512 backend needs nightly; Agent builds on stable" },
 ]
 
 [bans]

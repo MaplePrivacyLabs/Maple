@@ -30,7 +30,11 @@ import subprocess
 import sys
 
 root, stage = map(Path, sys.argv[1:])
-tracked = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z", "sdk"])
+# The SDK's tests compare its embedded trust inputs with these reviewed copies.
+trust_anchors = ["scripts/ci/opensecret-release/dev-signing-key.pem",
+                 "scripts/ci/opensecret-release/prod-signing-key.pem",
+                 "scripts/ci/opensecret-release/trusted_root.json"]
+tracked = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z", "sdk", *trust_anchors])
 for raw in tracked.split(b"\0"):
     if not raw:
         continue
@@ -75,7 +79,13 @@ nix develop --no-update-lock-file "${package_flake}" -c bash -euo pipefail -c '
       # GHSA-fc5q-39xc-vjpf: picomatch ReDoS with no fixed release, reached only
       # through build and lint tooling. Drop the flag here and in nightly.yml
       # once a fixed picomatch is published.
-      bun --no-env-file audit --audit-level=high --ignore=GHSA-fc5q-39xc-vjpf
+      # GHSA-ghv9-86vm-4v8m and GHSA-m6qr-m48x-3xhh: cross-spawn command
+      # and argument injection on Windows, reached only through lint tooling.
+      # Fixed releases are inside the seven-day minimum release age. Once
+      # 7.1.2 clears the gate on December 6, 2026 at 03:57 UTC, bump
+      # cross-spawn and drop both exceptions here and in nightly.yml.
+      bun --no-env-file audit --audit-level=high \
+        --ignore=GHSA-fc5q-39xc-vjpf --ignore=GHSA-ghv9-86vm-4v8m --ignore=GHSA-m6qr-m48x-3xhh
       bun --no-env-file run format:check
       bun --no-env-file run build
       VITE_OPEN_SECRET_API_URL=http://127.0.0.1:3000 \
@@ -90,6 +100,8 @@ nix develop --no-update-lock-file "${package_flake}" -c bash -euo pipefail -c '
           --timeout 30000
       bun --no-env-file pm pack --ignore-scripts --filename "${build_dir}/package.tgz"
       python3 -I "${repo_root}/scripts/ci/check-sdk-package-consumers.py" \
+        "${build_dir}/sdk" "${build_dir}/package.tgz"
+      python3 -I "${repo_root}/scripts/ci/check-sdk-packed-release-evidence.py" \
         "${build_dir}/sdk" "${build_dir}/package.tgz"
       cp "${build_dir}/package.tgz" "${output_dir}/package.tgz"
       ;;

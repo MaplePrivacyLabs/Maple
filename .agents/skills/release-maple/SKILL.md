@@ -5,6 +5,11 @@ description: Prepare, publish, monitor, and verify a Maple release from current 
 
 # Release Maple
 
+For Maple Work (`apps/maple-agent`), use
+[Agent updates](../../../apps/maple-agent/docs/updates.md) instead of this
+Chat/GitHub Release procedure. Work releases are workflow dispatches that
+publish signed update feeds, with a required `updates-production` approval.
+
 Treat every release step as a production action. Do not use this workflow for
 routine validation. Before a write, state the exact repository, version, tag,
 commit, external effect, and authority provided by the user.

@@ -30,7 +30,59 @@ signs the four manifests and uploads the packages, the per-version manifests and
 the four feed pointers to R2 (`services/agent-updates/publish.py`). The
 `updates-production` environment holds the bucket and signing credentials. The
 publish job refuses a version that is already live: release paths are cached as
-immutable, so bump the version and release again instead.
+immutable, so bump the version and release again instead. This workflow publishes
+the update feeds; it does not create a Git tag or GitHub Release.
+
+3. Monitor the run and approve its publication. The dispatch prints the run URL.
+   After the platform builds succeed, `Publish Maple Work update` can sit in
+   `waiting` for a required reviewer on `updates-production`; this is the
+   approval gate, not a hung build. Agents should avoid `gh run watch`'s default
+   three-second redraw over a long build. Use a longer interval. The watch stays
+   active at the approval gate, so inspect the pending deployment from another
+   shell once the publish job shows `waiting`:
+
+   ```sh
+   run_id=123456789
+   # Shell 1: low-noise monitoring. It will not exit at the approval gate.
+   gh run watch "$run_id" --repo MaplePrivacyLabs/Maple --interval 30 --exit-status --compact
+
+   # Shell 2: inspect the run and its pending deployment.
+   gh run view "$run_id" --repo MaplePrivacyLabs/Maple \
+     --json headSha,status,jobs
+   gh api "repos/MaplePrivacyLabs/Maple/actions/runs/$run_id/pending_deployments" \
+     --jq '.[] | {environment: .environment.name, can_approve: .current_user_can_approve}'
+   ```
+
+   Approve only after confirming the run's `headSha`, version and release notes
+   are the release the owner authorized:
+
+   ```sh
+   environment_id="$(gh api "repos/MaplePrivacyLabs/Maple/actions/runs/$run_id/pending_deployments" \
+     --jq '.[0].environment.id')"
+   gh api --method POST \
+     "repos/MaplePrivacyLabs/Maple/actions/runs/$run_id/pending_deployments" \
+     -F "environment_ids[]=$environment_id" \
+     -f state=approved \
+     -f comment='Authorized Maple Work X.Y.Z release from COMMIT'
+   ```
+
+   The publish job then signs and uploads the packages, manifests and feed
+   pointers. Wait for the whole run to finish successfully.
+
+4. Verify all four feeds report the new version, the run's build number and the
+   exact source commit, then check the download redirects and artifacts:
+
+   ```sh
+   for url in \
+     https://updates.maple.ai/agent/stable/latest.json \
+     https://updates.maple.ai/agent/stable/linux/latest.json \
+     https://updates.maple.ai/agent/stable/windows/latest.json \
+     https://updates.maple.ai/agent/stable/windows-arm64/latest.json
+   do
+     curl -fsSL "$url" | jq -r '.manifest | fromjson |
+       [.version, .build, .source_sha] | @tsv'
+   done
+   ```
 
 To fix a bad release, publish a higher version. Clients never install an older
 version, so moving a pointer back does not roll anyone back.

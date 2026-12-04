@@ -1,7 +1,7 @@
 use crate::inference::auto_model::{
     auto_model_candidates, select_auto_model, AutoModelDecision, AutoModelError, AutoModelReason,
     AutoModelRequirements, AutoModelSelectionInput, ExcludedAutoCandidate, ModelAvailability,
-    PromptTokenEstimate, AUTO_MODEL_POLICY_VERSION,
+    PromptTokenEstimate, AUTO_MODEL_POLICY_VERSION, PAID_QUICK_THINKING_OFF_MODEL_ID,
 };
 use crate::inference::health::{ProbeClaimResult, ProbeLease, ShadowObservationMode};
 use crate::inference::{
@@ -72,11 +72,23 @@ use uuid::Uuid;
 mod maple_tests;
 
 // Timeout constants for provider requests
-// Request timeout (generous for large non-streaming responses).
-const REQUEST_TIMEOUT_SECS: u64 = 120;
+// Response-start timeout for models, embeddings, and streaming chat completions.
+const PROVIDER_RESPONSE_START_TIMEOUT_SECS: u64 = 120;
+// Non-streaming chat completions do not return headers until generation is
+// complete, so long-reasoning responses need a larger response-start budget.
+const NON_STREAMING_CHAT_COMPLETION_RESPONSE_START_TIMEOUT_SECS: u64 = 300;
 // Providers may buffer a complete tool call before emitting its arguments.
 // This is an idle read limit for every provider/model, not a total generation deadline.
 const STREAM_CHUNK_TIMEOUT_SECS: u64 = 300;
+
+fn chat_completion_response_start_timeout(is_streaming: bool) -> Duration {
+    Duration::from_secs(if is_streaming {
+        PROVIDER_RESPONSE_START_TIMEOUT_SECS
+    } else {
+        NON_STREAMING_CHAT_COMPLETION_RESPONSE_START_TIMEOUT_SECS
+    })
+}
+
 const TTS_BILLING_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 const TTS_PROVIDER_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_TTS_INPUT_CHARS: usize = 100_000;
@@ -1776,7 +1788,14 @@ pub(crate) fn resolve_inference_model<'a>(
     }
     let mode = ModelSelectionMode::from_requested_model(request.requested_model_id);
     let requirements = requirements();
-    let candidates = auto_model_candidates(mode, request.model_plan).unwrap_or_default();
+    let mut candidates = auto_model_candidates(mode, request.model_plan).unwrap_or_default();
+    if mode == ModelSelectionMode::AutoQuick
+        && request.model_plan == ModelPlan::Paid
+        && requirements.thinking_off
+        && !candidates.contains(&PAID_QUICK_THINKING_OFF_MODEL_ID)
+    {
+        candidates.push(PAID_QUICK_THINKING_OFF_MODEL_ID);
+    }
     let availability = provider_router.model_availability(proxy_router, &candidates);
     let sticky = provider_router.sticky_route(
         request.account_uuid,
@@ -1900,6 +1919,8 @@ struct ChatAutoRequirements<'a> {
     tools: Option<&'a Value>,
     /// The caller's own output limit, reserved alongside the prompt.
     max_tokens: usize,
+    /// True when the caller explicitly requested `reasoning_effort: "none"`.
+    thinking_off: bool,
 }
 
 impl<'a> ChatAutoRequirements<'a> {
@@ -1910,10 +1931,16 @@ impl<'a> ChatAutoRequirements<'a> {
                 .and_then(|tokens| usize::try_from(tokens).ok())
                 .unwrap_or(0)
         };
+        let thinking_off = body
+            .get("reasoning_effort")
+            .and_then(Value::as_str)
+            .and_then(crate::model_config::ReasoningEffort::parse)
+            == Some(crate::model_config::ReasoningEffort::None);
         Self {
             messages: body.get("messages").and_then(Value::as_array),
             tools: body.get("tools"),
             max_tokens: caller_limit("max_tokens").max(caller_limit("max_completion_tokens")),
+            thinking_off,
         }
     }
 
@@ -1923,6 +1950,7 @@ impl<'a> ChatAutoRequirements<'a> {
             kimi_tool_history_compatible: self
                 .messages
                 .is_none_or(|messages| tool_call_ids_are_kimi_compatible(messages)),
+            thinking_off: self.thinking_off,
             prompt_tokens: PromptTokenEstimate::Bounded {
                 upper_bound: chat_prompt_text_bytes(self.messages, self.tools)
                     .saturating_add(self.max_tokens),
@@ -2575,6 +2603,11 @@ fn remember_started_route(
     pinned: &PinnedCompletionRequest,
     route: &SelectedProviderRoute,
 ) {
+    // A thinking-off compatibility redirect must not overwrite the account's
+    // sticky `auto:quick` choice for normal Quick requests.
+    if pinned.intent.auto_model_reason() == Some(AutoModelReason::ThinkingOffCompatibility) {
+        return;
+    }
     provider_router.remember_route(&pinned.intent, route);
 }
 
@@ -3023,6 +3056,7 @@ async fn get_chat_completion_response_with_options(
             &proxy_config,
             request_body_json,
             headers,
+            chat_completion_response_start_timeout(is_streaming),
             |upstream| terminal_guard.retain_known_upstream_failure(upstream),
         )
         .await;
@@ -3667,7 +3701,7 @@ async fn fetch_provider_models(
             ProviderRequest::new(
                 Method::GET,
                 "/v1/models",
-                Duration::from_secs(REQUEST_TIMEOUT_SECS),
+                Duration::from_secs(PROVIDER_RESPONSE_START_TIMEOUT_SECS),
             ),
         )
         .await
@@ -4108,7 +4142,7 @@ async fn proxy_embeddings(
             ProviderRequest::new(
                 Method::POST,
                 "/v1/embeddings",
-                Duration::from_secs(REQUEST_TIMEOUT_SECS),
+                Duration::from_secs(PROVIDER_RESPONSE_START_TIMEOUT_SECS),
             )
             .content_type("application/json")
             .body(request_body.into_bytes()),
@@ -4211,7 +4245,19 @@ async fn try_provider(
     body_json: String,
     headers: &HeaderMap,
 ) -> ProviderSendTrace {
-    try_provider_observing(client, proxy_config, body_json, headers, |_| {}).await
+    let is_streaming = serde_json::from_str::<Value>(&body_json)
+        .ok()
+        .and_then(|body| body.get("stream").and_then(Value::as_bool))
+        .unwrap_or(false);
+    try_provider_observing(
+        client,
+        proxy_config,
+        body_json,
+        headers,
+        chat_completion_response_start_timeout(is_streaming),
+        |_| {},
+    )
+    .await
 }
 
 async fn try_provider_observing(
@@ -4219,6 +4265,7 @@ async fn try_provider_observing(
     proxy_config: &ProxyConfig,
     body_json: String,
     headers: &HeaderMap,
+    response_start_timeout: Duration,
     observe_error_headers: impl FnOnce(&UpstreamProviderError),
 ) -> ProviderSendTrace {
     debug!("Making request to {}", proxy_config.provider_name);
@@ -4229,16 +4276,12 @@ async fn try_provider_observing(
     } = client
         .send_traced(
             proxy_config,
-            ProviderRequest::new(
-                Method::POST,
-                "/v1/chat/completions",
-                Duration::from_secs(REQUEST_TIMEOUT_SECS),
-            )
-            .source_headers(headers)
-            .content_type("application/json")
-            // `Bytes::from(String)` reuses the serialized request allocation;
-            // retry templates then clone that buffer by reference.
-            .body(body_json),
+            ProviderRequest::new(Method::POST, "/v1/chat/completions", response_start_timeout)
+                .source_headers(headers)
+                .content_type("application/json")
+                // `Bytes::from(String)` reuses the serialized request allocation;
+                // retry templates then clone that buffer by reference.
+                .body(body_json),
         )
         .await;
 
@@ -4587,6 +4630,8 @@ mod tests {
             None,
             "http://tinfoil.example.com".to_string(),
         )
+        .with_maple_api_key(Some("test-key".to_string()))
+        .with_maple_readiness(crate::provider_client::MapleReadiness::for_test(true))
     }
 
     fn pinned_glm_5_3_completion(
@@ -5472,6 +5517,7 @@ mod tests {
                         &proxy,
                         "{}".to_string(),
                         &HeaderMap::new(),
+                        chat_completion_response_start_timeout(false),
                         |upstream| {
                             guard.retain_known_upstream_failure(upstream);
                             known_tx.send(()).unwrap();
@@ -6906,7 +6952,12 @@ mod tests {
             Err(ApiError::ModelNotAvailableOnPlan)
         ));
         assert!(ensure_completion_model_access("kimi-k3-1-pro", ModelPlan::Paid).is_ok());
-        assert!(ensure_completion_model_access("deepseek-v4-1-flash", ModelPlan::Free).is_ok());
+        assert!(ensure_completion_model_access("ergo", ModelPlan::Free).is_ok());
+        assert!(ensure_completion_model_access("ergo", ModelPlan::Paid).is_ok());
+        assert!(matches!(
+            ensure_completion_model_access("deepseek-v4-1-flash", ModelPlan::Free),
+            Err(ApiError::ModelNotAvailableOnPlan)
+        ));
         assert!(ensure_completion_model_access("deepseek-v4-1-flash", ModelPlan::Paid).is_ok());
         for retired_free in ["gpt-oss-120b", "gpt-oss-safeguard-120b", "llama3-3-70b"] {
             assert!(matches!(
@@ -7972,6 +8023,7 @@ mod tests {
         AutoModelRequirements {
             vision: false,
             kimi_tool_history_compatible: true,
+            thinking_off: false,
             prompt_tokens: PromptTokenEstimate::Known(16),
         }
     }
@@ -8031,12 +8083,12 @@ mod tests {
                         .lock()
                         .expect("model log lock")
                         .push(model.clone());
-                    if model == "deepseek-v4-1-flash" {
+                    if model == "ergo" {
                         return axum::http::Response::builder()
                             .status(StatusCode::SERVICE_UNAVAILABLE)
                             .header(header::RETRY_AFTER, "40")
                             .body(axum::body::Body::empty())
-                            .expect("mock DeepSeek 503");
+                            .expect("mock Ergo 503");
                     }
                     axum::http::Response::builder()
                         .status(StatusCode::OK)
@@ -8051,25 +8103,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auto_quick_uses_continuum_flash_after_deepseek_fails_without_replaying() {
+    async fn auto_quick_uses_continuum_flash_after_ergo_fails_without_replaying() {
         use crate::inference::auto_model::{AutoCandidateRejection, AutoModelReason};
         use crate::inference::sticky_routes::StickyRoute;
         use crate::model_config::{
-            AUTO_POWERFUL_MODEL_ID, AUTO_QUICK_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID,
-            GLM_5_3_FLASH_MODEL_ID, QUICK_MODEL_ID,
+            AUTO_POWERFUL_MODEL_ID, AUTO_QUICK_MODEL_ID, ERGO_MODEL_ID, GLM_5_3_FLASH_MODEL_ID,
+            QUICK_MODEL_ID,
         };
+        use crate::provider_registry::MapleInstanceId;
 
-        let tinfoil_sends = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let maple_sends = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let continuum_sends = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let (tinfoil_url, tinfoil_server) =
-            start_mock_provider(model_dispatching_quick_mock(Arc::clone(&tinfoil_sends))).await;
+        let (maple_url, maple_server) =
+            start_mock_provider(model_dispatching_quick_mock(Arc::clone(&maple_sends))).await;
         let (continuum_url, continuum_server) =
             start_mock_provider(model_dispatching_quick_mock(Arc::clone(&continuum_sends))).await;
-        let provider_client =
-            ProviderClient::for_test(tinfoil_url.clone()).expect("test provider client");
-        let proxy_router = ProxyRouter::new(continuum_url, None, tinfoil_url);
+        let provider_client = ProviderClient::for_test("http://tinfoil.example.com".to_string())
+            .expect("test provider client")
+            .with_test_maple(MapleInstanceId::I03, maple_url)
+            .expect("test maple client");
+        let proxy_router = ProxyRouter::new(
+            continuum_url,
+            None,
+            "http://tinfoil.example.com".to_string(),
+        )
+        .with_maple_api_key(Some("test-key".to_string()))
+        .with_maple_readiness(provider_client.maple_readiness());
         let provider_router = ProviderRouter::default();
-        // Without a Maple proxy, DeepSeek's only configured route is Tinfoil.
         let account = Uuid::from_u128(0);
         let surface = InferenceSurface::ChatCompletions;
         let plan = ModelPlan::Paid;
@@ -8077,7 +8137,7 @@ mod tests {
         // Each row is a distinct logical request. Its actual 503 is surfaced;
         // only the following request can use another provider or public model.
         for (index, (expected_model, expected_provider)) in [
-            (DEEPSEEK_V4_1_FLASH_MODEL_ID, ProviderId::Tinfoil),
+            (ERGO_MODEL_ID, ProviderId::Maple(MapleInstanceId::I03)),
             (GLM_5_3_FLASH_MODEL_ID, ProviderId::Continuum),
         ]
         .into_iter()
@@ -8094,7 +8154,7 @@ mod tests {
             .expect("Auto Quick resolution");
             assert_eq!(resolved.public_model_id(), expected_model);
             let decision = resolved.auto_decision().expect("Auto decision");
-            assert_eq!(decision.preferred_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
+            assert_eq!(decision.preferred_model_id, ERGO_MODEL_ID);
             let expected_reason = if index == 0 {
                 AutoModelReason::Primary
             } else {
@@ -8105,7 +8165,7 @@ mod tests {
                 assert!(matches!(
                     decision.rejected.as_slice(),
                     [(model, AutoCandidateRejection::Unavailable { retry_after })]
-                        if *model == DEEPSEEK_V4_1_FLASH_MODEL_ID && !retry_after.is_zero()
+                        if *model == ERGO_MODEL_ID && !retry_after.is_zero()
                 ));
             }
             let intent = resolved.intent(
@@ -8116,7 +8176,7 @@ mod tests {
                 WorkloadClass::Interactive,
             );
             assert_eq!(intent.requested_model_id, AUTO_QUICK_MODEL_ID);
-            assert_eq!(intent.preferred_model_id(), DEEPSEEK_V4_1_FLASH_MODEL_ID);
+            assert_eq!(intent.preferred_model_id(), ERGO_MODEL_ID);
             assert_eq!(intent.public_model_id, expected_model);
             assert_eq!(intent.auto_model_reason(), Some(expected_reason));
             let baseline = provider_router.shadow_completion_plan(&proxy_router, &intent);
@@ -8155,7 +8215,7 @@ mod tests {
             if index == 0 {
                 let error = match trace.result {
                     Err(error) => error,
-                    Ok(_) => panic!("mock DeepSeek unexpectedly succeeded"),
+                    Ok(_) => panic!("mock Ergo unexpectedly succeeded"),
                 };
                 let failure = attempt_failure_from_provider_error(&error);
                 assert_eq!(failure.kind, AttemptFailureKind::CapacityRejected);
@@ -8199,8 +8259,8 @@ mod tests {
             }
             drop(claim);
             assert_eq!(
-                tinfoil_sends.lock().expect("Tinfoil sends").as_slice(),
-                &[DEEPSEEK_V4_1_FLASH_MODEL_ID]
+                maple_sends.lock().expect("Maple sends").as_slice(),
+                &[ERGO_MODEL_ID]
             );
             let expected_continuum: &[&str] = match index {
                 0 => &[],
@@ -8212,22 +8272,22 @@ mod tests {
             );
         }
 
-        // Every DeepSeek route is open. Explicit DeepSeek remains DeepSeek and makes
+        // Ergo's route is open. Explicit Ergo remains Ergo and makes
         // zero additional sends even though the Auto alternate is healthy.
         let explicit = resolve_for_test(
             &provider_router,
             &proxy_router,
             account,
             surface,
-            DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            ERGO_MODEL_ID,
             plan,
         )
         .expect("explicit resolution");
         assert!(explicit.auto_decision().is_none());
-        assert_eq!(explicit.public_model_id(), DEEPSEEK_V4_1_FLASH_MODEL_ID);
+        assert_eq!(explicit.public_model_id(), ERGO_MODEL_ID);
         let explicit_intent = explicit.intent(
             account,
-            DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            ERGO_MODEL_ID,
             plan,
             surface,
             WorkloadClass::Interactive,
@@ -8239,7 +8299,7 @@ mod tests {
             &explicit_intent,
             baseline,
         )
-        .expect_err("explicit DeepSeek stays unavailable");
+        .expect_err("explicit Ergo stays unavailable");
         assert!(matches!(
             error,
             ApiError::InferenceCapacity {
@@ -8249,7 +8309,7 @@ mod tests {
             }
         ));
         assert_eq!(continuum_sends.lock().expect("Continuum sends").len(), 1);
-        assert_eq!(tinfoil_sends.lock().expect("Tinfoil sends").len(), 1);
+        assert_eq!(maple_sends.lock().expect("Maple sends").len(), 1);
 
         let retained = resolve_for_test(
             &provider_router,
@@ -8294,8 +8354,8 @@ mod tests {
             Err(ApiError::ModelNotAvailableOnPlan)
         ));
         // Free Quick shares the preferred model but has no paid alternate, so
-        // it reports capacity while every DeepSeek route is open.
-        assert_eq!(QUICK_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID);
+        // it reports capacity while Ergo's route is open.
+        assert_eq!(QUICK_MODEL_ID, ERGO_MODEL_ID);
         assert!(matches!(
             resolve_for_test(
                 &provider_router,
@@ -8308,17 +8368,16 @@ mod tests {
             Err(ApiError::InferenceCapacity { .. })
         ));
 
-        tinfoil_server.abort();
+        maple_server.abort();
         continuum_server.abort();
     }
 
     #[test]
-    fn auto_quick_remembers_glm_flash_until_idle_expiry_after_deepseek_recovers() {
+    fn auto_quick_remembers_glm_flash_until_idle_expiry_after_ergo_recovers() {
         use crate::inference::auto_model::AutoModelReason;
         use crate::inference::sticky_routes::{StickyRoute, STICKY_ROUTE_IDLE_TTL};
-        use crate::model_config::{
-            AUTO_QUICK_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID, GLM_5_3_FLASH_MODEL_ID,
-        };
+        use crate::model_config::{AUTO_QUICK_MODEL_ID, ERGO_MODEL_ID, GLM_5_3_FLASH_MODEL_ID};
+        use crate::provider_registry::MapleInstanceId;
 
         let router = ProviderRouter::default();
         let proxy_router = probe_test_proxy_router();
@@ -8332,7 +8391,7 @@ mod tests {
                 provider: ProviderId::Continuum,
                 provider_model_id: "glm-5.3-flash".to_string(),
             };
-            // DeepSeek is healthy again, but the last accepted Auto request
+            // Ergo is healthy again, but the last accepted Auto request
             // warmed GLM Flash. A recent entry must retain that model.
             router
                 .sticky_routes()
@@ -8369,8 +8428,8 @@ mod tests {
                 AUTO_QUICK_MODEL_ID,
                 ModelPlan::Paid,
             )
-            .expect("DeepSeek primary after idle");
-            assert_eq!(primary.public_model_id(), DEEPSEEK_V4_1_FLASH_MODEL_ID);
+            .expect("Ergo primary after idle");
+            assert_eq!(primary.public_model_id(), ERGO_MODEL_ID);
             assert_eq!(
                 primary.auto_decision().expect("decision").reason,
                 AutoModelReason::Primary
@@ -8384,16 +8443,15 @@ mod tests {
             );
             let selected = router
                 .select_active_completion_route(&proxy_router, &intent)
-                .expect("DeepSeek route");
-            assert_eq!(selected.provider, ProviderId::Tinfoil);
+                .expect("Ergo route");
+            assert_eq!(selected.provider, ProviderId::Maple(MapleInstanceId::I03));
         }
     }
 
     #[test]
     fn auto_selection_with_every_candidate_open_returns_the_capacity_contract_without_sends() {
-        use crate::model_config::{
-            AUTO_QUICK_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID, GLM_5_3_FLASH_MODEL_ID,
-        };
+        use crate::model_config::{AUTO_QUICK_MODEL_ID, ERGO_MODEL_ID, GLM_5_3_FLASH_MODEL_ID};
+        use crate::provider_registry::MapleInstanceId;
         let provider_router = ProviderRouter::default();
         let proxy_router = probe_test_proxy_router();
         let account = Uuid::from_u128(3);
@@ -8431,9 +8489,9 @@ mod tests {
                 );
             };
         open(
-            DEEPSEEK_V4_1_FLASH_MODEL_ID,
-            DEEPSEEK_V4_1_FLASH_MODEL_ID,
-            ProviderId::Tinfoil,
+            ERGO_MODEL_ID,
+            ERGO_MODEL_ID,
+            ProviderId::Maple(MapleInstanceId::I03),
             90,
         );
         open(
@@ -8486,9 +8544,7 @@ mod tests {
     fn an_overflowing_remembered_alternate_yields_to_the_healthy_preferred_model() {
         use crate::inference::auto_model::{AutoCandidateRejection, AutoModelReason};
         use crate::inference::sticky_routes::StickyRoute;
-        use crate::model_config::{
-            AUTO_QUICK_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID, GLM_5_3_FLASH_MODEL_ID,
-        };
+        use crate::model_config::{AUTO_QUICK_MODEL_ID, ERGO_MODEL_ID, GLM_5_3_FLASH_MODEL_ID};
         let provider_router = ProviderRouter::default();
         let proxy_router = probe_test_proxy_router();
         let account = Uuid::from_u128(21);
@@ -8533,7 +8589,7 @@ mod tests {
             Some(&overflowed),
         )
         .expect("preferred model after overflow");
-        assert_eq!(second.public_model_id(), DEEPSEEK_V4_1_FLASH_MODEL_ID);
+        assert_eq!(second.public_model_id(), ERGO_MODEL_ID);
         let decision = second.auto_decision().expect("decision");
         assert_eq!(decision.reason, AutoModelReason::Primary);
         assert_eq!(
@@ -8631,6 +8687,7 @@ mod tests {
                 || AutoModelRequirements {
                     vision: false,
                     kimi_tool_history_compatible: false,
+                    thinking_off: false,
                     prompt_tokens: PromptTokenEstimate::Known(0),
                 },
             )
@@ -8808,5 +8865,80 @@ mod tests {
         .expect("explicit selection");
         assert!(resolved.auto_decision().is_none());
         assert!(!evaluated.get());
+    }
+
+    #[test]
+    fn paid_chat_auto_quick_with_reasoning_effort_none_uses_deepseek_without_sticky_pollution() {
+        use crate::model_config::{
+            AUTO_QUICK_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID, ERGO_MODEL_ID,
+        };
+        let provider_router = ProviderRouter::default();
+        let proxy_router = probe_test_proxy_router();
+        let account = Uuid::from_u128(42);
+        let surface = InferenceSurface::ChatCompletions;
+
+        let title_body = json!({
+            "model": AUTO_QUICK_MODEL_ID,
+            "reasoning_effort": "none",
+            "max_tokens": 15,
+            "messages": [{"role": "user", "content": "Summarize this"}]
+        });
+        let chat_req = ChatAutoRequirements::from_body(&title_body);
+        assert!(chat_req.thinking_off);
+        let exact = || chat_req.exact_tokens();
+        let resolved = resolve_inference_model(
+            &provider_router,
+            &proxy_router,
+            ModelResolutionRequest {
+                account_uuid: account,
+                surface,
+                requested_model_id: AUTO_QUICK_MODEL_ID,
+                alias_target: ERGO_MODEL_ID,
+                model_plan: ModelPlan::Paid,
+                excluded: None,
+            },
+            || chat_req.requirements(&exact),
+        )
+        .expect("thinking-off Paid Quick resolution");
+        assert_eq!(resolved.public_model_id(), DEEPSEEK_V4_1_FLASH_MODEL_ID);
+        assert_eq!(
+            resolved.auto_decision().expect("decision").reason,
+            AutoModelReason::ThinkingOffCompatibility
+        );
+
+        let intent = resolved.intent(
+            account,
+            AUTO_QUICK_MODEL_ID,
+            ModelPlan::Paid,
+            surface,
+            WorkloadClass::Interactive,
+        );
+        let selected = provider_router
+            .select_active_completion_route(&proxy_router, &intent)
+            .expect("Tinfoil DeepSeek route");
+        assert_eq!(selected.provider, ProviderId::Tinfoil);
+        let pinned = PinnedCompletionRequest::new(intent, selected.clone());
+        remember_started_route(&provider_router, &pinned, &selected);
+        assert_eq!(
+            provider_router.sticky_route(account, surface, AUTO_QUICK_MODEL_ID),
+            None,
+            "thinking-off compatibility redirect must not pollute sticky auto:quick memory"
+        );
+
+        // Next normal auto:quick request still lands on Ergo.
+        let normal = resolve_for_test(
+            &provider_router,
+            &proxy_router,
+            account,
+            surface,
+            AUTO_QUICK_MODEL_ID,
+            ModelPlan::Paid,
+        )
+        .expect("normal Quick");
+        assert_eq!(normal.public_model_id(), ERGO_MODEL_ID);
+        assert_eq!(
+            normal.auto_decision().expect("decision").reason,
+            AutoModelReason::Primary
+        );
     }
 }

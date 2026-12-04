@@ -88,7 +88,10 @@ during a disconnect alongside the connection status. Runs and task
 updates arrive through the existing event stream; a small folder-list refresh
 every thirty seconds also discovers empty projects selected by another desktop.
 This is an in-memory navigation cache, not offline transcript replication. Search,
-sidebar position and each computer's composer remain intact when switching.
+sidebar position and each computer's composer drafts (per task and for new tasks)
+remain intact when switching. Unsent composer text drafts are kept locally on the
+viewing desktop per signed-in account and recover across restarts without adding
+remote protocol traffic.
 
 With another computer added, the sidebar's **New project** button first asks
 which computer should own the project, independently of the task being viewed.
@@ -378,12 +381,20 @@ computer, in the same change. Three kinds of operation stay off the remote
 protocol on purpose:
 
 - Preferences of the viewing desktop: account, appearance, language, store
-  password, local API, pins and sidebar order.
+  password, local API, pins, sidebar order and unsent composer text drafts.
 - Anything that opens a browser, starts a sign-in or credential flow, or asks
   for operating-system permissions on the execution computer: MCP and app
   sign-in, and integration permission setup. Those happen at that computer.
 - Account operations and whole-host administration, as
   [remote security](remote-security.md) describes.
+
+Bulk deletion in the Work sidebar uses the existing per-task `delete_session`
+operation on each owning computer. It needs no new method or capability, and
+older paired hosts keep their current running-task and external-surface
+protections. The viewer runs at most one delete per computer at a time, pins
+that computer's original owner and grant for the batch, and stops its queue if
+the account, owner, grant, or connection changes. Other computers continue; a
+failed task stays selected for retry.
 
 A new backend operation is not remotely callable until it is added to `Method`
 in `app/src/remote/wire.rs`. A released host fails to decode a request whose

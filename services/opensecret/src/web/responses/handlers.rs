@@ -885,7 +885,9 @@ mod tests {
             "http://continuum.example.com".to_string(),
             None,
             "http://tinfoil.example.com".to_string(),
-        );
+        )
+        .with_maple_api_key(Some("test-key".to_string()))
+        .with_maple_readiness(crate::provider_client::MapleReadiness::for_test(true));
         let lost =
             ExcludedAutoCandidate::unavailable(QUICK_MODEL_ID, Some(Duration::from_secs(25)));
         let error = resolve_inference_model(
@@ -902,6 +904,7 @@ mod tests {
             || crate::inference::auto_model::AutoModelRequirements {
                 vision: false,
                 kimi_tool_history_compatible: true,
+                thinking_off: false,
                 prompt_tokens: crate::inference::auto_model::PromptTokenEstimate::Known(16),
             },
         )
@@ -930,6 +933,7 @@ mod tests {
                 || crate::inference::auto_model::AutoModelRequirements {
                     vision: false,
                     kimi_tool_history_compatible: true,
+                    thinking_off: false,
                     prompt_tokens: crate::inference::auto_model::PromptTokenEstimate::Known(16),
                 },
             )
@@ -3209,9 +3213,17 @@ mod tests {
             "glm-5-3-flash"
         );
         assert_eq!(
-            resolve_responses_model("deepseek-v4-1-flash", "tinfoil", ModelPlan::Free).unwrap(),
-            "deepseek-v4-1-flash"
+            resolve_responses_model("ergo", "maple", ModelPlan::Free).unwrap(),
+            "ergo"
         );
+        assert_eq!(
+            resolve_responses_model("ergo", "maple", ModelPlan::Paid).unwrap(),
+            "ergo"
+        );
+        assert!(matches!(
+            resolve_responses_model("deepseek-v4-1-flash", "tinfoil", ModelPlan::Free),
+            Err(ApiError::ModelNotAvailableOnPlan)
+        ));
         assert_eq!(
             resolve_responses_model("deepseek-v4-1-flash", "tinfoil", ModelPlan::Paid).unwrap(),
             "deepseek-v4-1-flash"
@@ -3235,10 +3247,10 @@ mod tests {
             resolve_responses_model(model, "tinfoil", ModelPlan::Paid).unwrap(),
             model
         );
-        assert_eq!(
-            resolve_responses_model(model, "tinfoil", ModelPlan::Free).unwrap(),
-            model
-        );
+        assert!(matches!(
+            resolve_responses_model(model, "tinfoil", ModelPlan::Free),
+            Err(ApiError::ModelNotAvailableOnPlan)
+        ));
         assert!(matches!(
             resolve_responses_model("deepseek-v4-1-flash-1017", "tinfoil", ModelPlan::Paid),
             Err(ApiError::BadRequest)
@@ -3248,8 +3260,8 @@ mod tests {
     #[test]
     fn test_resolve_responses_model_allows_free_model() {
         assert_eq!(
-            resolve_responses_model("deepseek-v4-1-flash", "tinfoil", ModelPlan::Free).unwrap(),
-            "deepseek-v4-1-flash"
+            resolve_responses_model("ergo", "maple", ModelPlan::Free).unwrap(),
+            "ergo"
         );
     }
 
@@ -3337,20 +3349,19 @@ mod tests {
         use crate::inference::auto_model::AutoModelReason;
         use crate::inference::health::ShadowObservationMode;
         use crate::inference::{AttemptFailure, AttemptFailureKind, AttemptStage, ReplaySafety};
-        use crate::model_config::{
-            AUTO_QUICK_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID, GLM_5_3_FLASH_MODEL_ID,
-        };
-        use crate::provider_registry::{ProviderId, RouteSelectionSource};
+        use crate::model_config::{AUTO_QUICK_MODEL_ID, ERGO_MODEL_ID, GLM_5_3_FLASH_MODEL_ID};
+        use crate::provider_registry::{MapleInstanceId, ProviderId, RouteSelectionSource};
         use crate::provider_routing::ProviderRouter;
         use crate::proxy_config::ProxyRouter;
 
         let provider_router = ProviderRouter::default();
-        // Without a Maple proxy, DeepSeek's only configured route is Tinfoil.
         let proxy_router = ProxyRouter::new(
             "http://continuum.example.com".to_string(),
             None,
             "http://tinfoil.example.com".to_string(),
-        );
+        )
+        .with_maple_api_key(Some("test-key".to_string()))
+        .with_maple_readiness(crate::provider_client::MapleReadiness::for_test(true));
         let account = Uuid::from_u128(7);
         let prompt = title_user_prompt("hello");
         let resolve = |plan| {
@@ -3366,7 +3377,7 @@ mod tests {
 
         for plan in [ModelPlan::Free, ModelPlan::Paid] {
             let healthy = resolve(plan).expect("healthy Quick model");
-            assert_eq!(healthy.public_model_id(), DEEPSEEK_V4_1_FLASH_MODEL_ID);
+            assert_eq!(healthy.public_model_id(), ERGO_MODEL_ID);
         }
 
         let mut failure = AttemptFailure::new(
@@ -3377,17 +3388,17 @@ mod tests {
         failure.status = Some(503);
         failure.retry_after = Some(Duration::from_secs(60));
         let route = RouteIdentity::new(
-            ProviderId::Tinfoil,
-            DEEPSEEK_V4_1_FLASH_MODEL_ID,
-            DEEPSEEK_V4_1_FLASH_MODEL_ID,
-            DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            ProviderId::Maple(MapleInstanceId::I03),
+            ERGO_MODEL_ID,
+            ERGO_MODEL_ID,
+            ERGO_MODEL_ID,
             RouteSelectionSource::StaticSplit,
             None,
         );
         let intent = InferenceIntent::new(
             account,
-            DEEPSEEK_V4_1_FLASH_MODEL_ID,
-            DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            ERGO_MODEL_ID,
+            ERGO_MODEL_ID,
             ModelPlan::Paid,
             InferenceSurface::Responses,
             WorkloadClass::Interactive,
@@ -3423,7 +3434,7 @@ mod tests {
     #[test]
     fn a_title_that_lost_its_model_decides_once_more_without_it() {
         use crate::inference::auto_model::ExcludedAutoCandidate;
-        use crate::model_config::{DEEPSEEK_V4_1_FLASH_MODEL_ID, GLM_5_3_FLASH_MODEL_ID};
+        use crate::model_config::{ERGO_MODEL_ID, GLM_5_3_FLASH_MODEL_ID};
         use crate::provider_routing::ProviderRouter;
         use crate::proxy_config::ProxyRouter;
 
@@ -3432,12 +3443,11 @@ mod tests {
             "http://continuum.example.com".to_string(),
             None,
             "http://tinfoil.example.com".to_string(),
-        );
+        )
+        .with_maple_api_key(Some("test-key".to_string()))
+        .with_maple_readiness(crate::provider_client::MapleReadiness::for_test(true));
         let prompt = title_user_prompt("hello");
-        let lost = ExcludedAutoCandidate::unavailable(
-            DEEPSEEK_V4_1_FLASH_MODEL_ID,
-            Some(Duration::from_secs(25)),
-        );
+        let lost = ExcludedAutoCandidate::unavailable(ERGO_MODEL_ID, Some(Duration::from_secs(25)));
         let resolve = |plan| {
             resolve_title_model(
                 &provider_router,
@@ -3466,6 +3476,7 @@ mod tests {
         let prompt = title_user_prompt(&"x".repeat(800));
         assert!(prompt.contains(&"x".repeat(500)) && !prompt.contains(&"x".repeat(501)));
         for (model, effort) in [
+            (crate::model_config::ERGO_MODEL_ID, "high"),
             (crate::model_config::DEEPSEEK_V4_1_FLASH_MODEL_ID, "none"),
             (crate::model_config::GLM_5_3_FLASH_MODEL_ID, "low"),
         ] {
@@ -3479,7 +3490,7 @@ mod tests {
     }
 
     /// The complete Kimi model turn, before the send adds the backend-owned
-    /// cache field. Dedicated i03 and shared Tinfoil receive the same turn.
+    /// cache field. Shared Tinfoil receives this turn.
     #[test]
     fn kimi_model_turn_carries_its_sampling_reasoning_and_replayed_history() {
         let prompt = [
@@ -3540,6 +3551,44 @@ mod tests {
         assert_eq!(turn(Some("medium"), false)["reasoning_effort"], "high");
     }
 
+    /// The complete Amazon Ergo model turn for dedicated i03: temperature 1.0,
+    /// top_p 0.99, no extra chat_template_kwargs, and fixed mandatory high effort.
+    #[test]
+    fn ergo_model_turn_carries_its_sampling_and_fixed_reasoning() {
+        let prompt = [
+            json!({"role": "system", "content": "Be terse."}),
+            json!({"role": "user", "content": "hello"}),
+        ];
+        let turn = |effort: Option<&str>| {
+            let mut body = match effort {
+                Some(effort) => responses_request_with_effort("ergo", effort),
+                None => responses_request_for_model("ergo"),
+            };
+            body.max_output_tokens = Some(4096);
+            build_model_turn_request(&body, &prompt, false)
+        };
+
+        assert_eq!(
+            turn(None),
+            json!({
+                "model": "ergo",
+                "messages": prompt,
+                "max_tokens": 4096,
+                "stream": true,
+                "stream_options": {"include_usage": true},
+                "repetition_detection": {
+                    "max_pattern_size": 64, "min_pattern_size": 4, "min_count": 16
+                },
+                "temperature": 1.0,
+                "top_p": 0.99,
+            })
+        );
+        assert!(turn(None).get("chat_template_kwargs").is_none());
+        assert_eq!(turn(Some("high"))["reasoning_effort"], "high");
+        assert_eq!(turn(Some("none"))["reasoning_effort"], "high");
+        assert_eq!(turn(Some("low"))["reasoning_effort"], "high");
+    }
+
     #[test]
     fn test_build_model_turn_request_applies_reasoning_history_template_kwargs() {
         let kimi = responses_request_for_model("kimi-k3-1-pro");
@@ -3598,10 +3647,10 @@ mod tests {
         );
         assert_eq!(
             paid_quick_request["model"],
-            crate::model_config::DEEPSEEK_V4_1_FLASH_MODEL_ID
+            crate::model_config::ERGO_MODEL_ID
         );
-        // DeepSeek replays reasoning only around tool calls; a tool-free turn
-        // carries neither GLM's nor Kimi's history switch.
+        // Ergo uses current-turn reasoning history and carries neither GLM's
+        // nor Kimi's history switch.
         assert!(paid_quick_request["chat_template_kwargs"]
             .get("clear_thinking")
             .is_none());
@@ -5756,6 +5805,7 @@ fn resolve_title_model(
         || AutoModelRequirements {
             vision: false,
             kimi_tool_history_compatible: true,
+            thinking_off: false,
             prompt_tokens: PromptTokenEstimate::Known(count_tokens(title_prompt)),
         },
     )
@@ -8158,6 +8208,7 @@ async fn create_response_stream_inner(
                 // context is built, so Kimi history compatibility is not a
                 // request property here.
                 kimi_tool_history_compatible: true,
+                thinking_off: false,
                 prompt_tokens: PromptTokenEstimate::Known(required_prompt_tokens),
             },
         )

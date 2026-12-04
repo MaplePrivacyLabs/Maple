@@ -15,7 +15,7 @@ use super::types::{
 };
 use super::{
     AgentPathLayout, AgentRuntimeHandle, AudioCapabilities, DEFAULT_AGENT_MODEL,
-    PREVIOUS_BUILT_IN_AGENT_MODEL, ThinkingLevel,
+    PREVIOUS_BUILT_IN_AGENT_MODELS, ThinkingLevel,
 };
 use crate::maple_api::MapleApiSession;
 
@@ -238,7 +238,7 @@ fn model_choice_inner(paths: &AgentPathLayout, user_id: &str) -> Result<Option<S
         .default_model;
     let model = Some(legacy).filter(|model| {
         !model.trim().is_empty()
-            && model != PREVIOUS_BUILT_IN_AGENT_MODEL
+            && !PREVIOUS_BUILT_IN_AGENT_MODELS.contains(&model.as_str())
             && model != DEFAULT_AGENT_MODEL
     });
     write_model_choice(store, account, model.clone())?;

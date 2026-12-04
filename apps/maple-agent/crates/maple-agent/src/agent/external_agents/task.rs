@@ -1,6 +1,7 @@
 //! Which external agents a task may use: those switched on in Settings that
-//! the user also switched on for the task. Each task
-//! starts with none; a choice applies from the task's next run.
+//! the user also switched on for the task. A new desktop task records the
+//! agents on in Settings; other new tasks start with none. Every task keeps
+//! its own list, and a choice applies from its next run.
 
 use serde_json::Value;
 
@@ -29,7 +30,7 @@ fn chosen_providers(row: &TaskRow) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub(super) fn set_chosen_providers(row: &mut TaskRow, providers: Vec<String>) {
+pub(in crate::agent) fn set_chosen_providers(row: &mut TaskRow, providers: Vec<String>) {
     if !row.settings.is_object() {
         row.settings = Value::Object(Default::default());
     }

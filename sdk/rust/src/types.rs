@@ -790,8 +790,8 @@ pub struct Model {
     pub created: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owned_by: Option<String>,
-    /// Most output tokens a request can receive. Input and output share the
-    /// context window, so the effective limit is this less the prompt.
+    /// Most output tokens a single request can generate (capped by both this
+    /// value and the remaining context window after the prompt).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_completion_tokens: Option<u64>,
     /// How the model exposes reasoning effort; absent for models that never

@@ -6,12 +6,13 @@
 
 use crate::model_config::{
     DECISION_LARGE_MODEL_ID, DECISION_MEDIUM_MODEL_ID, DECISION_SMALL_MODEL_ID,
-    DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID, GLM_5_3_FLASH_MODEL_ID,
-    GLM_5_3_MODEL_ID, GPT_OSS_120B_MODEL_ID, INKLING_2_SMALL_MODEL_ID, KIMI_K3_1_PRO_MODEL_ID,
+    DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID, ERGO_MODEL_ID,
+    GLM_5_3_FLASH_MODEL_ID, GLM_5_3_MODEL_ID, GPT_OSS_120B_MODEL_ID, INKLING_2_SMALL_MODEL_ID,
+    INKLING_2_SMALL_UNCENSORED_MODEL_ID, KIMI_K3_1_PRO_MODEL_ID,
 };
 
 pub(crate) const SHADOW_ROUTING_POLICY_VERSION: &str = "routing-v2-weighted-v8";
-pub(crate) const MAPLE_ROUTING_POLICY_VERSION: &str = "routing-v2-maple-instances-v11";
+pub(crate) const MAPLE_ROUTING_POLICY_VERSION: &str = "routing-v2-maple-instances-v13";
 
 /// A backend-owned dedicated inference deployment. Its identity is internal to
 /// routing; customer pricing and accounting continue to use the Maple family.
@@ -200,29 +201,23 @@ const GEMMA4_31B_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
     enabled: true,
 }];
 
-// Provider multipliers allocate 1% of fresh Kimi K3.1 Pro account buckets to
-// shared Tinfoil and 99% to dedicated i03: 70 * 10 : 100 * 693. Both serve the
-// stock checkpoint under the same name. The one Tinfoil bucket keeps that
-// route's health and circuit state exercised, so it stays a proven fallback
-// when i03 is unavailable. Verified readiness and health gates exclude i03
-// until its approved release attests; eligible sticky routes retain their
-// normal precedence over the initial allocation.
-const KIMI_K3_1_PRO_ROUTES: &[ModelRouteSpec] = &[
-    ModelRouteSpec {
-        provider: ProviderId::Tinfoil,
-        provider_model_id: KIMI_K3_1_PRO_MODEL_ID,
-        response_model_id: KIMI_K3_1_PRO_MODEL_ID,
-        weight: 10,
-        enabled: true,
-    },
-    ModelRouteSpec {
-        provider: ProviderId::Maple(MapleInstanceId::I03),
-        provider_model_id: KIMI_K3_1_PRO_MODEL_ID,
-        response_model_id: KIMI_K3_1_PRO_MODEL_ID,
-        weight: 693,
-        enabled: true,
-    },
-];
+const KIMI_K3_1_PRO_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
+    provider: ProviderId::Tinfoil,
+    provider_model_id: KIMI_K3_1_PRO_MODEL_ID,
+    response_model_id: KIMI_K3_1_PRO_MODEL_ID,
+    weight: 100,
+    enabled: true,
+}];
+
+// Amazon Ergo is served exclusively by dedicated i03; no shared provider serves
+// this checkpoint, so there is no fallback route.
+const ERGO_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
+    provider: ProviderId::Maple(MapleInstanceId::I03),
+    provider_model_id: ERGO_MODEL_ID,
+    response_model_id: ERGO_MODEL_ID,
+    weight: 100,
+    enabled: true,
+}];
 
 // Combined with the provider weights, 30 * 693 : 70 * 3 allocates healthy
 // GLM 5.3 account buckets 99% to Continuum and 1% to Tinfoil. The one Tinfoil
@@ -254,27 +249,15 @@ const GLM_5_3_FLASH_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
     enabled: true,
 }];
 
-// Provider multipliers allocate 1% of fresh stock DeepSeek account buckets to
-// shared Tinfoil and 99% to dedicated i02: 70 * 10 : 100 * 693. i01 serves
-// uncensored only. Verified readiness and health gates exclude i02 until its
-// approved stock release is available; eligible sticky routes retain their
-// normal precedence over the initial allocation.
-const DEEPSEEK_V4_1_FLASH_ROUTES: &[ModelRouteSpec] = &[
-    ModelRouteSpec {
-        provider: ProviderId::Tinfoil,
-        provider_model_id: DEEPSEEK_V4_1_FLASH_MODEL_ID,
-        response_model_id: DEEPSEEK_V4_1_FLASH_MODEL_ID,
-        weight: 10,
-        enabled: true,
-    },
-    ModelRouteSpec {
-        provider: ProviderId::Maple(MapleInstanceId::I02),
-        provider_model_id: DEEPSEEK_V4_1_FLASH_MODEL_ID,
-        response_model_id: DEEPSEEK_V4_1_FLASH_MODEL_ID,
-        weight: 693,
-        enabled: true,
-    },
-];
+// Stock DeepSeek V4.1 Flash routes 100% to shared Tinfoil while dedicated i02
+// is drained for reprovisioning. i01 serves uncensored only.
+const DEEPSEEK_V4_1_FLASH_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
+    provider: ProviderId::Tinfoil,
+    provider_model_id: DEEPSEEK_V4_1_FLASH_MODEL_ID,
+    response_model_id: DEEPSEEK_V4_1_FLASH_MODEL_ID,
+    weight: 100,
+    enabled: true,
+}];
 
 // Preserve coverage of the normal shared/dedicated split independently of the
 // production maintenance topology. Provider multipliers allocate 1% shared and
@@ -387,11 +370,26 @@ const INKLING_2_SMALL_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
     enabled: true,
 }];
 
+// Dedicated Maple i02 serves Ben v4 Inkling 2 Small Uncensored and nothing else.
+// Stock Inkling 2 Small on shared Tinfoil is never a fallback for the uncensored model.
+const INKLING_2_SMALL_UNCENSORED_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
+    provider: ProviderId::Maple(MapleInstanceId::I02),
+    provider_model_id: INKLING_2_SMALL_UNCENSORED_MODEL_ID,
+    response_model_id: INKLING_2_SMALL_UNCENSORED_MODEL_ID,
+    weight: 100,
+    enabled: true,
+}];
+
 const COMPLETION_MODELS: &[CompletionModelSpec] = &[
     completion_model(GPT_OSS_120B_MODEL_ID, GPT_OSS_120B_ROUTES),
     completion_model("gemma4-31b", GEMMA4_31B_ROUTES),
+    completion_model(ERGO_MODEL_ID, ERGO_ROUTES),
     completion_model(KIMI_K3_1_PRO_MODEL_ID, KIMI_K3_1_PRO_ROUTES),
     completion_model(INKLING_2_SMALL_MODEL_ID, INKLING_2_SMALL_ROUTES),
+    completion_model(
+        INKLING_2_SMALL_UNCENSORED_MODEL_ID,
+        INKLING_2_SMALL_UNCENSORED_ROUTES,
+    ),
     completion_model(GLM_5_3_MODEL_ID, GLM_5_3_ROUTES),
     completion_model(GLM_5_3_FLASH_MODEL_ID, GLM_5_3_FLASH_ROUTES),
     completion_model(DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_ROUTES),
@@ -476,8 +474,17 @@ mod tests {
     }
 
     #[test]
-    fn stock_kimi_splits_between_shared_tinfoil_and_dedicated_i03() {
+    fn ergo_routes_exclusively_to_dedicated_i03_and_kimi_uses_shared_tinfoil() {
         let i03 = ProviderId::Maple(MapleInstanceId::I03);
+        let ergo = PROVIDER_REGISTRY.completion_model(ERGO_MODEL_ID).unwrap();
+        assert_eq!(ergo.routes.len(), 1);
+        let route = ergo.routes[0];
+        assert_eq!(route.provider, i03);
+        assert_eq!(route.provider_model_id, ERGO_MODEL_ID);
+        assert_eq!(route.response_model_id, ERGO_MODEL_ID);
+        assert_eq!(route.weight, 100);
+        assert!(route.enabled);
+
         let kimi = PROVIDER_REGISTRY
             .completion_model(KIMI_K3_1_PRO_MODEL_ID)
             .unwrap();
@@ -486,32 +493,17 @@ mod tests {
                 .iter()
                 .map(|route| (route.provider, route.weight, route.enabled))
                 .collect::<Vec<_>>(),
-            vec![(ProviderId::Tinfoil, 10, true), (i03, 693, true)]
+            vec![(ProviderId::Tinfoil, 100, true)]
         );
-        // Both routes serve the stock checkpoint under the stock name.
-        for route in kimi.routes {
-            assert_eq!(route.provider_model_id, "kimi-k3-1-pro");
-            assert_eq!(route.response_model_id, "kimi-k3-1-pro");
-        }
-        // 70 * 10 : 100 * 693 is 1% shared and 99% dedicated.
-        let effective = kimi
-            .routes
-            .iter()
-            .map(|route| {
-                let provider = PROVIDER_REGISTRY.provider(route.provider).unwrap();
-                assert!(provider.enabled);
-                u32::from(provider.weight) * u32::from(route.weight)
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(effective, vec![700, 69_300]);
-        assert_eq!(effective[0] * 99, effective[1]);
+        assert_eq!(kimi.routes[0].provider_model_id, KIMI_K3_1_PRO_MODEL_ID);
+        assert_eq!(kimi.routes[0].response_model_id, KIMI_K3_1_PRO_MODEL_ID);
 
-        // The guest serves this one model.
+        // i03 serves Amazon Ergo and nothing else.
         for model in PROVIDER_REGISTRY.completion_models() {
-            let is_kimi = model.public_model_id == KIMI_K3_1_PRO_MODEL_ID;
+            let is_ergo = model.public_model_id == ERGO_MODEL_ID;
             assert_eq!(
                 model.routes.iter().any(|route| route.provider == i03),
-                is_kimi
+                is_ergo
             );
         }
     }
@@ -605,8 +597,10 @@ mod tests {
             vec![
                 GPT_OSS_120B_MODEL_ID,
                 "gemma4-31b",
+                ERGO_MODEL_ID,
                 KIMI_K3_1_PRO_MODEL_ID,
                 INKLING_2_SMALL_MODEL_ID,
+                INKLING_2_SMALL_UNCENSORED_MODEL_ID,
                 GLM_5_3_MODEL_ID,
                 GLM_5_3_FLASH_MODEL_ID,
                 DEEPSEEK_V4_1_FLASH_MODEL_ID,
@@ -662,14 +656,14 @@ mod tests {
                     "gemma4-31b"
                 ),
                 (
-                    KIMI_K3_1_PRO_MODEL_ID,
-                    ProviderId::Tinfoil,
-                    KIMI_K3_1_PRO_MODEL_ID,
-                    KIMI_K3_1_PRO_MODEL_ID
+                    ERGO_MODEL_ID,
+                    ProviderId::Maple(MapleInstanceId::I03),
+                    ERGO_MODEL_ID,
+                    ERGO_MODEL_ID
                 ),
                 (
                     KIMI_K3_1_PRO_MODEL_ID,
-                    ProviderId::Maple(MapleInstanceId::I03),
+                    ProviderId::Tinfoil,
                     KIMI_K3_1_PRO_MODEL_ID,
                     KIMI_K3_1_PRO_MODEL_ID
                 ),
@@ -678,6 +672,12 @@ mod tests {
                     ProviderId::Tinfoil,
                     INKLING_2_SMALL_MODEL_ID,
                     INKLING_2_SMALL_MODEL_ID
+                ),
+                (
+                    INKLING_2_SMALL_UNCENSORED_MODEL_ID,
+                    ProviderId::Maple(MapleInstanceId::I02),
+                    INKLING_2_SMALL_UNCENSORED_MODEL_ID,
+                    INKLING_2_SMALL_UNCENSORED_MODEL_ID
                 ),
                 (
                     GLM_5_3_MODEL_ID,
@@ -700,12 +700,6 @@ mod tests {
                 (
                     DEEPSEEK_V4_1_FLASH_MODEL_ID,
                     ProviderId::Tinfoil,
-                    DEEPSEEK_V4_1_FLASH_MODEL_ID,
-                    DEEPSEEK_V4_1_FLASH_MODEL_ID
-                ),
-                (
-                    DEEPSEEK_V4_1_FLASH_MODEL_ID,
-                    ProviderId::Maple(MapleInstanceId::I02),
                     DEEPSEEK_V4_1_FLASH_MODEL_ID,
                     DEEPSEEK_V4_1_FLASH_MODEL_ID
                 ),
@@ -743,32 +737,17 @@ mod tests {
     }
 
     #[test]
-    fn stock_deepseek_has_shared_and_i02_routes_under_one_public_identity() {
+    fn stock_deepseek_routes_exclusively_to_shared_tinfoil_under_one_public_identity() {
         let model = PROVIDER_REGISTRY
             .completion_model(DEEPSEEK_V4_1_FLASH_MODEL_ID)
             .expect("canonical DeepSeek model");
-        assert_eq!(model.routes.len(), 2);
-        assert_eq!(
-            model
-                .routes
-                .iter()
-                .map(|route| route.provider)
-                .collect::<Vec<_>>(),
-            [ProviderId::Tinfoil, ProviderId::Maple(MapleInstanceId::I02)]
-        );
-        assert_eq!(
-            model
-                .routes
-                .iter()
-                .map(|route| route.weight)
-                .collect::<Vec<_>>(),
-            [10, 693]
-        );
-        for route in model.routes {
-            assert_eq!(route.provider_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
-            assert_eq!(route.response_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
-            assert!(route.enabled);
-        }
+        assert_eq!(model.routes.len(), 1);
+        let route = model.routes[0];
+        assert_eq!(route.provider, ProviderId::Tinfoil);
+        assert_eq!(route.weight, 100);
+        assert_eq!(route.provider_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
+        assert_eq!(route.response_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
+        assert!(route.enabled);
         assert!(PROVIDER_REGISTRY
             .completion_model("deepseek-v4-1-flash-1017")
             .is_none());
@@ -780,11 +759,11 @@ mod tests {
         use crate::inference::ModelSelectionMode;
         use crate::model_config::{ModelAliasTargets, ModelPlan};
         let paid = ModelAliasTargets::for_plan(ModelPlan::Paid);
-        assert_eq!(paid.resolve("auto:quick"), DEEPSEEK_V4_1_FLASH_MODEL_ID);
+        assert_eq!(paid.resolve("auto:quick"), ERGO_MODEL_ID);
         assert_eq!(paid.resolve("auto:powerful"), GLM_5_3_MODEL_ID);
         assert_eq!(
             auto_model_candidates(ModelSelectionMode::AutoQuick, ModelPlan::Paid).unwrap(),
-            [DEEPSEEK_V4_1_FLASH_MODEL_ID, GLM_5_3_FLASH_MODEL_ID]
+            [ERGO_MODEL_ID, GLM_5_3_FLASH_MODEL_ID]
         );
         assert_eq!(
             auto_model_candidates(ModelSelectionMode::AutoPowerful, ModelPlan::Paid).unwrap(),

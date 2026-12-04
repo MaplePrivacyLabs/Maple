@@ -178,7 +178,7 @@ settings-agent-instructions = Agentenanweisungen
 settings-settings-save = Speichern
 settings-settings-clear = Leeren
 settings-settings-integrations = Integrationen
-settings-settings-manage-integrations-here-enable-coding-agents-to-make-them-availa = Verwalte hier Integrationen. Aktiviere Programmieragenten, um sie im Eingabefeld verfügbar zu machen, und wähle sie dann für jede Aufgabe aus.
+settings-settings-manage-integrations-here-enable-coding-agents-to-make-them-availa = Verwalte hier Integrationen. Aktivierte Programmieragenten sind für neue Aufgaben standardmäßig ausgewählt. Du kannst ihre Auswahl im Eingabefeld jeder Aufgabe ändern.
 settings-settings-detecting-integrations = Integrationen werden erkannt…
 settings-settings-no-supported-integrations-detected-on-this-device = Keine unterstützten Integrationen auf diesem Gerät erkannt.
 settings-settings-enabled = Aktiviert
@@ -1670,6 +1670,32 @@ chat-trust-denied = Dem Projekt wird weiterhin nicht vertraut
 chat-trust-description = Wenn du einem Projekt vertraust, darf Maple dessen Anweisungen und Agent-Skills verwenden. Diese Anweisungen können beeinflussen, wie Agenten arbeiten und Werkzeuge nutzen. Du kannst diese Auswahl später im Projektmenü ändern.
 chat-remove-description = Das Projekt verschwindet aus der Seitenleiste und seine Aufgaben werden archiviert. Dort kannst du sie wiederherstellen. Es werden keine Dateien gelöscht.
 chat-delete-description = Die Aufgabe und ihr Gesprächsverlauf werden dauerhaft gelöscht. Dateien, die der Agent im Projekt geschrieben hat, bleiben an ihrem Speicherort.
+chat-select-task = Aufgabe auswählen
+chat-selected-task-count =
+    { $count } { $count ->
+        [one] Aufgabe
+       *[other] Aufgaben
+    } ausgewählt
+chat-clear-task-selection = Aufgabenauswahl aufheben
+chat-task-selected = Für Mehrfachaktion ausgewählt
+chat-delete-selected-tasks-title = Ausgewählte Aufgaben löschen?
+chat-delete-selected-tasks-description =
+    { $count ->
+        [one] Dadurch wird 1 Aufgabe dauerhaft gelöscht. Dies kann nicht rückgängig gemacht werden.
+       *[other] Dadurch werden { $count } Aufgaben dauerhaft gelöscht. Dies kann nicht rückgängig gemacht werden.
+    }
+chat-delete-selected-tasks =
+    { $count ->
+        [one] 1 Aufgabe löschen
+       *[other] { $count } Aufgaben löschen
+    }
+chat-bulk-delete-in-progress = Eine Mehrfachlöschung läuft bereits.
+chat-bulk-delete-complete =
+    { $count ->
+        [one] 1 Aufgabe gelöscht.
+       *[other] { $count } Aufgaben gelöscht.
+    }
+chat-bulk-delete-incomplete = { $deleted } von { $total } Aufgaben gelöscht; { $failed } fehlgeschlagen. { $error }
 chat-settle = Abschließen
 chat-archive = Archivieren
 chat-unpin-task = Aufgabe nicht mehr anheften
@@ -2320,6 +2346,8 @@ chat-staging-open-failed = Anhang konnte nicht geöffnet werden: { $error }
 chat-subscribe-history-failed = Aufgabenverlauf konnte nicht abonniert werden: { $error }
 # $error is an untranslated diagnostic.
 chat-mode-change-error = Modus konnte nicht geändert werden: { $error }
+# $error is an untranslated diagnostic when reading the new task's integrations before sending fails.
+chat-new-task-integrations-read-failed = Integrationen der neuen Aufgabe konnten vor dem Senden nicht gelesen werden: { $error }
 # $name is an integration name; $error is an untranslated diagnostic.
 chat-integration-change-error = { $name } konnte nicht geändert werden: { $error }
 # $error is an untranslated diagnostic.

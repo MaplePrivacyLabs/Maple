@@ -238,14 +238,15 @@ fn rename_developer_role(body: &mut Map<String, Value>) {
 mod tests {
     use super::*;
     use crate::model_config::{
-        DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
+        DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID, ERGO_MODEL_ID,
         GLM_5_3_FLASH_MODEL_ID, GLM_5_3_MODEL_ID, GPT_OSS_120B_MODEL_ID, KIMI_K3_1_PRO_MODEL_ID,
     };
 
-    const REASONING_MODELS: [&str; 8] = [
+    const REASONING_MODELS: [&str; 9] = [
         GPT_OSS_120B_MODEL_ID,
         "gpt-oss-safeguard-120b",
         "gemma4-31b",
+        ERGO_MODEL_ID,
         KIMI_K3_1_PRO_MODEL_ID,
         GLM_5_3_MODEL_ID,
         GLM_5_3_FLASH_MODEL_ID,
@@ -258,37 +259,31 @@ mod tests {
     /// writes the top-level field only and leaves client kwargs alone.
     #[test]
     fn inkling_effort_is_sent_top_level_only() {
-        for effort in ["minimal", "low", "medium", "high", "xhigh"] {
-            let resolved = resolve("inkling-2-small", json!(effort), ModelSelection::Explicit);
-            let Ok(EffectiveReasoningEffort::Set(set)) = resolved else {
-                panic!("{effort} must be accepted");
-            };
-            let mut request = serde_json::from_value::<Map<String, Value>>(json!({
-                "model": "inkling-2-small",
-                "messages": [{"role": "developer", "content": "Be concise"}],
-                "chat_template_kwargs": {"other": true}
-            }))
-            .unwrap();
-            apply_model_request_policy(
-                &mut request,
-                "inkling-2-small",
-                EffectiveReasoningEffort::Set(set),
-            );
-            assert_eq!(request["reasoning_effort"], effort);
-            assert_eq!(request["chat_template_kwargs"], json!({"other": true}));
-            assert_eq!(request["messages"][0]["role"], "system");
-        }
+        for model in ["inkling-2-small", "inkling-2-small-uncensored"] {
+            for effort in ["minimal", "low", "medium", "high", "xhigh"] {
+                let resolved = resolve(model, json!(effort), ModelSelection::Explicit);
+                let Ok(EffectiveReasoningEffort::Set(set)) = resolved else {
+                    panic!("{model} {effort} must be accepted");
+                };
+                let mut request = serde_json::from_value::<Map<String, Value>>(json!({
+                    "model": model,
+                    "messages": [{"role": "developer", "content": "Be concise"}],
+                    "chat_template_kwargs": {"other": true}
+                }))
+                .unwrap();
+                apply_model_request_policy(&mut request, model, EffectiveReasoningEffort::Set(set));
+                assert_eq!(request["reasoning_effort"], effort);
+                assert_eq!(request["chat_template_kwargs"], json!({"other": true}));
+                assert_eq!(request["messages"][0]["role"], "system");
+            }
 
-        // No effort named: nothing is written, and the renderer's own default
-        // is the catalog default (high).
-        let mut request = Map::new();
-        apply_model_request_policy(
-            &mut request,
-            "inkling-2-small",
-            EffectiveReasoningEffort::Unchanged,
-        );
-        assert!(request.get("reasoning_effort").is_none());
-        assert!(request.get("chat_template_kwargs").is_none());
+            // No effort named: nothing is written, and the renderer's own default
+            // is the catalog default (high).
+            let mut request = Map::new();
+            apply_model_request_policy(&mut request, model, EffectiveReasoningEffort::Unchanged);
+            assert!(request.get("reasoning_effort").is_none());
+            assert!(request.get("chat_template_kwargs").is_none());
+        }
     }
 
     /// `none` leaks the model's working into `content` and `max` only aliases
@@ -498,6 +493,7 @@ mod tests {
     #[test]
     fn mandatory_models_drop_thinking_off_switches_and_keep_the_rest() {
         for model in [
+            ERGO_MODEL_ID,
             GLM_5_3_MODEL_ID,
             GLM_5_3_FLASH_MODEL_ID,
             GPT_OSS_120B_MODEL_ID,
@@ -585,5 +581,13 @@ mod tests {
             EffectiveReasoningEffort::Unchanged,
         );
         assert_eq!(gpt_oss["messages"][0]["role"], "developer");
+
+        let mut ergo = body(json!({"model": ERGO_MODEL_ID, "messages": messages}));
+        apply_model_request_policy(
+            &mut ergo,
+            ERGO_MODEL_ID,
+            EffectiveReasoningEffort::Unchanged,
+        );
+        assert_eq!(ergo["messages"][0]["role"], "developer");
     }
 }

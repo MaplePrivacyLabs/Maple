@@ -53,7 +53,7 @@ function isSelectableChatModel(model: OpenSecretModel): boolean {
 }
 
 const FALLBACK_ALIAS_TARGETS = {
-  [QUICK_MODEL_ALIAS]: "deepseek-v4-1-flash",
+  [QUICK_MODEL_ALIAS]: "ergo",
   [POWERFUL_MODEL_ALIAS]: "glm-5-3"
 } as const;
 

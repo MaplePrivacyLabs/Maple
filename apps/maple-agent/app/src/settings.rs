@@ -75,6 +75,100 @@ pub struct SidebarOrder {
     pub created_before_ms: i64,
 }
 
+/// Which chat surface a composer text draft belongs to on one computer.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ComposerDraftTarget {
+    NewTask,
+    Session { id: String },
+}
+
+/// Stable viewer-local identity for a composer text draft; a remote task or
+/// new-task draft belongs to its computer on this desktop.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub struct ComposerDraftKey {
+    pub computer: Option<String>,
+    pub target: ComposerDraftTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ComposerDraftEntry {
+    pub key: ComposerDraftKey,
+    pub text: String,
+    #[serde(default)]
+    pub updated_ms: i64,
+}
+
+pub const MAX_COMPOSER_DRAFTS: usize = 200;
+pub const MAX_COMPOSER_DRAFT_TEXT_BYTES: usize = 256 * 1024;
+pub const MAX_COMPOSER_DRAFTS_BYTES: usize = 2 * 1024 * 1024;
+
+/// Account-owned controller state for unsent composer text drafts across
+/// sessions and new chats. Stored only on the viewing desktop; never sent over
+/// the remote protocol.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ComposerDrafts {
+    pub entries: Vec<ComposerDraftEntry>,
+}
+
+impl ComposerDrafts {
+    pub fn entries_for_computer(
+        &self,
+        computer: Option<&str>,
+    ) -> std::collections::HashMap<ComposerDraftTarget, String> {
+        let mut map = std::collections::HashMap::new();
+        for entry in &self.entries {
+            if entry.key.computer.as_deref() == computer && !entry.text.is_empty() {
+                map.insert(entry.key.target.clone(), entry.text.clone());
+            }
+        }
+        map
+    }
+
+    pub fn set(&mut self, key: ComposerDraftKey, text: Option<String>, updated_ms: i64) {
+        self.entries.retain(|entry| entry.key != key);
+        if let Some(text) = text
+            && !text.is_empty()
+            && text.len() <= MAX_COMPOSER_DRAFT_TEXT_BYTES
+        {
+            self.entries.push(ComposerDraftEntry {
+                key,
+                text,
+                updated_ms: updated_ms.max(0),
+            });
+        }
+        self.prune_for_persistence();
+    }
+
+    /// Keep newest valid drafts within host validation bounds so persistence
+    /// smoothly evicts old drafts instead of failing.
+    pub fn prune_for_persistence(&mut self) {
+        self.entries.retain(|entry| {
+            !entry.text.is_empty() && entry.text.len() <= MAX_COMPOSER_DRAFT_TEXT_BYTES
+        });
+        self.entries.sort_by(|a, b| {
+            b.updated_ms
+                .cmp(&a.updated_ms)
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        let mut seen = std::collections::HashSet::new();
+        self.entries.retain(|entry| seen.insert(entry.key.clone()));
+        self.entries.truncate(MAX_COMPOSER_DRAFTS);
+        while !self.entries.is_empty()
+            && serde_json::to_vec(self)
+                .map(|bytes| bytes.len() > MAX_COMPOSER_DRAFTS_BYTES)
+                .unwrap_or(true)
+        {
+            self.entries.pop();
+        }
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AppSettings {
     /// Whether tool cards show input/output payloads by default.
@@ -339,6 +433,12 @@ struct PendingSidebarOrder {
     order: SidebarOrder,
 }
 
+#[derive(Clone)]
+struct PendingComposerDrafts {
+    backend: std::sync::Arc<crate::backend::AgentBackend>,
+    drafts: ComposerDrafts,
+}
+
 struct SettingsCache {
     generation: u64,
     value: AppSettings,
@@ -348,6 +448,10 @@ struct SettingsCache {
     sidebar_orders: std::collections::BTreeMap<String, SidebarOrder>,
     /// Account-owned writes stay in memory and never enter global UI settings.
     pending_sidebar_orders: std::collections::BTreeMap<String, PendingSidebarOrder>,
+    /// Shared account snapshots for per-session and new-task composer drafts.
+    composer_drafts: std::collections::BTreeMap<String, ComposerDrafts>,
+    /// Account-owned draft writes coalesced off the UI thread and flushed on Quit.
+    pending_composer_drafts: std::collections::BTreeMap<String, PendingComposerDrafts>,
     sink: Option<SettingsSink>,
 }
 
@@ -360,6 +464,8 @@ static CACHE: std::sync::LazyLock<std::sync::Mutex<SettingsCache>> =
             words: Default::default(),
             sidebar_orders: Default::default(),
             pending_sidebar_orders: Default::default(),
+            composer_drafts: Default::default(),
+            pending_composer_drafts: Default::default(),
             sink: None,
         })
     });
@@ -387,6 +493,8 @@ pub fn clear_decrypted_cache() {
     // context. Normal navigation and Quit flush them before this boundary.
     cache.pending_sidebar_orders.clear();
     cache.sidebar_orders.clear();
+    cache.pending_composer_drafts.clear();
+    cache.composer_drafts.clear();
     // Retain unsynchronized edits privately for this generation, but stop
     // retries until an Open snapshot supplies a fresh host attachment.
     cache.sink = None;
@@ -404,6 +512,8 @@ pub fn discard_decrypted_cache() {
     cache.words.clear();
     cache.pending_sidebar_orders.clear();
     cache.sidebar_orders.clear();
+    cache.pending_composer_drafts.clear();
+    cache.composer_drafts.clear();
     cache.sink = None;
     cache.generation = cache.generation.wrapping_add(1);
 }
@@ -520,6 +630,77 @@ pub(crate) fn retire_sidebar_account(user: &str) {
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache.sidebar_orders.remove(user);
     cache.pending_sidebar_orders.remove(user);
+    cache.composer_drafts.remove(user);
+    cache.pending_composer_drafts.remove(user);
+}
+
+pub(crate) fn cached_composer_drafts(user: &str) -> Option<ComposerDrafts> {
+    CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .composer_drafts
+        .get(user)
+        .cloned()
+}
+
+/// A late host reply cannot replace drafts already edited by another screen.
+pub(crate) fn install_composer_drafts(user: String, mut drafts: ComposerDrafts) -> ComposerDrafts {
+    drafts.prune_for_persistence();
+    CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .composer_drafts
+        .entry(user)
+        .or_insert(drafts)
+        .clone()
+}
+
+/// Update one composer draft entry in the account cache and stage it for
+/// background host persistence. Set `flush_now` on switch/send/delete so it
+/// writes off the UI thread immediately; leave it `false` while typing so the
+/// background writer coalesces edits every ~2s and `flush_pending()` flushes
+/// the latest keystroke synchronously on Quit/sign-out.
+pub(crate) fn stage_composer_draft(
+    backend: std::sync::Arc<crate::backend::AgentBackend>,
+    user: String,
+    key: ComposerDraftKey,
+    text: Option<String>,
+    flush_now: bool,
+) {
+    let now = timestamp_ms();
+    let changed = {
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = cache.composer_drafts.entry(user.clone()).or_default();
+        let before = entry.clone();
+        entry.set(key, text, now);
+        if *entry == before {
+            false
+        } else {
+            let snapshot = entry.clone();
+            cache.pending_composer_drafts.insert(
+                user,
+                PendingComposerDrafts {
+                    backend,
+                    drafts: snapshot,
+                },
+            );
+            true
+        }
+    };
+    if changed && flush_now {
+        queue_flush(None);
+    }
+}
+
+pub(crate) fn flush_composer_drafts_in_background() {
+    let has_pending = !CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pending_composer_drafts
+        .is_empty();
+    if has_pending {
+        queue_flush(None);
+    }
 }
 
 /// Queue account-owned ordering through the same Quit barrier as
@@ -655,11 +836,12 @@ fn queue_flush(ack: Option<SettingsAck>) {
 }
 
 fn synchronize_once() -> Result<(), HostFailure> {
-    let (generation, sink, patch, words, sidebar_orders) = {
+    let (generation, sink, patch, words, sidebar_orders, composer_drafts) = {
         let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if cache.pending.is_empty()
             && cache.words.is_empty()
             && cache.pending_sidebar_orders.is_empty()
+            && cache.pending_composer_drafts.is_empty()
         {
             return Ok(());
         }
@@ -669,6 +851,7 @@ fn synchronize_once() -> Result<(), HostFailure> {
             cache.pending.clone(),
             cache.words.clone(),
             cache.pending_sidebar_orders.clone(),
+            cache.pending_composer_drafts.clone(),
         )
     };
     match sink.ok_or_else(|| {
@@ -717,7 +900,7 @@ fn synchronize_once() -> Result<(), HostFailure> {
     {
         let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if cache.generation != generation {
-            return if sidebar_orders.is_empty() {
+            return if sidebar_orders.is_empty() && composer_drafts.is_empty() {
                 Ok(())
             } else {
                 Err(HostFailure::new(
@@ -768,6 +951,38 @@ fn synchronize_once() -> Result<(), HostFailure> {
             first_error.get_or_insert(error);
         }
     }
+    for (user, pending) in composer_drafts {
+        {
+            let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.generation != generation || cache.sink.is_none() {
+                first_error.get_or_insert_with(|| {
+                    HostFailure::new(
+                        "composer-drafts-sync-state-changed",
+                        "Maple settings state changed; composer drafts remain pending",
+                    )
+                });
+                break;
+            }
+        }
+        let result = pending.backend.runtime_handle().block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                pending
+                    .backend
+                    .call_presented::<()>("set_composer_drafts", (&user, pending.drafts.clone())),
+            )
+            .await
+            .map_err(|_| {
+                HostFailure::new(
+                    "composer-drafts-sync-timeout",
+                    "Maple composer drafts synchronization timed out",
+                )
+            })?
+        });
+        if let Err(error) = complete_composer_drafts(generation, &user, &pending, result) {
+            first_error.get_or_insert(error);
+        }
+    }
     first_error.map_or(Ok(()), Err)
 }
 
@@ -789,6 +1004,28 @@ fn complete_sidebar_order(
             })
     {
         cache.pending_sidebar_orders.remove(user);
+    }
+    Ok(())
+}
+
+fn complete_composer_drafts(
+    generation: u64,
+    user: &str,
+    pending: &PendingComposerDrafts,
+    result: Result<(), HostFailure>,
+) -> Result<(), HostFailure> {
+    result?;
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.generation == generation
+        && cache
+            .pending_composer_drafts
+            .get(user)
+            .is_some_and(|current| {
+                current.drafts == pending.drafts
+                    && std::sync::Arc::ptr_eq(&current.backend, &pending.backend)
+            })
+    {
+        cache.pending_composer_drafts.remove(user);
     }
     Ok(())
 }
@@ -1043,6 +1280,8 @@ pub(crate) fn install_test_settings(value: AppSettings) {
         words: Default::default(),
         sidebar_orders: Default::default(),
         pending_sidebar_orders: Default::default(),
+        composer_drafts: Default::default(),
+        pending_composer_drafts: Default::default(),
         sink: None,
     };
 }
@@ -1061,6 +1300,8 @@ pub(crate) fn install_test_store(store: std::sync::Arc<maple_agent::store::Store
         words: Default::default(),
         sidebar_orders: Default::default(),
         pending_sidebar_orders: Default::default(),
+        composer_drafts: Default::default(),
+        pending_composer_drafts: Default::default(),
         sink: Some(SettingsSink::Test(store)),
     };
 }
@@ -1461,6 +1702,8 @@ mod tests {
             words: Default::default(),
             sidebar_orders: Default::default(),
             pending_sidebar_orders: Default::default(),
+            composer_drafts: Default::default(),
+            pending_composer_drafts: Default::default(),
             sink: None,
         };
         edit_cache(|settings| settings.theme = "dark".into());
@@ -1549,5 +1792,120 @@ mod tests {
         let mut host = before;
         merge_patch(&mut host, &patch);
         assert_eq!(host, after);
+    }
+
+    #[test]
+    fn composer_drafts_prune_evicts_oldest_and_drops_empty_or_oversized() {
+        let mut drafts = ComposerDrafts::default();
+        for index in 0..(MAX_COMPOSER_DRAFTS + 5) {
+            drafts.set(
+                ComposerDraftKey {
+                    computer: None,
+                    target: ComposerDraftTarget::Session {
+                        id: format!("s-{index}"),
+                    },
+                },
+                Some(format!("draft {index}")),
+                index as i64 + 1,
+            );
+        }
+        assert_eq!(drafts.entries.len(), MAX_COMPOSER_DRAFTS);
+        assert!(
+            drafts.entries.iter().all(|entry| entry.updated_ms >= 6),
+            "oldest drafts are evicted first"
+        );
+        // Oversized text is ignored for persistence without failing.
+        drafts.set(
+            ComposerDraftKey {
+                computer: None,
+                target: ComposerDraftTarget::NewTask,
+            },
+            Some("x".repeat(MAX_COMPOSER_DRAFT_TEXT_BYTES + 1)),
+            10_000,
+        );
+        assert!(
+            !drafts
+                .entries
+                .iter()
+                .any(|entry| entry.key.target == ComposerDraftTarget::NewTask)
+        );
+        // Empty text removes the existing entry.
+        let latest_key = ComposerDraftKey {
+            computer: None,
+            target: ComposerDraftTarget::Session {
+                id: format!("s-{}", MAX_COMPOSER_DRAFTS + 4),
+            },
+        };
+        drafts.set(latest_key.clone(), Some(String::new()), 20_000);
+        assert!(!drafts.entries.iter().any(|entry| entry.key == latest_key));
+    }
+
+    #[test]
+    fn composer_drafts_preserve_newer_edits_and_retire_on_lock_or_reset() {
+        let _guard = SETTINGS_IO_LOCK.lock();
+        install_test_settings(AppSettings::default());
+        let backend = std::sync::Arc::new(
+            crate::backend::AgentBackend::for_test("http://127.0.0.1:9".into(), String::new())
+                .unwrap(),
+        );
+        let key_local = ComposerDraftKey {
+            computer: None,
+            target: ComposerDraftTarget::Session { id: "s1".into() },
+        };
+        let key_remote = ComposerDraftKey {
+            computer: Some("peer-1".into()),
+            target: ComposerDraftTarget::NewTask,
+        };
+        stage_composer_draft(
+            backend.clone(),
+            "account".into(),
+            key_local.clone(),
+            Some("local draft".into()),
+            false,
+        );
+        let old = CACHE.lock().unwrap().pending_composer_drafts["account"].clone();
+        stage_composer_draft(
+            backend.clone(),
+            "account".into(),
+            key_remote.clone(),
+            Some("remote new chat".into()),
+            false,
+        );
+        let generation = CACHE.lock().unwrap().generation;
+        // A late acknowledgement for the earlier snapshot must not clear the newer edit.
+        complete_composer_drafts(generation, "account", &old, Ok(())).unwrap();
+        let cached = cached_composer_drafts("account").unwrap();
+        assert_eq!(
+            cached
+                .entries_for_computer(None)
+                .get(&key_local.target)
+                .map(String::as_str),
+            Some("local draft")
+        );
+        assert_eq!(
+            cached
+                .entries_for_computer(Some("peer-1"))
+                .get(&key_remote.target)
+                .map(String::as_str),
+            Some("remote new chat")
+        );
+        assert!(
+            CACHE
+                .lock()
+                .unwrap()
+                .pending_composer_drafts
+                .contains_key("account")
+        );
+        let current = CACHE.lock().unwrap().pending_composer_drafts["account"].clone();
+        complete_composer_drafts(generation, "account", &current, Ok(())).unwrap();
+        assert!(
+            !CACHE
+                .lock()
+                .unwrap()
+                .pending_composer_drafts
+                .contains_key("account")
+        );
+        retire_sidebar_account("account");
+        assert!(cached_composer_drafts("account").is_none());
     }
 }

@@ -178,7 +178,7 @@ settings-agent-instructions = 에이전트 지침
 settings-settings-save = 저장
 settings-settings-clear = 지우기
 settings-settings-integrations = 연동
-settings-settings-manage-integrations-here-enable-coding-agents-to-make-them-availa = 여기에서 연동을 관리해요. 코딩 에이전트를 사용 설정하면 메시지 입력창에서 사용할 수 있고, 작업마다 선택하면 돼요.
+settings-settings-manage-integrations-here-enable-coding-agents-to-make-them-availa = 여기에서 연동을 관리해요. 사용 설정한 코딩 에이전트는 새 작업에 기본으로 선택돼요. 작업별 메시지 입력창에서 선택을 바꿀 수 있어요.
 settings-settings-detecting-integrations = 연동 감지 중…
 settings-settings-no-supported-integrations-detected-on-this-device = 이 기기에서 지원되는 연동을 찾지 못했어요.
 settings-settings-enabled = 사용 중
@@ -1603,6 +1603,16 @@ chat-trust-denied = 프로젝트를 신뢰하지 않는 상태로 유지해요
 chat-trust-description = 프로젝트를 신뢰하면 Maple이 에이전트 스킬을 포함해 프로젝트에서 제공하는 지침을 사용할 수 있어요. 이러한 지침은 에이전트가 작업하고 도구를 사용하는 방식에 영향을 줄 수 있어요. 이 선택은 나중에 프로젝트 메뉴에서 변경할 수 있어요.
 chat-remove-description = 프로젝트가 사이드바에서 사라지고 해당 작업은 보관됨으로 이동하며, 그곳에서 복원할 수 있어요. 파일은 삭제되지 않아요.
 chat-delete-description = 작업과 대화 기록이 영구적으로 삭제돼요. 에이전트가 프로젝트에 작성한 파일은 그대로 남아요.
+chat-select-task = 작업 선택
+chat-selected-task-count = 작업 { $count }개 선택됨
+chat-clear-task-selection = 작업 선택 해제
+chat-task-selected = 일괄 작업용으로 선택됨
+chat-delete-selected-tasks-title = 선택한 작업을 삭제할까요?
+chat-delete-selected-tasks-description = 작업 { $count }개를 영구적으로 삭제해요. 이 작업은 되돌릴 수 없어요.
+chat-delete-selected-tasks = 작업 { $count }개 삭제
+chat-bulk-delete-in-progress = 작업 일괄 삭제가 이미 진행 중이에요.
+chat-bulk-delete-complete = 작업 { $count }개를 삭제했어요.
+chat-bulk-delete-incomplete = 작업 { $total }개 중 { $deleted }개를 삭제했고 { $failed }개는 삭제하지 못했어요. { $error }
 chat-settle = 마무리
 chat-archive = 보관
 chat-unpin-task = 작업 고정 해제
@@ -2250,6 +2260,8 @@ chat-staging-open-failed = 첨부 파일을 열지 못했어요: { $error }
 chat-subscribe-history-failed = 작업 기록을 구독하지 못했어요: { $error }
 # $error is an untranslated diagnostic.
 chat-mode-change-error = 모드를 변경하지 못했어요: { $error }
+# $error is an untranslated diagnostic when reading the new task's integrations before sending fails.
+chat-new-task-integrations-read-failed = 전송하기 전에 새 작업의 연동을 읽지 못했어요: { $error }
 # $name is an integration name; $error is an untranslated diagnostic.
 chat-integration-change-error = { $name } 연동을 변경하지 못했어요: { $error }
 # $error is an untranslated diagnostic.

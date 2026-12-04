@@ -11,7 +11,7 @@ pub struct KeyPair {
 }
 
 pub fn generate_key_pair() -> KeyPair {
-    let secret = StaticSecret::random_from_rng(OsRng);
+    let secret = StaticSecret::random();
     let public = X25519PublicKey::from(&secret);
     KeyPair { secret, public }
 }

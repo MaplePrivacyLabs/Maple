@@ -20,6 +20,8 @@ mod ordering;
 mod paging;
 #[path = "sidebar_prefix.rs"]
 mod prefix;
+#[path = "sidebar_selection.rs"]
+mod selection;
 use super::computers::{
     Computer, Destination, Navigate, ProjectRenameRequest, ProjectTarget, TaskAction,
     TaskActionRequest,
@@ -71,6 +73,8 @@ pub(crate) struct BrowseState {
     /// Application Vim's row. Other computers' sidebars name a task by its
     /// computer, so it travels in that form.
     vim_selected: Option<SidebarTarget>,
+    selected_tasks: HashSet<SidebarItemKey>,
+    selection_anchor: Option<SidebarItemKey>,
     catalog: catalog::Catalog,
     computers: computers::ComputerBrowseState,
 }
@@ -159,6 +163,9 @@ pub(super) enum SidebarEvent {
     ConfirmTaskDelete {
         target: SidebarItemKey,
         title: String,
+    },
+    ConfirmTasksDelete {
+        targets: Vec<SidebarItemKey>,
     },
     PreferencesChanged,
     ProjectsChanged(Vec<RecentProjectRoot>),
@@ -262,6 +269,8 @@ impl TaskTarget {
 /// session list changes instead of on every frame.
 pub(super) struct SidebarRow {
     pub(super) id: Arc<str>,
+    selection_key: Arc<SidebarItemKey>,
+    selection_id: SharedString,
     pub(super) element_id: SharedString,
     /// Hover group that reveals the row's action buttons.
     pub(super) group: SharedString,
@@ -292,18 +301,36 @@ pub(super) struct SidebarRow {
 }
 
 impl SidebarRow {
-    fn build(session: &AgentSessionSummary, project_name: &str, connection: &str) -> Self {
-        Self::build_scoped(session, project_name, connection, &session.id)
+    fn build(
+        session: &AgentSessionSummary,
+        project_name: &str,
+        connection: &str,
+        computer: Option<String>,
+    ) -> Self {
+        let selection_key = Arc::new(SidebarItemKey {
+            computer,
+            id: session.id.clone(),
+        });
+        Self::build_scoped(
+            session,
+            project_name,
+            connection,
+            selection_key,
+            &session.id,
+        )
     }
 
     fn build_scoped(
         session: &AgentSessionSummary,
         project_name: &str,
         connection: &str,
+        selection_key: Arc<SidebarItemKey>,
         id: &str,
     ) -> Self {
         Self {
             id: Arc::from(session.id.as_str()),
+            selection_key,
+            selection_id: SharedString::from(format!("select-session-{id}")),
             element_id: SharedString::from(format!("session-{id}")),
             group: SharedString::from(format!("task-row-{id}")),
             rename_id: SharedString::from(format!("rename-session-{id}")),
@@ -640,6 +667,8 @@ pub(super) struct Sidebar {
     // What the screen pushes in.
     sessions: Vec<AgentSessionSummary>,
     selected: Option<String>,
+    selected_tasks: HashSet<SidebarItemKey>,
+    selection_anchor: Option<SidebarItemKey>,
     activity: TaskActivity,
     recent_roots: Vec<String>,
     application_vim_enabled: bool,
@@ -854,6 +883,8 @@ impl Sidebar {
                 }),
                 target => target,
             }),
+            selected_tasks: self.selected_tasks.clone(),
+            selection_anchor: self.selection_anchor.clone(),
             catalog: self.manual_catalog.clone(),
             computers: self.computer_browse_state(),
         }
@@ -864,6 +895,8 @@ impl Sidebar {
             return;
         }
         self.manual_catalog = state.catalog;
+        self.selected_tasks = state.selected_tasks;
+        self.selection_anchor = state.selection_anchor;
         let mut sort_changed = self.order_query_dirty || self.view.sort != state.view.sort;
         self.view = state.view;
         self.collapsed_projects = state.collapsed_projects;
@@ -978,6 +1011,8 @@ impl Sidebar {
             chat,
             sessions: Vec::new(),
             selected: None,
+            selected_tasks: HashSet::new(),
+            selection_anchor: None,
             activity: TaskActivity::default(),
             recent_roots: Vec::new(),
             application_vim_enabled,
@@ -1214,6 +1249,16 @@ impl Sidebar {
 
     /// Forget tasks that left the app (their project was removed).
     pub(super) fn forget_tasks(&mut self, ids: &[String], cx: &mut Context<Self>) {
+        let computer = self.backend.remote_host().map(str::to_owned);
+        for id in ids {
+            self.forget_selected_task(
+                &SidebarItemKey {
+                    computer: computer.clone(),
+                    id: id.clone(),
+                },
+                cx,
+            );
+        }
         self.forget_task_order(ids, cx);
         self.forget_page_tasks(ids);
         let before = self.pinned_tasks.len();
@@ -1489,7 +1534,11 @@ impl Sidebar {
     }
 
     #[cfg(test)]
-    pub(super) fn set_filter_for_test(&mut self, filter: &str, cx: &mut Context<Self>) {
+    pub(in crate::ui::chat) fn set_filter_for_test(
+        &mut self,
+        filter: &str,
+        cx: &mut Context<Self>,
+    ) {
         self.filter = filter.to_lowercase();
         self.ensure_computer_pages(cx);
         self.rebuild_sections();
@@ -2115,11 +2164,17 @@ impl Sidebar {
         if fresh {
             return;
         }
+        let computer = self.backend.remote_host().map(str::to_owned);
         self.rows = self
             .sessions
             .iter()
             .map(|session| {
-                SidebarRow::build(session, &self.root_name(&session.project_root), connection)
+                SidebarRow::build(
+                    session,
+                    &self.root_name(&session.project_root),
+                    connection,
+                    computer.clone(),
+                )
             })
             .collect();
     }
@@ -4255,15 +4310,18 @@ impl Sidebar {
         } = task;
         let row = &self.rows[index];
         let is_selected = selected == Some(&*row.id);
+        let bulk_selected = self.selected_tasks.contains(row.selection_key.as_ref());
         let activity = (!archived)
             .then(|| self.session_activity(&row.id))
             .flatten();
         let session_id = Arc::clone(&row.id);
+        let selection_key = row.selection_key.clone();
+        let long_press_key = row.selection_key.clone();
         let rung = TaskRung::of(task);
         let pin_task_id = Arc::clone(&row.id);
         let rename_field = self.task_rename_field(&row.id, cx);
         let renaming = rename_field.is_some();
-        let hover_bg = if is_selected {
+        let hover_bg = if is_selected || bulk_selected {
             theme::bg_sidebar_row_selected_hover()
         } else {
             theme::bg_sidebar_row_hover()
@@ -4273,7 +4331,7 @@ impl Sidebar {
         let menu_open = self.popup.is_open(&SidebarPopup::Task(row.id.clone()));
         let row_bg = if menu_open {
             hover_bg
-        } else if is_selected {
+        } else if is_selected || bulk_selected {
             theme::bg_sidebar_row_selected()
         } else {
             theme::bg_sidebar()
@@ -4293,7 +4351,7 @@ impl Sidebar {
                 self.activity_description(activity, &row.metadata),
                 |row, text| row.aria_description(text),
             )
-            .aria_selected(is_selected)
+            .aria_selected(is_selected || bulk_selected)
             .when(application_selected, |row| row.aria_active_descendant())
             .group(row.group.clone())
             .flex()
@@ -4304,7 +4362,7 @@ impl Sidebar {
             .py_1()
             .rounded(ROW_RADIUS)
             .text_sm()
-            .when(is_selected, |row| {
+            .when(is_selected || bulk_selected, |row| {
                 row.bg(gpui::rgb(theme::bg_sidebar_row_selected()))
             })
             .text_color(gpui::rgb(theme::text_sidebar()))
@@ -4316,8 +4374,17 @@ impl Sidebar {
             .when(!renaming && !self.dragging, |row| {
                 row.hover(|style| style.cursor_pointer())
             })
-            .on_click(cx.listener(move |_this, _event, _window, cx| {
-                cx.emit(SidebarEvent::Select(session_id.to_string()));
+            .on_click(cx.listener(move |this, event, _window, cx| {
+                if this.task_selection_click(&selection_key, event, cx) {
+                    cx.stop_propagation();
+                } else {
+                    cx.emit(SidebarEvent::Select(session_id.to_string()));
+                }
+            }))
+            .on_aux_click(cx.listener(move |this, event, _window, cx| {
+                if this.task_selection_long_press(&long_press_key, event, cx) {
+                    cx.stop_propagation();
+                }
             }))
             // The rename field takes the title's line.
             .child(
@@ -4350,7 +4417,7 @@ impl Sidebar {
             .when_some(activity, |row_element, activity| {
                 row_element.child(activity_indicator(&row.spinner_id, activity))
             })
-            .when(is_pinned, |row_element| {
+            .when(is_pinned && self.selected_tasks.is_empty(), |row_element| {
                 row_element.child(
                     div()
                         .id(row.pin_id.clone())
@@ -4372,16 +4439,22 @@ impl Sidebar {
                         .child(icon("pin", px(13.), theme::accent())),
                 )
             })
-            .when(!renaming && !self.dragging, |el| {
-                el.child(self.task_hover_actions(
-                    row,
-                    TaskTarget::Own(row.id.clone()),
-                    (is_pinned, rung),
-                    hover_bg,
-                    window,
-                    cx,
-                ))
-            })
+            .when(
+                !renaming && !self.dragging && self.selected_tasks.is_empty(),
+                |el| {
+                    el.child(self.task_hover_actions(
+                        row,
+                        TaskTarget::Own(row.id.clone()),
+                        (is_pinned, rung),
+                        hover_bg,
+                        window,
+                        cx,
+                    ))
+                },
+            )
+            // Out of flow, so source order does not change the row layout.
+            // Paint and hit-test above the title and ordinary row actions.
+            .child(self.selection_checkbox(row, bulk_selected, cx))
     }
 }
 
@@ -4501,6 +4574,9 @@ impl Render for Sidebar {
                         self.list.clone(),
                     )),
             )
+            .when(!self.selected_tasks.is_empty(), |sidebar| {
+                sidebar.child(self.render_selection_bar(cx))
+            })
             // Settings stays opaque outside this cached, fading subtree.
             .child(div().h(px(54.)).flex_none())
     }

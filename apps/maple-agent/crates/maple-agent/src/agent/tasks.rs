@@ -402,7 +402,9 @@ impl AgentRuntimeHandle {
 
     /// The row of a new task of `kind`, not recorded yet: in the requested
     /// project or the runtime's, on the requested model or the runtime's,
-    /// with the servers it asks for or those on for new tasks.
+    /// with the servers it asks for or those on for new tasks. New desktop
+    /// tasks snapshot Settings-enabled external agents; ACP-created tasks
+    /// leave that choice unset.
     pub(super) async fn new_task_row(
         &self,
         runtime: &AgentRuntime,
@@ -413,7 +415,7 @@ impl AgentRuntimeHandle {
             Some(path) if !path.trim().is_empty() => normalize_project_root(Path::new(path))?,
             _ => runtime.project_root(),
         };
-        let (config, mcp_servers) = {
+        let (config, mcp_servers, external_agents) = {
             let _settings = self.lock_settings().await;
             self.verify_generation().await?;
             let config = load_project_config_inner(self.paths(), &self.user_id, &root)
@@ -424,7 +426,12 @@ impl AgentRuntimeHandle {
                     servers_with_project_defaults(self.paths(), &self.user_id, &root, servers)?;
             }
             let chosen = servers_for_new_task(&servers, request.mcp_server_names.as_deref())?;
-            (config, chosen)
+            let external_agents = if kind == TaskKind::Desktop {
+                super::integrations::external_agents_on(self.paths(), &self.user_id)
+            } else {
+                Vec::new()
+            };
+            (config, chosen, external_agents)
         };
         ensure_session_project_root_is_visible(&root, &config.removed_project_roots)?;
         let fallback_title = match kind {
@@ -445,6 +452,9 @@ impl AgentRuntimeHandle {
             pi_ai::now_ms(),
         );
         set_chosen_servers(&mut row, mcp_servers);
+        if kind == TaskKind::Desktop {
+            super::external_agents::set_chosen_providers(&mut row, external_agents);
+        }
         // Built-in CUA set up on this device is on for any new task when
         // the composer asks for it, or by the default for new tasks.
         if let Some(cua_on) = super::cua::choice_for_new_task(
