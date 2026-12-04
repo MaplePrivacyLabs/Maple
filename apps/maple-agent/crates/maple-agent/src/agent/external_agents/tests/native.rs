@@ -8,7 +8,7 @@ use pi_ai::{AssistantContent, Message, ThinkingLevel};
 use super::end_to_end::{choose_for_task, declared_agent_tools, switch_on_in_settings};
 use super::*;
 use crate::agent::external_agents::driver::TurnOutcome;
-use crate::agent::external_agents::native::{Ended, report, run_prompt};
+use crate::agent::external_agents::native::{Ended, SubagentApprovalTarget, report, run_prompt};
 use crate::agent::external_agents::owner::AgentInfo;
 use crate::agent::provider::{MAPLE_API, MAPLE_PROVIDER};
 use crate::agent::tests::{
@@ -412,26 +412,141 @@ fn child_asks_to_write(harness: &Harness) {
     });
 }
 
+fn assert_legacy_permission_prompt(encoded: Value, reason: crate::agent::AgentPermissionReason) {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct LegacyPrompt {
+        reason: crate::agent::AgentPermissionReason,
+        tool: String,
+        action: String,
+        call_id: Option<String>,
+    }
+    let earlier: LegacyPrompt = serde_json::from_value(encoded).unwrap();
+    assert_eq!(earlier.reason, reason);
+    assert_eq!(earlier.tool, "bash");
+    assert_eq!(earlier.action, "touch denied.txt");
+    assert_eq!(earlier.call_id, None);
+}
+
 #[tokio::test]
 async fn child_permission_card_belongs_to_parent_and_denial_prevents_execution() {
     let harness = Harness::new().await;
     let task = maple_task(&harness).await;
     child_asks_to_write(&harness);
-    harness.faux.push_text("Permission was denied.");
-    harness.faux.push_text("The child could not write.");
+    harness
+        .faux
+        .push_tool_call("bash", json!({"command": "touch allowed.txt"}));
+    harness.faux.push_text("Created the second file.");
+    harness.faux.push_text("The child finished.");
     let mut run = harness.send(&task, "Delegate").await;
     let (request_id, prompt) = permission_card(&harness, &task, 0).await;
     assert_eq!(prompt.tool, "bash");
     assert_eq!(prompt.action, "touch denied.txt");
+    assert_eq!(prompt.call_id, None);
+    let encoded = serde_json::to_value(&prompt).unwrap();
+    assert_eq!(
+        encoded["subagent"]["row"],
+        json!({"runId":"external-maple-1","occurrence":1})
+    );
+    assert_eq!(encoded["subagent"]["name"], "Maple (maple-1)");
+    assert!(encoded.get("callId").is_none());
+    assert_legacy_permission_prompt(encoded, prompt.reason);
+    let target = prompt.subagent.unwrap();
+    assert_eq!(target.name, "Maple (maple-1)");
+    let runtime = harness.runtime().await;
+    let live = runtime.external_agents.live_rows(&task).await;
+    assert_eq!(live[0].live.as_ref(), Some(&target.row));
+    assert_eq!(live[0].persisted, target.persisted);
+    let row_id = &live[0].id;
     assert!(
         harness
             .service
             .answer_question(&request_id, DENY.into())
             .await
     );
+    let (request_id, prompt) = permission_card(&harness, &task, 1).await;
+    assert_eq!(prompt.subagent.as_ref(), Some(&target));
+    assert_eq!(prompt.action, "touch allowed.txt");
+    let activity = activity_rows(&harness).pop().unwrap();
+    assert_eq!(activity.status, "running");
+    assert_eq!(
+        activity.declined,
+        ["touch denied.txt: the user declined it."]
+    );
+    assert!(
+        harness
+            .service
+            .answer_question(&request_id, "Allow once".into())
+            .await
+    );
     assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
     assert!(!harness.project.path().join("denied.txt").exists());
+    assert!(harness.project.path().join("allowed.txt").exists());
     assert!(tool_results(&harness.faux.requests()[2])[0].contains("declined this tool call"));
+    let activity = activity_rows(&harness).pop().unwrap();
+    assert_eq!(activity.status, "completed");
+    assert_eq!(
+        activity.declined,
+        ["touch denied.txt: the user declined it."]
+    );
+    assert_eq!(activity.commands[0].command, "touch allowed.txt");
+    assert_eq!(activity.commands.len(), 1);
+    let detail = harness.handle.load_session(task.clone()).await.unwrap();
+    let row = detail
+        .timeline
+        .iter()
+        .find(|row| row.id == *row_id)
+        .unwrap();
+    let payload = &row.output.as_ref().unwrap()["structuredContent"][ACTIVITY_KEY];
+    assert_eq!(payload["declined"], json!(activity.declined));
+    assert_eq!(
+        payload["refusals"],
+        json!([{"action": "touch denied.txt", "kind": "declined"}])
+    );
+}
+
+#[tokio::test]
+async fn a_child_approval_on_agent_send_marks_the_continuation_row() {
+    let harness = Harness::new().await;
+    let task = maple_task(&harness).await;
+    harness.faux.push_message(vec![start("Look around")]);
+    harness.faux.push_text("Ready.");
+    harness.faux.push_tool_call(
+        AGENT_SEND_TOOL,
+        json!({"provider": "maple", "agent_id": "maple-1", "prompt": "Create a file"}),
+    );
+    let classifier = harness.classifier.clone();
+    harness.faux.push_fn(move |_| {
+        classifier.set_hazard(Some("other_destructive"));
+        faux_message(vec![faux_tool_call(
+            "bash",
+            json!({"command":"touch allowed.txt"}),
+        )])
+    });
+    harness.faux.push_text("Created it.");
+    harness.faux.push_text("Done.");
+
+    let mut run = harness.send(&task, "Delegate twice").await;
+    let (request_id, prompt) = permission_card(&harness, &task, 0).await;
+    let target = prompt.subagent.unwrap();
+    let runtime = harness.runtime().await;
+    let rows = runtime.external_agents.live_rows(&task).await;
+    assert_eq!(rows[0].live.as_ref(), Some(&target.row));
+    assert_eq!(target.row.occurrence, 2);
+    assert!(harness.recorder.events().iter().any(|event| matches!(
+        event,
+        AgentServiceEvent::Run { event: AgentRunEvent::TimelineItem(item), .. }
+            if item.id == rows[0].id
+                && item.label.as_ref().and_then(|label| label.name.as_deref()) == Some(AGENT_SEND_TOOL)
+    )));
+    assert!(
+        harness
+            .service
+            .answer_question(&request_id, "Allow once".into())
+            .await
+    );
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    assert!(harness.project.path().join("allowed.txt").exists());
 }
 
 #[tokio::test]
@@ -992,6 +1107,9 @@ async fn agent_cancel_withdraws_a_background_subagents_card() {
     assert!(result_text(&started).starts_with("Status: running"));
     let (request_id, prompt) = permission_card(&harness, &task, 0).await;
     assert_eq!(prompt.action, "touch denied.txt");
+    let rows = runtime.external_agents.live_rows(&task).await;
+    assert_eq!(rows[0].id, "row-1");
+    assert_eq!(rows[0].live, Some(prompt.subagent.unwrap().row));
 
     let cancelled = runtime
         .external_agents
@@ -1020,14 +1138,10 @@ async fn a_fifth_agent_of_any_provider_is_refused_before_a_child_starts() {
     load(&harness, &task).await;
     let runtime = harness.runtime().await;
     let registry = &runtime.external_agents;
-    registry.set_test_search_path(fixtures.search_path());
+    let mut call = direct_call(&harness, &task, "row-codex").await;
+    call.login_path = Some(fixtures.search_path());
 
-    let codex = registry
-        .start(
-            direct_call(&harness, &task, "row-codex").await,
-            codex_start("Fix it", false),
-        )
-        .await;
+    let codex = registry.start(call, codex_start("Fix it", false)).await;
     assert!(result_text(&codex).starts_with("Status: completed"));
     for job in 1..=3 {
         harness.faux.push_text(&format!("Job {job} done."));
@@ -1054,11 +1168,10 @@ async fn a_fifth_agent_of_any_provider_is_refused_before_a_child_starts() {
         .await
         .unwrap_err();
     assert_eq!(refused, too_many_agents());
+    let mut call = direct_call(&harness, &task, "row-6").await;
+    call.login_path = Some(fixtures.search_path());
     let refused = registry
-        .start(
-            direct_call(&harness, &task, "row-6").await,
-            codex_start("One too many", false),
-        )
+        .start(call, codex_start("One too many", false))
         .await
         .unwrap_err();
     assert_eq!(refused, too_many_agents());
@@ -1345,6 +1458,7 @@ async fn a_turn_stopped_before_its_prompt_begins_never_starts_it() {
             &child_id,
             harness.project.path(),
             Some((model, parent.thinking_level())),
+            SubagentApprovalTarget::default(),
         )
         .await
         .unwrap();

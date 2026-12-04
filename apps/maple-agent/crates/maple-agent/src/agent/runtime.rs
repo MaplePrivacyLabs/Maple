@@ -925,7 +925,7 @@ impl AgentRuntime {
         let python_on = switches.enabled(ToolSwitch::Python);
         let shell = self.configure_core_session(
             &mut options,
-            &gate,
+            permission_extension(gate.clone(), None),
             &row.id,
             search_path.clone(),
             switches,
@@ -1006,12 +1006,12 @@ impl AgentRuntime {
     }
 
     /// Give a session the core tools, their options and the permission
-    /// extension holding `gate`, as a task and its Maple subagents share
+    /// extension, as a task and its Maple subagents share
     /// them. Returns the name of the shell tool it got.
     fn configure_core_session(
         &self,
         options: &mut AgentSessionOptions,
-        gate: &PermissionGate,
+        permission: Arc<dyn pi_coding_agent::extensions::Extension>,
         session_id: &str,
         search_path: Option<String>,
         switches: ToolSwitches,
@@ -1046,7 +1046,7 @@ impl AgentRuntime {
         options.builtin_tools = Some(tools.builtin);
         options.tools = tools.maple;
         options.extensions.push(tools.extension);
-        options.extensions.push(permission_extension(gate.clone()));
+        options.extensions.push(permission);
         Ok(tools.shell)
     }
 
@@ -1080,6 +1080,7 @@ impl AgentRuntime {
         child_id: &str,
         cwd: &Path,
         initial: Option<(Model, ThinkingLevel)>,
+        permissions: super::external_agents::SubagentApprovalTarget,
     ) -> Result<(AgentSession, &'static str), String> {
         let store = Arc::clone(&self.store);
         let (parent_id, id, cwd_string) = (
@@ -1113,7 +1114,7 @@ impl AgentRuntime {
             .unwrap_or_default();
         let shell = self.configure_core_session(
             &mut options,
-            &call.permissions,
+            permission_extension(call.permissions.clone(), Some(permissions)),
             child_id,
             call.login_path.clone(),
             tool_switches(&self.host.paths, &self.user_id),

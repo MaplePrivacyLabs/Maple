@@ -30,6 +30,7 @@ mod driver;
 mod machine;
 mod models;
 mod native;
+pub(super) use native::SubagentApprovalTarget;
 mod owner;
 mod records;
 mod skills;

@@ -31,11 +31,12 @@ use pi_coding_agent::extensions::{Extension, ExtensionContext, ToolCall, extensi
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
+use super::external_agents::SubagentApprovalTarget;
 use super::provider::{MAPLE_PROVIDER, SYSTEM_ONE_MODEL_ID};
 use super::questions::QuestionBroker;
 use super::{
-    AgentPermissionMode, AgentPermissionPrompt, AgentPermissionReason, AgentQuestion,
-    AgentQuestionOption,
+    ActivityRefusal, ActivityRefusalKind, AgentPermissionMode, AgentPermissionPrompt,
+    AgentPermissionReason, AgentQuestion, AgentQuestionOption,
 };
 
 /// The classifier that answers first.
@@ -475,17 +476,31 @@ const DENIED: &str = "The user declined this tool call. Do not try to get around
 const NOBODY_TO_ASK: &str = "This tool call needs the user's approval and no connected interface can show the request. Take another approach, or explain what needs approval.";
 const STOPPED: &str = "The run was stopped before this tool call was approved.";
 
-/// The card's question for a call. Its text is for interfaces that do not
-/// know `permission`; Maple's own cards word it from the fields there.
-/// `call_id` is the model's id for the call, when the call is the model's.
+/// Where the approval belongs in the transcript.
+enum PermissionSource<'a> {
+    Call(&'a str),
+    Subagent(&'a SubagentApprovalTarget),
+    External,
+}
+
+/// The question's plain text is a fallback for interfaces that do not read
+/// the structured permission prompt.
 fn card_question(
     tool: &str,
     input: &Value,
-    call_id: Option<&str>,
+    source: PermissionSource<'_>,
     reason: AgentPermissionReason,
-) -> AgentQuestion {
+) -> Result<AgentQuestion, Refusal> {
     let action = card_action(tool, input);
-    AgentQuestion {
+    let (call_id, subagent) = match source {
+        PermissionSource::Call(id) => (Some(id.to_owned()), None),
+        PermissionSource::Subagent(native) => {
+            // A child without a running turn can no longer act on an approval.
+            (None, Some(native.target().ok_or(Refusal::Stopped)?))
+        }
+        PermissionSource::External => (None, None),
+    };
+    Ok(AgentQuestion {
         multi_select: false,
         id: CARD_QUESTION_ID.to_string(),
         header: "Allow this action?".to_string(),
@@ -500,9 +515,10 @@ fn card_question(
             reason,
             tool: tool.to_string(),
             action,
-            call_id: call_id.map(str::to_string),
+            call_id,
+            subagent,
         }),
-    }
+    })
 }
 
 /// What the card shows of a call: its command or path where it has one.
@@ -589,6 +605,15 @@ pub(super) enum Refusal {
 }
 
 impl Refusal {
+    pub(super) fn for_activity(&self, action: String) -> Option<ActivityRefusal> {
+        let (kind, note) = match self {
+            Self::Declined(note) => (ActivityRefusalKind::Declined, note.clone()),
+            Self::NobodyToAsk => (ActivityRefusalKind::NoInterface, None),
+            Self::Stopped => return None,
+        };
+        Some(ActivityRefusal { action, kind, note })
+    }
+
     /// What the model that made the call is told.
     pub(super) fn for_model(&self) -> String {
         match self {
@@ -611,34 +636,36 @@ pub(super) struct PermissionGate {
 }
 
 impl PermissionGate {
-    /// Gate one of the task's own calls: nothing to let it run, or a
-    /// decision blocking it.
-    pub(super) async fn check(
+    /// Gate a model's call under the task's current permission mode.
+    async fn check(
         &self,
         call: &ToolCall,
         description: Option<&str>,
         cwd: &str,
         cancel: &CancellationToken,
-    ) -> Option<BeforeToolCallResult> {
+        native: Option<&SubagentApprovalTarget>,
+    ) -> Result<(), Refusal> {
         let mode = self.mode.get();
         if mode == AgentPermissionMode::FullAccess
             || USER_FACING_TOOLS.contains(&call.tool_name.as_str())
         {
-            return None;
+            return Ok(());
         }
+        let source = match native {
+            Some(native) => PermissionSource::Subagent(native),
+            None => PermissionSource::Call(&call.tool_call_id),
+        };
         self.judge(
             mode,
             &call.tool_name,
             description,
             &call.input,
-            Some(&call.tool_call_id),
+            source,
             cwd,
             false,
             cancel,
         )
         .await
-        .err()
-        .map(|refusal| BeforeToolCallResult::block(refusal.for_model()))
     }
 
     /// Gate what an external agent asks to do. The agent runs in its own
@@ -660,8 +687,17 @@ impl PermissionGate {
             return Ok(());
         }
         let reviewed = mode == AgentPermissionMode::Auto;
-        self.judge(mode, tool, description, input, None, cwd, reviewed, cancel)
-            .await
+        self.judge(
+            mode,
+            tool,
+            description,
+            input,
+            PermissionSource::External,
+            cwd,
+            reviewed,
+            cancel,
+        )
+        .await
     }
 
     /// Run a call the classifier clears, unless `reviewed` says another
@@ -673,7 +709,7 @@ impl PermissionGate {
         tool: &str,
         description: Option<&str>,
         input: &Value,
-        call_id: Option<&str>,
+        source: PermissionSource<'_>,
         cwd: &str,
         reviewed: bool,
         cancel: &CancellationToken,
@@ -693,7 +729,7 @@ impl PermissionGate {
         if cancel.is_cancelled() {
             return Err(Refusal::Stopped);
         }
-        let question = card_question(tool, input, call_id, reason);
+        let question = card_question(tool, input, source, reason)?;
         let answer = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(Refusal::Stopped),
@@ -709,11 +745,16 @@ impl PermissionGate {
     }
 }
 
-pub(super) fn permission_extension(gate: PermissionGate) -> Arc<dyn Extension> {
+pub(super) fn permission_extension(
+    gate: PermissionGate,
+    native: Option<SubagentApprovalTarget>,
+) -> Arc<dyn Extension> {
     extension("maple-permissions", move |api| {
         let gate = gate.clone();
+        let native = native.clone();
         api.on(move |call: ToolCall, context: ExtensionContext| {
             let gate = gate.clone();
+            let native = native.clone();
             async move {
                 let description = context
                     .all_tools()
@@ -725,9 +766,22 @@ pub(super) fn permission_extension(gate: PermissionGate) -> Arc<dyn Extension> {
                     .map(|cwd| cwd.display().to_string())
                     .unwrap_or_default();
                 let cancel = context.signal().unwrap_or_default();
-                Ok(gate
-                    .check(&call, description.as_deref(), &cwd, &cancel)
-                    .await)
+                let result = gate
+                    .check(
+                        &call,
+                        description.as_deref(),
+                        &cwd,
+                        &cancel,
+                        native.as_ref(),
+                    )
+                    .await;
+                if let Err(refusal) = result {
+                    if let Some(native) = native {
+                        native.record_refusal(&call, &refusal);
+                    }
+                    return Ok(Some(BeforeToolCallResult::block(refusal.for_model())));
+                }
+                Ok(None)
             }
         });
     })

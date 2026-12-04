@@ -632,28 +632,30 @@ impl AgentInfo {
     }
 
     pub(super) fn decorate_live_item(&self, item: &mut AgentTimelineItem) {
-        if item.live.is_none() {
-            return;
+        if item.live.is_some()
+            && let Some(persisted) = self.persisted_row(&item.id)
+        {
+            item.persisted = Some(persisted);
         }
-        let Some(runtime) = self.host.runtime.upgrade() else {
-            return;
-        };
+    }
+
+    pub(super) fn persisted_row(&self, row_id: &str) -> Option<AgentPersistedRowIdentity> {
+        let runtime = self.host.runtime.upgrade()?;
         match runtime.store.store().external_repaint_target(
             runtime.store.account(),
             &self.session_id,
-            &item.id,
+            row_id,
         ) {
-            Ok(Some(row)) => {
-                item.persisted = Some(AgentPersistedRowIdentity {
-                    task_id: self.session_id.clone(),
-                    rows_epoch: row.epoch,
-                    row_seq: row.row_seq,
-                    update_seq: row.update_seq,
-                })
-            }
-            Ok(None) => {}
+            Ok(Some(row)) => Some(AgentPersistedRowIdentity {
+                task_id: self.session_id.clone(),
+                rows_epoch: row.epoch,
+                row_seq: row.row_seq,
+                update_seq: row.update_seq,
+            }),
+            Ok(None) => None,
             Err(error) => {
-                log::warn!("Could not resolve the external agent's committed row: {error}")
+                log::warn!("Could not resolve the external agent's committed row: {error}");
+                None
             }
         }
     }

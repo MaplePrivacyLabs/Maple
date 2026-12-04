@@ -12,11 +12,12 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
 use pi_agent_core::{AgentEvent, AgentToolResult};
 use pi_ai::{AssistantMessageEvent, Content, Message, Model, ThinkingLevel};
+use pi_coding_agent::extensions::ToolCall;
 use pi_coding_agent::messages::SessionMessage;
 use pi_coding_agent::{
     AgentSession, AgentSessionError, AgentSessionEvent, PromptOptions, PromptOutcome,
@@ -39,12 +40,16 @@ use super::{
     latest_activity_label, lock, render_activity, subagent_row_id, tail_bounded, too_many_agents,
     unix_ms, unknown_agent,
 };
+use crate::agent::permissions::{Refusal, card_action};
 use crate::agent::runs::{next_timeline_revision, until_stopped};
 use crate::agent::runtime::{AgentRuntime, flush_session};
 use crate::agent::store::TaskStore;
 use crate::agent::tool_settings::ToolSwitch;
 use crate::agent::tools::set_tools_active;
-use crate::agent::{AgentLiveRowIdentity, AgentSubagent, AgentTimelineItem, ExternalAgentRef};
+use crate::agent::{
+    AgentLiveRowIdentity, AgentSubagent, AgentSubagentPermission, AgentTimelineItem,
+    ExternalAgentRef,
+};
 
 const START_CANCELLED: &str = "Maple subagent start cancelled.";
 
@@ -82,11 +87,12 @@ impl ExternalAgentRegistry {
             .subagent_parent(&call.session_id)
             .await
             .ok_or("Parent task is closed")?;
+        let permissions = SubagentApprovalTarget::default();
         let (child, shell, pending) = tokio::select! {
             biased;
             () = call.cancel_token.cancelled() => return Err(START_CANCELLED.into()),
             () = self.host.lifetime.cancelled() => return Err("Agent runtime stopped".into()),
-            result = prepare(&runtime, &call, &params, &cwd, &parent) => result?,
+            result = prepare(&runtime, &call, &params, &cwd, &parent, permissions.clone()) => result?,
         };
         let agent = {
             let _parent = runtime
@@ -131,6 +137,7 @@ impl ExternalAgentRegistry {
                 shell,
                 Arc::clone(&self.admission),
                 Some(pending),
+                permissions,
             ));
             session.native.insert(agent_id, Arc::clone(&agent));
             agent
@@ -231,8 +238,9 @@ impl ExternalAgentRegistry {
             .to_str()
             .ok_or("Invalid Maple subagent working folder")?;
         let cwd = Self::resolve_cwd(call, Some(cwd))?;
+        let permissions = SubagentApprovalTarget::default();
         let (child, shell) = tokio::select! {
-            result = runtime.subagent_session(call, &parent, &child_id, &cwd, None) => {
+            result = runtime.subagent_session(call, &parent, &child_id, &cwd, None, permissions.clone()) => {
                 result.map_err(|error| format!("{} ({error})", unavailable()))?
             },
             () = call.cancel_token.cancelled() => return Err(START_CANCELLED.into()),
@@ -266,6 +274,7 @@ impl ExternalAgentRegistry {
                 shell,
                 Arc::clone(&self.admission),
                 None,
+                permissions,
             ))
         });
         Ok(Arc::clone(agent))
@@ -335,6 +344,7 @@ async fn prepare(
     params: &AgentStartParams,
     cwd: &Path,
     parent: &AgentSession,
+    permissions: SubagentApprovalTarget,
 ) -> Result<(AgentSession, &'static str, PendingChild), String> {
     let options =
         TurnOptions::resolve(runtime, params.model.as_deref(), params.effort.as_deref()).await?;
@@ -359,7 +369,14 @@ async fn prepare(
     .await
     .map_err(|error| format!("Maple subagent task worker did not complete: {error}"))??;
     let (child, shell) = runtime
-        .subagent_session(call, parent, pending.id(), cwd, Some((model, level)))
+        .subagent_session(
+            call,
+            parent,
+            pending.id(),
+            cwd,
+            Some((model, level)),
+            permissions,
+        )
         .await?;
     Ok((child, shell, pending))
 }
@@ -474,8 +491,14 @@ impl NativeAgent {
         shell: &'static str,
         admission: Arc<Admission>,
         pending: Option<PendingChild>,
+        permissions: SubagentApprovalTarget,
     ) -> Self {
         let shared = Arc::new(shared);
+        // Each child session gets a fresh target, bound only when its owner starts.
+        permissions
+            .0
+            .set(Arc::downgrade(&shared))
+            .expect("a child has one owner");
         let (inbox, commands) = mpsc::unbounded_channel();
         let owner = Owner {
             shared: Arc::clone(&shared),
@@ -605,6 +628,50 @@ impl NativeAgent {
     }
 }
 
+/// The permission hook is installed before the child has an owner. Once the
+/// owner is attached, the hook reads the current turn's row from it.
+#[derive(Clone, Default)]
+pub(in crate::agent) struct SubagentApprovalTarget(Arc<OnceLock<Weak<Shared>>>);
+
+impl SubagentApprovalTarget {
+    pub(in crate::agent) fn target(&self) -> Option<AgentSubagentPermission> {
+        let shared = self.0.get()?.upgrade()?;
+        let (row, row_id) = {
+            let view = lock(&shared.view);
+            view.running?;
+            (
+                shared.live_identity(view.activity.turns),
+                view.row_id.clone(),
+            )
+        };
+        Some(AgentSubagentPermission {
+            row,
+            persisted: shared.info.persisted_row(&row_id),
+            name: format!("{} ({})", shared.info.entry.name, shared.info.agent_id),
+        })
+    }
+
+    pub(in crate::agent) fn record_refusal(&self, call: &ToolCall, refusal: &Refusal) {
+        let Some(shared) = self.0.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let action = card_action(&call.tool_name, &call.input);
+        let Some(refusal) = refusal.for_activity(action) else {
+            return;
+        };
+        {
+            let mut view = lock(&shared.view);
+            view.activity.record_refusal(refusal);
+            // Pi announced the call before checking permission. A blocked
+            // command belongs only in the list of actions that did not run.
+            view.activity
+                .commands
+                .retain(|command| command.id != call.tool_call_id);
+        }
+        shared.publish(None, false);
+    }
+}
+
 /// What the owner, the session's events and callers share: who the subagent
 /// is, and what it is doing.
 struct Shared {
@@ -728,13 +795,17 @@ impl Shared {
         }
     }
 
+    fn live_identity(&self, turn: u32) -> AgentLiveRowIdentity {
+        AgentLiveRowIdentity {
+            run_id: external_run_id(&self.info.agent_id),
+            occurrence: u64::from(turn),
+        }
+    }
+
     fn row(&self, view: &NativeView, result_text: Option<&str>) -> AgentTimelineItem {
         let mut item = activity_row_item(&view.row_id, &view.activity, unix_ms());
         item.revision = view.revision;
-        item.live = Some(AgentLiveRowIdentity {
-            run_id: external_run_id(&self.info.agent_id),
-            occurrence: u64::from(view.activity.turns),
-        });
+        item.live = Some(self.live_identity(view.activity.turns));
         if let Some(text) = result_text {
             item.output = Some(json!({
                 "text": text,
