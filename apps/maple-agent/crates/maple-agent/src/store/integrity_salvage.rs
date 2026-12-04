@@ -42,6 +42,7 @@ pub enum SalvageTable {
     McpServerSecrets,
     #[serde(rename = "mcp_oauth_credentials")]
     McpOAuthCredentials,
+    Memories,
     Tasks,
     Entries,
     TimelineRows,
@@ -64,6 +65,7 @@ impl SalvageTable {
             Self::McpServers => "mcp_servers",
             Self::McpServerSecrets => "mcp_server_secrets",
             Self::McpOAuthCredentials => "mcp_oauth_credentials",
+            Self::Memories => "memories",
             Self::Tasks => "tasks",
             Self::Entries => "entries",
             Self::TimelineRows => "timeline_rows",
@@ -96,6 +98,7 @@ impl SalvageTable {
             Self::McpServers => "mcp_servers NOT INDEXED",
             Self::McpOAuthCredentials => "mcp_oauth_credentials NOT INDEXED",
             Self::Tasks => "tasks NOT INDEXED",
+            Self::Memories => "memories NOT INDEXED",
             Self::Entries => "entries NOT INDEXED",
             Self::TimelineRows => "timeline_rows NOT INDEXED",
 
@@ -113,7 +116,7 @@ impl SalvageTable {
 }
 
 // Derived timeline rows never determine whether authoritative source is readable.
-const TABLES: [SalvageTable; 16] = [
+const TABLES: [SalvageTable; 17] = [
     SalvageTable::StoreMeta,
     SalvageTable::Accounts,
     SalvageTable::Credentials,
@@ -125,6 +128,7 @@ const TABLES: [SalvageTable; 16] = [
     SalvageTable::McpServerSecrets,
     SalvageTable::McpOAuthCredentials,
     SalvageTable::Tasks,
+    SalvageTable::Memories,
     SalvageTable::Entries,
     SalvageTable::ToolSummaries,
     SalvageTable::FileAttachments,
@@ -379,14 +383,17 @@ fn scan(source: &Connection) -> StoreResult<Scan> {
         SalvageTable::Entries,
         SalvageTable::ToolSummaries,
         SalvageTable::FileAttachments,
+        SalvageTable::Memories,
     ] {
         walk(source, table, |row, _| {
-            let task = row.get(match table {
+            let task = row.get::<_, Option<i64>>(match table {
                 SalvageTable::Entries => 1,
-                SalvageTable::FileAttachments => 2,
+                SalvageTable::FileAttachments | SalvageTable::Memories => 2,
                 _ => 0,
             })?;
-            if !exists(source, "tasks", task)? {
+            if let Some(task) = task
+                && !exists(source, "tasks", task)?
+            {
                 insert_bad(&mut bad_tasks, task)?;
             }
             Ok(())
@@ -446,6 +453,7 @@ fn scan(source: &Connection) -> StoreResult<Scan> {
 
 fn validate_metadata(source: &Connection) -> StoreResult<()> {
     let checks = [
+        "SELECT EXISTS(SELECT 1 FROM memories m NOT INDEXED WHERE (m.account_id IS NULL) = (m.task_id IS NULL) OR length(CAST(m.body AS BLOB)) NOT BETWEEN 1 AND 8192 OR (m.account_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM accounts WHERE id=m.account_id)))",
         "SELECT EXISTS(SELECT 1 FROM app_settings NOT INDEXED WHERE NOT json_valid(value))",
         "SELECT EXISTS(SELECT 1 FROM account_settings NOT INDEXED WHERE NOT json_valid(value))",
         "SELECT EXISTS(SELECT 1 FROM projects NOT INDEXED WHERE NOT json_valid(mcp_defaults))",
@@ -479,6 +487,7 @@ fn validate_metadata(source: &Connection) -> StoreResult<()> {
                     | SalvageTable::Entries
                     | SalvageTable::ToolSummaries
                     | SalvageTable::FileAttachments
+                    | SalvageTable::Memories
             ) {
                 return Err(StoreError::InvalidData);
             }
@@ -676,14 +685,15 @@ fn drop_reason(
 ) -> StoreResult<Option<SalvageReason>> {
     let task_column = match table {
         SalvageTable::Tasks => Some(0),
+        SalvageTable::Memories => Some(2),
         SalvageTable::Entries => Some(1),
         SalvageTable::ToolSummaries => Some(0),
         SalvageTable::FileAttachments => Some(2),
         _ => None,
     };
     if let Some(column) = task_column {
-        let id = row.get(column)?;
-        if tasks.contains(&id) {
+        let id: Option<i64> = row.get(column)?;
+        if id.is_some_and(|id| tasks.contains(&id)) {
             return Ok(Some(SalvageReason::UnreadableTask));
         }
     }
@@ -703,6 +713,7 @@ fn copy_rows(source: &Connection, destination: &mut Connection, scan: &Scan) -> 
         SalvageTable::McpServerSecrets,
         SalvageTable::McpOAuthCredentials,
         SalvageTable::Tasks,
+        SalvageTable::Memories,
         SalvageTable::Entries,
         SalvageTable::ToolSummaries,
         SalvageTable::FileAttachments,

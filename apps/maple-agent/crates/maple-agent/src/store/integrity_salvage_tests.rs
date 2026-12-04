@@ -95,9 +95,20 @@ fn upload(store: &Store, account: AccountId, task: &TaskRecord) -> String {
 
 #[test]
 fn invalid_source_drops_whole_task_and_keeps_readable_history_files_and_settings() {
+    use crate::store::MemoryScope::{Global, Session};
     let (_directory, store, account) = fixture();
+    crate::store::memory::tests::enable_notes(&store, account);
     let good = task(&store, account, 1);
     let bad = task(&store, account, 2);
+    let global = store
+        .create_memory(account, &bad.uuid, Global, PRIVATE_MARKER)
+        .unwrap();
+    let keep_note = store
+        .create_memory(account, &good.uuid, Session, PRIVATE_MARKER)
+        .unwrap();
+    let drop_note = store
+        .create_memory(account, &bad.uuid, Session, PRIVATE_MARKER)
+        .unwrap();
     let attachment = upload(&store, account, &good);
     upload(&store, account, &bad);
     store.write(Durability::Durable,|transaction| {
@@ -144,6 +155,24 @@ fn invalid_source_drops_whole_task_and_keeps_readable_history_files_and_settings
     assert_ne!(store.store_id().unwrap(), generation);
     assert!(store.task(account, &good.uuid).unwrap().is_some());
     assert!(store.task(account, &bad.uuid).unwrap().is_none());
+    assert_eq!(
+        store
+            .read_memory(account, &good.uuid, Global, &global.id)
+            .unwrap(),
+        Some(global)
+    );
+    assert_eq!(
+        store
+            .read_memory(account, &good.uuid, Session, &keep_note.id)
+            .unwrap(),
+        Some(keep_note)
+    );
+    assert!(
+        store
+            .read_memory(account, &good.uuid, Session, &drop_note.id)
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         store
             .read_attachment(account, &good.uuid, &attachment, 0, 1024)
@@ -417,6 +446,48 @@ fn candidate(source: &Connection) -> (Scan, Connection) {
     assert!(check.query([]).unwrap().next().unwrap().is_none());
     drop(check);
     (scanned, destination)
+}
+
+#[test]
+fn orphan_session_note_is_reported_but_orphan_account_note_refuses_salvage() {
+    use crate::store::MemoryScope::{Global, Session};
+    let (_dir, store, account) = fixture();
+    crate::store::memory::tests::enable_notes(&store, account);
+    let task = task(&store, account, 1);
+    let global = store
+        .create_memory(account, &task.uuid, Global, "keep")
+        .unwrap();
+    let session = store
+        .create_memory(account, &task.uuid, Session, "original")
+        .unwrap();
+    let guard = store.writer.lock().unwrap();
+    let source = guard.as_ref().unwrap();
+    source.pragma_update(None, "foreign_keys", false).unwrap();
+
+    source
+        .execute("UPDATE memories SET task_id=-1 WHERE id=?1", [&session.id])
+        .unwrap();
+    let (scanned, replacement) = candidate(source);
+    assert_eq!(scanned.preview.report.retained_tasks, 1);
+    let dropped = &scanned.preview.report.dropped_rows;
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(dropped[0].table, SalvageTable::Memories);
+    let retained: Vec<String> = replacement
+        .prepare("SELECT id FROM memories")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(retained, std::slice::from_ref(&global.id));
+
+    source
+        .execute(
+            "UPDATE memories SET account_id=-1 WHERE id=?1",
+            [&global.id],
+        )
+        .unwrap();
+    assert!(matches!(scan(source), Err(StoreError::InvalidData)));
 }
 
 #[test]

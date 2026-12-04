@@ -1915,6 +1915,8 @@ settings-tools-edit-description 523da135e4641fa8
 settings-tools-elsewhere 0b55ff94bbad3d16
 settings-tools-find 948863a5164cec2b
 settings-tools-find-description 60da49953d1d003d
+settings-tools-global-memory cdd630e18902dea7
+settings-tools-global-memory-description ab5fc49649686eee
 settings-tools-grep 2f5b6f6e85af65e0
 settings-tools-grep-description 4208d71ec4d598af
 settings-tools-intro 32c51b27f5f87b5d
@@ -1930,6 +1932,8 @@ settings-tools-read-image 4a5002e88afecc76
 settings-tools-read-image-description d62e2945b8ec1b49
 settings-tools-request-user-input 8bef7376f4e5cdb1
 settings-tools-request-user-input-description e6e090ce8b96b8d0
+settings-tools-session-memory 9169be59a8aa39cd
+settings-tools-session-memory-description 19e5e2eba5dc95a2
 settings-tools-shell 74a0843a2b2f8ff0
 settings-tools-shell-description 24e3f06e54e9fb4b
 settings-tools-todo-write cb5126cccc713622

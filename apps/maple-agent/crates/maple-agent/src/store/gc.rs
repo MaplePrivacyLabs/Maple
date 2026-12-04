@@ -10,6 +10,7 @@ use rusqlite::{OptionalExtension, Transaction, params, params_from_iter};
 use super::{AccountId, Store, StoreError, StoreResult};
 
 const ROW_CAP: usize = 1_000;
+const MEMORY_BYTES: &str = "length(CAST(body AS BLOB))+length(CAST(id AS BLOB))";
 const BYTE_CAP: u64 = 1024 * 1024;
 
 /// Cursors affect scheduling only. Durable tombstones remain the authority, and
@@ -149,6 +150,16 @@ impl Store {
                     return Ok(Some(progress));
                 }
             }
+            if let Some(progress) = delete_rowid_batch(
+                tx,
+                "memories",
+                "task_id",
+                task,
+                MEMORY_BYTES,
+                CollectionStage::TaskMetadata,
+            )? {
+                return Ok(Some(progress));
+            }
             if let Some(progress) = delete_summary_batch(tx, task)? {
                 return Ok(Some(progress));
             }
@@ -177,6 +188,7 @@ impl Store {
                 EXISTS(SELECT 1 FROM entries WHERE task_id=?1) OR
                 EXISTS(SELECT 1 FROM timeline_rows WHERE task_id=?1) OR
                 EXISTS(SELECT 1 FROM tool_summaries WHERE task_id=?1) OR
+                EXISTS(SELECT 1 FROM memories WHERE task_id=?1) OR
                 EXISTS(SELECT 1 FROM file_attachments WHERE task_id=?1)",
                 [task],
                 |row| row.get(0),
@@ -211,6 +223,7 @@ impl Store {
             if let Some(progress) = delete_mcp_secret_batch(tx, account)? { return Ok(progress); }
             if let Some(progress) = delete_mcp_oauth_batch(tx, account)? { return Ok(progress); }
             for (table, size) in [
+                ("memories", MEMORY_BYTES),
                 ("account_settings", "length(CAST(value AS BLOB))+length(CAST(key AS BLOB))"),
                 ("projects", "length(CAST(root AS BLOB))+coalesce(length(CAST(display_name AS BLOB)),0)+length(CAST(mcp_defaults AS BLOB))"),
                 ("mcp_servers", "length(CAST(key AS BLOB))+length(CAST(definition AS BLOB))"),

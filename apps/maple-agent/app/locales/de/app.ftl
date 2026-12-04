@@ -2555,3 +2555,7 @@ settings-tools-web = Web
 settings-tools-web-description = Das Web durchsuchen und öffentliche Seiten lesen.
 settings-tools-python = Python
 settings-tools-python-description = Python in einer Arbeitsumgebung ausführen, deren Variablen zwischen Aufrufen erhalten bleiben.
+settings-tools-global-memory = Globales Gedächtnis
+settings-tools-global-memory-description = Notizen projektübergreifend in deinem Konto speichern und abrufen.
+settings-tools-session-memory = Sitzungsgedächtnis
+settings-tools-session-memory-description = Notizen aus Aufgaben im selben Projekt speichern und abrufen.

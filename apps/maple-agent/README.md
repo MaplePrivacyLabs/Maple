@@ -96,6 +96,12 @@ agent runtime; its desktop Agent page points users to Maple Work.
   must still choose the correct folder and bounded scope, and deliberately
   detached processes can escape a Unix process group. `head` bounds output,
   not runtime.
+- Settings → Tools offers two memory tools, each off by default. Enable
+  `global_memory` to let Maple remember durable preferences across this
+  account's projects on the execution computer. Enable `session_memory`
+  to let it save decisions and their reasons with a task and recall them
+  from other tasks in the same project. Ask Maple to correct or forget a
+  note through the same tool.
 - A build that bundles CPython registers `python`, switched off by default;
   turn it on in Settings → Tools. It is a persistent scratchpad with one
   interpreter per loaded task, started on first use in the task's folder with

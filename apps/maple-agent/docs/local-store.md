@@ -64,7 +64,7 @@ authoritative lock is inside the store, so removal of a temporary IPC socket
 cannot create a second database owner.
 
 New database state includes task metadata, complete source entries, derived timeline
-rows, attachment metadata, preferences and dictionary words, sign-in credentials,
+rows, attachment metadata, saved memory notes, preferences and dictionary words, sign-in credentials,
 MCP definitions/secrets, send receipts and remote identities/grants. Sign-out
 keeps local history. Account deletion removes only that account's new-store
 records and owned attachment files after server success is confirmed. If the outcome is ambiguous, Maple
@@ -72,6 +72,12 @@ keeps the data and pending deletion intent. Automatic reconciliation is not
 implemented in this version; ordinary sign-in may remain blocked by that intent.
 An authentication failure by itself does not prove that the server account was
 deleted.
+
+Global memory belongs to the account on this host. Session memory belongs to
+its source task and is visible to the account's other tasks in the same
+project. Deleting the task removes those session notes from recall. Turning a
+memory tool off keeps its saved notes available if the user enables it again.
+Tool calls and results already recorded in a chat follow that chat's retention.
 
 Previous application data is untouched. This version does not inspect, import,
 adopt, rename, copy, delete or fall back to old settings, credentials, sessions,
