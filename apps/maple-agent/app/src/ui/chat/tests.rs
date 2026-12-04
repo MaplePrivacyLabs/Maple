@@ -5941,6 +5941,34 @@ mod state_tests {
         assert_eq!(rows[0].name, "docs");
     }
 
+    /// Maple switched on in Settings is on for a new task's draft, with
+    /// nothing to set up, and its row reads in the person's language; off
+    /// in Settings, the draft has no Maple row.
+    #[test]
+    fn test_draft_rows_offer_maple_only_while_settings_enable_it() {
+        use maple_agent::agent::AgentIntegrationAvailability;
+        let _locale = crate::ui::i18n::TestLocalizationGuard::enable();
+        let mut maple =
+            integration_card("maple", AgentIntegrationAvailability::Available, None, true);
+        maple.name = "Maple".to_string();
+        let rows = draft_mcp_rows(Vec::new(), std::slice::from_ref(&maple));
+        let [row] = &rows[..] else {
+            panic!("one Maple row: {rows:?}");
+        };
+        assert_eq!(row.name, "maple");
+        assert_eq!(row.display_name, "Maple");
+        assert_eq!(row.kind, AgentSessionIntegrationKind::ExternalAgent);
+        assert!(row.enabled && row.available);
+        crate::ui::i18n::apply_preference(Some("de"));
+        assert!(
+            crate::ui::chat::composer::composer_integration_description(row)
+                .starts_with("Erlaube einer Aufgabe, Arbeit an ein anderes Maple-Modell")
+        );
+
+        maple.enabled_for_new_tasks = false;
+        assert!(draft_mcp_rows(Vec::new(), &[maple]).is_empty());
+    }
+
     /// The integrations chip on the draft goes through the same handler
     /// as on a task. It shows the rows a new task would get, read from the
     /// configuration; a switch flipped there survives the chip being

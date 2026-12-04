@@ -1,26 +1,33 @@
 ---
 name: handoff
-description: Hand a self-contained piece of work to an external coding agent ({agents}) that runs in this project with its own context. Use when the user asks to delegate, hand off, or have another coding agent implement something.
+description: Hand a self-contained piece of work to another coding agent ({agents}) that runs in this project with its own context. Use when the user asks to delegate, hand off, or have another coding agent implement something.
 metadata:
   maple: external-agents
   argument-hint: "<what to hand off>"
 ---
 
-# Hand work to an external agent
+# Hand work to another agent
 
-Maple can start an external coding agent ({agents}) inside this project.
-The agent runs with its own context and its own account. It does not see
-this conversation. Some agents run under their own sandbox and approval
-settings, and Maple accepts their approval requests; others follow this
-task's permission mode, so the user or Maple may refuse what they ask, and
-the result lists what was not allowed. `list_agent_providers` says which.
-Its questions come to you: answer them
-with `agent_send`, and ask the user only when the answer is theirs to give.
+Maple can start another coding agent ({agents}) inside this project.
+The agent runs with its own context and does not see this conversation.
+An installed CLI agent uses its own account. A Maple subagent (`maple`) is
+another Maple model in this task: it can read and search files, run
+commands, edit and write files, and use the web, but it has no MCP servers,
+Python, computer use or subagents of its own.
+
+Some agents run under their own sandbox and approval settings, and Maple
+accepts their approval requests; others, Maple subagents included, follow
+this task's permission mode, so the user or Maple may refuse what they ask,
+and the result lists what was not allowed. `list_agent_providers` says
+which. An agent's questions come to you: answer them with `agent_send`, and
+ask the user only when the answer is theirs to give.
 
 ## Steps
 
-1. Call `list_agent_providers` first. If no provider is usable, tell the
-   user what is missing (install, PATH, or the provider’s sign-in command) and stop.
+1. Call `list_agent_providers` first. If it is not available or no provider
+   is usable, tell the user what is missing and stop: an agent switched off
+   in Settings > Integrations or in this task's Integrations menu, or a CLI's
+   install, PATH or sign-in command.
 2. Write a self-contained briefing. The agent has zero context, so the
    briefing must carry everything:
    - **Task**: what to do, in one or two sentences.

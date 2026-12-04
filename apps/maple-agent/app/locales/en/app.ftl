@@ -835,6 +835,9 @@ settings-integration-cua-name = Computer use
 settings-integration-cua-description = Let Maple see your screen and use apps on this computer for you: clicking, typing and scrolling.
 settings-integration-codex-description = Let a task hand work to the Codex CLI installed on this computer, with its own account.
 settings-integration-claude-description = Let a task hand work to the Claude Code CLI installed on this computer, with its own account.
+settings-integration-maple-description = Let a task hand work to another Maple model with its own context. Nothing to install or sign in to.
+# The status badge of an integration that comes with Maple, so there is nothing to install or detect.
+settings-integration-built-in = Built in
 # $date is a formatted date.
 settings-billing-renews = Renews { $date }
 # $date is a formatted date.

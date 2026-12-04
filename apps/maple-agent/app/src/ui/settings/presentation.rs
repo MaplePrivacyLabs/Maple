@@ -62,11 +62,15 @@ pub(super) fn permission(kind: maple_agent::agent::AgentIntegrationPermissionKin
     })
 }
 
-pub(super) fn integration_description(id: &str, fallback: &str) -> SharedString {
+/// A curated integration's description in the person's language, for its
+/// Settings card and its composer row. An integration without a translation
+/// keeps the host's English.
+pub(crate) fn integration_description(id: &str, fallback: &str) -> SharedString {
     match id {
         "cua-driver" => tr("settings-integration-cua-description"),
         "codex" => tr("settings-integration-codex-description"),
         "claude" => tr("settings-integration-claude-description"),
+        "maple" => tr("settings-integration-maple-description"),
         _ => fallback.to_string().into(),
     }
 }

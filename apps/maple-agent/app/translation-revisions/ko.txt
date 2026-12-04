@@ -1277,12 +1277,14 @@ settings-general-subtitle e4b68fdb2ab6a553
 settings-group-account b23e782b606d2b23
 settings-group-connections 90bead48136b7c36
 settings-group-workspace 21cecdca1fa874c6
+settings-integration-built-in 2badb8550535f38e
 settings-integration-claude-description bf2eaaa8b37f0a83
 settings-integration-codex-description de280620e34e9e60
 settings-integration-cua-description c62d0582efb4902a
 settings-integration-cua-name d722fc53e2befe3c
 settings-integration-install-claude cfa67599615e0568
 settings-integration-install-codex f2505116f461e834
+settings-integration-maple-description 6df220f8f6df34ba
 settings-integration-version d94dbeea131c72f3
 settings-keywords-about 14eb017c25602e9d
 settings-keywords-account 291c31da702e369d

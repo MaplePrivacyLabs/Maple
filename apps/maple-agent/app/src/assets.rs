@@ -85,6 +85,8 @@ assets!(
     "icons/lock.svg",
     "icons/mic.svg",
     "icons/maple-mark.svg",
+    // The mark alone in a square box, for the Maple subagent integration card.
+    "icons/maple-square-mark.svg",
     "icons/maple-wordmark.svg",
     "icons/maximize-2.svg",
     "icons/message-square.svg",
