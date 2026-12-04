@@ -1,7 +1,7 @@
 use crate::inference::auto_model::{
     auto_model_candidates, select_auto_model, AutoModelDecision, AutoModelError, AutoModelReason,
     AutoModelRequirements, AutoModelSelectionInput, ExcludedAutoCandidate, ModelAvailability,
-    PromptTokenEstimate, AUTO_MODEL_POLICY_VERSION,
+    PromptTokenEstimate, AUTO_MODEL_POLICY_VERSION, PAID_QUICK_THINKING_OFF_MODEL_ID,
 };
 use crate::inference::health::{ProbeClaimResult, ProbeLease, ShadowObservationMode};
 use crate::inference::{
@@ -1788,7 +1788,14 @@ pub(crate) fn resolve_inference_model<'a>(
     }
     let mode = ModelSelectionMode::from_requested_model(request.requested_model_id);
     let requirements = requirements();
-    let candidates = auto_model_candidates(mode, request.model_plan).unwrap_or_default();
+    let mut candidates = auto_model_candidates(mode, request.model_plan).unwrap_or_default();
+    if mode == ModelSelectionMode::AutoQuick
+        && request.model_plan == ModelPlan::Paid
+        && requirements.thinking_off
+        && !candidates.contains(&PAID_QUICK_THINKING_OFF_MODEL_ID)
+    {
+        candidates.push(PAID_QUICK_THINKING_OFF_MODEL_ID);
+    }
     let availability = provider_router.model_availability(proxy_router, &candidates);
     let sticky = provider_router.sticky_route(
         request.account_uuid,
@@ -1912,6 +1919,8 @@ struct ChatAutoRequirements<'a> {
     tools: Option<&'a Value>,
     /// The caller's own output limit, reserved alongside the prompt.
     max_tokens: usize,
+    /// True when the caller explicitly requested `reasoning_effort: "none"`.
+    thinking_off: bool,
 }
 
 impl<'a> ChatAutoRequirements<'a> {
@@ -1922,10 +1931,16 @@ impl<'a> ChatAutoRequirements<'a> {
                 .and_then(|tokens| usize::try_from(tokens).ok())
                 .unwrap_or(0)
         };
+        let thinking_off = body
+            .get("reasoning_effort")
+            .and_then(Value::as_str)
+            .and_then(crate::model_config::ReasoningEffort::parse)
+            == Some(crate::model_config::ReasoningEffort::None);
         Self {
             messages: body.get("messages").and_then(Value::as_array),
             tools: body.get("tools"),
             max_tokens: caller_limit("max_tokens").max(caller_limit("max_completion_tokens")),
+            thinking_off,
         }
     }
 
@@ -1935,6 +1950,7 @@ impl<'a> ChatAutoRequirements<'a> {
             kimi_tool_history_compatible: self
                 .messages
                 .is_none_or(|messages| tool_call_ids_are_kimi_compatible(messages)),
+            thinking_off: self.thinking_off,
             prompt_tokens: PromptTokenEstimate::Bounded {
                 upper_bound: chat_prompt_text_bytes(self.messages, self.tools)
                     .saturating_add(self.max_tokens),
@@ -2587,6 +2603,11 @@ fn remember_started_route(
     pinned: &PinnedCompletionRequest,
     route: &SelectedProviderRoute,
 ) {
+    // A thinking-off compatibility redirect must not overwrite the account's
+    // sticky `auto:quick` choice for normal Quick requests.
+    if pinned.intent.auto_model_reason() == Some(AutoModelReason::ThinkingOffCompatibility) {
+        return;
+    }
     provider_router.remember_route(&pinned.intent, route);
 }
 
@@ -8002,6 +8023,7 @@ mod tests {
         AutoModelRequirements {
             vision: false,
             kimi_tool_history_compatible: true,
+            thinking_off: false,
             prompt_tokens: PromptTokenEstimate::Known(16),
         }
     }
@@ -8665,6 +8687,7 @@ mod tests {
                 || AutoModelRequirements {
                     vision: false,
                     kimi_tool_history_compatible: false,
+                    thinking_off: false,
                     prompt_tokens: PromptTokenEstimate::Known(0),
                 },
             )
@@ -8842,5 +8865,80 @@ mod tests {
         .expect("explicit selection");
         assert!(resolved.auto_decision().is_none());
         assert!(!evaluated.get());
+    }
+
+    #[test]
+    fn paid_chat_auto_quick_with_reasoning_effort_none_uses_deepseek_without_sticky_pollution() {
+        use crate::model_config::{
+            AUTO_QUICK_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID, ERGO_MODEL_ID,
+        };
+        let provider_router = ProviderRouter::default();
+        let proxy_router = probe_test_proxy_router();
+        let account = Uuid::from_u128(42);
+        let surface = InferenceSurface::ChatCompletions;
+
+        let title_body = json!({
+            "model": AUTO_QUICK_MODEL_ID,
+            "reasoning_effort": "none",
+            "max_tokens": 15,
+            "messages": [{"role": "user", "content": "Summarize this"}]
+        });
+        let chat_req = ChatAutoRequirements::from_body(&title_body);
+        assert!(chat_req.thinking_off);
+        let exact = || chat_req.exact_tokens();
+        let resolved = resolve_inference_model(
+            &provider_router,
+            &proxy_router,
+            ModelResolutionRequest {
+                account_uuid: account,
+                surface,
+                requested_model_id: AUTO_QUICK_MODEL_ID,
+                alias_target: ERGO_MODEL_ID,
+                model_plan: ModelPlan::Paid,
+                excluded: None,
+            },
+            || chat_req.requirements(&exact),
+        )
+        .expect("thinking-off Paid Quick resolution");
+        assert_eq!(resolved.public_model_id(), DEEPSEEK_V4_1_FLASH_MODEL_ID);
+        assert_eq!(
+            resolved.auto_decision().expect("decision").reason,
+            AutoModelReason::ThinkingOffCompatibility
+        );
+
+        let intent = resolved.intent(
+            account,
+            AUTO_QUICK_MODEL_ID,
+            ModelPlan::Paid,
+            surface,
+            WorkloadClass::Interactive,
+        );
+        let selected = provider_router
+            .select_active_completion_route(&proxy_router, &intent)
+            .expect("Tinfoil DeepSeek route");
+        assert_eq!(selected.provider, ProviderId::Tinfoil);
+        let pinned = PinnedCompletionRequest::new(intent, selected.clone());
+        remember_started_route(&provider_router, &pinned, &selected);
+        assert_eq!(
+            provider_router.sticky_route(account, surface, AUTO_QUICK_MODEL_ID),
+            None,
+            "thinking-off compatibility redirect must not pollute sticky auto:quick memory"
+        );
+
+        // Next normal auto:quick request still lands on Ergo.
+        let normal = resolve_for_test(
+            &provider_router,
+            &proxy_router,
+            account,
+            surface,
+            AUTO_QUICK_MODEL_ID,
+            ModelPlan::Paid,
+        )
+        .expect("normal Quick");
+        assert_eq!(normal.public_model_id(), ERGO_MODEL_ID);
+        assert_eq!(
+            normal.auto_decision().expect("decision").reason,
+            AutoModelReason::Primary
+        );
     }
 }

@@ -15,8 +15,8 @@ use super::ModelSelectionMode;
 use crate::inference::health::MIN_CAPACITY_COOLDOWN;
 use crate::inference_planning::ConfiguredProviders;
 use crate::model_config::{
-    model_capabilities, model_context_window, ModelAliasTargets, ModelPlan, GLM_5_3_FLASH_MODEL_ID,
-    KIMI_K3_1_PRO_MODEL_ID,
+    model_capabilities, model_context_window, ModelAliasTargets, ModelPlan,
+    DEEPSEEK_V4_1_FLASH_MODEL_ID, GLM_5_3_FLASH_MODEL_ID, KIMI_K3_1_PRO_MODEL_ID,
 };
 use crate::web::responses::context_builder::model_uses_kimi_tool_call_ids;
 use std::cell::OnceCell;
@@ -32,6 +32,11 @@ pub(crate) const AUTO_MODEL_POLICY_VERSION: &str = "auto-model-v5";
 // Paid Quick prefers Amazon Ergo, so it reaches GLM Flash only after Ergo
 // (Maple i03) is unavailable.
 const PAID_QUICK_ALTERNATES: &[&str] = &[GLM_5_3_FLASH_MODEL_ID];
+/// Paid `auto:quick` compatibility target when a caller explicitly requests
+/// thinking off (`reasoning_effort: "none"`), e.g. shipped Maple Work
+/// title/summary calls with small `max_tokens` caps that mandatory-reasoning
+/// Ergo would truncate inside `<think>`.
+pub(crate) const PAID_QUICK_THINKING_OFF_MODEL_ID: &str = DEEPSEEK_V4_1_FLASH_MODEL_ID;
 // K3.1 Pro replaces the retired K3 only as Powerful's existing fallback.
 const PAID_POWERFUL_ALTERNATES: &[&str] = &[KIMI_K3_1_PRO_MODEL_ID];
 const FREE_ALTERNATES: &[&str] = &[];
@@ -65,6 +70,9 @@ pub(crate) enum AutoModelReason {
     RetainedHealthyChoice,
     /// Every earlier candidate was unavailable or incompatible.
     HealthFallback,
+    /// Paid Quick routed an explicit thinking-off (`reasoning_effort: "none"`)
+    /// request to a model that can disable reasoning.
+    ThinkingOffCompatibility,
 }
 
 impl AutoModelReason {
@@ -73,6 +81,7 @@ impl AutoModelReason {
             Self::Primary => "primary",
             Self::RetainedHealthyChoice => "retained_healthy_choice",
             Self::HealthFallback => "health_fallback",
+            Self::ThinkingOffCompatibility => "thinking_off_compatibility",
         }
     }
 }
@@ -161,6 +170,9 @@ pub(crate) struct AutoModelRequirements<'a> {
     /// False when the request carries assistant tool-call history whose ids
     /// are not in the form Kimi models require.
     pub(crate) kimi_tool_history_compatible: bool,
+    /// True when the caller explicitly requested thinking off
+    /// (`reasoning_effort: "none"`).
+    pub(crate) thinking_off: bool,
     pub(crate) prompt_tokens: PromptTokenEstimate<'a>,
 }
 
@@ -232,6 +244,24 @@ pub(crate) fn select_auto_model(
     // Order encodes the reason: a remembered alternate keeps its warmed route
     // while healthy, then the preferred model, then the remaining alternates.
     let excluded_model = input.excluded.map(|excluded| excluded.model_id.as_str());
+    if input.mode == ModelSelectionMode::AutoQuick
+        && input.plan == ModelPlan::Paid
+        && input.requirements.thinking_off
+        && Some(PAID_QUICK_THINKING_OFF_MODEL_ID) != excluded_model
+        && matches!(
+            (input.availability)(PAID_QUICK_THINKING_OFF_MODEL_ID),
+            ModelAvailability::Available(_)
+        )
+    {
+        return Ok(AutoModelDecision {
+            selector,
+            preferred_model_id: preferred,
+            chosen_model_id: PAID_QUICK_THINKING_OFF_MODEL_ID,
+            reason: AutoModelReason::ThinkingOffCompatibility,
+            rejected: Vec::new(),
+            policy_version: AUTO_MODEL_POLICY_VERSION,
+        });
+    }
     let sticky = input
         .sticky_model_id
         .and_then(|sticky| candidates.iter().copied().find(|c| *c == sticky))
@@ -374,6 +404,7 @@ mod tests {
         AutoModelRequirements {
             vision: false,
             kimi_tool_history_compatible: true,
+            thinking_off: false,
             prompt_tokens: PromptTokenEstimate::Known(1_000),
         }
     }
@@ -730,6 +761,7 @@ mod tests {
             &AutoModelRequirements {
                 vision: false,
                 kimi_tool_history_compatible: true,
+                thinking_off: false,
                 prompt_tokens: PromptTokenEstimate::Bounded {
                     upper_bound: candidate_window - 1,
                     exact: &exact,
@@ -748,6 +780,7 @@ mod tests {
                 &AutoModelRequirements {
                     vision: false,
                     kimi_tool_history_compatible: true,
+                    thinking_off: false,
                     prompt_tokens: PromptTokenEstimate::Bounded {
                         upper_bound: candidate_window * 3,
                         exact: &exact,
@@ -771,6 +804,7 @@ mod tests {
             requirements: AutoModelRequirements {
                 vision: false,
                 kimi_tool_history_compatible: true,
+                thinking_off: false,
                 prompt_tokens: PromptTokenEstimate::Bounded {
                     upper_bound: usize::MAX,
                     exact: &exact,
@@ -790,6 +824,7 @@ mod tests {
             AutoModelRequirements {
                 vision: false,
                 kimi_tool_history_compatible: true,
+                thinking_off: false,
                 prompt_tokens: PromptTokenEstimate::Bounded {
                     upper_bound: usize::MAX,
                     exact: &exact,
@@ -1118,5 +1153,68 @@ mod tests {
             }),
             Err(AutoModelError::NotAuto)
         );
+    }
+
+    #[test]
+    fn paid_quick_thinking_off_routes_to_deepseek_without_affecting_free_or_normal_quick() {
+        let all_healthy = availability(&[
+            (ERGO_MODEL_ID, available()),
+            (GLM_5_3_FLASH_MODEL_ID, available()),
+            (DEEPSEEK_V4_1_FLASH_MODEL_ID, available()),
+        ]);
+        let thinking_off = AutoModelRequirements {
+            thinking_off: true,
+            ..requirements()
+        };
+
+        // Paid Quick + thinking_off selects DeepSeek even when Ergo is healthy
+        // or GLM Flash is sticky.
+        for sticky in [None, Some(GLM_5_3_FLASH_MODEL_ID)] {
+            let decision = select(
+                ModelSelectionMode::AutoQuick,
+                ModelPlan::Paid,
+                sticky,
+                AutoModelRequirements {
+                    thinking_off: true,
+                    ..requirements()
+                },
+                &all_healthy,
+            )
+            .expect("thinking-off compatibility");
+            assert_eq!(decision.preferred_model_id, ERGO_MODEL_ID);
+            assert_eq!(decision.chosen_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
+            assert_eq!(decision.reason, AutoModelReason::ThinkingOffCompatibility);
+        }
+
+        // Free Quick never crosses into Pro DeepSeek even if thinking_off is set.
+        let free = select(
+            ModelSelectionMode::AutoQuick,
+            ModelPlan::Free,
+            None,
+            thinking_off,
+            &all_healthy,
+        )
+        .expect("free quick stays on Ergo");
+        assert_eq!(free.chosen_model_id, ERGO_MODEL_ID);
+        assert_eq!(free.reason, AutoModelReason::Primary);
+
+        // If DeepSeek is unavailable, Paid Quick falls back cleanly to Ergo.
+        let deepseek_down = availability(&[
+            (ERGO_MODEL_ID, available()),
+            (DEEPSEEK_V4_1_FLASH_MODEL_ID, unavailable(30)),
+        ]);
+        let fallback = select(
+            ModelSelectionMode::AutoQuick,
+            ModelPlan::Paid,
+            None,
+            AutoModelRequirements {
+                thinking_off: true,
+                ..requirements()
+            },
+            &deepseek_down,
+        )
+        .expect("falls back to Ergo when DeepSeek is down");
+        assert_eq!(fallback.chosen_model_id, ERGO_MODEL_ID);
+        assert_eq!(fallback.reason, AutoModelReason::Primary);
     }
 }

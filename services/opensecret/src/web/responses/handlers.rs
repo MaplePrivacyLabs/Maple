@@ -904,6 +904,7 @@ mod tests {
             || crate::inference::auto_model::AutoModelRequirements {
                 vision: false,
                 kimi_tool_history_compatible: true,
+                thinking_off: false,
                 prompt_tokens: crate::inference::auto_model::PromptTokenEstimate::Known(16),
             },
         )
@@ -932,6 +933,7 @@ mod tests {
                 || crate::inference::auto_model::AutoModelRequirements {
                     vision: false,
                     kimi_tool_history_compatible: true,
+                    thinking_off: false,
                     prompt_tokens: crate::inference::auto_model::PromptTokenEstimate::Known(16),
                 },
             )
@@ -5803,6 +5805,7 @@ fn resolve_title_model(
         || AutoModelRequirements {
             vision: false,
             kimi_tool_history_compatible: true,
+            thinking_off: false,
             prompt_tokens: PromptTokenEstimate::Known(count_tokens(title_prompt)),
         },
     )
@@ -8205,6 +8208,7 @@ async fn create_response_stream_inner(
                 // context is built, so Kimi history compatibility is not a
                 // request property here.
                 kimi_tool_history_compatible: true,
+                thinking_off: false,
                 prompt_tokens: PromptTokenEstimate::Known(required_prompt_tokens),
             },
         )

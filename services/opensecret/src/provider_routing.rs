@@ -1956,6 +1956,7 @@ mod tests {
                     requirements: AutoModelRequirements {
                         vision: false,
                         kimi_tool_history_compatible: true,
+                        thinking_off: false,
                         prompt_tokens: PromptTokenEstimate::Known(0),
                     },
                     availability: &|model| snapshot[model],
