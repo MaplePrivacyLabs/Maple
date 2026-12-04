@@ -3581,6 +3581,7 @@ impl ChatScreen {
                 this.pages.generation += 1;
                 this.pages.before = before;
                 this.pages.after = false;
+                this.pages.bottom_load = None;
                 this.pages.epoch = Some(epoch);
                 this.pages.loading = false;
                 this.pages.reconcile_snapshot(
@@ -7091,6 +7092,7 @@ impl ChatScreen {
                             this.pages.before = before;
                             this.pages.epoch = Some(epoch);
                             this.pages.after = false;
+                            this.pages.bottom_load = None;
                             this.pages.loading = false;
                             this.pages.snapshot_partial = live_has_more;
                             if let Some(plan) = plan.and_then(|item| plan_entries(&item)) {

@@ -1465,7 +1465,6 @@ chat-folder-shown = Carpetas mostradas: { $path }
 chat-full-output = Mostrar salida completa
 chat-conversation = Conversación
 chat-history-loading = Cargando historial…
-chat-history-newer = Cargar mensajes más recientes
 chat-jump-latest = Ir a lo más reciente
 chat-image-unavailable = Imagen no disponible
 chat-background = en segundo plano
