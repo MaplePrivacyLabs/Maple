@@ -910,6 +910,23 @@ impl ProviderClient {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_test_maple(
+        mut self,
+        instance: MapleInstanceId,
+        base_url: String,
+    ) -> Result<Self, ProviderClientError> {
+        self.maple.insert(
+            instance,
+            TinfoilTransport::Plain {
+                client: test_http_client()?,
+                base_url,
+                api_key: "test-maple-key".to_string(),
+            },
+        );
+        Ok(self)
+    }
+
     pub(crate) fn maple_readiness(&self) -> MapleReadiness {
         MapleReadiness {
             transports: self.maple.clone(),

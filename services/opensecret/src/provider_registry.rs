@@ -12,7 +12,7 @@ use crate::model_config::{
 };
 
 pub(crate) const SHADOW_ROUTING_POLICY_VERSION: &str = "routing-v2-weighted-v8";
-pub(crate) const MAPLE_ROUTING_POLICY_VERSION: &str = "routing-v2-maple-instances-v12";
+pub(crate) const MAPLE_ROUTING_POLICY_VERSION: &str = "routing-v2-maple-instances-v13";
 
 /// A backend-owned dedicated inference deployment. Its identity is internal to
 /// routing; customer pricing and accounting continue to use the Maple family.
@@ -249,27 +249,15 @@ const GLM_5_3_FLASH_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
     enabled: true,
 }];
 
-// Provider multipliers allocate 1% of fresh stock DeepSeek account buckets to
-// shared Tinfoil and 99% to dedicated i02: 70 * 10 : 100 * 693. i01 serves
-// uncensored only. Verified readiness and health gates exclude i02 until its
-// approved stock release is available; eligible sticky routes retain their
-// normal precedence over the initial allocation.
-const DEEPSEEK_V4_1_FLASH_ROUTES: &[ModelRouteSpec] = &[
-    ModelRouteSpec {
-        provider: ProviderId::Tinfoil,
-        provider_model_id: DEEPSEEK_V4_1_FLASH_MODEL_ID,
-        response_model_id: DEEPSEEK_V4_1_FLASH_MODEL_ID,
-        weight: 10,
-        enabled: true,
-    },
-    ModelRouteSpec {
-        provider: ProviderId::Maple(MapleInstanceId::I02),
-        provider_model_id: DEEPSEEK_V4_1_FLASH_MODEL_ID,
-        response_model_id: DEEPSEEK_V4_1_FLASH_MODEL_ID,
-        weight: 693,
-        enabled: true,
-    },
-];
+// Stock DeepSeek V4.1 Flash routes 100% to shared Tinfoil while dedicated i02
+// is drained for reprovisioning. i01 serves uncensored only.
+const DEEPSEEK_V4_1_FLASH_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
+    provider: ProviderId::Tinfoil,
+    provider_model_id: DEEPSEEK_V4_1_FLASH_MODEL_ID,
+    response_model_id: DEEPSEEK_V4_1_FLASH_MODEL_ID,
+    weight: 100,
+    enabled: true,
+}];
 
 // Preserve coverage of the normal shared/dedicated split independently of the
 // production maintenance topology. Provider multipliers allocate 1% shared and
@@ -695,12 +683,6 @@ mod tests {
                     DEEPSEEK_V4_1_FLASH_MODEL_ID
                 ),
                 (
-                    DEEPSEEK_V4_1_FLASH_MODEL_ID,
-                    ProviderId::Maple(MapleInstanceId::I02),
-                    DEEPSEEK_V4_1_FLASH_MODEL_ID,
-                    DEEPSEEK_V4_1_FLASH_MODEL_ID
-                ),
-                (
                     DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
                     ProviderId::Maple(MapleInstanceId::I01),
                     DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
@@ -734,32 +716,17 @@ mod tests {
     }
 
     #[test]
-    fn stock_deepseek_has_shared_and_i02_routes_under_one_public_identity() {
+    fn stock_deepseek_routes_exclusively_to_shared_tinfoil_under_one_public_identity() {
         let model = PROVIDER_REGISTRY
             .completion_model(DEEPSEEK_V4_1_FLASH_MODEL_ID)
             .expect("canonical DeepSeek model");
-        assert_eq!(model.routes.len(), 2);
-        assert_eq!(
-            model
-                .routes
-                .iter()
-                .map(|route| route.provider)
-                .collect::<Vec<_>>(),
-            [ProviderId::Tinfoil, ProviderId::Maple(MapleInstanceId::I02)]
-        );
-        assert_eq!(
-            model
-                .routes
-                .iter()
-                .map(|route| route.weight)
-                .collect::<Vec<_>>(),
-            [10, 693]
-        );
-        for route in model.routes {
-            assert_eq!(route.provider_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
-            assert_eq!(route.response_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
-            assert!(route.enabled);
-        }
+        assert_eq!(model.routes.len(), 1);
+        let route = model.routes[0];
+        assert_eq!(route.provider, ProviderId::Tinfoil);
+        assert_eq!(route.weight, 100);
+        assert_eq!(route.provider_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
+        assert_eq!(route.response_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
+        assert!(route.enabled);
         assert!(PROVIDER_REGISTRY
             .completion_model("deepseek-v4-1-flash-1017")
             .is_none());
@@ -771,11 +738,11 @@ mod tests {
         use crate::inference::ModelSelectionMode;
         use crate::model_config::{ModelAliasTargets, ModelPlan};
         let paid = ModelAliasTargets::for_plan(ModelPlan::Paid);
-        assert_eq!(paid.resolve("auto:quick"), DEEPSEEK_V4_1_FLASH_MODEL_ID);
+        assert_eq!(paid.resolve("auto:quick"), ERGO_MODEL_ID);
         assert_eq!(paid.resolve("auto:powerful"), GLM_5_3_MODEL_ID);
         assert_eq!(
             auto_model_candidates(ModelSelectionMode::AutoQuick, ModelPlan::Paid).unwrap(),
-            [DEEPSEEK_V4_1_FLASH_MODEL_ID, GLM_5_3_FLASH_MODEL_ID]
+            [ERGO_MODEL_ID, GLM_5_3_FLASH_MODEL_ID]
         );
         assert_eq!(
             auto_model_candidates(ModelSelectionMode::AutoPowerful, ModelPlan::Paid).unwrap(),
