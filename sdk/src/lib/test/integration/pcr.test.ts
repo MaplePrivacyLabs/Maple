@@ -228,6 +228,32 @@ test("serializes only the effective environment policy", () => {
   expect(serializePcrConfig()).not.toBe(serializePcrConfig({ environment: "development" }));
 });
 
+test("snapshots release verification as on by default", () => {
+  expect(snapshotPcrConfig().releaseVerification).toBe(true);
+  expect(snapshotPcrConfig({ releaseVerification: true }).releaseVerification).toBe(true);
+});
+
+test("snapshots a release verification opt-out", () => {
+  expect(snapshotPcrConfig({ releaseVerification: false }).releaseVerification).toBe(false);
+});
+
+test("a release verification snapshot ignores later caller mutation", () => {
+  const config: PcrConfig = { releaseVerification: false };
+  const snapshot = snapshotPcrConfig(config);
+  config.releaseVerification = true;
+  expect(snapshot.releaseVerification).toBe(false);
+});
+
+test("serializes an omitted release verification like an enabled one", () => {
+  expect(serializePcrConfig()).toBe(serializePcrConfig({ releaseVerification: true }));
+});
+
+test("serializes a release verification opt-out as a distinct policy", () => {
+  const enabled = serializePcrConfig({ pcr0Values: [CUSTOM_PCR0] });
+  const optedOut = serializePcrConfig({ pcr0Values: [CUSTOM_PCR0], releaseVerification: false });
+  expect(optedOut).not.toBe(enabled);
+});
+
 test("rejects unknown PCR0 values when remote attestation is disabled", async () => {
   const config: PcrConfig = {
     remoteAttestation: false
