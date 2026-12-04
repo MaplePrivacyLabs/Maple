@@ -664,10 +664,10 @@ impl ExternalAgentRegistry {
             .iter()
             .filter(|entry| providers.contains(&entry.id))
         {
-            if entry.transport == Transport::Native {
+            if entry.is_built_in() {
                 let _ = writeln!(
                     out,
-                    "- {}: {} is installed. {} Pass a Maple catalog model or omit `model` to use your current model. Use `effort` to choose a supported thinking level.",
+                    "- {}: {}, built in. {} Pass a Maple catalog model or omit `model` to use your current model. Use `effort` to choose a supported thinking level.",
                     entry.id, entry.name, entry.summary
                 );
                 continue;
