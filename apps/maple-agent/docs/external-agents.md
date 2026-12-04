@@ -282,6 +282,13 @@ the gate is the catalog entry's `approvals`: `task` for Grok Build and
 Antigravity, `agent` for Codex and Claude Code, whose requests are accepted
 once under their own settings.
 
+Maple subagents use the parent task's permission mode, including its Auto
+review. An approval card names the subagent and marks the transcript row for
+its current `agent_start` or `agent_send`, including background turns and on
+paired computers. The child receives a refusal as a tool result and can
+continue its turn. The transcript rows for Maple subagents and ACP agents
+list refused actions under "Not approved".
+
 ## Questions
 
 An agent's questions are for the model that started it. That model may answer
