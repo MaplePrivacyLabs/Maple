@@ -692,6 +692,14 @@ fn a_refusal_is_listed_and_its_command_did_not_run() {
         activity.declined,
         ["rm -rf build: the user declined it and said: not that"]
     );
+    assert_eq!(
+        activity.refusals,
+        [ActivityRefusal {
+            action: "rm -rf build".into(),
+            kind: ActivityRefusalKind::Declined,
+            note: Some("not that".into()),
+        }]
+    );
     assert_eq!(activity.commands[0].status, "failed");
 }
 
