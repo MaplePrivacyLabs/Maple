@@ -485,7 +485,7 @@ pub const ERGO_MODEL_ID: &str = "ergo";
 pub const KIMI_K3_1_PRO_MODEL_ID: &str = "kimi-k3-1-pro";
 pub const DEEPSEEK_V4_1_FLASH_MODEL_ID: &str = "deepseek-v4-1-flash";
 /// The Quick tier's preferred model on every plan.
-pub const QUICK_MODEL_ID: &str = DEEPSEEK_V4_1_FLASH_MODEL_ID;
+pub const QUICK_MODEL_ID: &str = ERGO_MODEL_ID;
 pub const DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID: &str = "deepseek-v4-1-flash-1017-uncensored";
 pub const DECISION_SMALL_MODEL_ID: &str = "decision-small";
 pub const DECISION_MEDIUM_MODEL_ID: &str = "decision-medium";
@@ -547,7 +547,7 @@ const PAID_MODEL_ALIAS_TARGETS: ModelAliasTargets = ModelAliasTargets {
 /// not picked one, the same on every plan. The agent runs locally and cannot
 /// follow a server-side model switch mid-task, so this is a suggestion for new
 /// tasks, not an alias. Clients that predate it ignore the field.
-const AGENT_DEFAULT_MODEL_ID: &str = DEEPSEEK_V4_1_FLASH_MODEL_ID;
+const AGENT_DEFAULT_MODEL_ID: &str = ERGO_MODEL_ID;
 
 /// Models outside the catalog send no sampling and replay no reasoning.
 const UNCATALOGED_RESPONSES_MODEL_CONFIG: ResponsesModelConfig = ResponsesModelConfig {
@@ -1182,7 +1182,7 @@ const MODEL_CONFIGS: &[ModelConfigEntry] = &[
         "Amazon Ergo",
         "Ergo",
         "Fast, high-capacity reasoning and tool-use model.",
-        ModelAccessTier::Pro,
+        ModelAccessTier::Free,
         ModelCapabilities::chat(true, false),
         &["New"],
         true,
@@ -1278,7 +1278,7 @@ const MODEL_CONFIGS: &[ModelConfigEntry] = &[
         "DeepSeek V4.1 Flash",
         "DeepSeek V4.1 Flash",
         "Long-context multimodal reasoning and tool-use model.",
-        ModelAccessTier::Free,
+        ModelAccessTier::Pro,
         ModelCapabilities::chat(true, true),
         &[],
         true,
@@ -1943,17 +1943,15 @@ mod tests {
     fn test_catalog_suggests_one_listed_agent_model_on_every_plan() {
         for plan in [ModelPlan::Free, ModelPlan::Paid] {
             let catalog = model_catalog_response(plan);
-            assert_eq!(
-                catalog["defaults"]["agent"], DEEPSEEK_V4_1_FLASH_MODEL_ID,
-                "plan={plan:?}"
-            );
-            let model = catalog_model(&catalog, DEEPSEEK_V4_1_FLASH_MODEL_ID);
+            assert_eq!(catalog["defaults"]["agent"], ERGO_MODEL_ID, "plan={plan:?}");
+            let model = catalog_model(&catalog, ERGO_MODEL_ID);
             assert_eq!(model["enabled"], true);
             assert_eq!(model["deprecated"], false);
             assert_eq!(model["available_in_agent"], true);
             assert_eq!(model["capabilities"]["tool_use"], true);
         }
-        assert!(ModelPlan::Paid.allows_model(DEEPSEEK_V4_1_FLASH_MODEL_ID));
+        assert!(ModelPlan::Free.allows_model(ERGO_MODEL_ID));
+        assert!(ModelPlan::Paid.allows_model(ERGO_MODEL_ID));
     }
 
     /// Maple Work lists its models in the catalog's sections, so a model it
@@ -2079,7 +2077,7 @@ mod tests {
 
         assert_eq!(quick["target_model"], QUICK_MODEL_ID);
         assert_eq!(quick["access"], "free");
-        assert_eq!(quick["capabilities"]["vision"], true);
+        assert_eq!(quick["capabilities"]["vision"], false);
         assert_eq!(powerful["target_model"], GLM_5_3_MODEL_ID);
         assert_eq!(powerful["access"], "pro");
         assert_eq!(powerful["capabilities"]["vision"], false);
@@ -2087,7 +2085,7 @@ mod tests {
 
     #[test]
     fn test_model_plan_enforces_catalog_access_tiers_and_alias_targets() {
-        for model in ["deepseek-v4-1-flash", AUTO_QUICK_MODEL_ID, "unknown-model"] {
+        for model in [ERGO_MODEL_ID, AUTO_QUICK_MODEL_ID, "unknown-model"] {
             assert!(ModelPlan::Free.allows_model(model), "free model: {model}");
             assert!(ModelPlan::Paid.allows_model(model), "paid model: {model}");
         }
@@ -2097,7 +2095,7 @@ mod tests {
             "gpt-oss-safeguard-120b",
             "llama3-3-70b",
             "gemma4-31b",
-            ERGO_MODEL_ID,
+            "deepseek-v4-1-flash",
             "kimi-k3-1-pro",
             DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
             "glm-5-3",
@@ -2269,7 +2267,7 @@ mod tests {
         assert_eq!(deepseek["provider"], "tinfoil");
         assert_eq!(deepseek["provider_id"], DEEPSEEK_V4_1_FLASH_MODEL_ID);
         assert_eq!(deepseek["display_name"], "DeepSeek V4.1 Flash");
-        assert_eq!(deepseek["access"], "free");
+        assert_eq!(deepseek["access"], "pro");
         assert_eq!(deepseek["context_window"], 1_048_576);
         assert_eq!(deepseek["input_modalities"], json!(["text", "image"]));
         assert_eq!(deepseek["output_modalities"], json!(["text"]));
@@ -2297,7 +2295,7 @@ mod tests {
     }
 
     #[test]
-    fn ergo_catalog_is_fast_new_text_only_and_paid() {
+    fn ergo_catalog_is_fast_new_text_only_and_free() {
         for plan in [ModelPlan::Free, ModelPlan::Paid] {
             let catalog = model_catalog_response(plan);
             let ergo = catalog_model(&catalog, ERGO_MODEL_ID);
@@ -2307,7 +2305,7 @@ mod tests {
             assert_eq!(ergo["short_name"], "Ergo");
             assert_eq!(ergo["group"], "fast");
             assert_eq!(ergo["badges"], json!(["New"]));
-            assert_eq!(ergo["access"], "pro");
+            assert_eq!(ergo["access"], "free");
             assert_eq!(ergo["context_window"], 1_048_576);
             assert_eq!(ergo["max_completion_tokens"], 131_072);
             assert_eq!(ergo["input_modalities"], json!(["text"]));
@@ -2322,7 +2320,7 @@ mod tests {
             assert_eq!(ergo["available_in_agent"], true);
         }
         assert!(!model_config(ERGO_MODEL_ID).developer_role_as_system);
-        assert!(!ModelPlan::Free.allows_model(ERGO_MODEL_ID));
+        assert!(ModelPlan::Free.allows_model(ERGO_MODEL_ID));
         assert!(ModelPlan::Paid.allows_model(ERGO_MODEL_ID));
     }
 
@@ -2383,7 +2381,7 @@ mod tests {
         assert!(!has_model(&catalog, "deepseek-v4-flash"));
 
         let deepseek_v41 = catalog_model(&catalog, DEEPSEEK_V4_1_FLASH_MODEL_ID);
-        assert_eq!(deepseek_v41["access"], "free");
+        assert_eq!(deepseek_v41["access"], "pro");
         assert_eq!(deepseek_v41["provider_id"], DEEPSEEK_V4_1_FLASH_MODEL_ID);
         assert_eq!(deepseek_v41["display_name"], "DeepSeek V4.1 Flash");
         assert_eq!(deepseek_v41["context_window"], 1_048_576);
@@ -2610,16 +2608,16 @@ mod tests {
 
     #[test]
     fn test_alias_reasoning_is_what_every_candidate_accepts() {
-        // Paid Quick may run on DeepSeek or GLM-5.3-Flash: xhigh and none are
-        // not shared, so neither is promised; Flash's mandatory reasoning wins
-        // and the preferred DeepSeek keeps its default effort.
+        // Paid Quick may run on Amazon Ergo or GLM-5.3-Flash: Ergo's single
+        // mandatory `high` tier is shared with Flash, so `high` is promised
+        // and preferred Ergo keeps its default effort.
         let paid_quick = alias_reasoning(AUTO_QUICK_MODEL_ID, ModelPlan::Paid).unwrap();
         assert_eq!(
             paid_quick.json(),
             json!({
                 "mandatory": true,
                 "default_enabled": true,
-                "supported_efforts": ["max", "high", "low"],
+                "supported_efforts": ["high"],
                 "default_effort": "high"
             })
         );
@@ -2709,7 +2707,7 @@ mod tests {
         assert!(
             enabled_api_completion_model_ids().any(|model| model == DEEPSEEK_V4_1_FLASH_MODEL_ID)
         );
-        assert!(ModelPlan::Free.allows_model(DEEPSEEK_V4_1_FLASH_MODEL_ID));
+        assert!(!ModelPlan::Free.allows_model(DEEPSEEK_V4_1_FLASH_MODEL_ID));
         assert!(ModelPlan::Paid.allows_model(DEEPSEEK_V4_1_FLASH_MODEL_ID));
         let catalog = model_catalog_response(ModelPlan::Paid);
         let deepseek = catalog_model(&catalog, DEEPSEEK_V4_1_FLASH_MODEL_ID);
@@ -2729,7 +2727,7 @@ mod tests {
             (
                 ModelPlan::Paid,
                 AUTO_QUICK_MODEL_ID,
-                vec![DEEPSEEK_V4_1_FLASH_MODEL_ID, GLM_5_3_FLASH_MODEL_ID],
+                vec![ERGO_MODEL_ID, GLM_5_3_FLASH_MODEL_ID],
             ),
             (
                 ModelPlan::Paid,

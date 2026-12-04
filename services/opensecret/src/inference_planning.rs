@@ -693,9 +693,7 @@ mod tests {
     }
 
     #[test]
-    fn stock_deepseek_allocates_one_shared_and_ninety_nine_i02_account_buckets() {
-        let providers = [ProviderId::Tinfoil, ProviderId::Maple(MapleInstanceId::I02)];
-        let mut counts = [0; 2];
+    fn stock_deepseek_routes_exclusively_to_shared_tinfoil_across_all_buckets() {
         for bucket in 0..100u8 {
             let mut request = intent(DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID);
             request.account_uuid = Uuid::from_u128(u128::from(bucket));
@@ -709,56 +707,54 @@ mod tests {
                 plan,
                 plan_completion_route(&PROVIDER_REGISTRY, input).unwrap()
             );
-            let index = usize::from(bucket >= 1);
-            counts[index] += 1;
-            assert_eq!(plan.selected.provider, providers[index]);
-            assert_eq!(plan.selected.bucket, Some(bucket));
-            assert_eq!(plan.decision, PlanDecision::StaticBucket);
-            assert_eq!(plan.eligible_routes.len(), 2);
+            assert_eq!(plan.selected.provider, ProviderId::Tinfoil);
+            assert_eq!(plan.selected.bucket, None);
+            assert_eq!(plan.decision, PlanDecision::FixedRoute);
+            assert_eq!(plan.eligible_routes.len(), 1);
         }
-        assert_eq!(counts, [1, 99]);
     }
 
     #[test]
-    fn drained_i01_cannot_be_restored_by_configuration_or_sticky_memory() {
+    fn drained_maple_guests_cannot_be_restored_for_stock_deepseek_by_config_or_sticky() {
         let request = intent(DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID);
-        let i01 = ProviderId::Maple(MapleInstanceId::I01);
-        let configured = ConfiguredProviders::all();
-        let plan = plan_completion_route(
-            &PROVIDER_REGISTRY,
-            RoutePlanningInput {
-                intent: &request,
-                configured_providers: configured,
-                remembered_provider: Some(i01),
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            plan.selected.provider,
-            ProviderId::Maple(MapleInstanceId::I02)
-        );
-        assert_eq!(
-            plan.selected.selection_source,
-            RouteSelectionSource::StaticSplit
-        );
-        assert!(plan
-            .eligible_routes
-            .iter()
-            .all(|route| route.provider != i01));
-
-        let only_i01 = ConfiguredProviders::none().with_provider(i01);
-        assert_eq!(
-            plan_completion_route(
+        for guest in [
+            ProviderId::Maple(MapleInstanceId::I01),
+            ProviderId::Maple(MapleInstanceId::I02),
+        ] {
+            let configured = ConfiguredProviders::all();
+            let plan = plan_completion_route(
                 &PROVIDER_REGISTRY,
                 RoutePlanningInput {
                     intent: &request,
-                    configured_providers: only_i01,
-                    remembered_provider: Some(i01),
-                }
+                    configured_providers: configured,
+                    remembered_provider: Some(guest),
+                },
             )
-            .unwrap_err(),
-            RoutePlanningError::NoEligibleRoute(DEEPSEEK_V4_1_FLASH_MODEL_ID.to_string())
-        );
+            .unwrap();
+            assert_eq!(plan.selected.provider, ProviderId::Tinfoil);
+            assert_eq!(
+                plan.selected.selection_source,
+                RouteSelectionSource::StaticSplit
+            );
+            assert!(plan
+                .eligible_routes
+                .iter()
+                .all(|route| route.provider != guest));
+
+            let only_guest = ConfiguredProviders::none().with_provider(guest);
+            assert_eq!(
+                plan_completion_route(
+                    &PROVIDER_REGISTRY,
+                    RoutePlanningInput {
+                        intent: &request,
+                        configured_providers: only_guest,
+                        remembered_provider: Some(guest),
+                    }
+                )
+                .unwrap_err(),
+                RoutePlanningError::NoEligibleRoute(DEEPSEEK_V4_1_FLASH_MODEL_ID.to_string())
+            );
+        }
     }
 
     #[test]
