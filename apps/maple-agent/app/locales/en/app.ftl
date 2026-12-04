@@ -1593,6 +1593,8 @@ chat-usage-limit-title = Out of usage
 chat-usage-limit-body = See your options in Billing so you can keep working.
 chat-question-label = Question from Maple
 chat-permission-label = Allow this action?
+# $agent is the provider name and subagent ID, such as Maple (maple-1).
+chat-subagent-permission-label = Allow { $agent } to do this?
 chat-permission-allow = Allow once
 chat-permission-deny = Deny
 chat-permission-note-placeholder = Or tell Maple what to do instead…
@@ -1936,6 +1938,14 @@ chat-month-11 = Nov
 chat-month-12 = Dec
 # $action is unmodified provider text describing the request.
 chat-external-permission = waiting for you to { $action }
+chat-external-not-approved = Not approved
+# $action is the unmodified command, path, or other action the agent requested.
+chat-external-declined = { $action } — You declined this.
+# $action is the requested action. $note is the user’s unmodified explanation.
+chat-external-declined-with-note = { $action } — You declined this: { $note }
+# $action is the unmodified action that needed approval.
+chat-external-no-approval-interface = { $action } — No connected window could ask for approval.
+chat-external-mode-change-refused = Maple kept the agent in the task’s permission mode.
 # $code is a process exit code. Keep the leading space.
 chat-command-exit = { " " }(exit { $code })
 # $month is a translated month name; $day is a number; $time is the time as HH:MM.

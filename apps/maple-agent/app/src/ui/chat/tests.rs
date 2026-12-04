@@ -2324,6 +2324,7 @@ mod state_tests {
                     .to_vec(),
                 permission: Some(maple_agent::agent::AgentPermissionPrompt {
                     call_id: call.map(str::to_owned),
+                    subagent: None,
                     reason: maple_agent::agent::AgentPermissionReason::SendsOut,
                     tool: "bash".to_string(),
                     action: "git push".to_string(),
@@ -2637,6 +2638,97 @@ mod state_tests {
             this.handle_service_event(permission_event("p4", None), cx);
             assert_eq!(this.waiting_step(), None);
             assert_eq!(this.permission_answer_intent("Allow once"), None);
+        });
+    }
+
+    #[gpui::test]
+    fn repeated_child_approvals_mark_the_same_row_without_settling_it(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            this.selected_session = Some("s1".into());
+            let identity = maple_agent::agent::AgentLiveRowIdentity {
+                run_id: "external-maple-1".into(),
+                occurrence: 2,
+            };
+            let stored = maple_agent::agent::AgentPersistedRowIdentity {
+                task_id: "s1".into(),
+                rows_epoch: 1,
+                row_seq: 2,
+                update_seq: 3,
+            };
+            let row = AgentTimelineItem {
+                status: Some("running".into()),
+                live: Some(identity.clone()),
+                ..item("child-turn", "tool", None)
+            };
+            this.replace_timeline(vec![user_item("u1", "Delegate"), row.clone()]);
+            assert!(!this.is_run_active());
+
+            let child_permission = |request_id| {
+                let mut event = permission_event(request_id, None);
+                let AgentServiceEvent::Question { questions, .. } = &mut event else {
+                    unreachable!()
+                };
+                questions[0].permission.as_mut().unwrap().subagent =
+                    Some(maple_agent::agent::AgentSubagentPermission {
+                        row: identity.clone(),
+                        persisted: Some(stored.clone()),
+                        name: "Maple (maple-1)".into(),
+                    });
+                event
+            };
+            this.handle_service_event(child_permission("first"), cx);
+            assert_eq!(this.waiting_step(), Some(1));
+            assert_eq!(
+                this.step_asked(1, this.waiting_step()),
+                Some(step::Asked::Waiting)
+            );
+            let prompt = this.current_permission().unwrap();
+            assert!(
+                transcript::permission_card_label(prompt, &this.messages)
+                    .contains("Maple (maple-1)")
+            );
+            let decision = this.permission_answer_intent("Deny");
+            assert_eq!(decision, None);
+            this.finish_question_answer("first".into(), decision, Ok(true), cx);
+            assert_eq!(this.step_asked(1, this.waiting_step()), None);
+
+            this.apply_incoming_item(
+                "s1",
+                AgentTimelineItem {
+                    persisted: Some(stored.clone()),
+                    ..row
+                },
+                cx,
+            );
+            assert_eq!(this.timeline[1].id, "stored:s1:1:2");
+            // The background launcher's completion also updates the stored
+            // row, using its own live identity and a newer update sequence.
+            this.apply_incoming_item(
+                "s1",
+                AgentTimelineItem {
+                    status: Some("completed".into()),
+                    live: Some(maple_agent::agent::AgentLiveRowIdentity {
+                        run_id: "parent-run".into(),
+                        occurrence: 5,
+                    }),
+                    persisted: Some(maple_agent::agent::AgentPersistedRowIdentity {
+                        update_seq: 4,
+                        ..stored.clone()
+                    }),
+                    ..item("child-turn", "tool", None)
+                },
+                cx,
+            );
+            this.handle_service_event(child_permission("second"), cx);
+            assert_eq!(
+                this.step_asked(1, this.waiting_step()),
+                Some(step::Asked::Waiting)
+            );
+            let decision = this.permission_answer_intent("Allow once");
+            this.finish_question_answer("second".into(), decision, Ok(true), cx);
+            assert!(this.step_permissions.is_empty());
         });
     }
 

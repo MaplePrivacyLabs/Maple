@@ -29,6 +29,7 @@ mod codex;
 mod driver;
 mod machine;
 mod native;
+pub(super) use native::SubagentApprovalTarget;
 mod owner;
 mod records;
 mod skills;
