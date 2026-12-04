@@ -1,6 +1,6 @@
 ---
 name: advisor
-description: Ask one external agent ({agents}) for a second opinion, code review or analysis without edits.
+description: Ask another coding agent ({agents}) for a second opinion, code review or analysis without edits.
 metadata:
   maple: external-agents
   argument-hint: "<what to review or ask about>"
@@ -10,9 +10,10 @@ metadata:
 
 1. Call `list_agent_providers`. For ordinary reviews, proceed with the
    no-edit instruction below. Maple automatically accepts some providers'
-   approval requests. The tools cannot verify a read-only sandbox. If
-   enforced isolation is required and hasn't already been established,
-   explain the limitation and review locally.
+   approval requests, while others follow this task's permission mode. The
+   tools cannot verify a read-only sandbox. If enforced isolation is required
+   and hasn't already been established, explain the limitation and review
+   locally.
 2. Honor the requested reviewer. If unavailable or unable to meet a required
    constraint, explain the gap and give your own analysis. Use provider
    defaults unless a `model` or `effort` is requested, then check

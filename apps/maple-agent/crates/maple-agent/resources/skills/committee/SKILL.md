@@ -1,6 +1,6 @@
 ---
 name: committee
-description: Compare independent reviews from multiple external agents ({agents}) when the user requests several opinions.
+description: Compare independent reviews from multiple coding agents ({agents}) when the user requests several opinions.
 metadata:
   maple: external-agents
   argument-hint: "<question or design to review>"
@@ -10,14 +10,15 @@ metadata:
 
 1. Call `list_agent_providers`. For ordinary reviews, proceed with the
    no-edit instruction below. Maple automatically accepts some providers'
-   approval requests. The tools cannot verify a read-only sandbox. If
-   enforced isolation is required and hasn't already been established,
-   explain the limitation and review locally.
+   approval requests, while others follow this task's permission mode. The
+   tools cannot verify a read-only sandbox. If enforced isolation is required
+   and hasn't already been established, explain the limitation and review
+   locally.
 2. Honor requested reviewers and settings. By default, choose two or three
-   different providers. If only one qualifies, start two independent reviews
-   with it, varying models or effort when supported. Check `list_agent_models`
-   before specifying a `model` or `effort`. If none qualify, give your own
-   analysis. Disclose any gaps.
+   different providers. If only one qualifies (including `maple`), start two
+   independent reviews with it, varying models or effort when supported.
+   Check `list_agent_models` before specifying a `model` or `effort`. If none
+   qualify, give your own analysis. Disclose any gaps.
 3. Write one briefing with the question, relevant files, constraints and
    expected answer. End with "This is analysis only. Do NOT edit, create,
    or delete any files."

@@ -1,16 +1,18 @@
 ---
 name: handoff
-description: Use when the user asks to delegate implementation or hand off a task to an external coding agent ({agents}).
+description: Use when the user asks to delegate implementation or hand off a task to another coding agent ({agents}).
 metadata:
   maple: external-agents
   argument-hint: "<what to hand off>"
 ---
 
-# Hand work to an external agent
+# Hand work to another agent
 
-1. Call `list_agent_providers`. The agent runs in this project under its
-   own account. Maple accepts requests from providers using their own
-   approval settings. For providers following the task's permission mode,
+1. Call `list_agent_providers`. Installed CLI agents run in this project under
+   their own accounts; a Maple subagent (`maple`) runs as another Maple model
+   in this task without Python, computer use, or subagents of its own. Maple
+   accepts requests from providers using their own approval settings. For
+   providers following the task's permission mode (Maple subagents included),
    the user or Maple may refuse requests. Check which applies. If no suitable
    agent is available, explain the missing setup or permission and stop.
 2. Use `list_agent_models` before specifying `model` or `effort`. Omit both

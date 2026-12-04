@@ -832,6 +832,8 @@ settings-integration-cua-name = 컴퓨터 사용
 settings-integration-cua-description = Maple이 화면을 보고 이 컴퓨터의 앱을 대신 사용하도록 허용해요: 클릭, 입력, 스크롤.
 settings-integration-codex-description = 작업이 이 컴퓨터에 설치된 Codex CLI에 해당 CLI의 계정으로 일을 넘길 수 있게 해요.
 settings-integration-claude-description = 작업이 이 컴퓨터에 설치된 Claude Code CLI에 해당 CLI의 계정으로 일을 넘길 수 있게 해요.
+settings-integration-maple-description = 작업이 자체 컨텍스트를 가진 다른 Maple 모델에 일을 넘길 수 있게 해요. 설치하거나 로그인할 필요가 없어요.
+settings-integration-built-in = 기본 제공
 # $date is a formatted date.
 settings-billing-renews = 갱신일: { $date }
 # $date is a formatted date.

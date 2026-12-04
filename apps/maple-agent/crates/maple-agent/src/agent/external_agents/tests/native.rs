@@ -5,7 +5,7 @@
 use pi_ai::faux::{FauxProvider, FauxRequest, faux_message, faux_tool_call};
 use pi_ai::{AssistantContent, Message, ThinkingLevel};
 
-use super::end_to_end::{choose_for_task, switch_on_in_settings};
+use super::end_to_end::{choose_for_task, declared_agent_tools, switch_on_in_settings};
 use super::*;
 use crate::agent::external_agents::driver::TurnOutcome;
 use crate::agent::external_agents::native::{Ended, report, run_prompt};
@@ -16,7 +16,7 @@ use crate::agent::tests::{
 };
 use crate::agent::{
     AgentIntegrationAvailability, AgentRunTerminal, AgentSessionIntegrationKind,
-    AgentSetIntegrationEnabledRequest, AgentSetSessionMcpServerRequest,
+    AgentSessionMcpServer, AgentSetIntegrationEnabledRequest, AgentSetSessionMcpServerRequest,
     AgentSetSessionPermissionModeRequest, AgentSetToolEnabledRequest,
 };
 
@@ -114,10 +114,16 @@ async fn foreground_maple_uses_its_own_context_and_returns_only_its_answer() {
     let requests = harness.faux.requests();
     let listing = &tool_results(&requests[1])[0];
     assert!(
-        listing.contains("- maple: Maple is installed."),
+        listing.contains("- maple: Maple, built in. Runs another Maple model"),
         "{listing}"
     );
-    assert!(!listing.contains("version"), "{listing}");
+    assert!(
+        listing.contains("no MCP servers, Python, computer use or subagents"),
+        "{listing}"
+    );
+    for cli_wording in ["install", "version", "sign", "PATH"] {
+        assert!(!listing.contains(cli_wording), "{listing}");
+    }
     let child = &requests[2];
     assert_eq!(last_user_text(child), "Read the notes");
     assert_eq!(child.model, requests[1].model);
@@ -495,6 +501,184 @@ async fn maple_starts_require_both_settings_and_task_selection() {
         assert!(refusal.contains("not enabled for this task"), "{refusal}");
     }
     assert!(activity_rows(&harness).is_empty());
+}
+
+/// Switch Maple on or off under Settings > Integrations, as the card does
+/// here or from a paired computer.
+async fn switch_maple_in_settings(harness: &Harness, enabled: bool) {
+    harness
+        .handle
+        .set_integration_enabled(AgentSetIntegrationEnabledRequest {
+            id: "maple".into(),
+            enabled,
+        })
+        .await
+        .unwrap();
+}
+
+/// Switch Maple on or off for a task, as its composer row does.
+async fn switch_maple_for_task(
+    harness: &Harness,
+    task: &str,
+    enabled: bool,
+) -> Result<Vec<AgentSessionMcpServer>, String> {
+    harness
+        .handle
+        .set_session_mcp_server_enabled(AgentSetSessionMcpServerRequest {
+            session_id: task.to_string(),
+            name: "maple".into(),
+            kind: AgentSessionIntegrationKind::ExternalAgent,
+            enabled,
+        })
+        .await
+}
+
+/// The task's Maple row in the composer's Integrations menu, if it has one.
+async fn maple_row(harness: &Harness, task: &str) -> Option<AgentSessionMcpServer> {
+    harness
+        .handle
+        .list_session_mcp_servers(task.to_string())
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.kind == AgentSessionIntegrationKind::ExternalAgent && row.name == "maple")
+}
+
+fn saved_choice(runtime: &AgentRuntime, task: &str) -> Value {
+    runtime.store.get(task).unwrap().unwrap().settings["externalAgents"].clone()
+}
+
+/// Settings and the composer drive Maple through the host operations both
+/// this computer and a paired one call, with the rules of the other agents:
+/// off in Settings it is offered nowhere, on it is selected for each new
+/// desktop task, and either switch turned off keeps it from the next run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn maple_follows_the_settings_and_task_switches() {
+    let harness = Harness::new().await;
+    let runtime = harness.runtime().await;
+
+    // Off in Settings: the composer has no row, and the task cannot pick it.
+    let earlier = harness.create_task().await;
+    assert!(maple_row(&harness, &earlier).await.is_none());
+    assert!(declared_agent_tools(&runtime, &earlier).await.is_empty());
+    let error = switch_maple_for_task(&harness, &earlier, true)
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("Enable this integration in Settings"),
+        "{error}"
+    );
+
+    // On in Settings: a new desktop task selects it and delegates to it. A
+    // task created earlier shows the row, switched off.
+    switch_maple_in_settings(&harness, true).await;
+    let task = harness.create_task().await;
+    assert_eq!(saved_choice(&runtime, &task), json!(["maple"]));
+    let row = maple_row(&harness, &task).await.expect("a Maple row");
+    assert_eq!(row.display_name, "Maple");
+    assert!(row.enabled && row.available);
+    let earlier_row = maple_row(&harness, &earlier).await.expect("a Maple row");
+    assert!(!earlier_row.enabled && earlier_row.available);
+    harness.faux.push_message(vec![start("Count the files")]);
+    harness.faux.push_text("Three files.");
+    harness.faux.push_text("Maple counted three.");
+    let mut run = harness.send(&task, "Delegate the count").await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    eventually(|| !runtime.runs.is_running(&task)).await;
+    let result = tool_results(harness.faux.requests().last().unwrap())
+        .pop()
+        .unwrap();
+    assert!(
+        result.starts_with("Status: completed\nProvider: maple"),
+        "{result}"
+    );
+
+    // Off for the task: saved with it, and gone from its next run.
+    let rows = switch_maple_for_task(&harness, &task, false).await.unwrap();
+    assert!(rows.iter().any(|row| row.name == "maple" && !row.enabled));
+    assert_eq!(saved_choice(&runtime, &task), json!([]));
+    assert!(declared_agent_tools(&runtime, &task).await.is_empty());
+    switch_maple_for_task(&harness, &task, true).await.unwrap();
+    assert_eq!(
+        declared_agent_tools(&runtime, &task).await,
+        EXTERNAL_AGENT_TOOLS
+    );
+
+    // Off in Settings: the task keeps its choice, but the row is hidden and
+    // the next run cannot use it.
+    switch_maple_in_settings(&harness, false).await;
+    assert!(maple_row(&harness, &task).await.is_none());
+    assert!(declared_agent_tools(&runtime, &task).await.is_empty());
+    assert_eq!(saved_choice(&runtime, &task), json!(["maple"]));
+
+    // On again: the task's choice applies once more.
+    switch_maple_in_settings(&harness, true).await;
+    assert!(
+        maple_row(&harness, &task)
+            .await
+            .is_some_and(|row| row.enabled)
+    );
+    assert_eq!(
+        declared_agent_tools(&runtime, &task).await,
+        EXTERNAL_AGENT_TOOLS
+    );
+}
+
+/// `/handoff` with Maple the only agent switched on: the skill, brought up
+/// to date when the runtime starts, leads the model to a Maple subagent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handoff_with_only_maple_selected_starts_a_maple_subagent() {
+    let mut harness = Harness::new().await;
+    switch_maple_in_settings(&harness, true).await;
+    let handoff = crate::agent::config::account_generated_resource_dir(
+        harness.handle.paths(),
+        &harness.handle.user_id,
+    )
+    .unwrap()
+    .join("skills")
+    .join("handoff")
+    .join("SKILL.md");
+    let current = std::fs::read_to_string(&handoff).unwrap();
+    let outdated = current.replace(", Antigravity or Maple", " or Antigravity");
+    crate::private_file::write_private_file(&handoff, outdated.as_bytes()).unwrap();
+    harness.restart().await;
+    harness.start().await;
+    assert_eq!(std::fs::read_to_string(&handoff).unwrap(), current);
+
+    let task = harness.create_task().await;
+    let project = harness.project.path().to_string_lossy().into_owned();
+    let prompt = harness
+        .handle
+        .expand_slash_command(Some(&project), "handoff", "Summarize notes.txt")
+        .unwrap()
+        .expect("the handoff skill");
+    assert!(prompt.contains("A Maple subagent (`maple`)"), "{prompt}");
+
+    harness
+        .faux
+        .push_tool_call(LIST_AGENT_PROVIDERS_TOOL, json!({}));
+    harness
+        .faux
+        .push_message(vec![start("Summarize notes.txt for the parent")]);
+    harness.faux.push_text("Notes summarized.");
+    harness.faux.push_text("The subagent summarized the notes.");
+    let mut run = harness.send(&task, &prompt).await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+
+    let requests = harness.faux.requests();
+    let listing = &tool_results(&requests[1])[0];
+    assert_eq!(listing.matches("\n- ").count(), 1, "{listing}");
+    assert!(listing.contains("\n- maple: "), "{listing}");
+    assert_eq!(
+        last_user_text(&requests[2]),
+        "Summarize notes.txt for the parent"
+    );
+    let result = tool_results(&requests[3]).pop().unwrap();
+    assert!(
+        result.starts_with("Status: completed\nProvider: maple"),
+        "{result}"
+    );
+    assert!(result.contains("Notes summarized."), "{result}");
 }
 
 fn maple_start(prompt: &str, background: bool) -> AgentStartParams {
