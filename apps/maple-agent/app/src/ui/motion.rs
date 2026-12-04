@@ -109,8 +109,7 @@ pub const FLOAT_OUT: Token = Token {
     settle: Duration::from_millis(270),
 };
 /// A flourish that draws the eye to a change in place, then fades: the jump
-/// button's count brightening and its one halo, the question card's edge as
-/// a jump lands on it.
+/// button's count brightening and its one halo.
 pub const ATTENTION: Token = Token {
     duration: Duration::from_millis(600),
     easing: ease_out_quint,

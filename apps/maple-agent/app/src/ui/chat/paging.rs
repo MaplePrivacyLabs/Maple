@@ -396,8 +396,7 @@ impl ChatScreen {
             .weights
             .retain(|id| self.timeline_index.contains_key(id));
         self.list_state
-            .reset_with_uniform_height(self.list_rows(), super::TRANSCRIPT_ROW_ESTIMATE);
-        self.restore_card_focus();
+            .reset_with_uniform_height(self.timeline.len(), super::TRANSCRIPT_ROW_ESTIMATE);
         if let Some((id, mut offset)) = anchor
             && let Some((index, _)) = self.timeline_index.get(&id)
         {

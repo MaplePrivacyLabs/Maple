@@ -1526,7 +1526,7 @@ chat-conversation = 대화
 chat-history-loading = 기록 불러오는 중…
 chat-history-newer = 최신 메시지 불러오기
 chat-jump-latest = 최신으로 이동
-# The jump button's spoken name; $status is what it shows, such as Maple has a question.
+# The jump button's spoken name; $status is what it shows, such as Maple is working.
 chat-jump-label = 최신으로 이동, { $status }
 # $count is how many replies arrived.
 chat-jump-new = 새 메시지

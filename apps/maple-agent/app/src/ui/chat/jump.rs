@@ -1,30 +1,27 @@
-//! Controls that float over the transcript, and the question card at its
-//! tail.
+//! Controls that float over the transcript.
 //!
 //! At the top edge, a date chip says when the messages in view were sent
 //! while the reader scrolls back, and that older history is loading. At
 //! the bottom edge, the jump button takes them back to the latest message.
 //! When something happens below while they read, it opens into a chip that
 //! says what, then settles back to a round button that still shows it: the
-//! breathing dot while Maple works, a count of replies, the reply bubble
-//! while Maple waits on them, the alert after a failed run.
+//! breathing dot while Maple works, a count of replies, the alert after a
+//! failed run.
 //!
-//! A question or permission request is the thread's last item, so it is in
-//! view only at the bottom; the jump button is the way to it. Each floating
-//! control is one element that eases in on [`motion::FLOAT`] and out on
-//! [`motion::FLOAT_OUT`], and keeps drawing while it leaves, so turning back mid-way carries on from
-//! where it is drawn.
+//! Each floating control is one element that eases in on
+//! [`motion::FLOAT`] and out on [`motion::FLOAT_OUT`], and keeps drawing
+//! while it leaves, so turning back mid-way carries on from where it is
+//! drawn.
 
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Context, Div, Focusable as _, FontWeight, Hsla, IntoElement, Pixels, SharedString,
-    Window, div, prelude::*, px, rems,
+    AnyElement, Context, Div, FontWeight, Hsla, IntoElement, Pixels, SharedString, Window, div,
+    prelude::*, px, rems,
 };
 
 use super::ChatScreen;
-use super::transcript::{Grow, grow_in, render_question_card};
-use crate::backend::PendingQuestion;
+use super::transcript::month_key;
 use crate::ui::i18n::tr;
 use crate::ui::icons::{icon, spinner_with_id};
 use crate::ui::morph_text::morph_text;
@@ -45,7 +42,7 @@ const MARK: Pixels = px(13.);
 const GAP: Pixels = px(6.);
 const PAD_END: Pixels = px(13.);
 /// How long the chip stays open on its own: passive news, then news that
-/// waits on the reader or went wrong, a beat longer to read.
+/// went wrong, a beat longer to read.
 const HOLD: Duration = Duration::from_millis(2600);
 const HOLD_LOUD: Duration = Duration::from_millis(3400);
 /// A pointer passing over the button does not open it...
@@ -60,12 +57,11 @@ const DATE_LEAVE: Duration = Duration::from_millis(400);
 /// that far short of the end at once, so a jump from the start of a long
 /// task costs no more than a short one and draws no rows on the way.
 const GLIDE_REACH: f32 = 0.6;
-/// The list row the card takes, keyed apart from timeline ids.
-pub(super) const CARD_ROW: &str = "question-card-row";
 
 /// What the jump button says, ranked like the sidebar's `TaskActivity::of`:
-/// what waits on the reader, then a run in progress, then how the last run
-/// ended, then replies they have not seen.
+/// a run in progress, then how the last run ended, then replies they have
+/// not seen. A question or permission request is not among them: its card
+/// stays above the composer, in view wherever the reader is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Jump {
     Latest,
@@ -77,18 +73,11 @@ pub(super) enum Jump {
         count: usize,
         running: bool,
     },
-    Question,
-    Permission,
     Failed,
 }
 
 impl Jump {
-    pub(super) fn of(ask: Option<bool>, running: bool, failed: bool, unseen: usize) -> Self {
-        match ask {
-            Some(true) => return Self::Permission,
-            Some(false) => return Self::Question,
-            None => {}
-        }
+    pub(super) fn of(running: bool, failed: bool, unseen: usize) -> Self {
         if running {
             return if unseen > 0 {
                 Self::New {
@@ -111,9 +100,9 @@ impl Jump {
         }
     }
 
-    /// Waits on the reader, or went wrong: these keep the chip open longer.
+    /// Went wrong: this keeps the chip open longer.
     fn loud(self) -> bool {
-        matches!(self, Self::Question | Self::Permission | Self::Failed)
+        self == Self::Failed
     }
 
     fn count(self) -> Option<usize> {
@@ -133,8 +122,8 @@ impl Jump {
 /// When the chip opens on its own. New replies announce once: after the
 /// chip has said "new messages" and settled, more replies only tick its
 /// count, until the reader has read to the end. "Maple is working" is said
-/// once per run, however often the reader scrolls up during it. What waits
-/// on the reader or went wrong announces every time it turns up.
+/// once per run, however often the reader scrolls up during it. What went
+/// wrong announces every time it turns up.
 #[derive(Debug, Default)]
 pub(super) struct Announcer {
     announced: bool,
@@ -182,42 +171,11 @@ pub(super) struct Glide {
     from: Pixels,
     started: Instant,
     token: motion::Token,
-    /// Lands on the question card: flash it and focus its answer.
-    to_card: bool,
     /// Where it last put the list, in pixels and as the row on top.
     /// Anything else moving the list (keys, the scrollbar) moves that row;
     /// rows above measuring as they lay out only move the pixels.
     at: Pixels,
     top: gpui::ListOffset,
-}
-
-/// The question card's row at the thread's tail.
-#[derive(Default)]
-pub(super) struct TailCard {
-    /// The list holds the card's row, one past the last timeline row.
-    pub(super) in_list: bool,
-    /// The request on screen, and a copy that draws it while it closes.
-    request: Option<String>,
-    last: Option<PendingQuestion>,
-    step: usize,
-    /// It arrived at the followed tail and grows into place.
-    arrived: Option<Instant>,
-    /// Answered at the tail: it closes its space.
-    closing: Option<(PendingQuestion, usize, Instant)>,
-    /// Its natural height, measured as it paints; the transcript's own
-    /// row heights are pruned as their entrances end.
-    heights: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, Pixels>>>,
-    /// The answer's focus handle, on the card's row: the list keeps drawing
-    /// a row whose handle has the keys, so typing still lands while the
-    /// reader scrolls the card away.
-    focus: Option<gpui::FocusHandle>,
-    /// The answer box that last went, until it is known whether its card
-    /// went too, and then until render can see whether it had the keys.
-    answer_left: Option<gpui::FocusHandle>,
-    handing_back: Option<Option<gpui::FocusHandle>>,
-    /// The transcript's last press was on the card, so the transcript's
-    /// focus is the card's rather than the reader's elsewhere in it.
-    pressed: bool,
 }
 
 /// When `created_ms` was, on this computer's clock.
@@ -299,14 +257,6 @@ pub(super) struct Floating {
     pub(super) unseen: usize,
     /// The last run failed while they were scrolled up.
     pub(super) failed: bool,
-    /// A key answered the question while it was out of view: glide to it
-    /// on the next frame instead.
-    reveal_card: bool,
-    /// The reload a jump to the card rides on, by its generation. A
-    /// recovery it rides on lands rather than yielding to the reader, and
-    /// a queued card taking over meanwhile keeps the keys for its answer;
-    /// any other reload on its way is no jump.
-    card_reload: Option<u64>,
     announcer: Announcer,
     jump: Option<Jump>,
     open: bool,
@@ -329,15 +279,10 @@ pub(super) struct Floating {
     width: Tween,
     badge_in_chip: Tween,
     badge_shown: Tween,
-    you: Tween,
     fail: Tween,
     tick: Option<Instant>,
     ping: Option<Instant>,
     pub(super) glide: Option<Glide>,
-    /// What had the keys as the glide began.
-    glide_keys: Option<gpui::WeakFocusHandle>,
-    pub(super) card_flash: Option<Instant>,
-    pub(super) card: TailCard,
     date_until: Option<Instant>,
     date_task: Option<gpui::Task<()>>,
     date_shown: motion::Float,
@@ -351,8 +296,6 @@ impl Default for Floating {
         Self {
             unseen: 0,
             failed: false,
-            reveal_card: false,
-            card_reload: None,
             announcer: Announcer::default(),
             jump: None,
             open: false,
@@ -370,14 +313,10 @@ impl Default for Floating {
             width: Tween::pixels(BUTTON.as_f32()),
             badge_in_chip: Tween::new(0.),
             badge_shown: Tween::new(0.),
-            you: Tween::new(0.),
             fail: Tween::new(0.),
             tick: None,
             ping: None,
             glide: None,
-            glide_keys: None,
-            card_flash: None,
-            card: TailCard::default(),
             date_until: None,
             date_task: None,
             date_shown: motion::Float::default(),
@@ -391,11 +330,8 @@ impl Floating {
     /// Another task opened, or a new one: nothing shown carries over, and
     /// dropping the old timers cancels them.
     pub(super) fn reset(&mut self) {
-        let card_in_list = self.card.in_list;
         let focus = self.focus.take();
         *self = Self::default();
-        // The list still holds the row until the next render removes it.
-        self.card.in_list = card_in_list;
         self.focus = focus;
     }
 
@@ -469,18 +405,16 @@ fn since(at: Option<Instant>, duration: Duration, now: Instant) -> Option<f32> {
 enum Mark {
     Arrow,
     Running,
-    You,
     Fail,
     Loading,
 }
 
-/// The element ids of one mark's layers: arrow, running, you, fail,
-/// loading, the running dot's loop and the loading spinner's.
-type MarkIds = [&'static str; 7];
+/// The element ids of one mark's layers: arrow, running, fail, loading,
+/// the running dot's loop and the loading spinner's.
+type MarkIds = [&'static str; 6];
 const COMPACT_IDS: MarkIds = [
     "jump-compact-arrow",
     "jump-compact-running",
-    "jump-compact-you",
     "jump-compact-fail",
     "jump-compact-loading",
     "jump-compact-breath",
@@ -489,7 +423,6 @@ const COMPACT_IDS: MarkIds = [
 const LEAD_IDS: MarkIds = [
     "jump-lead-arrow",
     "jump-lead-running",
-    "jump-lead-you",
     "jump-lead-fail",
     "jump-lead-loading",
     "jump-lead-breath",
@@ -501,15 +434,12 @@ fn mark(ids: MarkIds, state: Mark, size: Pixels) -> Div {
         let glyph = move || -> AnyElement {
             match this {
                 Mark::Arrow => icon("arrow-down", size, theme::text_secondary()).into_any_element(),
-                Mark::You => {
-                    icon("message-square", size, theme::status_warning()).into_any_element()
-                }
                 Mark::Fail => icon("circle-alert", size, theme::status_error()).into_any_element(),
                 Mark::Loading => {
-                    spinner_with_id(SharedString::new_static(ids[6]), size, theme::text_muted())
+                    spinner_with_id(SharedString::new_static(ids[5]), size, theme::text_muted())
                 }
                 Mark::Running => motion::ticker(
-                    SharedString::new_static(ids[5]),
+                    SharedString::new_static(ids[4]),
                     motion::RUNNING_BREATH,
                     |phase| {
                         let grey = gpui::rgb(theme::sidebar_running());
@@ -559,9 +489,8 @@ fn mark(ids: MarkIds, state: Mark, size: Pixels) -> Div {
         .size(size)
         .child(layer(ids[0], Mark::Arrow))
         .child(layer(ids[1], Mark::Running))
-        .child(layer(ids[2], Mark::You))
-        .child(layer(ids[3], Mark::Fail))
-        .child(layer(ids[4], Mark::Loading))
+        .child(layer(ids[2], Mark::Fail))
+        .child(layer(ids[3], Mark::Loading))
 }
 
 impl ChatScreen {
@@ -578,17 +507,7 @@ impl ChatScreen {
         if self.reload_pending {
             return Jump::Loading;
         }
-        let ask = self.current_question().map(|question| {
-            question
-                .questions
-                .get(
-                    self.question_step
-                        .min(question.questions.len().saturating_sub(1)),
-                )
-                .is_some_and(|entry| entry.permission.is_some())
-        });
         Jump::of(
-            ask,
             self.is_run_active(),
             self.floating.failed,
             self.floating.unseen,
@@ -639,10 +558,7 @@ impl ChatScreen {
             DayName::Date { month, day } => self.messages.get(
                 "chat-day",
                 [
-                    (
-                        "month",
-                        tr(super::transcript::month_key(month)).to_string().into(),
-                    ),
+                    ("month", tr(month_key(month)).to_string().into()),
                     ("day", day.into()),
                 ],
             ),
@@ -746,39 +662,28 @@ impl ChatScreen {
         }));
     }
 
-    pub(super) fn jump_clicked(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn jump_clicked(&mut self, cx: &mut Context<Self>) {
         // A reload of the latest page is already on its way.
         if self.reload_pending {
             return;
         }
-        let to_card = matches!(self.floating.jump, Some(Jump::Question | Jump::Permission));
         // The button leaves from under the keyboard: the composer takes the
-        // keys back, or the question's answer once the jump lands on it.
-        if self.floating.focused && !to_card {
+        // keys back.
+        if self.floating.focused {
             self.screen_focus_pending = true;
         }
-        self.go_to_latest(to_card, window, cx);
+        self.go_to_latest(cx);
         cx.notify();
     }
 
     /// To the end of the thread: a glide, or a reload of the latest page
     /// when the window is behind it (a newer page, or live activity it
-    /// missed). The answer still takes the keys once the reader is there.
-    fn go_to_latest(&mut self, to_card: bool, window: &Window, cx: &mut Context<Self>) {
+    /// missed).
+    fn go_to_latest(&mut self, cx: &mut Context<Self>) {
         if self.window_behind() {
-            if to_card {
-                // As a glide's landing does: a folded card has no answer to focus.
-                self.question_collapsed = false;
-                self.question_focus_pending = true;
-            }
             self.reload_paged_latest(cx);
-            // It rides on the reload now on its way, an automatic recovery
-            // already on its way included.
-            if to_card {
-                self.floating.card_reload = Some(self.reload_generation);
-            }
         } else {
-            self.start_glide(to_card, window, cx);
+            self.start_glide(cx);
         }
     }
 
@@ -790,35 +695,10 @@ impl ChatScreen {
             || (self.pages.snapshot_partial && !self.is_run_active())
     }
 
-    /// A jump to the question card rides on the reload on its way.
-    pub(super) fn card_reload_pending(&self) -> bool {
-        self.reload_pending && self.floating.card_reload == Some(self.reload_generation)
-    }
-
-    /// The reload of generation `from` started over (its snapshot went
-    /// stale): a jump that rode on it rides on the new one.
-    pub(super) fn carry_card_reload(&mut self, from: u64) {
-        if self.reload_pending && self.floating.card_reload == Some(from) {
-            self.floating.card_reload = Some(self.reload_generation);
-        }
-    }
-
-    /// The question card is the thread's last row. A key that answers it
-    /// while the reader is further up brings the card into view instead,
-    /// so nothing, least of all a permission, is answered unseen.
-    pub(super) fn question_out_of_view(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.current_question().is_none() || self.list_state.is_following_tail() {
-            return false;
-        }
-        self.floating.reveal_card = true;
-        cx.notify();
-        true
-    }
-
     /// Glide to the end: only the last stretch moves (see `GLIDE_REACH`),
     /// in a time that grows with the distance, re-reading the end every
     /// frame so rows that arrive or finish measuring move the landing.
-    pub(super) fn start_glide(&mut self, to_card: bool, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn start_glide(&mut self, cx: &mut Context<Self>) {
         let max = self.list_state.max_offset_for_scrollbar().y;
         let top = (-self.list_state.scroll_px_offset_for_scrollbar().y)
             .max(px(0.))
@@ -826,10 +706,8 @@ impl ChatScreen {
         let distance = max - top;
         if cx.reduce_motion() || distance < px(2.) {
             self.list_state.scroll_to_end();
-            self.land_glide(to_card, true, cx);
             return;
         }
-        self.floating.glide_keys = window.focused(cx).map(|focus| focus.downgrade());
         let reach = self.list_state.viewport_bounds().size.height * GLIDE_REACH;
         let from = if distance > reach {
             let from = max - reach;
@@ -843,7 +721,6 @@ impl ChatScreen {
             from,
             started: motion::now(),
             token: motion::glide(max - from),
-            to_card,
             at: from,
             top: self.list_state.logical_scroll_top(),
         });
@@ -859,22 +736,12 @@ impl ChatScreen {
     }
 
     /// Any wheel, press or key on the transcript takes over from a glide.
-    /// The reader is reading now: an answer that was to take the keys on
-    /// landing waits for the next jump.
     pub(super) fn cancel_glide(&mut self) {
-        // A key's reveal still waiting for its frame yields too.
-        self.floating.reveal_card = false;
-        if self.floating.glide.take().is_some() {
-            self.question_focus_pending = false;
-        }
+        self.floating.glide = None;
     }
 
     /// Advance a glide; called once a frame before the list lays out.
     pub(super) fn step_glide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Unless the question went meanwhile: nothing is left to reveal.
-        if std::mem::take(&mut self.floating.reveal_card) && self.current_question().is_some() {
-            self.go_to_latest(true, window, cx);
-        }
         let Some(glide) = self.floating.glide else {
             return;
         };
@@ -893,23 +760,13 @@ impl ChatScreen {
         // estimate, or the last step reached it.
         if progress >= 1. || self.list_state.is_following_tail() {
             self.floating.glide = None;
-            // Keys the reader moved to another field on the way (into the
-            // composer, say) stay there.
-            let keys = window.focused(cx).is_none_or(|focus| {
-                self.floating
-                    .glide_keys
-                    .as_ref()
-                    .is_some_and(|start| *start == focus)
-            });
             // Older rows arriving on the way pushed newer ones out: this
             // end is not the thread's, so the latest page reloads instead.
             if self.window_behind() {
-                self.go_to_latest(glide.to_card, window, cx);
-                self.question_focus_pending &= keys;
+                self.go_to_latest(cx);
                 return;
             }
             self.list_state.scroll_to_end();
-            self.land_glide(glide.to_card, keys, cx);
             return;
         }
         // Rows above the top measured as they laid out: the same rows are
@@ -926,281 +783,6 @@ impl ChatScreen {
             glide.top = self.list_state.logical_scroll_top();
         }
         window.request_animation_frame();
-    }
-
-    /// Runs from a click as well as a frame, so it asks for the next frame
-    /// by notifying: a frame request outside paint is not allowed.
-    fn land_glide(&mut self, to_card: bool, keys: bool, cx: &mut Context<Self>) {
-        if !keys {
-            self.question_focus_pending = false;
-        }
-        if to_card && self.current_question().is_some() {
-            // A folded card has no answer to focus: the reader came for it.
-            self.question_collapsed = false;
-            self.floating.card_flash = Some(motion::now());
-            self.question_focus_pending = keys;
-            cx.notify();
-        }
-    }
-
-    /// Keep the card's row in the list in step with the question shown:
-    /// it is one past the last timeline row while a question waits, and
-    /// while an answered card closes at the tail. True while it grows in
-    /// or closes, so the caller asks for another frame.
-    pub(super) fn sync_tail_card(
-        &mut self,
-        following: bool,
-        now: Instant,
-        reduced: bool,
-        cx: &gpui::App,
-    ) -> bool {
-        let changed = self
-            .current_question()
-            .map(|question| question.request_id.as_str())
-            != self.floating.card.request.as_deref();
-        if changed {
-            let current = self.current_question().cloned();
-            let request = current.as_ref().map(|question| question.request_id.clone());
-            let card = &mut self.floating.card;
-            let previous = card.last.take();
-            card.closing = match previous {
-                Some(previous) if request.is_none() && following && !reduced => {
-                    Some((previous, card.step, now))
-                }
-                _ => None,
-            };
-            card.arrived = (request.is_some() && following && !reduced).then_some(now);
-            card.request = request;
-            card.last = current;
-        }
-        let card = &mut self.floating.card;
-        card.step = self.question_step;
-        if card
-            .closing
-            .as_ref()
-            .is_some_and(|(_, _, at)| motion::progress(*at, motion::PANEL, now, reduced) >= 1.)
-        {
-            card.closing = None;
-        }
-        if card
-            .arrived
-            .is_some_and(|at| motion::progress(at, motion::ENTER, now, reduced) >= 1.)
-        {
-            card.arrived = None;
-        }
-        let want = card.request.is_some() || card.closing.is_some();
-        let focus = self
-            .pending_question_input
-            .as_ref()
-            .filter(|_| card.request.is_some())
-            .map(|input| input.read(cx).focus_handle(cx));
-        if want != card.in_list || (want && focus != card.focus) {
-            let rows = self.timeline.len();
-            let old = if card.in_list {
-                rows..rows + 1
-            } else {
-                rows..rows
-            };
-            if want {
-                self.list_state.splice_focusable(old, [focus.clone()]);
-            } else {
-                self.list_state.splice(old, 0);
-            }
-            card.in_list = want;
-            card.focus = focus.filter(|_| want);
-        }
-        card.arrived.is_some() || card.closing.is_some()
-    }
-
-    /// The card's answer box is going. Its handle waits to see whether
-    /// another card replaces it.
-    pub(super) fn note_answer_left(&mut self, answer: gpui::FocusHandle) {
-        self.floating.card.answer_left = Some(answer);
-    }
-
-    /// The card closed. With nothing after it, if its answer box had the
-    /// keys, the composer takes them back rather than leaving them on a box
-    /// now gone; a field the user moved to meanwhile keeps them. A queued
-    /// card that takes over further up waits for the jump, as one arriving
-    /// there does, unless a jump is already on its way to it: a glide, or
-    /// a reload it rides on. An automatic recovery is no jump.
-    pub(super) fn release_answered_card(&mut self) {
-        let left = self.floating.card.answer_left.take();
-        if self.current_question().is_none() {
-            self.floating.card.handing_back = Some(left);
-        } else {
-            self.question_focus_pending &= self.list_state.is_following_tail()
-                || self.floating.glide.is_some()
-                || self.card_reload_pending();
-        }
-    }
-
-    /// Whether the closed card had the keys, in its answer box or, after a
-    /// press on it, the transcript around it; asked once, from render.
-    pub(super) fn answer_had_keys(&mut self, window: &Window) -> bool {
-        let Some(answer) = self.floating.card.handing_back.take() else {
-            return false;
-        };
-        let pressed = std::mem::take(&mut self.floating.card.pressed);
-        answer.is_some_and(|answer| answer.is_focused(window))
-            || (pressed
-                && self
-                    .transcript_focus
-                    .as_ref()
-                    .is_some_and(|transcript| transcript.is_focused(window)))
-    }
-
-    /// A press on the transcript: on the card, the transcript's focus that
-    /// follows is the card's; anywhere else (selecting older text, say), it
-    /// is the reader's own.
-    pub(super) fn note_transcript_press(&mut self, on_card: bool) {
-        self.floating.card.pressed = on_card;
-    }
-
-    /// A reset gives every row a fresh item, dropping the card row's focus
-    /// handle with it: put the handle back.
-    pub(super) fn restore_card_focus(&self) {
-        let card = &self.floating.card;
-        if card.in_list && card.focus.is_some() {
-            let rows = self.timeline.len();
-            self.list_state
-                .splice_focusable(rows..rows + 1, [card.focus.clone()]);
-        }
-    }
-
-    /// Rows the list holds: the timeline, and the card's row after it.
-    pub(super) fn list_rows(&self) -> usize {
-        self.timeline.len() + usize::from(self.floating.card.in_list)
-    }
-
-    /// The card's row: the question card as the thread's last item. It
-    /// grows into place when it arrives at the followed tail, brightens its
-    /// edge when the jump button lands on it, and closes its space once
-    /// answered there.
-    pub(super) fn render_tail_card(
-        &mut self,
-        now: Instant,
-        reduced: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let heights = self.floating.card.heights.clone();
-        if let Some((question, step, at)) = &self.floating.card.closing {
-            // It closes its space as a panel does, and its content fades
-            // faster, as a popover leaves.
-            let t = motion::progress(*at, motion::PANEL, now, reduced);
-            let fade = motion::progress(*at, motion::REVEAL, now, reduced);
-            let natural = heights.borrow().get(CARD_ROW).copied();
-            let card = render_question_card(
-                question,
-                *step,
-                self.question_collapsed,
-                None,
-                &self.question_selected,
-                &[],
-                self.permission_mode,
-                &self.messages,
-                cx,
-            );
-            let height =
-                natural.map_or(px(0.), |natural| natural * (1. - (motion::PANEL.easing)(t)));
-            return div()
-                .relative()
-                .h(height)
-                .overflow_hidden()
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .opacity(1. - (motion::REVEAL.easing)(fade))
-                        .child(card),
-                )
-                .into_any_element();
-        }
-        let Some(question) = self.current_question() else {
-            return div().into_any_element();
-        };
-        let step = self.question_step;
-        let key_labels = question
-            .questions
-            .get(step.min(question.questions.len().saturating_sub(1)))
-            .filter(|entry| entry.permission.is_none())
-            .map(|entry| {
-                (0..entry.options.len().min(9))
-                    .map(|index| super::question_key_label(index, window))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let mut card = render_question_card(
-            question,
-            step,
-            self.question_collapsed,
-            self.pending_question_input.clone(),
-            &self.question_selected,
-            &key_labels,
-            self.permission_mode,
-            &self.messages,
-            cx,
-        );
-        if let Some(flash) =
-            since(self.floating.card_flash, motion::ATTENTION.duration, now).filter(|_| !reduced)
-        {
-            let left = 1. - (motion::ATTENTION.easing)(flash);
-            let amber = hsla(theme::status_warning());
-            card = card
-                .border_color(motion::mix(hsla(theme::border()), amber, left))
-                .shadow(vec![
-                    gpui::BoxShadow::new(px(0.), px(0.), amber.opacity(0.36 * left))
-                        .spread_radius(px(8.) * (1. - left)),
-                ]);
-            window.request_animation_frame();
-        } else {
-            self.floating.card_flash = None;
-        }
-        // After the transcript's own capture, which marks a press anywhere
-        // in it as not the card's.
-        let row = div()
-            .capture_any_mouse_down(cx.listener(|this, event: &gpui::MouseDownEvent, _, _| {
-                if event.button == gpui::MouseButton::Left {
-                    this.note_transcript_press(true);
-                }
-            }))
-            .child(card);
-        match self.floating.card.arrived {
-            Some(at) => {
-                let natural = heights.borrow().get(CARD_ROW).copied();
-                grow_in(
-                    row,
-                    motion::progress(at, motion::ENTER, now, reduced),
-                    Grow {
-                        from: px(0.),
-                        glide_from: None,
-                    },
-                    natural,
-                    heights,
-                    CARD_ROW.to_owned(),
-                )
-            }
-            None => {
-                // Measured while at rest too, so a close starts from it.
-                div()
-                    .child(row)
-                    .on_children_prepainted(move |bounds, _, _| {
-                        if let Some(row) = bounds.first() {
-                            let mut heights = heights.borrow_mut();
-                            match heights.get_mut(CARD_ROW) {
-                                Some(height) => *height = row.size.height,
-                                None => {
-                                    heights.insert(CARD_ROW.to_owned(), row.size.height);
-                                }
-                            }
-                        }
-                    })
-                    .into_any_element()
-            }
-        }
     }
 
     /// The date chip over the transcript's top edge: while the reader
@@ -1302,9 +884,7 @@ impl ChatScreen {
         }
         // The button leaving from under the keyboard (a wheel to the end, a
         // jump) hands the keys back to the composer.
-        // A jump to the card leaves them for its answer when it lands.
         if !show
-            && !self.floating.glide.is_some_and(|glide| glide.to_card)
             && self
                 .floating
                 .focus
@@ -1430,16 +1010,6 @@ impl ChatScreen {
             badge_token,
             window,
         );
-        let you = step(
-            &mut floating.you,
-            if matches!(jump, Jump::Question | Jump::Permission) {
-                1.
-            } else {
-                0.
-            },
-            motion::TOGGLE,
-            window,
-        );
         let fail = step(
             &mut floating.fail,
             if jump == Jump::Failed { 1. } else { 0. },
@@ -1447,7 +1017,7 @@ impl ChatScreen {
             window,
         );
         // The count brightens when it changes, and the button gives one soft
-        // halo when it turns amber or red.
+        // halo when it turns red.
         let tick = since(floating.tick, motion::ATTENTION.duration, now).filter(|_| !reduced);
         let ping = since(floating.ping, motion::ATTENTION.duration, now).filter(|_| !reduced);
         if tick.is_some() || ping.is_some() {
@@ -1458,7 +1028,6 @@ impl ChatScreen {
         let words_shown = ((opened - 0.5) / 0.5).clamp(0., 1.);
         let mark_shown = 1. - (opened / 0.5).clamp(0., 1.);
         let compact = match jump {
-            Jump::Question | Jump::Permission => Mark::You,
             Jump::Failed => Mark::Fail,
             Jump::Loading => Mark::Loading,
             Jump::Working | Jump::New { running: true, .. } => Mark::Running,
@@ -1470,11 +1039,7 @@ impl ChatScreen {
             compact
         };
         let edge = motion::mix(
-            motion::mix(
-                hsla(theme::border()),
-                hsla(theme::status_warning()).opacity(0.5),
-                you,
-            ),
+            hsla(theme::border()),
             hsla(theme::status_error()).opacity(0.5),
             fail,
         );
@@ -1489,15 +1054,14 @@ impl ChatScreen {
                 .spread_radius(px(-2.)),
         ];
         if let Some(ping) = ping {
-            let color = if jump == Jump::Failed {
-                theme::status_error()
-            } else {
-                theme::status_warning()
-            };
             let eased = (motion::ATTENTION.easing)(ping);
             shadows.push(
-                gpui::BoxShadow::new(px(0.), px(0.), hsla(color).opacity(0.32 * (1. - eased)))
-                    .spread_radius(px(8.) * eased),
+                gpui::BoxShadow::new(
+                    px(0.),
+                    px(0.),
+                    hsla(theme::status_error()).opacity(0.32 * (1. - eased)),
+                )
+                .spread_radius(px(8.) * eased),
             );
         }
         let mut word_text = morph_text("jump-words", words.clone());
@@ -1540,7 +1104,7 @@ impl ChatScreen {
             .when(show, |island| {
                 island
                     .block_mouse_except_scroll()
-                    .on_click(cx.listener(|this, _, window, cx| this.jump_clicked(window, cx)))
+                    .on_click(cx.listener(|this, _, _, cx| this.jump_clicked(cx)))
                     .on_hover(
                         cx.listener(|this, hovered: &bool, _, cx| this.jump_hovered(*hovered, cx)),
                     )
@@ -1660,8 +1224,6 @@ impl ChatScreen {
             Jump::New { .. } => {
                 crate::ui::i18n::tr_args("chat-jump-new", [("count", (n as i64).into())])
             }
-            Jump::Question => tr("chat-notification-question"),
-            Jump::Permission => tr("chat-notification-permission"),
             Jump::Failed => tr("chat-task-failed"),
         };
         // Said as what the button does, then what it found.
@@ -1749,13 +1311,12 @@ mod tests {
             },
             Some("r1")
         ));
-        // A question is different news, and so is a failure.
-        assert!(announcer.update(Jump::Question, Some("r1")));
+        // A failure is different news.
+        assert!(announcer.update(Jump::Failed, None));
         assert!(
             !announcer.update(new(13), None),
             "back to replies, already announced"
         );
-        assert!(announcer.update(Jump::Failed, None));
     }
 
     #[test]
@@ -1796,8 +1357,9 @@ mod tests {
     fn maple_working_is_said_once_per_run() {
         let mut announcer = Announcer::default();
         assert!(announcer.update(Jump::Working, Some("r1")));
-        // A question in the same run, answered: back to working, unsaid.
-        assert!(announcer.update(Jump::Question, Some("r1")));
+        // The latest page reloading in the same run, then back to working:
+        // unsaid.
+        assert!(announcer.update(Jump::Loading, Some("r1")));
         assert!(!announcer.update(Jump::Working, Some("r1")));
         // Scrolling to the end and back up during the run says nothing new.
         announcer.reset();
@@ -1809,25 +1371,23 @@ mod tests {
 
     #[test]
     fn the_button_ranks_like_the_sidebar() {
-        assert_eq!(Jump::of(Some(false), true, true, 3), Jump::Question);
-        assert_eq!(Jump::of(Some(true), false, false, 0), Jump::Permission);
         assert_eq!(
-            Jump::of(None, true, true, 3),
+            Jump::of(true, true, 3),
             Jump::New {
                 count: 3,
                 running: true
             }
         );
-        assert_eq!(Jump::of(None, true, false, 0), Jump::Working);
-        assert_eq!(Jump::of(None, false, true, 3), Jump::Failed);
+        assert_eq!(Jump::of(true, false, 0), Jump::Working);
+        assert_eq!(Jump::of(false, true, 3), Jump::Failed);
         assert_eq!(
-            Jump::of(None, false, false, 2),
+            Jump::of(false, false, 2),
             Jump::New {
                 count: 2,
                 running: false
             }
         );
-        assert_eq!(Jump::of(None, false, false, 0), Jump::Latest);
+        assert_eq!(Jump::of(false, false, 0), Jump::Latest);
     }
 
     #[test]

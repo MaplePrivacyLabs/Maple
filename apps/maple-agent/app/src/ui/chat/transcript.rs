@@ -38,27 +38,18 @@ impl ChatScreen {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
-        // Entrances read one clock for the whole frame and ask for the next
-        // frame only while one is still running.
-        let now = motion::now();
-        let reduced = cx.reduce_motion();
         // A jump gliding to the end moves the list before it lays out.
         self.step_glide(window, cx);
-        // A question waiting on the reader is the thread's last row.
-        let following = self.list_state.is_following_tail();
-        if self.sync_tail_card(following, now, reduced, cx) {
-            window.request_animation_frame();
-        }
         // The list follows its own tail: it snaps to the end on each
         // layout until the user scrolls up, and re-engages when the view
         // returns to the bottom. Every mutation goes through splice or
         // remeasure, so the count only drifts if a code path forgot to.
-        let count = self.list_rows();
+        let count = self.timeline.len();
         if self.list_state.item_count() != count {
             self.list_state
                 .reset_with_uniform_height(count, super::TRANSCRIPT_ROW_ESTIMATE);
-            self.restore_card_focus();
         }
+        let following = self.list_state.is_following_tail();
         // Load just before the reader reaches the top, however they got
         // there (wheel, scrollbar, keys), or when the loaded rows all fit
         // and cannot scroll to ask. Once per visit, so a failure does not
@@ -72,14 +63,16 @@ impl ChatScreen {
         } else if self.pages.before
             && !self.pages.loading
             && !self.list_state.is_scrollbar_dragging()
-            && !self.timeline.is_empty()
-            && self.pages.top_load != Some(self.timeline.len())
+            && count > 0
+            && self.pages.top_load != Some(count)
         {
-            // Keyed on the timeline, not the list: the card's row coming
-            // or going is not a new visit to the top.
-            self.pages.top_load = Some(self.timeline.len());
+            self.pages.top_load = Some(count);
             self.load_history_page(true, cx);
         }
+        // Entrances read one clock for the whole frame and ask for the next
+        // frame only while one is still running.
+        let now = motion::now();
+        let reduced = cx.reduce_motion();
         // Where loops hold still, a running turn's line rests too.
         let still = motion::loops_paused(window, cx);
         if self.row_motion.settle(now, reduced) {
@@ -129,12 +122,6 @@ impl ChatScreen {
             let Some(chat_entity) = entity.upgrade() else {
                 return div().into_any_element();
             };
-            // One past the timeline: the question card at the tail.
-            if ix >= chat_entity.read(cx).timeline.len() {
-                return chat_entity.update(cx, |chat, cx| {
-                    chat.render_tail_card(now, reduced, window, cx)
-                });
-            }
             let chat = chat_entity.read(cx);
             let Some(item) = chat.timeline.get(ix) else {
                 return div().into_any_element();
@@ -361,8 +348,6 @@ impl ChatScreen {
                 // Any press on the transcript takes over from a glide, one
                 // that opens its menu too.
                 this.cancel_glide();
-                // The card's row says so when the press is on it.
-                this.note_transcript_press(false);
                 if event.button == gpui::MouseButton::Right
                     && let Some(selection) = &this.selection
                 {
@@ -891,7 +876,7 @@ impl RowMotion {
 /// natural height, clipped, so the rows above glide up rather than jump.
 /// Its natural height is measured from the unclipped content each frame,
 /// so a reply streaming in meanwhile still ends at its true height.
-pub(super) fn grow_in(
+fn grow_in(
     row: Div,
     progress: f32,
     grow: Grow,
@@ -2691,10 +2676,11 @@ pub(super) fn render_question_card(
     // A row's leading slot: a circle on a single choice, a box on a
     // multi-select. The chevron and the free-form row's pencil share it.
     let lead = || div().flex_none().h(LINE).flex().items_center();
-    // The thread's last row: a wheel over it scrolls the thread like any
-    // other row.
     let mut card = div()
         .debug_selector(|| "question-card".to_string())
+        // Like the composer, the card keeps its own wheel; the space
+        // beside it scrolls the transcript.
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .my_3()
         .w_full()
         .rounded(theme::RADIUS_MD)
@@ -2987,16 +2973,7 @@ pub(super) fn render_question_card(
                     px(13.),
                     theme::text_muted(),
                 )))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .debug_selector(|| "question-answer".to_string())
-                        // The field's own editing menu answers a right-click
-                        // in it; the transcript around the card opens none.
-                        .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                        .child(input),
-                )
+                .child(div().flex_1().min_w_0().child(input))
                 .when(!entry.multi_select, |row| {
                     // Enter in the field sends what is typed; the key is
                     // also the way to do it by pointer.
