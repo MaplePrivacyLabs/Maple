@@ -21,7 +21,9 @@ its selection. CUA and custom MCP servers have independent switches.
 An integration enabled in Settings but unavailable on the device remains
 visible in the composer and links to Settings for setup.
 The runtime checks CLI installation before enabling a provider and again
-when launching it. Maple is built in and has no version or sign-in probe.
+when launching it. Maple is built in: its card reads "Built in", with no
+install, version or sign-in line, and it is available as soon as it is
+switched on.
 External agents work in the desktop app's tasks; a task started over ACP
 does not get them.
 
@@ -29,7 +31,7 @@ The tools are:
 
 | Tool | Purpose |
 | --- | --- |
-| `list_agent_providers` | Selected providers, their installation status and version, and setup or sign-in guidance. |
+| `list_agent_providers` | Selected providers: for a CLI agent, its installation status, version, and setup or sign-in guidance; for Maple, what a subagent can use. |
 | `agent_start` | Start an agent on a self-contained briefing. Blocking by default; `background: true` returns at once. |
 | `agent_send` | Give a started agent more instructions in the same thread. |
 | `agent_status` | Read an agent's status, last message, changed files, and commands. |
@@ -53,9 +55,12 @@ asks to approve goes through the task's permission gate (see
 
 ## Maple subagents
 
-Enable Maple in Settings > Integrations and select it for the task to list
-it in `list_agent_providers`. Call `agent_start` with `provider: "maple"` and
-a self-contained briefing. The subagent is a Maple model session in the
+Switch Maple on in Settings > Integrations. Like the CLI agents, it is off
+until then, each new desktop task selects it, and the composer switches it
+off or on for one task. A paired computer's Settings card and composer row
+change the same switches on the computer that runs the task, where the
+subagent runs. A task's tools then list it in `list_agent_providers`. Call `agent_start` with `provider: "maple"` and a
+self-contained briefing. The subagent is a Maple model session in the
 task's own process. It uses the task's current model and thinking level
 unless `model` names a Maple catalog model, which starts at the level its
 catalog entry recommends. Its requests use the Maple API, and `effort` is
@@ -63,10 +68,12 @@ clamped to the selected model's supported thinking levels. A blank `model`
 or `effort` counts as omitted.
 
 The subagent gets project instructions and skills, the enabled core and web
-tools, image reading, and `todo_write`. Its calls share the task's permission
-mode and any approval cards appear under the parent task. It has no question
-tool: it reports any questions in its reply, and the calling model answers
-with `agent_send`. `answers` does not apply to it.
+tools, image reading, and `todo_write`. It has no MCP servers, Python,
+computer use or subagents of its own; the `agent_start` description and
+`list_agent_providers` tell the calling model so. Its calls share the task's
+permission mode and any approval cards appear under the parent task. It has
+no question tool: it reports any questions in its reply, and the calling
+model answers with `agent_send`. `answers` does not apply to it.
 
 Under the five tools a Maple subagent works as a CLI agent does: blocking or
 `background: true` turns, the notice and hidden result when a background
@@ -85,18 +92,25 @@ parent deletes the subagent's conversation.
 
 ## Skills
 
-Enabling the integration installs three skills into
-`<config>/agent/accounts/<scope>/skills/`:
+Enabling any external agent, Maple included, installs three skills into
+`<store>/resources/accounts/<scope>/skills/`. Each names every provider in the
+catalog and works with any of them, so `/handoff` with only Maple selected
+starts a Maple subagent:
 
 - `/handoff` writes a self-contained briefing and starts an agent in the
   background.
 - `/committee` starts several agents on one question with different models
-  or efforts, adds the task's own analysis, and compares.
+  or efforts, adds the task's own analysis, and compares. With only Maple,
+  its members are Maple subagents with different efforts or models.
 - `/advisor` asks for read-only analysis with "do not edit files" appended.
+  That is an instruction, not a sandbox: the agent keeps its own approval
+  settings or the task's permission mode.
 
-Disabling removes the files Maple wrote and nothing else. A user's own skill
-of the same name is left alone. The files are reconciled at every runtime
-start so an upgrade that changed them takes effect.
+Switching the last external agent off in Settings removes the copies Maple
+wrote and nothing else. A copy is Maple's when its frontmatter carries
+Maple's marker; a user's own skill of the same name, or a file Maple cannot
+read, is left alone. The copies are reconciled at every runtime start so an
+upgrade that changed them takes effect.
 
 ## How Codex is driven
 

@@ -835,6 +835,8 @@ settings-integration-cua-name = Computerbedienung
 settings-integration-cua-description = Erlaube Maple, deinen Bildschirm zu sehen und Apps auf diesem Computer für dich zu bedienen: klicken, tippen und scrollen.
 settings-integration-codex-description = Erlaube einer Aufgabe, Arbeit an die auf diesem Computer installierte Codex-CLI mit deren eigenem Konto zu übergeben.
 settings-integration-claude-description = Erlaube einer Aufgabe, Arbeit an die auf diesem Computer installierte Claude-Code-CLI mit deren eigenem Konto zu übergeben.
+settings-integration-maple-description = Erlaube einer Aufgabe, Arbeit an ein anderes Maple-Modell mit eigenem Kontext zu übergeben. Du musst nichts installieren und dich nirgends anmelden.
+settings-integration-built-in = Integriert
 # $date is a formatted date.
 settings-billing-renews = Verlängert sich am { $date }
 # $date is a formatted date.

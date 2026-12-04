@@ -173,6 +173,12 @@ pub(super) struct Launch {
 }
 
 impl CatalogEntry {
+    /// Whether the agent runs inside Maple, so there is nothing to install,
+    /// version or sign in to.
+    pub(crate) fn is_built_in(&self) -> bool {
+        self.transport == Transport::Native
+    }
+
     /// The agent's own mode for the task's `mode`, when Maple sets one.
     pub(super) fn mode(&self, mode: AgentPermissionMode) -> Option<&AcpMode> {
         let modes = self.acp.as_ref()?.modes.as_ref()?;
@@ -297,22 +303,42 @@ pub(crate) fn entry(id: &str) -> Option<&'static CatalogEntry> {
     entries().iter().find(|entry| entry.id == id)
 }
 
-/// The CLI agents' names for text that gives examples: "Codex, Claude Code or
-/// Grok Build".
+/// Every agent's name for text that gives examples: "Codex, Claude Code or
+/// Maple".
 pub(super) fn example_names() -> String {
-    either(cli_entries().map(|entry| entry.name.clone()))
+    either(entries().iter().map(|entry| entry.name.clone()))
 }
 
-/// The CLI agents' ids for text that gives examples: `"codex", "claude" or
-/// "grok"`.
+/// Every agent's id for text that gives examples: `"codex", "claude" or
+/// "maple"`.
 pub(super) fn example_ids() -> String {
-    either(cli_entries().map(|entry| format!("\"{}\"", entry.id)))
+    either(entries().iter().map(|entry| format!("\"{}\"", entry.id)))
 }
 
-fn cli_entries() -> impl Iterator<Item = &'static CatalogEntry> {
+/// The installed CLI agents' names: "Codex, Claude Code or Grok Build".
+pub(super) fn cli_names() -> String {
+    either(
+        entries()
+            .iter()
+            .filter(|entry| !entry.is_built_in())
+            .map(|entry| entry.name.clone()),
+    )
+}
+
+/// The built-in agents, each as its name, id and summary, for text that
+/// says what they can do.
+pub(super) fn built_in_summaries() -> String {
     entries()
         .iter()
-        .filter(|entry| entry.transport != Transport::Native)
+        .filter(|entry| entry.is_built_in())
+        .map(|entry| {
+            format!(
+                "{} (`{}`) is built in. {}",
+                entry.name, entry.id, entry.summary
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// `a, b or c`.
@@ -382,11 +408,21 @@ mod tests {
         assert!(entry("cua-driver").is_none());
         assert_eq!(
             example_names(),
-            "Codex, Claude Code, Grok Build or Antigravity"
+            "Codex, Claude Code, Grok Build, Antigravity or Maple"
         );
         assert_eq!(
             example_ids(),
-            "\"codex\", \"claude\", \"grok\" or \"antigravity\""
+            "\"codex\", \"claude\", \"grok\", \"antigravity\" or \"maple\""
+        );
+        assert_eq!(cli_names(), "Codex, Claude Code, Grok Build or Antigravity");
+        let built_in = built_in_summaries();
+        assert!(
+            built_in.starts_with("Maple (`maple`) is built in. Runs another Maple model"),
+            "{built_in}"
+        );
+        assert!(
+            built_in.contains("no MCP servers, Python, computer use or subagents"),
+            "{built_in}"
         );
     }
 
