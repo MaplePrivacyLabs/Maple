@@ -8,6 +8,8 @@ pub(super) struct SendPreview {
     text: SharedString,
     attachments: Vec<PreviewAttachment>,
     show_body: bool,
+    /// Sent while a run works: the agent takes it at its next step.
+    after_step: bool,
     acknowledged_run: Option<String>,
     projected_runs: HashSet<String>,
     baseline_user_rows: HashSet<String>,
@@ -53,6 +55,7 @@ impl SendPreview {
                 })
                 .collect(),
             show_body: true,
+            after_step: false,
             acknowledged_run: None,
             projected_runs: HashSet::new(),
             baseline_user_rows: HashSet::new(),
@@ -64,6 +67,13 @@ impl SendPreview {
 
     pub(super) fn status_only(mut self) -> Self {
         self.show_body = false;
+        self
+    }
+
+    /// A message sent while a run works stays on screen, where its row
+    /// will land, until the agent takes it at its next step.
+    pub(super) fn after_current_step(mut self) -> Self {
+        self.after_step = true;
         self
     }
 
@@ -390,6 +400,8 @@ impl ChatScreen {
             .role(gpui::Role::Status)
             .aria_label(if self.send_pending() {
                 tr("chat-sending-message")
+            } else if preview.after_step {
+                tr("chat-sends-after-step")
             } else {
                 tr("chat-waiting-response")
             })
@@ -483,6 +495,8 @@ impl ChatScreen {
                             .unwrap_or_else(|| {
                                 if self.send_pending() {
                                     UiText::key("chat-sending")
+                                } else if preview.after_step {
+                                    UiText::key("chat-sends-after-step")
                                 } else {
                                     UiText::key("chat-waiting-response-progress")
                                 }
