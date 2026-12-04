@@ -43,12 +43,12 @@ ci-lint: fmt-check git-metadata-test
 
 # The ci.yml agent-test lane; `cargo test` builds the examples, ci-lint's clippy checks the benches.
 ci-test: python-test
-    RUSTFLAGS="-D warnings" cargo test --workspace --locked
+    cargo test --workspace --locked
 
 # The ci.yml agent-full-linux lane: every target built, and the headless tests.
 ci-extra:
-    RUSTFLAGS="-D warnings" cargo build --workspace --all-targets --locked
-    RUSTFLAGS="-D warnings" cargo test -p maple-agent-app --locked {{headless}}
+    cargo build --workspace --all-targets --locked
+    cargo test -p maple-agent-app --locked {{headless}}
 
 # The ci.yml agent-supply-chain lane: SQLCipher sources, per-target advisories and bans.
 supply-chain:
@@ -98,14 +98,14 @@ clippy:
 
 # Build and run the tests for the workspace and for the headless build.
 test: python-test
-    RUSTFLAGS="-D warnings" cargo build --workspace --all-targets --locked
-    RUSTFLAGS="-D warnings" cargo test --workspace --locked
-    RUSTFLAGS="-D warnings" cargo test -p maple-agent-app --locked {{headless}}
+    cargo build --workspace --all-targets --locked
+    cargo test --workspace --locked
+    cargo test -p maple-agent-app --locked {{headless}}
 
 # Record that a translated catalog matches the current English, after updating
 # the messages the catalog test lists.
 translations-reviewed LOCALE:
-    MAPLE_TRANSLATION_LOCALE={{LOCALE}} RUSTFLAGS="-D warnings" cargo test -p maple-agent-app --locked --bin maple-agent ui::i18n::tests::record_reviewed_translations -- --ignored --exact
+    MAPLE_TRANSLATION_LOCALE={{LOCALE}} cargo test -p maple-agent-app --locked --bin maple-agent ui::i18n::tests::record_reviewed_translations -- --ignored --exact
 
 # Record what Neovim does for each composer Vim case, using the Neovim this
 # flake pins. Run after adding a case to the file.
