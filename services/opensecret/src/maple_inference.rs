@@ -167,7 +167,7 @@ struct ReleasePin {
 // not a cached live quote. Remove retired entries after rollout completes.
 // Registers are the SEV-SNP measurement, then TDX RTMR1 and RTMR2, the order
 // the verifier compares them in.
-// i01 serves the uncensored model; i02 independently serves stock DeepSeek.
+// i01 serves uncensored DeepSeek; i02 independently serves uncensored Inkling 2 Small.
 const I01_CURRENT_RELEASE: ReleasePin = ReleasePin {
     repo: "MaplePrivacyLabs/inference-deepseek-uncensored",
     tag: "v0.1.0+b300",
@@ -179,16 +179,18 @@ const I01_CURRENT_RELEASE: ReleasePin = ReleasePin {
     ],
 };
 
-// Only the new stock release is approved. The former uncensored i02 release
-// must not become eligible through this guest's stock route.
+// The published, measured artifact that serves Ben v4 Inkling 2 Small Uncensored
+// (`benthecarman/Inkling-2-Small-uncensored@71d34fec...`) as `inkling-2-small-uncensored`.
+// It is the only release i02 may run, and it belongs to no other guest. Former stock
+// DeepSeek releases must not become eligible through this route.
 const I02_CURRENT_RELEASE: ReleasePin = ReleasePin {
-    repo: "MaplePrivacyLabs/inference-deepseek",
-    tag: "v0.1.2",
-    digest: "4bc5f2119cb55e125c9cc5c57e3fe120df98f8145dc675c8d201ac01882989ec",
+    repo: "MaplePrivacyLabs/inference-inkling-2-small-uncensored",
+    tag: "v0.9.0",
+    digest: "125582e8bae4fb92151672292d0450e7c408051e5544d7bede54e958935a9959",
     registers: &[
-        "3f35fb1e92c599564e85e2b9adae8778bf8a9f553a8c936132301f09d4aa31a4a505b1c8f96cef407c53f4df67d23030",
+        "609994ed5c7bd6afaa95fc08eef6d8627c4830347dfa914c0612f9775c84b3795d3fc3cf952361d5ac784bb1d12be305",
         "758adac43a82a5f3146342660caefea0a7714414dd9055c4a56d1502273d85bbad86d625096a206c9335c23d05df3f99",
-        "ce37a33da28a5dd43d0d1469903adf8e2589d4ff61f3277ff5796bb5485ba413eac27aee572e0973bde858621a71783b",
+        "759e54494caa2250530992d1f89a859f7e41c3e06e83509e289dbe8864cc0b845cee63428492860a9a1d255b68edd9a5",
     ],
 };
 
@@ -636,24 +638,27 @@ mod tests {
     }
 
     #[test]
-    fn stock_i02_approves_only_its_new_release() {
+    fn inkling_uncensored_i02_approves_only_its_new_release() {
         let approved = approved_releases(endpoint(MapleInstanceId::I02));
         assert_eq!(approved.len(), 1);
         let release = &approved[0];
-        assert_eq!(release.release.repo, "MaplePrivacyLabs/inference-deepseek");
-        assert_eq!(release.release.tag, "v0.1.2");
+        assert_eq!(
+            release.release.repo,
+            "MaplePrivacyLabs/inference-inkling-2-small-uncensored"
+        );
+        assert_eq!(release.release.tag, "v0.9.0");
         assert_eq!(
             release.release.digest,
-            "4bc5f2119cb55e125c9cc5c57e3fe120df98f8145dc675c8d201ac01882989ec"
+            "125582e8bae4fb92151672292d0450e7c408051e5544d7bede54e958935a9959"
         );
         assert_eq!(
             release.measurement.type_,
             PredicateType::SnpTdxMultiPlatformV1
         );
         assert_eq!(release.measurement.registers, [
-            "3f35fb1e92c599564e85e2b9adae8778bf8a9f553a8c936132301f09d4aa31a4a505b1c8f96cef407c53f4df67d23030",
+            "609994ed5c7bd6afaa95fc08eef6d8627c4830347dfa914c0612f9775c84b3795d3fc3cf952361d5ac784bb1d12be305",
             "758adac43a82a5f3146342660caefea0a7714414dd9055c4a56d1502273d85bbad86d625096a206c9335c23d05df3f99",
-            "ce37a33da28a5dd43d0d1469903adf8e2589d4ff61f3277ff5796bb5485ba413eac27aee572e0973bde858621a71783b",
+            "759e54494caa2250530992d1f89a859f7e41c3e06e83509e289dbe8864cc0b845cee63428492860a9a1d255b68edd9a5",
         ]);
         assert!(approved.iter().all(|release| {
             release.release.repo != I01_CURRENT_RELEASE.repo
@@ -708,6 +713,10 @@ mod tests {
                     (
                         "1d92cd06f7b47179bf81612f6a41fdb0a329253affef1803f0cdeb5175cc80c4",
                         "b391ea9621062080c01c3686bb70e8889148f6d6c7ca71eec6c149f4132b50f7b47e251f113a9a0861f05e546203aa39",
+                    ),
+                    (
+                        "4bc5f2119cb55e125c9cc5c57e3fe120df98f8145dc675c8d201ac01882989ec",
+                        "3f35fb1e92c599564e85e2b9adae8778bf8a9f553a8c936132301f09d4aa31a4a505b1c8f96cef407c53f4df67d23030",
                     ),
                     (
                         "04f20127da49f217f38ab77811fbc28569d3d3449a3e9d3df60a6d013619df48",

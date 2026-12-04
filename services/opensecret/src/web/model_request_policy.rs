@@ -259,37 +259,31 @@ mod tests {
     /// writes the top-level field only and leaves client kwargs alone.
     #[test]
     fn inkling_effort_is_sent_top_level_only() {
-        for effort in ["minimal", "low", "medium", "high", "xhigh"] {
-            let resolved = resolve("inkling-2-small", json!(effort), ModelSelection::Explicit);
-            let Ok(EffectiveReasoningEffort::Set(set)) = resolved else {
-                panic!("{effort} must be accepted");
-            };
-            let mut request = serde_json::from_value::<Map<String, Value>>(json!({
-                "model": "inkling-2-small",
-                "messages": [{"role": "developer", "content": "Be concise"}],
-                "chat_template_kwargs": {"other": true}
-            }))
-            .unwrap();
-            apply_model_request_policy(
-                &mut request,
-                "inkling-2-small",
-                EffectiveReasoningEffort::Set(set),
-            );
-            assert_eq!(request["reasoning_effort"], effort);
-            assert_eq!(request["chat_template_kwargs"], json!({"other": true}));
-            assert_eq!(request["messages"][0]["role"], "system");
-        }
+        for model in ["inkling-2-small", "inkling-2-small-uncensored"] {
+            for effort in ["minimal", "low", "medium", "high", "xhigh"] {
+                let resolved = resolve(model, json!(effort), ModelSelection::Explicit);
+                let Ok(EffectiveReasoningEffort::Set(set)) = resolved else {
+                    panic!("{model} {effort} must be accepted");
+                };
+                let mut request = serde_json::from_value::<Map<String, Value>>(json!({
+                    "model": model,
+                    "messages": [{"role": "developer", "content": "Be concise"}],
+                    "chat_template_kwargs": {"other": true}
+                }))
+                .unwrap();
+                apply_model_request_policy(&mut request, model, EffectiveReasoningEffort::Set(set));
+                assert_eq!(request["reasoning_effort"], effort);
+                assert_eq!(request["chat_template_kwargs"], json!({"other": true}));
+                assert_eq!(request["messages"][0]["role"], "system");
+            }
 
-        // No effort named: nothing is written, and the renderer's own default
-        // is the catalog default (high).
-        let mut request = Map::new();
-        apply_model_request_policy(
-            &mut request,
-            "inkling-2-small",
-            EffectiveReasoningEffort::Unchanged,
-        );
-        assert!(request.get("reasoning_effort").is_none());
-        assert!(request.get("chat_template_kwargs").is_none());
+            // No effort named: nothing is written, and the renderer's own default
+            // is the catalog default (high).
+            let mut request = Map::new();
+            apply_model_request_policy(&mut request, model, EffectiveReasoningEffort::Unchanged);
+            assert!(request.get("reasoning_effort").is_none());
+            assert!(request.get("chat_template_kwargs").is_none());
+        }
     }
 
     /// `none` leaks the model's working into `content` and `max` only aliases
