@@ -1204,13 +1204,22 @@ mod tests {
         }
     }
 
+    // Bounds every wait in these tests so a broken implementation fails
+    // instead of hanging the suite; each wait ends on a signal or result,
+    // never on elapsed time.
+    const HANG_GUARD: Duration = Duration::from_secs(5);
+    const RESULT_POLL_INTERVAL: Duration = Duration::from_millis(5);
+    // Backstop bound on how long the mock server thread may sit in `respond`
+    // waiting for the gate; normally the test releases it first.
+    const BUNDLE_GATE_TIMEOUT: Duration = Duration::from_secs(10);
+
     async fn completed_release_result(client: &TransportV2Client) -> ReleaseVerificationResult {
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(HANG_GUARD, async {
             loop {
                 if let Some(result) = client.last_release_verification() {
                     return result;
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio::time::sleep(RESULT_POLL_INTERVAL).await;
             }
         })
         .await
@@ -1294,13 +1303,15 @@ mod tests {
                 verified_observer_result()
             }
         });
-        let session = tokio::time::timeout(Duration::from_millis(100), client.establish_session())
+        // The observer parks on `finish`, which is only notified after the
+        // assertions below, so establishment returning at all is the proof.
+        let session = tokio::time::timeout(HANG_GUARD, client.establish_session())
             .await
-            .expect("blocked observer cannot consume the caller deadline")
+            .expect("a blocked observer cannot hold establishment past the hang guard")
             .unwrap();
-        tokio::time::timeout(Duration::from_millis(100), started.notified())
+        tokio::time::timeout(HANG_GUARD, started.notified())
             .await
-            .unwrap();
+            .expect("the blocked observer still starts");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(authenticated.load(Ordering::Acquire));
         assert!(client.last_release_verification().is_none());
@@ -1314,20 +1325,48 @@ mod tests {
         drop(session);
     }
 
+    // Answers the bundle request only after the test releases the gate.
+    // Wiremock calls `respond` synchronously on its own server thread, so
+    // blocking here never starves the test runtime.
+    struct GatedBundleResponder {
+        bundle: Vec<u8>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Respond for GatedBundleResponder {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            let released = self
+                .release
+                .lock()
+                .unwrap()
+                .recv_timeout(BUNDLE_GATE_TIMEOUT)
+                .is_ok();
+            if released {
+                return ResponseTemplate::new(200).set_body_bytes(self.bundle.clone());
+            }
+            ResponseTemplate::new(500)
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn slow_bundle_host_does_not_consume_the_session_caller_deadline() {
+    async fn blocked_bundle_host_does_not_delay_session_establishment() {
         let measurements = release_pcrs();
         let bundle_path = format!("/{}.json", hex::encode(&measurements[&0]));
+        let bundle = include_bytes!(
+            "../../assets/release/development/9caf0196d84084520477ddb71097be01fedcf2fa9aa18c3864891a6c3b833f549e74720697314986cbe439bffdd3c6ce.json"
+        )
+        .to_vec();
         let bundle_server = MockServer::start().await;
+        // Declared after the server so the sender drops first on unwind,
+        // which unblocks a responder parked in `respond` instead of
+        // deadlocking `MockServer::drop`.
+        let (release_bundle, bundle_gate) = std::sync::mpsc::channel::<()>();
         Mock::given(method("GET"))
             .and(path(bundle_path))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_delay(Duration::from_millis(500))
-                    .set_body_bytes(include_bytes!(
-                        "../../assets/release/development/9caf0196d84084520477ddb71097be01fedcf2fa9aa18c3864891a6c3b833f549e74720697314986cbe439bffdd3c6ce.json"
-                    )),
-            )
+            .respond_with(GatedBundleResponder {
+                bundle,
+                release: std::sync::Mutex::new(bundle_gate),
+            })
             .expect(1)
             .mount(&bundle_server)
             .await;
@@ -1340,14 +1379,16 @@ mod tests {
             ),
         );
 
-        let started = Instant::now();
-        let session = tokio::time::timeout(Duration::from_millis(100), client.establish_session())
+        // The gate stays closed until establish_session has returned, so the
+        // bundle host cannot answer before then; the hang guard fails the
+        // test if establishment somehow waits for it.
+        let session = tokio::time::timeout(HANG_GUARD, client.establish_session())
             .await
-            .expect("500 ms bundle host cannot consume the 100 ms caller deadline")
+            .expect("a blocked bundle host cannot hold establishment past the hang guard")
             .unwrap();
-        let session_elapsed = started.elapsed();
         assert!(authenticated.load(std::sync::atomic::Ordering::Acquire));
         assert!(client.last_release_verification().is_none());
+        release_bundle.send(()).expect("release the bundle gate");
         let result = completed_release_result(&client).await;
         assert_eq!(
             result.outcome,
@@ -1359,7 +1400,6 @@ mod tests {
         );
         assert!(result.tlog_verified);
         drop(session);
-        println!("session with 500 ms bundle host returned in {session_elapsed:?}");
     }
 
     #[tokio::test]
@@ -1393,7 +1433,13 @@ mod tests {
         });
         assert!(client.use_mock_attestation);
         client.establish_session().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(client
+            .release_observations
+            .state
+            .tasks
+            .lock()
+            .unwrap()
+            .is_empty());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(client.last_release_verification().is_none());
     }
@@ -1443,12 +1489,12 @@ mod tests {
         client.establish_session().await.unwrap();
         let cloned_client = client.clone();
         drop(client);
-        tokio::time::timeout(Duration::from_millis(100), started.notified())
+        tokio::time::timeout(HANG_GUARD, started.notified())
             .await
             .expect("another client clone keeps observation alive");
         let observation_state = Arc::clone(&cloned_client.release_observations.state);
         drop(cloned_client);
-        tokio::time::timeout(Duration::from_secs(1), cancelled_signal.notified())
+        tokio::time::timeout(HANG_GUARD, cancelled_signal.notified())
             .await
             .expect("last client drop aborts the observation task");
         assert!(cancelled.load(Ordering::Acquire));
