@@ -4136,6 +4136,89 @@ mod state_tests {
         });
     }
 
+    /// A launch glint that is already running must survive the boot list.
+    /// New Task is what starts it again.
+    #[gpui::test]
+    fn test_boot_list_keeps_a_running_launch_glint(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            this.project_root = Some("/work/alpha".to_string());
+            this.selected_session = None;
+            this.draft = false;
+            let started = std::time::Instant::now();
+            this.empty_title = crate::ui::empty_title::GlintVisit {
+                clock: crate::ui::empty_title::GlintClock::Running(started),
+                seen: true,
+                entrance: true,
+            };
+            let generation = this.selection_generation;
+            this.apply_session_list(Vec::new(), generation, cx);
+            assert_eq!(
+                this.empty_title.clock,
+                crate::ui::empty_title::GlintClock::Running(started)
+            );
+            assert!(this.empty_title.entrance);
+            assert!(this.empty_title.seen);
+
+            this.new_session(cx);
+            assert_eq!(
+                this.empty_title.clock,
+                crate::ui::empty_title::GlintClock::Ready
+            );
+        });
+    }
+
+    /// Shrinking an expanded composer on the empty screen folds the title
+    /// back in at full ink. The frame the fold ends keeps that ink and only
+    /// plays the glint, rather than blanking the title to fade it in again.
+    #[gpui::test]
+    fn test_a_title_folding_back_in_keeps_its_ink(cx: &mut TestAppContext) {
+        use crate::ui::empty_title::GlintClock;
+        let start = std::time::Instant::now();
+        motion::set_test_now(Some(start));
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let (chat, cx) = chat_window(cx, |this, _| {
+            this.sidebar_collapsed = true;
+            this.composer_expanded = true;
+        });
+        let frame_at = |at: std::time::Instant, cx: &mut gpui::VisualTestContext| {
+            motion::set_test_now(Some(at));
+            cx.update(|window, app| window.simulate_next_frame(app));
+            cx.run_until_parked();
+        };
+        frame_at(start, cx);
+        chat.update(cx, |this, cx| {
+            assert!(this.shows_empty_state());
+            assert!(
+                !this.empty_title.seen,
+                "the expanded composer hides the title"
+            );
+            this.toggle_composer_expanded(cx);
+            assert!(this.composer_resize.is_some(), "the composer eases back");
+        });
+        frame_at(start + motion::PANEL.settle / 2, cx);
+        chat.update(cx, |this, _| {
+            assert!(this.composer_resize.is_some());
+            assert!(
+                this.empty_title.seen,
+                "the title is on screen as it folds in"
+            );
+        });
+        let after = start + motion::PANEL.settle * 3;
+        frame_at(after, cx);
+        frame_at(after, cx);
+        motion::set_test_now(None);
+        chat.update(cx, |this, _| {
+            assert!(this.composer_resize.is_none());
+            assert_eq!(this.empty_title.clock, GlintClock::Running(after));
+            assert!(
+                !this.empty_title.entrance,
+                "the glint plays over the ink, which does not fade in again"
+            );
+        });
+    }
+
     /// While a project selection is landing, neither "New Task" nor a
     /// first send may run ahead of it.
     #[gpui::test]
