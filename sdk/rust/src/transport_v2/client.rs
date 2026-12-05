@@ -144,7 +144,9 @@ pub(crate) struct TransportV2Client {
     base_url: String,
     use_mock_attestation: bool,
     pcr0_trust_policy: Pcr0TrustPolicy,
-    release_verifier: Arc<ReleaseVerifier>,
+    /// `None` when the trust policy is a custom allowlist with no official
+    /// Maple release to verify.
+    release_verifier: Option<Arc<ReleaseVerifier>>,
     release_observations: Arc<ReleaseObservationOwner>,
     #[cfg(test)]
     attestation_verifier_for_test: Option<Arc<AttestationVerifierForTest>>,
@@ -241,14 +243,20 @@ impl TransportV2Client {
             .retry(reqwest::retry::never())
             .build()
             .map_err(|_| TransportV2Error::InvalidConfiguration)?;
-        let release_verifier = ReleaseVerifier::new(pcr0_trust_policy.release_environment())
-            .map_err(|_| TransportV2Error::InvalidConfiguration)?;
+        let release_verifier = match pcr0_trust_policy.release_environment() {
+            Some(environment) => {
+                let verifier = ReleaseVerifier::new(environment)
+                    .map_err(|_| TransportV2Error::InvalidConfiguration)?;
+                Some(Arc::new(verifier))
+            }
+            None => None,
+        };
         Ok(Self {
             client,
             base_url,
             use_mock_attestation,
             pcr0_trust_policy,
-            release_verifier: Arc::new(release_verifier),
+            release_verifier,
             release_observations: Arc::new(ReleaseObservationOwner::default()),
             #[cfg(test)]
             attestation_verifier_for_test: None,
@@ -272,12 +280,17 @@ impl TransportV2Client {
     }
 
     fn observe_authenticated_document(&self, document: AttestationDocument) {
+        // Checked before the test observer so tests see exactly what a
+        // custom-allowlist session does in production: nothing.
+        let Some(verifier) = &self.release_verifier else {
+            return;
+        };
         #[cfg(test)]
         if let Some(observer) = &self.release_observer_for_test {
             self.release_observations.start(observer(document));
             return;
         }
-        let verifier = Arc::clone(&self.release_verifier);
+        let verifier = Arc::clone(verifier);
         self.release_observations
             .start(async move { verifier.observe(&document).await });
     }
@@ -1145,8 +1158,25 @@ mod tests {
             .without_remote_history()
     }
 
+    fn static_allowlist_policy(pcrs: &HashMap<usize, Vec<u8>>) -> Pcr0TrustPolicy {
+        let pcr0 = hex::encode(pcrs.get(&0).expect("release fixture supplies PCR0"));
+        Pcr0TrustPolicy::from_static_allowlist([pcr0]).unwrap()
+    }
+
     async fn authenticated_session_client(
         environment: crate::pcr::Pcr0Environment,
+        pcrs: HashMap<usize, Vec<u8>>,
+    ) -> (
+        TransportV2Client,
+        MockServer,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let policy = release_policy(environment, &pcrs);
+        authenticated_session_client_with_policy(policy, pcrs).await
+    }
+
+    async fn authenticated_session_client_with_policy(
+        policy: Pcr0TrustPolicy,
         pcrs: HashMap<usize, Vec<u8>>,
     ) -> (
         TransportV2Client,
@@ -1166,7 +1196,6 @@ mod tests {
             .await;
         let authenticated = Arc::new(AtomicBool::new(false));
         let authenticated_by_verifier = Arc::clone(&authenticated);
-        let policy = release_policy(environment, &pcrs);
         let authenticated_pcrs = pcrs.clone();
         let client = TransportV2Client::new(server.uri(), policy)
             .unwrap()
@@ -1374,11 +1403,11 @@ mod tests {
         let (mut client, _session_server, authenticated) =
             authenticated_session_client(crate::pcr::Pcr0Environment::Development, measurements)
                 .await;
-        client.release_verifier = Arc::new(
+        client.release_verifier = Some(Arc::new(
             crate::release_verification::ReleaseVerifier::fetching_for_test(
                 Url::parse(&bundle_server.uri()).unwrap(),
             ),
-        );
+        ));
 
         // The gate stays closed until establish_session has returned, so the
         // bundle host cannot answer before then; the hang guard fails the
@@ -1443,6 +1472,80 @@ mod tests {
             .is_empty());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(client.last_release_verification().is_none());
+    }
+
+    #[test]
+    fn static_allowlist_client_has_no_release_verifier() {
+        // The release verifier is the only component that contacts the
+        // release bundle host, so without one no bundle request can be made.
+        let policy = static_allowlist_policy(&release_pcrs());
+        let client = TransportV2Client::new("https://enclave.example.test".into(), policy).unwrap();
+        assert!(client.release_verifier.is_none());
+    }
+
+    #[tokio::test]
+    async fn static_allowlist_session_never_starts_release_observation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let pcrs = release_pcrs();
+        let policy = static_allowlist_policy(&pcrs);
+        let (client, _server, authenticated) =
+            authenticated_session_client_with_policy(policy, pcrs).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observer_calls = Arc::clone(&calls);
+        let client = client.with_release_observer_for_test(move |_document| {
+            observer_calls.fetch_add(1, Ordering::SeqCst);
+            async { verified_observer_result() }
+        });
+
+        client.establish_session().await.unwrap();
+
+        assert!(authenticated.load(Ordering::Acquire));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(client
+            .release_observations
+            .state
+            .tasks
+            .lock()
+            .unwrap()
+            .is_empty());
+        assert!(client.last_release_verification().is_none());
+    }
+
+    #[tokio::test]
+    async fn static_allowlist_session_logs_no_release_verification() {
+        let pcrs = release_pcrs();
+        let policy = static_allowlist_policy(&pcrs);
+        let (client, _server, _) = authenticated_session_client_with_policy(policy, pcrs).await;
+        let client =
+            client.with_release_observer_for_test(|_document| async { verified_observer_result() });
+        let captured = CapturedLog::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        // This test runs on a single-threaded runtime, so any observation task
+        // would run on this thread and log through this subscriber.
+        let _log_capture = tracing::subscriber::set_default(subscriber);
+
+        client.establish_session().await.unwrap();
+        // Run anything that was scheduled to completion so a stray observation
+        // has logged before the check below, rather than racing it.
+        let scheduled: Vec<_> = client
+            .release_observations
+            .state
+            .tasks
+            .lock()
+            .unwrap()
+            .drain(..)
+            .collect();
+        for task in scheduled {
+            task.await.unwrap();
+        }
+
+        let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(!logged.contains("release verification"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
