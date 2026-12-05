@@ -963,6 +963,8 @@ impl ChatScreen {
         let permission = self.current_permission()?;
         if let Some(subagent) = &permission.subagent {
             return self.timeline.iter().rposition(|item| {
+                // `update_seq` is left out: it changes each time the row is
+                // rewritten, while the prompt keeps the one it was asked at.
                 let stored_row = match (&subagent.persisted, &item.persisted) {
                     (Some(target), Some(row)) => {
                         target.task_id == row.task_id

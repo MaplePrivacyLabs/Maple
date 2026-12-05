@@ -353,6 +353,11 @@ CLI agent confirms its session.
 - `agent_send` or `agent_status` can reopen the agent from its latest record
   on the task's current branch. The next turn continues the saved conversation
   in the task's current permission mode.
+- A task opened from the store reads only the history its context keeps,
+  so an agent whose latest record came before the task's last compaction
+  is not found once the task is unloaded or Maple restarts. That includes
+  a Maple subagent, whose saved conversation is then out of reach; start a
+  new agent instead.
 - New agents are numbered past the ones the task has recorded.
 - A task loading after a restart marks working or waiting agents as cancelled.
   It records a notice such as "External agent maple-1 (Maple) was interrupted."

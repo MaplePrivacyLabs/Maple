@@ -1934,7 +1934,7 @@ chat-external-permission = wartet auf deine Aktion: { $action }
 chat-external-not-approved = Nicht genehmigt
 chat-external-declined = { $action } — Du hast diese Aktion abgelehnt.
 chat-external-declined-with-note = { $action } — Du hast diese Aktion abgelehnt: { $note }
-chat-external-no-approval-interface = { $action } — Kein verbundenes Fenster konnte um Erlaubnis fragen.
+chat-external-no-approval-interface = { $action } — Keine verbundene App konnte um Erlaubnis fragen.
 chat-external-mode-change-refused = Maple hat den Agenten im Berechtigungsmodus der Aufgabe belassen.
 # $code is a process exit code. Keep the leading space.
 chat-command-exit = { " " }(Exitcode { $code })

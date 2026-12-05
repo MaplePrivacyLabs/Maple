@@ -607,14 +607,42 @@ impl ExternalAgentRegistry {
         agent_id: &str,
     ) -> Result<Arc<ExternalAgent>, String> {
         Self::require_provider(provider)?;
-        let agent = self
-            .agent(&call.session_id, agent_id)
-            .await
-            .ok_or_else(|| unknown_agent(agent_id))?;
+        let Some(agent) = self.agent(&call.session_id, agent_id).await else {
+            let other = self
+                .known_under_another_provider(&call.session_id, provider, agent_id)
+                .await;
+            return Err(if other {
+                OTHER_PROVIDER.to_string()
+            } else {
+                unknown_agent(agent_id)
+            });
+        };
         if agent.provider != provider.trim() {
-            return Err("This agent belongs to a different provider.".to_string());
+            return Err(OTHER_PROVIDER.to_string());
         }
         Ok(agent)
+    }
+
+    /// Whether the task has an agent by this ID under another provider: a
+    /// Maple subagent it has open, or one its records name.
+    async fn known_under_another_provider(
+        &self,
+        session_id: &str,
+        provider: &str,
+        agent_id: &str,
+    ) -> bool {
+        let agent_id = agent_id.trim();
+        let open_subagent = self
+            .sessions
+            .lock()
+            .await
+            .get(session_id)
+            .is_some_and(|session| session.native.contains_key(agent_id));
+        open_subagent
+            || self
+                .record_of(session_id, agent_id)
+                .await
+                .is_some_and(|record| record.activity.provider != provider.trim())
     }
 
     /// The transcript row of a task's tool call: its reply's, which Pi
@@ -976,11 +1004,12 @@ impl ExternalAgentRegistry {
             SESSION_SHUTDOWN_TIMEOUT,
         )
         .await;
-        flush_native(native.into_values()).await?;
-        if let Some(session) = self.sessions.lock().await.get_mut(session_id) {
-            session.native.clear();
-        }
-        Ok(())
+        self.flush_native(
+            native
+                .into_values()
+                .map(|agent| (session_id.to_owned(), agent)),
+        )
+        .await
     }
 
     pub(super) async fn flush_subagents(&self) -> Result<(), String> {
@@ -988,10 +1017,45 @@ impl ExternalAgentRegistry {
             .sessions
             .lock()
             .await
-            .values()
-            .flat_map(|session| session.native.values().cloned())
+            .iter()
+            .flat_map(|(session_id, session)| {
+                session
+                    .native
+                    .values()
+                    .map(|agent| (session_id.clone(), Arc::clone(agent)))
+            })
             .collect::<Vec<_>>();
-        flush_native(native).await
+        self.flush_native(native).await
+    }
+
+    /// Save each subagent's session. One whose owner was already gone when
+    /// its save began, and that saved, is let go, so the task's next call
+    /// opens it again from the store rather than reaching an owner that no
+    /// longer runs. One still draining, which may add to its history after
+    /// the save, and one that failed to save stay for the next retry.
+    async fn flush_native(
+        &self,
+        agents: impl IntoIterator<Item = (String, Arc<native::NativeAgent>)>,
+    ) -> Result<(), String> {
+        let mut first_error = None;
+        let mut saved = Vec::new();
+        for (session_id, agent) in agents {
+            let drained = agent.has_drained();
+            match agent.flush().await {
+                Ok(()) if drained => saved.push((session_id, agent)),
+                Ok(()) => {}
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        let mut sessions = self.sessions.lock().await;
+        for (session_id, agent) in saved {
+            if let Some(session) = sessions.get_mut(&session_id) {
+                session.native.retain(|_, open| !Arc::ptr_eq(open, &agent));
+            }
+        }
+        first_error.map_or(Ok(()), Err)
     }
 
     /// End every agent, within `graceful_timeout` all told. Child sessions
@@ -1054,23 +1118,13 @@ async fn end_agents(sessions: impl IntoIterator<Item = SessionAgents>, timeout: 
     }
 }
 
-async fn flush_native(
-    agents: impl IntoIterator<Item = Arc<native::NativeAgent>>,
-) -> Result<(), String> {
-    let mut first_error = None;
-    for agent in agents {
-        if let Err(error) = agent.flush().await {
-            first_error.get_or_insert(error);
-        }
-    }
-    first_error.map_or(Ok(()), Err)
-}
-
 fn too_many_agents() -> String {
     format!(
-        "This task already has {MAX_AGENTS_PER_SESSION} external agents. Reuse one with {AGENT_SEND_TOOL} or wait for one to finish."
+        "This task already has {MAX_AGENTS_PER_SESSION} external agents. Reuse one with {AGENT_SEND_TOOL}."
     )
 }
+
+const OTHER_PROVIDER: &str = "This agent belongs to a different provider.";
 
 fn unknown_agent(agent_id: &str) -> String {
     format!(

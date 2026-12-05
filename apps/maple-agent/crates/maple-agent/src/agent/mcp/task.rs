@@ -651,6 +651,14 @@ impl TaskMcp {
             .is_some_and(|entry| entry.tools.contains_key(tool))
     }
 
+    /// How many calls wait for the server's connection.
+    #[cfg(test)]
+    pub(crate) fn queued_calls(&self, key: &str) -> u64 {
+        self.servers()
+            .get(key)
+            .map_or(0, |entry| entry.server.queued_calls())
+    }
+
     /// The server to call one of its tools on, found when the model calls it,
     /// as Pi's MCP tools find theirs. A tool outlives its server being
     /// switched off and its withdrawal, and then fails with Pi's words.
