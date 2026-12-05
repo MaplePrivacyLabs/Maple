@@ -40,6 +40,10 @@ commit. The repository pre-commit hook (`.githooks/pre-commit` here) runs
 `agent-test` lanes, when Agent files are staged; `MAPLE_HOOK_FULL=1` adds
 `just ci-extra`.
 
+Cargo denies warnings in Agent workspace members and in the in-tree SDK and
+proxy. The manifests carry this policy so build, test, and Clippy can reuse
+dependency artifacts.
+
 Build and test through `just` or `nix develop` so this checkout shares
 Cargo intermediates with other Agent worktrees
 (`CARGO_BUILD_BUILD_DIR` under `~/.cache/cargo-build/maple-agent/`). Do
