@@ -4,7 +4,7 @@ The Maple SDK bundles code from the following packages.
 
 ## @freedomofpress/sigstore-browser
 
-Commit `b2b056000dec3e70f4fe5fd00f8ec2ae44758308`
+Commit `4d6fb3531d5d2def0fa21c84a5f56f68af0a6bf1`
 
 Copyright 2023 The Sigstore Authors.
 
@@ -214,7 +214,7 @@ Copyright 2023 The Sigstore Authors.
 
 ## @freedomofpress/tuf-browser
 
-Commit `5a17c1b434f5aa3973b5a324774d5293cf7acc35`
+Commit `1910bf788a1185adbd0250dddb5fc70044a4f171`
 
 ```text
 MIT License

@@ -16,7 +16,7 @@
       },
       "devDependencies": {
         "@eslint/js": "9.39.5",
-        "@freedomofpress/sigstore-browser": "git+https://github.com/MaplePrivacyLabs/sigstore-browser.git#b2b056000dec3e70f4fe5fd00f8ec2ae44758308",
+        "@freedomofpress/sigstore-browser": "git+https://github.com/MaplePrivacyLabs/sigstore-browser.git#4d6fb3531d5d2def0fa21c84a5f56f68af0a6bf1",
         "@noble/curves": "1.9.7",
         "@noble/hashes": "1.8.0",
         "@types/bun": "1.1.13",
@@ -152,9 +152,9 @@
 
     "@freedomofpress/crypto-browser": ["@freedomofpress/crypto-browser@0.3.0", "", { "dependencies": { "@noble/curves": "^2.4.0" } }, "sha512-Mkx0syUO1mBZE8Xrq35NpGgjrUooKWJ98Lq3b1V6Km8GE61DEgBc6H8ffzxji6SwSav0hYbQALK8+brXFBjYwQ=="],
 
-    "@freedomofpress/sigstore-browser": ["@freedomofpress/sigstore-browser@github:MaplePrivacyLabs/sigstore-browser#b2b0560", { "dependencies": { "@freedomofpress/crypto-browser": "^0.3.0", "@freedomofpress/tuf-browser": "git+https://github.com:443/MaplePrivacyLabs/tuf-browser.git#5a17c1b434f5aa3973b5a324774d5293cf7acc35" } }, "MaplePrivacyLabs-sigstore-browser-b2b0560"],
+    "@freedomofpress/sigstore-browser": ["@freedomofpress/sigstore-browser@github:MaplePrivacyLabs/sigstore-browser#4d6fb35", { "dependencies": { "@freedomofpress/crypto-browser": "^0.3.0", "@freedomofpress/tuf-browser": "git+https://github.com:443/MaplePrivacyLabs/tuf-browser.git#1910bf788a1185adbd0250dddb5fc70044a4f171" } }, "MaplePrivacyLabs-sigstore-browser-4d6fb35"],
 
-    "@freedomofpress/tuf-browser": ["@freedomofpress/tuf-browser@github:MaplePrivacyLabs/tuf-browser#5a17c1b", { "dependencies": { "@freedomofpress/crypto-browser": "^0.3.0" } }, "MaplePrivacyLabs-tuf-browser-5a17c1b"],
+    "@freedomofpress/tuf-browser": ["@freedomofpress/tuf-browser@git+https://github.com:443/MaplePrivacyLabs/tuf-browser.git#1910bf788a1185adbd0250dddb5fc70044a4f171", { "dependencies": { "@freedomofpress/crypto-browser": "^0.3.0" } }, "1910bf788a1185adbd0250dddb5fc70044a4f171"],
 
     "@humanfs/core": ["@humanfs/core@0.19.2", "", { "dependencies": { "@humanfs/types": "^0.15.0" } }, "sha512-UhXNm+CFMWcbChXywFwkmhqjs3PRCmcSa/hfBgLIb7oQ5HNb1wS0icWsGtSAUNgefHeI+eBrA8I1fxmbHsGdvA=="],
 
