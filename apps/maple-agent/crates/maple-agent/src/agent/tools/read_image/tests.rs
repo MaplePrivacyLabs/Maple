@@ -208,7 +208,8 @@ async fn a_model_without_vision_gets_a_description() {
             .all(|block| matches!(block, Content::Text(_)))
     );
     let request = vision.requests().pop().unwrap();
-    assert_eq!(request.model.id, "gemma4-31b");
+    assert_eq!(request.model.id, "auto:vision");
+    assert_eq!(request.options.reasoning, Some(pi_ai::ThinkingLevel::Off));
     let user = request
         .context
         .messages
