@@ -477,12 +477,14 @@ const STOPPED: &str = "The run was stopped before this tool call was approved.";
 
 /// The card's question for a call. Its text is for interfaces that do not
 /// know `permission`; Maple's own cards word it from the fields there.
-/// `call_id` is the model's id for the call, when the call is the model's.
+/// `call_id` is the model's id for the call, when the call is the model's;
+/// `mode` is the one it was judged in.
 fn card_question(
     tool: &str,
     input: &Value,
     call_id: Option<&str>,
     reason: AgentPermissionReason,
+    mode: AgentPermissionMode,
 ) -> AgentQuestion {
     let action = card_action(tool, input);
     AgentQuestion {
@@ -501,6 +503,7 @@ fn card_question(
             tool: tool.to_string(),
             action,
             call_id: call_id.map(str::to_string),
+            mode: Some(mode),
         }),
     }
 }
@@ -693,7 +696,7 @@ impl PermissionGate {
         if cancel.is_cancelled() {
             return Err(Refusal::Stopped);
         }
-        let question = card_question(tool, input, call_id, reason);
+        let question = card_question(tool, input, call_id, reason, mode);
         let answer = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(Refusal::Stopped),
