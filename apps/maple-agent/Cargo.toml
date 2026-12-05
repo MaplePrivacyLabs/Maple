@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/maple-agent", "crates/maple-billing", "crates/maple-agent-updater", "crates/maple-code-mode", "crates/pi-ai", "crates/pi-agent-core", "crates/pi-coding-agent", "crates/store-bench", "app"]
+members = ["crates/maple-agent", "crates/maple-agent-kdf", "crates/maple-billing", "crates/maple-agent-updater", "crates/maple-code-mode", "crates/pi-ai", "crates/pi-agent-core", "crates/pi-coding-agent", "crates/store-bench", "app"]
 
 [workspace.package]
 edition = "2024"
@@ -32,8 +32,14 @@ maple-sdk = { path = "../../sdk/rust" }
 maple-proxy = { version = "0.5.0", path = "../../proxy" }
 
 [profile.dev]
-opt-level = 1
 debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1
+
+# Keep the Argon2 scratch buffer's byte-by-byte wipe optimized in dev builds.
+[profile.dev.package.maple-agent-kdf]
+opt-level = 1
 
 [profile.release]
 lto = "fat"

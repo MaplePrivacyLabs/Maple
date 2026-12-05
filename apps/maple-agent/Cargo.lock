@@ -5783,7 +5783,6 @@ version = "0.0.27"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
- "argon2",
  "async-trait",
  "axum",
  "base64 0.22.1",
@@ -5802,6 +5801,7 @@ dependencies = [
  "libc",
  "libsqlite3-sys",
  "log",
+ "maple-agent-kdf",
  "maple-code-mode",
  "maple-proxy",
  "maple-sdk",
@@ -5898,6 +5898,14 @@ dependencies = [
  "webbrowser",
  "windows-sys 0.61.2",
  "zbus",
+ "zeroize",
+]
+
+[[package]]
+name = "maple-agent-kdf"
+version = "0.0.27"
+dependencies = [
+ "argon2",
  "zeroize",
 ]
 
