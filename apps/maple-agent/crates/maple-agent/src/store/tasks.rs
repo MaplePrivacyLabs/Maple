@@ -299,6 +299,7 @@ impl Store {
         uuid: &str,
     ) -> StoreResult<()> {
         self.write(Durability::Durable, |tx| {
+            writable_account(tx, account)?;
             tx.execute(
                 "UPDATE tasks SET deleted_ms=?4 WHERE account_id=?1 AND uuid=?2
                  AND deleted_ms IS NULL AND parent_task_id=(

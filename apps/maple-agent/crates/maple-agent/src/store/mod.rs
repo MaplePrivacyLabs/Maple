@@ -527,6 +527,13 @@ impl Store {
         self.observe_result(result)
     }
 
+    /// Run `sql` on the writer's connection, for tests that make saving fail
+    /// with a temporary trigger and then let it succeed.
+    #[cfg(test)]
+    pub(crate) fn execute_batch_for_test(&self, sql: &str) -> StoreResult<()> {
+        self.write(Durability::Durable, |tx| Ok(tx.execute_batch(sql)?))
+    }
+
     /// Background collectors/rebuilds yield to every queued foreground write.
     /// A Busy result means reschedule this bounded chunk, never delete eagerly.
     pub(super) fn write_idle<T>(

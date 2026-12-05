@@ -299,6 +299,26 @@ struct AcpMcpConnection {
     id: String,
 }
 
+/// One call counted in [`McpServer::queued_calls`] until it has the lock or
+/// is dropped.
+#[cfg(test)]
+struct QueuedCall<'a>(&'a AtomicU64);
+
+#[cfg(test)]
+impl<'a> QueuedCall<'a> {
+    fn new(count: &'a AtomicU64) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+#[cfg(test)]
+impl Drop for QueuedCall<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// One MCP server of a task.
 pub(crate) struct McpServer {
     config: AgentMcpServer,
@@ -312,6 +332,10 @@ pub(crate) struct McpServer {
     opened: AtomicBool,
     /// The number of the last reading taken, under the connection's lock.
     readings: AtomicU64,
+    /// Calls waiting for the connection's lock, for tests that line a call
+    /// up behind another that is opening the connection again.
+    #[cfg(test)]
+    queued_calls: AtomicU64,
     shutdown: CancellationToken,
     oauth: Option<super::oauth::OAuthAccountContext>,
 }
@@ -331,6 +355,8 @@ impl McpServer {
             connection: tokio::sync::Mutex::new(None),
             opened: AtomicBool::new(false),
             readings: AtomicU64::new(0),
+            #[cfg(test)]
+            queued_calls: AtomicU64::new(0),
             shutdown: CancellationToken::new(),
             oauth: None,
         }
@@ -346,6 +372,11 @@ impl McpServer {
 
     pub(crate) fn name(&self) -> &str {
         &self.config.name
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued_calls(&self) -> u64 {
+        self.queued_calls.load(Ordering::SeqCst)
     }
 
     /// The per-request timeout, which progress resets.
@@ -389,9 +420,8 @@ impl McpServer {
     }
 
     /// Connect when there is no open connection, or the last one dropped. A
-    /// connection opened again tells the task what it found, and the answer
-    /// is whether this opened one again.
-    async fn open(&self, connection: &mut Option<Connection>) -> Result<bool, String> {
+    /// connection opened again tells the task what it found.
+    async fn open(&self, connection: &mut Option<Connection>) -> Result<(), String> {
         if self.shutdown.is_cancelled() {
             return Err("it was stopped".to_string());
         }
@@ -408,7 +438,7 @@ impl McpServer {
                 && !open.service.peer().is_transport_closed()
                 && open.oauth_generation == generation
         }) {
-            return Ok(false);
+            return Ok(());
         }
         if let Some(dropped) = connection.take() {
             close(dropped).await;
@@ -421,11 +451,10 @@ impl McpServer {
         opened.listing = self.read(opened.listing);
         let listing = opened.listing.clone();
         *connection = Some(opened);
-        let reopened = self.opened.swap(true, Ordering::Relaxed);
-        if reopened {
+        if self.opened.swap(true, Ordering::Relaxed) {
             (self.tools_changed)(ToolsChange::Reopened(listing));
         }
-        Ok(reopened)
+        Ok(())
     }
 
     #[allow(deprecated)]
@@ -724,10 +753,12 @@ impl McpServer {
         })
     }
 
-    /// Call a tool. A dropped connection opens again first, and a tool the
-    /// server no longer offers then is not called; a call is never sent
-    /// twice, since the server may already have run it. Stop sends the
-    /// server a cancellation. Errors are written for the model.
+    /// Call a tool. A dropped connection opens again first. A tool the
+    /// connection's latest listing does not offer is not called, which
+    /// covers a call that waited while another opened the connection again;
+    /// a call is never sent twice, since the server may already have run
+    /// it. Stop sends the server a cancellation. Errors are written for the
+    /// model.
     pub(crate) async fn call_tool(
         &self,
         tool: &str,
@@ -735,20 +766,54 @@ impl McpServer {
         cancel: CancellationToken,
         updates: pi_agent_core::ToolUpdates,
     ) -> Result<CallToolResult, String> {
+        self.call(tool, arguments, cancel, updates, true).await
+    }
+
+    /// Call a tool whether or not the server lists it, for tests of what the
+    /// server itself answers.
+    #[cfg(test)]
+    pub(crate) async fn call_unlisted_tool(
+        &self,
+        tool: &str,
+        arguments: JsonObject,
+    ) -> Result<CallToolResult, String> {
+        let (cancel, updates) = (CancellationToken::new(), pi_agent_core::ToolUpdates::none());
+        self.call(tool, arguments, cancel, updates, false).await
+    }
+
+    /// Take the connection's lock, counting the wait for tests when another
+    /// call holds it.
+    async fn wait_for_connection(&self) -> tokio::sync::MutexGuard<'_, Option<Connection>> {
+        #[cfg(test)]
+        let _queued = match self.connection.try_lock() {
+            Ok(connection) => return connection,
+            Err(_) => QueuedCall::new(&self.queued_calls),
+        };
+        self.connection.lock().await
+    }
+
+    async fn call(
+        &self,
+        tool: &str,
+        arguments: JsonObject,
+        cancel: CancellationToken,
+        updates: pi_agent_core::ToolUpdates,
+        listed_only: bool,
+    ) -> Result<CallToolResult, String> {
         let (peer, progress) = {
-            let mut connection = self.connection.lock().await;
-            let reopened = self.open(&mut connection).await.map_err(|error| {
+            let mut connection = self.wait_for_connection().await;
+            self.open(&mut connection).await.map_err(|error| {
                 format!("MCP server \"{}\" is not connected: {error}", self.name())
             })?;
             let open = connection
                 .as_ref()
                 .ok_or_else(|| format!("MCP server \"{}\" is not connected", self.name()))?;
-            let offered = open
+            let listed = open
                 .listing
                 .tools
                 .iter()
                 .any(|offered| offered.name == tool);
-            if reopened && !offered {
+            if listed_only && !listed {
                 return Err(format!(
                     "MCP server \"{}\" no longer offers {tool}",
                     self.name()

@@ -28,9 +28,6 @@ const INSTRUCTIONS_HEADING: &str = "## Fake (mcp__fake__*)";
 const ECHO: &str = "mcp__fake__echo";
 const WEB_SEARCH: &str = "web_search";
 
-/// How long a test lets a change it expects to wait get as far as it can.
-const SETTLE: Duration = Duration::from_millis(300);
-
 /// A fake server saved as `Fake`, which new tasks run, and the same server
 /// saved as `Spare`, which they do not.
 async fn save_fake_server(harness: &Harness) -> FakeServer {
@@ -67,6 +64,14 @@ fn last_tool_result(request: &FauxRequest) -> (String, bool) {
 async fn maple_1(runtime: &AgentRuntime, task: &str) -> Arc<NativeAgent> {
     let sessions = runtime.external_agents.sessions.lock().await;
     Arc::clone(&sessions[task].native["maple-1"])
+}
+
+/// Whether the task still holds its subagent `maple-1` open.
+async fn holds_maple_1(runtime: &AgentRuntime, task: &str) -> bool {
+    let sessions = runtime.external_agents.sessions.lock().await;
+    sessions
+        .get(task)
+        .is_some_and(|session| session.native.contains_key("maple-1"))
 }
 
 fn declares(agent: &NativeAgent, tool: &str) -> bool {
@@ -402,13 +407,14 @@ async fn an_mcp_change_waits_for_a_subagents_settings_change_and_both_hold() {
     assert!(declares(&agent, ECHO) && declares(&agent, WEB_SEARCH));
 
     let (session, lock) = agent.session_tools();
+    let waits = lock.clone();
     let web_off = ToolsChangeInProgress::start(lock, move || {
         set_tools_active(&session, &ToolSwitch::Web.tool_names("bash"), false);
     })
     .await;
     let mcp = runtime.loaded_mcp(&task).await.unwrap();
     let switched_off = tokio::spawn(async move { mcp.disable("fake").await });
-    tokio::time::sleep(SETTLE).await;
+    eventually(|| waits.waited() > 0).await;
     assert!(declares(&agent, ECHO), "the server's change waits its turn");
 
     web_off.finish();
@@ -426,11 +432,12 @@ async fn a_subagents_settings_change_waits_for_an_mcp_change() {
     let agent = maple_1(&runtime, &task).await;
 
     let (_, lock) = agent.session_tools();
+    let waits = lock.clone();
     let mcp_change = ToolsChangeInProgress::start(lock, || {}).await;
     let registry = Arc::clone(&runtime.external_agents);
     let web_off =
         tokio::spawn(async move { registry.set_subagent_tools(ToolSwitch::Web, false).await });
-    tokio::time::sleep(SETTLE).await;
+    eventually(|| waits.waited() > 0).await;
     assert!(declares(&agent, WEB_SEARCH), "the switch waits its turn");
 
     mcp_change.finish();
@@ -471,10 +478,11 @@ async fn a_subagents_mcp_call_is_judged_in_the_folder_its_server_runs_in() {
 }
 
 /// A stdio MCP server that reads its tools and instructions from files in
-/// the folder it is given when it starts, and notes each call it answers in
-/// `calls`. Calling `drop` ends it without an answer. It will not start while
-/// a `down` file is there, and starts without tools, refusing to list any,
-/// while a `toolless` file is.
+/// the folder it is given when it starts, and notes each handshake it gets
+/// in `handshakes` and each call it answers in `calls`. Calling `drop` ends
+/// it without an answer. It will not start while a `down` file is there, and
+/// starts without tools, refusing to list any, while a `toolless` file is.
+/// While a `hold` file is there, it does not answer the handshake.
 const RESTARTING_SERVER: &str = r#"dir=$1
 [ -e "$dir/down" ] && exit 1
 instructions=$(cat "$dir/instructions")
@@ -484,7 +492,10 @@ capabilities='{"tools":{}}'
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   case "$line" in
-    *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":%s,"serverInfo":{"name":"script","version":"1"},"instructions":"%s"}}\n' "$id" "$capabilities" "$instructions" ;;
+    *'"initialize"'*)
+      echo initialize >> "$dir/handshakes"
+      while [ -e "$dir/hold" ]; do sleep 0.02; done
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":%s,"serverInfo":{"name":"script","version":"1"},"instructions":"%s"}}\n' "$id" "$capabilities" "$instructions" ;;
     *'"tools/list"'*)
       if [ -e "$dir/toolless" ]; then
         printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\n' "$id"
@@ -583,8 +594,9 @@ async fn a_subagent_gets_what_a_server_offers_when_it_comes_back_after_failing_t
         last_tool_result(&requests[requests.len() - 1]),
         ("worked".to_string(), false)
     );
+    // The call that brought it back gave the task what it offers first.
     let mcp = runtime.loaded_mcp(&task).await.unwrap();
-    eventually(|| mcp.offers("script", "new")).await;
+    assert!(mcp.offers("script", "new"));
 
     harness.faux.push_text("Seen.");
     send("Look", "row-4").await;
@@ -661,7 +673,7 @@ async fn a_run_starting_while_a_server_is_switched_off_applies_the_new_choice() 
                 .await
         }
     });
-    tokio::time::sleep(SETTLE).await;
+    eventually(|| runtime.mcp_choice_users(&task) == 2).await;
     runtime
         .store
         .update(&task, |row| set_chosen_servers(row, Vec::new()))
@@ -672,4 +684,190 @@ async fn a_run_starting_while_a_server_is_switched_off_applies_the_new_choice() 
 
     assert!(!mcp.offers("fake", "echo"));
     assert!(!declares(&agent, ECHO));
+}
+
+#[tokio::test]
+async fn calls_waiting_on_a_server_that_comes_back_without_their_tool_are_not_sent() {
+    let harness = Harness::new().await;
+    let dir = save_restarting_server(&harness).await;
+    let task = task_with_an_idle_subagent(&harness).await;
+    let mcp = harness.runtime().await.loaded_mcp(&task).await.unwrap();
+    harness.faux.push_tool_call("mcp__script__drop", json!({}));
+    harness.faux.push_text("It went away.");
+    send_to_subagent(&harness, &task, "Break it", "row-2").await;
+
+    // The task and its subagent both call `work`. The server comes back
+    // without tools, and holds its handshake until the second call waits
+    // behind the one bringing it back.
+    std::fs::write(dir.path().join("toolless"), "").unwrap();
+    std::fs::write(dir.path().join("hold"), "").unwrap();
+    harness.faux.push_message(vec![
+        faux_tool_call("mcp__script__work", json!({})),
+        faux_tool_call(
+            AGENT_SEND_TOOL,
+            json!({"provider": "maple", "agent_id": "maple-1", "prompt": "Work"}),
+        ),
+    ]);
+    harness.faux.push_tool_call("mcp__script__work", json!({}));
+    harness.faux.push_text("It did not work.");
+    harness.faux.push_text("Neither worked.");
+    let mut run = harness.send(&task, "Work twice").await;
+    eventually(|| mcp.queued_calls("script") == 1).await;
+    std::fs::remove_file(dir.path().join("hold")).unwrap();
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+
+    assert!(
+        !dir.path().join("calls").exists(),
+        "nothing reached the server"
+    );
+    let requests = harness.faux.requests();
+    let (subagents, is_error) = last_tool_result(&requests[requests.len() - 2]);
+    assert!(is_error);
+    assert!(subagents.contains("no longer offers work"), "{subagents}");
+    let tasks = &tool_results(&requests[requests.len() - 1])[0];
+    assert!(tasks.contains("no longer offers work"), "{tasks}");
+}
+
+/// A waker that notes it was woken.
+#[derive(Default)]
+struct Woken(std::sync::atomic::AtomicBool);
+
+impl futures_util::task::ArcWake for Woken {
+    fn wake_by_ref(woken: &Arc<Self>) {
+        woken.0.store(true, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retry_while_a_subagent_ends_keeps_it_for_what_its_owner_adds_after() {
+    let harness = Harness::new().await;
+    let dir = save_restarting_server(&harness).await;
+    let task = task_with_an_idle_subagent(&harness).await;
+    let runtime = harness.runtime().await;
+    let registry = &runtime.external_agents;
+    let store = runtime.store.store();
+    harness.faux.push_tool_call("mcp__script__drop", json!({}));
+    harness.faux.push_text("It went away.");
+    send_to_subagent(&harness, &task, "Break it", "row-2").await;
+
+    // A background turn calls `work`, which brings the server back. The
+    // server holds its handshake, and the call waits for it even after the
+    // turn is stopped.
+    let handshakes = || {
+        std::fs::read_to_string(dir.path().join("handshakes"))
+            .map_or(0, |handshakes| handshakes.lines().count())
+    };
+    let before = handshakes();
+    std::fs::write(dir.path().join("hold"), "").unwrap();
+    harness.faux.push_tool_call("mcp__script__work", json!({}));
+    let sent = registry
+        .send(
+            direct_call(&harness, &task, "row-3").await,
+            maple_send("Work", true),
+        )
+        .await;
+    assert!(result_text(&sent).starts_with("Status: running"));
+    eventually(|| handshakes() > before).await;
+
+    // Unloading the task ends the subagent, then waits for its owner.
+    let agent = maple_1(&runtime, &task).await;
+    let unloading = tokio::spawn({
+        let runtime = Arc::clone(&runtime);
+        let task = task.clone();
+        async move { runtime.unload_task(&task).await }
+    });
+    eventually(|| agent.info().cancel.is_cancelled()).await;
+
+    // Retry Saving saves what the subagent has so far.
+    let woken = Arc::new(Woken::default());
+    let waker = futures_util::task::waker(Arc::clone(&woken));
+    let mut retry = Box::pin(registry.flush_subagents());
+    let polled = retry
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(&waker));
+    assert!(polled.is_pending());
+    eventually(|| woken.0.load(Ordering::SeqCst)).await;
+
+    // Before the retry finishes, the call's result goes into the history
+    // and cannot be saved, the owner is gone, and the unload fails.
+    store
+        .execute_batch_for_test(
+            "CREATE TEMP TRIGGER fail_entries BEFORE INSERT ON entries
+             BEGIN SELECT RAISE(ABORT,'fixture'); END;",
+        )
+        .unwrap();
+    std::fs::remove_file(dir.path().join("hold")).unwrap();
+    assert!(unloading.await.unwrap().is_err());
+    assert!(agent.has_drained());
+    // The retry saved before the result came, so it keeps the subagent.
+    retry.await.unwrap();
+    assert!(holds_maple_1(&runtime, &task).await);
+
+    // The next retry saves the result and lets the subagent go. It opens
+    // again from the store with the result.
+    store
+        .execute_batch_for_test("DROP TRIGGER fail_entries")
+        .unwrap();
+    registry.flush_subagents().await.unwrap();
+    assert!(!holds_maple_1(&runtime, &task).await);
+    harness.faux.push_text("Seen.");
+    send_to_subagent(&harness, &task, "Look", "row-4").await;
+    let request = harness.faux.requests().pop().unwrap();
+    assert!(request.context.messages.iter().any(|message| matches!(
+        message,
+        Message::ToolResult(result) if result.tool_name == "mcp__script__work"
+    )));
+}
+
+#[tokio::test]
+async fn a_task_whose_subagent_works_keeps_its_servers_when_idle_tasks_stop_theirs() {
+    let harness = Harness::new().await;
+    let _fake = save_fake_server(&harness).await;
+    let task = maple_task(&harness).await;
+    load(&harness, &task).await;
+    let runtime = harness.runtime().await;
+    harness.faux.push_hang();
+    let started = runtime
+        .external_agents
+        .start(
+            direct_call(&harness, &task, "row-1").await,
+            maple_start("A long job", true),
+        )
+        .await;
+    assert!(result_text(&started).starts_with("Status: running"));
+    eventually(|| harness.faux.requests().len() == 2).await;
+
+    // Enough tasks run after it that it is the idlest of more than are
+    // kept with their servers.
+    let mut others = Vec::new();
+    for _ in 0..=crate::agent::mcp::MAX_IDLE_TASKS_WITH_SERVERS + 1 {
+        let other = harness.create_task().await;
+        harness.faux.push_text("Done.");
+        let mut run = harness.send(&other, "Hello").await;
+        assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+        others.push(other);
+    }
+    let has_servers = async |task: &str| {
+        let mcp = runtime.loaded_mcp(task).await.unwrap();
+        mcp.last_used().is_some()
+    };
+    assert!(has_servers(&task).await);
+    assert!(!has_servers(&others[0]).await);
+}
+
+#[tokio::test]
+async fn a_subagents_mcp_call_marks_its_tasks_servers_used() {
+    let harness = Harness::new().await;
+    let _fake = save_fake_server(&harness).await;
+    let task = task_with_an_idle_subagent(&harness).await;
+    let mcp = harness.runtime().await.loaded_mcp(&task).await.unwrap();
+    let before = mcp.last_used().unwrap();
+    harness.faux.push_text("Nothing to call.");
+    send_to_subagent(&harness, &task, "Look", "row-2").await;
+    assert_eq!(mcp.last_used(), Some(before));
+
+    harness.faux.push_tool_call(ECHO, json!({"text": "hi"}));
+    harness.faux.push_text("Echoed.");
+    send_to_subagent(&harness, &task, "Echo", "row-3").await;
+    assert!(mcp.last_used().unwrap() > before);
 }

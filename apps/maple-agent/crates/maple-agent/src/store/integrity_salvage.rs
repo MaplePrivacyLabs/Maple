@@ -392,6 +392,21 @@ fn scan(source: &Connection) -> StoreResult<Scan> {
             Ok(())
         })?;
     }
+    // A subagent's hidden task goes with the task it belongs to. Children
+    // have no children of their own, so one pass finds them all.
+    let mut orphaned_children = Vec::new();
+    walk(source, SalvageTable::Tasks, |row, _| {
+        if row
+            .get::<_, Option<i64>>("parent_task_id")?
+            .is_some_and(|parent| bad_tasks.contains(&parent))
+        {
+            orphaned_children.push(row.get(0)?);
+        }
+        Ok(())
+    })?;
+    for child in orphaned_children {
+        insert_bad(&mut bad_tasks, child)?;
+    }
     let mut report = SalvageReport {
         source_generation: hex(&generation),
         replacement_generation: None,
@@ -420,8 +435,10 @@ fn scan(source: &Connection) -> StoreResult<Scan> {
                 }
             } else {
                 report.retained_rows += 1;
+                // Hidden subagent tasks are neither listed nor projected.
                 if table == SalvageTable::Tasks
                     && row.get::<_, Option<i64>>("deleted_ms")?.is_none()
+                    && row.get::<_, Option<i64>>("parent_task_id")?.is_none()
                 {
                     report.retained_tasks += 1;
                     if row.get::<_, i64>("last_seq")? > 0 {
@@ -488,6 +505,9 @@ fn validate_metadata(source: &Connection) -> StoreResult<()> {
 }
 
 fn valid_task(source: &Connection, row: &Row<'_>) -> StoreResult<bool> {
+    if !valid_parent(source, row)? {
+        return Ok(false);
+    }
     // GC deletes entries in bounded batches while deliberately retaining the
     // old sequence caches. Preserve the tombstone and its remaining source so
     // normal collection can resume; never reinterpret that as visible history.
@@ -603,6 +623,20 @@ fn valid_task(source: &Connection, row: &Row<'_>) -> StoreResult<bool> {
         next = next.checked_add(1).ok_or(StoreError::InvalidData)?;
     }
     Ok(last == next - 1 && (last == 0 || header.is_some()))
+}
+
+/// A subagent's hidden task belongs to a top-level task of the same account.
+fn valid_parent(source: &Connection, row: &Row<'_>) -> StoreResult<bool> {
+    let Some(parent) = row.get::<_, Option<i64>>("parent_task_id")? else {
+        return Ok(true);
+    };
+    let account: i64 = row.get("account_id")?;
+    Ok(source.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks NOT INDEXED
+            WHERE id=?1 AND account_id=?2 AND parent_task_id IS NULL)",
+        params![parent, account],
+        |row| row.get::<_, bool>(0),
+    )?)
 }
 
 fn prior_entry(source: &Connection, task: i64, entry: &str, before: i64) -> StoreResult<bool> {

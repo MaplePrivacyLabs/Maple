@@ -71,7 +71,7 @@ chat-external-agents b4cb3ba6059f9354
 chat-external-declined 299e4aa0a7bbe4d2
 chat-external-declined-with-note 0468fd215b80db72
 chat-external-mode-change-refused 46bbb64a8dcb81cc
-chat-external-no-approval-interface ecaa5716251e6e1c
+chat-external-no-approval-interface 05113b55d6f0a909
 chat-external-not-approved aa871849e22fc84a
 chat-external-permission 6c069bb1af3c067a
 chat-feedback-bug 9fc66c07deca026b

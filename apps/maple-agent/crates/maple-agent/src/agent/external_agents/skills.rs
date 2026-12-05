@@ -222,12 +222,25 @@ mod tests {
         file
     }
 
-    /// Switch the skills on, then off, and check `file` still holds `bytes`.
-    fn assert_untouched_by_both_switches(paths: &AgentPathLayout, file: &Path, bytes: &[u8]) {
+    /// Switch the skills on, then off, and check each file still holds its
+    /// bytes after both.
+    fn assert_untouched_by_both_switches(paths: &AgentPathLayout, files: &[(&Path, &[u8])]) {
         sync(paths, "user", true).unwrap();
-        assert_eq!(fs::read(file).unwrap(), bytes, "after switching on");
+        for (file, bytes) in files {
+            assert_eq!(
+                fs::read(file).unwrap(),
+                *bytes,
+                "{file:?} after switching on"
+            );
+        }
         sync(paths, "user", false).unwrap();
-        assert_eq!(fs::read(file).unwrap(), bytes, "after switching off");
+        for (file, bytes) in files {
+            assert_eq!(
+                fs::read(file).unwrap(),
+                *bytes,
+                "{file:?} after switching off"
+            );
+        }
     }
 
     #[test]
@@ -237,7 +250,7 @@ mod tests {
         // Marked like Maple's copy, but in Latin-1, so it cannot be read.
         let latin1 = b"---\nname: handoff\nmetadata:\n  maple: external-agents\n---\nCaf\xe9\n";
         let file = plant(&paths, "handoff", latin1);
-        assert_untouched_by_both_switches(&paths, &file, latin1);
+        assert_untouched_by_both_switches(&paths, &[(&file, latin1)]);
     }
 
     #[test]
@@ -248,8 +261,7 @@ mod tests {
         let committee = plant(&paths, "committee", in_body);
         let unclosed = b"---\nname: advisor\nmaple: external-agents\n";
         let advisor = plant(&paths, "advisor", unclosed);
-        assert_untouched_by_both_switches(&paths, &committee, in_body);
-        assert_eq!(fs::read(&advisor).unwrap(), unclosed);
+        assert_untouched_by_both_switches(&paths, &[(&committee, in_body), (&advisor, unclosed)]);
     }
 
     #[test]
@@ -263,8 +275,7 @@ mod tests {
         // Tabs cannot indent YAML, so this frontmatter does not parse.
         let tabbed = b"---\nname: advisor\nmetadata:\n\tmaple: external-agents\n---\nmine\n";
         let advisor = plant(&paths, "advisor", tabbed);
-        assert_untouched_by_both_switches(&paths, &committee, quoted);
-        assert_eq!(fs::read(&advisor).unwrap(), tabbed);
+        assert_untouched_by_both_switches(&paths, &[(&committee, quoted), (&advisor, tabbed)]);
     }
 
     /// An installed copy from an older build, which named only the CLI

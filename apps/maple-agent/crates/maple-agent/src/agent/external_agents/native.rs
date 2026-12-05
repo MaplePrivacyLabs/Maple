@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
@@ -35,7 +35,7 @@ use super::{
     ACTIVITY_KEY, AGENT_START_TOOL, AgentSendParams, AgentStartParams, BACKGROUND_RESULT_MESSAGE,
     CatalogEntry, ExternalAgentActivity, ExternalAgentCall, ExternalAgentRegistry, FileChangeEntry,
     LIVE_ROW_INTERVAL, MAX_ACTIVITY_TODOS, MAX_RESULT_TEXT_CHARS, NOTICE_RESULT_KEY,
-    NOTICE_ROW_KEY, TURN_END_ENTRY, TodoEntry, activity_result, activity_row_item,
+    NOTICE_ROW_KEY, OTHER_PROVIDER, TURN_END_ENTRY, TodoEntry, activity_result, activity_row_item,
     background_guidance, completion_guidance, external_run_id, first_line_label,
     latest_activity_label, lock, render_activity, subagent_row_id, tail_bounded, too_many_agents,
     unix_ms, unknown_agent,
@@ -223,7 +223,7 @@ impl ExternalAgentRegistry {
             .find(|record| record.activity.agent_id == agent_id)
             .ok_or_else(|| unknown_agent(agent_id))?;
         if record.activity.provider != provider.trim() {
-            return Err("This agent belongs to a different provider.".into());
+            return Err(OTHER_PROVIDER.into());
         }
         let entry = Self::require_provider(provider)?;
         let mut activity = super::records::after_restart(record.activity);
@@ -478,6 +478,9 @@ pub(super) struct NativeAgent {
     shared: Arc<Shared>,
     inbox: mpsc::UnboundedSender<Command>,
     owner: Mutex<Option<JoinHandle<()>>>,
+    /// Set once the owner task is gone, with its turn and its hold on the
+    /// session, so nothing more reaches the history.
+    drained: Arc<AtomicBool>,
     /// The session, for Settings → Tools to reach between turns.
     child: AgentSession,
     /// Its shell tool's name.
@@ -516,10 +519,16 @@ impl NativeAgent {
             turn: None,
             reports: JoinSet::new(),
         };
+        let drained = Arc::new(AtomicBool::new(false));
+        let owner = OwnerTask {
+            run: Box::pin(owner.run()),
+            _drained: MarkDrained(Arc::clone(&drained)),
+        };
         Self {
             shared,
             inbox,
-            owner: Mutex::new(Some(tokio::spawn(owner.run()))),
+            owner: Mutex::new(Some(tokio::spawn(owner))),
+            drained,
             child,
             shell,
             active_tools,
@@ -639,6 +648,12 @@ impl NativeAgent {
 
     pub(super) async fn flush(&self) -> Result<(), String> {
         flush_session(&self.child).await
+    }
+
+    /// Whether its owner is gone, after its task or the runtime ended it,
+    /// so it takes no more turns and adds nothing more to its history.
+    pub(super) fn has_drained(&self) -> bool {
+        self.drained.load(Ordering::Acquire)
     }
 
     /// The owner task, for a caller that bounds how long it waits for it.
@@ -907,6 +922,33 @@ pub(super) async fn run_prompt(
 }
 
 type Prompting = Pin<Box<dyn Future<Output = Ended> + Send>>;
+
+/// The owner's task. Its fields drop in order, so the subagent is marked
+/// drained only once the owner, its turn and its session are gone, whether
+/// the owner returned or was aborted.
+struct OwnerTask {
+    run: Pin<Box<dyn Future<Output = ()> + Send>>,
+    _drained: MarkDrained,
+}
+
+impl Future for OwnerTask {
+    type Output = ();
+
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        self.run.as_mut().poll(cx)
+    }
+}
+
+struct MarkDrained(Arc<AtomicBool>);
+
+impl Drop for MarkDrained {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
 
 /// The task that owns one subagent's session and runs its turns.
 struct Owner {

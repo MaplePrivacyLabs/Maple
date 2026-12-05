@@ -152,12 +152,7 @@ async fn an_http_server_connects_and_runs_its_tools() {
         .unwrap();
     assert_eq!(failed.is_error, Some(true));
     let unknown = server
-        .call_tool(
-            "missing",
-            JsonObject::new(),
-            CancellationToken::new(),
-            pi_agent_core::ToolUpdates::none(),
-        )
+        .call_unlisted_tool("missing", JsonObject::new())
         .await
         .unwrap_err();
     assert_eq!(

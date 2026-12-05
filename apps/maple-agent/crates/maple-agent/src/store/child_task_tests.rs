@@ -348,6 +348,70 @@ fn child_tasks_require_a_live_top_level_parent_in_the_same_account() {
 }
 
 #[test]
+fn an_acp_task_cannot_have_children() {
+    let f = Fixture::new();
+    f.store
+        .create_task(
+            f.account,
+            &NewTask {
+                uuid: OTHER.into(),
+                project_root: f.root.clone(),
+                kind: TaskKind::Acp,
+                title: "ACP session".into(),
+                provisional: false,
+                model: None,
+                created_ms: 1,
+            },
+        )
+        .unwrap();
+    let child = "00000000-0000-7000-8000-000000000004";
+    assert_eq!(
+        f.store
+            .create_child_task(f.account, OTHER, child, "model", 2),
+        Err(StoreError::NotFound)
+    );
+    assert!(!f.store.child_task_exists(f.account, OTHER, child).unwrap());
+}
+
+#[test]
+fn erasing_an_account_keeps_its_children_until_confirmed_then_collects_them() {
+    const GENERATION: &str = "erase-children";
+    let f = Fixture::new();
+    f.store
+        .begin_account_deletion(f.account, GENERATION, 5)
+        .unwrap();
+    assert_eq!(
+        f.store
+            .create_child_task(f.account, PARENT, OTHER, "model", 6),
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(
+        f.store.discard_child_task(f.account, PARENT, CHILD),
+        Err(StoreError::Conflict)
+    );
+    assert!(f.store.child_task_exists(f.account, PARENT, CHILD).unwrap());
+
+    f.store
+        .confirm_account_deletion(f.account, GENERATION)
+        .unwrap();
+    assert!(!f.store.child_task_exists(f.account, PARENT, CHILD).unwrap());
+    let deleted = f.store.deleted_tasks(10).unwrap();
+    assert_eq!(
+        deleted
+            .iter()
+            .map(|row| row.uuid.as_str())
+            .collect::<Vec<_>>(),
+        [PARENT, CHILD]
+    );
+    for id in [CHILD, PARENT] {
+        while !f.store.collect_task_step(f.account, id).unwrap().done {}
+    }
+    while !f.store.collect_account_step(f.account).unwrap().done {}
+    assert!(f.store.deleted_tasks(10).unwrap().is_empty());
+    assert!(f.store.account_id("child-task-fixture").unwrap().is_none());
+}
+
+#[test]
 fn hidden_tasks_cannot_be_opened_or_mutated_as_user_tasks() {
     let f = Fixture::new();
     assert!(f.store.task(f.account, CHILD).unwrap().is_none());

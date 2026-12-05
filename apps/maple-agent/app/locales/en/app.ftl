@@ -1944,7 +1944,7 @@ chat-external-declined = { $action } — You declined this.
 # $action is the requested action. $note is the user’s unmodified explanation.
 chat-external-declined-with-note = { $action } — You declined this: { $note }
 # $action is the unmodified action that needed approval.
-chat-external-no-approval-interface = { $action } — No connected window could ask for approval.
+chat-external-no-approval-interface = { $action } — No connected app could ask for approval.
 chat-external-mode-change-refused = Maple kept the agent in the task’s permission mode.
 # $code is a process exit code. Keep the leading space.
 chat-command-exit = { " " }(exit { $code })

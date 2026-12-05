@@ -131,11 +131,30 @@ pub(crate) fn task_tools(task: TaskToolsFor) -> TaskTools {
 /// the innermost lock: take the sessions' or the MCP servers' lock first,
 /// never while holding it, and never hold it across an await.
 #[derive(Clone, Default)]
-pub(crate) struct ActiveToolsLock(Arc<Mutex<()>>);
+pub(crate) struct ActiveToolsLock {
+    lock: Arc<Mutex<()>>,
+    /// Holds that found the lock taken, for tests that check a change waited.
+    #[cfg(test)]
+    waited: Arc<std::sync::atomic::AtomicU64>,
+}
 
 impl ActiveToolsLock {
     pub(crate) fn hold(&self) -> MutexGuard<'_, ()> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        #[cfg(test)]
+        match self.lock.try_lock() {
+            Ok(guard) => return guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => return poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.waited
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        self.lock.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waited(&self) -> u64 {
+        self.waited.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 

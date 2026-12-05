@@ -497,6 +497,14 @@ impl AgentRuntime {
         choice.lock_owned().await
     }
 
+    /// How many hold the lock on a task's chosen MCP servers or wait for it.
+    #[cfg(test)]
+    pub(super) fn mcp_choice_users(&self, session_id: &str) -> usize {
+        lock(&self.mcp_choices)
+            .get(session_id)
+            .map_or(0, |choice| Arc::strong_count(choice) - 1)
+    }
+
     /// Run the task's MCP servers as it has them now and the account saves
     /// them, and bind its built-in CUA anew for a model with or without
     /// `vision`, waiting a little for servers connecting, unless the run
@@ -978,7 +986,10 @@ impl AgentRuntime {
         let shell = self.configure_core_session(
             &mut options,
             permission_extension(gate.clone(), None),
-            &row.id,
+            CoreSessionIds {
+                task: &row.id,
+                history: &row.id,
+            },
             search_path.clone(),
             switches,
             Some(self.questions.clone()),
@@ -1064,7 +1075,7 @@ impl AgentRuntime {
         &self,
         options: &mut AgentSessionOptions,
         permission: Arc<dyn pi_coding_agent::extensions::Extension>,
-        session_id: &str,
+        ids: CoreSessionIds<'_>,
         search_path: Option<String>,
         switches: ToolSwitches,
         questions: Option<QuestionBroker>,
@@ -1072,13 +1083,13 @@ impl AgentRuntime {
         let model = options.model.as_ref().expect("the runtime selects a model");
         options.settings = self.settings();
         let mut tools = tools::task_tools(tools::TaskToolsFor {
-            session_id: session_id.to_owned(),
+            session_id: ids.task.to_owned(),
             kind: TaskKind::Desktop,
             login_path: search_path,
             questions,
             web: self.api.clone(),
             read_image: tools::ReadImageFor {
-                session_id: session_id.to_owned(),
+                session_id: ids.history.to_owned(),
                 cwd: options.cwd.clone(),
                 attachments: Arc::new(super::attachments::AgentAttachmentStore::new(
                     Arc::clone(self.store.store()),
@@ -1091,7 +1102,7 @@ impl AgentRuntime {
         });
         tools.options.output_dir = Some(
             crate::store::spill::SpillRoot::new(self.store.store().paths())
-                .and_then(|spills| spills.output_dir(session_id))
+                .and_then(|spills| spills.output_dir(ids.history))
                 .map_err(|error| error.to_string())?,
         );
         options.tool_options = tools.options;
@@ -1173,7 +1184,10 @@ impl AgentRuntime {
                     mcp: Arc::clone(&parent.mcp),
                 }),
             ),
-            child_id,
+            CoreSessionIds {
+                task: &call.session_id,
+                history: child_id,
+            },
             call.login_path.clone(),
             tool_switches(&self.host.paths, &self.user_id),
             None,
@@ -1494,6 +1508,19 @@ impl AgentRuntime {
         self.sessions.lock().await.clear();
         self.external_agents.clear_drained().await;
     }
+}
+
+/// The sessions a core session's tools serve.
+#[derive(Clone, Copy)]
+struct CoreSessionIds<'a> {
+    /// The task the session works for. Its commands get this ID as
+    /// `AGENT_SESSION_ID`, so a subagent's commands name its task, as a CLI
+    /// agent's do.
+    task: &'a str,
+    /// The session whose history keeps its spilled output and read images:
+    /// the task's own, or a subagent's hidden child task, so deleting it
+    /// collects them.
+    history: &'a str,
 }
 
 fn context_limit_override() -> Option<u64> {
