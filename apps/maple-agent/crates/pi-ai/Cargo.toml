@@ -5,6 +5,9 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
+[lints]
+workspace = true
+
 [features]
 default = ["reqwest"]
 # An HTTP transport for the OpenAI-compatible provider. Hosts with their own

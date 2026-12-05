@@ -267,6 +267,12 @@
         in
         {
           default = mkDevShell {
+            env = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+              # The dev shell installs no libraries in outputs/out. Adding it
+              # to RUNPATH makes otherwise identical binaries checkout-local.
+              NIX_NO_SELF_RPATH = "1";
+            };
+
             packages = with pkgs; [
               clang
               cmake

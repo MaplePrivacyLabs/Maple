@@ -19,6 +19,9 @@ include = [
     "/LICENSE",
 ]
 
+[lints.rust]
+warnings = "deny"
+
 [lib]
 name = "maple_proxy"
 path = "src/lib.rs"

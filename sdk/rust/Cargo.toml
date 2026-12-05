@@ -11,6 +11,9 @@ documentation = "https://docs.rs/maple-sdk"
 keywords = ["maple", "ai", "encryption", "nitro", "attestation"]
 categories = ["cryptography", "api-bindings", "web-programming"]
 
+[lints.rust]
+warnings = "deny"
+
 [dependencies]
 # HTTP and async runtime
 reqwest = { version = "0.12.23", default-features = false, features = ["json", "stream", "rustls-tls-no-provider", "http2", "charset", "system-proxy"] }

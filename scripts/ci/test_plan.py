@@ -780,11 +780,13 @@ class PlannerTests(unittest.TestCase):
                          {"agent-full-windows", "agent-windows-updater"})
 
     def test_run_executes_the_lane_command_in_its_flake(self):
-        with mock.patch.object(plan.subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()), \
+        with mock.patch.dict(os.environ, {"RUSTFLAGS": "-C debuginfo=1"}), \
+                mock.patch.object(plan.subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()):
             run.return_value.returncode = 0
             self.assertEqual(plan.run("agent-test"), 0)
             command, = run.call_args.args
+            env = run.call_args.kwargs["env"]
             self.assertEqual(plan.run("no-such-lane"), 2)
             # Windows has no Nix; Git Bash comes from PATH, never System32's WSL launcher.
             with mock.patch.object(plan.platform, "system", return_value="Windows"), \
@@ -793,6 +795,7 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(command, ["nix", "develop", "--no-update-lock-file", "./apps/maple-agent", "-c",
                                    "bash", "-euo", "pipefail", "-c", "cd apps/maple-agent && just ci-test"])
         self.assertEqual(run.call_args.args[0][:2], ["C:/Git/usr/bin/bash.exe", "-euo"])
+        self.assertEqual(env["RUSTFLAGS"], "-C debuginfo=1")
         self.assertEqual(run.call_args.kwargs["env"]["RUSTFLAGS"], "-D warnings")
 
     def test_repo_lane_propagates_check_failure(self):
