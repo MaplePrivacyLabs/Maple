@@ -369,15 +369,15 @@ impl ChatScreen {
     fn first_row_on_screen(&self) -> Option<(String, ListOffset)> {
         let (first, _, into) = self.painted_rows.get()?;
         let item = self.timeline.get(first)?;
-        (into >= gpui::px(0.)).then(|| {
-            (
-                item.id.clone(),
-                ListOffset {
-                    item_ix: first,
-                    offset_in_item: into,
-                },
-            )
-        })
+        // In a window shorter than the viewport the first row starts below
+        // its top; hold it at the top rather than letting the list follow.
+        Some((
+            item.id.clone(),
+            ListOffset {
+                item_ix: first,
+                offset_in_item: into.max(gpui::px(0.)),
+            },
+        ))
     }
 
     pub(super) fn scroll_anchor(&self) -> Option<(String, ListOffset)> {
@@ -882,6 +882,31 @@ mod tests {
                     offset_in_item: gpui::px(23.),
                 },
                 "the page must not carry the reader past its rows"
+            );
+            assert!(!chat.list_state.is_following_tail());
+        });
+    }
+
+    #[gpui::test]
+    fn a_forward_page_in_a_short_window_holds_its_first_row(cx: &mut gpui::TestAppContext) {
+        let chat = chat_with_task(cx);
+        chat.update(cx, |chat, cx| {
+            chat.replace_timeline(vec![stored(100, "Next row to read")]);
+            chat.pages.epoch = Some(0);
+            chat.pages.after = true;
+            chat.list_state.set_follow_mode(gpui::FollowMode::Tail);
+            // Bottom-aligned and shorter than the viewport: the row starts
+            // below the top.
+            chat.painted_rows.set(Some((0, 1, gpui::px(-120.))));
+
+            chat.apply_history_page(false, "task", history_page(101, Some("more")), cx);
+
+            assert_eq!(
+                chat.list_state.logical_scroll_top(),
+                ListOffset {
+                    item_ix: 0,
+                    offset_in_item: gpui::px(0.),
+                }
             );
             assert!(!chat.list_state.is_following_tail());
         });

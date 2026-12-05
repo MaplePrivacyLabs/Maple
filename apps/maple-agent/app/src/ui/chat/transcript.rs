@@ -370,17 +370,18 @@ impl ChatScreen {
                         // not scroll it a second time.
                         div()
                             .size_full()
+                            .relative()
                             .on_scroll(|_, _, cx| cx.stop_propagation())
-                            .child(list),
+                            .child(list)
+                            // Over the rows, so a banner or notice under
+                            // the list never covers it.
+                            .when(show_jump, |rows| rows.child(self.render_jump_to_latest(cx))),
                     ),
             )
             .child(crate::ui::scrollbar::scrollbar(
                 "transcript-scrollbar",
                 self.list_state.clone(),
             ))
-            .when(show_jump, |container| {
-                container.child(self.render_jump_to_latest(cx))
-            })
             .when_some(self.runtime_error.clone(), |container, error| {
                 container.child(widgets::banner(widgets::Tone::Error, error).mx_6().mb_2())
             })
@@ -438,6 +439,9 @@ impl ChatScreen {
             .child(motion::rise_in(
                 widgets::secondary_button("jump-to-latest")
                     .debug_selector(|| "jump-to-latest".to_string())
+                    .tab_index(0)
+                    .on_key_down(ChatScreen::sidebar_button_key_down)
+                    .focus_visible(widgets::focus_ring)
                     .py_1p5()
                     .gap_1()
                     .shadow_md()

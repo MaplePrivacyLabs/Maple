@@ -13843,8 +13843,18 @@ mod state_tests {
             );
         });
         // Also at its bottom the window offers its newest rows, so a page
-        // that fails to load is not a dead end.
-        assert!(cx.debug_bounds("jump-to-latest").is_some());
+        // that fails to load is not a dead end, and the failure's notice
+        // under the list never covers the pill.
+        chat.update(cx, |chat, _| {
+            chat.notice = Some(UiText::Raw("Could not load newer messages".into()));
+        });
+        redraw_chat(&chat, cx);
+        let pill = cx.debug_bounds("jump-to-latest").expect("the pill shows");
+        let rows = cx.update(|_window, app| chat.read(app).list_state.viewport_bounds());
+        assert!(
+            pill.bottom() <= rows.bottom(),
+            "the pill sits over the rows, above anything under them"
+        );
 
         // Scrolled up, the list keeps the height it has with nothing to
         // page: no bar takes the space under it, and the jump pill is
