@@ -236,6 +236,7 @@ impl TransportV2Client {
     pub(crate) fn new(base_url: String, pcr0_trust_policy: Pcr0TrustPolicy) -> Result<Self> {
         let (base_url, use_mock_attestation) = canonical_base_url(base_url)?;
         let client = Client::builder()
+            .use_preconfigured_tls(crate::tls::http2_client_config())
             .redirect(Policy::none())
             .retry(reqwest::retry::never())
             .build()

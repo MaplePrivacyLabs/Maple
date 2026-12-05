@@ -19,6 +19,7 @@ futures-util = "0.3"
 once_cell = "1.18.0"
 http = "1"
 reqwest = { version = "0.13", features = ["stream"] }
+rustls = { version = "0.23.27", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 # One SQLCipher build provides both unkeyed SQLite and opt-in password stores.
 rusqlite = { version = "=0.40.2", features = ["bundled-sqlcipher", "functions", "hooks", "limits"] }
 libsqlite3-sys = { version = "=0.38.2", features = ["bundled-sqlcipher-openssl4"] }

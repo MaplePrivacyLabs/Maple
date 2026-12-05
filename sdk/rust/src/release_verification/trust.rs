@@ -34,8 +34,9 @@ impl RootRefresher for SigstoreTufRefresher {
     }
 }
 
-pub(super) fn tuf_http_client() -> Result<sigstore_trust_root::reqwest::Client, String> {
+pub(crate) fn tuf_http_client() -> Result<sigstore_trust_root::reqwest::Client, String> {
     sigstore_trust_root::reqwest::Client::builder()
+        .tls_backend_preconfigured(crate::tls::http1_client_config())
         .redirect(sigstore_trust_root::reqwest::redirect::Policy::none())
         .timeout(super::DEFAULT_ROOT_REFRESH_TIMEOUT)
         .build()

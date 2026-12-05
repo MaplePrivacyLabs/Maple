@@ -13,7 +13,9 @@ categories = ["cryptography", "api-bindings", "web-programming"]
 
 [dependencies]
 # HTTP and async runtime
-reqwest = { version = "0.12.23", default-features = false, features = ["json", "stream", "rustls-tls", "http2", "charset", "system-proxy"] }
+reqwest = { version = "0.12.23", default-features = false, features = ["json", "stream", "rustls-tls-no-provider", "http2", "charset", "system-proxy"] }
+rustls = { version = "0.23.27", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+webpki-roots = "1"
 http = "1.1"
 tokio = { version = "1.41", features = ["full"] }
 async-trait = "0.1"
@@ -35,7 +37,7 @@ crypto-bigint = { version = "0.7.6", default-features = false }
 rand_core = { version = "0.6.4", features = ["getrandom"] }
 sha2 = "0.10"
 base64 = "0.22"
-ring = "0.17"  # For certificate validation
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }  # For certificate and PCR history signature validation
 hex = "0.4"  # For debug output
 subtle = "2.6"
 zeroize = { version = "1.8", features = ["derive"] }

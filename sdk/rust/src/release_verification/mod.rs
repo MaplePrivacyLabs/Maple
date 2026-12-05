@@ -1,6 +1,8 @@
 mod bundle;
 mod embedded;
 mod trust;
+#[cfg(test)]
+pub(crate) use trust::tuf_http_client;
 
 use crate::attestation::AttestationDocument;
 use crate::pcr::Pcr0Environment;
@@ -166,6 +168,7 @@ pub(crate) struct ReleaseVerifier {
 impl ReleaseVerifier {
     pub(crate) fn new(environment: Pcr0Environment) -> Result<Self, String> {
         let http = Client::builder()
+            .use_preconfigured_tls(crate::tls::http2_client_config())
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| "cannot construct release verification HTTP client".to_owned())?;

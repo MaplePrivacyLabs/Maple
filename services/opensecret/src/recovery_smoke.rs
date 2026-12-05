@@ -293,7 +293,8 @@ fn complete(proof: &Value, password: &str, code: &str) -> Value {
 #[tokio::test]
 #[ignore = "explicit loopback HTTP smoke; run scripts/test-recovery-flow.sh"]
 async fn encrypted_account_flow() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    crate::http_client::install_crypto_provider()
+        .expect("failed to configure a Rustls aws-lc-rs crypto provider");
     let url = std::env::var("RECOVERY_SMOKE_URL").expect("use the smoke script");
     let database_url =
         std::env::var("RECOVERY_SMOKE_DATABASE_URL").expect("disposable database required");

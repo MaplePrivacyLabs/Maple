@@ -2980,7 +2980,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
- "webpki-roots",
 ]
 
 [[package]]
@@ -3782,6 +3781,7 @@ dependencies = [
  "anyhow",
  "async-stream",
  "async-trait",
+ "aws-lc-rs",
  "base64 0.22.1",
  "bytes",
  "chacha20poly1305",
@@ -3798,7 +3798,7 @@ dependencies = [
  "pin-project",
  "rand_core 0.6.4",
  "reqwest 0.12.28",
- "ring",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3810,6 +3810,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "webpki-roots",
  "x25519-dalek",
  "x509-parser",
  "yasna",
@@ -5685,7 +5686,6 @@ dependencies = [
  "mime",
  "percent-encoding",
  "pin-project-lite",
- "quinn",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -5703,7 +5703,6 @@ dependencies = [
  "wasm-bindgen-futures",
  "wasm-streams 0.4.2",
  "web-sys",
- "webpki-roots",
 ]
 
 [[package]]
