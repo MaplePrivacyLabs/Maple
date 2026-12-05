@@ -28,16 +28,17 @@ use super::{
     SideQuestionTurn, emit_agent_event,
 };
 
-/// Titles and summaries ask the Quick tier, so the backend picks its model
-/// for the account's plan and moves to the tier's fallback when that model
-/// is unavailable.
-const QUICK_SIDE_MODEL: &str = "auto:quick";
+/// Titles and summaries ask the unlisted Utility tier, so the backend picks a
+/// fast, non-thinking model for the account's plan and moves to the tier's
+/// fallback when that model is unavailable.
+const UTILITY_SIDE_MODEL: &str = "auto:utility";
 /// The model that generates task titles.
-pub(super) const TITLE_MODEL: &str = QUICK_SIDE_MODEL;
+pub(super) const TITLE_MODEL: &str = UTILITY_SIDE_MODEL;
 /// The model that summarizes tool calls and thinking.
-pub(super) const SUMMARY_MODEL: &str = QUICK_SIDE_MODEL;
-/// The vision model that describes images for a model without vision.
-pub(super) const IMAGE_DESCRIPTION_MODEL: &str = "gemma4-31b";
+pub(super) const SUMMARY_MODEL: &str = UTILITY_SIDE_MODEL;
+/// The unlisted Vision tier that describes images for a model without vision,
+/// letting the backend switch or fail over vision models without a client release.
+pub(super) const IMAGE_DESCRIPTION_MODEL: &str = "auto:vision";
 /// Every model asked beside a task.
 #[cfg(test)]
 pub(super) const SIDE_MODELS: [&str; 3] = [TITLE_MODEL, SUMMARY_MODEL, IMAGE_DESCRIPTION_MODEL];
@@ -117,16 +118,19 @@ async fn ask_side_model(
     cancel: CancellationToken,
 ) -> Result<String, String> {
     let has_image = request.image.is_some();
-    // The Quick tier's models think by default. Advertise optional reasoning
-    // so Off reaches the backend as an explicit `reasoning_effort: "none"`;
-    // the backend moves it to the nearest effort a fallback model accepts.
-    let quick_reasoning = (request.model == QUICK_SIDE_MODEL).then_some(ThinkingLevel::Off);
+    // Both unlisted internal tiers prefer non-thinking output. Advertise
+    // optional reasoning so Off reaches the backend as an explicit
+    // `reasoning_effort: "none"`; the backend moves it to the nearest effort
+    // a fallback model accepts (and strips thinking-off template switches if
+    // a vision fallback requires reasoning).
+    let side_reasoning = matches!(request.model, UTILITY_SIDE_MODEL | IMAGE_DESCRIPTION_MODEL)
+        .then_some(ThinkingLevel::Off);
     let model = maple_model(
         request.model,
         Some(&CatalogEntry {
             context_window: None,
             vision: Some(has_image),
-            reasoning: quick_reasoning.map(|_| Default::default()),
+            reasoning: side_reasoning.map(|_| Default::default()),
         }),
         None,
     );
@@ -143,7 +147,7 @@ async fn ask_side_model(
         })],
     );
     let options = StreamOptions {
-        reasoning: quick_reasoning,
+        reasoning: side_reasoning,
         max_tokens: Some(request.max_tokens),
         temperature: Some(request.temperature),
         session_id: Some(session_id.to_string()),
