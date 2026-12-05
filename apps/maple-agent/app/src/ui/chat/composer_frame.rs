@@ -11,7 +11,7 @@ use super::composer::{
     mode_note, vim_mark, whole_percent,
 };
 use super::{ChatPopup, ChatScreen, OpenSettingsSection, Section};
-use crate::ui::i18n::{MessageCache, tr};
+use crate::ui::i18n::{MessageCache, tr, tr_args};
 use crate::ui::icons::{icon, spinner_with_id};
 use crate::ui::morph_text::morph_text;
 use crate::ui::motion::{self, HoverBg as _};
@@ -47,6 +47,21 @@ const PERMISSIONS_MENU_WIDTH: gpui::Pixels = px(340.);
 fn mode_note_text(messages: &MessageCache, mode: AgentPermissionMode) -> SharedString {
     messages.computed("chat-mode-note", mode.as_str(), || {
         typography::keep_last_words_together(&tr(mode_note(mode)))
+    })
+}
+
+/// The notes of a change on its way, which say what mode holds meanwhile.
+const PENDING_NOTES: [&str; 2] = ["chat-mode-changing-note", "chat-mode-changing-between-note"];
+
+/// A note naming `mode`, such as one of [`PENDING_NOTES`], formatted once
+/// per mode and language, not on every frame.
+fn note_with_mode(
+    messages: &MessageCache,
+    key: &'static str,
+    mode: AgentPermissionMode,
+) -> SharedString {
+    messages.computed(key, mode.as_str(), || {
+        tr_args(key, [("mode", tr(mode_label(mode)).to_string().into())])
     })
 }
 
@@ -143,15 +158,16 @@ struct ContextWords {
 fn measure_permissions_menu(window: &Window, messages: &MessageCache) -> gpui::Pixels {
     // The note's `text_xs`, in the app's body face.
     let font_size = gpui::rems(0.75).to_pixels(window.rem_size());
+    // A change on its way shows its own note there instead.
+    let pending = PENDING_NOTES
+        .iter()
+        .flat_map(|key| MODES.map(|mode| note_with_mode(messages, key, mode)));
     let widest = MODES
         .iter()
-        .map(|mode| {
-            typography::single_line_width(
-                window,
-                &mode_note_text(messages, *mode),
-                crate::assets::FONT_BODY,
-                font_size,
-            )
+        .map(|mode| mode_note_text(messages, *mode))
+        .chain(pending)
+        .map(|note| {
+            typography::single_line_width(window, &note, crate::assets::FONT_BODY, font_size)
         })
         .fold(px(0.), |widest, width| widest.max(width));
     // Each side: the panel's 1 px border and 4 px padding, then the note's
@@ -599,6 +615,60 @@ impl ChatScreen {
         )
     }
 
+    /// The mode chip's accessible name and its tooltip. While a change is
+    /// on its way, the name says which mode it is for, and the tooltip,
+    /// also the chip's description, what holds meanwhile, or what a step
+    /// on its way ahead of it may bring.
+    fn mode_chip_words(&self, chip: super::ModeChip, named: bool) -> (SharedString, SharedString) {
+        let mode = chip.mode;
+        let with_mode = |key: &'static str, mode: AgentPermissionMode| {
+            note_with_mode(&self.messages, key, mode)
+        };
+        match (chip.still_applies, chip.may_apply) {
+            (Some(_), Some(may)) => (
+                with_mode("chat-mode-changing-chip", mode),
+                with_mode("chat-mode-changing-between-note", may),
+            ),
+            (Some(still), None) => (
+                with_mode("chat-mode-changing-chip", mode),
+                with_mode("chat-mode-changing-note", still),
+            ),
+            (None, _) if named => (tr(mode_chip_label(mode)), tr("chat-mode")),
+            (None, _) => (tr(mode_chip_label(mode)), tr(mode_label(mode))),
+        }
+    }
+
+    /// The mode chip's tooltip, its description but for one thing: a chip
+    /// that shows a change on its way without its name, only its icon,
+    /// names the mode picked there too.
+    pub(super) fn mode_chip_tooltip(&self, chip: super::ModeChip, named: bool) -> SharedString {
+        let (label, note) = self.mode_chip_words(chip, named);
+        if named || chip.still_applies.is_none() {
+            return note;
+        }
+        // One cache bucket per mode picked, keyed by the note.
+        let bucket = match chip.mode {
+            AgentPermissionMode::ReadOnly => "chat-mode-changing-tooltip-read-only",
+            AgentPermissionMode::Auto => "chat-mode-changing-tooltip-auto",
+            AgentPermissionMode::FullAccess => "chat-mode-changing-tooltip-full-access",
+        };
+        self.messages
+            .computed(bucket, &note, || format!("{label}\n{note}").into())
+    }
+
+    /// The note under the permissions menu's modes, as `with_permissions`
+    /// draws it: what the mode picked means, or while a change to it is on
+    /// its way, what holds meanwhile, as the chip's tooltip says.
+    pub(super) fn permissions_note(&self) -> gpui::Text {
+        let chip = self.mode_chip();
+        let note = if chip.still_applies.is_some() {
+            self.mode_chip_words(chip, true).1
+        } else {
+            mode_note_text(&self.messages, chip.mode)
+        };
+        gpui::text!(note)
+    }
+
     fn render_mode_button(
         &self,
         selected: bool,
@@ -606,44 +676,10 @@ impl ChatScreen {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mode = self.permission_mode;
-        let open = self.popup.is_open(&ChatPopup::Mode);
-        // Full access runs everything without asking, so it stays warm.
-        let ink = if mode == AgentPermissionMode::FullAccess {
-            theme::accent_ink()
-        } else {
-            theme::text_secondary()
-        };
-        let index = MODES.iter().position(|each| *each == mode).unwrap_or(1);
-        // Without its name, the mode's tooltip says it.
-        let named = fit != StripFit::Icons;
-        let tooltip = if named {
-            tr("chat-mode")
-        } else {
-            tr(mode_label(mode))
-        };
-        let button = strip_button("permission-mode-menu", open)
-            .aria_label(tr(mode_chip_label(mode)))
-            .text_color(gpui::rgb(ink))
-            .when(!open, |el| el.tooltip(widgets::tooltip(tooltip, None)))
-            .child(motion::icon_cycle(
-                "composer-mode-icon",
-                index,
-                &MODES.map(mode_icon),
-                px(14.),
-                ink,
-            ))
-            .when(named, |button| {
-                button.child(div().whitespace_nowrap().child(morph_text(
-                    ("composer-mode-label", 0usize),
-                    tr(mode_label(mode)),
-                )))
-            })
-            .child(icon("chevron-down", px(12.), theme::text_muted()));
         vim_mark(
             self.with_menu(
                 ChatPopup::Mode,
-                button,
+                self.mode_button(fit),
                 Placement::AboveStart,
                 window,
                 cx,
@@ -651,6 +687,64 @@ impl ChatScreen {
             ),
             selected,
         )
+    }
+
+    /// The mode chip's button, as `render_mode_button` draws it.
+    pub(super) fn mode_button(&self, fit: StripFit) -> motion::HoverBackground {
+        let chip = self.mode_chip();
+        let mode = chip.mode;
+        let open = self.popup.is_open(&ChatPopup::Mode);
+        // Full access runs everything without asking, so it stays warm,
+        // once the task has it: a change on its way stays muted.
+        let ink = if chip.still_applies.is_some() {
+            theme::text_muted()
+        } else if mode == AgentPermissionMode::FullAccess {
+            theme::accent_ink()
+        } else {
+            theme::text_secondary()
+        };
+        let index = MODES.iter().position(|each| *each == mode).unwrap_or(1);
+        // Without its name, the mode's tooltip says it.
+        let named = fit != StripFit::Icons;
+        let (label, description) = self.mode_chip_words(chip, named);
+        let tooltip = self.mode_chip_tooltip(chip, named);
+        // A change that lands at once never flashes the spinner. Its muted
+        // ink and words say it is on its way from the start, so the pick
+        // never reads as settled before it is.
+        let mark = if chip.still_applies.is_some() && self.mode_spinner_due() {
+            div()
+                .debug_selector(|| "composer-mode-spinner".to_string())
+                .flex_none()
+                .size(px(14.))
+                .child(spinner_with_id(
+                    SharedString::new_static("spinner-composer-mode"),
+                    px(14.),
+                    ink,
+                ))
+        } else {
+            motion::icon_cycle(
+                "composer-mode-icon",
+                index,
+                &MODES.map(mode_icon),
+                px(14.),
+                ink,
+            )
+        };
+        strip_button("permission-mode-menu", open)
+            .aria_label(label)
+            .when(chip.still_applies.is_some(), |el| {
+                el.aria_description(description)
+            })
+            .text_color(gpui::rgb(ink))
+            .when(!open, |el| el.tooltip(widgets::tooltip(tooltip, None)))
+            .child(mark)
+            .when(named, |button| {
+                button.child(div().whitespace_nowrap().child(morph_text(
+                    ("composer-mode-label", 0usize),
+                    tr(mode_label(mode)),
+                )))
+            })
+            .child(icon("chevron-down", px(12.), theme::text_muted()))
     }
 
     /// The context bar shows once the task has used some of its window
@@ -958,7 +1052,7 @@ impl ChatScreen {
                 .child(
                     div()
                         .debug_selector(|| "mode-note".to_string())
-                        .child(gpui::text!(mode_note_text(&self.messages, mode))),
+                        .child(self.permissions_note()),
                 ),
         )
     }
