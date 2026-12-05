@@ -12,8 +12,8 @@ Maple can start another coding agent ({agents}) inside this project.
 The agent runs with its own context and does not see this conversation.
 An installed CLI agent uses its own account. A Maple subagent (`maple`) is
 another Maple model in this task: it can read and search files, run
-commands, edit and write files, and use the web, but it has no MCP servers,
-Python, computer use or subagents of its own.
+commands, edit and write files, use the web, and use the MCP servers enabled
+for this task, but it has no Python, computer use or subagents of its own.
 
 Some agents run under their own sandbox and approval settings, and Maple
 accepts their approval requests; others, Maple subagents included, follow

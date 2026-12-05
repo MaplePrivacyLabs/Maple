@@ -68,12 +68,22 @@ clamped to the selected model's supported thinking levels. A blank `model`
 or `effort` counts as omitted.
 
 The subagent gets project instructions and skills, the enabled core and web
-tools, image reading, and `todo_write`. It has no MCP servers, Python,
-computer use or subagents of its own; the `agent_start` description and
-`list_agent_providers` tell the calling model so. Its calls share the task's
-permission mode and any approval cards appear under the parent task. It has
-no question tool: it reports any questions in its reply, and the calling
-model answers with `agent_send`. `answers` does not apply to it.
+tools, image reading, `todo_write`, and the tools and instructions of the MCP
+servers enabled for the task. It has no Python, computer use or subagents of
+its own; the `agent_start` description and `list_agent_providers` tell the
+calling model so.
+
+A subagent shares the task's running MCP servers rather than starting its
+own, and a resumed subagent gets them back. A server switched off for the
+task is taken from its subagents before their next turn. Each server has one
+connection for the task and its subagents, so a server that keeps state per
+connection, such as an open browser tab or a database session, sees their
+calls interleaved, and each can change what the others see.
+
+The subagent's calls, MCP calls included, share the task's permission mode
+and any approval cards appear under the parent task. It has no question
+tool: it reports any questions in its reply, and the calling model answers
+with `agent_send`. `answers` does not apply to it.
 
 Under the five tools a Maple subagent works as a CLI agent does: blocking or
 `background: true` turns, the notice and hidden result when a background

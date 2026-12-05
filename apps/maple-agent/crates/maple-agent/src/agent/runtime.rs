@@ -27,7 +27,7 @@ use super::integrations::{CUA_NAME, external_agents_on};
 use super::mcp::{
     MAX_IDLE_TASKS_WITH_SERVERS, STARTUP_WAIT, TaskMcp, read_saved_servers, task_servers,
 };
-use super::permissions::{PermissionGate, TaskPermissions, permission_extension};
+use super::permissions::{PermissionGate, SubagentCalls, TaskPermissions, permission_extension};
 use super::provider::{
     CatalogEntry, catalog_entry, maple_model, maple_model_registry, recommended_thinking_level,
 };
@@ -99,6 +99,24 @@ struct LoadedTask {
     unloading: Arc<AtomicBool>,
 }
 
+/// What a Maple subagent's session is built from: one load of its task.
+pub(super) struct SubagentParent {
+    pub(super) session: AgentSession,
+    /// The servers the task runs, which its subagents share.
+    pub(super) mcp: Arc<TaskMcp>,
+    /// Marks this load as unloading; a reload has another.
+    pub(super) load: Arc<AtomicBool>,
+}
+
+/// A Maple subagent's session, as the runtime builds it.
+pub(super) struct SubagentSession {
+    pub(super) session: AgentSession,
+    /// Its shell tool's name.
+    pub(super) shell: &'static str,
+    /// Taken around every change to its active tools.
+    pub(super) active_tools: tools::ActiveToolsLock,
+}
+
 /// Clear the marker even if an RPC is cancelled during extension shutdown.
 struct UnloadingTask(Arc<AtomicBool>);
 impl Drop for UnloadingTask {
@@ -127,6 +145,11 @@ pub(super) struct AgentRuntime {
     /// a session's build, under the sessions' lock, so a session is built
     /// with what the task has.
     surfaces: Mutex<HashMap<String, HashMap<u64, SurfaceTask>>>,
+    /// One lock per task, held while its chosen MCP servers are read and
+    /// applied for a run, or changed, so a run never applies a choice that
+    /// changed after it read it. Taken before the sessions' lock, never while
+    /// holding it.
+    mcp_choices: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(super) runs: Runs,
     pub(super) failures: Failures,
     /// The external agents of the account's tasks.
@@ -168,6 +191,7 @@ impl AgentRuntime {
             lifetime,
             sessions: tokio::sync::Mutex::new(HashMap::new()),
             surfaces: Mutex::new(HashMap::new()),
+            mcp_choices: Mutex::new(HashMap::new()),
             runs: Runs::default(),
             failures: Failures::default(),
             python,
@@ -379,16 +403,17 @@ impl AgentRuntime {
         Some(task.session.clone())
     }
 
-    pub(super) async fn subagent_parent(
-        &self,
-        session_id: &str,
-    ) -> Option<(AgentSession, Arc<AtomicBool>)> {
+    pub(super) async fn subagent_parent(&self, session_id: &str) -> Option<SubagentParent> {
         let sessions = self.sessions.lock().await;
         let task = sessions.get(session_id)?;
         if task.unloading.load(Ordering::Acquire) {
             return None;
         }
-        Some((task.session.clone(), Arc::clone(&task.unloading)))
+        Some(SubagentParent {
+            session: task.session.clone(),
+            mcp: Arc::clone(&task.mcp),
+            load: Arc::clone(&task.unloading),
+        })
     }
 
     /// Keep the parent loaded while registering a prepared child. A reload
@@ -458,6 +483,20 @@ impl AgentRuntime {
             .map(|task| Arc::clone(&task.cua))
     }
 
+    /// Hold the lock on a task's chosen MCP servers; see `mcp_choices`.
+    pub(super) async fn hold_mcp_choice(
+        &self,
+        session_id: &str,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let choice = {
+            let mut choices = lock(&self.mcp_choices);
+            // A lock nobody holds or waits for is only this map's.
+            choices.retain(|_, choice| Arc::strong_count(choice) > 1);
+            Arc::clone(choices.entry(session_id.to_string()).or_default())
+        };
+        choice.lock_owned().await
+    }
+
     /// Run the task's MCP servers as it has them now and the account saves
     /// them, and bind its built-in CUA anew for a model with or without
     /// `vision`, waiting a little for servers connecting, unless the run
@@ -469,6 +508,9 @@ impl AgentRuntime {
         stopped: &CancellationToken,
     ) -> Option<String> {
         let mcp = self.loaded_mcp(session_id).await?;
+        // The task's choice is read under its lock, which a change to the
+        // choice holds until it has been saved and applied.
+        let choice = self.hold_mcp_choice(session_id).await;
         let row = self.store.get(session_id).ok().flatten()?;
         let (paths, user_id) = (self.host.paths.clone(), self.user_id.clone());
         let saved = tokio::task::spawn_blocking(move || read_saved_servers(&paths, &user_id))
@@ -503,6 +545,7 @@ impl AgentRuntime {
                 }
             }
         }
+        drop(choice);
         self.stop_idle_task_servers(session_id).await;
         let started =
             futures_util::future::join(mcp.wait(STARTUP_WAIT), self.start_task_cua(&row, vision));
@@ -607,9 +650,18 @@ impl AgentRuntime {
     async fn stop_idle_task_servers(&self, current: &str) {
         let sessions = self.sessions.lock().await;
         let running = self.running_task_ids();
+        // A subagent's turn may be calling its task's servers while the
+        // task itself is idle.
+        let subagents_working = |id: &str| {
+            self.external_agents
+                .while_session_idle(id, || Ok(()))
+                .is_err()
+        };
         let mut idle: Vec<(std::time::Instant, &Arc<TaskMcp>)> = sessions
             .iter()
-            .filter(|(id, _)| id.as_str() != current && !running.contains(*id))
+            .filter(|(id, _)| {
+                id.as_str() != current && !running.contains(*id) && !subagents_working(id)
+            })
             .filter_map(|(_, task)| Some((task.mcp.last_used()?, &task.mcp)))
             .collect();
         idle.sort_by_key(|(used, _)| std::cmp::Reverse(*used));
@@ -1076,12 +1128,12 @@ impl AgentRuntime {
     pub(super) async fn subagent_session(
         &self,
         call: &super::external_agents::ExternalAgentCall,
-        parent: &AgentSession,
+        parent: &SubagentParent,
         child_id: &str,
         cwd: &Path,
         initial: Option<(Model, ThinkingLevel)>,
         permissions: super::external_agents::SubagentApprovalTarget,
-    ) -> Result<(AgentSession, &'static str), String> {
+    ) -> Result<SubagentSession, String> {
         let store = Arc::clone(&self.store);
         let (parent_id, id, cwd_string) = (
             call.session_id.clone(),
@@ -1098,7 +1150,7 @@ impl AgentRuntime {
         } else if let Some((_, id)) = manager.projection().model {
             self.pi_model(&id, None, None).await
         } else {
-            parent.model().ok_or("Parent task has no model")?
+            parent.session.model().ok_or("Parent task has no model")?
         };
         if let Some((_, level)) = &initial {
             manager.append_model_change(&model.provider, &model.id);
@@ -1114,12 +1166,25 @@ impl AgentRuntime {
             .unwrap_or_default();
         let shell = self.configure_core_session(
             &mut options,
-            permission_extension(call.permissions.clone(), Some(permissions)),
+            permission_extension(
+                call.permissions.clone(),
+                Some(SubagentCalls {
+                    target: permissions,
+                    mcp: Arc::clone(&parent.mcp),
+                }),
+            ),
             child_id,
             call.login_path.clone(),
             tool_switches(&self.host.paths, &self.user_id),
             None,
         )?;
+        // The subagent calls the task's running MCP servers on the task's
+        // own connections, so a stateful server sees its calls interleaved
+        // with the task's and other subagents'; see `child_extension`.
+        let active_tools = tools::ActiveToolsLock::default();
+        options
+            .extensions
+            .push(parent.mcp.child_extension(active_tools.clone()));
         options.settings.append_system_prompt.get_or_insert_with(String::new).push_str(
             "\n\nYou are a subagent working for another agent. Work from its briefing and finish with a concise report, including any questions or blockers for the calling agent.",
         );
@@ -1129,16 +1194,26 @@ impl AgentRuntime {
         if let Some((_, level)) = initial {
             session.set_thinking_level(level).await;
         }
-        Ok((session, shell))
+        Ok(SubagentSession {
+            session,
+            shell,
+            active_tools,
+        })
     }
 
     /// Give a Maple subagent's session the account's switches of Settings →
     /// Tools as they are now. A tool it was never given stays off. Read and
     /// applied under the lock a switch's change takes to reach the sessions,
     /// so an older reading never replaces a newer change.
-    pub(super) async fn apply_tool_switches(&self, session: &AgentSession, shell: &'static str) {
+    pub(super) async fn apply_tool_switches(
+        &self,
+        session: &AgentSession,
+        shell: &'static str,
+        active_tools: &tools::ActiveToolsLock,
+    ) {
         let _sessions = self.sessions.lock().await;
         let switches = tool_switches(&self.host.paths, &self.user_id);
+        let _active_tools = active_tools.hold();
         for switch in ToolSwitch::ALL {
             tools::set_tools_active(session, &switch.tool_names(shell), switches.enabled(switch));
         }
