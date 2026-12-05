@@ -42,10 +42,10 @@ use super::{
 };
 use crate::agent::permissions::{Refusal, card_action};
 use crate::agent::runs::{next_timeline_revision, until_stopped};
-use crate::agent::runtime::{AgentRuntime, flush_session};
+use crate::agent::runtime::{AgentRuntime, SubagentParent, SubagentSession, flush_session};
 use crate::agent::store::TaskStore;
 use crate::agent::tool_settings::ToolSwitch;
-use crate::agent::tools::set_tools_active;
+use crate::agent::tools::{ActiveToolsLock, set_tools_active};
 use crate::agent::{
     AgentLiveRowIdentity, AgentSubagent, AgentSubagentPermission, AgentTimelineItem,
     ExternalAgentRef,
@@ -83,12 +83,12 @@ impl ExternalAgentRegistry {
         {
             return Err(too_many_agents());
         }
-        let (parent, load) = runtime
+        let parent = runtime
             .subagent_parent(&call.session_id)
             .await
             .ok_or("Parent task is closed")?;
         let permissions = SubagentApprovalTarget::default();
-        let (child, shell, pending) = tokio::select! {
+        let (child, pending) = tokio::select! {
             biased;
             () = call.cancel_token.cancelled() => return Err(START_CANCELLED.into()),
             () = self.host.lifetime.cancelled() => return Err("Agent runtime stopped".into()),
@@ -96,7 +96,7 @@ impl ExternalAgentRegistry {
         };
         let agent = {
             let _parent = runtime
-                .lock_subagent_parent(&call.session_id, &load)
+                .lock_subagent_parent(&call.session_id, &parent.load)
                 .await
                 .ok_or("Parent task is closed")?;
             let mut sessions = self.sessions.lock().await;
@@ -134,7 +134,6 @@ impl ExternalAgentRegistry {
             let agent = Arc::new(NativeAgent::spawn(
                 shared,
                 child,
-                shell,
                 Arc::clone(&self.admission),
                 Some(pending),
                 permissions,
@@ -213,11 +212,12 @@ impl ExternalAgentRegistry {
         agent_id: &str,
     ) -> Result<Arc<NativeAgent>, String> {
         let runtime = self.host.runtime.upgrade().ok_or("Agent runtime stopped")?;
-        let (parent, load) = runtime
+        let parent = runtime
             .subagent_parent(&call.session_id)
             .await
             .ok_or("Parent task is closed")?;
         let record = parent
+            .session
             .with_session(super::records::latest)
             .into_iter()
             .find(|record| record.activity.agent_id == agent_id)
@@ -239,7 +239,7 @@ impl ExternalAgentRegistry {
             .ok_or("Invalid Maple subagent working folder")?;
         let cwd = Self::resolve_cwd(call, Some(cwd))?;
         let permissions = SubagentApprovalTarget::default();
-        let (child, shell) = tokio::select! {
+        let child = tokio::select! {
             result = runtime.subagent_session(call, &parent, &child_id, &cwd, None, permissions.clone()) => {
                 result.map_err(|error| format!("{} ({error})", unavailable()))?
             },
@@ -247,7 +247,7 @@ impl ExternalAgentRegistry {
             () = self.host.lifetime.cancelled() => return Err(SHUT_DOWN.into()),
         };
         let _parent = runtime
-            .lock_subagent_parent(&call.session_id, &load)
+            .lock_subagent_parent(&call.session_id, &parent.load)
             .await
             .ok_or("Parent task is closed")?;
         let mut sessions = self.sessions.lock().await;
@@ -271,7 +271,6 @@ impl ExternalAgentRegistry {
             Arc::new(NativeAgent::spawn(
                 shared,
                 child,
-                shell,
                 Arc::clone(&self.admission),
                 None,
                 permissions,
@@ -289,6 +288,7 @@ impl ExternalAgentRegistry {
             .values()
             .flat_map(|session| session.native.values())
         {
+            let _active_tools = agent.active_tools.hold();
             set_tools_active(&agent.child, &switch.tool_names(agent.shell), enabled);
         }
     }
@@ -343,13 +343,13 @@ async fn prepare(
     call: &ExternalAgentCall,
     params: &AgentStartParams,
     cwd: &Path,
-    parent: &AgentSession,
+    parent: &SubagentParent,
     permissions: SubagentApprovalTarget,
-) -> Result<(AgentSession, &'static str, PendingChild), String> {
+) -> Result<(SubagentSession, PendingChild), String> {
     let options =
         TurnOptions::resolve(runtime, params.model.as_deref(), params.effort.as_deref()).await?;
-    let current = parent.model().ok_or("Parent task has no model")?;
-    let (model, level) = options.over(current, parent.thinking_level());
+    let current = parent.session.model().ok_or("Parent task has no model")?;
+    let (model, level) = options.over(current, parent.session.thinking_level());
     let store = Arc::clone(&runtime.store);
     let parent_id = call.session_id.clone();
     let model_id = model.id.clone();
@@ -368,7 +368,7 @@ async fn prepare(
     })
     .await
     .map_err(|error| format!("Maple subagent task worker did not complete: {error}"))??;
-    let (child, shell) = runtime
+    let child = runtime
         .subagent_session(
             call,
             parent,
@@ -378,7 +378,7 @@ async fn prepare(
             permissions,
         )
         .await?;
-    Ok((child, shell, pending))
+    Ok((child, pending))
 }
 
 /// A non-blank optional argument, as `cwd` takes one.
@@ -482,13 +482,13 @@ pub(super) struct NativeAgent {
     child: AgentSession,
     /// Its shell tool's name.
     shell: &'static str,
+    active_tools: ActiveToolsLock,
 }
 
 impl NativeAgent {
     fn spawn(
         shared: Shared,
-        child: AgentSession,
-        shell: &'static str,
+        child: SubagentSession,
         admission: Arc<Admission>,
         pending: Option<PendingChild>,
         permissions: SubagentApprovalTarget,
@@ -500,10 +500,16 @@ impl NativeAgent {
             .set(Arc::downgrade(&shared))
             .expect("a child has one owner");
         let (inbox, commands) = mpsc::unbounded_channel();
+        let SubagentSession {
+            session: child,
+            shell,
+            active_tools,
+        } = child;
         let owner = Owner {
             shared: Arc::clone(&shared),
             child: child.clone(),
             shell,
+            active_tools: active_tools.clone(),
             inbox: commands,
             admission,
             pending,
@@ -516,11 +522,24 @@ impl NativeAgent {
             owner: Mutex::new(Some(tokio::spawn(owner.run()))),
             child,
             shell,
+            active_tools,
         }
     }
 
     pub(super) fn info(&self) -> &AgentInfo {
         &self.shared.info
+    }
+
+    /// The tools its session declares now.
+    #[cfg(test)]
+    pub(super) fn active_tools(&self) -> Vec<String> {
+        self.child.active_tools()
+    }
+
+    /// Its session, and the lock taken around changes to its tools.
+    #[cfg(test)]
+    pub(super) fn session_tools(&self) -> (AgentSession, ActiveToolsLock) {
+        (self.child.clone(), self.active_tools.clone())
     }
 
     pub(super) fn activity(&self) -> ExternalAgentActivity {
@@ -894,6 +913,7 @@ struct Owner {
     shared: Arc<Shared>,
     child: AgentSession,
     shell: &'static str,
+    active_tools: ActiveToolsLock,
     inbox: mpsc::UnboundedReceiver<Command>,
     admission: Arc<Admission>,
     pending: Option<PendingChild>,
@@ -1020,7 +1040,9 @@ impl Owner {
         // Settings → Tools as it is now, in case it changed while the
         // session was being built.
         if let Some(runtime) = info.host.runtime.upgrade() {
-            runtime.apply_tool_switches(&self.child, self.shell).await;
+            runtime
+                .apply_tool_switches(&self.child, self.shell, &self.active_tools)
+                .await;
         }
         turn.options.apply(&self.child).await;
         let working = self.admission.enter(&info.session_id);

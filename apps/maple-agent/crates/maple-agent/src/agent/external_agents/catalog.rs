@@ -421,7 +421,11 @@ mod tests {
             "{built_in}"
         );
         assert!(
-            built_in.contains("no MCP servers, Python, computer use or subagents"),
+            built_in.contains("use the MCP servers enabled for this task"),
+            "{built_in}"
+        );
+        assert!(
+            built_in.contains("no Python, computer use or subagents"),
             "{built_in}"
         );
     }

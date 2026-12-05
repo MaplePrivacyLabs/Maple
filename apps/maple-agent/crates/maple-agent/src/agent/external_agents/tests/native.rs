@@ -20,7 +20,7 @@ use crate::agent::{
     AgentSetSessionPermissionModeRequest, AgentSetToolEnabledRequest,
 };
 
-async fn maple_task(harness: &Harness) -> String {
+pub(super) async fn maple_task(harness: &Harness) -> String {
     let task = harness.create_task().await;
     switch_on_in_settings(harness, &["maple"]);
     let runtime = harness.runtime().await;
@@ -28,14 +28,14 @@ async fn maple_task(harness: &Harness) -> String {
     task
 }
 
-fn start(prompt: &str) -> AssistantContent {
+pub(super) fn start(prompt: &str) -> AssistantContent {
     faux_tool_call(
         AGENT_START_TOOL,
         json!({"provider": "maple", "prompt": prompt}),
     )
 }
 
-fn tool_results(request: &FauxRequest) -> Vec<String> {
+pub(super) fn tool_results(request: &FauxRequest) -> Vec<String> {
     request
         .context
         .messages
@@ -47,7 +47,7 @@ fn tool_results(request: &FauxRequest) -> Vec<String> {
         .collect()
 }
 
-fn activity_rows(harness: &Harness) -> Vec<ExternalAgentActivity> {
+pub(super) fn activity_rows(harness: &Harness) -> Vec<ExternalAgentActivity> {
     harness
         .recorder
         .events()
@@ -118,7 +118,11 @@ async fn foreground_maple_uses_its_own_context_and_returns_only_its_answer() {
         "{listing}"
     );
     assert!(
-        listing.contains("no MCP servers, Python, computer use or subagents"),
+        listing.contains("use the MCP servers enabled for this task"),
+        "{listing}"
+    );
+    assert!(
+        listing.contains("no Python, computer use or subagents"),
         "{listing}"
     );
     for cli_wording in ["install", "version", "sign", "PATH"] {
@@ -398,7 +402,7 @@ async fn stopping_the_parent_aborts_its_waiting_child() {
     assert_eq!(activity_rows(&harness).last().unwrap().status, "cancelled");
 }
 
-const DENY: &str = r#"{"answers":{"permission":{"answers":["Deny"]}}}"#;
+pub(super) const DENY: &str = r#"{"answers":{"permission":{"answers":["Deny"]}}}"#;
 
 fn child_asks_to_write(harness: &Harness) {
     harness.faux.push_message(vec![start("Create a file")]);
@@ -796,7 +800,7 @@ async fn handoff_with_only_maple_selected_starts_a_maple_subagent() {
     assert!(result.contains("Notes summarized."), "{result}");
 }
 
-fn maple_start(prompt: &str, background: bool) -> AgentStartParams {
+pub(super) fn maple_start(prompt: &str, background: bool) -> AgentStartParams {
     AgentStartParams {
         provider: "maple".into(),
         prompt: prompt.into(),
@@ -807,7 +811,7 @@ fn maple_start(prompt: &str, background: bool) -> AgentStartParams {
     }
 }
 
-fn maple_send(prompt: &str, background: bool) -> AgentSendParams {
+pub(super) fn maple_send(prompt: &str, background: bool) -> AgentSendParams {
     AgentSendParams {
         provider: "maple".into(),
         agent_id: "maple-1".into(),
@@ -829,7 +833,7 @@ fn maple_1() -> AgentRefParams {
 /// Run the task once, which loads it as its first message does, so the
 /// registry can be called directly while no run of the task is in flight
 /// and every scripted reply goes to the subagent.
-async fn load(harness: &Harness, task: &str) {
+pub(super) async fn load(harness: &Harness, task: &str) {
     harness.faux.push_text("Hi.");
     let mut run = harness.send(task, "Hello").await;
     assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
@@ -839,7 +843,7 @@ async fn load(harness: &Harness, task: &str) {
 }
 
 /// A call of the task's agent tools on row `row`, with the task's own gate.
-async fn direct_call(harness: &Harness, task: &str, row: &str) -> ExternalAgentCall {
+pub(super) async fn direct_call(harness: &Harness, task: &str, row: &str) -> ExternalAgentCall {
     let runtime = harness.runtime().await;
     ExternalAgentCall {
         session_id: task.to_string(),
@@ -1424,7 +1428,7 @@ async fn restoring_a_child_refuses_missing_deleted_and_foreign_task_ids() {
 }
 
 /// The names of the tools a request offered the model.
-fn offered_tools(request: &FauxRequest) -> Vec<String> {
+pub(super) fn offered_tools(request: &FauxRequest) -> Vec<String> {
     pi_ai::transcript::current_tools(&request.context.messages)
         .iter()
         .map(|tool| tool.name.clone())
@@ -1437,8 +1441,8 @@ async fn a_turn_stopped_before_its_prompt_begins_never_starts_it() {
     let task = maple_task(&harness).await;
     load(&harness, &task).await;
     let runtime = harness.runtime().await;
-    let parent = runtime.loaded_session(&task).await.unwrap();
-    let model = parent.model().unwrap();
+    let parent = runtime.subagent_parent(&task).await.unwrap();
+    let model = parent.session.model().unwrap();
     let child_id = uuid::Uuid::new_v4().to_string();
     runtime
         .store
@@ -1451,13 +1455,13 @@ async fn a_turn_stopped_before_its_prompt_begins_never_starts_it() {
             pi_ai::now_ms(),
         )
         .unwrap();
-    let (child, _) = runtime
+    let child = runtime
         .subagent_session(
             &direct_call(&harness, &task, "row-1").await,
             &parent,
             &child_id,
             harness.project.path(),
-            Some((model, parent.thinking_level())),
+            Some((model, parent.session.thinking_level())),
             SubagentApprovalTarget::default(),
         )
         .await
@@ -1465,7 +1469,7 @@ async fn a_turn_stopped_before_its_prompt_begins_never_starts_it() {
     let stop = CancellationToken::new();
     stop.cancel();
 
-    let ended = run_prompt(child, "Never sent".into(), stop, None).await;
+    let ended = run_prompt(child.session, "Never sent".into(), stop, None).await;
     assert!(matches!(ended, Ended::Stopped));
     assert_eq!(harness.faux.requests().len(), 1);
 }
@@ -1873,7 +1877,7 @@ async fn a_follow_up_with_answers_is_refused_as_it_asked_no_question() {
 
 /// A loaded task with an idle Maple subagent, `maple-1`, whose first turn
 /// finished.
-async fn task_with_an_idle_subagent(harness: &Harness) -> String {
+pub(super) async fn task_with_an_idle_subagent(harness: &Harness) -> String {
     let task = maple_task(harness).await;
     load(harness, &task).await;
     harness.faux.push_text("Started.");

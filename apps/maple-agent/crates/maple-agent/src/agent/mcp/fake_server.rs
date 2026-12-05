@@ -7,9 +7,15 @@
 //! - `slow` never answers, so a call can be stopped;
 //! - `progress` reports progress, then answers;
 //! - `grow` adds the tool `added`, says its tools changed, then answers.
+//!
+//! Tests can add `image`, which answers with its `text` as image data; `meet`,
+//! which answers once a second call to it is in flight; and `crash`, after
+//! which the server fails every request, as one that died.
 
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -18,7 +24,10 @@ use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use serde_json::{Value, json};
-use tokio::sync::broadcast;
+use tokio::sync::{Barrier, broadcast};
+
+/// How long `meet` waits for a second call before it gives up.
+const MEETING_WAIT: Duration = Duration::from_secs(10);
 
 /// The revision of MCP a fake server speaks.
 #[derive(Clone, Copy, PartialEq)]
@@ -57,6 +66,10 @@ struct FakeState {
     instructions: Option<String>,
     tools: Mutex<Vec<Value>>,
     seen: Mutex<Seen>,
+    /// Where two `meet` calls wait for each other.
+    meeting: Barrier,
+    /// Set by `crash`: every request after it fails.
+    crashed: AtomicBool,
 }
 
 pub(crate) struct FakeServer {
@@ -108,6 +121,8 @@ impl FakeServer {
                 .collect(),
             ),
             seen: Mutex::new(Seen::default()),
+            meeting: Barrier::new(2),
+            crashed: AtomicBool::new(false),
         });
         let app = Router::new()
             .route("/mcp", any(handle))
@@ -128,6 +143,25 @@ impl FakeServer {
             .lock()
             .unwrap()
             .push(tool("image", "Returns image data unchanged"));
+    }
+
+    /// Offer `meet`, which answers with its `text` argument only once a
+    /// second call to it is in flight, so two callers' calls overlap.
+    pub(crate) fn add_meeting_tool(&self) {
+        self.state
+            .tools
+            .lock()
+            .unwrap()
+            .push(tool("meet", "Answers when a second call arrives"));
+    }
+
+    /// Offer `crash`, which fails its own call and every request after it.
+    pub(crate) fn add_crash_tool(&self) {
+        self.state
+            .tools
+            .lock()
+            .unwrap()
+            .push(tool("crash", "Stops the server"));
     }
 
     fn seen<T>(&self, read: impl FnOnce(&Seen) -> T) -> T {
@@ -301,6 +335,9 @@ async fn handle(
         axum::http::Method::DELETE => return StatusCode::OK.into_response(),
         _ => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
     }
+    if state.crashed.load(Ordering::SeqCst) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let Ok(message) = serde_json::from_slice::<Value>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -415,6 +452,18 @@ async fn handle(
                     text_result(arguments["text"].as_str().unwrap_or_default(), false),
                 )),
                 "fail" => json_response(result(&id, text_result("it broke", true))),
+                "meet" => {
+                    let met = tokio::time::timeout(MEETING_WAIT, state.meeting.wait()).await;
+                    let answer = match met {
+                        Ok(_) => text_result(arguments["text"].as_str().unwrap_or_default(), false),
+                        Err(_) => text_result("nobody else came", true),
+                    };
+                    json_response(result(&id, answer))
+                }
+                "crash" => {
+                    state.crashed.store(true, Ordering::SeqCst);
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
                 "image" => json_response(result(
                     &id,
                     json!({

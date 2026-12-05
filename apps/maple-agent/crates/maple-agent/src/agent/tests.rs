@@ -25,11 +25,13 @@ mod shell_tests;
 const USER: &str = "slice@example.com";
 
 /// Answers every permission check with the hazard it holds, sure of it, and
-/// counts the requests.
+/// counts and keeps the requests.
 #[derive(Default)]
 pub(crate) struct ScriptedClassifier {
     hazard: Mutex<Option<&'static str>>,
     requests: std::sync::atomic::AtomicUsize,
+    /// What each request judged: the call's tool, input and folder.
+    states: Mutex<Vec<serde_json::Value>>,
 }
 
 impl ScriptedClassifier {
@@ -39,6 +41,10 @@ impl ScriptedClassifier {
 
     fn requests(&self) -> usize {
         self.requests.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(super) fn states(&self) -> Vec<serde_json::Value> {
+        self.states.lock().unwrap().clone()
     }
 }
 
@@ -52,6 +58,7 @@ impl pi_ai::ClassifyFn for ScriptedClassifier {
     ) -> pi_ai::ClassifierResult {
         self.requests
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.states.lock().unwrap().push(context.state.clone());
         let hazard = (*self.hazard.lock().unwrap()).unwrap_or("none");
         let mut result = pi_ai::ClassifierResult::empty(model);
         for (name, question) in context.questions {
@@ -2528,7 +2535,7 @@ async fn mcp_servers_are_saved_apart_from_the_other_settings() {
     assert!(error.contains("conflicts with another"), "{error}");
 }
 
-fn http_mcp_server(name: &str, url: &str, enabled: bool) -> AgentMcpServer {
+pub(super) fn http_mcp_server(name: &str, url: &str, enabled: bool) -> AgentMcpServer {
     AgentMcpServer {
         name: name.into(),
         description: format!("{name} tools"),

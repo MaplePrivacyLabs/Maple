@@ -18,6 +18,7 @@
 //! `docs/permissions.md` covers the wording and thresholds, and
 //! `just permission-eval` measures them against live models.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -32,6 +33,7 @@ use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
 use super::external_agents::SubagentApprovalTarget;
+use super::mcp::TaskMcp;
 use super::provider::{MAPLE_PROVIDER, SYSTEM_ONE_MODEL_ID};
 use super::questions::QuestionBroker;
 use super::{
@@ -745,26 +747,43 @@ impl PermissionGate {
     }
 }
 
+/// What a Maple subagent's calls are judged with besides its task's gate.
+#[derive(Clone)]
+pub(super) struct SubagentCalls {
+    /// Where its approval cards go.
+    pub(super) target: SubagentApprovalTarget,
+    /// The task's MCP servers, which it shares. They run in the task's
+    /// folder, which may not be the one the subagent works in.
+    pub(super) mcp: Arc<TaskMcp>,
+}
+
 pub(super) fn permission_extension(
     gate: PermissionGate,
-    native: Option<SubagentApprovalTarget>,
+    subagent: Option<SubagentCalls>,
 ) -> Arc<dyn Extension> {
     extension("maple-permissions", move |api| {
         let gate = gate.clone();
-        let native = native.clone();
+        let subagent = subagent.clone();
         api.on(move |call: ToolCall, context: ExtensionContext| {
             let gate = gate.clone();
-            let native = native.clone();
+            let subagent = subagent.clone();
             async move {
                 let description = context
                     .all_tools()
                     .into_iter()
                     .find(|tool| tool.name == call.tool_name)
                     .map(|tool| tool.description);
-                let cwd = context
-                    .cwd()
+                // A relative path in an MCP call means what it means to the
+                // server, so the call is judged in the server's folder.
+                let mcp_dir = subagent
+                    .as_ref()
+                    .and_then(|subagent| subagent.mcp.call_dir(&call.tool_name))
+                    .map(Path::to_path_buf);
+                let cwd = mcp_dir
+                    .or_else(|| context.cwd())
                     .map(|cwd| cwd.display().to_string())
                     .unwrap_or_default();
+                let native = subagent.map(|subagent| subagent.target);
                 let cancel = context.signal().unwrap_or_default();
                 let result = gate
                     .check(
