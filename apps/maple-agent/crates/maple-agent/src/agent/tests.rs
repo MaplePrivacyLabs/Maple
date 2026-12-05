@@ -25,20 +25,26 @@ mod shell_tests;
 const USER: &str = "slice@example.com";
 
 /// Answers every permission check with the hazard it holds, sure of it, and
-/// counts the requests.
+/// counts and keeps the requests.
 #[derive(Default)]
 pub(crate) struct ScriptedClassifier {
     hazard: Mutex<Option<&'static str>>,
     requests: std::sync::atomic::AtomicUsize,
+    /// What each request judged: the call's tool, input and folder.
+    states: Mutex<Vec<serde_json::Value>>,
 }
 
 impl ScriptedClassifier {
-    fn set_hazard(&self, hazard: Option<&'static str>) {
+    pub(super) fn set_hazard(&self, hazard: Option<&'static str>) {
         *self.hazard.lock().unwrap() = hazard;
     }
 
     fn requests(&self) -> usize {
         self.requests.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(super) fn states(&self) -> Vec<serde_json::Value> {
+        self.states.lock().unwrap().clone()
     }
 }
 
@@ -52,6 +58,7 @@ impl pi_ai::ClassifyFn for ScriptedClassifier {
     ) -> pi_ai::ClassifierResult {
         self.requests
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.states.lock().unwrap().push(context.state.clone());
         let hazard = (*self.hazard.lock().unwrap()).unwrap_or("none");
         let mut result = pi_ai::ClassifierResult::empty(model);
         for (name, question) in context.questions {
@@ -1758,7 +1765,7 @@ async fn pasted_foreign_file_listing_does_not_poison_later_requests() {
 }
 
 /// The pending permission card of `task`, with what it says.
-async fn permission_card(
+pub(super) async fn permission_card(
     harness: &Harness,
     task: &str,
     seen: usize,
@@ -2528,7 +2535,7 @@ async fn mcp_servers_are_saved_apart_from_the_other_settings() {
     assert!(error.contains("conflicts with another"), "{error}");
 }
 
-fn http_mcp_server(name: &str, url: &str, enabled: bool) -> AgentMcpServer {
+pub(super) fn http_mcp_server(name: &str, url: &str, enabled: bool) -> AgentMcpServer {
     AgentMcpServer {
         name: name.into(),
         description: format!("{name} tools"),
@@ -3268,7 +3275,14 @@ async fn integrations_list_and_refuse_what_cannot_be_enabled() {
     let ids: Vec<&str> = cards.iter().map(|card| card.id.as_str()).collect();
     assert_eq!(
         ids,
-        ["cua-driver", "codex", "claude", "grok", "antigravity"]
+        [
+            "cua-driver",
+            "codex",
+            "claude",
+            "grok",
+            "antigravity",
+            "maple"
+        ]
     );
     // Built-in CUA reads as this device has it: not available without the
     // SDK, and needing setup until every permission is granted.

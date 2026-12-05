@@ -835,6 +835,8 @@ settings-integration-cua-name = Computerbedienung
 settings-integration-cua-description = Erlaube Maple, deinen Bildschirm zu sehen und Apps auf diesem Computer für dich zu bedienen: klicken, tippen und scrollen.
 settings-integration-codex-description = Erlaube einer Aufgabe, Arbeit an die auf diesem Computer installierte Codex-CLI mit deren eigenem Konto zu übergeben.
 settings-integration-claude-description = Erlaube einer Aufgabe, Arbeit an die auf diesem Computer installierte Claude-Code-CLI mit deren eigenem Konto zu übergeben.
+settings-integration-maple-description = Erlaube einer Aufgabe, Arbeit an ein anderes Maple-Modell mit eigenem Kontext zu übergeben. Du musst nichts installieren und dich nirgends anmelden.
+settings-integration-built-in = Integriert
 # $date is a formatted date.
 settings-billing-renews = Verlängert sich am { $date }
 # $date is a formatted date.
@@ -1588,6 +1590,7 @@ chat-usage-limit-title = Nutzung aufgebraucht
 chat-usage-limit-body = Unter „Abrechnung“ findest du Optionen, um weiterzuarbeiten.
 chat-question-label = Frage von Maple
 chat-permission-label = Diese Aktion erlauben?
+chat-subagent-permission-label = { $agent } diese Aktion erlauben?
 chat-permission-allow = Einmal erlauben
 chat-permission-deny = Ablehnen
 chat-permission-note-placeholder = Oder sag Maple, was es stattdessen tun soll…
@@ -1928,6 +1931,11 @@ chat-month-11 = Nov
 chat-month-12 = Dez
 # $action is unmodified provider text describing the request.
 chat-external-permission = wartet auf deine Aktion: { $action }
+chat-external-not-approved = Nicht genehmigt
+chat-external-declined = { $action } — Du hast diese Aktion abgelehnt.
+chat-external-declined-with-note = { $action } — Du hast diese Aktion abgelehnt: { $note }
+chat-external-no-approval-interface = { $action } — Kein verbundenes Fenster konnte um Erlaubnis fragen.
+chat-external-mode-change-refused = Maple hat den Agenten im Berechtigungsmodus der Aufgabe belassen.
 # $code is a process exit code. Keep the leading space.
 chat-command-exit = { " " }(Exitcode { $code })
 # $month is a translated month name; $day is a number; $time is the time as HH:MM.

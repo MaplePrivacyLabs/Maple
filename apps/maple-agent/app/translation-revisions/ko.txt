@@ -68,6 +68,11 @@ chat-empty-title d2c40e03ea3a1c8d
 chat-enable-composer-vim 2cd611f2434af345
 chat-expand-composer 85128c433683b0e8
 chat-external-agents b4cb3ba6059f9354
+chat-external-declined 299e4aa0a7bbe4d2
+chat-external-declined-with-note 0468fd215b80db72
+chat-external-mode-change-refused 46bbb64a8dcb81cc
+chat-external-no-approval-interface ecaa5716251e6e1c
+chat-external-not-approved aa871849e22fc84a
 chat-external-permission 6c069bb1af3c067a
 chat-feedback-bug 9fc66c07deca026b
 chat-feedback-busy 73fa80b59a8d7f46
@@ -380,6 +385,7 @@ chat-stop 1ef05f0684d0533b
 chat-stop-recording 9b266308b8bc857c
 chat-stop-run 7233bc9296bca9c5
 chat-store-updating 0c13492a648abdc6
+chat-subagent-permission-label 9c6fa9d25cbfddd6
 chat-subscribe-history-failed efcbfea0fd223b98
 chat-task 18e7eadd2d1ee4dd
 chat-task-cancelled 3b640b3cda8db4fe
@@ -1278,12 +1284,14 @@ settings-general-subtitle e4b68fdb2ab6a553
 settings-group-account b23e782b606d2b23
 settings-group-connections 90bead48136b7c36
 settings-group-workspace 21cecdca1fa874c6
+settings-integration-built-in 2badb8550535f38e
 settings-integration-claude-description bf2eaaa8b37f0a83
 settings-integration-codex-description de280620e34e9e60
 settings-integration-cua-description c62d0582efb4902a
 settings-integration-cua-name d722fc53e2befe3c
 settings-integration-install-claude cfa67599615e0568
 settings-integration-install-codex f2505116f461e834
+settings-integration-maple-description 6df220f8f6df34ba
 settings-integration-version d94dbeea131c72f3
 settings-keywords-about 14eb017c25602e9d
 settings-keywords-account 291c31da702e369d

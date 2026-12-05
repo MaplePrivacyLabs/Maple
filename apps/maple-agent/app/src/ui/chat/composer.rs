@@ -791,19 +791,7 @@ impl ChatScreen {
                             .text_xs()
                             .text_color(gpui::rgb(theme::text_muted()))
                             .line_clamp(2)
-                            .child(
-                                if server.kind
-                                    == maple_agent::agent::AgentSessionIntegrationKind::Mcp
-                                    && server.name == "cua-driver"
-                                {
-                                    tr("settings-integration-cua-description")
-                                } else {
-                                    crate::ui::settings::saved_description(
-                                        &server.display_name,
-                                        &server.description,
-                                    )
-                                },
-                            ),
+                            .child(composer_integration_description(server)),
                     )
                 })
                 .when(!available, |column| {
@@ -1878,6 +1866,25 @@ pub(super) struct SideThreadTurn {
 pub(super) struct SlashEntry {
     pub(super) name: String,
     pub(super) description: String,
+}
+
+/// What an Integrations menu row says under its name, in the person's
+/// language: a curated integration's translated card description, or a
+/// catalog app's translated summary.
+pub(super) fn composer_integration_description(
+    server: &maple_agent::agent::AgentSessionMcpServer,
+) -> SharedString {
+    use maple_agent::agent::AgentSessionIntegrationKind;
+    let is_external_agent = server.kind == AgentSessionIntegrationKind::ExternalAgent;
+    let is_computer_use =
+        server.kind == AgentSessionIntegrationKind::Mcp && server.name == "cua-driver";
+    if is_external_agent || is_computer_use {
+        return crate::ui::settings::presentation::integration_description(
+            &server.name,
+            &server.description,
+        );
+    }
+    crate::ui::settings::saved_description(&server.display_name, &server.description)
 }
 
 /// Built-in and skill commands matching a "/" token, capped for the popup.

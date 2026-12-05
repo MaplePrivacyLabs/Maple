@@ -1,0 +1,1485 @@
+//! Maple subagents: a Maple model session in the task's own process, with the
+//! same tools, transcript row, result and records as a delegated CLI agent.
+//!
+//! Each subagent has one owner task that holds its session and takes turns
+//! and Stops one at a time, so a second turn never overlaps the first and
+//! the conversation carries from one turn to the next. The session's events
+//! feed the activity that callers, the row and `agent_status` read without
+//! waiting on the owner. Its session is saved as a hidden child of its task.
+
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Instant;
+
+use pi_agent_core::{AgentEvent, AgentToolResult};
+use pi_ai::{AssistantMessageEvent, Content, Message, Model, ThinkingLevel};
+use pi_coding_agent::extensions::ToolCall;
+use pi_coding_agent::messages::SessionMessage;
+use pi_coding_agent::{
+    AgentSession, AgentSessionError, AgentSessionEvent, PromptOptions, PromptOutcome,
+};
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::sync::CancellationToken;
+
+use super::driver::TurnOutcome;
+use super::machine::{SHUT_DOWN, busy_message};
+use super::owner::{Admission, AgentInfo, Working, leave_turn_end};
+use super::records::{AGENT_RECORD_ENTRY, AgentRecord};
+use super::{
+    ACTIVITY_KEY, AGENT_START_TOOL, AgentSendParams, AgentStartParams, BACKGROUND_RESULT_MESSAGE,
+    CatalogEntry, ExternalAgentActivity, ExternalAgentCall, ExternalAgentRegistry, FileChangeEntry,
+    LIVE_ROW_INTERVAL, MAX_ACTIVITY_TODOS, MAX_RESULT_TEXT_CHARS, NOTICE_RESULT_KEY,
+    NOTICE_ROW_KEY, TURN_END_ENTRY, TodoEntry, activity_result, activity_row_item,
+    background_guidance, completion_guidance, external_run_id, first_line_label,
+    latest_activity_label, lock, render_activity, subagent_row_id, tail_bounded, too_many_agents,
+    unix_ms, unknown_agent,
+};
+use crate::agent::permissions::{Refusal, card_action};
+use crate::agent::runs::{next_timeline_revision, until_stopped};
+use crate::agent::runtime::{AgentRuntime, SubagentParent, SubagentSession, flush_session};
+use crate::agent::store::TaskStore;
+use crate::agent::tool_settings::ToolSwitch;
+use crate::agent::tools::{ActiveToolsLock, set_tools_active};
+use crate::agent::{
+    AgentLiveRowIdentity, AgentSubagent, AgentSubagentPermission, AgentTimelineItem,
+    ExternalAgentRef,
+};
+
+const START_CANCELLED: &str = "Maple subagent start cancelled.";
+
+/// What `agent_send` hears when it gives a Maple subagent `answers`: it asks
+/// its questions in its reply, so the next prompt answers them.
+const NO_OPEN_QUESTION: &str =
+    "This agent has no open question. Send instructions in prompt instead of answers.";
+
+impl ExternalAgentRegistry {
+    /// Start a Maple subagent and run its first turn. The task's cap is
+    /// checked before the child session is built, so a refused start costs
+    /// nothing, and again when the agent takes its place.
+    pub(super) async fn start_native(
+        &self,
+        call: ExternalAgentCall,
+        params: AgentStartParams,
+        entry: &'static CatalogEntry,
+        prompt: String,
+        cwd: PathBuf,
+        recorded: &HashSet<String>,
+    ) -> Result<AgentToolResult, String> {
+        let runtime = self.host.runtime.upgrade().ok_or("Agent runtime stopped")?;
+        if self
+            .sessions
+            .lock()
+            .await
+            .get(&call.session_id)
+            .map_or(recorded.len() >= super::MAX_AGENTS_PER_SESSION, |session| {
+                session.full(recorded)
+            })
+        {
+            return Err(too_many_agents());
+        }
+        let parent = runtime
+            .subagent_parent(&call.session_id)
+            .await
+            .ok_or("Parent task is closed")?;
+        let permissions = SubagentApprovalTarget::default();
+        let (child, pending) = tokio::select! {
+            biased;
+            () = call.cancel_token.cancelled() => return Err(START_CANCELLED.into()),
+            () = self.host.lifetime.cancelled() => return Err("Agent runtime stopped".into()),
+            result = prepare(&runtime, &call, &params, &cwd, &parent, permissions.clone()) => result?,
+        };
+        let agent = {
+            let _parent = runtime
+                .lock_subagent_parent(&call.session_id, &parent.load)
+                .await
+                .ok_or("Parent task is closed")?;
+            let mut sessions = self.sessions.lock().await;
+            if call.cancel_token.is_cancelled() || self.host.lifetime.is_cancelled() {
+                return Err(START_CANCELLED.into());
+            }
+            let session = sessions.entry(call.session_id.clone()).or_default();
+            if session.full(recorded) {
+                return Err(too_many_agents());
+            }
+            let agent_id = format!(
+                "{}-{}",
+                entry.id,
+                self.next_agent.fetch_add(1, Ordering::Relaxed)
+            );
+            let info = AgentInfo {
+                entry,
+                agent_id: agent_id.clone(),
+                provider: entry.id.clone(),
+                session_id: call.session_id.clone(),
+                task: first_line_label(&prompt),
+                cwd,
+                started: Instant::now(),
+                cancel: self.host.lifetime.child_token(),
+                host: self.host.clone(),
+            };
+            let activity = ExternalAgentActivity {
+                provider: info.provider.clone(),
+                agent_id: info.agent_id.clone(),
+                status: "idle".into(),
+                ..Default::default()
+            };
+            let child_id = pending.id().to_owned();
+            let shared = Shared::new(info, activity, child_id);
+            let agent = Arc::new(NativeAgent::spawn(
+                shared,
+                child,
+                Arc::clone(&self.admission),
+                Some(pending),
+                permissions,
+            ));
+            session.native.insert(agent_id, Arc::clone(&agent));
+            agent
+        };
+        let turn = NativeTurn {
+            prompt,
+            background: params.background,
+            options: TurnOptions::default(),
+        };
+        agent.run_turn(&call, turn).await
+    }
+
+    /// Give a Maple subagent its next turn in the same session.
+    pub(super) async fn send_native(
+        &self,
+        call: ExternalAgentCall,
+        params: AgentSendParams,
+        prompt: String,
+    ) -> Result<AgentToolResult, String> {
+        if !params.answers.is_empty() {
+            return Err(NO_OPEN_QUESTION.to_string());
+        }
+        let agent = self
+            .native_of(&call, &params.provider, &params.agent_id)
+            .await?;
+        // Refused before the catalog is asked, so instructions sent while it
+        // works never run once it is done; the owner checks again for sends
+        // that race each other.
+        if agent.is_working() {
+            return Err(busy_message(&agent.info().agent_id));
+        }
+        let runtime = self.host.runtime.upgrade().ok_or("Agent runtime stopped")?;
+        let model = params.model.as_deref();
+        let effort = params.effort.as_deref();
+        let options = tokio::select! {
+            options = TurnOptions::resolve(&runtime, model, effort) => options?,
+            () = call.cancel_token.cancelled() => return Err(START_CANCELLED.into()),
+            () = self.host.lifetime.cancelled() => return Err("Agent runtime stopped".into()),
+        };
+        let turn = NativeTurn {
+            prompt,
+            background: params.background,
+            options,
+        };
+        agent.run_turn(&call, turn).await
+    }
+
+    /// Reopen a child whose last owner ended with the task or runtime.
+    pub(super) async fn native_of(
+        &self,
+        call: &ExternalAgentCall,
+        provider: &str,
+        agent_id: &str,
+    ) -> Result<Arc<NativeAgent>, String> {
+        let agent_id = agent_id.trim();
+        let live = self
+            .sessions
+            .lock()
+            .await
+            .get(&call.session_id)
+            .and_then(|session| session.native.get(agent_id))
+            .cloned();
+        match live {
+            Some(agent) => Ok(agent),
+            None => self.restore_native(call, provider, agent_id).await,
+        }
+    }
+
+    async fn restore_native(
+        &self,
+        call: &ExternalAgentCall,
+        provider: &str,
+        agent_id: &str,
+    ) -> Result<Arc<NativeAgent>, String> {
+        let runtime = self.host.runtime.upgrade().ok_or("Agent runtime stopped")?;
+        let parent = runtime
+            .subagent_parent(&call.session_id)
+            .await
+            .ok_or("Parent task is closed")?;
+        let record = parent
+            .session
+            .with_session(super::records::latest)
+            .into_iter()
+            .find(|record| record.activity.agent_id == agent_id)
+            .ok_or_else(|| unknown_agent(agent_id))?;
+        if record.activity.provider != provider.trim() {
+            return Err("This agent belongs to a different provider.".into());
+        }
+        let entry = Self::require_provider(provider)?;
+        let mut activity = super::records::after_restart(record.activity);
+        let unavailable = || {
+            format!(
+                "Maple subagent {agent_id} has no available saved session. Start a new agent with {AGENT_START_TOOL} if the work is still needed."
+            )
+        };
+        let child_id = activity.thread_id.take().ok_or_else(unavailable)?;
+        let cwd = record
+            .cwd
+            .to_str()
+            .ok_or("Invalid Maple subagent working folder")?;
+        let cwd = Self::resolve_cwd(call, Some(cwd))?;
+        let permissions = SubagentApprovalTarget::default();
+        let child = tokio::select! {
+            result = runtime.subagent_session(call, &parent, &child_id, &cwd, None, permissions.clone()) => {
+                result.map_err(|error| format!("{} ({error})", unavailable()))?
+            },
+            () = call.cancel_token.cancelled() => return Err(START_CANCELLED.into()),
+            () = self.host.lifetime.cancelled() => return Err(SHUT_DOWN.into()),
+        };
+        let _parent = runtime
+            .lock_subagent_parent(&call.session_id, &parent.load)
+            .await
+            .ok_or("Parent task is closed")?;
+        let mut sessions = self.sessions.lock().await;
+        if call.cancel_token.is_cancelled() || self.host.lifetime.is_cancelled() {
+            return Err(START_CANCELLED.into());
+        }
+        let agents = &mut sessions.entry(call.session_id.clone()).or_default().native;
+        let agent = agents.entry(agent_id.to_owned()).or_insert_with(|| {
+            let info = AgentInfo {
+                entry,
+                agent_id: agent_id.to_owned(),
+                provider: entry.id.clone(),
+                session_id: call.session_id.clone(),
+                task: record.task,
+                cwd,
+                started: Instant::now(),
+                cancel: self.host.lifetime.child_token(),
+                host: self.host.clone(),
+            };
+            let shared = Shared::new(info, activity, child_id);
+            Arc::new(NativeAgent::spawn(
+                shared,
+                child,
+                Arc::clone(&self.admission),
+                None,
+                permissions,
+            ))
+        });
+        Ok(Arc::clone(agent))
+    }
+
+    /// Bring a switch of Settings → Tools to every Maple subagent's session,
+    /// from its next model request, as the loaded tasks get it. A tool the
+    /// subagent was never given stays off.
+    pub(crate) async fn set_subagent_tools(&self, switch: ToolSwitch, enabled: bool) {
+        let sessions = self.sessions.lock().await;
+        for agent in sessions
+            .values()
+            .flat_map(|session| session.native.values())
+        {
+            let _active_tools = agent.active_tools.hold();
+            set_tools_active(&agent.child, &switch.tool_names(agent.shell), enabled);
+        }
+    }
+}
+
+/// A child created for a start that has yet to write its first parent record.
+/// It can be dropped while the blocking create is returning or while the
+/// session is being prepared, so cleanup belongs to its temporary owner.
+struct PendingChild {
+    store: Arc<TaskStore>,
+    parent: String,
+    id: Option<String>,
+}
+
+impl PendingChild {
+    fn id(&self) -> &str {
+        self.id
+            .as_deref()
+            .expect("the pending child still owns its task")
+    }
+
+    fn keep(mut self) {
+        self.id.take();
+    }
+
+    fn cleanup(&mut self) -> Option<JoinHandle<()>> {
+        let id = self.id.take()?;
+        let store = Arc::clone(&self.store);
+        let parent = self.parent.clone();
+        Some(tokio::task::spawn_blocking(move || {
+            let result = store.ensure_current().and_then(|()| {
+                store
+                    .store()
+                    .discard_child_task(store.account(), &parent, &id)
+            });
+            if let Err(error) = result {
+                log::warn!("Failed to retire a Maple subagent that did not start: {error}");
+            }
+        }))
+    }
+}
+
+impl Drop for PendingChild {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+/// Build a new child on the parent's model and level unless the call names others.
+async fn prepare(
+    runtime: &AgentRuntime,
+    call: &ExternalAgentCall,
+    params: &AgentStartParams,
+    cwd: &Path,
+    parent: &SubagentParent,
+    permissions: SubagentApprovalTarget,
+) -> Result<(SubagentSession, PendingChild), String> {
+    let options =
+        TurnOptions::resolve(runtime, params.model.as_deref(), params.effort.as_deref()).await?;
+    let current = parent.session.model().ok_or("Parent task has no model")?;
+    let (model, level) = options.over(current, parent.session.thinking_level());
+    let store = Arc::clone(&runtime.store);
+    let parent_id = call.session_id.clone();
+    let model_id = model.id.clone();
+    let pending = tokio::task::spawn_blocking(move || {
+        store.ensure_current().map_err(|error| error.to_string())?;
+        let id = uuid::Uuid::new_v4().to_string();
+        store
+            .store()
+            .create_child_task(store.account(), &parent_id, &id, &model_id, pi_ai::now_ms())
+            .map_err(|error| format!("Failed to create Maple subagent task: {error}"))?;
+        Ok::<_, String>(PendingChild {
+            store,
+            parent: parent_id,
+            id: Some(id),
+        })
+    })
+    .await
+    .map_err(|error| format!("Maple subagent task worker did not complete: {error}"))??;
+    let child = runtime
+        .subagent_session(
+            call,
+            parent,
+            pending.id(),
+            cwd,
+            Some((model, level)),
+            permissions,
+        )
+        .await?;
+    Ok((child, pending))
+}
+
+/// A non-blank optional argument, as `cwd` takes one.
+fn given(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+fn parse_effort(effort: &str) -> Result<ThinkingLevel, String> {
+    ThinkingLevel::parse(effort).ok_or_else(|| {
+        let levels = ThinkingLevel::ALL.map(ThinkingLevel::as_str).join(", ");
+        format!("Unknown Maple thinking level '{effort}'. Use one of: {levels}.")
+    })
+}
+
+/// The model and thinking level a call asks for, checked before any turn
+/// starts.
+#[derive(Default)]
+struct TurnOptions {
+    /// A Maple catalog model, with the level its catalog entry recommends.
+    model: Option<(Model, ThinkingLevel)>,
+    effort: Option<ThinkingLevel>,
+}
+
+impl TurnOptions {
+    async fn resolve(
+        runtime: &AgentRuntime,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<Self, String> {
+        let effort = given(effort).map(parse_effort).transpose()?;
+        let model = match given(model) {
+            Some(id) => Some(runtime.subagent_model(id).await?),
+            None => None,
+        };
+        Ok(Self { model, effort })
+    }
+
+    /// What these options choose over `model` at `level`: a named model
+    /// starts at its recommended level, and `effort` overrides either,
+    /// clamped to what the chosen model supports.
+    fn over(self, model: Model, level: ThinkingLevel) -> (Model, ThinkingLevel) {
+        let (model, level) = self.model.unwrap_or((model, level));
+        let level = model.clamp_thinking_level(self.effort.unwrap_or(level));
+        (model, level)
+    }
+
+    /// Move the child to what these options choose, from this turn on.
+    async fn apply(self, child: &AgentSession) {
+        let Some(current) = child.model() else {
+            return;
+        };
+        let named = self.model.is_some();
+        let (model, level) = self.over(current, child.thinking_level());
+        if named {
+            child.set_model(model).await;
+        }
+        child.set_thinking_level(level).await;
+    }
+}
+
+/// One turn a caller gives the subagent.
+struct NativeTurn {
+    prompt: String,
+    background: bool,
+    options: TurnOptions,
+}
+
+/// What a caller asks of the subagent's owner.
+enum Command {
+    Turn {
+        turn: Box<NativeTurn>,
+        row_id: Option<String>,
+        /// The calling tool's cancellation: a turn a stopped caller asked
+        /// for never starts.
+        caller: CancellationToken,
+        reply: oneshot::Sender<Result<Started, String>>,
+    },
+    /// Stop the turn in progress, or only turn `turn`, and answer with the
+    /// activity it ended with, or the activity as it stands without one.
+    Stop {
+        turn: Option<u32>,
+        reply: oneshot::Sender<ExternalAgentActivity>,
+    },
+}
+
+/// A turn that started: its number, its activity as it started, and for a
+/// blocking caller, the activity it ends with. Each caller hears its own
+/// turn's activity, never a later turn's.
+struct Started {
+    number: u32,
+    activity: ExternalAgentActivity,
+    ended: Option<oneshot::Receiver<ExternalAgentActivity>>,
+}
+
+/// A handle on a Maple subagent and its owner task.
+pub(super) struct NativeAgent {
+    shared: Arc<Shared>,
+    inbox: mpsc::UnboundedSender<Command>,
+    owner: Mutex<Option<JoinHandle<()>>>,
+    /// The session, for Settings → Tools to reach between turns.
+    child: AgentSession,
+    /// Its shell tool's name.
+    shell: &'static str,
+    active_tools: ActiveToolsLock,
+}
+
+impl NativeAgent {
+    fn spawn(
+        shared: Shared,
+        child: SubagentSession,
+        admission: Arc<Admission>,
+        pending: Option<PendingChild>,
+        permissions: SubagentApprovalTarget,
+    ) -> Self {
+        let shared = Arc::new(shared);
+        // Each child session gets a fresh target, bound only when its owner starts.
+        permissions
+            .0
+            .set(Arc::downgrade(&shared))
+            .expect("a child has one owner");
+        let (inbox, commands) = mpsc::unbounded_channel();
+        let SubagentSession {
+            session: child,
+            shell,
+            active_tools,
+        } = child;
+        let owner = Owner {
+            shared: Arc::clone(&shared),
+            child: child.clone(),
+            shell,
+            active_tools: active_tools.clone(),
+            inbox: commands,
+            admission,
+            pending,
+            turn: None,
+            reports: JoinSet::new(),
+        };
+        Self {
+            shared,
+            inbox,
+            owner: Mutex::new(Some(tokio::spawn(owner.run()))),
+            child,
+            shell,
+            active_tools,
+        }
+    }
+
+    pub(super) fn info(&self) -> &AgentInfo {
+        &self.shared.info
+    }
+
+    /// The tools its session declares now.
+    #[cfg(test)]
+    pub(super) fn active_tools(&self) -> Vec<String> {
+        self.child.active_tools()
+    }
+
+    /// Its session, and the lock taken around changes to its tools.
+    #[cfg(test)]
+    pub(super) fn session_tools(&self) -> (AgentSession, ActiveToolsLock) {
+        (self.child.clone(), self.active_tools.clone())
+    }
+
+    pub(super) fn activity(&self) -> ExternalAgentActivity {
+        self.shared.activity()
+    }
+
+    fn is_working(&self) -> bool {
+        lock(&self.shared.view).running.is_some()
+    }
+
+    /// The subagent's line above the composer, while a turn runs.
+    pub(super) fn subagent_row(&self) -> Option<AgentSubagent> {
+        let view = lock(&self.shared.view);
+        let background = view.running?;
+        Some(AgentSubagent {
+            id: subagent_row_id(&self.info().agent_id),
+            task: self.info().task.clone(),
+            background,
+            elapsed_ms: self.shared.elapsed_ms(),
+            activity: latest_activity_label(&view.activity),
+            external: Some(ExternalAgentRef {
+                provider: self.info().provider.clone(),
+                agent_id: self.info().agent_id.clone(),
+            }),
+        })
+    }
+
+    /// The row of the turn in progress, as it stands.
+    pub(super) fn live_row(&self) -> Option<AgentTimelineItem> {
+        let mut item = {
+            let view = lock(&self.shared.view);
+            view.running?;
+            self.shared.row(&view, None)
+        };
+        self.info().decorate_live_item(&mut item);
+        Some(item)
+    }
+
+    pub(super) fn last_row_revision(&self) -> u64 {
+        lock(&self.shared.view).revision
+    }
+
+    /// Run one turn in the subagent's session: wait for its end, or, in the
+    /// background, return at once and let the model hear of it when it
+    /// ends.
+    async fn run_turn(
+        &self,
+        call: &ExternalAgentCall,
+        turn: NativeTurn,
+    ) -> Result<AgentToolResult, String> {
+        if let Some(runtime) = self.info().host.runtime.upgrade() {
+            runtime.host.cancel_integrity_check();
+        }
+        let (reply, started) = oneshot::channel();
+        self.inbox
+            .send(Command::Turn {
+                turn: Box::new(turn),
+                row_id: call.row_id.clone(),
+                caller: call.cancel_token.clone(),
+                reply,
+            })
+            .map_err(|_| SHUT_DOWN.to_string())?;
+        let started = started
+            .await
+            .unwrap_or_else(|_| Err(SHUT_DOWN.to_string()))?;
+        // A background turn has nobody waiting on its end.
+        let Some(mut ended) = started.ended else {
+            return Ok(AgentToolResult::text(render_activity(
+                &started.activity,
+                &background_guidance(),
+            )));
+        };
+        // A cancelled call stops its turn. It still waits on `ended`, so the
+        // turn's end comes back here rather than to the model as a notice.
+        let activity = tokio::select! {
+            biased;
+            () = call.cancel_token.cancelled() => {
+                self.stop(Some(started.number)).await;
+                ended.await
+            }
+            activity = &mut ended => activity,
+        };
+        let activity = activity.unwrap_or_else(|_| self.activity());
+        Ok(activity_result(&activity, &completion_guidance(&activity)))
+    }
+
+    /// Stop the turn in progress, or only turn `turn`, and wait until it
+    /// ended. The session stays for the next turn. Returns the activity the
+    /// turn ended with, or the activity as it stands without one.
+    pub(super) async fn stop(&self, turn: Option<u32>) -> ExternalAgentActivity {
+        let (reply, stopped) = oneshot::channel();
+        if self.inbox.send(Command::Stop { turn, reply }).is_err() {
+            return self.activity();
+        }
+        stopped.await.unwrap_or_else(|_| self.activity())
+    }
+
+    pub(super) async fn flush(&self) -> Result<(), String> {
+        flush_session(&self.child).await
+    }
+
+    /// The owner task, for a caller that bounds how long it waits for it.
+    pub(super) fn take_owner(&self) -> Option<JoinHandle<()>> {
+        lock(&self.owner).take()
+    }
+}
+
+/// The permission hook is installed before the child has an owner. Once the
+/// owner is attached, the hook reads the current turn's row from it.
+#[derive(Clone, Default)]
+pub(in crate::agent) struct SubagentApprovalTarget(Arc<OnceLock<Weak<Shared>>>);
+
+impl SubagentApprovalTarget {
+    pub(in crate::agent) fn target(&self) -> Option<AgentSubagentPermission> {
+        let shared = self.0.get()?.upgrade()?;
+        let (row, row_id) = {
+            let view = lock(&shared.view);
+            view.running?;
+            (
+                shared.live_identity(view.activity.turns),
+                view.row_id.clone(),
+            )
+        };
+        Some(AgentSubagentPermission {
+            row,
+            persisted: shared.info.persisted_row(&row_id),
+            name: format!("{} ({})", shared.info.entry.name, shared.info.agent_id),
+        })
+    }
+
+    pub(in crate::agent) fn record_refusal(&self, call: &ToolCall, refusal: &Refusal) {
+        let Some(shared) = self.0.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let action = card_action(&call.tool_name, &call.input);
+        let Some(refusal) = refusal.for_activity(action) else {
+            return;
+        };
+        {
+            let mut view = lock(&shared.view);
+            view.activity.record_refusal(refusal);
+            // Pi announced the call before checking permission. A blocked
+            // command belongs only in the list of actions that did not run.
+            view.activity
+                .commands
+                .retain(|command| command.id != call.tool_call_id);
+        }
+        shared.publish(None, false);
+    }
+}
+
+/// What the owner, the session's events and callers share: who the subagent
+/// is, and what it is doing.
+struct Shared {
+    info: Arc<AgentInfo>,
+    child_id: String,
+    view: Mutex<NativeView>,
+}
+
+struct NativeView {
+    activity: ExternalAgentActivity,
+    /// The row of the latest turn: the tool call that started it.
+    row_id: String,
+    /// Whether a turn runs, and whether in the background.
+    running: Option<bool>,
+    revision: u64,
+    last_update: Option<Instant>,
+    streaming_text: bool,
+    reply_error: Option<String>,
+    tool_args: HashMap<String, Value>,
+}
+
+impl Shared {
+    fn new(info: AgentInfo, activity: ExternalAgentActivity, child_id: String) -> Self {
+        Self {
+            info: Arc::new(info),
+            child_id,
+            view: Mutex::new(NativeView {
+                activity,
+                row_id: String::new(),
+                running: None,
+                revision: 0,
+                last_update: None,
+                streaming_text: false,
+                reply_error: None,
+                tool_args: HashMap::new(),
+            }),
+        }
+    }
+
+    fn activity(&self) -> ExternalAgentActivity {
+        lock(&self.view).activity.clone()
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        self.info
+            .started
+            .elapsed()
+            .as_millis()
+            .try_into()
+            .unwrap_or(u64::MAX)
+    }
+
+    /// The activity a new turn starts with, before anything of it shows.
+    fn next_activity(&self) -> ExternalAgentActivity {
+        let mut activity = self.activity();
+        activity.begin_turn();
+        activity.elapsed_ms = self.elapsed_ms();
+        activity
+    }
+
+    /// Start a new turn on `row_id` with `activity`, from
+    /// [`Self::next_activity`]. Returns its number.
+    fn begin(
+        &self,
+        row_id: Option<String>,
+        background: bool,
+        activity: ExternalAgentActivity,
+    ) -> u32 {
+        let mut view = lock(&self.view);
+        view.activity = activity;
+        let number = view.activity.turns;
+        view.row_id =
+            row_id.unwrap_or_else(|| format!("external-{}-turn-{number}", self.info.agent_id));
+        view.running = Some(background);
+        view.streaming_text = false;
+        view.reply_error = None;
+        view.tool_args.clear();
+        number
+    }
+
+    /// End the activity of the turn in progress: how it ended, the
+    /// activity, and the row it belongs to.
+    fn finish(&self, ended: Ended) -> (TurnOutcome, ExternalAgentActivity, String) {
+        let mut view = lock(&self.view);
+        view.running = None;
+        let reply_error = view.reply_error.take();
+        let (outcome, error) = match ended {
+            Ended::Stopped => (TurnOutcome::Cancelled, None),
+            Ended::SaveFailed(error) => (TurnOutcome::Failed, Some(error)),
+            Ended::Ran(result) => {
+                let error = result.err().map(|error| error.to_string()).or(reply_error);
+                let outcome = if error.is_some() {
+                    TurnOutcome::Failed
+                } else {
+                    TurnOutcome::Completed
+                };
+                (outcome, error)
+            }
+        };
+        let activity = &mut view.activity;
+        activity.status = outcome.status().into();
+        activity.error = error.map(|error| tail_bounded(&error, MAX_RESULT_TEXT_CHARS));
+        for command in &mut activity.commands {
+            if command.status == "running" {
+                command.status = "failed".into();
+            }
+        }
+        activity.elapsed_ms = self.elapsed_ms();
+        (outcome, activity.clone(), view.row_id.clone())
+    }
+
+    fn on_event(&self, event: &AgentSessionEvent) {
+        let AgentSessionEvent::Agent(event) = event else {
+            return;
+        };
+        let change = lock(&self.view).apply(event);
+        match change {
+            RowChange::Unchanged => {}
+            RowChange::Changed => self.publish(None, false),
+            RowChange::Streamed => self.publish(None, true),
+        }
+    }
+
+    fn live_identity(&self, turn: u32) -> AgentLiveRowIdentity {
+        AgentLiveRowIdentity {
+            run_id: external_run_id(&self.info.agent_id),
+            occurrence: u64::from(turn),
+        }
+    }
+
+    fn row(&self, view: &NativeView, result_text: Option<&str>) -> AgentTimelineItem {
+        let mut item = activity_row_item(&view.row_id, &view.activity, unix_ms());
+        item.revision = view.revision;
+        item.live = Some(self.live_identity(view.activity.turns));
+        if let Some(text) = result_text {
+            item.output = Some(json!({
+                "text": text,
+                "structuredContent": { ACTIVITY_KEY: view.activity },
+                "content": [],
+            }));
+        }
+        item
+    }
+
+    /// Repaint the turn's row. Streamed text is throttled; other changes
+    /// are not.
+    fn publish(&self, result_text: Option<&str>, streamed: bool) {
+        let (item, label) = {
+            let mut view = lock(&self.view);
+            let now = Instant::now();
+            if streamed
+                && view
+                    .last_update
+                    .is_some_and(|last| now - last < LIVE_ROW_INTERVAL)
+            {
+                return;
+            }
+            view.last_update = Some(now);
+            view.revision = next_timeline_revision();
+            view.activity.elapsed_ms = self.elapsed_ms();
+            (
+                self.row(&view, result_text),
+                latest_activity_label(&view.activity),
+            )
+        };
+        self.info.emit_item(item);
+        if !streamed && let Some(label) = label {
+            self.info.emit_subagent_activity(label);
+        }
+    }
+}
+
+/// How a turn's prompt ended.
+pub(super) enum Ended {
+    SaveFailed(String),
+    Ran(Result<PromptOutcome, AgentSessionError>),
+    /// Stop, or the end of the subagent, aborted it or kept it from starting.
+    Stopped,
+}
+
+/// Run a turn's prompt to its end, aborting it from when `stop` fires until
+/// it settles, as the task's own runs are stopped: an abort that lands while
+/// Pi still prepares the run would otherwise be forgotten when it starts. A
+/// blocking turn's `caller` stopping fires `stop` too. A turn stopped before
+/// its prompt began never starts it.
+pub(super) async fn run_prompt(
+    child: AgentSession,
+    prompt: String,
+    stop: CancellationToken,
+    caller: Option<CancellationToken>,
+) -> Ended {
+    // A background turn has no caller to stop it: one that never fires.
+    let caller = caller.unwrap_or_default();
+    if caller.is_cancelled() {
+        stop.cancel();
+    }
+    if stop.is_cancelled() {
+        return Ended::Stopped;
+    }
+    let options = PromptOptions {
+        expand: false,
+        ..Default::default()
+    };
+    let prompting = until_stopped(&child, &stop, child.prompt(&prompt, options));
+    tokio::pin!(prompting);
+    tokio::select! {
+        biased;
+        result = &mut prompting => Ended::Ran(result),
+        () = caller.cancelled() => {
+            stop.cancel();
+            Ended::Ran(prompting.await)
+        }
+    }
+}
+
+type Prompting = Pin<Box<dyn Future<Output = Ended> + Send>>;
+
+/// The task that owns one subagent's session and runs its turns.
+struct Owner {
+    shared: Arc<Shared>,
+    child: AgentSession,
+    shell: &'static str,
+    active_tools: ActiveToolsLock,
+    inbox: mpsc::UnboundedReceiver<Command>,
+    admission: Arc<Admission>,
+    pending: Option<PendingChild>,
+    turn: Option<Turn>,
+    /// Reports of turns nobody waited on, on their way to the model. Each
+    /// keeps its turn counted as working until it is delivered, and goes
+    /// with the subagent.
+    reports: JoinSet<()>,
+}
+
+/// The turn in progress.
+struct Turn {
+    number: u32,
+    prompting: Prompting,
+    /// Stops the prompt; the subagent's end fires it too.
+    stop: CancellationToken,
+    /// The blocking caller, told when the turn ends. With none, or once it
+    /// went away, the model hears of the end through a notice instead.
+    caller: Option<oneshot::Sender<ExternalAgentActivity>>,
+    /// Who waits for Stop to end the turn.
+    stops: Vec<oneshot::Sender<ExternalAgentActivity>>,
+    /// Counts the subagent as working for maintenance until the turn's end
+    /// is recorded and, when nobody waited on it, delivered.
+    working: Working,
+}
+
+impl Owner {
+    async fn run(mut self) {
+        let shared = Arc::clone(&self.shared);
+        let listener = self.child.subscribe(move |event| shared.on_event(event));
+        let cancel = self.shared.info.cancel.clone();
+        loop {
+            // Commands before the prompt: a Stop that came while the turn was
+            // being set up fires its token before the prompt is first
+            // polled, so the prompt never starts.
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                command = self.inbox.recv() => match command {
+                    Some(command) => self.command(command).await,
+                    None => break,
+                },
+                ended = prompting(&mut self.turn) => self.end_turn(ended).await,
+                Some(_) = self.reports.join_next(), if !self.reports.is_empty() => {}
+            }
+        }
+        // The subagent ends with its task or the runtime. Its end stops the
+        // turn in progress, which only a blocking caller hears of, and the
+        // reports on their way, which write nothing more.
+        if let Some(turn) = self.turn.as_mut() {
+            let _ = turn.prompting.as_mut().await;
+            self.end_turn(Ended::Stopped).await;
+        }
+        while self.reports.join_next().await.is_some() {}
+        self.child.unsubscribe(listener);
+        self.child.shutdown().await;
+        self.discard_pending_child().await;
+    }
+
+    async fn discard_pending_child(&mut self) {
+        let Some(mut pending) = self.pending.take() else {
+            return;
+        };
+        if let Some(cleanup) = pending.cleanup() {
+            let _ = cleanup.await;
+        }
+        let info = &self.shared.info;
+        if let Some(runtime) = info.host.runtime.upgrade()
+            && let Some(session) = runtime
+                .external_agents
+                .sessions
+                .lock()
+                .await
+                .get_mut(&info.session_id)
+        {
+            session.native.remove(&info.agent_id);
+        }
+    }
+
+    async fn command(&mut self, command: Command) {
+        match command {
+            Command::Turn {
+                turn,
+                row_id,
+                caller,
+                reply,
+            } => {
+                let started = self.begin_turn(*turn, row_id, &caller).await;
+                if started.is_err() && self.pending.is_some() {
+                    // The owner retires an unaccepted child even when the
+                    // tool future that started it has already gone away.
+                    self.shared.info.cancel.cancel();
+                    self.discard_pending_child().await;
+                }
+                let _ = reply.send(started);
+            }
+            Command::Stop { turn, reply } => match self.turn.as_mut() {
+                Some(current) if turn.is_none_or(|number| number == current.number) => {
+                    current.stop.cancel();
+                    current.stops.push(reply);
+                }
+                _ => {
+                    let _ = reply.send(self.shared.activity());
+                }
+            },
+        }
+    }
+
+    async fn begin_turn(
+        &mut self,
+        turn: NativeTurn,
+        row_id: Option<String>,
+        caller: &CancellationToken,
+    ) -> Result<Started, String> {
+        let info = Arc::clone(&self.shared.info);
+        // As a CLI agent does: one turn at a time, and a send during one is
+        // refused rather than queued.
+        if self.turn.is_some() {
+            return Err(busy_message(&info.agent_id));
+        }
+        if caller.is_cancelled() {
+            return Err(START_CANCELLED.to_string());
+        }
+        // Settings → Tools as it is now, in case it changed while the
+        // session was being built.
+        if let Some(runtime) = info.host.runtime.upgrade() {
+            runtime
+                .apply_tool_switches(&self.child, self.shell, &self.active_tools)
+                .await;
+        }
+        turn.options.apply(&self.child).await;
+        let working = self.admission.enter(&info.session_id);
+        // Recorded before the turn shows or its caller hears it started, so a
+        // restart from here on finds it working. Setting the turn up can wait
+        // on the task's lock: a turn whose caller stopped meanwhile, or whose
+        // subagent ended, is neither recorded nor started, and nothing of it
+        // shows.
+        let activity = self.shared.next_activity();
+        if !record_start(&self.shared, &activity, caller).await {
+            return Err(START_CANCELLED.into());
+        }
+        if let Some(pending) = self.pending.take() {
+            pending.keep();
+        }
+        let number = self.shared.begin(row_id, turn.background, activity.clone());
+        log::info!("Maple subagent {} turn starts", info.agent_id);
+        info.emit_subagent_started(turn.background);
+        self.shared.publish(None, false);
+        let stop = info.cancel.child_token();
+        if caller.is_cancelled() {
+            stop.cancel();
+        }
+        // A blocking turn stops with its caller; a background turn, once
+        // accepted, works on without it.
+        let blocking_caller = (!turn.background).then(|| caller.clone());
+        let prompting = Box::pin(run_prompt(
+            self.child.clone(),
+            turn.prompt,
+            stop.clone(),
+            blocking_caller,
+        ));
+        let (caller, ended) = if turn.background {
+            (None, None)
+        } else {
+            let (caller, ended) = oneshot::channel();
+            (Some(caller), Some(ended))
+        };
+        self.turn = Some(Turn {
+            number,
+            prompting,
+            stop,
+            caller,
+            stops: Vec::new(),
+            working,
+        });
+        Ok(Started {
+            number,
+            activity,
+            ended,
+        })
+    }
+
+    /// End the turn: its record, its last row, and the word to whoever
+    /// stopped it and to its caller or, with none left waiting, to the
+    /// model, as a CLI agent's turn does. A subagent ending with its task or
+    /// the runtime writes and reports nothing more: its last record reads as
+    /// cut short.
+    async fn end_turn(&mut self, ended: Ended) {
+        let Some(turn) = self.turn.take() else {
+            return;
+        };
+        let Turn {
+            stop,
+            caller,
+            stops,
+            working,
+            ..
+        } = turn;
+        let info = Arc::clone(&self.shared.info);
+        // Stop, or the subagent's end, fired the token: however the prompt
+        // returned, the turn was stopped.
+        let ended = if stop.is_cancelled() {
+            Ended::Stopped
+        } else {
+            ended
+        };
+        let ended = match flush_session(&self.child).await {
+            Ok(()) => ended,
+            Err(error) => Ended::SaveFailed(error),
+        };
+        let (outcome, activity, row_id) = self.shared.finish(ended);
+        log::info!(
+            "Maple subagent {} turn ended: {}",
+            info.agent_id,
+            outcome.status()
+        );
+        let result_text = render_activity(&activity, &completion_guidance(&activity));
+        let caller = caller.filter(|caller| !caller.is_closed());
+        let waited_on = caller.is_some();
+        let writes = async {
+            record(&self.shared, &activity).await;
+            if waited_on {
+                keep_row(&info, &activity, &row_id, &result_text).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = info.cancel.cancelled() => {}
+            () = writes => {}
+        }
+        self.shared.publish(Some(&result_text), false);
+        info.emit_subagent_finished();
+        for stop in stops {
+            let _ = stop.send(activity.clone());
+        }
+        let heard = caller.is_some_and(|caller| caller.send(activity.clone()).is_ok());
+        if heard || info.cancel.is_cancelled() {
+            return;
+        }
+        self.reports.spawn(async move {
+            let _working = working;
+            tokio::select! {
+                biased;
+                () = info.cancel.cancelled() => {}
+                () = report(&info, activity, row_id, outcome) => {}
+            }
+        });
+    }
+}
+
+/// The turn in progress's prompt, or never without one.
+async fn prompting(turn: &mut Option<Turn>) -> Ended {
+    match turn {
+        Some(turn) => turn.prompting.as_mut().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Write into the subagent's task while the subagent lives and the task is
+/// loaded, under the lock an unload takes to mark the task: a write lands
+/// before the task starts closing or not at all, and a subagent never opens
+/// its task again.
+async fn write_parent<T>(info: &AgentInfo, write: impl FnOnce(&AgentSession) -> T) -> Option<T> {
+    let runtime = info.host.runtime.upgrade()?;
+    runtime
+        .write_loaded_session(&info.session_id, |parent| {
+            (!info.cancel.is_cancelled()).then(|| write(parent))
+        })
+        .await
+}
+
+/// Leave the subagent's record in its task, as a CLI agent's: a restart
+/// reads it.
+async fn record(shared: &Shared, activity: &ExternalAgentActivity) {
+    let Some(data) = record_entry(shared, activity) else {
+        return;
+    };
+    write_parent(&shared.info, |parent| {
+        parent
+            .extension_context()
+            .append_entry(AGENT_RECORD_ENTRY, Some(data));
+    })
+    .await;
+}
+
+/// Admit the turn only if its record could be added to the loaded parent.
+async fn record_start(
+    shared: &Shared,
+    activity: &ExternalAgentActivity,
+    caller: &CancellationToken,
+) -> bool {
+    let Some(data) = record_entry(shared, activity) else {
+        return false;
+    };
+    write_parent(&shared.info, |parent| {
+        if caller.is_cancelled() {
+            return false;
+        }
+        parent
+            .extension_context()
+            .append_entry(AGENT_RECORD_ENTRY, Some(data));
+        true
+    })
+    .await
+    .unwrap_or(false)
+}
+
+fn record_entry(shared: &Shared, activity: &ExternalAgentActivity) -> Option<Value> {
+    // The thread field in a saved record identifies the child. Visible
+    // activity carries only the agent ID the caller uses.
+    let mut activity = activity.clone();
+    activity.thread_id = Some(shared.child_id.clone());
+    let record = AgentRecord {
+        task: shared.info.task.clone(),
+        cwd: shared.info.cwd.clone(),
+        activity,
+    };
+    serde_json::to_value(&record).ok()
+}
+
+/// Keep a blocking turn's last row in the task's session: the task may have
+/// been stopped while the caller waited, and its tool result then never
+/// comes.
+async fn keep_row(
+    info: &AgentInfo,
+    activity: &ExternalAgentActivity,
+    row_id: &str,
+    result_text: &str,
+) {
+    let data = json!({
+        ACTIVITY_KEY: activity,
+        NOTICE_ROW_KEY: row_id,
+        NOTICE_RESULT_KEY: result_text,
+    });
+    write_parent(info, |parent| {
+        parent
+            .extension_context()
+            .append_entry(TURN_END_ENTRY, Some(data));
+    })
+    .await;
+}
+
+/// Tell the model that a turn nobody waited on ended, with the result entry,
+/// notice and hidden message a CLI agent's report leaves.
+pub(super) async fn report(
+    info: &AgentInfo,
+    activity: ExternalAgentActivity,
+    row_id: String,
+    outcome: TurnOutcome,
+) {
+    let Some(runtime) = info.host.runtime.upgrade() else {
+        return;
+    };
+    let left = write_parent(info, |parent| {
+        leave_turn_end(info, &parent.extension_context(), activity, row_id, outcome)
+    })
+    .await;
+    let Some(for_model) = left else {
+        return;
+    };
+    let delivered = runtime
+        .deliver_hidden(
+            &info.session_id,
+            BACKGROUND_RESULT_MESSAGE,
+            for_model.clone(),
+        )
+        .await;
+    let Err(error) = delivered else {
+        return;
+    };
+    log::warn!(
+        "Maple subagent {} could not reach its task: {error}",
+        info.agent_id
+    );
+    // A task that cannot take a run now reads the result with its next
+    // prompt, unless it is closing.
+    write_parent(info, |parent| {
+        info.leave_for_next_prompt(
+            &parent.extension_context(),
+            BACKGROUND_RESULT_MESSAGE,
+            for_model,
+        );
+    })
+    .await;
+}
+
+/// How an event of the subagent's session changes its row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowChange {
+    Unchanged,
+    /// Repaint the row now.
+    Changed,
+    /// Streamed text: repaint at most every [`LIVE_ROW_INTERVAL`].
+    Streamed,
+}
+
+impl NativeView {
+    fn apply(&mut self, event: &AgentEvent<SessionMessage>) -> RowChange {
+        if self.running.is_none() {
+            return RowChange::Unchanged;
+        }
+        match event {
+            AgentEvent::MessageStart {
+                message: SessionMessage::Llm(Message::Assistant(_)),
+            } => {
+                self.streaming_text = false;
+                RowChange::Unchanged
+            }
+            AgentEvent::MessageUpdate {
+                event: AssistantMessageEvent::TextDelta { delta, .. },
+            } => {
+                let first_delta = !self.streaming_text;
+                if first_delta {
+                    self.activity.text.clear();
+                    self.streaming_text = true;
+                }
+                self.activity.text.push_str(delta);
+                self.activity.text = tail_bounded(&self.activity.text, MAX_RESULT_TEXT_CHARS);
+                if first_delta {
+                    RowChange::Changed
+                } else {
+                    RowChange::Streamed
+                }
+            }
+            AgentEvent::MessageEnd {
+                message: SessionMessage::Llm(Message::Assistant(reply)),
+            } => {
+                self.reply_error = reply.is_failure().then(|| {
+                    reply
+                        .error_message
+                        .clone()
+                        .unwrap_or_else(|| "No reply from the Maple model".into())
+                });
+                let text = reply.text();
+                // A reply that only calls tools keeps what the subagent last
+                // said on the row.
+                if text.is_empty() {
+                    return RowChange::Unchanged;
+                }
+                self.activity.text = tail_bounded(&text, MAX_RESULT_TEXT_CHARS);
+                RowChange::Changed
+            }
+            AgentEvent::ToolExecutionStart {
+                tool_call_id,
+                tool_name,
+                args,
+            } => self.tool_started(tool_call_id, tool_name, args),
+            AgentEvent::ToolExecutionEnd {
+                tool_call_id,
+                tool_name,
+                result,
+                is_error,
+            } => self.tool_finished(tool_call_id, tool_name, result, *is_error),
+            _ => RowChange::Unchanged,
+        }
+    }
+
+    fn tool_started(&mut self, id: &str, name: &str, args: &Value) -> RowChange {
+        match name {
+            "bash" | "powershell" => {
+                let Some(command) = args["command"].as_str() else {
+                    return RowChange::Unchanged;
+                };
+                self.activity
+                    .record_command_started(id.into(), command.into());
+                RowChange::Changed
+            }
+            "edit" | "write" | "todo_write" => {
+                self.tool_args.insert(id.into(), args.clone());
+                RowChange::Unchanged
+            }
+            _ => RowChange::Unchanged,
+        }
+    }
+
+    fn tool_finished(
+        &mut self,
+        id: &str,
+        name: &str,
+        result: &AgentToolResult,
+        is_error: bool,
+    ) -> RowChange {
+        if matches!(name, "bash" | "powershell") {
+            let Some(command) = self
+                .activity
+                .commands
+                .iter_mut()
+                .find(|command| command.id == id)
+            else {
+                return RowChange::Unchanged;
+            };
+            command.status = if is_error { "failed" } else { "completed" }.into();
+            command.exit_code = if is_error {
+                shell_error_code(result)
+            } else {
+                Some(0)
+            };
+            return RowChange::Changed;
+        }
+        let Some(args) = self.tool_args.remove(id).filter(|_| !is_error) else {
+            return RowChange::Unchanged;
+        };
+        match name {
+            "edit" | "write" => {
+                let Some(path) = args["path"].as_str() else {
+                    return RowChange::Unchanged;
+                };
+                self.activity.record_file_changes(vec![FileChangeEntry {
+                    path: tail_bounded(path, MAX_RESULT_TEXT_CHARS),
+                    kind: "update".into(),
+                }]);
+            }
+            "todo_write" => {
+                let Some(todos) = args["todos"].as_array() else {
+                    return RowChange::Unchanged;
+                };
+                self.activity.record_todos(
+                    todos
+                        .iter()
+                        .filter_map(|todo| {
+                            Some(TodoEntry {
+                                text: tail_bounded(
+                                    todo["content"].as_str()?,
+                                    MAX_RESULT_TEXT_CHARS,
+                                ),
+                                completed: todo["status"] == "completed",
+                            })
+                        })
+                        .take(MAX_ACTIVITY_TODOS)
+                        .collect(),
+                );
+            }
+            _ => return RowChange::Unchanged,
+        }
+        RowChange::Changed
+    }
+}
+
+/// Pi reports a nonzero shell exit as the final line of the tool result.
+/// Other errors (including permission refusals) can have no exit code.
+fn shell_error_code(result: &AgentToolResult) -> Option<i64> {
+    let [Content::Text(output)] = result.content.as_slice() else {
+        return None;
+    };
+    output
+        .text
+        .lines()
+        .last()?
+        .strip_prefix("Command exited with code ")?
+        .parse()
+        .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blank_options_are_omitted_and_unknown_effort_lists_the_levels() {
+        assert_eq!(given(Some("  ")), None);
+        assert_eq!(given(Some(" high ")), Some("high"));
+        assert_eq!(given(None), None);
+        assert_eq!(parse_effort("high"), Ok(ThinkingLevel::High));
+        assert_eq!(
+            parse_effort("max_effort").unwrap_err(),
+            "Unknown Maple thinking level 'max_effort'. Use one of: off, minimal, low, medium, high, xhigh, max."
+        );
+    }
+}

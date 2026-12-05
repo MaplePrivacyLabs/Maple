@@ -65,11 +65,11 @@ pub(super) struct AgentInfo {
     /// The first line of its first prompt.
     pub(super) task: String,
     pub(super) cwd: PathBuf,
-    started: Instant,
+    pub(super) started: Instant,
     /// Ends the agent. Derived from the runtime's lifetime, so logout and
     /// runtime stop end it too.
     pub(super) cancel: CancellationToken,
-    host: ExternalAgentHost,
+    pub(super) host: ExternalAgentHost,
 }
 
 /// The tasks whose agents are working: starting a turn, in one, or
@@ -82,7 +82,7 @@ pub(super) struct Admission {
 
 impl Admission {
     /// Count one agent of the task as working until the guard goes.
-    fn enter(self: &Arc<Self>, session_id: &str) -> Working {
+    pub(super) fn enter(self: &Arc<Self>, session_id: &str) -> Working {
         *lock(&self.working)
             .entry(session_id.to_string())
             .or_default() += 1;
@@ -112,7 +112,7 @@ impl Admission {
 }
 
 /// One agent counted as working.
-struct Working {
+pub(super) struct Working {
     admission: Arc<Admission>,
     session_id: String,
 }
@@ -580,7 +580,7 @@ impl ExternalAgent {
 }
 
 impl AgentInfo {
-    fn emit_subagent_started(&self, background: bool) {
+    pub(super) fn emit_subagent_started(&self, background: bool) {
         self.emit_run_event(AgentRunEvent::SubagentStarted {
             id: subagent_row_id(&self.agent_id),
             task: self.task.clone(),
@@ -592,14 +592,14 @@ impl AgentInfo {
         });
     }
 
-    fn emit_subagent_activity(&self, tool: String) {
+    pub(super) fn emit_subagent_activity(&self, tool: String) {
         self.emit_run_event(AgentRunEvent::SubagentActivity {
             id: subagent_row_id(&self.agent_id),
             tool,
         });
     }
 
-    fn emit_subagent_finished(&self) {
+    pub(super) fn emit_subagent_finished(&self) {
         self.emit_run_event(AgentRunEvent::SubagentFinished {
             id: subagent_row_id(&self.agent_id),
         });
@@ -616,7 +616,7 @@ impl AgentInfo {
         );
     }
 
-    fn emit_item(&self, mut item: AgentTimelineItem) {
+    pub(super) fn emit_item(&self, mut item: AgentTimelineItem) {
         if item.revision == 0 {
             item.revision = super::super::runs::next_timeline_revision();
         }
@@ -631,29 +631,31 @@ impl AgentInfo {
         );
     }
 
-    fn decorate_live_item(&self, item: &mut AgentTimelineItem) {
-        if item.live.is_none() {
-            return;
+    pub(super) fn decorate_live_item(&self, item: &mut AgentTimelineItem) {
+        if item.live.is_some()
+            && let Some(persisted) = self.persisted_row(&item.id)
+        {
+            item.persisted = Some(persisted);
         }
-        let Some(runtime) = self.host.runtime.upgrade() else {
-            return;
-        };
+    }
+
+    pub(super) fn persisted_row(&self, row_id: &str) -> Option<AgentPersistedRowIdentity> {
+        let runtime = self.host.runtime.upgrade()?;
         match runtime.store.store().external_repaint_target(
             runtime.store.account(),
             &self.session_id,
-            &item.id,
+            row_id,
         ) {
-            Ok(Some(row)) => {
-                item.persisted = Some(AgentPersistedRowIdentity {
-                    task_id: self.session_id.clone(),
-                    rows_epoch: row.epoch,
-                    row_seq: row.row_seq,
-                    update_seq: row.update_seq,
-                })
-            }
-            Ok(None) => {}
+            Ok(Some(row)) => Some(AgentPersistedRowIdentity {
+                task_id: self.session_id.clone(),
+                rows_epoch: row.epoch,
+                row_seq: row.row_seq,
+                update_seq: row.update_seq,
+            }),
+            Ok(None) => None,
             Err(error) => {
-                log::warn!("Could not resolve the external agent's committed row: {error}")
+                log::warn!("Could not resolve the external agent's committed row: {error}");
+                None
             }
         }
     }
@@ -696,6 +698,17 @@ impl AgentInfo {
             "External agent {} could not reach its task: {error}",
             self.agent_id
         );
+        self.leave_for_next_prompt(context, custom_type, for_model);
+    }
+
+    /// Leave a message the task could not take now for its next prompt, and
+    /// tell the user to send one.
+    pub(super) fn leave_for_next_prompt(
+        &self,
+        context: &ExtensionContext,
+        custom_type: &'static str,
+        for_model: String,
+    ) {
         context.send_message(
             CustomMessageDraft {
                 custom_type: custom_type.to_string(),
@@ -730,17 +743,6 @@ async fn report_turn_end(
     let Some(runtime) = info.host.runtime.upgrade() else {
         return;
     };
-    let result_text = render_activity(&activity, &completion_guidance(&activity));
-    let for_model = background_result_message(
-        "A background agent has finished. Its result is included below; continue the task using this result without fetching it again.",
-        &format!("external agent {} ({})", info.agent_id, info.provider),
-        outcome.status(),
-        &result_text,
-        &format!(
-            "Use {AGENT_STATUS_TOOL}(provider: \"{}\", agent_id: \"{}\") only if you need to inspect its current state again.",
-            info.provider, info.agent_id
-        ),
-    );
     // The task's session takes the notices; a task closed meanwhile is
     // opened again, one deleted is gone with its agents.
     let session = match runtime.side_question_session(&info.session_id).await {
@@ -753,8 +755,34 @@ async fn report_turn_end(
             return;
         }
     };
-    // The notices first, so a run the result starts follows them.
     let context = session.extension_context();
+    let for_model = leave_turn_end(&info, &context, activity, row_id, outcome);
+    info.deliver(&runtime, &context, BACKGROUND_RESULT_MESSAGE, for_model)
+        .await;
+}
+
+/// Leave a background turn's end in its task: the entry the transcript
+/// projects onto the turn's row, and the notice. Returns the result the
+/// model is to be handed, which follows them.
+pub(super) fn leave_turn_end(
+    info: &AgentInfo,
+    context: &ExtensionContext,
+    activity: ExternalAgentActivity,
+    row_id: String,
+    outcome: TurnOutcome,
+) -> String {
+    let result_text = render_activity(&activity, &completion_guidance(&activity));
+    let for_model = background_result_message(
+        "A background agent has finished. Its result is included below; continue the task using this result without fetching it again.",
+        &format!("external agent {} ({})", info.agent_id, info.provider),
+        outcome.status(),
+        &result_text,
+        &format!(
+            "Use {AGENT_STATUS_TOOL}(provider: \"{}\", agent_id: \"{}\") only if you need to inspect its current state again.",
+            info.provider, info.agent_id
+        ),
+    );
+    // The notices first, so a run the result starts follows them.
     context.append_entry(
         TURN_END_ENTRY,
         Some(json!({
@@ -775,7 +803,7 @@ async fn report_turn_end(
     }));
     info.emit_item(row);
     info.notice(
-        &context,
+        context,
         "end",
         &format!(
             "External agent {} ({}) {}.",
@@ -789,8 +817,7 @@ async fn report_turn_end(
             detail: Some(info.entry.name.clone()),
         },
     );
-    info.deliver(&runtime, &context, BACKGROUND_RESULT_MESSAGE, for_model)
-        .await;
+    for_model
 }
 
 /// A background agent asked a question: hand it to the model that called
@@ -1607,9 +1634,13 @@ async fn launch(
             old.child.kill_and_wait().await;
         }
         let entry = info.entry;
-        let executable =
-            super::super::integrations::find_executable(&entry.executable, login_path.as_deref())
-                .ok_or_else(|| entry.text.launch_missing.clone())?;
+        let executable = entry
+            .executable
+            .as_deref()
+            .and_then(|name| {
+                super::super::integrations::find_executable(name, login_path.as_deref())
+            })
+            .ok_or_else(|| entry.text.launch_missing.clone())?;
         let launch = entry.launch(
             thread_id.as_deref(),
             model.as_deref(),
