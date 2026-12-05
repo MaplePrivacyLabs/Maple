@@ -312,11 +312,10 @@ impl LocalApiManager {
         if !self.inner.current(generation) {
             return Ok(self.status());
         }
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, config.port));
         let listener = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(self.status()),
-            listener = TcpListener::bind(addr) => listener,
+            listener = bind_loopback(config.port) => listener,
         };
         let listener = match listener {
             Ok(listener) => listener,
@@ -612,6 +611,15 @@ async fn admit_request(
     Response::from_parts(parts, Body::from_stream(response))
 }
 
+async fn bind_loopback(port: u16) -> io::Result<TcpListener> {
+    // Tests hand over the socket that picked their port: see `tests::HELD`.
+    #[cfg(test)]
+    if let Some(listener) = tests::held_listener(port) {
+        return listener;
+    }
+    TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -640,11 +648,37 @@ mod tests {
         assert!(!config.enable_cors);
     }
 
+    /// Ports the tests have picked, still bound. Picking a free port and
+    /// closing its socket for the manager to bind again lets the system give
+    /// that port to another test in between, so the first start on a test
+    /// port takes over the socket that picked it. A later start on the same
+    /// port binds it again, so a test takes a new port for each start.
+    static HELD: Mutex<Vec<std::net::TcpListener>> = Mutex::new(Vec::new());
+
+    fn hold(socket: std::net::TcpListener) -> u16 {
+        let port = socket.local_addr().unwrap().port();
+        HELD.lock().unwrap().push(socket);
+        port
+    }
+
+    pub(super) fn held_listener(port: u16) -> Option<io::Result<TcpListener>> {
+        let mut held = HELD.lock().unwrap();
+        let index = held
+            .iter()
+            .position(|socket| socket.local_addr().is_ok_and(|addr| addr.port() == port))?;
+        let socket = held.swap_remove(index);
+        Some(
+            socket
+                .set_nonblocking(true)
+                .and_then(|()| TcpListener::from_std(socket)),
+        )
+    }
+
     fn config() -> LocalApiConfig {
         let socket = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         LocalApiConfig {
             enabled: true,
-            port: socket.local_addr().unwrap().port(),
+            port: hold(socket),
         }
     }
 
@@ -738,7 +772,8 @@ mod tests {
         assert_eq!(status.state, LocalApiState::Failed);
         assert_eq!(status.owner.as_deref(), Some("owner"));
         assert_eq!(status.active_requests, 0);
-        drop(socket);
+        // Hand the busy socket over instead of releasing its port.
+        hold(socket.into_std().unwrap());
         let running = start(
             &manager,
             config.clone(),
@@ -1113,8 +1148,8 @@ mod tests {
     #[tokio::test]
     async fn stale_published_intent_cannot_acquire_a_newer_runtime_for_teardown() {
         let manager = manager();
-        let config = config();
         for owner in [Some("stale-start".to_owned()), None] {
+            let config = config();
             // Pause immediately after an old start/stop publishes intent, then
             // let a newer start publish and acquire the runtime mutex first.
             let (stale_generation, _) = manager.begin(None, owner, None).unwrap();
