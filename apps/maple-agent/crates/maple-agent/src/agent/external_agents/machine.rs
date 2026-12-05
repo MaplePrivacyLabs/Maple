@@ -1677,6 +1677,8 @@ impl ExternalAgentActivity {
             .collect();
     }
 
+    /// Record a refused action in both `declined`, the model's and older
+    /// readers' text, and `refusals`, which the app localizes, so they agree.
     pub(super) fn record_refusal(&mut self, refusal: ActivityRefusal) {
         let ActivityRefusal { action, kind, note } = &refusal;
         let detail = match (kind, note) {

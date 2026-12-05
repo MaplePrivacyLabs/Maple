@@ -3159,7 +3159,7 @@ mod refusal_tests {
             [
                 "touch denied.txt — You declined this.",
                 "touch denied.txt — You declined this: later",
-                "touch denied.txt — No connected window could ask for approval.",
+                "touch denied.txt — No connected app could ask for approval.",
                 "Maple kept the agent in the task’s permission mode.",
             ]
         );
@@ -3172,7 +3172,7 @@ mod refusal_tests {
             [
                 "touch denied.txt — Rechazaste esta acción.",
                 "touch denied.txt — Rechazaste esta acción: later",
-                "touch denied.txt — Ninguna ventana conectada pudo pedirte permiso.",
+                "touch denied.txt — Ninguna aplicación conectada pudo pedirte permiso.",
                 "Maple mantuvo al agente en el modo de permisos de la tarea.",
             ]
         );

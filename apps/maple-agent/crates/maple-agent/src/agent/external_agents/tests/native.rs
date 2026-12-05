@@ -15,9 +15,10 @@ use crate::agent::tests::{
     Harness, eventually, finished, last_user_text, permission_card, user_texts,
 };
 use crate::agent::{
-    AgentIntegrationAvailability, AgentRunTerminal, AgentSessionIntegrationKind,
-    AgentSessionMcpServer, AgentSetIntegrationEnabledRequest, AgentSetSessionMcpServerRequest,
-    AgentSetSessionPermissionModeRequest, AgentSetToolEnabledRequest,
+    AgentIntegrationAvailability, AgentPermissionPrompt, AgentRunTerminal,
+    AgentSessionIntegrationKind, AgentSessionMcpServer, AgentSetIntegrationEnabledRequest,
+    AgentSetSessionMcpServerRequest, AgentSetSessionPermissionModeRequest,
+    AgentSetToolEnabledRequest,
 };
 
 pub(super) async fn maple_task(harness: &Harness) -> String {
@@ -432,18 +433,27 @@ fn assert_legacy_permission_prompt(encoded: Value, reason: crate::agent::AgentPe
     assert_eq!(earlier.call_id, None);
 }
 
+/// Deny the task's first card, its subagent's request to write a file.
+async fn deny_the_childs_first_card(harness: &Harness, task: &str) -> AgentPermissionPrompt {
+    let (request_id, prompt) = permission_card(harness, task, 0).await;
+    assert!(
+        harness
+            .service
+            .answer_question(&request_id, DENY.into())
+            .await
+    );
+    prompt
+}
+
 #[tokio::test]
 async fn child_permission_card_belongs_to_parent_and_denial_prevents_execution() {
     let harness = Harness::new().await;
     let task = maple_task(&harness).await;
     child_asks_to_write(&harness);
-    harness
-        .faux
-        .push_tool_call("bash", json!({"command": "touch allowed.txt"}));
-    harness.faux.push_text("Created the second file.");
+    harness.faux.push_text("I could not create it.");
     harness.faux.push_text("The child finished.");
     let mut run = harness.send(&task, "Delegate").await;
-    let (request_id, prompt) = permission_card(&harness, &task, 0).await;
+    let (_, prompt) = permission_card(&harness, &task, 0).await;
     assert_eq!(prompt.tool, "bash");
     assert_eq!(prompt.action, "touch denied.txt");
     assert_eq!(prompt.call_id, None);
@@ -461,15 +471,28 @@ async fn child_permission_card_belongs_to_parent_and_denial_prevents_execution()
     let live = runtime.external_agents.live_rows(&task).await;
     assert_eq!(live[0].live.as_ref(), Some(&target.row));
     assert_eq!(live[0].persisted, target.persisted);
-    let row_id = &live[0].id;
-    assert!(
-        harness
-            .service
-            .answer_question(&request_id, DENY.into())
-            .await
-    );
+
+    deny_the_childs_first_card(&harness, &task).await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    assert!(!harness.project.path().join("denied.txt").exists());
+    assert!(tool_results(&harness.faux.requests()[2])[0].contains("declined this tool call"));
+}
+
+#[tokio::test]
+async fn a_child_can_ask_again_after_a_denial_and_run_what_is_allowed() {
+    let harness = Harness::new().await;
+    let task = maple_task(&harness).await;
+    child_asks_to_write(&harness);
+    harness
+        .faux
+        .push_tool_call("bash", json!({"command": "touch allowed.txt"}));
+    harness.faux.push_text("Created the second file.");
+    harness.faux.push_text("The child finished.");
+    let mut run = harness.send(&task, "Delegate").await;
+    let denied = deny_the_childs_first_card(&harness, &task).await;
+
     let (request_id, prompt) = permission_card(&harness, &task, 1).await;
-    assert_eq!(prompt.subagent.as_ref(), Some(&target));
+    assert_eq!(prompt.subagent, denied.subagent);
     assert_eq!(prompt.action, "touch allowed.txt");
     let activity = activity_rows(&harness).pop().unwrap();
     assert_eq!(activity.status, "running");
@@ -484,24 +507,51 @@ async fn child_permission_card_belongs_to_parent_and_denial_prevents_execution()
             .await
     );
     assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
-    assert!(!harness.project.path().join("denied.txt").exists());
     assert!(harness.project.path().join("allowed.txt").exists());
-    assert!(tool_results(&harness.faux.requests()[2])[0].contains("declined this tool call"));
     let activity = activity_rows(&harness).pop().unwrap();
     assert_eq!(activity.status, "completed");
     assert_eq!(
         activity.declined,
         ["touch denied.txt: the user declined it."]
     );
-    assert_eq!(activity.commands[0].command, "touch allowed.txt");
     assert_eq!(activity.commands.len(), 1);
-    let detail = harness.handle.load_session(task.clone()).await.unwrap();
-    let row = detail
-        .timeline
+    assert_eq!(activity.commands[0].command, "touch allowed.txt");
+}
+
+#[tokio::test]
+async fn a_childs_refusal_is_saved_on_its_transcript_row() {
+    let harness = Harness::new().await;
+    let task = maple_task(&harness).await;
+    child_asks_to_write(&harness);
+    harness.faux.push_text("I could not create it.");
+    harness.faux.push_text("The child finished.");
+    let mut run = harness.send(&task, "Delegate").await;
+    // The row the card names, while it is live.
+    let (_, prompt) = permission_card(&harness, &task, 0).await;
+    let target = prompt.subagent.unwrap().row;
+    let live = harness
+        .runtime()
+        .await
+        .external_agents
+        .live_rows(&task)
+        .await;
+    let row_id = live
         .iter()
-        .find(|row| row.id == *row_id)
-        .unwrap();
+        .find(|row| row.live.as_ref() == Some(&target))
+        .unwrap()
+        .id
+        .clone();
+    deny_the_childs_first_card(&harness, &task).await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+
+    let activity = activity_rows(&harness).pop().unwrap();
+    let detail = harness.handle.load_session(task.clone()).await.unwrap();
+    let row = detail.timeline.iter().find(|row| row.id == row_id).unwrap();
     let payload = &row.output.as_ref().unwrap()["structuredContent"][ACTIVITY_KEY];
+    assert_eq!(
+        payload["declined"],
+        json!(["touch denied.txt: the user declined it."])
+    );
     assert_eq!(payload["declined"], json!(activity.declined));
     assert_eq!(
         payload["refusals"],
@@ -1953,4 +2003,131 @@ async fn a_parent_stop_while_a_background_turn_is_set_up_keeps_it_from_starting(
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(harness.faux.requests().len(), 2);
     assert!(!runtime.runs.is_running(&task));
+}
+
+fn agent_ref(provider: &str, agent_id: &str) -> AgentRefParams {
+    AgentRefParams {
+        provider: provider.into(),
+        agent_id: agent_id.into(),
+    }
+}
+
+#[tokio::test]
+async fn a_cli_provider_naming_a_maple_subagent_is_told_it_belongs_to_another() {
+    const OTHER_PROVIDER: &str = "This agent belongs to a different provider.";
+    let harness = Harness::new().await;
+    let task = task_with_an_idle_subagent(&harness).await;
+    let runtime = harness.runtime().await;
+    let registry = &runtime.external_agents;
+    let call = direct_call(&harness, &task, "row-2").await;
+    let status = registry.status(&call, agent_ref("codex", "maple-1")).await;
+    assert_eq!(status.unwrap_err(), OTHER_PROVIDER);
+    let cancelled = registry
+        .cancel_tool(&call, agent_ref("codex", "maple-1"))
+        .await;
+    assert_eq!(cancelled.unwrap_err(), OTHER_PROVIDER);
+    let unknown = registry.status(&call, agent_ref("codex", "maple-9")).await;
+    assert!(
+        unknown
+            .unwrap_err()
+            .starts_with("No external agent 'maple-9'")
+    );
+
+    // Once its task is unloaded, only the task's record knows it.
+    runtime.unload_task(&task).await.unwrap();
+    load(&harness, &task).await;
+    let call = direct_call(&harness, &task, "row-3").await;
+    let status = registry.status(&call, agent_ref("codex", "maple-1")).await;
+    assert_eq!(status.unwrap_err(), OTHER_PROVIDER);
+}
+
+#[tokio::test]
+async fn a_subagents_commands_name_its_task_and_its_spills_stay_with_its_history() {
+    let harness = Harness::new().await;
+    let task = maple_task(&harness).await;
+    harness
+        .handle
+        .set_session_permission_mode(AgentSetSessionPermissionModeRequest {
+            session_id: task.clone(),
+            mode: AgentPermissionMode::FullAccess,
+        })
+        .await
+        .unwrap();
+    harness.faux.push_message(vec![start("Note the session")]);
+    // More lines than the shell tool returns, so the rest spills to a file.
+    harness.faux.push_tool_call(
+        "bash",
+        json!({"command": "printf '%s' \"$AGENT_SESSION_ID\" > session.txt; seq 1 3000"}),
+    );
+    harness.faux.push_text("Noted.");
+    harness.faux.push_text("Done.");
+    let mut run = harness.send(&task, "Delegate").await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+
+    let session = std::fs::read_to_string(harness.project.path().join("session.txt")).unwrap();
+    assert_eq!(session, task);
+    let runtime = harness.runtime().await;
+    let child_id = runtime
+        .loaded_session(&task)
+        .await
+        .unwrap()
+        .with_session(crate::agent::external_agents::records::latest)
+        .into_iter()
+        .find_map(|record| record.activity.thread_id)
+        .unwrap();
+    let child_spills = crate::store::spill::SpillRoot::new(runtime.store.store().paths())
+        .unwrap()
+        .output_dir(&child_id)
+        .unwrap();
+    let output = tool_results(&harness.faux.requests()[2]).pop().unwrap();
+    let (_, full) = output.rsplit_once("Full output: ").unwrap();
+    let full = std::path::Path::new(full.trim_end_matches(']'));
+    assert!(full.starts_with(&child_spills), "{}", full.display());
+    assert!(full.is_file());
+}
+
+#[tokio::test]
+async fn a_subagent_saved_by_a_retry_after_a_failed_unload_takes_its_next_turn() {
+    let harness = Harness::new().await;
+    let task = task_with_an_idle_subagent(&harness).await;
+    let runtime = harness.runtime().await;
+    let registry = &runtime.external_agents;
+    let store = runtime.store.store();
+    // Its next turn cannot be saved, so unloading the task fails.
+    store
+        .execute_batch_for_test(
+            "CREATE TEMP TRIGGER fail_entries BEFORE INSERT ON entries
+             BEGIN SELECT RAISE(ABORT,'fixture'); END;",
+        )
+        .unwrap();
+    harness.faux.push_text("I will remember plum.");
+    let sent = registry
+        .send(
+            direct_call(&harness, &task, "row-2").await,
+            maple_send("Remember the word plum.", false),
+        )
+        .await;
+    // The turn answers, but reports that its history was not saved.
+    let text = result_text(&sent);
+    assert!(text.contains("Failed to save Agent history"), "{text}");
+    assert!(text.contains("I will remember plum."), "{text}");
+    assert!(runtime.unload_task(&task).await.is_err());
+
+    // Retry Saving succeeds, and the subagent opens again from what it saved.
+    store
+        .execute_batch_for_test("DROP TRIGGER fail_entries")
+        .unwrap();
+    runtime.flush_loaded_sessions().await.unwrap();
+    harness.faux.push_text("The word was plum.");
+    let sent = registry
+        .send(
+            direct_call(&harness, &task, "row-3").await,
+            maple_send("Which word?", false),
+        )
+        .await;
+    let text = result_text(&sent);
+    assert!(text.contains("The word was plum."), "{text}");
+    let history =
+        serde_json::to_string(&harness.faux.requests().pop().unwrap().context.messages).unwrap();
+    assert!(history.contains("Remember the word plum."), "{history}");
 }

@@ -1852,10 +1852,10 @@ chat-month-12 = 12월
 # $action is unmodified provider text describing the request.
 chat-external-permission = 사용자 조치를 기다리는 중: { $action }
 chat-external-not-approved = 승인되지 않은 동작
-chat-external-declined = { $action } — 이 동작을 거절했어요.
-chat-external-declined-with-note = { $action } — 이 동작을 거절했어요: { $note }
-chat-external-no-approval-interface = { $action } — 연결된 창이 없어 승인을 요청할 수 없었어요.
-chat-external-mode-change-refused = Maple이 에이전트에 작업의 권한 모드를 유지했어요.
+chat-external-declined = { $action } — 이 동작을 거부했어요.
+chat-external-declined-with-note = { $action } — 이 동작을 거부했어요: { $note }
+chat-external-no-approval-interface = { $action } — 연결된 앱이 없어 승인을 요청할 수 없었어요.
+chat-external-mode-change-refused = Maple이 에이전트를 작업의 권한 모드로 유지했어요.
 # $code is a process exit code. Keep the leading space.
 chat-command-exit = { " " }(종료 코드 { $code })
 # $month is a translated month name; $day is a number; $time is the time as HH:MM.
