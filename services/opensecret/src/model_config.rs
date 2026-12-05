@@ -471,12 +471,24 @@ struct ModelAliasEntry {
 pub(crate) struct ModelAliasTargets {
     quick: &'static str,
     powerful: &'static str,
+    utility: &'static str,
+    vision: &'static str,
 }
 
 pub const DEFAULT_CONTEXT_WINDOW: usize = 64_000;
 pub const AUTO_QUICK_MODEL_ID: &str = "auto:quick";
 pub const AUTO_POWERFUL_MODEL_ID: &str = "auto:powerful";
+/// Unlisted internal Auto alias for short, non-thinking background text work
+/// (titles, activity-feed summaries, lightweight classification). Omitted from
+/// `/v1/models` and `/v1/models/catalog` so deployed client pickers never show it.
+pub const AUTO_UTILITY_MODEL_ID: &str = "auto:utility";
+/// Unlisted internal Auto alias for image and screenshot description when the
+/// active model lacks native vision. Omitted from `/v1/models` and
+/// `/v1/models/catalog` so deployed client pickers never show it.
+pub const AUTO_VISION_MODEL_ID: &str = "auto:vision";
 pub const GPT_OSS_120B_MODEL_ID: &str = "gpt-oss-120b";
+pub const GEMMA4_31B_MODEL_ID: &str = "gemma4-31b";
+pub const LLAMA3_3_70B_MODEL_ID: &str = "llama3-3-70b";
 pub const GLM_5_3_MODEL_ID: &str = "glm-5-3";
 pub const GLM_5_3_FLASH_MODEL_ID: &str = "glm-5-3-flash";
 pub const POWERFUL_MODEL_ID: &str = GLM_5_3_MODEL_ID;
@@ -487,6 +499,10 @@ pub const KIMI_K3_1_PRO_MODEL_ID: &str = "kimi-k3-1-pro";
 pub const DEEPSEEK_V4_1_FLASH_MODEL_ID: &str = "deepseek-v4-1-flash";
 /// The Quick tier's preferred model on every plan.
 pub const QUICK_MODEL_ID: &str = ERGO_MODEL_ID;
+/// The Utility tier's preferred model (short, non-thinking background text).
+pub const UTILITY_MODEL_ID: &str = DEEPSEEK_V4_1_FLASH_MODEL_ID;
+/// The Vision tier's preferred model (image and screenshot description).
+pub const VISION_MODEL_ID: &str = GEMMA4_31B_MODEL_ID;
 pub const DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID: &str = "deepseek-v4-1-flash-1017-uncensored";
 pub const DECISION_SMALL_MODEL_ID: &str = "decision-small";
 pub const DECISION_MEDIUM_MODEL_ID: &str = "decision-medium";
@@ -537,11 +553,15 @@ pub(crate) fn decision_models() -> &'static [DecisionModel] {
 const FREE_MODEL_ALIAS_TARGETS: ModelAliasTargets = ModelAliasTargets {
     quick: QUICK_MODEL_ID,
     powerful: POWERFUL_MODEL_ID,
+    utility: UTILITY_MODEL_ID,
+    vision: VISION_MODEL_ID,
 };
 
 const PAID_MODEL_ALIAS_TARGETS: ModelAliasTargets = ModelAliasTargets {
     quick: QUICK_MODEL_ID,
     powerful: POWERFUL_MODEL_ID,
+    utility: UTILITY_MODEL_ID,
+    vision: VISION_MODEL_ID,
 };
 
 /// The concrete model Maple Work suggests for a new task when the user has
@@ -864,6 +884,8 @@ impl ModelAliasTargets {
         match model {
             AUTO_QUICK_MODEL_ID => self.quick,
             AUTO_POWERFUL_MODEL_ID => self.powerful,
+            AUTO_UTILITY_MODEL_ID => self.utility,
+            AUTO_VISION_MODEL_ID => self.vision,
             _ => model,
         }
     }
@@ -872,6 +894,8 @@ impl ModelAliasTargets {
         match alias {
             AUTO_QUICK_MODEL_ID => Some(self.quick),
             AUTO_POWERFUL_MODEL_ID => Some(self.powerful),
+            AUTO_UTILITY_MODEL_ID => Some(self.utility),
+            AUTO_VISION_MODEL_ID => Some(self.vision),
             _ => None,
         }
     }
@@ -2803,5 +2827,56 @@ mod tests {
                 Some(candidates)
             );
         }
+    }
+
+    #[test]
+    fn internal_utility_and_vision_aliases_resolve_without_appearing_in_catalogs() {
+        for catalog in [
+            model_catalog_response(ModelPlan::Free),
+            model_catalog_response(ModelPlan::Paid),
+        ] {
+            let alias_ids: Vec<&str> = catalog["aliases"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|entry| entry["id"].as_str())
+                .collect();
+            assert_eq!(alias_ids, vec![AUTO_QUICK_MODEL_ID, AUTO_POWERFUL_MODEL_ID]);
+            assert!(!has_model(&catalog, AUTO_UTILITY_MODEL_ID));
+            assert!(!has_model(&catalog, AUTO_VISION_MODEL_ID));
+        }
+        let openai = openai_models_response();
+        assert!(!has_model(&openai, AUTO_UTILITY_MODEL_ID));
+        assert!(!has_model(&openai, AUTO_VISION_MODEL_ID));
+
+        assert_eq!(
+            resolve_public_model_id(AUTO_UTILITY_MODEL_ID),
+            Some(UTILITY_MODEL_ID)
+        );
+        assert_eq!(
+            resolve_public_model_id(AUTO_VISION_MODEL_ID),
+            Some(VISION_MODEL_ID)
+        );
+        assert!(!ModelPlan::Free.allows_model(AUTO_UTILITY_MODEL_ID));
+        assert!(!ModelPlan::Free.allows_model(AUTO_VISION_MODEL_ID));
+        assert!(ModelPlan::Paid.allows_model(AUTO_UTILITY_MODEL_ID));
+        assert!(ModelPlan::Paid.allows_model(AUTO_VISION_MODEL_ID));
+
+        assert_eq!(
+            auto_model_candidates(ModelSelectionMode::AutoUtility, ModelPlan::Paid),
+            Some(vec![
+                DEEPSEEK_V4_1_FLASH_MODEL_ID,
+                GEMMA4_31B_MODEL_ID,
+                LLAMA3_3_70B_MODEL_ID,
+            ])
+        );
+        assert_eq!(
+            auto_model_candidates(ModelSelectionMode::AutoVision, ModelPlan::Paid),
+            Some(vec![
+                GEMMA4_31B_MODEL_ID,
+                GLM_5_3_FLASH_MODEL_ID,
+                DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            ])
+        );
     }
 }

@@ -1,4 +1,7 @@
-use crate::model_config::{ModelPlan, AUTO_POWERFUL_MODEL_ID, AUTO_QUICK_MODEL_ID};
+use crate::model_config::{
+    ModelPlan, AUTO_POWERFUL_MODEL_ID, AUTO_QUICK_MODEL_ID, AUTO_UTILITY_MODEL_ID,
+    AUTO_VISION_MODEL_ID,
+};
 use crate::provider_client::UpstreamDiagnostic;
 use crate::provider_registry::{ProviderId, RouteSelectionSource};
 use auto_model::{AutoModelDecision, AutoModelReason};
@@ -14,6 +17,8 @@ pub(crate) mod sticky_routes;
 pub(crate) enum ModelSelectionMode {
     AutoQuick,
     AutoPowerful,
+    AutoUtility,
+    AutoVision,
     Explicit,
 }
 
@@ -22,20 +27,27 @@ impl ModelSelectionMode {
         match model {
             AUTO_QUICK_MODEL_ID => Self::AutoQuick,
             AUTO_POWERFUL_MODEL_ID => Self::AutoPowerful,
+            AUTO_UTILITY_MODEL_ID => Self::AutoUtility,
+            AUTO_VISION_MODEL_ID => Self::AutoVision,
             _ => Self::Explicit,
         }
     }
 
     pub(crate) const fn is_auto(self) -> bool {
-        matches!(self, Self::AutoQuick | Self::AutoPowerful)
+        matches!(
+            self,
+            Self::AutoQuick | Self::AutoPowerful | Self::AutoUtility | Self::AutoVision
+        )
     }
 
-    /// The public alias string for an Auto mode, the inverse of
+    /// The alias string for an Auto mode, the inverse of
     /// [`Self::from_requested_model`].
     pub(crate) const fn alias(self) -> Option<&'static str> {
         match self {
             Self::AutoQuick => Some(AUTO_QUICK_MODEL_ID),
             Self::AutoPowerful => Some(AUTO_POWERFUL_MODEL_ID),
+            Self::AutoUtility => Some(AUTO_UTILITY_MODEL_ID),
+            Self::AutoVision => Some(AUTO_VISION_MODEL_ID),
             Self::Explicit => None,
         }
     }
