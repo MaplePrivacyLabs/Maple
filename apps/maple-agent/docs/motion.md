@@ -110,10 +110,11 @@ The turn's line stays informational and keeps one clock for the whole turn.
 Each activity chunk has its own disclosure; folding one leaves the other
 chunks and the assistant's explanations alone. Tool details keep their own
 disclosure state. Chunk headers use the same hover and chevron motion as
-other controls; they do not add another looping indicator. A folded chunk
-with nothing to report (no step running, waiting, failed, stopped or
-refused) rests at half opacity and eases to full on `HOVER` under the
-pointer, or at once under keyboard focus, so the reply's words lead.
+other controls; they do not add another looping indicator. Once its turn
+finishes, a folded chunk with nothing to report (no step running, waiting,
+failed, stopped or refused) recedes to half opacity on `HOVER`, eases back
+to full under the pointer, and is full at once under keyboard focus or when
+it has a state to show, so the reply's words lead.
 
 Loading spinners for work that usually finishes quickly (opening a task)
 appear only after 300 ms, so fast loads never flash a spinner.

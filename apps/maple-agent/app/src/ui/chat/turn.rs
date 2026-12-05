@@ -623,12 +623,17 @@ pub(super) fn render_line(line: Line, key: &str, messages: &MessageCache) -> Div
 /// How far a folded chunk with nothing to report recedes at rest.
 const QUIET_CHUNK_OPACITY: f32 = 0.5;
 
-/// A folded chunk with nothing to report (no step running, waiting,
-/// failed, stopped or refused) recedes behind the words around it until
-/// the pointer or the keyboard reaches it. One that reports a state, or
-/// is open, stays at full strength.
-pub(super) fn chunk_rest_opacity(open: bool, state: Option<step::StepState>) -> Option<f32> {
-    (!open && state.is_none()).then_some(QUIET_CHUNK_OPACITY)
+/// A folded chunk of a finished turn with nothing to report (no step
+/// running, waiting, failed, stopped or refused) recedes behind the words
+/// around it until the pointer or the keyboard reaches it. One that reports
+/// a state, is open, or belongs to the turn still running stays at full
+/// strength.
+pub(super) fn chunk_rest_opacity(open: bool, state: Option<step::StepState>, live: bool) -> f32 {
+    if open || live || state.is_some() {
+        1.
+    } else {
+        QUIET_CHUNK_OPACITY
+    }
 }
 
 pub(super) fn render_chunk(
@@ -662,7 +667,7 @@ pub(super) fn render_chunk(
             .text_color(gpui::rgb(ink))
             .child(gpui::text!(tr(key)))
     });
-    let quiet = chunk_rest_opacity(open, state);
+    let quiet = Some(chunk_rest_opacity(open, state, live));
     let debug = format!("activity-chunk-{lead}");
     let target = chat.clone();
     let key = lead.to_owned();
@@ -1083,8 +1088,17 @@ mod tests {
     #[test]
     fn only_a_folded_chunk_with_nothing_to_report_recedes() {
         use step::StepState;
-        assert_eq!(chunk_rest_opacity(false, None), Some(QUIET_CHUNK_OPACITY));
-        assert_eq!(chunk_rest_opacity(true, None), None, "open steps stay full");
+        assert_eq!(chunk_rest_opacity(false, None, false), QUIET_CHUNK_OPACITY);
+        assert_eq!(
+            chunk_rest_opacity(true, None, false),
+            1.,
+            "open steps stay full"
+        );
+        assert_eq!(
+            chunk_rest_opacity(false, None, true),
+            1.,
+            "a turn still running keeps its finished chunks full"
+        );
         for state in [
             StepState::Running,
             StepState::Waiting,
@@ -1092,7 +1106,11 @@ mod tests {
             StepState::Stopped,
             StepState::Denied,
         ] {
-            assert_eq!(chunk_rest_opacity(false, Some(state)), None, "{state:?}");
+            assert_eq!(
+                chunk_rest_opacity(false, Some(state), false),
+                1.,
+                "{state:?}"
+            );
         }
     }
 
