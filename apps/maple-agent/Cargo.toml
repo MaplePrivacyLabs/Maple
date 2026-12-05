@@ -33,6 +33,7 @@ maple-proxy = { version = "0.5.0", path = "../../proxy" }
 
 [profile.dev]
 opt-level = 1
+debug = "line-tables-only"
 
 [profile.release]
 lto = "fat"
