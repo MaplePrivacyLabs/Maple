@@ -142,7 +142,8 @@ let client = OpenSecretClient::new_with_pcr0_trust_policy(
 ```
 
 Use `Pcr0TrustPolicy::from_static_allowlist(...)` to disable remote history and
-trust only an explicit custom set. Remote entries are size/time bounded and
+trust only an explicit custom set. A custom set does not run official Maple
+releases, so it also skips release verification. Remote entries are size/time bounded and
 must verify against the SDK's hardcoded OpenSecret P-384 signing key. Exact
 `http://` localhost and loopback development endpoints use mock attestation;
 Android also supports the exact emulator alias `10.0.2.2`. Other endpoints

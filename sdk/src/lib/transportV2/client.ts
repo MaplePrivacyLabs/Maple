@@ -140,7 +140,8 @@ function observeWithoutWaiting(
  * Verifies the complete Nitro document and PCR policy before returning the
  * attested server key. For a remote enclave that passes, it also starts the
  * report-only release-evidence observation, which may fetch the release
- * bundle in the background. Exported only for deterministic security tests.
+ * bundle in the background, unless the policy sets `releaseVerification` to
+ * false. Exported only for deterministic security tests.
  */
 export async function verifyTransportV2AttestationDocumentWithDependencies(
   encodedDocument: string,
@@ -170,7 +171,9 @@ export async function verifyTransportV2AttestationDocumentWithDependencies(
   if (!local) {
     await dependencies.requireTrustedPcr0(document.pcrs, pcrConfig);
     const observer = dependencies.observeReleaseEvidence;
-    const observing = observer !== undefined;
+    const hasObserver = observer !== undefined;
+    const releaseVerificationEnabled = pcrConfig.releaseVerification !== false;
+    const observing = hasObserver && releaseVerificationEnabled;
     if (observing) {
       // The caller passes a snapshotPcrConfig result, which always names the
       // environment; an unset one means production there as well.

@@ -274,6 +274,8 @@ its `x-opensecret-error-code`.
 Release evidence is report-only. The TypeScript SDK ships separate Development and
 Production approval keys and each environment’s published bundle. Lookup and
 verified caches include the local environment; neither key falls back to the other.
+A custom PCR0 allowlist that does not run official Maple releases can set
+`pcrConfig.releaseVerification` to `false` to skip the check entirely.
 
 ### Development
 

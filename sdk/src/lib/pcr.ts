@@ -110,6 +110,14 @@ export type PcrConfig = {
    * (defaults to true). This does not enable or disable Nitro attestation verification.
    */
   remoteAttestation?: boolean;
+  /**
+   * Whether to check the enclave against Maple's signed release statements
+   * after the PCR gate passes (defaults to true). The check is report-only and
+   * never affects session acceptance. Set it to false for a custom PCR0
+   * allowlist that does not run official Maple releases, so sessions make no
+   * release-bundle requests and log no release-evidence results.
+   */
+  releaseVerification?: boolean;
   /** Custom URLs for pinned-key signed PCR history. Only the selected environment is fetched. */
   remoteAttestationUrls?: {
     /** URL for production PCR history */
@@ -169,6 +177,10 @@ type CanonicalPcrConfig = {
   pcr0Values: string[];
   remoteAttestation: boolean;
   remoteAttestationUrl: string;
+  // Written only for an opt-out. Enabled policies keep the encoding that
+  // earlier SDKs stored with OAuth continuations, so a sign-in started before
+  // an upgrade still matches after it.
+  releaseVerification?: false;
 };
 
 function normalizedValues(values: string[] | undefined): string[] {
@@ -194,7 +206,8 @@ export function snapshotPcrConfig(config?: PcrConfig): PcrConfig {
     remoteAttestationUrls: {
       prod: config?.remoteAttestationUrls?.prod || PCR_HISTORY_URLS.prod,
       dev: config?.remoteAttestationUrls?.dev || PCR_HISTORY_URLS.dev
-    }
+    },
+    releaseVerification: config?.releaseVerification !== false
   };
 }
 
@@ -214,6 +227,10 @@ export function serializePcrConfig(config?: PcrConfig): string {
       ? snapshot.remoteAttestationUrls?.dev || PCR_HISTORY_URLS.dev
       : snapshot.remoteAttestationUrls?.prod || PCR_HISTORY_URLS.prod
   };
+  const releaseVerificationDisabled = snapshot.releaseVerification === false;
+  if (releaseVerificationDisabled) {
+    canonical.releaseVerification = false;
+  }
 
   return JSON.stringify(canonical);
 }
