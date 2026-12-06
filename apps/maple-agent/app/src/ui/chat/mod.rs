@@ -37,6 +37,7 @@ mod cache;
 mod changes;
 mod commands;
 mod composer;
+mod composer_frame;
 pub(crate) mod computers;
 use computers::{Computer, Destination, Navigate, NavigationChanged};
 mod attachments;
@@ -199,6 +200,10 @@ const PLAN_DONE_HOLD: std::time::Duration = std::time::Duration::from_millis(150
 const PLAN_RETURN_REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
 
 const COMPOSER_PLACEHOLDER: &str = "chat-composer-placeholder";
+/// Between turns of a task: the next message continues the conversation.
+const REPLY_PLACEHOLDER: &str = "chat-composer-placeholder-reply";
+/// While a turn runs: a message waits for the next turn.
+const QUEUE_PLACEHOLDER: &str = "chat-composer-placeholder-queue";
 const SIDE_THREAD_PLACEHOLDER: &str = "chat-side-thread-placeholder";
 const QUEUE_EDIT_PLACEHOLDER: &str = "chat-queue-edit-placeholder";
 /// Sent prompts kept for Up/Down recall.
@@ -251,6 +256,46 @@ pub(crate) struct SpeechState {
     pub item_id: String,
     /// False while the first chunk is still being synthesized.
     pub playing: bool,
+}
+
+/// The side question `text` asks, if it is one: `/btw` and its question,
+/// or, while the side thread is open, any draft but a `/` command or path.
+/// The round button and the send path both ask this, so the button never
+/// says Send for a draft that queues behind the run.
+fn side_question(text: &str, side_thread_open: bool) -> Option<&str> {
+    let text = text.trim();
+    match text.strip_prefix("/btw") {
+        Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => Some(rest.trim()),
+        _ if side_thread_open && !text.starts_with('/') => Some(text),
+        _ => None,
+    }
+}
+
+/// What the notice says when the host turns a compaction down. A task with
+/// nothing old enough to summarize yet is not a failure: `/compact` can be
+/// asked on a task of any length. Nor is one compacting already, as at
+/// another window's request. A host from before
+/// the codes says the first in English alone.
+fn compaction_refused_notice(failure: UiFailure) -> UiText {
+    match failure {
+        UiFailure::Host(host) if host.code == "nothing-to-compact" => {
+            UiText::key("chat-nothing-to-compact")
+        }
+        UiFailure::Host(host) if host.code == "already-compacting" => {
+            UiText::key("chat-already-compacting")
+        }
+        // The legacy path (these two arms), for hosts that predate the nothing-to-compact code.
+        UiFailure::Host(host)
+            if host.code == "unknown"
+                && host.message == maple_agent::agent::NOTHING_TO_COMPACT_ERROR =>
+        {
+            UiText::key("chat-nothing-to-compact")
+        }
+        UiFailure::Backend(message) if message == maple_agent::agent::NOTHING_TO_COMPACT_ERROR => {
+            UiText::key("chat-nothing-to-compact")
+        }
+        failure => UiText::context("chat-compaction-failed", "message", failure.into()),
+    }
 }
 
 /// The key that picks option `index` of a question as the keymap has it
@@ -309,8 +354,12 @@ pub(super) enum ChatPopup {
     /// the selected model's effort slider. `/model` opens it too.
     Model,
     Integrations,
-    /// The composer chip's permission modes.
+    /// The permission modes: a conversation's frame, or a new task's token.
     Mode,
+    /// A new task's `+`: permissions, integrations and attach.
+    Add,
+    /// A conversation's `+`: attach files or images.
+    Attach,
     Settings,
     /// The transcript's right-click menu, at a window position.
     Transcript(gpui::Point<gpui::Pixels>),
@@ -355,6 +404,45 @@ struct ProjectMcpSave {
     root: String,
     name: String,
     enabled: bool,
+}
+
+/// A task's permission-mode change on its way to the host. The host applies
+/// each change in its own call, so steps made meanwhile wait in `next`: a
+/// later step must never land before an earlier one.
+struct ModeSave {
+    /// The task's mode before `sent`.
+    before: AgentPermissionMode,
+    sent: AgentPermissionMode,
+    next: Option<AgentPermissionMode>,
+    /// An event of the host's reported `sent` while it was on its way.
+    /// Events come in the host's order, the change's own among them, so
+    /// until one does, every event heard is older than the change.
+    reported: bool,
+}
+
+/// Which of two modes lets a task do more without asking.
+fn more_permissive(one: AgentPermissionMode, other: AgentPermissionMode) -> AgentPermissionMode {
+    let rank = |mode| match mode {
+        AgentPermissionMode::ReadOnly => 0,
+        AgentPermissionMode::Auto => 1,
+        AgentPermissionMode::FullAccess => 2,
+    };
+    if rank(other) > rank(one) { other } else { one }
+}
+
+/// A mode change failed without the host saying no: its answer was lost
+/// after the request may have reached the host, as when the connection
+/// drops or a reply times out, so the host may have made the change. A
+/// refusal the host or this computer coded did not make it.
+fn mode_save_uncertain(failure: &UiFailure) -> bool {
+    match failure {
+        UiFailure::Host(host) => {
+            matches!(host.code.as_str(), "unknown" | "host-disconnected-retry")
+        }
+        UiFailure::Backend(_) | UiFailure::Cancelled(_) => true,
+        UiFailure::Local(..) => false,
+        UiFailure::Context { inner, .. } => mode_save_uncertain(inner),
+    }
 }
 
 /// What the composer shows that a task just created does not have yet.
@@ -559,17 +647,25 @@ pub struct ChatScreen {
     draft_mcp_changes: Vec<DraftMcpChange>,
     /// Latest draft catalog read; a stale response must not restore old rows.
     draft_mcp_generation: u64,
+    /// The draft's last read of those rows failed: while the defaults are
+    /// `None`, they are unknown rather than on their way.
+    draft_mcp_failed: bool,
     /// Save clicks in order, coalescing changes that have not started yet.
     project_mcp_saves: std::collections::VecDeque<ProjectMcpSave>,
     project_mcp_save_pending: bool,
+    /// Permission-mode changes on their way, one per task.
+    mode_saves: HashMap<String, ModeSave>,
+    /// Tasks whose last mode change went unanswered and may have been made
+    /// (`mode_save_uncertain`), by the number of the read of the task's
+    /// mode that settles it. Nothing starts on one until that read lands.
+    mode_unconfirmed: HashMap<String, u64>,
+    mode_reads: u64,
     /// An ask_user question waiting for the user's text answer.
     /// Questions waiting for the user, oldest first. The model can issue
     /// several ask_user calls in one turn; every card must be answerable.
     pending_questions: Vec<PendingQuestion>,
     /// Lazily created answer input for the question card.
     pending_question_input: Option<Entity<TextInput>>,
-    /// Fraction of the context window in use for the selected session.
-    context_fraction: Option<f32>,
     /// Session the usage poller follows, if one is running. A run on a
     /// newly selected session replaces the poller of the previous one.
     usage_poller_session: Option<String>,
@@ -609,6 +705,18 @@ pub struct ChatScreen {
     screen_focus_pending: bool,
     /// Composer holds non-blank text; refreshed when the composer changes.
     composer_has_text: bool,
+    /// The draft is a built-in command, which runs at once rather than
+    /// queueing behind a run. Refreshed when the composer changes.
+    composer_is_command: bool,
+    /// The draft would be a side question while the side thread is open,
+    /// which is asked at once too. Refreshed when the composer changes.
+    composer_side_question: bool,
+    /// The paste key the attach popover names, looked up on its first
+    /// frame after it opens rather than on every frame; an inner `None`
+    /// is an unbound paste.
+    attach_paste_key: std::cell::RefCell<Option<Option<SharedString>>>,
+    /// The permissions menus' width, measured once per locale and size.
+    permissions_width: composer_frame::PermissionsWidth,
     /// Palette rows for the composer's current "/" token; rebuilt when the
     /// composer changes, not per frame.
     slash_entries: Vec<SlashEntry>,
@@ -735,16 +843,6 @@ pub struct ChatScreen {
     /// On a paired computer, what the project chip says about it. `None` on
     /// this computer.
     project_computer: Option<ProjectComputer>,
-    /// Git branch of the project root, read off the UI thread. `None`
-    /// when the root is not a git checkout.
-    project_branch: Option<String>,
-    /// `project_branch` in parentheses, ready for the project chip's row.
-    branch_label: Option<SharedString>,
-    /// Watches the git dir of the current root so a checkout by the agent
-    /// or from a terminal updates the branch. Replaced when the git dir
-    /// changes, dropped with the root.
-    branch_watcher: Option<notify::RecommendedWatcher>,
-    watched_git_dir: Option<std::path::PathBuf>,
     /// Sidebar hidden; a toggle in the main pane brings it back.
     sidebar_collapsed: bool,
     /// Collapse (0) or expand (1) under way; `None` at rest.
@@ -780,8 +878,10 @@ pub struct ChatScreen {
     controls_revealed: Option<(std::time::Instant, u32)>,
     /// MCP servers with their enabled state for the selected task.
     session_mcp: Vec<AgentSessionMcpServer>,
-    /// Count of enabled servers in `session_mcp`, for the composer chip.
+    /// Count of enabled servers in `session_mcp`, for the composer.
     mcp_enabled_count: usize,
+    /// Their names, for the tooltip on the composer's integrations.
+    integrations_on_names: SharedString,
     /// Composer fills the pane (fullscreen editing).
     composer_expanded: bool,
     /// How far the composer is from the height of its text (0) toward
@@ -789,10 +889,51 @@ pub struct ChatScreen {
     composer_resize: Option<motion::Tween>,
     /// Heights that transition eases between, measured last frame.
     composer_frame: std::rc::Rc<std::cell::Cell<self::composer::ComposerFrame>>,
-    /// Send (0) or Stop (1) on the composer's main control.
-    send_stop: motion::Tween,
-    /// The send fill, disabled (0) or ready (1).
-    send_ready: motion::Tween,
+    /// The composer's border, from its hairline (0) to its focus line (1).
+    composer_focus_ring: motion::Tween,
+    /// The pointer is over the composer box, which shows the expand button.
+    composer_hovered: bool,
+    /// How far the expand button is shown.
+    expand_reveal: motion::Tween,
+    /// The round button, from round (0) to the Queue pill (1).
+    primary_width: motion::Tween,
+    /// The mic beside Send or Queue while a draft waits, and beside Stop
+    /// during a run: folded (0) to shown (1).
+    mic_aside: motion::Tween,
+    /// The composer drew a dictation control last frame: the round button
+    /// as Dictate or Recording, or the mic beside it. Application Vim
+    /// stops only on a control it can see.
+    dictation_drawn: bool,
+    /// When the last message went out, which lifts Send's arrow away.
+    send_launched: Option<std::time::Instant>,
+    /// The context bar's fill, as a share of the window.
+    context_fill: motion::Tween,
+    /// The strip's words, written when what they say changes.
+    strip_words: composer_frame::StripWords,
+    /// Reads of the selected task's context usage asked for so far, and the
+    /// latest one shown: an older answer arriving after a newer one, or one
+    /// for the model the composer had before, must not replace it.
+    context_reads: std::cell::Cell<u64>,
+    context_read_landed: u64,
+    /// Tasks whose run is summarizing their history on its own, until the
+    /// summary lands or the compaction fails or stops.
+    compacting_runs: HashSet<String>,
+    /// The tasks the user asked to compact, until the host answers.
+    compaction_requested: HashSet<String>,
+    /// The page a new task's `+` menu is on beyond its first.
+    add_page: Option<composer_frame::AddPage>,
+    /// When the `+` menu last turned a page, which its rows arrive from.
+    add_page_turned: Option<std::time::Instant>,
+    /// When the composer's frame first drew around the first message's
+    /// conversation: it fades in from then. The box itself changes place
+    /// at once.
+    frame_arrived: Option<std::time::Instant>,
+    /// The first message is out and its task's frame has not drawn yet:
+    /// when it does, it fades in.
+    frame_on_landing: bool,
+    /// The placeholder the composer shows now, which follows the task: a
+    /// new task, a reply between turns, a follow-up queued behind a run.
+    composer_placeholder: &'static str,
     /// Latest todo list from the selected task, pinned above the composer
     /// while any entry is unfinished. A finished list stays in the
     /// transcript.
@@ -997,6 +1138,10 @@ pub struct ChatScreen {
     recording_starting: bool,
     /// A recording is at Whisper.
     transcribing: bool,
+    /// When the microphone opened, for the listening row's clock.
+    recording_since: Option<std::time::Instant>,
+    /// A repaint is on its way for the listening row's clock.
+    recording_tick_pending: std::cell::Cell<bool>,
     /// Text-to-speech in progress.
     speech: Option<SpeechState>,
     /// Backend-call bridges retained so their final drop stays on this
@@ -1592,6 +1737,13 @@ impl ChatScreen {
         let text = composer.read(cx).text();
         self.sync_live_composer_draft(&text, text.is_empty());
         let has_text = !text.trim().is_empty();
+        // Only a built-in runs at once; a skill or any other "/" draft is a
+        // message to the model.
+        let command = Self::parse_command(text.trim()).is_some_and(|(name, _)| {
+            composer::BUILT_IN_COMMANDS
+                .iter()
+                .any(|(built_in, _)| *built_in == name)
+        });
         let entries = match text.strip_prefix('/') {
             Some(token) if !token.contains(char::is_whitespace) && !token.contains('/') => {
                 slash_entries_for(token, &self.slash_commands)
@@ -1606,8 +1758,15 @@ impl ChatScreen {
         // The palette just opened: re-read the skills, so one installed
         // since the last scan (a toggle in Settings) is in the list.
         let palette_opened = self.slash_entries.is_empty() && !entries.is_empty();
-        if has_text != self.composer_has_text || entries_changed {
+        let side = side_question(&text, true).is_some();
+        if has_text != self.composer_has_text
+            || command != self.composer_is_command
+            || side != self.composer_side_question
+            || entries_changed
+        {
             self.composer_has_text = has_text;
+            self.composer_is_command = command;
+            self.composer_side_question = side;
             self.slash_entries = entries;
             cx.notify();
         }
@@ -1663,11 +1822,14 @@ impl ChatScreen {
             draft_mcp_defaults: None,
             draft_mcp_changes: Vec::new(),
             draft_mcp_generation: 0,
+            draft_mcp_failed: false,
             project_mcp_saves: std::collections::VecDeque::new(),
             project_mcp_save_pending: false,
+            mode_saves: HashMap::new(),
+            mode_unconfirmed: HashMap::new(),
+            mode_reads: 0,
             pending_questions: Vec::new(),
             pending_question_input: None,
-            context_fraction: None,
             usage_poller_session: None,
             usage_poller_generation: 0,
             ledger_context_tokens: 0,
@@ -1684,6 +1846,10 @@ impl ChatScreen {
             application_focus: None,
             screen_focus_pending: true,
             composer_has_text: false,
+            composer_is_command: false,
+            composer_side_question: false,
+            attach_paste_key: std::cell::RefCell::new(None),
+            permissions_width: Default::default(),
             slash_entries: Vec::new(),
             models: Vec::new(),
             selected_model: None,
@@ -1760,11 +1926,28 @@ impl ChatScreen {
             controls_revealed: None,
             session_mcp: Vec::new(),
             mcp_enabled_count: 0,
+            integrations_on_names: SharedString::default(),
             composer_expanded: false,
             composer_resize: None,
             composer_frame: std::rc::Rc::default(),
-            send_stop: motion::Tween::new(0.),
-            send_ready: motion::Tween::new(0.),
+            composer_focus_ring: motion::Tween::new(0.),
+            composer_hovered: false,
+            expand_reveal: motion::Tween::new(0.),
+            primary_width: motion::Tween::new(0.),
+            mic_aside: motion::Tween::new(0.),
+            dictation_drawn: false,
+            send_launched: None,
+            context_fill: motion::Tween::new(0.),
+            strip_words: Default::default(),
+            context_reads: std::cell::Cell::new(0),
+            context_read_landed: 0,
+            compacting_runs: HashSet::new(),
+            compaction_requested: HashSet::new(),
+            add_page: None,
+            add_page_turned: None,
+            frame_arrived: None,
+            frame_on_landing: false,
+            composer_placeholder: COMPOSER_PLACEHOLDER,
             permission_mode: settings.new_task_permission_mode.unwrap_or_default(),
             new_task_permission_mode: settings.new_task_permission_mode.unwrap_or_default(),
             markdown_cache: MarkdownCache::default(),
@@ -1777,10 +1960,6 @@ impl ChatScreen {
             root_selecting: false,
             project_label: tr("chat-choose-folder"),
             project_computer: None,
-            project_branch: None,
-            branch_label: None,
-            branch_watcher: None,
-            watched_git_dir: None,
             selection_generation: 0,
             reload_generation: 0,
             reload_pending: false,
@@ -1863,6 +2042,8 @@ impl ChatScreen {
             recording: false,
             recording_starting: false,
             transcribing: false,
+            recording_since: None,
+            recording_tick_pending: std::cell::Cell::new(false),
             speech: None,
             bridged_tasks: std::cell::RefCell::new(Vec::new()),
             speech_generation: 0,
@@ -2074,6 +2255,8 @@ impl ChatScreen {
                 // and unregistered themselves; ask again for what is still
                 // missing.
                 this.summarize_loaded_tools(cx);
+                // So did the opened task's context, which needs the catalog.
+                this.refresh_context_usage(cx);
             },
         );
     }
@@ -2491,119 +2674,9 @@ impl ChatScreen {
         cx.notify();
     }
 
-    /// The root changed: update the project chip, then read its branch
-    /// and watch its git dir.
+    /// The root changed: update the project chip.
     fn project_root_changed(&mut self, cx: &mut Context<Self>) {
         self.refresh_project_caption(cx);
-        self.refresh_branch(cx);
-    }
-
-    /// Read the branch for the current root, or clear it when there is
-    /// no root. The read also resolves the git dir, and the watcher is
-    /// replaced when that dir changed.
-    fn refresh_branch(&mut self, cx: &mut Context<Self>) {
-        if self.project_root.is_some() {
-            self.read_branch(cx);
-            return;
-        }
-        self.branch_watcher = None;
-        self.watched_git_dir = None;
-        self.set_branch(None, cx);
-    }
-
-    fn set_branch(&mut self, branch: Option<String>, cx: &mut Context<Self>) {
-        if self.project_branch == branch {
-            return;
-        }
-        self.branch_label = branch
-            .as_deref()
-            .map(|branch| SharedString::from(format!("({branch})")));
-        self.project_branch = branch;
-        cx.notify();
-    }
-
-    /// Watch `git_dir` and re-read the branch when `HEAD` changes. The
-    /// watch is on the directory, not the file: git replaces `HEAD` by
-    /// rename, so a watch on the file itself is lost after the first
-    /// checkout. Non-recursive, so a busy `objects/` tree costs nothing.
-    /// Events arrive on the watcher's own thread and cross to the UI
-    /// through a channel, like backend events. Dropping the watcher
-    /// closes the channel, which ends the receiver task.
-    fn watch_branch(&mut self, git_dir: &std::path::Path, cx: &mut Context<Self>) {
-        use notify::Watcher as _;
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut watcher =
-            match notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                let Ok(event) = event else { return };
-                if head_change_event(&event) {
-                    tx.send(()).ok();
-                }
-            }) {
-                Ok(watcher) => watcher,
-                Err(error) => {
-                    log::debug!("branch watcher unavailable: {error}");
-                    return;
-                }
-            };
-        if let Err(error) = watcher.watch(git_dir, notify::RecursiveMode::NonRecursive) {
-            log::debug!("cannot watch {}: {error}", git_dir.display());
-            return;
-        }
-        self.branch_watcher = Some(watcher);
-        cx.spawn(async move |this, cx| {
-            while rx.recv().await.is_some() {
-                // A rebase or a checkout touches HEAD several times in a
-                // row; one read per burst is enough.
-                while rx.try_recv().is_ok() {}
-                if this.update(cx, |this, cx| this.read_branch(cx)).is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
-    /// Read the branch for the current root off the UI thread. The git
-    /// dir comes back with it so the watcher follows a root change without
-    /// a file stat on the UI thread.
-    fn read_branch(&mut self, cx: &mut Context<Self>) {
-        if self.backend.remote_host().is_some() {
-            self.branch_watcher = None;
-            self.set_branch(None, cx);
-            return;
-        }
-        let Some(root) = self.project_root.clone() else {
-            return;
-        };
-        self.call(
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    let git_dir = git_dir(std::path::Path::new(&root));
-                    let branch = git_dir.as_deref().and_then(git_branch);
-                    Ok((root, git_dir, branch))
-                })
-                .await
-                .map_err(|error| format!("Branch lookup failed: {error}"))?
-            },
-            cx,
-            |this, result, cx| {
-                // Drop a late answer for a root that is no longer current.
-                let Ok((root, git_dir, branch)) = result else {
-                    return;
-                };
-                if this.project_root.as_deref() != Some(root.as_str()) {
-                    return;
-                }
-                if this.watched_git_dir != git_dir {
-                    this.branch_watcher = None;
-                    if let Some(dir) = &git_dir {
-                        this.watch_branch(dir, cx);
-                    }
-                    this.watched_git_dir = git_dir;
-                }
-                this.set_branch(branch, cx);
-            },
-        );
     }
 
     /// Open or close a new task's project menu from its chip.
@@ -3232,6 +3305,8 @@ impl ChatScreen {
     /// draft meanwhile, in the history).
     fn fail_new_session(&mut self, message: UiText, cx: &mut Context<Self>) {
         self.session_setup_pending = false;
+        // The conversation never showed, so its frame has nothing to meet.
+        self.frame_on_landing = false;
         self.first_send_waiting_for_mcp = false;
         self.notice = Some(message);
         if let Some(action) = self.pending_first_send.take() {
@@ -3285,7 +3360,10 @@ impl ChatScreen {
         // so the sidebar never shows the task twice.
         self.upsert_session(session.clone(), cx);
         self.begin_navigation();
+        let landing = self.frame_on_landing;
         self.set_active_session(session, Vec::new(), HashMap::new(), cx);
+        // The draft's frame never drew, so its fade-in waits for this task's.
+        self.frame_on_landing = landing;
         if let Some(action) = self.pending_first_send.take() {
             self.run_first_send(action, cx);
         }
@@ -3723,19 +3801,48 @@ impl ChatScreen {
         let backend = self.backend.clone();
         let user_id = self.user_id.clone();
         let model = self.selected_model.clone();
+        let requested = session_id.clone();
+        let asked_with = model.clone();
+        let read = self.context_reads.get() + 1;
+        self.context_reads.set(read);
         self.call(
             async move {
                 backend
-                    .context_usage(&user_id, &session_id, model.as_deref())
+                    .context_usage(&user_id, &requested, model.as_deref())
                     .await
             },
             cx,
-            |this, result, cx| match result {
-                Ok(Some((tokens, limit))) => this.apply_context_usage(tokens, limit, cx),
-                Ok(None) => this.apply_context_usage(0, 0, cx),
-                Err(_) => {}
+            move |this, result, cx| {
+                this.land_context_usage(&session_id, asked_with.as_deref(), read, result, cx);
             },
         );
+    }
+
+    /// The answer to context read `read`, asked for `session_id` on
+    /// `model`. It is shown only for the task and model still on screen, and
+    /// only if no later read has been shown: a pick of a model with another
+    /// window meanwhile, or an older answer arriving late, keeps the newer
+    /// limit, share and Compact offer.
+    fn land_context_usage(
+        &mut self,
+        session_id: &str,
+        model: Option<&str>,
+        read: u64,
+        result: Result<Option<(i64, i64)>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_selected(session_id)
+            || self.selected_model.as_deref() != model
+            || read <= self.context_read_landed
+        {
+            return;
+        }
+        match result {
+            Ok(Some((tokens, limit))) => self.apply_context_usage(tokens, limit, cx),
+            Ok(None) => self.apply_context_usage(0, 0, cx),
+            Err(_) => return,
+        }
+        self.context_read_landed = read;
     }
 
     /// Rebuild the subagent card for the task on screen. A background
@@ -3816,16 +3923,74 @@ impl ChatScreen {
         cx.notify();
     }
 
-    fn apply_context_usage(&mut self, tokens: i64, limit: i64, cx: &mut Context<Self>) {
-        self.ledger_context_tokens = tokens;
-        self.context_limit = limit;
-        let fraction = if limit > 0 {
-            tokens as f32 / limit as f32
+    /// The placeholder the composer should show for the task on screen: a
+    /// new task, a reply between turns, or a follow-up queued behind the
+    /// turn that runs. A side question and a queued message's edit keep
+    /// their own.
+    fn composer_placeholder_key(&self) -> &'static str {
+        if self.queue_edit.is_some() {
+            QUEUE_EDIT_PLACEHOLDER
+        } else if self.btw.is_some() {
+            SIDE_THREAD_PLACEHOLDER
+        } else if self.selected_session.is_none() && !self.session_setup_pending {
+            COMPOSER_PLACEHOLDER
+        } else if self.steer_active_run_messages {
+            // New messages steer into the run (Settings → General), also
+            // while it starts, so the box asks for a reply, not a follow-up.
+            REPLY_PLACEHOLDER
+        } else if self.is_run_active() || self.session_setup_pending || self.send_pending() {
+            // The first send counts as running from the moment it leaves,
+            // so the new conversation never shows Reply first.
+            QUEUE_PLACEHOLDER
         } else {
-            0.0
-        };
-        if self.context_fraction != Some(fraction) {
-            self.context_fraction = Some(fraction);
+            REPLY_PLACEHOLDER
+        }
+    }
+
+    /// Bring the composer's placeholder in line with the task on screen.
+    pub(super) fn sync_composer_placeholder(&mut self, cx: &mut Context<Self>) {
+        let key = self.composer_placeholder_key();
+        if self.composer_placeholder == key {
+            return;
+        }
+        self.composer_placeholder = key;
+        if let Some(composer) = self.composer.clone() {
+            composer.update(cx, |input, cx| input.set_placeholder_key(key, cx));
+        }
+    }
+
+    /// Repaint once a second while dictation listens, for its clock. The
+    /// wave has its own loop, which reduced motion stills.
+    pub(super) fn schedule_recording_tick(&self, cx: &mut Context<Self>) {
+        if !self.recording || self.recording_tick_pending.replace(true) {
+            return;
+        }
+        cx.spawn(async move |entity, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(1))
+                .await;
+            entity
+                .update(cx, |this, cx| {
+                    this.recording_tick_pending.set(false);
+                    if this.recording {
+                        cx.notify();
+                    }
+                })
+                .ok();
+        })
+        .detach();
+    }
+
+    fn apply_context_usage(&mut self, tokens: i64, limit: i64, cx: &mut Context<Self>) {
+        if (self.ledger_context_tokens, self.context_limit) != (tokens, limit) {
+            let hidden = self.ledger_context_tokens <= 0 || self.context_limit <= 0;
+            self.ledger_context_tokens = tokens;
+            self.context_limit = limit;
+            if hidden {
+                // A bar that was not showing, as on opening a task, arrives
+                // at its share; only a share that changes on screen moves.
+                self.context_fill = motion::Tween::new(self.context_used());
+            }
             cx.notify();
         }
     }
@@ -3879,14 +4044,41 @@ impl ChatScreen {
         .detach();
     }
 
+    /// The selected task is compacting, by request or on its own.
+    pub(super) fn compacting(&self) -> bool {
+        self.selected_session.as_deref().is_some_and(|session_id| {
+            self.compaction_requested.contains(session_id)
+                || self.compacting_runs.contains(session_id)
+        })
+    }
+
+    /// Compact can start on the task on screen: the one it shows has
+    /// loaded, not another task highlighted while it loads; no mode change
+    /// for it is on its way, as nothing starts under a mode the chip no
+    /// longer shows; and it is not compacting already, since a second
+    /// request would end the first's Compacting on its own answer. The
+    /// strip's Compact and `/compact` both go through this.
+    pub(super) fn compact_available(&self) -> bool {
+        self.selected_session.is_some()
+            && self.loading_session.is_none()
+            && !self.selected_mode_change_pending()
+            && !self.compacting()
+    }
+
     fn compact_now(&mut self, cx: &mut Context<Self>) {
+        if !self.compact_available() {
+            return;
+        }
         let Some(session_id) = self.selected_session.clone() else {
             return;
         };
         let backend = self.backend.clone();
         let user_id = self.user_id.clone();
         let compacted = session_id.clone();
-        self.notice = Some(UiText::key("chat-compacting"));
+        // The strip says it is compacting; an older notice no longer applies.
+        self.notice = None;
+        self.compaction_requested.insert(session_id.clone());
+        self.popup.close(cx);
         cx.notify();
         self.call_semantic(
             async move {
@@ -3898,6 +4090,7 @@ impl ChatScreen {
             cx,
             move |this, result, cx| match result {
                 Ok(()) => {
+                    this.end_compaction_request(&compacted);
                     this.notice = Some(UiText::key("chat-compacted"));
                     // Reload the task that was compacted, not whatever is
                     // selected by the time the call returns.
@@ -3907,16 +4100,26 @@ impl ChatScreen {
                     }
                     cx.notify();
                 }
-                Err(message) => {
-                    this.notice = Some(UiText::context(
-                        "chat-compaction-failed",
-                        "message",
-                        message.into(),
-                    ));
+                Err(failure) => {
+                    this.end_compaction_request(&compacted);
+                    this.notice = Some(compaction_refused_notice(failure));
                     cx.notify();
                 }
             },
         );
+    }
+
+    /// The host answered the compaction asked for `session_id`.
+    fn end_compaction_request(&mut self, session_id: &str) {
+        self.compaction_requested.remove(session_id);
+    }
+
+    /// Forget the compactions of runs the host no longer has, for when its
+    /// snapshot replaces the runs without a `Finished` for each.
+    fn retain_running_compactions(&mut self) {
+        let active = &self.active_runs;
+        self.compacting_runs
+            .retain(|session_id| active.contains_key(session_id));
     }
 
     /// Leave the selected task's presentation without discarding anything
@@ -3935,6 +4138,13 @@ impl ChatScreen {
         if self.btw.is_some() {
             self.close_side_thread(cx);
         }
+        // Another task's context is its own. Compactions are kept by task,
+        // so one under way still shows on coming back.
+        self.frame_on_landing = false;
+        self.frame_arrived = None;
+        self.ledger_context_tokens = 0;
+        self.context_limit = 0;
+        self.forget_context_reads();
         self.subagent_epoch += 1;
         self.subagents.clear();
         self.tool_summaries.clear();
@@ -4048,8 +4258,15 @@ impl ChatScreen {
             self.persist_project_root(project_root, true, cx);
         }
         self.set_queue(Vec::new());
-        self.permission_mode = session.permission_mode;
+        self.permission_mode = self.shown_permission_mode(&session);
+        let model = self.selected_model.clone();
         self.apply_session_model(&session, cx);
+        if self.selected_model == model {
+            // Another task's context, or a fresh snapshot of this one, such
+            // as a reconnect's, after which a turn or a compaction may have
+            // moved it; a model change has already asked.
+            self.refresh_context_usage(cx);
+        }
         self.replace_timeline(timeline);
         self.load_attachment_images(cx);
         self.refresh_subagents(cx);
@@ -4204,6 +4421,7 @@ impl ChatScreen {
         let root = self.project_root.clone();
         let requested_root = root.clone();
         self.draft_mcp_generation += 1;
+        self.draft_mcp_failed = false;
         let generation = self.draft_mcp_generation;
         let selection_generation = self.selection_generation;
         self.call(
@@ -4252,7 +4470,10 @@ impl ChatScreen {
                         ),
                         cx,
                     ),
-                    Err(message) => log::debug!("mcp list failed: {message}"),
+                    Err(message) => {
+                        log::debug!("mcp list failed: {message}");
+                        this.draft_mcp_failed = true;
+                    }
                 }
                 cx.notify();
             },
@@ -4326,11 +4547,7 @@ impl ChatScreen {
             {
                 server.enabled = enabled;
             }
-            self.mcp_enabled_count = self
-                .session_mcp
-                .iter()
-                .filter(|server| server.enabled)
-                .count();
+            self.count_enabled_integrations();
             self.draft_mcp_changes
                 .retain(|change| !same_integration(&change.name, change.kind, &name, kind));
             self.draft_mcp_changes.push(DraftMcpChange {
@@ -4470,6 +4687,30 @@ impl ChatScreen {
         let previous = self.permission_mode;
         self.permission_mode = mode;
         cx.notify();
+        if let Some(save) = self.mode_saves.get_mut(&session_id) {
+            // A change is on its way: the latest step goes when it lands.
+            save.next = (mode != save.sent).then_some(mode);
+            return;
+        }
+        self.send_permission_mode(session_id, previous, mode, cx);
+    }
+
+    fn send_permission_mode(
+        &mut self,
+        session_id: String,
+        before: AgentPermissionMode,
+        mode: AgentPermissionMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.mode_saves.insert(
+            session_id.clone(),
+            ModeSave {
+                before,
+                sent: mode,
+                next: None,
+                reported: false,
+            },
+        );
         let backend = self.backend.clone();
         let user_id = self.user_id.clone();
         let target = session_id.clone();
@@ -4484,14 +4725,239 @@ impl ChatScreen {
                     .map_err(UiFailure::from)
             },
             cx,
-            move |this, result, cx| {
-                this.finish_permission_mode_change(&session_id, previous, result, cx);
-            },
+            move |this, result, cx| this.land_permission_mode(&session_id, before, result, cx),
         );
     }
 
+    /// The host answered a task's mode change: send the step that waited
+    /// behind it, if any, then show the answer.
+    fn land_permission_mode(
+        &mut self,
+        session_id: &str,
+        before: AgentPermissionMode,
+        result: Result<AgentSessionSummary, UiFailure>,
+        cx: &mut Context<Self>,
+    ) {
+        let save = self.mode_saves.remove(session_id);
+        let before = save.as_ref().map_or(before, |save| save.before);
+        let reported = save.as_ref().is_some_and(|save| save.reported);
+        let sent = save.as_ref().map(|save| save.sent);
+        if result.is_ok() {
+            // The host's own answer: the task's mode is known again.
+            self.mode_unconfirmed.remove(session_id);
+        }
+        if let (Ok(task), Some(next)) = (&result, save.and_then(|save| save.next)) {
+            // The task now has this step's mode; a refused next one goes back to it.
+            self.send_permission_mode(session_id.to_string(), task.permission_mode, next, cx);
+        }
+        let row = self
+            .sessions
+            .iter()
+            .find(|task| task.id == session_id)
+            .cloned();
+        match (result, row) {
+            // An event reported this change's mode, and the task's row
+            // holds whatever the events said since. The answer has no place
+            // in their order: if they agree, the row stands; if not, either
+            // could be the newer, such as another window's change after
+            // this one, or an older event while this one's is still to
+            // come. The row then takes the mode that does more without
+            // asking until the next event settles it, so the chip never
+            // shows less than the host may allow.
+            (Ok(answer), Some(mut row)) if reported => {
+                let mode = more_permissive(row.permission_mode, answer.permission_mode);
+                if row.permission_mode != mode {
+                    row.permission_mode = mode;
+                    self.upsert_session(row, cx);
+                } else if self.selected_session.as_deref() == Some(session_id) {
+                    self.permission_mode = self.shown_permission_mode(&row);
+                }
+                cx.notify();
+            }
+            // The answer was lost on its way back, and the host may have
+            // made the change.
+            (Err(failure), row) if mode_save_uncertain(&failure) && sent.is_some() => {
+                let sent = sent.unwrap_or(before);
+                self.confirm_permission_mode(session_id, before, sent, row, failure, cx);
+            }
+            // No event has reported it yet, so every one heard is older and
+            // the answer is the host's latest word.
+            (result, _) => self.finish_permission_mode_change(session_id, before, result, cx),
+        }
+        if !self.mode_saves.contains_key(session_id) {
+            // The last step is answered: files waiting for it go. A message
+            // is sent again by the user, under the mode the chip now shows.
+            self.dispatch_prepared_uploads(cx);
+        }
+    }
+
+    /// A change to `sent` went unanswered, and the host may have made it.
+    /// Until a read of the task says which mode it has, the chip shows the
+    /// one of `sent` and the task's mode before it that allows more, so it
+    /// never shows less access than the task may have, and nothing starts
+    /// on the task (`mode_change_pending`). A coded refusal still puts the
+    /// chip back (`finish_permission_mode_change`).
+    fn confirm_permission_mode(
+        &mut self,
+        session_id: &str,
+        before: AgentPermissionMode,
+        sent: AgentPermissionMode,
+        row: Option<AgentSessionSummary>,
+        failure: UiFailure,
+        cx: &mut Context<Self>,
+    ) {
+        let had = row.as_ref().map_or(before, |row| row.permission_mode);
+        self.show_task_mode(session_id, more_permissive(had, sent), cx);
+        self.mode_reads += 1;
+        self.mode_unconfirmed
+            .insert(session_id.to_string(), self.mode_reads);
+        self.notice = Some(UiText::context(
+            "chat-mode-unconfirmed",
+            "message",
+            failure.into(),
+        ));
+        self.read_task_mode(session_id, cx);
+    }
+
+    /// Ask the host which mode a task has, for a change that went
+    /// unanswered (`confirm_permission_mode`).
+    fn read_task_mode(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        let Some(read) = self.mode_unconfirmed.get(session_id).copied() else {
+            return;
+        };
+        let backend = self.backend.clone();
+        let user_id = self.user_id.clone();
+        let target = session_id.to_string();
+        let session_id = session_id.to_string();
+        self.call_semantic(
+            async move {
+                let reply = backend
+                    .call_presented::<maple_agent::store::NavigationGetTasksReply>(
+                        "get_tasks",
+                        (
+                            &user_id,
+                            crate::backend::GetTasksRequest {
+                                tasks: vec![target.clone()],
+                            },
+                        ),
+                    )
+                    .await
+                    .map_err(UiFailure::from)?;
+                Ok::<_, UiFailure>(
+                    reply
+                        .tasks
+                        .into_iter()
+                        .find(|task| task.uuid == target)
+                        .map(crate::backend::summary_to_session),
+                )
+            },
+            cx,
+            move |this, result, cx| this.land_task_mode(&session_id, read, result, cx),
+        );
+    }
+
+    /// The host's word on the mode of a task whose change went unanswered:
+    /// its row and chip take it, and the task's sends wait no longer. A
+    /// read that failed leaves them waiting; a reconnect reads again, and
+    /// so does picking a mode, whose answer settles it too. A task the
+    /// host no longer has has nothing left to wait for.
+    fn land_task_mode(
+        &mut self,
+        session_id: &str,
+        read: u64,
+        result: Result<Option<AgentSessionSummary>, UiFailure>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mode_unconfirmed.get(session_id) != Some(&read) {
+            return;
+        }
+        let task = match result {
+            Ok(task) => task,
+            Err(failure) => {
+                log::debug!("Cannot read the task's mode: {failure:?}");
+                return;
+            }
+        };
+        self.mode_unconfirmed.remove(session_id);
+        if let Some(task) = task {
+            self.show_task_mode(session_id, task.permission_mode, cx);
+        }
+        if !self.mode_change_pending(session_id) {
+            self.dispatch_prepared_uploads(cx);
+        }
+        cx.notify();
+    }
+
+    /// Read again the mode of every task whose change went unanswered,
+    /// such as after a reconnect, when the last read may have been lost too.
+    fn read_unconfirmed_modes(&mut self, cx: &mut Context<Self>) {
+        let unconfirmed: Vec<String> = self.mode_unconfirmed.keys().cloned().collect();
+        for session_id in unconfirmed {
+            self.read_task_mode(&session_id, cx);
+        }
+    }
+
+    /// Show `mode` as the mode a task has: its row takes it, and the chip
+    /// follows unless a change is on its way.
+    fn show_task_mode(
+        &mut self,
+        session_id: &str,
+        mode: AgentPermissionMode,
+        cx: &mut Context<Self>,
+    ) {
+        let row = self
+            .sessions
+            .iter()
+            .find(|task| task.id == session_id)
+            .cloned();
+        if let Some(mut row) = row.filter(|row| row.permission_mode != mode) {
+            row.permission_mode = mode;
+            self.upsert_session(row, cx);
+        } else if self.selected_session.as_deref() == Some(session_id) {
+            self.permission_mode = self
+                .mode_saves
+                .get(session_id)
+                .map_or(mode, |save| save.next.unwrap_or(save.sent));
+        }
+        cx.notify();
+    }
+
+    /// The host's events reported `session`. Once one reports the mode of
+    /// the change on its way, the events may include the change's own.
+    fn note_reported_session(&mut self, session: &AgentSessionSummary) {
+        if let Some(save) = self.mode_saves.get_mut(&session.id)
+            && save.sent == session.permission_mode
+        {
+            save.reported = true;
+        }
+    }
+
+    /// Nothing starts on a task while a mode change for it is on its way:
+    /// the host still enforces the mode it replaces.
+    fn mode_change_pending(&self, session_id: &str) -> bool {
+        self.mode_saves.contains_key(session_id) || self.mode_unconfirmed.contains_key(session_id)
+    }
+
+    /// The selected task has a mode change on its way.
+    pub(super) fn selected_mode_change_pending(&self) -> bool {
+        self.selected_session
+            .as_deref()
+            .is_some_and(|session_id| self.mode_change_pending(session_id))
+    }
+
+    /// The mode the chip shows for a task: its latest step still on the
+    /// way, else the mode its computer last reported.
+    fn shown_permission_mode(&self, session: &AgentSessionSummary) -> AgentPermissionMode {
+        self.mode_saves
+            .get(&session.id)
+            .map_or(session.permission_mode, |save| {
+                save.next.unwrap_or(save.sent)
+            })
+    }
+
     /// A refused change, such as one an older paired computer cannot make,
-    /// puts the chip back and says why.
+    /// puts the chip back to the mode the task has and says why; steps
+    /// waiting behind it are dropped with it.
     fn finish_permission_mode_change(
         &mut self,
         session_id: &str,
@@ -4505,7 +4971,13 @@ impl ChatScreen {
             }
             Err(message) => {
                 if self.selected_session.as_deref() == Some(session_id) {
-                    self.permission_mode = previous;
+                    // The task's row holds the mode its computer last
+                    // reported, which a step since can have changed.
+                    self.permission_mode = self
+                        .sessions
+                        .iter()
+                        .find(|task| task.id == session_id)
+                        .map_or(previous, |task| task.permission_mode);
                 }
                 self.notice = Some(UiText::context(
                     "chat-mode-failed",
@@ -5310,6 +5782,21 @@ impl ChatScreen {
         if self.host_recovery.unavailable {
             return;
         }
+        // The host still enforces the mode the chip's change replaces, so
+        // nothing starts on the task until the change lands: no message,
+        // steer, side question, skill or command. The draft stays, and
+        // Send shows it waits, as while a send is admitted.
+        if self.selected_mode_change_pending() {
+            cx.notify();
+            return;
+        }
+        // A transcript on its way lands in this draft, so the draft waits
+        // for it, as the round button does; sent now, the words would land
+        // in the next one.
+        if self.dictation_busy() {
+            cx.notify();
+            return;
+        }
         if self.thinking_saving {
             self.notice = Some(UiText::key("chat-thinking-still-saving"));
             cx.notify();
@@ -5335,14 +5822,7 @@ impl ChatScreen {
         // A side question never touches the run, so it is allowed while the
         // run waits on a question. While the side thread is open every plain
         // message goes to it; `/btw` still works and other commands run.
-        let side_question = match text.trim().strip_prefix("/btw") {
-            Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => {
-                Some(rest.trim())
-            }
-            _ if self.btw.is_some() && !text.trim().starts_with('/') => Some(text.trim()),
-            _ => None,
-        };
-        if let Some(question) = side_question {
+        if let Some(question) = side_question(&text, self.btw.is_some()) {
             self.slash_selected = None;
             if let Some(composer) = self.composer.clone() {
                 composer.update(cx, |input, cx| input.clear(cx));
@@ -5406,12 +5886,18 @@ impl ChatScreen {
             }
             return;
         }
+        self.send_launched = (!cx.reduce_motion()).then(motion::now);
         match session_id {
             Some(session_id) => {
                 let queue_id = self.queue_edit.as_ref().map(|edit| edit.queue_id.clone());
                 self.send_to_session(&session_id, text, steer, queue_id, cx);
             }
-            None => self.create_for_first_send(FirstSend::Message { text, steer }, cx),
+            None => {
+                // The frame fades in from its first draw, once the
+                // conversation shows.
+                self.frame_on_landing = !cx.reduce_motion();
+                self.create_for_first_send(FirstSend::Message { text, steer }, cx)
+            }
         }
     }
 
@@ -5678,6 +6164,8 @@ impl ChatScreen {
             .sending_previews
             .values()
             .any(|send| send.session.as_deref() == Some(session_id) && send.admitting())
+            // Nor does anything start under a mode the chip no longer shows.
+            || self.mode_change_pending(session_id)
         {
             // One admission at a time. Text typed after the click stays in
             // the composer rather than racing the first run's admission.
@@ -6483,6 +6971,9 @@ impl ChatScreen {
     /// level unless it is the model already remembered; a task's pick is
     /// the task's alone.
     fn pick_model(&mut self, model: String, cx: &mut Context<Self>) {
+        if self.selected_model.as_deref() != Some(model.as_str()) {
+            self.forget_model_usage(cx);
+        }
         self.selected_model = Some(model.clone());
         if self.selected_session.is_none() {
             if self.default_model.as_deref() != Some(model.as_str()) {
@@ -6513,9 +7004,27 @@ impl ChatScreen {
         if self.selected_model == model {
             return;
         }
+        self.forget_model_usage(cx);
         self.selected_model = model;
         self.refresh_model_catalog(cx);
         self.refresh_context_usage(cx);
+    }
+
+    /// The composer's model is changing: the bar's limit, share and Compact
+    /// offer were the last model's, so they go until the new model's read
+    /// lands. A failed read leaves the bar empty rather than wrong; only a
+    /// refresh for the same task and model keeps what it shows.
+    fn forget_model_usage(&mut self, cx: &mut Context<Self>) {
+        self.forget_context_reads();
+        self.apply_context_usage(0, 0, cx);
+    }
+
+    /// The composer left the task, model or host the context reads on
+    /// their way asked about: none of their answers lands, even when a
+    /// newer read fails, so an answer from before a compaction cannot
+    /// bring its share back.
+    fn forget_context_reads(&mut self) {
+        self.context_read_landed = self.context_reads.get();
     }
 
     /// New Task and drafts use the account default, not the last opened
@@ -6765,6 +7274,7 @@ impl ChatScreen {
         if session.state == AgentTaskState::Archived {
             self.mark_seen(&session.id);
         }
+        let shown_mode = self.shown_permission_mode(&session);
         if let Some(existing) = self
             .sessions
             .iter_mut()
@@ -6775,7 +7285,7 @@ impl ChatScreen {
             }
             let mut switched = None;
             if self.selected_session.as_deref() == Some(session.id.as_str()) {
-                self.permission_mode = session.permission_mode;
+                self.permission_mode = shown_mode;
                 // Follow a switch the task made, here or on another surface;
                 // a pick waiting for the next message stays.
                 if existing.model != session.model {
@@ -6787,6 +7297,10 @@ impl ChatScreen {
                 self.apply_session_model(&switched, cx);
             }
         } else {
+            // A selected task without a row yet still follows its computer's answer.
+            if self.selected_session.as_deref() == Some(session.id.as_str()) {
+                self.permission_mode = shown_mode;
+            }
             self.sessions.insert(0, session);
         }
         self.sync_sidebar(cx);
@@ -7174,6 +7688,14 @@ impl ChatScreen {
         self.loading_timeline.clear();
         self.finished_runs.clear();
         self.active_runs = snapshot.status.active_runs;
+        // The snapshot does not say which runs compact, and a compaction's
+        // end may have come while this window was away: forget them all
+        // rather than leave one Compacting until its run ends. One that
+        // started since comes back with the buffered events replayed next.
+        self.compacting_runs.clear();
+        // Reads asked of the connection before may answer for what the
+        // host had then.
+        self.forget_context_reads();
         self.pending_questions.clear();
         self.question_selected.clear();
         self.sessions = snapshot.bootstrap.sessions;
@@ -7186,6 +7708,8 @@ impl ChatScreen {
         if self.selection_generation == selection {
             if let Some(detail) = snapshot.selected {
                 self.snapshot_revision = detail.timeline_revision;
+                // The sidebar keeps this row across the drop; a refused mode step returns to it.
+                self.upsert_session(detail.session.clone(), cx);
                 self.set_active_session(detail.session, detail.timeline, HashMap::new(), cx);
                 self.set_queue(detail.queue.items);
             } else if let Some(deleted) = self.selected_session.clone() {
@@ -7198,6 +7722,9 @@ impl ChatScreen {
         if self.draft {
             self.refresh_draft_mcp(cx);
         }
+        // A read of a task's mode that was on its way may be lost with
+        // the connection.
+        self.read_unconfirmed_modes(cx);
     }
 
     /// Apply one event; returns false when nothing visible changed.
@@ -7381,6 +7908,7 @@ impl ChatScreen {
                     return false;
                 }
                 self.active_runs = status.active_runs;
+                self.retain_running_compactions();
                 // Run membership decides the inbox sections: a task woken
                 // from elsewhere moves the moment the snapshot lands.
                 self.sync_sidebar(cx);
@@ -7389,7 +7917,15 @@ impl ChatScreen {
                 return self.upsert_session(session, cx);
             }
             AgentServiceEvent::SessionUpdated { session, .. } => {
-                return self.upsert_session(session, cx);
+                self.note_reported_session(&session);
+                let selected = self.is_selected(&session.id);
+                let changed = self.upsert_session(session, cx);
+                // A compaction asked for elsewhere, without a run, ends with
+                // this update alone; the task's context may have moved.
+                if selected {
+                    self.refresh_context_usage(cx);
+                }
+                return changed;
             }
             AgentServiceEvent::TimelineItem {
                 session_id,
@@ -7537,6 +8073,7 @@ impl ChatScreen {
         }
         match event {
             AgentRunEvent::SessionUpdated(session) => {
+                self.note_reported_session(&session);
                 return self.upsert_session(session, cx);
             }
             AgentRunEvent::Started => {
@@ -7602,8 +8139,28 @@ impl ChatScreen {
                     self.notice = Some(message.into());
                 }
             }
-            // The reload that follows shows the compaction's notice.
-            AgentRunEvent::Compacting | AgentRunEvent::Compacted => return false,
+            // The reload that follows shows the compaction's notice; the
+            // frame says it is under way meanwhile. Each task keeps its own,
+            // so leaving and coming back mid-compaction still shows it.
+            AgentRunEvent::Compacting => {
+                if !self.compacting_runs.insert(session_id.to_string())
+                    || !self.is_selected(session_id)
+                {
+                    return false;
+                }
+            }
+            AgentRunEvent::Compacted => {
+                self.compacting_runs.remove(session_id);
+                if !self.is_selected(session_id) {
+                    return false;
+                }
+                self.refresh_context_usage(cx);
+            }
+            AgentRunEvent::CompactionStopped => {
+                if !self.compacting_runs.remove(session_id) || !self.is_selected(session_id) {
+                    return false;
+                }
+            }
             AgentRunEvent::HistoryReplaced => {
                 if self.is_selected(session_id) {
                     // Replace history only; the run keeps flowing.
@@ -7635,6 +8192,9 @@ impl ChatScreen {
                     .is_none_or(|active| active == run_id);
                 if owns_session {
                     self.active_runs.remove(session_id);
+                    // A compaction cannot outlive its run, whatever its
+                    // own end said or failed to say.
+                    self.compacting_runs.remove(session_id);
                     // The markers follow the latest terminal: a completion
                     // or a failure off screen sets one; a stop sets none.
                     // Opening the task (`set_active_session`) is the only
@@ -7665,9 +8225,6 @@ impl ChatScreen {
                             self.subagent_epoch += 1;
                         }
                     }
-                    // The watcher covers checkouts; this catches a
-                    // change that landed between two events.
-                    self.read_branch(cx);
                     // The run that asked is gone (stopped or failed): its
                     // questions would block the composer forever.
                     self.clear_session_questions(session_id, cx);
@@ -7957,7 +8514,6 @@ impl Render for ChatScreen {
                                 input,
                                 &self.question_selected,
                                 &key_labels,
-                                self.permission_mode,
                                 &self.messages,
                                 cx,
                             ),
@@ -9091,11 +9647,23 @@ impl ChatScreen {
         !self.plan.is_empty() && (self.plan_done < self.plan.len() || self.plan_hold.is_some())
     }
 
-    /// Replace the session's MCP servers and the enabled count the
-    /// composer chip shows.
+    /// Replace the session's MCP servers and what the composer shows of
+    /// them.
     fn set_session_mcp(&mut self, servers: Vec<AgentSessionMcpServer>) {
-        self.mcp_enabled_count = servers.iter().filter(|server| server.enabled).count();
         self.session_mcp = servers;
+        self.count_enabled_integrations();
+    }
+
+    /// The count of integrations that are on, and their names for the
+    /// tooltip, worked out when they change rather than in render.
+    fn count_enabled_integrations(&mut self) {
+        let enabled = self.session_mcp.iter().filter(|server| server.enabled);
+        self.mcp_enabled_count = enabled.clone().count();
+        self.integrations_on_names = enabled
+            .map(|server| server.display_name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+            .into();
     }
 
     /// Raise a desktop notification when enabled and the window is not
@@ -9228,65 +9796,6 @@ impl ChatScreen {
                     .child(when),
             )
     }
-}
-
-/// The directory that holds `HEAD` for a checkout, or `None` when `root`
-/// is not one. Supports worktrees, whose `.git` is a file that points at
-/// the real git dir.
-fn git_dir(root: &std::path::Path) -> Option<std::path::PathBuf> {
-    let dot_git = root.join(".git");
-    if dot_git.is_dir() {
-        return Some(dot_git);
-    }
-    let pointer = std::fs::read_to_string(&dot_git).ok()?;
-    let target = pointer.trim().strip_prefix("gitdir:")?.trim();
-    let target = std::path::Path::new(target);
-    Some(if target.is_absolute() {
-        target.to_path_buf()
-    } else {
-        root.join(target)
-    })
-}
-
-/// Current git branch from a git dir, or the short commit id when HEAD
-/// is detached. `None` when there is no readable `HEAD`.
-fn git_branch(git_dir: &std::path::Path) -> Option<String> {
-    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
-    let head = head.trim();
-    match head.strip_prefix("ref: ") {
-        Some(reference) => Some(
-            reference
-                .strip_prefix("refs/heads/")
-                .unwrap_or(reference)
-                .to_string(),
-        ),
-        // Detached: a hex id. Anything else is a corrupt HEAD.
-        None => head
-            .get(..7)
-            .filter(|id| id.bytes().all(|byte| byte.is_ascii_hexdigit()))
-            .map(str::to_string),
-    }
-}
-
-/// True when a watcher event means the branch may have changed: a semantic
-/// change to a `HEAD` path (write, create, remove, or the rename pair of an
-/// atomic replacement), or a rescan the backend requires. Access-only events
-/// (open, read, close) are dropped: the branch read they would trigger emits
-/// those same events again under Linux inotify, looping the watcher at full
-/// CPU while idle (#945). Real writes still arrive as `Modify` on every
-/// backend, so no true change is lost; `Any`/`Other` stay forwarded for
-/// backends that cannot classify.
-fn head_change_event(event: &notify::Event) -> bool {
-    if event.need_rescan() {
-        return true;
-    }
-    if matches!(event.kind, notify::EventKind::Access(_)) {
-        return false;
-    }
-    event
-        .paths
-        .iter()
-        .any(|path| path.file_name().is_some_and(|name| name == "HEAD"))
 }
 
 /// Section heading in the sidebar.

@@ -167,6 +167,9 @@ impl ChatScreen {
                 || self.runtime_error.is_some();
             if !prepared.fence.cancelled()
                 && (recovering
+                    // A mode change for the task is on its way; its answer
+                    // dispatches again.
+                    || self.mode_change_pending(session)
                     || self.sending_previews.values().any(|preview| {
                         preview.session.as_ref() == Some(session) && preview.admitting()
                     })

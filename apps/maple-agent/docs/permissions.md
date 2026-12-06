@@ -1,7 +1,7 @@
 # Permission modes
 
-Each task has a mode, set on the composer's chip. It says what the task may do
-without asking.
+Each task has a mode, set from the composer: a new task's `+` menu, or the
+frame around a task's composer. It says what the task may do without asking.
 
 | Mode | Runs without asking | Asks about |
 | --- | --- | --- |
@@ -9,14 +9,26 @@ without asking.
 | Auto | Everything that doesn't look dangerous | What looks dangerous |
 | Full access | Everything | Nothing |
 
-A change applies from the task's next tool call, including during a run. A new
-task starts in the mode last picked for a new task, and in Auto if none ever
-was. Tasks saved before modes existed keep Full access, and so do tasks created
-over ACP, which has no session modes.
+A change applies from the task's next tool call, including during a run. While
+a change is on its way to the computer, the composer starts nothing new: Send,
+Steer, a skill and a queued message's send-now button wait, disabled, and Enter
+keeps the draft, so no new message starts under the mode the change replaces.
+A turn already running keeps the mode the computer has until the change lands.
+Once the change lands, or is refused, send again. If its answer is lost on the
+way back, as when the connection drops or the reply times out once the change
+was sent, the computer may have made it: the chip shows whichever of the two
+modes allows more, and the task starts nothing until Maple reads which mode the
+task has. If another window changes the
+mode at the same moment and the order of the two can't be told, the chip shows
+the one that allows more until the computer next reports the task, so it never
+shows less access than the task may have. A new task starts in the mode last
+picked for a new task, and in Auto if none ever was. Tasks saved before modes
+existed keep Full access, and so do tasks created over ACP, which has no
+session modes.
 
 Modes work the same on a [paired computer](remote-access.md). The computer that
 runs the task judges its calls with its own account, and the computer you are
-using shows the chip and the requests. Changing a remote task's mode needs that
+using shows the mode and the requests. Changing a remote task's mode needs that
 computer to run a version that offers it; an older one keeps the task's mode
 and asks to be updated. A new task started there opens in the mode that
 computer gave it, with your message kept in the composer, so nothing runs in a
@@ -74,7 +86,10 @@ so an identical call is judged again.
 
 A request names its call by the model's id for it, which the call's transcript
 row also carries, so the transcript marks the step that waits and keeps the
-answer on that step. A request from a host without the id marks no step.
+answer on that step. A request from a host without the id marks no step. It
+also names the mode its call was judged in, and its card says that mode
+asked, even after the task's mode has changed; from a host that does not
+send it, the card names no mode.
 
 Starting an external agent is an ordinary tool call and is judged like any
 other. Auto treats non-secret follow-up instructions and requests for findings in

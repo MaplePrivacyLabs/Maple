@@ -2206,7 +2206,7 @@ mod state_tests {
         assert_eq!(cx.debug_bounds("host-reconnecting"), None);
         // A saved task's top bar names neither the task nor its folder: the
         // sidebar lists it under its project.
-        for absent in ["header-title", "root-picker", "project-branch"] {
+        for absent in ["header-title", "root-picker"] {
             assert_eq!(cx.debug_bounds(absent), None, "{absent}");
         }
         let slot = cx.debug_bounds("navigation-loading-slot").unwrap();
@@ -2327,8 +2327,46 @@ mod state_tests {
                     reason: maple_agent::agent::AgentPermissionReason::SendsOut,
                     tool: "bash".to_string(),
                     action: "git push".to_string(),
+                    mode: None,
                 }),
             }],
+        }
+    }
+
+    /// A permission card names the mode its request came from, which the
+    /// task may have left while it waits; from a host that does not say,
+    /// none, since the mode in force may not be the one that asked.
+    #[gpui::test]
+    fn a_permission_card_names_the_mode_that_asked(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        const READ_ONLY_ASKED: &str =
+            "question-card-mode-hint: Read only asks before actions like this";
+        const AUTO_ASKED: &str = "question-card-mode-hint: Auto asks before actions like this";
+        for asked in [Some(AgentPermissionMode::ReadOnly), None] {
+            let (_chat, cx) = chat_window(cx, |this, cx| {
+                this.replace_timeline(vec![user_item("u1", "hi")]);
+                // The task is in Auto now; Read only judged the call.
+                this.permission_mode = AgentPermissionMode::Auto;
+                let mut event = permission_event("asked", Some("call"));
+                if let AgentServiceEvent::Question { questions, .. } = &mut event
+                    && let Some(prompt) = questions[0].permission.as_mut()
+                {
+                    prompt.mode = asked;
+                }
+                this.handle_service_event(event, cx);
+            });
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("question-card").is_some(), "the card shows");
+            assert!(
+                cx.debug_bounds(AUTO_ASKED).is_none(),
+                "the mode in force now did not ask: {asked:?}"
+            );
+            assert_eq!(
+                cx.debug_bounds(READ_ONLY_ASKED).is_some(),
+                asked.is_some(),
+                "the card names the mode that asked, when the host says"
+            );
         }
     }
 
@@ -5026,6 +5064,765 @@ mod state_tests {
         });
     }
 
+    /// Mode steps go to the host one at a time: a step made while another
+    /// is on its way waits for that answer, and only the latest waiting step
+    /// is sent. A stale answer or update never moves the chip off the step
+    /// still to come.
+    #[gpui::test]
+    fn mode_steps_go_one_at_a_time(cx: &mut TestAppContext) {
+        use maple_agent::agent::AgentPermissionMode;
+        let root = absolute_fixture_root("work");
+        let (chat, cx) = chat_window(cx, |this, _| {
+            this.project_root = Some(root.clone());
+        });
+        chat.update(cx, |this, cx| {
+            let mut task = summary_at("s1", "Task", &root);
+            task.permission_mode = AgentPermissionMode::FullAccess;
+            this.sessions = vec![task.clone()];
+            this.selected_session = Some("s1".into());
+            this.permission_mode = AgentPermissionMode::FullAccess;
+
+            this.set_permission_mode(AgentPermissionMode::Auto, cx);
+            this.set_permission_mode(AgentPermissionMode::ReadOnly, cx);
+            let save = &this.mode_saves["s1"];
+            assert_eq!(save.sent, AgentPermissionMode::Auto, "one change goes");
+            assert_eq!(
+                save.next,
+                Some(AgentPermissionMode::ReadOnly),
+                "the next waits for its answer"
+            );
+            assert_eq!(this.permission_mode, AgentPermissionMode::ReadOnly);
+
+            // The host reports the first step while the second waits.
+            let mut auto = task.clone();
+            auto.permission_mode = AgentPermissionMode::Auto;
+            this.upsert_session(auto.clone(), cx);
+            assert_eq!(
+                this.permission_mode,
+                AgentPermissionMode::ReadOnly,
+                "an update for the earlier step leaves the chip on the later one"
+            );
+            this.land_permission_mode("s1", AgentPermissionMode::FullAccess, Ok(auto), cx);
+            assert_eq!(this.permission_mode, AgentPermissionMode::ReadOnly);
+            let save = &this.mode_saves["s1"];
+            assert_eq!(
+                (save.sent, save.next),
+                (AgentPermissionMode::ReadOnly, None),
+                "the waiting step goes once the first is answered"
+            );
+
+            // Stepping back to the mode on its way sends nothing more.
+            this.set_permission_mode(AgentPermissionMode::Auto, cx);
+            this.set_permission_mode(AgentPermissionMode::ReadOnly, cx);
+            assert_eq!(this.mode_saves["s1"].next, None);
+        });
+    }
+
+    /// A refused step, such as one an older paired computer cannot make,
+    /// drops the steps waiting behind it and puts the chip back on the mode
+    /// the task has, never on a step between.
+    #[gpui::test]
+    fn a_refused_step_leaves_the_chip_on_the_tasks_own_mode(cx: &mut TestAppContext) {
+        use maple_agent::agent::AgentPermissionMode;
+        let root = absolute_fixture_root("work");
+        let (chat, cx) = chat_window(cx, |this, _| {
+            this.project_root = Some(root.clone());
+        });
+        let refusal = || {
+            crate::ui::task::Failure::Host(crate::backend::HostFailure::new(
+                "remote-permissions-unsupported",
+                "Update Maple on the remote computer to change permissions from here.",
+            ))
+        };
+        chat.update(cx, |this, cx| {
+            let mut task = summary_at("s1", "Task", &root);
+            task.permission_mode = AgentPermissionMode::FullAccess;
+            this.sessions = vec![task];
+            this.selected_session = Some("s1".into());
+            this.permission_mode = AgentPermissionMode::FullAccess;
+            this.set_permission_mode(AgentPermissionMode::Auto, cx);
+            this.set_permission_mode(AgentPermissionMode::ReadOnly, cx);
+            this.land_permission_mode("s1", AgentPermissionMode::FullAccess, Err(refusal()), cx);
+            assert_eq!(
+                this.permission_mode,
+                AgentPermissionMode::FullAccess,
+                "the chip shows the task's mode, not the step between"
+            );
+            assert!(this.mode_saves.is_empty(), "the waiting step is dropped");
+            assert!(this.notice.is_some(), "and says why");
+        });
+    }
+
+    /// A change whose answer is lost once the request may have reached the
+    /// host, as when the connection drops or the reply times out, may have
+    /// been made. The chip shows the mode that allows more, nothing starts
+    /// on the task, and the host's word on the task's mode, read afresh,
+    /// settles both: here it made the first change and not the second.
+    #[gpui::test]
+    fn a_lost_mode_answer_waits_for_the_tasks_mode(cx: &mut TestAppContext) {
+        use crate::ui::chat::composer::PrimaryAction;
+        use maple_agent::agent::AgentPermissionMode::{FullAccess, ReadOnly};
+        let root = absolute_fixture_root("work");
+        let (chat, cx) = chat_window(cx, |this, _| {
+            this.project_root = Some(root.clone());
+        });
+        chat.update(cx, |this, cx| {
+            let mut task = summary_at("s1", "Task", &root);
+            task.permission_mode = ReadOnly;
+            this.sessions = vec![task.clone()];
+            this.selected_session = Some("s1".into());
+            this.permission_mode = ReadOnly;
+            let composer = this.composer.clone().unwrap();
+            let sent = |this: &ChatScreen| {
+                this.sending_previews
+                    .values()
+                    .any(|send| send.session.as_deref() == Some("s1"))
+            };
+            let send = |this: &ChatScreen| this.primary_action(false, false, false, true, true);
+            let with_mode = |mode| {
+                let mut task = task.clone();
+                task.permission_mode = mode;
+                task
+            };
+            let lost = |code: &str, message: &str| {
+                Err(UiFailure::Host(crate::backend::HostFailure::new(
+                    code, message,
+                )))
+            };
+
+            // Full access goes out; the host saves it, and its answer is lost.
+            this.set_permission_mode(FullAccess, cx);
+            this.land_permission_mode(
+                "s1",
+                ReadOnly,
+                lost(
+                    "host-disconnected-retry",
+                    "The Maple host disconnected. Reconnect before retrying.",
+                ),
+                cx,
+            );
+            assert_eq!(
+                this.permission_mode, FullAccess,
+                "the chip never shows less than the task may have"
+            );
+            assert!(this.mode_saves.is_empty());
+            assert!(this.notice.is_some(), "and says it could not confirm");
+            assert_eq!(send(this), PrimaryAction::Idle, "Send waits, disabled");
+            composer.update(cx, |input, cx| input.set_text("clean the build", cx));
+            this.send_text("clean the build".into(), cx);
+            this.steer_text("clean the build".into(), cx);
+            assert!(!sent(this), "nothing starts until the host says");
+            assert_eq!(composer.read(cx).text(), "clean the build");
+            let read = this.mode_unconfirmed["s1"];
+            this.land_task_mode("s1", read, Ok(Some(with_mode(FullAccess))), cx);
+            assert_eq!(this.permission_mode, FullAccess);
+            assert_eq!(send(this), PrimaryAction::Send);
+
+            // Read only goes out and times out before it reaches the host.
+            this.set_permission_mode(ReadOnly, cx);
+            this.land_permission_mode(
+                "s1",
+                FullAccess,
+                lost("unknown", "Remote request header timed out"),
+                cx,
+            );
+            assert_eq!(this.permission_mode, FullAccess);
+            assert!(this.selected_mode_change_pending());
+            // An older read's answer does not settle it.
+            this.land_task_mode("s1", read, Ok(Some(with_mode(ReadOnly))), cx);
+            assert!(this.selected_mode_change_pending());
+            let read = this.mode_unconfirmed["s1"];
+            this.land_task_mode("s1", read, Err(UiFailure::from("timed out")), cx);
+            assert!(
+                this.selected_mode_change_pending(),
+                "a read that fails leaves it waiting"
+            );
+            this.land_task_mode("s1", read, Ok(Some(with_mode(FullAccess))), cx);
+            assert_eq!(this.permission_mode, FullAccess, "the task's own mode");
+            assert!(!this.selected_mode_change_pending());
+            this.send_text("clean the build".into(), cx);
+            assert!(sent(this), "and the draft sends under it");
+        });
+    }
+
+    /// A refused second step goes back to the mode the first one gave the
+    /// task, even when the screen holds no row for the task to read it
+    /// from, and such a task's chip still follows what its computer says.
+    #[gpui::test]
+    fn a_refused_second_step_goes_back_to_the_first(cx: &mut TestAppContext) {
+        use maple_agent::agent::AgentPermissionMode;
+        let root = absolute_fixture_root("work");
+        let (chat, cx) = chat_window(cx, |this, _| {
+            this.project_root = Some(root.clone());
+        });
+        let refusal = || {
+            crate::ui::task::Failure::Host(crate::backend::HostFailure::new(
+                "remote-permissions-unsupported",
+                "Update Maple on the remote computer to change permissions from here.",
+            ))
+        };
+        chat.update(cx, |this, cx| {
+            let mut task = summary_at("s1", "Task", &root);
+            task.permission_mode = AgentPermissionMode::FullAccess;
+            this.sessions = vec![task.clone()];
+            this.selected_session = Some("s1".into());
+            this.permission_mode = AgentPermissionMode::FullAccess;
+            this.set_permission_mode(AgentPermissionMode::Auto, cx);
+            this.set_permission_mode(AgentPermissionMode::ReadOnly, cx);
+            let mut auto = task.clone();
+            auto.permission_mode = AgentPermissionMode::Auto;
+            this.land_permission_mode("s1", AgentPermissionMode::FullAccess, Ok(auto), cx);
+            // A list that lacks the task replaces the rows meanwhile.
+            this.sessions.clear();
+            let before = this.mode_saves["s1"].before;
+            this.land_permission_mode("s1", before, Err(refusal()), cx);
+            assert_eq!(
+                this.permission_mode,
+                AgentPermissionMode::Auto,
+                "the chip shows the mode the task has, not the one before it"
+            );
+
+            // Still without a row, the computer reports another change.
+            let mut read_only = task;
+            read_only.permission_mode = AgentPermissionMode::ReadOnly;
+            this.upsert_session(read_only, cx);
+            assert_eq!(
+                this.permission_mode,
+                AgentPermissionMode::ReadOnly,
+                "a task the screen had no row for still shows its computer's mode"
+            );
+        });
+    }
+
+    /// A reconnect reopens the task from the host's answer, which carries no
+    /// task list. The task's row takes that answer too: a refused mode step
+    /// goes back to the row's mode, and the mode may have changed elsewhere
+    /// while this window was away.
+    #[gpui::test]
+    fn a_reconnect_brings_the_open_tasks_row_up_to_date(cx: &mut TestAppContext) {
+        use maple_agent::agent::AgentPermissionMode;
+        let root = absolute_fixture_root("work");
+        let (chat, cx) = chat_window(cx, |this, _| {
+            this.project_root = Some(root.clone());
+        });
+        chat.update(cx, |this, cx| {
+            let mut task = summary_at("s1", "Task", &root);
+            task.permission_mode = AgentPermissionMode::Auto;
+            this.sessions = vec![task.clone()];
+            this.selected_session = Some("s1".into());
+            this.permission_mode = AgentPermissionMode::Auto;
+            // Set to Full access on the computer while this window was away.
+            task.permission_mode = AgentPermissionMode::FullAccess;
+            this.apply_recovery_snapshot(
+                crate::backend::RecoverySnapshot {
+                    bootstrap: crate::backend::LocalBootstrap {
+                        project_root: None,
+                        recent_roots: Vec::new(),
+                        latest: None,
+                        sessions: Vec::new(),
+                        questions: Vec::new(),
+                    },
+                    status: maple_agent::agent::AgentRuntimeStatus {
+                        running: true,
+                        project_root: None,
+                        model: None,
+                        active_runs: std::collections::HashMap::new(),
+                    },
+                    selected: Some(maple_agent::agent::AgentSessionDetail {
+                        timeline_revision: 1,
+                        session: task,
+                        timeline: Vec::new(),
+                        mcp_errors: Vec::new(),
+                        queue: maple_agent::agent::AgentDesktopQueueSnapshot {
+                            revision: 1,
+                            items: Vec::new(),
+                        },
+                    }),
+                },
+                this.selection_generation,
+                cx,
+            );
+            assert_eq!(this.permission_mode, AgentPermissionMode::FullAccess);
+            let mode_in = |sessions: &[AgentSessionSummary]| {
+                sessions
+                    .iter()
+                    .find(|task| task.id == "s1")
+                    .map(|task| task.permission_mode)
+            };
+            assert_eq!(
+                mode_in(&this.sessions),
+                Some(AgentPermissionMode::FullAccess),
+                "the task's row takes the host's answer"
+            );
+            assert_eq!(
+                mode_in(&this.sidebar.read(cx).navigation_sessions()),
+                Some(AgentPermissionMode::FullAccess),
+                "and so does the sidebar's, which a page refresh keeps"
+            );
+        });
+    }
+
+    /// Nothing starts on a task while a mode change for it is on its way:
+    /// the host still enforces the mode the change replaces. Enter, a steer
+    /// and a skill all wait, Send shows it, and the draft stays. Once the
+    /// change lands one Enter sends it; a refused change sends nothing and
+    /// leaves the draft to send.
+    #[gpui::test]
+    fn a_send_waits_for_the_tasks_mode_change(cx: &mut TestAppContext) {
+        use crate::ui::chat::composer::PrimaryAction;
+        use maple_agent::agent::AgentPermissionMode;
+        let root = absolute_fixture_root("work");
+        let (chat, cx) = chat_window(cx, |this, _| {
+            this.project_root = Some(root.clone());
+        });
+        let refusal = || {
+            crate::ui::task::Failure::Host(crate::backend::HostFailure::new(
+                "remote-permissions-unsupported",
+                "Update Maple on the remote computer to change permissions from here.",
+            ))
+        };
+        chat.update(cx, |this, cx| {
+            let mut task = summary_at("s1", "Task", &root);
+            task.permission_mode = AgentPermissionMode::FullAccess;
+            this.sessions = vec![task.clone()];
+            this.selected_session = Some("s1".into());
+            this.permission_mode = AgentPermissionMode::FullAccess;
+            this.slash_commands = vec![AgentSlashCommand {
+                name: "deploy".to_string(),
+                description: "Deploy the app".to_string(),
+                input_hint: None,
+            }];
+            let composer = this.composer.clone().unwrap();
+            let sent = |this: &ChatScreen| {
+                this.sending_previews
+                    .values()
+                    .any(|send| send.session.as_deref() == Some("s1"))
+            };
+            let with_mode = |mode| {
+                let mut task = task.clone();
+                task.permission_mode = mode;
+                task
+            };
+            let send = |this: &ChatScreen| this.primary_action(false, false, false, true, true);
+
+            // Full access, then Auto and Read only while the first is on its way.
+            this.set_permission_mode(AgentPermissionMode::Auto, cx);
+            this.set_permission_mode(AgentPermissionMode::ReadOnly, cx);
+            assert_eq!(this.permission_mode, AgentPermissionMode::ReadOnly);
+            assert_eq!(send(this), PrimaryAction::Idle, "Send waits, disabled");
+            composer.update(cx, |input, cx| input.set_text("clean the build", cx));
+            this.send_text("clean the build".into(), cx);
+            this.steer_text("clean the build".into(), cx);
+            assert!(!sent(this), "nothing starts while the host has Full access");
+            assert_eq!(
+                composer.read(cx).text(),
+                "clean the build",
+                "the draft stays"
+            );
+            // A skill waits before it is resolved, so its answer cannot
+            // start it once the change is refused.
+            composer.update(cx, |input, cx| input.set_text("/deploy staging", cx));
+            this.send_text("/deploy staging".into(), cx);
+            assert_eq!(this.notice, None, "no skill is loading");
+            assert_eq!(composer.read(cx).text(), "/deploy staging");
+            composer.update(cx, |input, cx| input.set_text("clean the build", cx));
+
+            this.land_permission_mode(
+                "s1",
+                AgentPermissionMode::FullAccess,
+                Ok(with_mode(AgentPermissionMode::Auto)),
+                cx,
+            );
+            this.send_text("clean the build".into(), cx);
+            assert!(!sent(this), "nor under Auto, while Read only is on its way");
+            let before = this.mode_saves["s1"].before;
+            this.land_permission_mode(
+                "s1",
+                before,
+                Ok(with_mode(AgentPermissionMode::ReadOnly)),
+                cx,
+            );
+            assert!(!sent(this), "a change that lands sends nothing itself");
+            assert_eq!(composer.read(cx).text(), "clean the build");
+            assert_eq!(send(this), PrimaryAction::Send);
+            this.send_text("clean the build".into(), cx);
+            assert!(
+                sent(this),
+                "one Enter sends once the task has the mode the chip shows"
+            );
+            assert_eq!(composer.read(cx).text(), "");
+
+            // A refused change sends nothing; the message stays a draft.
+            this.sending_previews.clear();
+            this.set_permission_mode(AgentPermissionMode::FullAccess, cx);
+            composer.update(cx, |input, cx| input.set_text("and again", cx));
+            this.steer_text("and again".into(), cx);
+            assert!(!sent(this), "a steer waits too");
+            this.land_permission_mode("s1", AgentPermissionMode::ReadOnly, Err(refusal()), cx);
+            assert_eq!(
+                this.permission_mode,
+                AgentPermissionMode::ReadOnly,
+                "the chip shows the mode the task has"
+            );
+            assert!(
+                !sent(this),
+                "nothing goes under a mode the user did not see"
+            );
+            assert_eq!(composer.read(cx).text(), "and again");
+        });
+    }
+
+    /// A queued message's edit submitted while the task's mode change is on
+    /// its way waits like any send. Escape then puts back the draft the
+    /// edit stashed, and the change landing sends neither of them.
+    #[gpui::test]
+    fn a_queue_edit_dropped_while_the_mode_saves_sends_nothing(cx: &mut TestAppContext) {
+        use maple_agent::agent::AgentPermissionMode;
+        let root = absolute_fixture_root("work");
+        let (chat, cx) = chat_window(cx, |this, _| {
+            this.project_root = Some(root.clone());
+        });
+        chat.update(cx, |this, cx| {
+            let mut task = summary_at("s1", "Task", &root);
+            task.permission_mode = AgentPermissionMode::FullAccess;
+            this.sessions = vec![task.clone()];
+            this.selected_session = Some("s1".into());
+            this.permission_mode = AgentPermissionMode::FullAccess;
+            let composer = this.composer.clone().unwrap();
+            this.queue_edit = Some(QueueEdit {
+                queue_id: "q1".to_string(),
+                draft: "half a thought".to_string(),
+            });
+            composer.update(cx, |input, cx| {
+                input.set_text("the queued message, edited", cx)
+            });
+
+            this.set_permission_mode(AgentPermissionMode::ReadOnly, cx);
+            this.send_text("the queued message, edited".into(), cx);
+            assert!(this.sending_previews.is_empty(), "the edit waits");
+            assert!(this.queue_edit.is_some(), "and is still open");
+            this.escape(cx);
+            assert!(this.queue_edit.is_none());
+            assert_eq!(composer.read(cx).text(), "half a thought");
+
+            let mut read_only = task;
+            read_only.permission_mode = AgentPermissionMode::ReadOnly;
+            this.land_permission_mode("s1", AgentPermissionMode::FullAccess, Ok(read_only), cx);
+            assert!(
+                this.sending_previews.is_empty(),
+                "the draft the user never sent stays unsent"
+            );
+            assert_eq!(composer.read(cx).text(), "half a thought");
+        });
+    }
+
+    /// A queued message's Steer waits while the task's mode change is on
+    /// its way, as Send does: it asks the host for nothing, and the message
+    /// stays queued for a Steer once the change lands.
+    #[gpui::test]
+    fn a_queued_steer_waits_for_the_tasks_mode_change(cx: &mut TestAppContext) {
+        use maple_agent::agent::AgentPermissionMode;
+        let root = absolute_fixture_root("work");
+        let (chat, cx) = chat_window(cx, |this, _| {
+            this.project_root = Some(root.clone());
+        });
+        chat.update(cx, |this, cx| {
+            let mut task = summary_at("s1", "Task", &root);
+            task.permission_mode = AgentPermissionMode::FullAccess;
+            this.sessions = vec![task];
+            this.selected_session = Some("s1".into());
+            this.permission_mode = AgentPermissionMode::FullAccess;
+            this.active_runs.insert("s1".into(), "r1".into());
+            this.set_queue(vec![maple_agent::agent::AgentQueuedMessage {
+                queue_id: "q1".into(),
+                message_id: "m1".into(),
+                session_id: "s1".into(),
+                text: "then deploy".into(),
+                attachments: Vec::new(),
+                created_ms: 0,
+            }]);
+            this.set_permission_mode(AgentPermissionMode::ReadOnly, cx);
+            this.steer_queued("q1", cx);
+            assert!(!this.queue_busy, "the steer does not start");
+            assert!(this.sending_previews.is_empty());
+            assert_eq!(this.queue.len(), 1, "the message stays queued");
+        });
+    }
+
+    /// A mode change begun after a Steer's click, while the Steer fetches
+    /// its message, holds it too: the message stays queued, unsent, and
+    /// Steer is there again once the change lands.
+    #[gpui::test]
+    fn a_mode_change_begun_during_a_steers_fetch_keeps_it_queued(cx: &mut TestAppContext) {
+        use maple_agent::agent::AgentPermissionMode;
+        let root = absolute_fixture_root("work");
+        let (chat, cx) = chat_window(cx, |this, _| {
+            this.project_root = Some(root.clone());
+        });
+        chat.update(cx, |this, cx| {
+            let mut task = summary_at("s1", "Task", &root);
+            task.permission_mode = AgentPermissionMode::FullAccess;
+            this.sessions = vec![task.clone()];
+            this.selected_session = Some("s1".into());
+            this.permission_mode = AgentPermissionMode::FullAccess;
+            this.active_runs.insert("s1".into(), "r1".into());
+            let queued = maple_agent::agent::AgentQueuedMessage {
+                queue_id: "q1".into(),
+                message_id: "m1".into(),
+                session_id: "s1".into(),
+                text: "then deploy".into(),
+                attachments: Vec::new(),
+                created_ms: 0,
+            };
+            this.set_queue(vec![queued.clone()]);
+            // The click finds no change on its way and fetches the message;
+            // the change begins before the fetch answers.
+            this.steer_queued("q1", cx);
+            assert!(this.queue_busy, "the steer fetches its message");
+            this.set_permission_mode(AgentPermissionMode::ReadOnly, cx);
+            let generation = this.selection_generation;
+            this.land_queued_steer(generation, "s1", "q1".into(), Ok(queued), cx);
+            assert!(!this.queue_busy);
+            assert!(this.sending_previews.is_empty(), "nothing is sent");
+            assert_eq!(this.queue.len(), 1, "the message stays queued");
+
+            task.permission_mode = AgentPermissionMode::ReadOnly;
+            this.land_permission_mode("s1", AgentPermissionMode::FullAccess, Ok(task), cx);
+            this.steer_queued("q1", cx);
+            assert!(this.queue_busy, "Steer is there again");
+        });
+    }
+
+    /// A mode change on its way belongs to its task: another task opened
+    /// meanwhile shows its own mode, the change's answer, a refusal too,
+    /// lands on its own task alone, and coming back shows the mode that task
+    /// has.
+    #[gpui::test]
+    fn a_mode_change_on_its_way_stays_with_its_task(cx: &mut TestAppContext) {
+        use maple_agent::agent::AgentPermissionMode;
+        let root = absolute_fixture_root("work");
+        let (chat, cx) = chat_window(cx, |this, _| {
+            this.project_root = Some(root.clone());
+        });
+        let refusal = || {
+            crate::ui::task::Failure::Host(crate::backend::HostFailure::new(
+                "remote-permissions-unsupported",
+                "Update Maple on the remote computer to change permissions from here.",
+            ))
+        };
+        chat.update(cx, |this, cx| {
+            let mut one = summary_at("s1", "One", &root);
+            one.permission_mode = AgentPermissionMode::FullAccess;
+            let mut two = summary_at("s2", "Two", &root);
+            two.permission_mode = AgentPermissionMode::Auto;
+            this.sessions = vec![one.clone(), two.clone()];
+            this.set_active_session(one.clone(), Vec::new(), HashMap::new(), cx);
+            assert_eq!(this.permission_mode, AgentPermissionMode::FullAccess);
+
+            // A refused change, answered while another task is open.
+            this.set_permission_mode(AgentPermissionMode::ReadOnly, cx);
+            this.set_active_session(two.clone(), Vec::new(), HashMap::new(), cx);
+            assert_eq!(this.permission_mode, AgentPermissionMode::Auto, "Two's own");
+            this.land_permission_mode("s1", AgentPermissionMode::FullAccess, Err(refusal()), cx);
+            assert_eq!(
+                this.permission_mode,
+                AgentPermissionMode::Auto,
+                "One's refusal leaves Two's chip alone"
+            );
+            assert!(this.mode_saves.is_empty());
+            this.set_active_session(one.clone(), Vec::new(), HashMap::new(), cx);
+            assert_eq!(
+                this.permission_mode,
+                AgentPermissionMode::FullAccess,
+                "One shows the mode it kept"
+            );
+
+            // Back before the answer: the chip shows the change on its way.
+            this.set_permission_mode(AgentPermissionMode::ReadOnly, cx);
+            this.set_active_session(two.clone(), Vec::new(), HashMap::new(), cx);
+            this.set_active_session(one.clone(), Vec::new(), HashMap::new(), cx);
+            assert_eq!(this.permission_mode, AgentPermissionMode::ReadOnly);
+            let mut read_only = one.clone();
+            read_only.permission_mode = AgentPermissionMode::ReadOnly;
+            this.land_permission_mode("s1", AgentPermissionMode::FullAccess, Ok(read_only), cx);
+            assert_eq!(this.permission_mode, AgentPermissionMode::ReadOnly);
+
+            // Two steps, the second refused, both answered on Two, which is
+            // on Read only by now: a mode neither step leaves on its chip.
+            this.set_permission_mode(AgentPermissionMode::FullAccess, cx);
+            this.set_permission_mode(AgentPermissionMode::Auto, cx);
+            two.permission_mode = AgentPermissionMode::ReadOnly;
+            this.upsert_session(two.clone(), cx);
+            this.set_active_session(two.clone(), Vec::new(), HashMap::new(), cx);
+            assert_eq!(this.permission_mode, AgentPermissionMode::ReadOnly);
+            let mut full = one.clone();
+            full.permission_mode = AgentPermissionMode::FullAccess;
+            this.land_permission_mode("s1", AgentPermissionMode::ReadOnly, Ok(full), cx);
+            assert_eq!(
+                this.mode_saves["s1"].sent,
+                AgentPermissionMode::Auto,
+                "One's waiting step still goes"
+            );
+            assert_eq!(
+                this.permission_mode,
+                AgentPermissionMode::ReadOnly,
+                "Two's own"
+            );
+            let before = this.mode_saves["s1"].before;
+            this.land_permission_mode("s1", before, Err(refusal()), cx);
+            assert!(this.mode_saves.is_empty());
+            assert_eq!(
+                this.permission_mode,
+                AgentPermissionMode::ReadOnly,
+                "Two's own"
+            );
+            this.set_active_session(one, Vec::new(), HashMap::new(), cx);
+            assert_eq!(
+                this.permission_mode,
+                AgentPermissionMode::FullAccess,
+                "One shows the step its computer took"
+            );
+        });
+    }
+
+    /// The host reports a mode change in an event and answers the change on
+    /// its own. An answer arriving after a newer change, such as another
+    /// window's, leaves the chip and the row on that change; one for a
+    /// change the host made after another window's still lands.
+    #[gpui::test]
+    fn a_late_mode_answer_never_undoes_a_newer_change(cx: &mut TestAppContext) {
+        use maple_agent::agent::AgentPermissionMode;
+        let root = absolute_fixture_root("work");
+        let (chat, cx) = chat_window(cx, |this, _| {
+            this.project_root = Some(root.clone());
+        });
+        chat.update(cx, |this, cx| {
+            let mut task = summary_at("s1", "Task", &root);
+            task.permission_mode = AgentPermissionMode::Auto;
+            this.sessions = vec![task.clone()];
+            this.selected_session = Some("s1".into());
+            this.permission_mode = AgentPermissionMode::Auto;
+            let with_mode = |mode| {
+                let mut task = task.clone();
+                task.permission_mode = mode;
+                task
+            };
+            let updated = |mode| AgentServiceEvent::SessionUpdated {
+                session_id: "s1".into(),
+                run_id: None,
+                session: with_mode(mode),
+            };
+            let row_mode = |this: &ChatScreen| {
+                this.sessions
+                    .iter()
+                    .find(|task| task.id == "s1")
+                    .map(|task| task.permission_mode)
+            };
+
+            // This window's Read only, then another window's Full access.
+            this.set_permission_mode(AgentPermissionMode::ReadOnly, cx);
+            this.apply_service_event(updated(AgentPermissionMode::ReadOnly), cx);
+            this.apply_service_event(updated(AgentPermissionMode::FullAccess), cx);
+            this.land_permission_mode(
+                "s1",
+                AgentPermissionMode::Auto,
+                Ok(with_mode(AgentPermissionMode::ReadOnly)),
+                cx,
+            );
+            assert_eq!(this.permission_mode, AgentPermissionMode::FullAccess);
+            assert_eq!(row_mode(this), Some(AgentPermissionMode::FullAccess));
+
+            // Another window's Auto lands on the host first, so this answer
+            // is the newer one, before its own event arrives.
+            this.set_permission_mode(AgentPermissionMode::ReadOnly, cx);
+            this.apply_service_event(updated(AgentPermissionMode::Auto), cx);
+            this.land_permission_mode(
+                "s1",
+                AgentPermissionMode::FullAccess,
+                Ok(with_mode(AgentPermissionMode::ReadOnly)),
+                cx,
+            );
+            assert_eq!(this.permission_mode, AgentPermissionMode::ReadOnly);
+            assert_eq!(row_mode(this), Some(AgentPermissionMode::ReadOnly));
+            this.apply_service_event(updated(AgentPermissionMode::ReadOnly), cx);
+            assert_eq!(this.permission_mode, AgentPermissionMode::ReadOnly);
+        });
+    }
+
+    /// Events older than a change can report its mode too, such as another
+    /// window's change and its undoing before this one. When the answer and
+    /// the events disagree, the order cannot be told, so the chip takes the
+    /// mode that allows more until the next event: it never shows less
+    /// access than the host may give, so nothing is sent believing it.
+    #[gpui::test]
+    fn an_answer_the_events_disagree_with_never_shows_less_access(cx: &mut TestAppContext) {
+        use maple_agent::agent::AgentPermissionMode;
+        let root = absolute_fixture_root("work");
+        let (chat, cx) = chat_window(cx, |this, _| {
+            this.project_root = Some(root.clone());
+        });
+        chat.update(cx, |this, cx| {
+            let mut task = summary_at("s1", "Task", &root);
+            task.permission_mode = AgentPermissionMode::ReadOnly;
+            this.sessions = vec![task.clone()];
+            this.selected_session = Some("s1".into());
+            this.permission_mode = AgentPermissionMode::ReadOnly;
+            let with_mode = |mode| {
+                let mut task = task.clone();
+                task.permission_mode = mode;
+                task
+            };
+            let updated = |mode| AgentServiceEvent::SessionUpdated {
+                session_id: "s1".into(),
+                run_id: None,
+                session: with_mode(mode),
+            };
+            let row_mode = |this: &ChatScreen| {
+                this.sessions
+                    .iter()
+                    .find(|task| task.id == "s1")
+                    .map(|task| task.permission_mode)
+            };
+
+            // Another window's Full access and its Read only land before
+            // this window's Full access, whose own event is still to come.
+            this.set_permission_mode(AgentPermissionMode::FullAccess, cx);
+            this.apply_service_event(updated(AgentPermissionMode::FullAccess), cx);
+            this.apply_service_event(updated(AgentPermissionMode::ReadOnly), cx);
+            this.land_permission_mode(
+                "s1",
+                AgentPermissionMode::ReadOnly,
+                Ok(with_mode(AgentPermissionMode::FullAccess)),
+                cx,
+            );
+            assert!(this.mode_saves.is_empty(), "sends are open again");
+            assert_eq!(
+                this.permission_mode,
+                AgentPermissionMode::FullAccess,
+                "the chip shows the access the task has"
+            );
+            assert_eq!(row_mode(this), Some(AgentPermissionMode::FullAccess));
+            this.apply_service_event(updated(AgentPermissionMode::FullAccess), cx);
+            assert_eq!(this.permission_mode, AgentPermissionMode::FullAccess);
+
+            // The same events and answer when the Read only came after this
+            // change: the chip still shows more until the next event says.
+            this.apply_service_event(updated(AgentPermissionMode::ReadOnly), cx);
+            this.set_permission_mode(AgentPermissionMode::FullAccess, cx);
+            this.apply_service_event(updated(AgentPermissionMode::FullAccess), cx);
+            this.apply_service_event(updated(AgentPermissionMode::ReadOnly), cx);
+            this.land_permission_mode(
+                "s1",
+                AgentPermissionMode::ReadOnly,
+                Ok(with_mode(AgentPermissionMode::FullAccess)),
+                cx,
+            );
+            assert_eq!(this.permission_mode, AgentPermissionMode::FullAccess);
+            this.apply_service_event(updated(AgentPermissionMode::ReadOnly), cx);
+            assert_eq!(this.permission_mode, AgentPermissionMode::ReadOnly);
+        });
+    }
+
     /// The text typed into the draft stays in the composer until the send
     /// goes out. While the create is in flight the composer shows it as
     /// waiting, the Send button and Enter keep the text; a failed create
@@ -5914,11 +6711,11 @@ mod state_tests {
         assert_eq!(rows[0].name, "docs");
     }
 
-    /// The integrations chip on the draft goes through the same handler
+    /// The integrations token on the draft goes through the same handler
     /// as on a task. It shows the rows a new task would get, read from the
-    /// configuration; a switch flipped there survives the chip being
+    /// configuration; a switch flipped there survives the menu being
     /// opened again and decides the create request; and the Send button
-    /// starts the create with that request. Before, opening the chip
+    /// starts the create with that request. Before, opening the menu
     /// emptied the rows ("No integrations available for this task").
     #[gpui::test]
     fn test_integrations_chip_lists_and_toggles_the_drafts_rows(cx: &mut TestAppContext) {
@@ -5971,12 +6768,20 @@ mod state_tests {
             );
         });
 
-        // Opening the chip again reloads the rows; the switch stays off.
+        // With none on, the token leaves once its menu closes, and the `+`
+        // menu's Integrations page takes over. Opening it reloads the rows;
+        // the switch stays off.
         chat.update(cx, |this, cx| {
             this.popup.close(cx);
             this.draft_mcp_defaults = None;
         });
-        press(cx, "mcp-menu");
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("mcp-menu").is_none(),
+            "no token with none on"
+        );
+        press(cx, "composer-add");
+        press(cx, "add-integrations");
         wait_until(&chat, cx, "the rows reloading", |this| {
             this.draft_mcp_defaults.is_some()
         });
@@ -6709,102 +7514,6 @@ mod state_tests {
         });
         cx.run_until_parked();
         assert!(screen.update(cx, |this, _| this.project_folder_dialog.is_none()));
-    }
-
-    #[test]
-    fn test_git_branch_reads_head_and_worktree_pointer() {
-        struct TempDir(std::path::PathBuf);
-        impl Drop for TempDir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let branch = |root: &std::path::Path| git_dir(root).as_deref().and_then(git_branch);
-        let guard =
-            TempDir(std::env::temp_dir().join(format!("maple-branch-{}", std::process::id())));
-        let dir = &guard.0;
-        let repo = dir.join("repo");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
-        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feature/x\n").unwrap();
-        assert_eq!(branch(&repo).as_deref(), Some("feature/x"));
-
-        std::fs::write(repo.join(".git/HEAD"), "0123456789abcdef\n").unwrap();
-        assert_eq!(branch(&repo).as_deref(), Some("0123456"));
-
-        std::fs::write(repo.join(".git/HEAD"), "garbage-héad\n").unwrap();
-        assert_eq!(branch(&repo), None);
-        std::fs::write(repo.join(".git/HEAD"), "0123456789abcdef\n").unwrap();
-
-        let worktree = dir.join("wt");
-        std::fs::create_dir_all(&worktree).unwrap();
-        std::fs::write(
-            worktree.join(".git"),
-            format!("gitdir: {}\n", repo.join(".git").display()),
-        )
-        .unwrap();
-        assert_eq!(branch(&worktree).as_deref(), Some("0123456"));
-
-        let plain = dir.join("plain");
-        std::fs::create_dir_all(&plain).unwrap();
-        assert_eq!(branch(&plain), None);
-    }
-
-    /// Issue #945: the branch watcher must ignore access-only HEAD events
-    /// (open, read, close). The branch read they trigger emits those same
-    /// events again under Linux inotify, looping at ~200% CPU while idle.
-    #[test]
-    fn test_head_watch_ignores_read_access_events() {
-        use notify::EventKind;
-        use notify::event::{
-            AccessKind, AccessMode, CreateKind, DataChange, Flag, MetadataKind, ModifyKind,
-            RemoveKind, RenameMode,
-        };
-
-        let head = std::path::PathBuf::from("/repo/.git/HEAD");
-        let event = |kind: EventKind| notify::Event::new(kind).add_path(head.clone());
-
-        // The read side of the loop, as emitted by Linux inotify.
-        for kind in [
-            EventKind::Access(AccessKind::Open(AccessMode::Read)),
-            EventKind::Access(AccessKind::Read),
-            EventKind::Access(AccessKind::Close(AccessMode::Read)),
-            EventKind::Access(AccessKind::Close(AccessMode::Write)),
-            EventKind::Access(AccessKind::Any),
-            EventKind::Access(AccessKind::Other),
-        ] {
-            assert!(!head_change_event(&event(kind)), "access {kind:?}");
-        }
-
-        // Real changes still refresh the label: in-place write, create,
-        // remove, and the rename pair of an atomic replacement, plus the
-        // unclassified kinds imprecise backends emit for real changes.
-        for kind in [
-            EventKind::Modify(ModifyKind::Data(DataChange::Content)),
-            EventKind::Modify(ModifyKind::Any),
-            EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)),
-            EventKind::Modify(ModifyKind::Name(RenameMode::From)),
-            EventKind::Modify(ModifyKind::Name(RenameMode::To)),
-            EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
-            EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
-            EventKind::Create(CreateKind::File),
-            EventKind::Create(CreateKind::Any),
-            EventKind::Remove(RemoveKind::File),
-            EventKind::Remove(RemoveKind::Any),
-            EventKind::Any,
-            EventKind::Other,
-        ] {
-            assert!(head_change_event(&event(kind)), "change {kind:?}");
-        }
-
-        // Unrelated paths never refresh, even with a change kind.
-        let unrelated =
-            notify::Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
-                .add_path(std::path::PathBuf::from("/repo/.git/index"));
-        assert!(!head_change_event(&unrelated));
-
-        // A required rescan refreshes even without a HEAD path.
-        let event = notify::Event::new(EventKind::Other).set_flag(Flag::Rescan);
-        assert!(head_change_event(&event));
     }
 
     #[gpui::test]
@@ -9056,6 +9765,1808 @@ mod state_tests {
         assert!(cx.debug_bounds("retry-local-store-persistence").is_none());
     }
 
+    /// A new task's row is `+` and the model, and grows a token only for a
+    /// choice that differs from the default: integrations once any is on,
+    /// and the permission mode once it is not Auto. A conversation keeps
+    /// both in its frame's strip, whatever they are, and its `+` attaches.
+    #[gpui::test]
+    fn new_task_tokens_show_only_what_differs_from_the_default(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (chat, cx) = chat_window(cx, |this, _| {
+            this.selected_session = None;
+            this.models = vec!["voxtral-small-24b".to_string()];
+            this.permission_mode = AgentPermissionMode::Auto;
+            this.mcp_enabled_count = 0;
+        });
+        let shown = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            cx.debug_bounds(id).is_some()
+        };
+        assert!(shown(cx, "composer-add"));
+        assert!(shown(cx, "model-picker"));
+        assert!(
+            !shown(cx, "mcp-menu"),
+            "no integrations token at the default"
+        );
+        assert!(!shown(cx, "permission-mode-menu"), "no mode token at Auto");
+        assert!(!shown(cx, "composer-strip"), "a new task has no frame");
+
+        chat.update(cx, |this, cx| {
+            this.mcp_enabled_count = 2;
+            this.permission_mode = AgentPermissionMode::ReadOnly;
+            cx.notify();
+        });
+        assert!(shown(cx, "mcp-menu"));
+        assert!(shown(cx, "permission-mode-menu"));
+        let model = cx.debug_bounds("model-picker").unwrap();
+        let mode = cx.debug_bounds("permission-mode-menu").unwrap();
+        assert!(mode.left() > model.right(), "the tokens follow the model");
+
+        chat.update(cx, |this, cx| {
+            this.selected_session = Some("s1".into());
+            this.replace_timeline(vec![user_item("u1", "hi")]);
+            this.mcp_enabled_count = 0;
+            this.permission_mode = AgentPermissionMode::Auto;
+            cx.notify();
+        });
+        assert!(shown(cx, "composer-strip"));
+        let strip = cx.debug_bounds("composer-strip").unwrap();
+        let composer = cx.debug_bounds("composer-box").unwrap();
+        for id in ["mcp-menu", "permission-mode-menu"] {
+            let control = cx
+                .debug_bounds(id)
+                .unwrap_or_else(|| panic!("{id} in the strip"));
+            assert!(strip.contains(&control.center()), "{id} sits in the strip");
+        }
+        assert!(
+            strip.bottom() <= composer.top(),
+            "the strip is above the box"
+        );
+        press(cx, "composer-add");
+        assert_eq!(open_menu(&chat, cx), "Attach");
+        assert!(cx.debug_bounds("attach-well").is_some());
+    }
+
+    /// The placeholder follows the task: a new task asks for work, a task
+    /// between turns takes a reply, and a running one queues a follow-up.
+    /// A side question keeps its own.
+    #[gpui::test]
+    fn the_placeholder_follows_the_task(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (chat, cx) = chat_window(cx, |this, _| {
+            this.selected_session = None;
+        });
+        let placeholder = |chat: &Entity<ChatScreen>, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            chat.read_with(cx, |this, _| this.composer_placeholder)
+        };
+        assert_eq!(placeholder(&chat, cx), COMPOSER_PLACEHOLDER);
+        chat.update(cx, |this, cx| {
+            this.selected_session = Some("s1".into());
+            this.replace_timeline(vec![user_item("u1", "hi")]);
+            cx.notify();
+        });
+        assert_eq!(placeholder(&chat, cx), REPLY_PLACEHOLDER);
+        chat.update(cx, |this, cx| {
+            this.active_runs.insert("s1".into(), "r1".into());
+            cx.notify();
+        });
+        assert_eq!(placeholder(&chat, cx), QUEUE_PLACEHOLDER);
+        chat.update(cx, |this, cx| {
+            this.steer_active_run_messages = true;
+            cx.notify();
+        });
+        assert_eq!(
+            placeholder(&chat, cx),
+            REPLY_PLACEHOLDER,
+            "a message steers into the run, so it is a reply"
+        );
+        // A first send's task is being created, which counts as running: the
+        // box asks for a reply when messages steer, else for a follow-up.
+        chat.update(cx, |this, cx| {
+            this.active_runs.clear();
+            this.selected_session = None;
+            this.session_setup_pending = true;
+            cx.notify();
+        });
+        assert_eq!(
+            placeholder(&chat, cx),
+            REPLY_PLACEHOLDER,
+            "a message steers there too, so the box never asks to queue first"
+        );
+        chat.update(cx, |this, cx| {
+            this.steer_active_run_messages = false;
+            cx.notify();
+        });
+        assert_eq!(placeholder(&chat, cx), QUEUE_PLACEHOLDER);
+        chat.update(cx, |this, cx| {
+            this.selected_session = Some("s1".into());
+            this.session_setup_pending = false;
+            cx.notify();
+        });
+        assert_eq!(placeholder(&chat, cx), REPLY_PLACEHOLDER);
+        // A message on its way into the open task counts as running too;
+        // when messages steer, the box still asks for a reply.
+        chat.update(cx, |this, cx| {
+            this.steer_active_run_messages = true;
+            this.sending_previews.insert(
+                "send-1".into(),
+                sending::SendPreview::new(Some("s1".into()), "hello", &[]),
+            );
+            cx.notify();
+        });
+        assert!(chat.read_with(cx, |this, _| this.send_pending()));
+        assert_eq!(
+            placeholder(&chat, cx),
+            REPLY_PLACEHOLDER,
+            "a message being admitted steers, so it is a reply"
+        );
+        chat.update(cx, |this, cx| {
+            this.steer_active_run_messages = false;
+            cx.notify();
+        });
+        assert_eq!(placeholder(&chat, cx), QUEUE_PLACEHOLDER);
+        chat.update(cx, |this, cx| {
+            this.sending_previews.clear();
+            cx.notify();
+        });
+        assert_eq!(placeholder(&chat, cx), REPLY_PLACEHOLDER);
+        let key = chat.read_with(cx, |this, cx| {
+            this.composer.clone().unwrap().read(cx).placeholder_key()
+        });
+        assert_eq!(key, Some(REPLY_PLACEHOLDER), "the field shows it");
+    }
+
+    /// The frame around the first message's box fades in from the frame
+    /// that first draws it, once the task exists, however long the create
+    /// took; while the create runs there is no frame to fade.
+    #[gpui::test]
+    fn the_first_messages_frame_fades_in_once_it_draws(cx: &mut TestAppContext) {
+        struct UiClock;
+        impl Drop for UiClock {
+            fn drop(&mut self) {
+                motion::set_test_now(None);
+            }
+        }
+        let _clock = UiClock;
+        let sent = motion::now();
+        motion::set_test_now(Some(sent));
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let root = absolute_fixture_root("work");
+        let (chat, cx) = chat_window(cx, |this, cx| {
+            this.project_root = Some(root.clone());
+            this.selected_session = None;
+            this.new_session(cx);
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        };
+        draw(cx);
+        // The first message is out, as `send_text_with` leaves it, and its
+        // task is being created.
+        chat.update(cx, |this, cx| {
+            this.frame_on_landing = true;
+            this.session_setup_pending = true;
+            this.pending_first_send = Some(FirstSend::Message {
+                text: "hello".into(),
+                steer: false,
+            });
+            this.first_send_preview =
+                Some(sending::SendPreview::new(None, "hello", &[]).status_only());
+            cx.notify();
+        });
+        draw(cx);
+        assert_eq!(
+            chat.read_with(cx, |this, _| this.frame_arrived),
+            None,
+            "the conversation shows, but its frame has not drawn yet"
+        );
+        // A create slower than the fade.
+        let created = sent + std::time::Duration::from_secs(1);
+        motion::set_test_now(Some(created));
+        chat.update(cx, |this, cx| {
+            let generation = this.selection_generation;
+            this.finish_new_session(summary_at("created", "New Task", &root), generation, cx);
+        });
+        draw(cx);
+        assert_eq!(
+            chat.read_with(cx, |this, _| this.frame_arrived),
+            Some(created),
+            "the frame fades in from its first draw"
+        );
+    }
+
+    /// The round button does one job at a time: dictate an empty draft,
+    /// send a written one, stop a run, and queue a draft written during
+    /// one, with the mic beside it whenever it is not the mic itself.
+    #[gpui::test]
+    fn the_round_button_follows_the_draft_and_the_run(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (chat, cx) = chat_window(cx, |this, _| {
+            this.replace_timeline(vec![user_item("u1", "hi")]);
+            this.audio_caps.transcription = true;
+        });
+        let looks = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            ["record-voice", "send-message", "stop-run"]
+                .into_iter()
+                .filter(|id| cx.debug_bounds(id).is_some())
+                .collect::<Vec<_>>()
+        };
+        let write = |chat: &Entity<ChatScreen>, cx: &mut gpui::VisualTestContext, text: &str| {
+            chat.update(cx, |this, cx| {
+                this.composer
+                    .clone()
+                    .unwrap()
+                    .update(cx, |input, cx| input.set_text(text, cx));
+            });
+        };
+        assert_eq!(looks(cx), ["record-voice"], "an empty draft dictates");
+        assert!(cx.debug_bounds("record-voice-aside").is_some());
+        write(&chat, cx, "hello");
+        assert_eq!(looks(cx), ["send-message"], "a draft sends");
+        let aside = cx
+            .debug_bounds("record-voice-aside")
+            .expect("the mic aside");
+        assert!(
+            aside.size.width > px(20.),
+            "the mic waits beside Send: {aside:?}"
+        );
+        write(&chat, cx, "");
+        chat.update(cx, |this, cx| {
+            this.active_runs.insert("s1".into(), "r1".into());
+            cx.notify();
+        });
+        assert_eq!(looks(cx), ["stop-run"], "a run stops");
+        let aside = cx
+            .debug_bounds("record-voice-aside")
+            .expect("the mic aside");
+        assert!(
+            aside.size.width > px(20.),
+            "the mic waits beside Stop, for a follow-up: {aside:?}"
+        );
+        write(&chat, cx, "next");
+        assert_eq!(looks(cx), ["send-message"], "a draft during a run queues");
+        let queue = cx.debug_bounds("send-message").unwrap();
+        assert!(
+            queue.size.width > px(48.),
+            "it widens to say Queue: {queue:?}"
+        );
+        use crate::ui::chat::composer::PrimaryAction;
+        let primary = |chat: &Entity<ChatScreen>, cx: &mut gpui::VisualTestContext| {
+            chat.read_with(cx, |this, _| {
+                this.primary_action(true, false, false, true, true)
+            })
+        };
+        write(&chat, cx, "/btw why?");
+        cx.run_until_parked();
+        assert_eq!(
+            primary(&chat, cx),
+            PrimaryAction::Send,
+            "a side question is asked at once"
+        );
+        chat.update(cx, |this, cx| {
+            this.btw = Some(SideQuestionPanel {
+                request_id: "btw-1".to_string(),
+                turns: Vec::new(),
+                revision: 0,
+                pending: false,
+                error: None,
+            });
+            cx.notify();
+        });
+        write(&chat, cx, "and then?");
+        cx.run_until_parked();
+        assert_eq!(
+            primary(&chat, cx),
+            PrimaryAction::Send,
+            "so is a plain message while the side thread is open"
+        );
+        // A path is not a side question: the send path queues it behind
+        // the run, and the button says so.
+        write(&chat, cx, "/tmp/example");
+        cx.run_until_parked();
+        assert_eq!(
+            primary(&chat, cx),
+            PrimaryAction::Queue,
+            "a path queues with the side thread open"
+        );
+        chat.update(cx, |this, cx| {
+            this.btw = None;
+            cx.notify();
+        });
+        write(&chat, cx, "/compact");
+        cx.run_until_parked();
+        assert_eq!(
+            primary(&chat, cx),
+            PrimaryAction::Send,
+            "a command runs at once too"
+        );
+        // Only the built-ins: anything else that starts with "/" is a
+        // message to the model, and waits for the run like one.
+        chat.update(cx, |this, _| {
+            this.slash_commands = vec![maple_agent::agent::AgentSlashCommand {
+                name: "deploy".to_string(),
+                description: "Deploy the app".to_string(),
+                input_hint: None,
+            }];
+        });
+        for (draft, why) in [
+            ("/deploy staging", "a skill queues"),
+            ("/nope", "so does an unknown command"),
+            ("/Users/me/notes.md", "and a path"),
+        ] {
+            write(&chat, cx, draft);
+            cx.run_until_parked();
+            assert_eq!(primary(&chat, cx), PrimaryAction::Queue, "{why}");
+        }
+        write(&chat, cx, "after that");
+        cx.run_until_parked();
+        assert_eq!(primary(&chat, cx), PrimaryAction::Queue);
+        // When new messages steer by default, the same draft goes into the
+        // run, and the button says so.
+        chat.update(cx, |this, _| this.steer_active_run_messages = true);
+        assert_eq!(
+            primary(&chat, cx),
+            PrimaryAction::Steer,
+            "a draft steers when that is the default"
+        );
+    }
+
+    /// Shows each mode in an open permissions menu, from Full access, whose
+    /// short note is one line, to Read only: every mode's note must be as
+    /// tall as that one line, and the menu must keep one width throughout.
+    /// It sets the mode itself, as the keys that step it have their own
+    /// tests. On a task a step also goes to the backend, which refuses the
+    /// fixture's task on its own thread at a time that varies by machine.
+    fn assert_mode_notes_fit(
+        chat: &gpui::Entity<ChatScreen>,
+        cx: &mut gpui::VisualTestContext,
+        menu: &'static str,
+    ) {
+        let mut seen = Vec::new();
+        for mode in [
+            AgentPermissionMode::FullAccess,
+            AgentPermissionMode::Auto,
+            AgentPermissionMode::ReadOnly,
+        ] {
+            chat.update(cx, |this, cx| {
+                this.permission_mode = mode;
+                cx.notify();
+            });
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            let note = cx.debug_bounds("mode-note").expect("the mode's note");
+            let panel = cx
+                .debug_bounds(menu)
+                .unwrap_or_else(|| panic!("{menu} open"));
+            seen.push((mode, note.size.height, panel.size.width));
+        }
+        let (_, line, width) = seen[0];
+        for (mode, height, panel_width) in &seen {
+            assert_eq!(
+                *height, line,
+                "{mode:?}'s note on one line in {menu}: {seen:?}"
+            );
+            assert_eq!(
+                *panel_width, width,
+                "{mode:?} keeps {menu}'s width: {seen:?}"
+            );
+        }
+    }
+
+    /// Each permission mode's note sits on one line in a new task's `+`
+    /// menu, and picking a mode never resizes the menu. At the old fixed
+    /// width, longer notes, such as German's and Spanish's, wrapped and
+    /// could leave a word alone on the second line.
+    #[gpui::test]
+    fn each_permission_note_sits_on_one_line(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let backend = backend_with_mcp_servers(cx, "mode-notes", vec![mcp_server("docs", false)]);
+        let (chat, cx) = chat_window_in(cx, backend, |this, cx| {
+            this.project_root = Some(mcp_project("mode-notes"));
+            this.selected_session = None;
+            this.new_session(cx);
+        });
+        wait_until(&chat, cx, "the draft's rows loading", |this| {
+            this.draft_mcp_defaults.is_some()
+        });
+        press(cx, "composer-add");
+        assert_eq!(open_menu(&chat, cx), "Add");
+        assert_mode_notes_fit(&chat, cx, "add-menu");
+    }
+
+    /// The strip's Permissions popover holds the same switch, and its
+    /// notes sit on one line too.
+    #[gpui::test]
+    fn the_strip_permission_notes_sit_on_one_line(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (chat, cx) = chat_window(cx, |this, _| {
+            this.replace_timeline(vec![user_item("u1", "hi")]);
+        });
+        cx.run_until_parked();
+        press(cx, "permission-mode-menu");
+        assert_mode_notes_fit(&chat, cx, "mode-menu");
+    }
+
+    /// The control is the strip popover's one row: Left and Right step the
+    /// mode from anywhere in it and land the keyboard there, and Enter
+    /// closes it with the mode as it is. Each key is checked as it lands,
+    /// before the executor runs: the fixture's task is only on screen, so
+    /// the backend refuses the step on its own thread, at a time that
+    /// varies by machine, and the refusal puts the chip back.
+    #[gpui::test]
+    fn the_strip_permissions_step_on_their_row(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (chat, cx) = chat_window(cx, |this, _| {
+            this.replace_timeline(vec![user_item("u1", "hi")]);
+            this.permission_mode = AgentPermissionMode::Auto;
+        });
+        cx.run_until_parked();
+        press(cx, "permission-mode-menu");
+        let window = cx.update(|window, _| window.window_handle());
+        for (key, mode) in [
+            ("right", AgentPermissionMode::FullAccess),
+            ("left", AgentPermissionMode::Auto),
+            ("left", AgentPermissionMode::ReadOnly),
+        ] {
+            cx.dispatch_keystroke(window, gpui::Keystroke::parse(key).unwrap());
+            chat.read_with(cx, |this, _| {
+                assert_eq!(this.permission_mode, mode, "{key} steps to {mode:?}");
+                assert_eq!(
+                    this.popup.highlighted().cloned(),
+                    Some("mode-control".into()),
+                    "the keyboard is on the control"
+                );
+            });
+        }
+        cx.dispatch_keystroke(window, gpui::Keystroke::parse("enter").unwrap());
+        chat.read_with(cx, |this, _| {
+            assert!(this.popup.open_key().is_none(), "Enter closes it");
+            assert_eq!(
+                this.permission_mode,
+                AgentPermissionMode::ReadOnly,
+                "with the mode as it is"
+            );
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("mode-menu").is_none(), "and its panel goes");
+    }
+
+    /// A note too long for a narrow window wraps without leaving its last
+    /// word alone on a line: its last two words wrap together.
+    #[gpui::test]
+    fn a_wrapping_note_keeps_its_last_two_words_together(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| {
+            let font_size = gpui::px(12.);
+            let shape = |text: &gpui::SharedString, wrap: Option<gpui::Pixels>| {
+                let run = gpui::TextRun {
+                    len: text.len(),
+                    font: gpui::font(crate::assets::FONT_BODY),
+                    color: gpui::black(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                window
+                    .text_system()
+                    .shape_text(text.clone(), font_size, &[run], wrap, None)
+                    .expect("shaped")
+            };
+            // The text of the last line, wrapped at `wrap`.
+            let last_line = |text: &gpui::SharedString, wrap: gpui::Pixels| {
+                let lines = shape(text, Some(wrap));
+                let line = &lines[0];
+                let start = line.wrap_boundaries.last().map_or(0, |boundary| {
+                    line.unwrapped_layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].index
+                });
+                line.text[start..].trim().to_string()
+            };
+            let plain =
+                gpui::SharedString::from("Reads and builds run. Maple asks before anything else.");
+            let held = crate::ui::typography::keep_last_words_together(&plain);
+            // A pixel too narrow for the whole note, as the wrapper measures it.
+            let narrow = crate::ui::typography::single_line_width(
+                window,
+                &plain,
+                crate::assets::FONT_BODY,
+                font_size,
+            ) - gpui::px(1.);
+            assert_eq!(
+                last_line(&plain, narrow),
+                "else.",
+                "the orphan this prevents"
+            );
+            assert_eq!(last_line(&held, narrow), "anything\u{a0}else.");
+        });
+    }
+
+    /// A new task's `+` turns to a page of integrations and back, and the
+    /// permission mode it holds steps with the arrow keys on its own row
+    /// only; the mode token beside the model follows.
+    #[gpui::test]
+    fn the_add_menu_holds_permissions_integrations_and_attach(cx: &mut TestAppContext) {
+        let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let backend = backend_with_mcp_servers(cx, "add-menu", vec![mcp_server("docs", false)]);
+        let (chat, cx) = chat_window_in(cx, backend, |this, cx| {
+            this.project_root = Some(mcp_project("add-menu"));
+            this.selected_session = None;
+            this.new_session(cx);
+        });
+        wait_until(&chat, cx, "the draft's rows loading", |this| {
+            this.draft_mcp_defaults.is_some()
+        });
+        chat.update(cx, |this, cx| {
+            this.permission_mode = AgentPermissionMode::Auto;
+            cx.notify();
+        });
+        press(cx, "composer-add");
+        assert_eq!(open_menu(&chat, cx), "Add");
+        for id in [
+            "mode-readOnly",
+            "mode-auto",
+            "mode-fullAccess",
+            "add-integrations",
+            "add-attach",
+        ] {
+            assert!(cx.debug_bounds(id).is_some(), "{id} in the + menu");
+        }
+        let mode = |chat: &Entity<ChatScreen>, cx: &mut gpui::VisualTestContext| {
+            chat.read_with(cx, |this, _| this.permission_mode)
+        };
+        cx.simulate_keystrokes("right left");
+        assert_eq!(
+            mode(&chat, cx),
+            AgentPermissionMode::Auto,
+            "arrows off the control leave the mode alone"
+        );
+        cx.simulate_keystrokes("down");
+        assert_eq!(
+            chat.read_with(cx, |this, _| this.popup.highlighted().cloned()),
+            Some("mode-control".into()),
+            "the control is the menu's first row"
+        );
+        cx.simulate_keystrokes("right");
+        assert_eq!(mode(&chat, cx), AgentPermissionMode::FullAccess);
+        cx.simulate_keystrokes("left left");
+        assert_eq!(mode(&chat, cx), AgentPermissionMode::ReadOnly);
+        cx.simulate_keystrokes("down");
+        assert_eq!(
+            chat.read_with(cx, |this, _| this.popup.highlighted().cloned()),
+            Some("add-integrations".into())
+        );
+        cx.simulate_keystrokes("left");
+        assert_eq!(
+            mode(&chat, cx),
+            AgentPermissionMode::ReadOnly,
+            "nor does Left on Integrations"
+        );
+        cx.simulate_keystrokes("right");
+        wait_until(&chat, cx, "the keyboard's page turn", |this| {
+            this.add_page.is_some()
+        });
+        assert!(
+            chat.read_with(cx, |this, _| this.add_page_turned.is_none()),
+            "a page the keyboard turned shows at once"
+        );
+        cx.simulate_keystrokes("left");
+        cx.run_until_parked();
+        assert!(chat.read_with(cx, |this, _| this.add_page.is_none()));
+        assert_eq!(mode(&chat, cx), AgentPermissionMode::ReadOnly);
+        press(cx, "add-integrations");
+        wait_until(&chat, cx, "the rows reloading", |this| {
+            this.draft_mcp_defaults.is_some()
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("add-back").is_some(),
+            "the Integrations page"
+        );
+        assert!(cx.debug_bounds("mcp-Mcp-docs").is_some(), "its rows");
+        assert!(
+            cx.debug_bounds("mcp-manage").is_some(),
+            "Manage stays under the list"
+        );
+        assert!(cx.debug_bounds("add-attach").is_none());
+        press(cx, "mcp-Mcp-docs");
+        assert_eq!(chat.read_with(cx, |this, _| this.mcp_enabled_count), 1);
+        press(cx, "add-back");
+        assert!(
+            cx.debug_bounds("add-attach").is_some(),
+            "back on the first page"
+        );
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        for id in ["mcp-menu", "permission-mode-menu"] {
+            assert!(cx.debug_bounds(id).is_some(), "{id} shows beside the model");
+        }
+        chat.update(cx, |this, cx| {
+            this.set_permission_mode(AgentPermissionMode::Auto, cx)
+        });
+    }
+
+    /// The Integrations row's count and arrow belong to the row: a press on
+    /// the arrow turns the page, as a press on the row's name does.
+    #[gpui::test]
+    fn the_integrations_rows_arrow_turns_the_page(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let backend = backend_with_mcp_servers(cx, "add-arrow", vec![mcp_server("docs", false)]);
+        let (chat, cx) = chat_window_in(cx, backend, |this, cx| {
+            this.project_root = Some(mcp_project("add-arrow"));
+            this.selected_session = None;
+            this.new_session(cx);
+        });
+        wait_until(&chat, cx, "the draft's rows loading", |this| {
+            this.draft_mcp_defaults.is_some()
+        });
+        press(cx, "composer-add");
+        assert_eq!(open_menu(&chat, cx), "Add");
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let marks = cx
+            .debug_bounds("add-integrations-summary")
+            .expect("the row's count and arrow");
+        // The arrow is the marks' last few pixels.
+        cx.simulate_click(
+            gpui::point(marks.right() - px(4.), marks.center().y),
+            gpui::Modifiers::default(),
+        );
+        wait_until(&chat, cx, "the page turn", |this| this.add_page.is_some());
+        assert_eq!(open_menu(&chat, cx), "Add", "the menu stays open on it");
+    }
+
+    /// With no integrations to switch, a new task's `+` keeps its first
+    /// page on Right too: the Integrations row opens Settings instead of an
+    /// empty page. A press on the mode control that is released beside it
+    /// changes nothing and leaves the menu open.
+    #[gpui::test]
+    fn the_add_menu_stays_put_for_what_it_cannot_do(cx: &mut TestAppContext) {
+        let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let root = absolute_fixture_root("work");
+        let (chat, cx) = chat_window(cx, |this, cx| {
+            this.project_root = Some(root.clone());
+            this.selected_session = None;
+            this.new_session(cx);
+        });
+        chat.update(cx, |this, cx| {
+            // The list came back with none to switch.
+            this.draft_mcp_generation += 1;
+            this.draft_mcp_defaults = Some(Vec::new());
+            this.session_mcp.clear();
+            this.permission_mode = AgentPermissionMode::Auto;
+            cx.notify();
+        });
+        press(cx, "composer-add");
+        assert_eq!(open_menu(&chat, cx), "Add");
+        cx.simulate_keystrokes("down down");
+        assert_eq!(
+            chat.read_with(cx, |this, _| this.popup.highlighted().cloned()),
+            Some("add-integrations".into())
+        );
+        cx.simulate_keystrokes("right");
+        cx.run_until_parked();
+        assert!(
+            chat.read_with(cx, |this, _| this.add_page.is_none()),
+            "no empty Integrations page"
+        );
+        assert_eq!(open_menu(&chat, cx), "Add");
+
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let row = cx.debug_bounds("mode-control").expect("the mode row");
+        let segment = cx.debug_bounds("mode-readOnly").expect("a mode");
+        cx.simulate_mouse_down(
+            segment.center(),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        cx.simulate_mouse_up(
+            gpui::point(row.left() + px(2.), segment.center().y),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        cx.run_until_parked();
+        assert_eq!(open_menu(&chat, cx), "Add", "the row took no click");
+        assert_eq!(
+            chat.read_with(cx, |this, _| this.permission_mode),
+            AgentPermissionMode::Auto
+        );
+    }
+
+    /// With no integrations to switch, the `+` menu's Integrations row
+    /// opens Settings, and its tooltip says so; the row's entrance style
+    /// must not drop it.
+    #[gpui::test]
+    fn the_integrations_row_says_it_opens_setup(cx: &mut TestAppContext) {
+        let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let root = absolute_fixture_root("work");
+        let (chat, cx) = chat_window(cx, |this, cx| {
+            this.project_root = Some(root.clone());
+            this.selected_session = None;
+            this.new_session(cx);
+        });
+        chat.update(cx, |this, cx| {
+            // The list came back with none to switch.
+            this.draft_mcp_generation += 1;
+            this.draft_mcp_defaults = Some(Vec::new());
+            this.session_mcp.clear();
+            cx.notify();
+        });
+        press(cx, "composer-add");
+        assert_eq!(open_menu(&chat, cx), "Add");
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let row = cx
+            .debug_bounds("add-integrations")
+            .expect("the Integrations row");
+        assert!(cx.debug_bounds("tooltip").is_none());
+        cx.simulate_mouse_move(row.center(), None, gpui::Modifiers::default());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(600));
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("tooltip").is_some(),
+            "the row names where it goes"
+        );
+    }
+
+    /// A long Integrations page in the `+` menu scrolls its rows and keeps
+    /// Manage in view under them, inside the menu.
+    #[gpui::test]
+    fn a_long_integrations_page_keeps_manage_in_view(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let servers = (0..24)
+            .map(|index| mcp_server(&format!("server-{index:02}"), false))
+            .collect();
+        let backend = backend_with_mcp_servers(cx, "long-add-menu", servers);
+        let (chat, cx) = chat_window_in(cx, backend, |this, cx| {
+            this.project_root = Some(mcp_project("long-add-menu"));
+            this.selected_session = None;
+            this.new_session(cx);
+        });
+        wait_until(&chat, cx, "the draft's rows loading", |this| {
+            this.draft_mcp_defaults.is_some()
+        });
+        press(cx, "composer-add");
+        press(cx, "add-integrations");
+        wait_until(&chat, cx, "the rows reloading", |this| {
+            this.draft_mcp_defaults.is_some()
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let menu = cx.debug_bounds("add-menu").expect("the + menu");
+        let manage = cx.debug_bounds("mcp-manage").expect("Manage");
+        assert!(
+            menu.top() <= manage.top() && manage.bottom() <= menu.bottom(),
+            "Manage stays inside the menu: {menu:?} {manage:?}"
+        );
+        assert!(
+            menu.size.height <= px(460.),
+            "the menu keeps its cap: {menu:?}"
+        );
+        assert!(cx.debug_bounds("mcp-Mcp-server-00").is_some());
+    }
+
+    /// The strip's controls are tab stops: Space or Enter on one opens its
+    /// menu, as a press does, without typing into the draft.
+    #[gpui::test]
+    fn the_strip_takes_the_keyboard(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (chat, cx) = chat_window(cx, |this, _| {
+            this.replace_timeline(vec![user_item("u1", "hi")]);
+            this.context_limit = 100_000;
+            this.ledger_context_tokens = 40_000;
+        });
+        let composer = cx.update(|_, app| chat.read(app).composer.clone().unwrap());
+        composer.update(cx, |input, cx| input.set_text("Unsent draft", cx));
+        cx.run_until_parked();
+        for (control, menu) in [
+            ("mcp-menu", "Integrations"),
+            ("permission-mode-menu", "Mode"),
+        ] {
+            // A press focuses the control; closing its menu hands focus back.
+            press(cx, control);
+            assert_eq!(open_menu(&chat, cx), menu);
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            let trigger = cx
+                .update(|window, app| window.focused(app))
+                .expect("focus returns to the control");
+            assert!(trigger.tab_stop, "{control} is a tab stop");
+            for key in ["space", "enter"] {
+                cx.simulate_keystrokes(key);
+                cx.update(|window, app| {
+                    window.dispatch_event(
+                        gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
+                            keystroke: gpui::Keystroke::parse(key).unwrap(),
+                        }),
+                        app,
+                    );
+                });
+                cx.run_until_parked();
+                assert_eq!(open_menu(&chat, cx), menu, "{key} on {control}");
+                cx.simulate_keystrokes("escape");
+                cx.run_until_parked();
+            }
+            assert_eq!(
+                composer.update(cx, |input, _| input.text()),
+                "Unsent draft",
+                "{control} keeps its keys from the draft"
+            );
+        }
+    }
+
+    /// The attach popover names the paste key and holds the keyboard while
+    /// it is open: the key attaches the image on the clipboard from there,
+    /// as it does in the message field, and closes the popover.
+    #[gpui::test]
+    fn the_attach_popover_pastes_an_image(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (chat, cx) = chat_window(cx, |this, _| {
+            this.replace_timeline(vec![user_item("u1", "hi")]);
+        });
+        press(cx, "composer-add");
+        assert_eq!(open_menu(&chat, cx), "Attach");
+        let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, png_bytes());
+        cx.write_to_clipboard(gpui::ClipboardItem::new_image(&image));
+        cx.simulate_keystrokes("secondary-v");
+        cx.run_until_parked();
+        chat.read_with(cx, |this, _| {
+            assert_eq!(this.draft_attachments.len(), 1, "the image is attached");
+            assert!(this.popup.open_key().is_none(), "and the popover closes");
+        });
+    }
+
+    /// The round button is a tab stop while it dictates, as the strip's
+    /// controls are: Tab from the field reaches it and Space presses it,
+    /// here to stop listening. (Starting would open the real microphone.)
+    #[gpui::test]
+    fn the_round_mic_takes_the_keyboard(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (chat, cx) = chat_window(cx, |this, _| {
+            this.replace_timeline(vec![user_item("u1", "hi")]);
+            this.audio_caps.transcription = true;
+            this.recording = true;
+            this.recording_since = Some(motion::now());
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let mic = cx
+            .debug_bounds("record-voice")
+            .expect("the round button listens");
+        // A press focuses it; released off it, it does not stop.
+        cx.simulate_mouse_down(
+            mic.center(),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        cx.simulate_mouse_up(
+            gpui::point(mic.left() - px(80.), mic.center().y),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        cx.run_until_parked();
+        assert!(
+            chat.read_with(cx, |this, _| this.recording),
+            "still listening"
+        );
+        let button = cx
+            .update(|window, app| window.focused(app))
+            .expect("the press focuses the button");
+        assert!(button.tab_stop, "the round button is a tab stop");
+        let composer = cx.update(|_, app| chat.read(app).composer.clone().unwrap());
+        let field = cx.update(|_, app| composer.read(app).focus_handle(app));
+        cx.update(|window, app| window.focus(&field, app));
+        let mut reached = false;
+        for _ in 0..12 {
+            cx.simulate_keystrokes("tab");
+            if cx.update(|window, app| window.focused(app)).as_ref() == Some(&button) {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "Tab from the field reaches it");
+        cx.simulate_keystrokes("space");
+        cx.update(|window, app| {
+            window.dispatch_event(
+                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
+                    keystroke: gpui::Keystroke::parse("space").unwrap(),
+                }),
+                app,
+            );
+        });
+        chat.read_with(cx, |this, _| {
+            assert!(!this.recording, "Space stops listening");
+        });
+        assert_eq!(
+            composer.update(cx, |input, _| input.text()),
+            "",
+            "and types nothing"
+        );
+    }
+
+    /// Opening a task shows its own share of the window, never the last
+    /// task's, also when both use the model already in the composer. The
+    /// bar arrives at that share instead of sweeping from the last task's.
+    #[gpui::test]
+    fn opening_a_task_reads_its_own_context(cx: &mut TestAppContext) {
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            this.set_active_session(summary("a", "A"), Vec::new(), HashMap::new(), cx);
+            this.apply_context_usage(40_000, 100_000, cx);
+            assert!(this.context_shown());
+            this.set_active_session(summary("b", "B"), Vec::new(), HashMap::new(), cx);
+            assert!(!this.context_shown(), "A's share is not B's");
+            // B's bar arrives at B's share rather than sweeping from A's.
+            this.apply_context_usage(30_000, 100_000, cx);
+            let (fill, moving) = this
+                .context_fill
+                .step(0.3, motion::PANEL, motion::now(), false);
+            assert!(!moving && (fill - 0.3).abs() < 1e-6, "{fill}");
+        });
+    }
+
+    /// A context read answers for the task and the model it asked about: a
+    /// pick of a model with another window before it answers, or an older
+    /// read answered after a newer one, never replaces what the bar shows.
+    #[gpui::test]
+    fn a_context_read_lands_only_for_what_it_asked(cx: &mut TestAppContext) {
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            this.selected_model = Some("small".into());
+            this.refresh_context_usage(cx);
+            let opening = this.context_reads.get();
+            this.set_composer_model(Some("large".into()), cx);
+            let picked = this.context_reads.get();
+            assert!(picked > opening, "the pick reads again");
+            this.land_context_usage(
+                "s1",
+                Some("small"),
+                opening,
+                Ok(Some((90_000, 100_000))),
+                cx,
+            );
+            assert_eq!(
+                (this.ledger_context_tokens, this.context_limit),
+                (0, 0),
+                "the last model's limit and share stay off the bar"
+            );
+            assert!(!this.compact_offered());
+            this.land_context_usage(
+                "s1",
+                Some("large"),
+                picked,
+                Ok(Some((90_000, 1_000_000))),
+                cx,
+            );
+            assert_eq!(
+                (this.ledger_context_tokens, this.context_limit),
+                (90_000, 1_000_000)
+            );
+
+            // Two reads on the same model, answered out of order.
+            this.refresh_context_usage(cx);
+            let older = this.context_reads.get();
+            this.refresh_context_usage(cx);
+            let newer = this.context_reads.get();
+            this.land_context_usage(
+                "s1",
+                Some("large"),
+                newer,
+                Ok(Some((95_000, 1_000_000))),
+                cx,
+            );
+            this.land_context_usage(
+                "s1",
+                Some("large"),
+                older,
+                Ok(Some((91_000, 1_000_000))),
+                cx,
+            );
+            assert_eq!(this.ledger_context_tokens, 95_000, "the newer answer stays");
+        });
+    }
+
+    /// A reconnect's snapshot does not say which runs compact, and a
+    /// compaction may have ended while the window was away: its task does
+    /// not go on saying it compacts, and its context bar shows again.
+    #[gpui::test]
+    fn a_reconnect_forgets_compactions_it_cannot_confirm(cx: &mut TestAppContext) {
+        use maple_agent::agent::AgentRunEvent;
+        let backend = context_backend();
+        let (chat, cx) = chat_window_in(cx, backend.clone(), |_, _| {});
+        chat.update(cx, |this, cx| {
+            let task = summary("s1", "Task");
+            this.sessions = vec![task.clone()];
+            this.active_runs.insert("s1".into(), "r1".into());
+            this.apply_service_event(
+                AgentServiceEvent::Run {
+                    session_id: "s1".into(),
+                    run_id: "r1".into(),
+                    event: AgentRunEvent::Compacting,
+                },
+                cx,
+            );
+            assert!(this.compacting());
+            // The same run is still going after the drop.
+            backend.answer_context_usage_for_test(Ok(Some((60_000, 100_000))));
+            this.apply_recovery_snapshot(
+                crate::backend::RecoverySnapshot {
+                    bootstrap: crate::backend::LocalBootstrap {
+                        project_root: None,
+                        recent_roots: Vec::new(),
+                        latest: None,
+                        sessions: Vec::new(),
+                        questions: Vec::new(),
+                    },
+                    status: maple_agent::agent::AgentRuntimeStatus {
+                        running: true,
+                        project_root: None,
+                        model: None,
+                        active_runs: [("s1".to_string(), "r1".to_string())].into(),
+                    },
+                    selected: Some(maple_agent::agent::AgentSessionDetail {
+                        timeline_revision: 1,
+                        session: task,
+                        timeline: Vec::new(),
+                        mcp_errors: Vec::new(),
+                        queue: maple_agent::agent::AgentDesktopQueueSnapshot {
+                            revision: 1,
+                            items: Vec::new(),
+                        },
+                    }),
+                },
+                this.selection_generation,
+                cx,
+            );
+            assert!(!this.compacting(), "no compaction it cannot confirm");
+        });
+        wait_until(&chat, cx, "the reconnect's context read", |this| {
+            this.context_shown()
+        });
+    }
+
+    /// A fixture backend whose host answers context reads as a test says.
+    fn context_backend() -> Arc<AgentBackend> {
+        let _guard = SETTINGS_LOCK.lock();
+        Arc::new(AgentBackend::for_test("http://127.0.0.1:9".to_string(), String::new()).unwrap())
+    }
+
+    /// A reconnect reopens the task on screen, and a turn or a compaction
+    /// may have moved its context while the window was away: the bar and
+    /// its Compact offer follow the host's count, not the one from before.
+    #[gpui::test]
+    fn a_reconnect_reads_the_open_tasks_context_again(cx: &mut TestAppContext) {
+        let backend = context_backend();
+        let (chat, cx) = chat_window_in(cx, backend.clone(), |this, _| {
+            this.replace_timeline(vec![user_item("u1", "hi")]);
+        });
+        chat.update(cx, |this, cx| {
+            let task = summary("s1", "Task");
+            this.sessions = vec![task.clone()];
+            // Near the limit before the drop; compacted while away.
+            this.apply_context_usage(90_000, 100_000, cx);
+            assert!(this.compact_offered());
+            backend.answer_context_usage_for_test(Ok(Some((20_000, 100_000))));
+            this.apply_recovery_snapshot(
+                crate::backend::RecoverySnapshot {
+                    bootstrap: crate::backend::LocalBootstrap {
+                        project_root: None,
+                        recent_roots: Vec::new(),
+                        latest: None,
+                        sessions: Vec::new(),
+                        questions: Vec::new(),
+                    },
+                    status: maple_agent::agent::AgentRuntimeStatus {
+                        running: true,
+                        project_root: None,
+                        model: None,
+                        active_runs: std::collections::HashMap::new(),
+                    },
+                    selected: Some(maple_agent::agent::AgentSessionDetail {
+                        timeline_revision: 1,
+                        session: task,
+                        timeline: vec![user_item("u1", "hi")],
+                        mcp_errors: Vec::new(),
+                        queue: maple_agent::agent::AgentDesktopQueueSnapshot {
+                            revision: 1,
+                            items: Vec::new(),
+                        },
+                    }),
+                },
+                this.selection_generation,
+                cx,
+            );
+        });
+        wait_until(&chat, cx, "the reconnect's context read", |this| {
+            this.ledger_context_tokens != 90_000
+        });
+        chat.read_with(cx, |this, _| {
+            assert_eq!(
+                (this.ledger_context_tokens, this.context_limit),
+                (20_000, 100_000),
+                "the host's count after the reconnect"
+            );
+            assert!(this.context_shown());
+            assert!(
+                !this.compact_offered(),
+                "no Compact offer for room to spare"
+            );
+        });
+    }
+
+    /// A pick of another model drops the bar's limit, share and Compact
+    /// offer, which were the last model's, until the new model's read
+    /// lands; one that fails leaves the bar empty rather than wrong.
+    #[gpui::test]
+    fn a_model_pick_drops_the_last_models_usage(cx: &mut TestAppContext) {
+        let backend = context_backend();
+        backend.answer_context_usage_for_test(Ok(Some((90_000, 100_000))));
+        let (chat, cx) = chat_window_in(cx, backend.clone(), |this, _| {
+            this.replace_timeline(vec![user_item("u1", "hi")]);
+            this.selected_model = Some("small".into());
+        });
+        chat.update(cx, |this, cx| this.refresh_context_usage(cx));
+        wait_until(&chat, cx, "the small model's read", |this| {
+            this.ledger_context_tokens == 90_000
+        });
+        chat.read_with(cx, |this, _| assert!(this.compact_offered()));
+        // The host cannot say for the model picked next.
+        backend.answer_context_usage_for_test(Err("The agent task was cancelled".into()));
+        chat.update(cx, |this, cx| {
+            this.pick_model("large".into(), cx);
+            assert!(
+                !this.context_shown(),
+                "the small model's share is not the large one's"
+            );
+            assert!(!this.compact_offered());
+        });
+        let asked = backend.clone();
+        wait_until(&chat, cx, "the large model's read", move |_| {
+            asked
+                .context_usage_asked_for_test()
+                .contains(&Some("large".to_string()))
+        });
+        // Its answer, already given, lands with the next turns of the loop.
+        for _ in 0..5 {
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        chat.read_with(cx, |this, _| {
+            assert_eq!(
+                (this.ledger_context_tokens, this.context_limit),
+                (0, 0),
+                "the failed read leaves the bar empty"
+            );
+        });
+    }
+
+    /// A compaction asked for in another window, of a task with no run,
+    /// ends here with the task's update alone: the bar and its Compact
+    /// offer follow the host's count, not the one from before.
+    #[gpui::test]
+    fn another_windows_compaction_moves_this_windows_context(cx: &mut TestAppContext) {
+        let backend = context_backend();
+        let (chat, cx) = chat_window_in(cx, backend.clone(), |this, _| {
+            this.replace_timeline(vec![user_item("u1", "hi")]);
+        });
+        chat.update(cx, |this, cx| {
+            let task = summary("s1", "Task");
+            this.sessions = vec![task.clone()];
+            this.apply_context_usage(90_000, 100_000, cx);
+            assert!(this.compact_offered());
+            backend.answer_context_usage_for_test(Ok(Some((20_000, 100_000))));
+            // What the host says once the other window's compaction is done;
+            // the task's row itself may not change.
+            this.apply_service_event(
+                AgentServiceEvent::SessionUpdated {
+                    session_id: "s1".into(),
+                    run_id: None,
+                    session: task,
+                },
+                cx,
+            );
+        });
+        wait_until(&chat, cx, "the compacted task's context read", |this| {
+            this.ledger_context_tokens != 90_000
+        });
+        chat.read_with(cx, |this, _| {
+            assert_eq!(
+                (this.ledger_context_tokens, this.context_limit),
+                (20_000, 100_000)
+            );
+            assert!(
+                !this.compact_offered(),
+                "no Compact offer for room to spare"
+            );
+        });
+    }
+
+    /// A context read asked before the composer left the task, its model
+    /// or its host never lands: coming back, even while the new read has
+    /// not answered or failed, an older answer cannot bring back a share
+    /// from before a compaction.
+    #[gpui::test]
+    fn a_context_read_from_before_a_switch_never_lands(cx: &mut TestAppContext) {
+        let screen = screen(cx);
+        let snapshot = |session: AgentSessionSummary| crate::backend::RecoverySnapshot {
+            bootstrap: crate::backend::LocalBootstrap {
+                project_root: None,
+                recent_roots: Vec::new(),
+                latest: None,
+                sessions: Vec::new(),
+                questions: Vec::new(),
+            },
+            status: maple_agent::agent::AgentRuntimeStatus {
+                running: true,
+                project_root: None,
+                model: None,
+                active_runs: HashMap::new(),
+            },
+            selected: Some(maple_agent::agent::AgentSessionDetail {
+                timeline_revision: 1,
+                session,
+                timeline: Vec::new(),
+                mcp_errors: Vec::new(),
+                queue: maple_agent::agent::AgentDesktopQueueSnapshot {
+                    revision: 1,
+                    items: Vec::new(),
+                },
+            }),
+        };
+        screen.update(cx, |this, cx| {
+            let mut task = summary("s1", "Task");
+            task.model = Some("small".into());
+            task.message_count = 2;
+            this.sessions = vec![task.clone()];
+            this.selected_model = Some("small".into());
+            let shown = |this: &ChatScreen| (this.ledger_context_tokens, this.context_limit);
+            for left in ["task", "model", "host"] {
+                this.refresh_context_usage(cx);
+                let usage = this.context_reads.get();
+                match left {
+                    "task" => {
+                        // To another task and back, on the same model.
+                        this.clear_selected_session_presentation(cx);
+                        this.selected_session = Some("s1".into());
+                        this.selected_model = Some("small".into());
+                    }
+                    "model" => {
+                        this.pick_model("large".into(), cx);
+                        this.pick_model("small".into(), cx);
+                    }
+                    _ => {
+                        this.apply_recovery_snapshot(
+                            snapshot(task.clone()),
+                            this.selection_generation,
+                            cx,
+                        );
+                    }
+                }
+                this.land_context_usage(
+                    "s1",
+                    Some("small"),
+                    usage,
+                    Ok(Some((90_000, 100_000))),
+                    cx,
+                );
+                assert_eq!(shown(this), (0, 0), "an answer from before the {left} left");
+                assert!(!this.compact_offered());
+            }
+        });
+    }
+
+    /// The context bar shows once the task has used some of its window:
+    /// quiet below 75%, then Compact beside it while no turn runs. It
+    /// steps aside while the task compacts. It shows a state and opens
+    /// nothing: a press leaves the menus and the keyboard where they were,
+    /// and its tooltip says what it measures.
+    #[gpui::test]
+    fn the_context_bar_offers_compact_near_the_limit(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (chat, cx) = chat_window(cx, |this, _| {
+            this.replace_timeline(vec![user_item("u1", "hi")]);
+            this.context_limit = 100_000;
+            this.ledger_context_tokens = 40_000;
+        });
+        let shown = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            cx.debug_bounds(id).is_some()
+        };
+        assert!(shown(cx, "context-bar"));
+        assert!(!shown(cx, "compact-now"), "no Compact with room to spare");
+        chat.update(cx, |this, cx| {
+            this.ledger_context_tokens = 80_000;
+            cx.notify();
+        });
+        assert!(shown(cx, "compact-now"), "Compact from 75%");
+        chat.update(cx, |this, cx| {
+            this.active_runs.insert("s1".into(), "r1".into());
+            cx.notify();
+        });
+        assert!(!shown(cx, "compact-now"), "not while a turn runs");
+        chat.update(cx, |this, cx| {
+            this.active_runs.clear();
+            this.compacting_runs.insert("s1".into());
+            cx.notify();
+        });
+        assert!(!shown(cx, "context-bar"));
+        assert!(shown(cx, "composer-compacting"));
+        chat.update(cx, |this, cx| {
+            this.compacting_runs.clear();
+            cx.notify();
+        });
+        let focused = cx.update(|window, app| window.focused(app));
+        press(cx, "context-bar");
+        assert_eq!(open_menu(&chat, cx), "", "the bar opens nothing");
+        assert_eq!(
+            cx.update(|window, app| window.focused(app)),
+            focused,
+            "nor takes the keyboard"
+        );
+        let bar = cx.debug_bounds("context-bar").expect("the bar");
+        assert!(cx.debug_bounds("tooltip").is_none());
+        cx.simulate_mouse_move(bar.center(), None, gpui::Modifiers::default());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(600));
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("tooltip").is_some(),
+            "its tooltip says what it measures"
+        );
+    }
+
+    /// In a narrow window the strip's controls keep to their own room: the
+    /// integrations and the mode never run under the context bar or
+    /// Compact, and nothing leaves the strip. The words come back with the
+    /// room, and new words are measured again.
+    #[gpui::test]
+    fn the_strip_fits_a_narrow_window(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (chat, cx) = chat_window(cx, |this, _| {
+            this.replace_timeline(vec![user_item("u1", "hi")]);
+            this.context_limit = 100_000;
+            this.ledger_context_tokens = 80_000;
+            this.permission_mode = AgentPermissionMode::FullAccess;
+            this.set_session_mcp(vec![
+                draft_mcp_row(mcp_server("docs", true)),
+                draft_mcp_row(mcp_server("search", true)),
+            ]);
+        });
+        // The integrations' and the mode's widths, once the strip settles on
+        // the frames it asks for itself.
+        let settle = |cx: &mut gpui::VisualTestContext, at: &str| {
+            cx.run_until_parked();
+            for _ in 0..4 {
+                cx.update(|window, cx| window.simulate_next_frame(cx));
+                cx.run_until_parked();
+            }
+            let strip = cx.debug_bounds("composer-strip").expect("the strip");
+            let bounds: Vec<_> = [
+                "mcp-menu",
+                "permission-mode-menu",
+                "context-bar",
+                "compact-now",
+            ]
+            .into_iter()
+            .map(|id| {
+                let bounds = cx.debug_bounds(id).unwrap_or_else(|| panic!("{id} {at}"));
+                (id, bounds)
+            })
+            .collect();
+            for (index, (id, control)) in bounds.iter().enumerate() {
+                assert!(
+                    control.left() >= strip.left() && control.right() <= strip.right(),
+                    "{id} leaves the strip {at}: {control:?} {strip:?}"
+                );
+                for (other_id, other) in &bounds[index + 1..] {
+                    assert!(
+                        !control.intersects(other),
+                        "{id} overlaps {other_id} {at}: {control:?} {other:?}"
+                    );
+                }
+            }
+            (bounds[0].1.size.width, bounds[1].1.size.width)
+        };
+        let mut widths = Vec::new();
+        for width in [1280., 760., 600., 1280.] {
+            cx.simulate_resize(gpui::size(px(width), px(800.)));
+            widths.push(settle(cx, &format!("at {width}px")));
+        }
+        let [wide, narrower, narrowest, wide_again] = widths[..] else {
+            unreachable!()
+        };
+        assert!(
+            narrower.0 < wide.0,
+            "the integrations drop their word first: {widths:?}"
+        );
+        assert_eq!(
+            narrower.1, wide.1,
+            "while the mode keeps its name: {widths:?}"
+        );
+        assert!(
+            narrowest.1 < wide.1,
+            "until it has no room for it: {widths:?}"
+        );
+        assert_eq!(wide_again, wide, "the words come back with the room");
+
+        // New words in a narrow strip are measured afresh.
+        cx.simulate_resize(gpui::size(px(600.), px(800.)));
+        settle(cx, "at 600px");
+        for mode in [
+            AgentPermissionMode::ReadOnly,
+            AgentPermissionMode::FullAccess,
+        ] {
+            chat.update(cx, |this, cx| {
+                this.permission_mode = mode;
+                cx.notify();
+            });
+            settle(cx, &format!("in {mode:?} at 600px"));
+        }
+    }
+
+    /// Compact goes only for the task it shows: not while another task is
+    /// highlighted and still loading, which the strip still describes the
+    /// last one, nor while the task's mode change is on its way, nor while
+    /// it compacts. The strip and `/compact` ask the host for nothing then.
+    #[gpui::test]
+    fn compact_waits_for_the_task_it_shows(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (chat, cx) = chat_window(cx, |this, _| {
+            this.replace_timeline(vec![user_item("u1", "hi")]);
+            this.context_limit = 100_000;
+            this.ledger_context_tokens = 80_000;
+        });
+        let asked = |chat: &Entity<ChatScreen>, cx: &mut gpui::VisualTestContext| {
+            chat.read_with(cx, |this, _| !this.compaction_requested.is_empty())
+        };
+        for waits in ["another task loading", "a mode change"] {
+            chat.update(cx, |this, cx| {
+                match waits {
+                    "another task loading" => this.loading_session = Some("s2".into()),
+                    _ => {
+                        this.loading_session = None;
+                        this.mode_saves.insert(
+                            "s1".into(),
+                            ModeSave {
+                                before: AgentPermissionMode::Auto,
+                                sent: AgentPermissionMode::ReadOnly,
+                                next: None,
+                                reported: false,
+                            },
+                        );
+                    }
+                }
+                cx.notify();
+            });
+            press(cx, "compact-now");
+            assert!(!asked(&chat, cx), "the strip waits for {waits}");
+            chat.update(cx, |this, cx| {
+                this.compact_now(cx);
+                this.send_text("/compact".into(), cx);
+            });
+            assert!(!asked(&chat, cx), "/compact waits for {waits}");
+        }
+        chat.update(cx, |this, cx| {
+            this.mode_saves.clear();
+            this.compact_now(cx);
+        });
+        assert!(asked(&chat, cx), "then it goes");
+    }
+
+    /// Enter and Steer keep a draft whose dictation is still turning into
+    /// text, which lands in it: sent first, the words would land in the
+    /// next draft. Once the text is in, the draft sends.
+    #[gpui::test]
+    fn a_draft_waits_for_its_dictation(cx: &mut TestAppContext) {
+        let root = absolute_fixture_root("work");
+        let (chat, cx) = chat_window(cx, |this, _| {
+            this.project_root = Some(root.clone());
+        });
+        chat.update(cx, |this, cx| {
+            this.sessions = vec![summary_at("s1", "Task", &root)];
+            this.selected_session = Some("s1".into());
+            let composer = this.composer.clone().unwrap();
+            let sent = |this: &ChatScreen| {
+                this.sending_previews
+                    .values()
+                    .any(|send| send.session.as_deref() == Some("s1"))
+            };
+            composer.update(cx, |input, cx| input.set_text("Summarize", cx));
+            this.transcribing = true;
+            this.send_text("Summarize".into(), cx);
+            this.steer_text("Summarize".into(), cx);
+            assert!(!sent(this), "nothing goes while the words are on their way");
+            assert_eq!(composer.read(cx).text(), "Summarize");
+            // The words land, and dictation is done.
+            this.transcribing = false;
+            composer.update(cx, |input, cx| {
+                input.set_text("Summarize the last turn", cx)
+            });
+            let text = composer.read(cx).text();
+            assert_eq!(text, "Summarize the last turn");
+            this.send_text(text, cx);
+            assert!(sent(this), "the whole draft goes once they land");
+        });
+    }
+
+    /// `+` on a new task asks again for integrations that could not be
+    /// listed, and until they are, its Integrations row turns to their
+    /// page, which says why it has none, rather than send the user to set
+    /// some up as if there were none. A list that came back empty does.
+    #[gpui::test]
+    fn the_add_menu_asks_again_for_integrations_it_could_not_list(cx: &mut TestAppContext) {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let root = absolute_fixture_root("work");
+        let (chat, cx) = chat_window(cx, |this, cx| {
+            this.project_root = Some(root.clone());
+            this.selected_session = None;
+            this.new_session(cx);
+        });
+        let settings = Rc::new(Cell::new(0));
+        let opened = settings.clone();
+        let _settings = cx.update(|_, app| {
+            app.subscribe(&chat, move |_, _: &OpenSettingsSection, _| {
+                opened.set(opened.get() + 1);
+            })
+        });
+        // The draft's read failed.
+        let failed = |chat: &Entity<ChatScreen>, cx: &mut gpui::VisualTestContext| {
+            chat.update(cx, |this, cx| {
+                this.draft_mcp_generation += 1;
+                this.draft_mcp_defaults = None;
+                this.draft_mcp_failed = true;
+                this.set_session_mcp(Vec::new());
+                cx.notify();
+            });
+        };
+        failed(&chat, cx);
+        let before = chat.read_with(cx, |this, _| this.draft_mcp_generation);
+        press(cx, "composer-add");
+        assert_eq!(open_menu(&chat, cx), "Add");
+        assert!(
+            chat.read_with(cx, |this, _| this.draft_mcp_generation) > before,
+            "opening + asks again"
+        );
+        // That read fails too.
+        failed(&chat, cx);
+        press(cx, "add-integrations");
+        assert_eq!(settings.get(), 0, "no trip to Settings for a list not read");
+        assert_eq!(
+            chat.read_with(cx, |this, _| this.add_page),
+            Some(crate::ui::chat::composer_frame::AddPage::Integrations)
+        );
+        failed(&chat, cx);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("add-integrations-unavailable").is_some(),
+            "the page says it could not list them"
+        );
+        assert!(cx.debug_bounds("add-integrations-none").is_none());
+
+        // A list that came back empty sends the user to Settings.
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        chat.update(cx, |this, cx| {
+            this.draft_mcp_generation += 1;
+            this.draft_mcp_failed = false;
+            this.draft_mcp_defaults = Some(Vec::new());
+            this.set_session_mcp(Vec::new());
+            cx.notify();
+        });
+        let before = chat.read_with(cx, |this, _| this.draft_mcp_generation);
+        press(cx, "composer-add");
+        assert_eq!(
+            chat.read_with(cx, |this, _| this.draft_mcp_generation),
+            before,
+            "a known list is not read again"
+        );
+        press(cx, "add-integrations");
+        assert_eq!(settings.get(), 1);
+    }
+
+    /// Compact on a task too short to summarize says so plainly; any other
+    /// refusal still reads as a failed compaction.
+    #[test]
+    fn nothing_to_compact_is_not_a_failed_compaction() {
+        let nothing = compaction_refused_notice(UiFailure::from(crate::backend::HostFailure::new(
+            "nothing-to-compact",
+            maple_agent::agent::NOTHING_TO_COMPACT_ERROR,
+        )));
+        assert_eq!(
+            nothing,
+            crate::ui::i18n::UiText::key("chat-nothing-to-compact")
+        );
+        // A host from before the codes says it in English alone.
+        let legacy = compaction_refused_notice(UiFailure::from(crate::backend::HostFailure::from(
+            maple_agent::agent::NOTHING_TO_COMPACT_ERROR,
+        )));
+        assert_eq!(
+            legacy,
+            crate::ui::i18n::UiText::key("chat-nothing-to-compact")
+        );
+        // Another window's compaction runs: this one is not a failure either.
+        let running = compaction_refused_notice(UiFailure::from(crate::backend::HostFailure::new(
+            "already-compacting",
+            maple_agent::agent::ALREADY_COMPACTING_ERROR,
+        )));
+        assert_eq!(
+            running,
+            crate::ui::i18n::UiText::key("chat-already-compacting")
+        );
+        let failed = compaction_refused_notice(UiFailure::from("the model refused"));
+        assert!(
+            matches!(
+                failed,
+                crate::ui::i18n::UiText::Context {
+                    key: "chat-compaction-failed",
+                    ..
+                }
+            ),
+            "{failed:?}"
+        );
+    }
+
+    /// Compact that fails puts the strip back and says why, rather than
+    /// leaving the spinner turning.
+    #[gpui::test]
+    fn a_failed_compaction_puts_the_strip_back(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (chat, cx) = chat_window(cx, |this, _| {
+            this.selected_session = Some("missing".into());
+            this.replace_timeline(vec![user_item("u1", "hi")]);
+            this.context_limit = 100_000;
+            this.ledger_context_tokens = 80_000;
+        });
+        // The fixture's host has no such task and refuses at once.
+        press(cx, "compact-now");
+        wait_until(&chat, cx, "the host's refusal", |this| !this.compacting());
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("composer-compacting").is_none());
+        assert!(cx.debug_bounds("context-bar").is_some(), "the bar is back");
+        let notice = chat.read_with(cx, |this, _| this.notice.clone());
+        assert!(
+            matches!(
+                notice,
+                Some(crate::ui::i18n::UiText::Context {
+                    key: "chat-compaction-failed",
+                    ..
+                })
+            ),
+            "and says it failed: {notice:?}"
+        );
+    }
+
+    /// Compactions asked for are kept by task: compacting another task
+    /// while one waits for its answer leaves the first one's Compacting on
+    /// show, until that task's own answer.
+    #[gpui::test]
+    fn asked_compactions_are_kept_by_task(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |_, _| {});
+        chat.update(cx, |this, cx| {
+            this.set_active_session(summary("a", "A"), Vec::new(), HashMap::new(), cx);
+            this.compact_now(cx);
+            this.set_active_session(summary("b", "B"), Vec::new(), HashMap::new(), cx);
+            this.compact_now(cx);
+            assert!(this.compacting());
+            this.set_active_session(summary("a", "A"), Vec::new(), HashMap::new(), cx);
+            assert!(this.compacting(), "the first task still compacts");
+            this.end_compaction_request("a");
+            assert!(!this.compacting(), "until its answer");
+            this.set_active_session(summary("b", "B"), Vec::new(), HashMap::new(), cx);
+            assert!(this.compacting(), "which leaves the other's alone");
+        });
+    }
+
+    /// A compaction a run starts on its own ends when the host says it
+    /// failed or was stopped, not only when its summary lands. Each task
+    /// keeps its own, so one under way still shows after leaving the task
+    /// and coming back, and a run that ends takes its compaction with it.
+    #[gpui::test]
+    fn an_automatic_compaction_ends_however_it_ends(cx: &mut TestAppContext) {
+        use maple_agent::agent::{AgentRunEvent, AgentRunTerminal};
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (chat, cx) = chat_window(cx, |this, _| {
+            this.replace_timeline(vec![user_item("u1", "hi")]);
+            this.context_limit = 100_000;
+            this.ledger_context_tokens = 40_000;
+            this.active_runs.insert("s1".into(), "r1".into());
+        });
+        let deliver =
+            |chat: &Entity<ChatScreen>, cx: &mut gpui::VisualTestContext, event: AgentRunEvent| {
+                chat.update(cx, |this, cx| {
+                    this.handle_run_event("s1", "r1", event, cx);
+                    cx.notify();
+                });
+                cx.update(|window, _| window.refresh());
+                cx.run_until_parked();
+            };
+        deliver(&chat, cx, AgentRunEvent::Compacting);
+        assert!(
+            cx.debug_bounds("composer-compacting").is_some(),
+            "under way"
+        );
+        deliver(&chat, cx, AgentRunEvent::CompactionStopped);
+        assert!(
+            cx.debug_bounds("composer-compacting").is_none(),
+            "a failed or stopped compaction ends too"
+        );
+        assert!(cx.debug_bounds("context-bar").is_some(), "the bar is back");
+
+        deliver(&chat, cx, AgentRunEvent::Compacting);
+        chat.update(cx, |this, cx| {
+            this.clear_selected_session_presentation(cx);
+            this.selected_session = Some("s2".into());
+            assert!(!this.compacting(), "another task is not compacting");
+            this.clear_selected_session_presentation(cx);
+            this.selected_session = Some("s1".into());
+            assert!(this.compacting(), "back on the task, it still is");
+            // The host sends a compaction's end with another task open.
+            this.clear_selected_session_presentation(cx);
+            this.selected_session = Some("s2".into());
+            this.handle_run_event("s1", "r1", AgentRunEvent::Compacted, cx);
+            this.clear_selected_session_presentation(cx);
+            this.selected_session = Some("s1".into());
+            assert!(!this.compacting(), "an end heard elsewhere ends it here");
+        });
+        deliver(&chat, cx, AgentRunEvent::Compacting);
+        deliver(
+            &chat,
+            cx,
+            AgentRunEvent::Finished(AgentRunTerminal::Cancelled),
+        );
+        assert!(
+            !chat.read_with(cx, |this, _| this.compacting()),
+            "the run's end ends its compaction"
+        );
+        assert!(cx.debug_bounds("composer-compacting").is_none());
+    }
+
+    /// With nothing drafted, the round button dictates when it can, and is a
+    /// muted Send that does nothing when it can't.
+    #[gpui::test]
+    fn the_round_button_waits_when_it_cannot_dictate(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (chat, cx) = chat_window(cx, |this, _| {
+            this.selected_session = None;
+            this.audio_caps.transcription = true;
+        });
+        use crate::ui::chat::composer::PrimaryAction;
+        let action = |chat: &Entity<ChatScreen>, cx: &mut gpui::VisualTestContext| {
+            chat.read_with(cx, |this, _| {
+                this.primary_action(false, false, false, false, false)
+            })
+        };
+        assert_eq!(action(&chat, cx), PrimaryAction::Dictate);
+        chat.update(cx, |this, cx| {
+            this.audio_caps.transcription = false;
+            cx.notify();
+        });
+        assert_eq!(action(&chat, cx), PrimaryAction::Idle);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        press(cx, "send-message");
+        assert!(
+            chat.read_with(cx, |this, _| this.timeline.is_empty()
+                && !this.session_setup_pending),
+            "a muted Send sends nothing"
+        );
+    }
+
     /// The composer offers the model and integration chips; there is no
     /// approval-mode chip because every tool call runs without asking.
     #[gpui::test]
@@ -9143,7 +11654,6 @@ mod state_tests {
             this.selected_session = None;
             this.project_label =
                 "A very long project name that should stay inside the composer context row".into();
-            this.branch_label = Some("(feature/draft-context)".into());
         });
         for has_history in [false, true] {
             for collapsed in [false, true] {
@@ -9162,7 +11672,6 @@ mod state_tests {
                         });
                         cx.run_until_parked();
                         let project = cx.debug_bounds("root-picker").expect("draft project");
-                        let branch = cx.debug_bounds("project-branch").expect("draft branch");
                         let composer = cx.debug_bounds("composer-box").expect("composer");
                         let header = cx.debug_bounds("chat-header").expect("header");
                         assert!(cx.debug_bounds("header-title").is_none());
@@ -9174,8 +11683,6 @@ mod state_tests {
                         assert!(project.bottom() <= composer.top());
                         assert!(composer.top() - project.bottom() <= px(12.));
                         assert!(project.right() <= composer.right());
-                        assert!(branch.right() <= composer.right());
-                        assert!((branch.center().y - project.center().y).abs() <= px(0.5));
                         assert!(composer.size.height > px(0.));
                         if expanded {
                             assert!(
@@ -9207,7 +11714,7 @@ mod state_tests {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("composer-box").is_some());
-        for absent in ["root-picker", "project-branch", "header-title"] {
+        for absent in ["root-picker", "header-title"] {
             assert!(cx.debug_bounds(absent).is_none(), "{absent}");
         }
     }
@@ -9304,8 +11811,8 @@ mod state_tests {
             let mut chat = ChatScreen::new_without_start(backend, "user".into(), cx);
             chat.booting = false;
             chat.trust_prompts = false;
-            chat.project_label = "A long project name that must fit beside its branch".into();
-            chat.branch_label = Some("(feature/a-long-branch-name-that-must-also-fit)".into());
+            chat.project_label =
+                "A long project name that must fit in the row above a narrow composer".into();
             chat.sidebar
                 .update(cx, |sidebar, _| sidebar.reset_persisted_for_test());
             chat
@@ -9328,12 +11835,11 @@ mod state_tests {
                     });
                     cx.run_until_parked();
                     let project = cx.debug_bounds("root-picker").expect("project");
-                    let branch = cx.debug_bounds("project-branch").expect("branch");
                     let composer = cx.debug_bounds("composer-box").expect("composer");
                     assert_eq!(project.left(), composer.left());
                     assert!(
-                        project.right() <= composer.right() && branch.right() <= composer.right(),
-                        "history={has_history}, collapsed={collapsed}, expanded={expanded}: project={project:?}, branch={branch:?}, composer={composer:?}"
+                        project.right() <= composer.right(),
+                        "history={has_history}, collapsed={collapsed}, expanded={expanded}: project={project:?}, composer={composer:?}"
                     );
                     assert!(project.bottom() <= composer.top());
                     assert!(composer.top() - project.bottom() <= px(12.));
@@ -9360,7 +11866,6 @@ mod state_tests {
     fn collapsed_sidebar_header_toolbar(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(true));
         let (chat, cx) = chat_window(cx, |this, cx| {
-            this.branch_label = Some("(main)".into());
             this.selected_session = Some("s1".into());
             this.sessions = vec![summary("s1", "One")];
             this.sync_sidebar(cx);
@@ -9380,7 +11885,7 @@ mod state_tests {
             let slot = cx
                 .debug_bounds("navigation-loading-slot")
                 .expect("loading slot");
-            for absent in ["header-title", "root-picker", "project-branch"] {
+            for absent in ["header-title", "root-picker"] {
                 assert!(cx.debug_bounds(absent).is_none(), "{absent}");
             }
             assert_eq!(
@@ -9414,7 +11919,7 @@ mod state_tests {
                 assert!(wordmark.right() < expanded.left());
             }
             assert!(cx.debug_bounds("header-new-task").is_none());
-            for absent in ["header-title", "root-picker", "project-branch"] {
+            for absent in ["header-title", "root-picker"] {
                 assert!(cx.debug_bounds(absent).is_none(), "{absent}");
             }
             assert_eq!(
@@ -9977,7 +12482,7 @@ mod state_tests {
         });
         let composer = cx.update(|_, app| chat.read(app).composer.clone().unwrap());
         let composer_focus = cx.update(|_, app| composer.read(app).focus_handle(app));
-        for (tabs, tab_index, new_task) in [("tab tab", 3, false), ("tab tab tab tab", 5, true)] {
+        for (tab_index, new_task) in [(3, false), (5, true)] {
             for key in ["enter", "space"] {
                 chat.update(cx, |this, cx| {
                     this.selected_session = Some("s1".to_string());
@@ -9993,7 +12498,18 @@ mod state_tests {
                 composer.update(cx, |input, cx| input.set_text("Unsent draft", cx));
                 cx.run_until_parked();
                 cx.update(|window, app| window.focus(&composer_focus, app));
-                cx.simulate_keystrokes(tabs);
+                // Walk the real tab order: the composer's own controls come
+                // before the sidebar's.
+                for _ in 0..8 {
+                    cx.simulate_keystrokes("tab");
+                    if cx.update(|window, app| {
+                        window
+                            .focused(app)
+                            .is_some_and(|focus| focus.tab_index == tab_index)
+                    }) {
+                        break;
+                    }
+                }
                 let button_focus = cx.update(|window, app| window.focused(app).unwrap());
                 assert_eq!(button_focus.tab_index, tab_index, "Tab reaches the button");
                 cx.simulate_keystrokes("shift-tab");
@@ -10061,7 +12577,18 @@ mod state_tests {
             chat.update(cx, |this, cx| this.set_sidebar_collapsed(true, cx));
             cx.run_until_parked();
             cx.update(|window, app| window.focus(&composer_focus, app));
-            cx.simulate_keystrokes("tab");
+            // Past the composer's own controls to the mark, which holds the
+            // search field's place in the tab order.
+            for _ in 0..8 {
+                cx.simulate_keystrokes("tab");
+                if cx.update(|window, app| {
+                    window
+                        .focused(app)
+                        .is_some_and(|focus| focus.tab_index == 2)
+                }) {
+                    break;
+                }
+            }
             assert!(!cx.update(|window, _| composer_focus.is_focused(window)));
 
             // A keyboard click lands on the key's release.
@@ -10095,6 +12622,8 @@ mod state_tests {
             ("menu-session-s1", "Task(s1)"),
             ("model-picker", "Model"),
             ("mcp-menu", "Integrations"),
+            ("permission-mode-menu", "Mode"),
+            ("composer-add", "Attach"),
             ("root-picker", "Project"),
         ] {
             if trigger == "root-picker" {
@@ -14771,6 +17300,7 @@ mod state_tests {
 
     #[gpui::test]
     fn test_application_vim_walks_and_presses_the_composer_controls(cx: &mut TestAppContext) {
+        let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
         use super::super::composer::ComposerControl;
         use crate::ui::chat::navigation::ChatRegion;
         let (chat, cx) = chat_window(cx, |chat, cx| {
@@ -14781,6 +17311,8 @@ mod state_tests {
             }
             chat.models = vec!["model-a".to_string(), "model-b".to_string()];
             chat.selected_model = Some("model-b".to_string());
+            // A mode other than Auto puts its token in the row.
+            chat.permission_mode = AgentPermissionMode::ReadOnly;
             chat.set_application_vim_enabled(true, cx);
         });
         let (composer_focus, application_focus) = cx.update(|_window, app| {
@@ -14802,27 +17334,27 @@ mod state_tests {
         };
 
         // Ctrl-W j leaves the composer for its button row, on the first
-        // control, with the keyboard on application Vim's focus proxy.
+        // control, `+`, with the keyboard on application Vim's focus proxy.
         cx.update(|window, app| window.focus(&composer_focus, app));
         cx.simulate_keystrokes("ctrl-w j");
         assert_eq!(
             row(cx),
             (
                 ChatRegion::Controls,
-                Some(ComposerControl::Model),
+                Some(ComposerControl::Add),
                 Some(application_focus.clone())
             )
         );
 
         // A counted `l` walks right, and `h` back.
-        cx.simulate_keystrokes("3 l");
-        assert_eq!(row(cx).1, Some(ComposerControl::Attachments));
-        cx.simulate_keystrokes("h");
+        cx.simulate_keystrokes("2 l");
         assert_eq!(row(cx).1, Some(ComposerControl::Mode));
+        cx.simulate_keystrokes("h");
+        assert_eq!(row(cx).1, Some(ComposerControl::Model));
 
         // Enter opens the model chip's panel; closing it returns to the row
-        // on the same control.
-        cx.simulate_keystrokes("g g enter");
+        // on the same control. `+` opens its menu the same way.
+        cx.simulate_keystrokes("enter");
         cx.update(|_window, app| {
             assert_eq!(chat.read(app).popup.open_key(), Some(&ChatPopup::Model));
         });
@@ -14835,13 +17367,19 @@ mod state_tests {
                 Some(application_focus.clone())
             )
         );
+        cx.simulate_keystrokes("g g enter");
+        cx.update(|_window, app| {
+            assert_eq!(chat.read(app).popup.open_key(), Some(&ChatPopup::Add));
+        });
+        cx.simulate_keystrokes("escape");
+        assert_eq!(row(cx).1, Some(ComposerControl::Add));
 
         // The row remembers its control across a trip to the composer, and
         // the sidebar sends `Ctrl-W l` back to it.
         cx.simulate_keystrokes("G ctrl-w k");
         assert_eq!(row(cx).2, Some(composer_focus.clone()));
         cx.simulate_keystrokes("ctrl-w j");
-        assert_eq!(row(cx).1, Some(ComposerControl::Attachments));
+        assert_eq!(row(cx).1, Some(ComposerControl::Mode));
         cx.simulate_keystrokes("ctrl-w h");
         assert_eq!(row(cx).0, ChatRegion::Sidebar);
         cx.simulate_keystrokes("ctrl-w l");
@@ -14849,7 +17387,7 @@ mod state_tests {
             row(cx),
             (
                 ChatRegion::Controls,
-                Some(ComposerControl::Attachments),
+                Some(ComposerControl::Mode),
                 Some(application_focus)
             )
         );
@@ -14861,6 +17399,9 @@ mod state_tests {
         });
         cx.simulate_keystrokes("G");
         assert_eq!(row(cx).1, Some(ComposerControl::Dictate));
+        chat.update(cx, |this, cx| {
+            this.set_permission_mode(AgentPermissionMode::Auto, cx)
+        });
     }
 
     #[gpui::test]
