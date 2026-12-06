@@ -38,6 +38,8 @@ impl ChatScreen {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
+        // A jump gliding to the end moves the list before it lays out.
+        self.step_glide(window, cx);
         // The list follows its own tail: it snaps to the end on each
         // layout until the user scrolls up, and re-engages when the view
         // returns to the bottom. Every mutation goes through splice or
@@ -77,9 +79,18 @@ impl ChatScreen {
             window.request_animation_frame();
         }
         let switch_reveal = self.row_motion.switch_progress(now, reduced);
-        let show_jump = self.pages.has_missed_live()
+        // Off the end, or behind on live activity it could not show: the
+        // jump button brings the reader back (and reloads when it must).
+        let show_jump = (self.pages.has_missed_live()
             || (self.pages.snapshot_partial && !self.is_run_active())
-            || (count > 0 && !following);
+            // The bottom of a window whose newer rows were dropped, with
+            // news counted below it (`at_thread_end`).
+            || (self.pages.after && (self.floating.unseen > 0 || self.floating.failed))
+            || (count > 0 && !following))
+            && self.floating.glide.is_none();
+        self.read_scroll(cx);
+        let date_chip = self.render_date_chip(following, window, cx);
+        let jump = self.render_jump(show_jump, window, cx);
         let tool_details = self.tool_details;
         // The call a permission request on screen is about.
         let waiting_step = self.waiting_step();
@@ -120,12 +131,34 @@ impl ChatScreen {
             let turn = chat.turns.row(ix);
             let lead = turn.lead(ix);
             let open = lead.is_none_or(|lead| chat.chunk_open(lead));
+            // The thread's top edge: room for the date chip above the first
+            // row, and where the task began once nothing older is left.
+            let edge = |row: Div| {
+                if ix != 0 {
+                    return row;
+                }
+                let start = (!chat.pages.before)
+                    .then(|| chat.timeline.first())
+                    .flatten()
+                    .map(|first| chat.start_label(first.created_ms));
+                div().child(render_thread_start(start)).child(row)
+            };
             if !open && matches!(turn, TurnRow::Step(_)) {
-                return div().into_any_element();
+                return edge(div()).into_any_element();
             }
             // A row that arrived live enters, timed from view state so
             // scrolling it away and back never replays the entrance.
-            let entrance = chat.row_motion.entrance(&item.id, now, reduced);
+            let mut entrance = chat.row_motion.entrance(&item.id, now, reduced);
+            // The first row carries the space above the thread: a row
+            // handed off from the bubble glides from that much higher, so
+            // the message itself starts where the bubble was.
+            if ix == 0
+                && let Some(Entrance {
+                    grow: Some(grow), ..
+                }) = entrance.as_mut()
+            {
+                grow.glide_from = grow.glide_from.map(|from| from - THREAD_START);
+            }
             let body = open.then(|| {
                 let render_ctx = RenderCtx {
                     selection: selection.clone(),
@@ -269,7 +302,7 @@ impl ChatScreen {
             let enter =
                 |row: Div, entrance| enter_row(row, entrance, &item.id, &chat.row_motion.heights);
             let Some(line) = line else {
-                return enter(track(select(body.unwrap_or_else(div))), entrance);
+                return enter(track(edge(select(body.unwrap_or_else(div)))), entrance);
             };
             match entrance {
                 // The line stood in the slot under the transcript until
@@ -289,9 +322,12 @@ impl ChatScreen {
                         natural,
                     };
                     let body = body.map(|body| enter(body, Some(under)));
-                    track(select(div().child(line).children(body))).into_any_element()
+                    track(edge(select(div().child(line).children(body)))).into_any_element()
                 }
-                entrance => enter(track(select(div().child(line).children(body))), entrance),
+                entrance => enter(
+                    track(edge(select(div().child(line).children(body)))),
+                    entrance,
+                ),
             }
         })
         .size_full();
@@ -309,6 +345,9 @@ impl ChatScreen {
             .flex_col()
             .min_h_0()
             .capture_any_mouse_down(cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                // Any press on the transcript takes over from a glide, one
+                // that opens its menu too.
+                this.cancel_glide();
                 if event.button == gpui::MouseButton::Right
                     && let Some(selection) = &this.selection
                 {
@@ -349,10 +388,14 @@ impl ChatScreen {
                     })
                     .child(
                         // The list's own wheel scrolls it; the pane's must
-                        // not scroll it a second time.
+                        // not scroll it a second time. A wheel takes over
+                        // from a glide.
                         div()
                             .size_full()
-                            .on_scroll(|_, _, cx| cx.stop_propagation())
+                            .on_scroll(cx.listener(|this, _, _, cx| {
+                                this.cancel_glide();
+                                cx.stop_propagation();
+                            }))
                             .child(list),
                     ),
             )
@@ -370,9 +413,8 @@ impl ChatScreen {
                         .on_click(cx.listener(|chat, _, _, cx| chat.load_history_page(false, cx))),
                 )
             })
-            .when(show_jump, |container| {
-                container.child(self.render_jump_to_latest(cx))
-            })
+            .children(date_chip)
+            .children(jump)
             .when_some(self.runtime_error.clone(), |container, error| {
                 container.child(widgets::banner(widgets::Tone::Error, error).mx_6().mb_2())
             })
@@ -395,6 +437,7 @@ impl ChatScreen {
         if delta == px(0.) {
             return;
         }
+        self.cancel_glide();
         // Distances from the top. A list sent to its end holds a scroll
         // top past the last row until its next layout; that reads as more
         // than the range, so clamp to it.
@@ -415,52 +458,6 @@ impl ChatScreen {
         if let Some((start, end, _)) = self.painted_rows.get() {
             self.transcript_scrolled(start, end, cx);
         }
-    }
-
-    /// Pill over the bottom edge while the view is scrolled up, so a
-    /// reader can return to the newest message with one click.
-    fn render_jump_to_latest(&self, cx: &mut Context<Self>) -> Div {
-        div()
-            .absolute()
-            .bottom_3()
-            .left_0()
-            .right_0()
-            .flex()
-            .justify_center()
-            .child(motion::rise_in(
-                widgets::secondary_button("jump-to-latest")
-                    .py_1p5()
-                    .gap_1()
-                    .shadow_md()
-                    .bg(gpui::rgb(theme::bg_elevated()))
-                    .border_1()
-                    .border_color(gpui::rgb(theme::border()))
-                    .text_xs()
-                    .when(!self.reload_pending, |button| {
-                        button.on_click(cx.listener(|this, _event, _window, cx| {
-                            if this.pages.after
-                                || this.pages.has_missed_live()
-                                || (this.pages.snapshot_partial && !this.is_run_active())
-                            {
-                                this.reload_paged_latest(cx);
-                            } else {
-                                this.list_state.scroll_to_end();
-                            }
-                            cx.notify();
-                        }))
-                    })
-                    .child(if self.reload_pending {
-                        spinner("jump-to-latest", px(12.), theme::text_secondary())
-                    } else {
-                        icon("chevron-down", px(12.), theme::text_secondary()).into_any_element()
-                    })
-                    .child(gpui::text!(if self.reload_pending {
-                        tr("chat-history-loading")
-                    } else {
-                        tr("chat-jump-latest")
-                    })),
-                "jump-to-latest-reveal",
-            ))
     }
 
     /// The slot under the transcript: the message being sent with its
@@ -1138,48 +1135,80 @@ fn copy_message_button(
 /// When a message was sent, revealed beside its actions on hover: the
 /// clock for today, otherwise the date too.
 fn timestamp_label(item: &AgentTimelineItem, group: &SharedString, messages: &MessageCache) -> Div {
-    let sent = chrono::DateTime::<chrono::Local>::from(
-        std::time::UNIX_EPOCH + std::time::Duration::from_millis(item.created_ms as u64),
-    );
-    let today = chrono::Local::now().date_naive();
-    let text = messages.computed(
-        "chat-timestamp",
-        &format!("{}:{today}", item.created_ms),
-        || {
-            if sent.date_naive() == today {
-                return sent.format("%H:%M").to_string().into();
-            }
-            let month = tr(match chrono::Datelike::month(&sent) {
-                1 => "chat-month-1",
-                2 => "chat-month-2",
-                3 => "chat-month-3",
-                4 => "chat-month-4",
-                5 => "chat-month-5",
-                6 => "chat-month-6",
-                7 => "chat-month-7",
-                8 => "chat-month-8",
-                9 => "chat-month-9",
-                10 => "chat-month-10",
-                11 => "chat-month-11",
-                12 => "chat-month-12",
-                _ => unreachable!("chrono month"),
-            });
-            messages.get(
-                "chat-message-date",
-                [
-                    ("month", month.to_string().into()),
-                    ("day", chrono::Datelike::day(&sent).into()),
-                    ("time", sent.format("%H:%M").to_string().into()),
-                ],
-            )
-        },
-    );
     div()
         .text_xs()
         .text_color(gpui::rgb(theme::text_faint()))
         .opacity(0.)
         .group_hover(group.clone(), |style| style.opacity(1.))
-        .child(text)
+        .child(when_label(item.created_ms, messages))
+}
+
+/// Height of the space above the thread's first row.
+pub(super) const THREAD_START: Pixels = px(44.);
+
+/// The space above the first row, which the date chip floats over; once
+/// the task's first message is loaded it says when the task began.
+fn render_thread_start(start: Option<SharedString>) -> Div {
+    let rule = || {
+        div()
+            .flex_1()
+            .h(px(1.))
+            .bg(gpui::rgb(theme::border_subtle()))
+    };
+    div()
+        .h(THREAD_START)
+        .flex()
+        .items_center()
+        .gap_3()
+        .text_xs()
+        .text_color(gpui::rgb(theme::text_muted()))
+        .when_some(start, |edge, start| {
+            edge.child(rule())
+                .child(gpui::text!(id = "thread-start", start))
+                .child(rule())
+        })
+}
+
+/// The catalog key of a month's short name (`month` is 1 to 12).
+pub(super) fn month_key(month: u32) -> &'static str {
+    match month {
+        1 => "chat-month-1",
+        2 => "chat-month-2",
+        3 => "chat-month-3",
+        4 => "chat-month-4",
+        5 => "chat-month-5",
+        6 => "chat-month-6",
+        7 => "chat-month-7",
+        8 => "chat-month-8",
+        9 => "chat-month-9",
+        10 => "chat-month-10",
+        11 => "chat-month-11",
+        12 => "chat-month-12",
+        _ => unreachable!("chrono month"),
+    }
+}
+
+/// When a row was sent, for its hover timestamp: the time today, the date
+/// and time before.
+pub(super) fn when_label(created_ms: u128, messages: &MessageCache) -> SharedString {
+    let sent = chrono::DateTime::<chrono::Local>::from(
+        std::time::UNIX_EPOCH + std::time::Duration::from_millis(created_ms as u64),
+    );
+    let today = chrono::Local::now().date_naive();
+    messages.computed("chat-timestamp", &format!("{created_ms}:{today}"), || {
+        if sent.date_naive() == today {
+            return sent.format("%H:%M").to_string().into();
+        }
+        let month = tr(month_key(chrono::Datelike::month(&sent)));
+        messages.get(
+            "chat-message-date",
+            [
+                ("month", month.to_string().into()),
+                ("day", chrono::Datelike::day(&sent).into()),
+                ("time", sent.format("%H:%M").to_string().into()),
+            ],
+        )
+    })
 }
 
 // Fix both the layout box and the painted image size: max constraints alone
@@ -3632,6 +3661,43 @@ mod motion_tests {
         );
         assert_glides(&tops[0], "the handed-off row");
         assert_glides(&tops[1], "an older row");
+    }
+
+    /// In a new task the first message is the thread's first row, which
+    /// also holds the space above the thread. It still starts exactly where
+    /// the bubble was, rather than that space lower.
+    #[gpui::test]
+    fn a_new_tasks_first_row_takes_over_from_the_bubble_without_a_jump(cx: &mut TestAppContext) {
+        let clock = Clock::start();
+        let (chat, cx) = pane(cx, 0);
+        chat.update(cx, |chat, _| {
+            let preview = sending::SendPreview::new(Some("s1".into()), "hello", &[])
+                .capture_timeline(&chat.timeline);
+            chat.sending_previews.insert("send-1".into(), preview);
+        });
+        redraw(&chat, cx);
+        let start = motion::ENTER.settle * 2;
+        clock.at(start);
+        redraw(&chat, cx);
+        let bubble = bounds(cx, "pending-send-body");
+
+        chat.update(cx, |chat, cx| {
+            chat.handle_service_event(
+                AgentServiceEvent::TimelineItem {
+                    session_id: "s1".into(),
+                    run_id: Some("run-1".into()),
+                    item: user_item("mine", "hello"),
+                },
+                cx,
+            );
+        });
+        let tops = tops_through_entrance(&chat, &clock, start, &["timeline-row-mine"], cx);
+        assert!(
+            (tops[0][0] - bubble.origin.y).abs() <= px(1.),
+            "the row starts where the bubble was: {bubble:?} then {:?}",
+            tops[0]
+        );
+        assert_glides(&tops[0], "the handed-off row");
     }
 
     /// A row from a real host carries a run-local identity, and the

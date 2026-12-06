@@ -44,6 +44,7 @@ mod dialogs;
 mod drafts;
 mod effort;
 mod feedback;
+mod jump;
 mod navigation;
 mod paging;
 mod project_folder;
@@ -889,6 +890,8 @@ pub struct ChatScreen {
     /// Live row entrances and reveals in the transcript, kept here so a
     /// row scrolled away and back never replays them.
     row_motion: transcript::RowMotion,
+    /// The date chip and the jump button over the transcript.
+    floating: jump::Floating,
     /// When the task in `loading_session` started opening, for the header
     /// spinner's delay.
     loading_since: Option<std::time::Instant>,
@@ -1802,6 +1805,7 @@ impl ChatScreen {
             transcript_focus: None,
             awaiting_first_token: false,
             row_motion: transcript::RowMotion::default(),
+            floating: jump::Floating::default(),
             loading_since: None,
             toggled_tools: HashSet::new(),
             turns: turn::Turns::default(),
@@ -3560,6 +3564,7 @@ impl ChatScreen {
                         this.set_active_session(detail.session, detail.timeline, summaries, cx);
                         if switching {
                             this.row_motion.switch_task(motion::now());
+                            this.floating.reset();
                         }
                         // A different existing root is persisted by set_active_session;
                         // explicit opens in the same root also count as recent use.
@@ -3932,6 +3937,7 @@ impl ChatScreen {
             self.withdraw_first_send(cx);
         }
         let left = self.selected_session.clone();
+        self.floating.reset();
         if self.btw.is_some() {
             self.close_side_thread(cx);
         }
@@ -6703,11 +6709,13 @@ impl ChatScreen {
             None => {
                 let index = self.timeline.len();
                 self.timeline_index.insert(item.id.clone(), (index, 0));
-                self.row_motion.arrive(
-                    &item.id,
-                    motion::now(),
-                    self.list_state.is_following_tail(),
-                );
+                let following = self.list_state.is_following_tail();
+                self.row_motion.arrive(&item.id, motion::now(), following);
+                // Read from up the thread, it counts on the jump button.
+                if !following {
+                    self.floating
+                        .note_arrival(&item.item_type, item.role.as_deref());
+                }
                 // A message from the user ends the turn before it, whose
                 // reply may now carry the card of what the turn changed.
                 let settled = self.turns.tail_reply().filter(|_| turn::starts_turn(&item));
@@ -7635,6 +7643,12 @@ impl ChatScreen {
                     .is_none_or(|active| active == run_id);
                 if owns_session {
                     self.active_runs.remove(session_id);
+                    if self.is_selected(session_id) {
+                        self.floating.run_finished(
+                            matches!(terminal, maple_agent::agent::AgentRunTerminal::Failed),
+                            self.at_thread_end(),
+                        );
+                    }
                     // The markers follow the latest terminal: a completion
                     // or a failure off screen sets one; a stop sets none.
                     // Opening the task (`set_active_session`) is the only

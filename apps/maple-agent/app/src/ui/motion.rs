@@ -92,6 +92,37 @@ pub const PANEL: Token = Token {
     settle: Duration::from_millis(320),
 };
 
+/// Controls that float over content and come and go with what it shows:
+/// the transcript's date chip, its jump button and the button's count.
+/// Softer than [`REVEAL`]: a longer settle from [`RISE`] off the control's
+/// own edge, so it eases into place rather than popping.
+pub const FLOAT: Token = Token {
+    duration: Duration::from_millis(280),
+    easing: ease_out_expo,
+    settle: Duration::from_millis(420),
+};
+/// The way out of [`FLOAT`]: quicker and half as far, so a control that
+/// leaves never draws more attention than it did arriving.
+pub const FLOAT_OUT: Token = Token {
+    duration: Duration::from_millis(180),
+    easing: ease_out_expo,
+    settle: Duration::from_millis(270),
+};
+/// A flourish that draws the eye to a change in place, then fades: the jump
+/// button's count brightening and its one halo.
+pub const ATTENTION: Token = Token {
+    duration: Duration::from_millis(600),
+    easing: ease_out_quint,
+    settle: Duration::from_millis(900),
+};
+/// The transcript scrolling itself to the end, for the longest stretch it
+/// travels; [`glide`] times shorter ones.
+pub const GLIDE: Token = Token {
+    duration: Duration::from_millis(420),
+    easing: ease_out_quint,
+    settle: Duration::from_millis(630),
+};
+
 /// How every spring is damped. At 1 a spring is the fastest that does not
 /// overshoot from rest; below 1 it overshoots and comes back, above 1 it
 /// settles more slowly.
@@ -142,9 +173,27 @@ pub fn resize(distance: Pixels) -> Token {
     PANEL.scaled(millis / PANEL.duration.as_millis() as f32)
 }
 
+/// Time for the transcript to glide `distance` to its end: 260 ms for a
+/// short stretch, longer by distance up to [`GLIDE`]'s.
+pub fn glide(distance: Pixels) -> Token {
+    let longest = GLIDE.duration.as_millis() as f32;
+    let millis = (180. + distance.as_f32().abs() * 0.45).clamp(260., longest);
+    GLIDE.scaled(millis / longest)
+}
+
 /// Entrances and fades: a fast start and a long settle.
 pub fn ease_out_quint(t: f32) -> f32 {
     1. - (1. - t).powi(5)
+}
+
+/// Floating controls: the longest, softest settle of the curves, with no
+/// overshoot; the same curve morphing text follows.
+pub fn ease_out_expo(t: f32) -> f32 {
+    if t >= 1. {
+        1.
+    } else {
+        1. - 2f32.powf(-10. * t)
+    }
 }
 
 /// Movement and size: gentler than [`ease_out_quint`], so a moving edge
@@ -580,6 +629,57 @@ where
     shifted(element)
         .opacity(eased)
         .offset(gpui::point(px(0.), RISE * (1. - eased)))
+}
+
+/// A floating control's way in and out (see [`floating`]): how shown it
+/// is, on [`FLOAT`] in and [`FLOAT_OUT`] out, and how far off its own edge
+/// it sits, [`RISE`] as it starts to arrive and half that as it leaves.
+/// Both retarget from what is drawn, so turning back mid-way carries on
+/// from there.
+#[derive(Clone, Copy, Debug)]
+pub struct Float {
+    shown: Tween,
+    drift: Tween,
+}
+
+impl Default for Float {
+    fn default() -> Self {
+        Self {
+            shown: Tween::new(0.),
+            drift: Tween::pixels(RISE.as_f32()),
+        }
+    }
+}
+
+impl Float {
+    /// Head in, or out: how shown it is now, how far off its edge, and
+    /// whether either still moves.
+    pub fn step(&mut self, show: bool, now: Instant, reduced: bool) -> (f32, Pixels, bool) {
+        let token = if show { FLOAT } else { FLOAT_OUT };
+        let (shown, fading) = self
+            .shown
+            .step(if show { 1. } else { 0. }, token, now, reduced);
+        if !show && shown <= 0. {
+            // Gone: the next arrival starts from its edge.
+            self.drift = Tween::pixels(RISE.as_f32());
+            return (0., RISE, false);
+        }
+        let away = if show { 0. } else { RISE.as_f32() * 0.5 };
+        let (drift, drifting) = self.drift.step(away, token, now, reduced);
+        (shown, px(drift), fading || drifting)
+    }
+}
+
+/// Draw a floating control `shown` of the way in and `drift` off its own
+/// edge (both from a [`Float`]). `from` is the side it comes from: `-1.`
+/// above, `1.` below.
+pub fn floating<E>(element: E, shown: f32, drift: Pixels, from: f32) -> Shifted<E>
+where
+    E: IntoElement + Styled + 'static,
+{
+    shifted(element)
+        .opacity(shown.clamp(0., 1.))
+        .offset(gpui::point(px(0.), drift * from))
 }
 
 /// Paint an element away from where layout put it, hitbox included,
@@ -1483,6 +1583,48 @@ mod hover_tests {
         fn drop(&mut self) {
             set_test_style(None);
         }
+    }
+
+    /// A floating control that turns back mid-way carries on from where it
+    /// is drawn, though it leaves half as far as it arrives.
+    #[test]
+    fn a_floating_control_turns_back_from_where_it_is_drawn() {
+        for style in [Style::Spring, Style::Eased] {
+            set_test_style(Some(style));
+            let start = Instant::now();
+            let mut float = Float::default();
+            assert_eq!(float.step(true, start, false).1, RISE, "{style:?}");
+            let turn = start + FLOAT.duration / 4;
+            let (_, arriving, _) = float.step(true, turn, false);
+            let (_, leaving, _) = float.step(false, turn, false);
+            assert!(
+                arriving > px(0.) && arriving < RISE,
+                "{style:?}: {arriving:?}"
+            );
+            assert_eq!(leaving, arriving, "{style:?}: turning to leave");
+            let back = turn + FLOAT_OUT.duration / 4;
+            let (_, leaving, _) = float.step(false, back, false);
+            let (_, arriving, _) = float.step(true, back, false);
+            assert_eq!(arriving, leaving, "{style:?}: turning back");
+            // From rest, it leaves at most half as far.
+            let rest = back + FLOAT.settle * 2;
+            assert_eq!(float.step(true, rest, false), (1., px(0.), false));
+            let mut at = rest;
+            let mut gone = false;
+            for _ in 0..200 {
+                let (shown, drift, moving) = float.step(false, at, false);
+                if shown <= 0. {
+                    assert_eq!(drift, RISE, "{style:?}: gone, it rests at its edge");
+                    assert!(!moving);
+                    gone = true;
+                    break;
+                }
+                assert!(drift <= RISE * 0.5 + px(0.01), "{style:?}: {drift:?}");
+                at += Duration::from_millis(8);
+            }
+            assert!(gone, "{style:?}: it leaves");
+        }
+        set_test_style(None);
     }
 
     #[test]
