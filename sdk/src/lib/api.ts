@@ -27,8 +27,9 @@ clearLegacyTransportV1Credentials();
 
 export function setApiUrl(url: string, pcrConfig?: PcrConfig, clientApp?: ClientApp) {
   const configuredClientApp = snapshotClientApp(clientApp);
+  const configuredPcrConfig = snapshotPcrConfig(pcrConfig);
   apiUrl = url;
-  apiPcrConfig = snapshotPcrConfig(pcrConfig);
+  apiPcrConfig = configuredPcrConfig;
   apiClientApp = configuredClientApp;
   clearLegacyTransportV1Credentials();
 }

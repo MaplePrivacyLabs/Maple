@@ -1,7 +1,7 @@
 import { describe, expect, mock, test } from "bun:test";
 import nacl from "tweetnacl";
 import type { AttestationDocument } from "../attestation";
-import type { PcrConfig } from "../pcr";
+import { snapshotPcrConfig, type PcrConfig } from "../pcr";
 import {
   TransportV2Client,
   verifyTransportV2AttestationDocumentWithDependencies,
@@ -593,7 +593,7 @@ describe("Transport V2 protocol engine", () => {
       requireTrustedPcr0: mock(async (pcrs, actualPolicy) => {
         expect(order).toEqual(["nitro"]);
         expect(pcrs).toBe(document.pcrs);
-        expect(actualPolicy).toEqual(policy);
+        expect(actualPolicy).toEqual(snapshotPcrConfig(policy));
         order.push("pcr");
         return {
           hash: "41".repeat(48),
