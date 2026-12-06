@@ -13822,6 +13822,79 @@ mod state_tests {
         assert!(cx.debug_bounds("history-older").is_none());
     }
 
+    /// A window that dropped its newest rows (older pages pushed them out)
+    /// loads them back when the reader reaches its bottom, with no bar
+    /// under the transcript. Scrolled up, the jump pill is the only
+    /// control there, so nothing sits behind it.
+    #[gpui::test]
+    fn test_trimmed_window_loads_newer_history_without_a_bar(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            let rows = long_timeline()
+                .into_iter()
+                .enumerate()
+                .map(|(seq, mut item)| {
+                    item.persisted = Some(maple_agent::agent::AgentPersistedRowIdentity {
+                        task_id: "s1".to_string(),
+                        rows_epoch: 1,
+                        row_seq: seq as i64 + 100,
+                        update_seq: 0,
+                    });
+                    item
+                })
+                .collect();
+            chat.replace_timeline(rows);
+            chat.pages.after = true;
+        });
+        redraw_chat(&chat, cx);
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| {
+            assert!(
+                chat.pages.loading || chat.notice.is_some(),
+                "the bottom of a trimmed window asks for newer history"
+            );
+        });
+        // Also at its bottom the window offers its newest rows, so a page
+        // that fails to load is not a dead end, and the failure's notice
+        // under the list never covers the pill.
+        chat.update(cx, |chat, _| {
+            chat.notice = Some(UiText::Raw("Could not load newer messages".into()));
+        });
+        redraw_chat(&chat, cx);
+        let pill = cx.debug_bounds("jump-to-latest").expect("the pill shows");
+        let rows = cx.update(|_window, app| chat.read(app).list_state.viewport_bounds());
+        assert!(
+            pill.bottom() <= rows.bottom(),
+            "the pill sits over the rows, above anything under them"
+        );
+
+        // Scrolled up, the list keeps the height it has with nothing to
+        // page: no bar takes the space under it, and the jump pill is
+        // the one control offering the newest rows.
+        let viewport = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_window, app| chat.read(app).list_state.viewport_bounds())
+        };
+        chat.update(cx, |chat, _| {
+            chat.pages.after = false;
+            chat.pages.loading = false;
+            chat.notice = None;
+            chat.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+        });
+        redraw_chat(&chat, cx);
+        let unpaged = viewport(cx);
+        chat.update(cx, |chat, _| chat.pages.after = true);
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| {
+            assert!(chat.pages.after && !chat.list_state.is_following_tail());
+            assert!(!chat.pages.loading, "away from the bottom nothing loads");
+        });
+        assert_eq!(viewport(cx), unpaged, "nothing sits under the transcript");
+        assert!(cx.debug_bounds("jump-to-latest").is_some());
+    }
+
     /// At the bottom the list's scroll top names no row. A wheel beside
     /// the composer still reports the rows on screen, the same rows the
     /// list's own wheel reports, so images in view keep loading.
