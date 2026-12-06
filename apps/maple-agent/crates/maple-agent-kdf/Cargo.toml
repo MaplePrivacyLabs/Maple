@@ -1,0 +1,14 @@
+[package]
+name = "maple-agent-kdf"
+description = "Argon2id scratch memory for Maple Agent's encrypted store"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+argon2 = { version = "=0.6.0", features = ["parallel", "zeroize"] }
+zeroize = { workspace = true }
