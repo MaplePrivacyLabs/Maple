@@ -2123,12 +2123,18 @@ async fn proxy_openai(
             model_selection,
             CHAT_REASONING_EFFORT_PARAM,
         )?;
+        let workload_class = match ModelSelectionMode::from_requested_model(&requested_model_name) {
+            ModelSelectionMode::AutoUtility | ModelSelectionMode::AutoVision => {
+                WorkloadClass::Background
+            }
+            _ => WorkloadClass::Interactive,
+        };
         let intent = resolved_model.intent(
             user.uuid,
             &requested_model_name,
             model_plan,
             InferenceSurface::ChatCompletions,
-            WorkloadClass::Interactive,
+            workload_class,
         );
         let pinned_completion = match prepare_completion_request(&state, &user, intent, routing)
             .await
