@@ -1242,7 +1242,6 @@ settings-catalog-summary-vercel 88bbed401e626b82
 settings-catalog-summary-wix 18fbeb60ef920e82
 settings-catalog-summary-wordpress 06b4a0b060a38638
 settings-catalog-summary-xcode 796827f0149a3b13
-settings-catalog-summary-ynab 179d8cdb4f88c5fe
 settings-catalog-summary-zapier d13062f7333f30ec
 settings-catalog-teams 2cbba8524cef96ae
 settings-chat-appearance 8a6f971f023cd5a1

@@ -32,5 +32,4 @@ trademark of its owner and is used only to identify that app. Fetched 2026-11-04
 | wix | https://www.wix.com/favicon.ico |
 | wordpress | https://0.gravatar.com/blavatar/653166773dc88127bd3afe0b6dfe5ea7?s=114&d=https%3A%2F%2Fs1.wp.com%2Fi%2Fwebclip.png |
 | xcode | `Xcode.icns` inside Xcode 27.1 |
-| ynab | https://app.ynab.com/apple-touch-icon.png (fetched 2026-11-16) |
 | zapier | https://github.com/zapier.png (verified organization) |
