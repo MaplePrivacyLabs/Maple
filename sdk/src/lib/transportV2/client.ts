@@ -7,7 +7,12 @@ import {
   parseDocumentPayload,
   type AttestationDocument
 } from "../attestation";
-import { requireTrustedPcr0, snapshotPcrConfig, type PcrConfig } from "../pcr";
+import {
+  isStaticAllowlistPcrConfig,
+  requireTrustedPcr0,
+  snapshotPcrConfig,
+  type PcrConfig
+} from "../pcr";
 import {
   observeReleaseEvidence,
   releaseEvidenceObservationFromPcrs,
@@ -140,8 +145,9 @@ function observeWithoutWaiting(
  * Verifies the complete Nitro document and PCR policy before returning the
  * attested server key. For a remote enclave that passes, it also starts the
  * report-only release-evidence observation, which may fetch the release
- * bundle in the background, unless the policy sets `releaseVerification` to
- * false. Exported only for deterministic security tests.
+ * bundle in the background. A policy built from a static PCR0 allowlist runs
+ * no such observation: it pins enclaves the caller supplied, which are not
+ * Maple releases. Exported only for deterministic security tests.
  */
 export async function verifyTransportV2AttestationDocumentWithDependencies(
   encodedDocument: string,
@@ -169,17 +175,16 @@ export async function verifyTransportV2AttestationDocumentWithDependencies(
   // A loopback development server's document is not authenticated, so it gets
   // neither the PCR gate nor a release-evidence observation.
   if (!local) {
-    await dependencies.requireTrustedPcr0(document.pcrs, pcrConfig);
-    const observer = dependencies.observeReleaseEvidence;
-    const hasObserver = observer !== undefined;
-    const releaseVerificationEnabled = pcrConfig.releaseVerification !== false;
-    const observing = hasObserver && releaseVerificationEnabled;
-    if (observing) {
-      // The caller passes a snapshotPcrConfig result, which always names the
-      // environment; an unset one means production there as well.
-      const environment = pcrConfig.environment ?? "production";
-      const observation = releaseEvidenceObservationFromPcrs(document.pcrs, environment);
-      observeWithoutWaiting(observer, observation);
+    const pcrConfigSnapshot = snapshotPcrConfig(pcrConfig);
+    await dependencies.requireTrustedPcr0(document.pcrs, pcrConfigSnapshot);
+    if (!isStaticAllowlistPcrConfig(pcrConfigSnapshot)) {
+      const observer = dependencies.observeReleaseEvidence;
+      if (observer) {
+        // The snapshot always names the environment; an unset one means production.
+        const environment = pcrConfigSnapshot.environment ?? "production";
+        const observation = releaseEvidenceObservationFromPcrs(document.pcrs, environment);
+        observeWithoutWaiting(observer, observation);
+      }
     }
   }
   return new Uint8Array(document.public_key);

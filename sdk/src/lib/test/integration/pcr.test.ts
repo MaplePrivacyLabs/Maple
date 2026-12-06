@@ -1,5 +1,13 @@
 import { expect, test, mock, afterAll } from "bun:test";
-import { serializePcrConfig, snapshotPcrConfig, validatePcr0Hash, type PcrConfig } from "../../pcr";
+import {
+  Pcr0ValidationError,
+  isStaticAllowlistPcrConfig,
+  requireTrustedPcr0,
+  serializePcrConfig,
+  snapshotPcrConfig,
+  validatePcr0Hash,
+  type PcrConfig
+} from "../../pcr";
 
 // Mock localStorage and other browser APIs
 const storageMock = () => {
@@ -27,10 +35,12 @@ global.sessionStorage = storageMock();
 // Sample PCR0 values for testing
 const VALID_PCR0_PROD =
   "21d27bd19cdd02632485a6e8874753e42cf7f098f1335bb62a9c23e7f64da9100c02dba582da17ac68052fa6be16b7a9";
+const VALID_PCR0_PROD_ROLLBACK =
+  "643b3c293a4eac11ec14ab405d2405e46cb714263a12da6c62f485a0fa395cb3c3d5ef07b18d39a1f9715f25e7943b66";
 const VALID_PCR0_DEV =
   "a95956c3fb9457e509be6d614ffefcddf98fe594f77bb6a56891fc1f5bdec41da2add13db22e0908363c8d0929c04def";
-const CUSTOM_PCR0 = "11".repeat(48);
-const CUSTOM_PCR0_DEV = "22".repeat(48);
+const CUSTOM_PCR0 = "ab".repeat(48);
+const CUSTOM_PCR0_DEV = "cd".repeat(48);
 
 // Verified PCR0 with matching signature
 const VERIFIED_PCR0 =
@@ -120,10 +130,7 @@ test("current and rollback approvals remain trusted without history only in thei
   const approvals = [
     {
       environment: "production",
-      pcr0s: [
-        "21d27bd19cdd02632485a6e8874753e42cf7f098f1335bb62a9c23e7f64da9100c02dba582da17ac68052fa6be16b7a9",
-        "643b3c293a4eac11ec14ab405d2405e46cb714263a12da6c62f485a0fa395cb3c3d5ef07b18d39a1f9715f25e7943b66"
-      ]
+      pcr0s: [VALID_PCR0_PROD, VALID_PCR0_PROD_ROLLBACK]
     },
     {
       environment: "development",
@@ -228,30 +235,202 @@ test("serializes only the effective environment policy", () => {
   expect(serializePcrConfig()).not.toBe(serializePcrConfig({ environment: "development" }));
 });
 
-test("snapshots release verification as on by default", () => {
-  expect(snapshotPcrConfig().releaseVerification).toBe(true);
-  expect(snapshotPcrConfig({ releaseVerification: true }).releaseVerification).toBe(true);
+test("rejects an empty static allowlist", () => {
+  expect(() => snapshotPcrConfig({ staticAllowlist: [] })).toThrow(/must not be empty/);
 });
 
-test("snapshots a release verification opt-out", () => {
-  expect(snapshotPcrConfig({ releaseVerification: false }).releaseVerification).toBe(false);
+test("rejects a non-array static allowlist", () => {
+  expect(() =>
+    snapshotPcrConfig({ staticAllowlist: "not-an-array" } as unknown as PcrConfig)
+  ).toThrow(/must be an array/);
 });
 
-test("a release verification snapshot ignores later caller mutation", () => {
-  const config: PcrConfig = { releaseVerification: false };
+test("rejects a static allowlist entry with the wrong length or characters", () => {
+  const tooShort = "11".repeat(47);
+  const notHex = "zz".repeat(48);
+  expect(() => snapshotPcrConfig({ staticAllowlist: [tooShort] })).toThrow(TypeError);
+  expect(() => snapshotPcrConfig({ staticAllowlist: [notHex] })).toThrow(TypeError);
+});
+
+test("rejects a non-string static allowlist entry", () => {
+  expect(() => snapshotPcrConfig({ staticAllowlist: [42] } as unknown as PcrConfig)).toThrow(
+    TypeError
+  );
+});
+
+test("rejects an all-zero static allowlist entry", () => {
+  expect(() => snapshotPcrConfig({ staticAllowlist: ["0".repeat(96)] })).toThrow(/all-zero/);
+});
+
+const mixedWithStaticAllowlist: Array<{ field: string; config: PcrConfig; message: RegExp }> = [
+  {
+    field: "environment",
+    config: { staticAllowlist: [CUSTOM_PCR0], environment: "production" },
+    message: /"environment"/
+  },
+  {
+    field: "pcr0Values",
+    config: { staticAllowlist: [CUSTOM_PCR0], pcr0Values: [CUSTOM_PCR0_DEV] },
+    message: /"pcr0Values"/
+  },
+  {
+    field: "pcr0DevValues",
+    config: { staticAllowlist: [CUSTOM_PCR0], pcr0DevValues: [CUSTOM_PCR0_DEV] },
+    message: /"pcr0DevValues"/
+  },
+  {
+    field: "remoteAttestation",
+    config: { staticAllowlist: [CUSTOM_PCR0], remoteAttestation: true },
+    message: /"remoteAttestation"/
+  },
+  {
+    field: "remoteAttestationUrls",
+    config: {
+      staticAllowlist: [CUSTOM_PCR0],
+      remoteAttestationUrls: { prod: "https://example.test/prod.json" }
+    },
+    message: /"remoteAttestationUrls"/
+  }
+];
+
+test.each(mixedWithStaticAllowlist)(
+  "rejects a static allowlist combined with $field",
+  ({ config, message }) => {
+    expect(() => snapshotPcrConfig(config)).toThrow(message);
+  }
+);
+
+test("allows remoteAttestation false in a static allowlist", () => {
+  const snapshot = snapshotPcrConfig({ staticAllowlist: [CUSTOM_PCR0], remoteAttestation: false });
+  expect(snapshot.staticAllowlist).toEqual([CUSTOM_PCR0]);
+  expect(snapshot.remoteAttestation).toBe(false);
+});
+
+test("rejects a malformed remoteAttestation in a static allowlist", () => {
+  for (const remoteAttestation of [null, "false"]) {
+    expect(() =>
+      snapshotPcrConfig({
+        staticAllowlist: [CUSTOM_PCR0],
+        remoteAttestation
+      } as unknown as PcrConfig)
+    ).toThrow(TypeError);
+  }
+});
+
+test("rejects a sparse static allowlist", () => {
+  expect(() => snapshotPcrConfig({ staticAllowlist: Array(1) })).toThrow(TypeError);
+  expect(() =>
+    snapshotPcrConfig({ staticAllowlist: [CUSTOM_PCR0, ,] } as unknown as PcrConfig)
+  ).toThrow(TypeError);
+});
+
+test("reads a staticAllowlist getter only once", () => {
+  let reads = 0;
+  const config = {} as PcrConfig;
+  Object.defineProperty(config, "staticAllowlist", {
+    enumerable: true,
+    get() {
+      reads += 1;
+      return [CUSTOM_PCR0];
+    }
+  });
   const snapshot = snapshotPcrConfig(config);
-  config.releaseVerification = true;
-  expect(snapshot.releaseVerification).toBe(false);
+  expect(snapshot.staticAllowlist).toEqual([CUSTOM_PCR0]);
+  expect(reads).toBe(1);
 });
 
-test("serializes an omitted release verification like an enabled one", () => {
-  expect(serializePcrConfig()).toBe(serializePcrConfig({ releaseVerification: true }));
+test("normalizes a static allowlist and drops official policy fields", () => {
+  const snapshot = snapshotPcrConfig({
+    staticAllowlist: [`  ${CUSTOM_PCR0.toUpperCase()}  `, CUSTOM_PCR0_DEV, CUSTOM_PCR0]
+  });
+  expect(snapshot).toEqual({
+    staticAllowlist: [CUSTOM_PCR0, CUSTOM_PCR0_DEV],
+    remoteAttestation: false
+  });
 });
 
-test("serializes a release verification opt-out as a distinct policy", () => {
-  const enabled = serializePcrConfig({ pcr0Values: [CUSTOM_PCR0] });
-  const optedOut = serializePcrConfig({ pcr0Values: [CUSTOM_PCR0], releaseVerification: false });
-  expect(optedOut).not.toBe(enabled);
+test("a static allowlist snapshot is idempotent", () => {
+  const once = snapshotPcrConfig({ staticAllowlist: [CUSTOM_PCR0_DEV, CUSTOM_PCR0] });
+  expect(snapshotPcrConfig(once)).toEqual(once);
+});
+
+test("a static allowlist snapshot isolates the caller's array", () => {
+  const allowlist = [CUSTOM_PCR0];
+  const snapshot = snapshotPcrConfig({ staticAllowlist: allowlist });
+  allowlist.push(CUSTOM_PCR0_DEV);
+  allowlist[0] = CUSTOM_PCR0_DEV;
+  expect(snapshot.staticAllowlist).toEqual([CUSTOM_PCR0]);
+});
+
+test("a static allowlist accepts a listed hash and rejects unlisted built-in roots", async () => {
+  const config: PcrConfig = { staticAllowlist: [CUSTOM_PCR0] };
+  expect((await validatePcr0Hash(CUSTOM_PCR0, config)).isMatch).toBe(true);
+  expect((await validatePcr0Hash(VALID_PCR0_PROD, config)).isMatch).toBe(false);
+  expect((await validatePcr0Hash(VALID_PCR0_DEV, config)).isMatch).toBe(false);
+});
+
+test("a static allowlist never fetches remote PCR history", async () => {
+  const historyFetch = mock(async (): Promise<Response> => createMockResponse([], 404, false));
+  try {
+    global.fetch = historyFetch as unknown as typeof fetch;
+    const match = await validatePcr0Hash(CUSTOM_PCR0, { staticAllowlist: [CUSTOM_PCR0] });
+    const miss = await validatePcr0Hash(VERIFIED_PCR0, { staticAllowlist: [CUSTOM_PCR0] });
+    expect(match.isMatch).toBe(true);
+    expect(miss.isMatch).toBe(false);
+    expect(historyFetch).not.toHaveBeenCalled();
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test("requireTrustedPcr0 trusts only the static allowlist without fetching", async () => {
+  const pcrsFor = (hex: string) => new Map([[0, Uint8Array.from(Buffer.from(hex, "hex"))]]);
+  const historyFetch = mock(async (): Promise<Response> => createMockResponse([], 404, false));
+  try {
+    global.fetch = historyFetch as unknown as typeof fetch;
+    const trusted = await requireTrustedPcr0(pcrsFor(CUSTOM_PCR0), {
+      staticAllowlist: [CUSTOM_PCR0]
+    });
+    expect(trusted.hash).toBe(CUSTOM_PCR0);
+    const failure = await requireTrustedPcr0(pcrsFor(VALID_PCR0_PROD), {
+      staticAllowlist: [CUSTOM_PCR0]
+    }).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(Pcr0ValidationError);
+    expect((failure as Pcr0ValidationError).code).toBe("PCR0_UNTRUSTED");
+    expect(historyFetch).not.toHaveBeenCalled();
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test("a static allowlist serializes distinctly from the official policy for the same hashes", () => {
+  const official = serializePcrConfig();
+  const staticPolicy = serializePcrConfig({
+    staticAllowlist: [VALID_PCR0_PROD_ROLLBACK, VALID_PCR0_PROD]
+  });
+  expect(staticPolicy).not.toBe(official);
+  expect(JSON.parse(staticPolicy)).toEqual({
+    version: "pcr0-static-allowlist-v1",
+    staticAllowlist: [VALID_PCR0_PROD, VALID_PCR0_PROD_ROLLBACK]
+  });
+});
+
+test("a static allowlist serializes identically regardless of input order, case, spacing and duplicates", () => {
+  const upper = CUSTOM_PCR0.toUpperCase();
+  const first = serializePcrConfig({
+    staticAllowlist: [CUSTOM_PCR0_DEV, `  ${upper} `, CUSTOM_PCR0, CUSTOM_PCR0]
+  });
+  const second = serializePcrConfig({
+    staticAllowlist: [CUSTOM_PCR0, CUSTOM_PCR0_DEV],
+    remoteAttestation: false
+  });
+  expect(first).toBe(second);
+});
+
+test("different static allowlists serialize differently", () => {
+  expect(serializePcrConfig({ staticAllowlist: [CUSTOM_PCR0] })).not.toBe(
+    serializePcrConfig({ staticAllowlist: [CUSTOM_PCR0_DEV] })
+  );
 });
 
 test("rejects unknown PCR0 values when remote attestation is disabled", async () => {
