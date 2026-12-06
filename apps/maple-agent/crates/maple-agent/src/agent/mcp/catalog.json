@@ -143,19 +143,6 @@
     }
   },
   {
-    "id": "ynab",
-    "name": "YNAB",
-    "summary": "Work with your budget and transactions",
-    "category": "productivity",
-    "connect": {
-      "type": "streamable-http",
-      "url": "https://api.ynab.com/mcp"
-    },
-    "auth": {
-      "kind": "oauth"
-    }
-  },
-  {
     "id": "atlassian",
     "registry": "com.atlassian/atlassian-mcp-server",
     "name": "Jira and Confluence",

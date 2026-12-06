@@ -41,7 +41,6 @@ assets!(
     "icons/apps/wix.png",
     "icons/apps/wordpress.png",
     "icons/apps/xcode.png",
-    "icons/apps/ynab.png",
     "icons/apps/zapier.png",
     // Agent marks: one-colour copies of the mark in each vendor's favicon
     // (grok.com/images/favicon.svg, antigravity.google/favicon.svg), fetched
