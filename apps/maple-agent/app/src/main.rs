@@ -39,6 +39,7 @@ mod tray;
 mod ui;
 #[cfg(feature = "desktop")]
 mod update;
+mod usage_cli;
 #[cfg(all(feature = "desktop", target_os = "windows"))]
 mod windows_bootstrap;
 #[cfg(all(feature = "desktop", target_os = "windows"))]
@@ -145,6 +146,12 @@ enum Mode {
     Logout,
     /// Unlock Maple local data; the password is prompted on the controlling TTY.
     Unlock,
+    /// Show plan usage and credit balances for the signed-in account.
+    Usage {
+        /// Output usage as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Start the bundled Python, unpacking it first on Windows, and run one
     /// cell. Packaging checks use this; it needs no account.
     #[command(hide = true)]
@@ -664,6 +671,13 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Some(Mode::Usage { json }) => {
+            init_logging(LogOutput::FileOnly);
+            if let Err(error) = run_usage(json) {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
         Some(Mode::PythonCheck) => match run_python_check() {
             Ok(report) => print!("{report}"),
             Err(error) => {
@@ -820,6 +834,36 @@ fn run_login(args: LoginArgs) -> Result<(), String> {
     }
     eprintln!("`maple-agent acp` and the desktop app will use this sign-in.");
     Ok(())
+}
+
+/// `maple-agent usage`: fetch the signed-in account's billing status and
+/// render a terminal summary or JSON snapshot.
+fn run_usage(json: bool) -> Result<(), String> {
+    let backend = std::sync::Arc::new(AgentBackend::new(configured_api_url(), String::new())?);
+    let result = (|| {
+        require_open_cli(&backend)?;
+        let Some(user_id) = backend.saved_user_id() else {
+            return Err(
+                "Maple is not signed in. Run `maple-agent login` or sign in through the desktop app."
+                    .into(),
+            );
+        };
+        let (status_result, account_result) = backend.runtime_handle().block_on(async {
+            tokio::join!(backend.billing_status(&user_id), backend.account(&user_id))
+        });
+        let status = status_result?;
+        let email = account_result.ok().and_then(|account| account.email);
+        let usage =
+            usage_cli::UsageOutput::from_status(&user_id, email, &status, chrono::Utc::now());
+        let mut stdout = std::io::stdout().lock();
+        if json {
+            usage_cli::write_json(&mut stdout, &usage)
+        } else {
+            usage_cli::write_human(&mut stdout, &usage, chrono::Local::now())
+        }
+    })();
+    let _ = backend.runtime_handle().block_on(backend.detach());
+    result
 }
 
 /// `maple-agent logout`: the desktop's Sign out from a terminal. Account-scoped
@@ -1209,6 +1253,20 @@ mod tests {
         assert_eq!(parse(&["logout"]).unwrap(), Some(Mode::Logout));
         assert!(parse(&["logout", "--email", "a@b.c"]).is_err());
         assert!(parse(&["logout", "extra"]).is_err());
+    }
+
+    #[test]
+    fn usage_takes_an_optional_json_flag() {
+        assert_eq!(
+            parse(&["usage"]).unwrap(),
+            Some(Mode::Usage { json: false })
+        );
+        assert_eq!(
+            parse(&["usage", "--json"]).unwrap(),
+            Some(Mode::Usage { json: true })
+        );
+        assert!(parse(&["usage", "--unknown"]).is_err());
+        assert!(parse(&["usage", "extra"]).is_err());
     }
 
     #[test]
