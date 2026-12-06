@@ -7061,6 +7061,7 @@ impl ChatScreen {
                         }
                         this.refresh_sessions(cx);
                         this.replay_after_reconnect(events, cx);
+                        this.retire_orphaned_steer_previews();
                         this.host_recovery.unavailable = false;
                         this.runtime_error_reason = None;
                         this.runtime_error = None;

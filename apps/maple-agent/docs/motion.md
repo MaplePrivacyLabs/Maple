@@ -88,7 +88,7 @@ and a plain title.
 | Empty state ↔ conversation (first message, opening a task, New Task) | the composer changes place at once | at once |
 | Switching tasks | transcript fades in when its snapshot lands, `REVEAL` | immediate |
 | Live transcript rows at the end of the thread (sent message, reply, thinking, tool call, error, stop notice) | height grows from 0 and the row fades in, `ENTER`, so older rows glide up; scrolled up, a fade and 6 px rise | — |
-| Sent message | the composer empties at once and the bubble's slot opens from the height it gave up, so the thread does not drop; the bubble rises in, the real row takes its exact place, and "Sending…" and the turn's line share one slot under it. A message sent while the run works keeps its bubble there, with "Sends after this step" under it, until the agent takes it and its row takes the same place | — |
+| Sent message | the composer empties at once and the bubble's slot opens from the height it gave up, so the thread does not drop; the bubble rises in, the real row takes its exact place, and "Sending…" and the turn's line share one slot under it. A new message that steers the running task keeps its bubble there, with "Sends after this step" under it, until the agent takes it and its row takes the same place | — |
 | A step's state | a running step is dim and inks at once when it finishes; nothing on it loops, the turn's line carries the motion | — |
 | Disclosed details (tool output, thinking) | fade in, `REVEAL` | immediate |
 | Streaming text | grows in place, no animation | — |

@@ -16993,6 +16993,28 @@ mod state_tests {
             assert!(cx.debug_bounds("pending-send-body").is_none());
         }
 
+        /// A run that stopped while the app was disconnected put the steer
+        /// back in the queue; recovery must not leave its bubble behind.
+        #[gpui::test]
+        fn a_steer_whose_run_ended_offline_leaves_no_bubble(cx: &mut TestAppContext) {
+            let chat = screen(cx);
+            chat.update(cx, |this, _| {
+                this.selected_session = Some("s1".into());
+                this.active_runs.insert("s1".into(), "run-1".into());
+                let mut steer = sending::SendPreview::new(Some("s1".into()), "also this", &[])
+                    .capture_timeline(&this.timeline)
+                    .after_current_step();
+                steer.prepare_ack_for_test("run-1");
+                this.sending_previews.insert("steer".into(), steer);
+                this.retire_orphaned_steer_previews();
+                assert!(this.has_send_feedback(), "its run still works");
+
+                this.active_runs.remove("s1");
+                this.retire_orphaned_steer_previews();
+                assert!(this.sending_previews.is_empty());
+            });
+        }
+
         #[gpui::test]
         fn queued_or_steering_admission_needs_no_new_user_row(cx: &mut TestAppContext) {
             let chat = screen(cx);
