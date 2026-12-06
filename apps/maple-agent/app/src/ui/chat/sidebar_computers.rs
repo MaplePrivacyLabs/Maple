@@ -242,6 +242,21 @@ enum ComputerPageReply {
     Tasks(NavigationTaskPage),
 }
 
+impl ComputerPageReply {
+    /// Pass every task row the reply carries to `admit`.
+    fn admit_rows(&mut self, mut admit: impl FnMut(&mut [maple_agent::store::TaskSummary])) {
+        match self {
+            Self::ArchiveCount(_) | Self::Projects(_) => {}
+            Self::Groups(page) => {
+                for group in &mut page.groups {
+                    admit(&mut group.tasks);
+                }
+            }
+            Self::Tasks(page) => admit(&mut page.tasks),
+        }
+    }
+}
+
 async fn computer_task_page(
     reader: catalog::Reader,
     backend: Arc<AgentBackend>,
@@ -477,6 +492,7 @@ fn snapshot_page(computer: &Computer, query: &str, archived_expanded: bool) -> C
                 .map(|index| i64::MAX - i64::try_from(index).unwrap_or(i64::MAX)),
             web_enabled: session.web_enabled,
             permission_mode: Some(session.permission_mode.as_str().to_string()),
+            permission_mode_revision: session.permission_mode_revision,
             model: session.model.clone(),
             thinking_level: session.thinking_level.map(|level| level.as_str().into()),
             message_count: u64::try_from(session.message_count).unwrap_or(u64::MAX),
@@ -684,6 +700,7 @@ impl Sidebar {
                 pinned_ms: Some(i64::MAX - i64::try_from(*rank).unwrap_or(i64::MAX)),
                 web_enabled: session.web_enabled,
                 permission_mode: Some(session.permission_mode.as_str().to_string()),
+                permission_mode_revision: session.permission_mode_revision,
                 model: session.model.clone(),
                 message_count: u64::try_from(session.message_count).unwrap_or(u64::MAX),
                 created_ms: session.created_ms,
@@ -891,7 +908,13 @@ impl Sidebar {
                             })
                             .max_by_key(|session| session.updated_ms)
                             .cloned()
-                            .unwrap_or_else(|| session_from_summary(task))
+                            .unwrap_or_else(|| {
+                                // Read on a connection this one can't
+                                // tell from the last.
+                                let mut row = session_from_summary(task);
+                                row.permission_mode_revision = None;
+                                row
+                            })
                     })
                     .collect::<Vec<_>>()
             })
@@ -1119,6 +1142,7 @@ impl Sidebar {
         let matched_roots = page.search_roots.clone();
         let search_text = page.search_text.clone();
         let request = action.clone();
+        let host_epoch = self.host_epoch;
         self.call_semantic(
             async move {
                 match &request.kind {
@@ -1229,10 +1253,74 @@ impl Sidebar {
                 }
             },
             cx,
-            move |this, result, cx| this.apply_computer_page(action, result, cx),
+            move |this, result, cx| this.take_computer_page(action, result, host_epoch, cx),
         );
         self.rebuild_entries();
         cx.notify();
+    }
+
+    /// A page of `action.computer`'s tasks asked for on connection
+    /// `epoch`. This computer's own rows reach the screen: their mode
+    /// numbers go with that connection (`admit_rows`), and their tasks'
+    /// modes go to the screen (`report_modes`), as a task page's do.
+    fn take_computer_page(
+        &mut self,
+        action: ComputerMore,
+        mut result: Result<ComputerPageReply, UiFailure>,
+        epoch: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if action.computer.as_deref() == self.backend.remote_host()
+            && let Ok(reply) = &mut result
+        {
+            let mut rows = Vec::new();
+            reply.admit_rows(|page| {
+                self.admit_rows(epoch, page);
+                rows.extend_from_slice(page);
+            });
+            self.report_modes(&rows, epoch, cx);
+        }
+        self.apply_computer_page(action, result, cx);
+    }
+
+    /// A page of this computer's project groups read on connection
+    /// `epoch`, with one group of `rows`, as one arrives.
+    #[cfg(test)]
+    pub(in crate::ui::chat) fn take_own_group_page_for_test(
+        &mut self,
+        rows: Vec<maple_agent::store::TaskSummary>,
+        epoch: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let action = ComputerMore {
+            computer: self.backend.remote_host().map(str::to_string),
+            generation: self.group_pages.generation,
+            kind: ComputerPageKind::Groups,
+            cursor: None,
+            label: SharedString::default(),
+            loading: true,
+        };
+        let group = maple_agent::store::NavigationProjectGroup {
+            project: maple_agent::store::ProjectSummary {
+                root: rows
+                    .first()
+                    .map(|row| row.project_root.clone())
+                    .unwrap_or_default(),
+                display_name: None,
+                name_revision: 0,
+                is_default_workspace: false,
+                position: None,
+                last_used_ms: 0,
+                truncated: false,
+            },
+            tasks: rows,
+            more: Default::default(),
+        };
+        let page = maple_agent::store::NavigationGroupPage {
+            groups: vec![group],
+            ..Default::default()
+        };
+        self.take_computer_page(action, Ok(ComputerPageReply::Groups(page)), epoch, cx);
     }
 
     fn apply_computer_page(
@@ -2750,6 +2838,7 @@ mod paging_tests {
             pinned_ms: None,
             web_enabled: false,
             permission_mode: None,
+            permission_mode_revision: None,
             model: None,
             thinking_level: None,
             message_count: 1,
@@ -3486,6 +3575,7 @@ mod merged_prefix_tests {
             pinned_ms: None,
             web_enabled: false,
             permission_mode: None,
+            permission_mode_revision: None,
             model: None,
             thinking_level: None,
             message_count: 1,

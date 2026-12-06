@@ -138,12 +138,23 @@ pub(super) fn session_from_summary(
         permission_mode: maple_agent::agent::AgentPermissionMode::from_saved(
             summary.permission_mode.as_deref(),
         ),
+        permission_mode_revision: summary.permission_mode_revision,
         state: match summary.state.as_str() {
             "settled" => AgentTaskState::Settled,
             "archived" => AgentTaskState::Archived,
             _ => AgentTaskState::Active,
         },
         acp: summary.kind == "acp",
+    }
+}
+
+/// Of two summaries of a task, give `row` the other's mode when its
+/// computer numbered that change later, so merging a task page with a
+/// pushed row never hides the newer mode.
+pub(super) fn keep_newer_mode(row: &mut AgentSessionSummary, other: &AgentSessionSummary) {
+    if other.permission_mode_revision > row.permission_mode_revision {
+        row.permission_mode = other.permission_mode;
+        row.permission_mode_revision = other.permission_mode_revision;
     }
 }
 
@@ -172,8 +183,18 @@ pub(super) enum SidebarEvent {
     /// Show a task.
     Select(String),
     /// A session changed on the backend (a rename); the screen owns the
-    /// canonical list and pushes it back.
-    SessionChanged(AgentSessionSummary),
+    /// canonical list and pushes it back. `epoch` is the connection the
+    /// request went out on (`Sidebar::host_epoch`).
+    SessionChanged {
+        session: AgentSessionSummary,
+        epoch: u64,
+    },
+    /// A task page's rows the computer numbered, read on connection
+    /// `epoch`, for their tasks' modes (`Sidebar::report_modes`).
+    ModesReported {
+        sessions: Vec<AgentSessionSummary>,
+        epoch: u64,
+    },
     /// Move a task between active, settled, and archived. The runtime
     /// owns the state; its updated record moves the row.
     SetState {
@@ -666,6 +687,10 @@ pub(super) struct Sidebar {
     chat: WeakEntity<ChatScreen>,
     // What the screen pushes in.
     sessions: Vec<AgentSessionSummary>,
+    /// The screen's connection to its computer (`HostRecovery::epoch`).
+    /// Task mode numbers belong to one connection: a row read on an
+    /// earlier one reaches the screen without its number.
+    host_epoch: u64,
     selected: Option<String>,
     selected_tasks: HashSet<SidebarItemKey>,
     selection_anchor: Option<SidebarItemKey>,
@@ -1005,6 +1030,7 @@ impl Sidebar {
             computers: Arc::new(Vec::new()),
             computer_projects: Vec::new(),
             other_tasks: Vec::new(),
+            host_epoch: 0,
             computer_archived_count: 0,
             backend,
             user_id,
@@ -1115,6 +1141,81 @@ impl Sidebar {
     #[cfg(test)]
     pub(super) fn selected_for_test(&self) -> Option<&str> {
         self.selected.as_deref()
+    }
+
+    /// Rows a page refresh keeps, such as a running task's, on a sidebar
+    /// that pages.
+    #[cfg(test)]
+    pub(super) fn retain_rows_for_test(&mut self, rows: Vec<AgentSessionSummary>) {
+        self.pages.enabled = true;
+        self.sessions = rows;
+    }
+
+    /// A page of active tasks read on connection `epoch`, as one arrives.
+    #[cfg(test)]
+    pub(super) fn take_active_page_for_test(
+        &mut self,
+        rows: Vec<maple_agent::store::TaskSummary>,
+        epoch: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.take_task_page(PageKind::Active, rows, true, epoch, cx);
+    }
+
+    /// The screen began connection `epoch` to its computer. The rows kept
+    /// from before, such as a running task's across a refresh, lose their
+    /// mode numbers: only the screen's newest word on a task's mode can
+    /// say whether such a row is older.
+    pub(super) fn begin_host_epoch(&mut self, epoch: u64) {
+        self.host_epoch = epoch;
+        for session in self.sessions.iter_mut().chain(self.pages.live_mut()) {
+            session.permission_mode_revision = None;
+        }
+    }
+
+    /// The screen took a task's newer mode from a report of it alone
+    /// (`ChatScreen::take_reported_mode`): the task's rows here take that
+    /// mode and number, and nothing else of the report.
+    pub(super) fn take_reported_mode(&mut self, session: &AgentSessionSummary) {
+        for row in self
+            .sessions
+            .iter_mut()
+            .chain(self.pages.live_mut())
+            .filter(|row| row.id == session.id)
+        {
+            keep_newer_mode(row, session);
+        }
+    }
+
+    /// Rows a request started on connection `epoch` brought: from an
+    /// earlier connection, they keep their modes but not their numbers.
+    pub(super) fn admit_rows(&self, epoch: u64, rows: &mut [maple_agent::store::TaskSummary]) {
+        if epoch != self.host_epoch {
+            for row in rows {
+                row.permission_mode_revision = None;
+            }
+        }
+    }
+
+    /// A page's rows numbered on this connection go to the screen for
+    /// their tasks' modes, every task's and not only the selected one's: a
+    /// row can be newer than the screen has heard, both for the chip and
+    /// for a message waiting on its files, and only a refresh's first pages
+    /// reach the screen otherwise (`pages_ready`).
+    pub(super) fn report_modes(
+        &self,
+        rows: &[maple_agent::store::TaskSummary],
+        epoch: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let sessions: Vec<_> = rows
+            .iter()
+            .filter(|row| row.permission_mode_revision.is_some())
+            .map(session_from_summary)
+            .collect();
+        if !sessions.is_empty() {
+            cx.emit(SidebarEvent::ModesReported { sessions, epoch });
+        }
     }
 
     pub(super) fn set_selected(&mut self, selected: Option<String>, cx: &mut Context<Self>) {
@@ -1335,12 +1436,13 @@ impl Sidebar {
             if self.pages.is_deleted(&summary.id) {
                 continue;
             }
-            let summary = self.pages.latest_summary(summary);
+            let mut summary = self.pages.latest_summary(summary);
             if let Some(current) = self
                 .sessions
                 .iter_mut()
                 .find(|current| current.id == summary.id)
             {
+                keep_newer_mode(&mut summary, current);
                 *current = summary;
             } else {
                 self.sessions.push(summary);
@@ -2519,6 +2621,7 @@ impl Sidebar {
                 self.renames_sent.push((session_id.clone(), name.clone()));
                 let backend = self.backend.clone();
                 let user_id = self.user_id.clone();
+                let epoch = self.host_epoch;
                 self.call_semantic(
                     async move {
                         backend
@@ -2530,8 +2633,8 @@ impl Sidebar {
                             .map_err(UiFailure::from)
                     },
                     cx,
-                    |_this, result, cx| match result {
-                        Ok(session) => cx.emit(SidebarEvent::SessionChanged(session)),
+                    move |_this, result, cx| match result {
+                        Ok(session) => cx.emit(SidebarEvent::SessionChanged { session, epoch }),
                         Err(message) => cx.emit(SidebarEvent::Notice(message.into())),
                     },
                 );
@@ -4894,6 +4997,7 @@ pub(super) fn session_summary_eq(a: &AgentSessionSummary, b: &AgentSessionSummar
         && a.model == b.model
         && a.web_enabled == b.web_enabled
         && a.permission_mode == b.permission_mode
+        && a.permission_mode_revision == b.permission_mode_revision
         && a.state == b.state
         && a.thinking_level == b.thinking_level
 }
@@ -4954,6 +5058,7 @@ mod tests {
                         thinking_level: None,
                         web_enabled: true,
                         permission_mode: Default::default(),
+                        permission_mode_revision: None,
                         state: AgentTaskState::Active,
                         acp: false,
                     })
@@ -5081,6 +5186,7 @@ mod tests {
                         thinking_level: None,
                         web_enabled: true,
                         permission_mode: Default::default(),
+                        permission_mode_revision: None,
                         state: AgentTaskState::Active,
                         acp: false,
                     })
@@ -5158,6 +5264,7 @@ mod tests {
                     thinking_level: None,
                     web_enabled: true,
                     permission_mode: Default::default(),
+                    permission_mode_revision: None,
                     state: AgentTaskState::Active,
                     acp: false,
                 })
@@ -5261,6 +5368,7 @@ mod tests {
                     thinking_level: None,
                     web_enabled: true,
                     permission_mode: Default::default(),
+                    permission_mode_revision: None,
                     state: if ix == 101 {
                         AgentTaskState::Settled
                     } else {

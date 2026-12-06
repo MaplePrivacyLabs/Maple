@@ -791,6 +791,75 @@ mod tests {
         );
     }
 
+    /// A task's mode number rides its summary and its task row as an
+    /// optional field, as its thinking level does, so it needs no version
+    /// or capability. A released host (Agent 0.0.27 and earlier) never
+    /// sends it: its summaries decode with none, which the viewer reads as
+    /// a host that does not number its changes, and re-encode without it.
+    /// A released controller gets it and ignores it, since neither type has
+    /// ever refused a field it does not know: the event frame, its envelope
+    /// included, decodes with one. A current pair carries it both ways.
+    #[test]
+    fn a_summarys_mode_number_is_optional_in_both_directions() {
+        use maple_agent::agent::{AgentServiceEvent, AgentSessionSummary};
+        let examples: serde_json::Value =
+            serde_json::from_str(include_str!("wire_v7.json")).unwrap();
+        let event = examples["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["Event"]["SessionUpdated"].get("session").is_some())
+            .expect("a released update")
+            .clone();
+        let released = event["Event"]["SessionUpdated"]["session"].clone();
+        let summary: AgentSessionSummary = serde_json::from_value(released.clone()).unwrap();
+        assert_eq!(summary.permission_mode_revision, None);
+        assert_eq!(serde_json::to_value(&summary).unwrap(), released);
+
+        let mut numbered = released.clone();
+        numbered["permissionModeRevision"] = 7.into();
+        let summary: AgentSessionSummary = serde_json::from_value(numbered.clone()).unwrap();
+        assert_eq!(summary.permission_mode_revision, Some(7));
+        assert_eq!(serde_json::to_value(&summary).unwrap(), numbered);
+        // The whole frame a controller reads, from a host with the field
+        // and from a later one with another.
+        for extra in [None, Some("aLaterField")] {
+            let mut frame = event.clone();
+            frame["Event"]["SessionUpdated"]["session"] = numbered.clone();
+            if let Some(extra) = extra {
+                frame["Event"]["SessionUpdated"]["session"][extra] = true.into();
+            }
+            let crate::host::protocol::Message::Event(event) =
+                serde_json::from_value::<crate::host::protocol::Message>(frame).unwrap()
+            else {
+                panic!("expected an event");
+            };
+            let AgentServiceEvent::SessionUpdated { session, .. } = *event else {
+                panic!("expected the update");
+            };
+            assert_eq!(session.permission_mode_revision, Some(7));
+        }
+
+        let released = examples["tasks"]["Response"]["result"]["Ok"]["tasks"][0].clone();
+        let task: maple_agent::store::TaskSummary =
+            serde_json::from_value(released.clone()).unwrap();
+        assert_eq!(task.permission_mode_revision, None);
+        assert_eq!(serde_json::to_value(&task).unwrap(), released);
+        assert_eq!(
+            crate::backend::paging::summary_to_session(task).permission_mode_revision,
+            None
+        );
+        let mut numbered = released;
+        numbered["permission_mode_revision"] = 7.into();
+        let task: maple_agent::store::TaskSummary =
+            serde_json::from_value(numbered.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&task).unwrap(), numbered);
+        assert_eq!(
+            crate::backend::paging::summary_to_session(task).permission_mode_revision,
+            Some(7)
+        );
+    }
+
     #[test]
     fn wire_seven_examples_are_stable() {
         let examples: serde_json::Value =

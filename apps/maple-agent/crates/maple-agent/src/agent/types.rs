@@ -1059,6 +1059,13 @@ pub struct AgentSessionSummary {
     /// What the task may do without asking.
     #[serde(default = "full_access", skip_serializing_if = "is_full_access")]
     pub permission_mode: AgentPermissionMode,
+    /// The number of the change that set `permission_mode`, 0 before any.
+    /// The host raises it with every change, so of two summaries of a
+    /// task, the one with the higher number has its newer mode, whichever
+    /// arrives first. `None` from a host that predates the numbers (Agent
+    /// 0.0.27 and earlier); a released viewer ignores the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode_revision: Option<u64>,
     /// Where the task sits in the sidebar ladder.
     pub state: AgentTaskState,
     /// Created by an ACP client, such as an editor, not in the desktop app.
