@@ -10,6 +10,11 @@
 //! withdrew, or of a server switched off or stopped, stays, and calling it
 //! fails until the server offers it again.
 //!
+//! The task's Maple subagents share its running servers rather than start
+//! their own. A subagent's session is offered exactly the tools the task's
+//! servers offer now, and leaving it never stops a server; see
+//! [`TaskMcp::child_extension`].
+//!
 //! Which servers a task has is saved with the task, by name. A task runs the
 //! servers' current settings, so an edited server is restarted at the task's
 //! next run, and a chosen server that is no longer configured stays chosen
@@ -17,14 +22,15 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use pi_agent_core::{AgentTool, AgentToolResult, ToolError, ToolInvocation};
 use pi_coding_agent::extensions::{
-    BeforeAgentStart, BeforeAgentStartResult, Extension, ExtensionContext, SessionShutdown,
-    ToolPrompt, extension,
+    BeforeAgentStart, BeforeAgentStartResult, Extension, ExtensionApi, ExtensionContext,
+    SessionShutdown, SessionStart, ToolPrompt, extension,
 };
 use serde_json::Value;
 use tokio::sync::Notify;
@@ -34,11 +40,12 @@ use super::super::external_agents;
 use super::super::integrations::{cua_default, is_cua_identity};
 use super::super::store::TaskRow;
 use super::super::timeline::bounded_timeline_text;
+use super::super::tools::ActiveToolsLock;
 use super::super::{
     AgentIntegration, AgentMcpServer, AgentMcpTransport, AgentPathLayout, AgentRuntimeHandle,
     AgentSessionIntegrationKind, AgentSessionMcpServer, AgentSetSessionMcpServerRequest,
 };
-use super::connection::{Listing, McpServer, ToolsChanged};
+use super::connection::{Listing, McpServer, ToolsChange, ToolsChanged};
 use super::tool::{convert_result_in, description, parameters, tool_name};
 use super::{RESERVED_KEYS, name_to_key};
 
@@ -218,9 +225,18 @@ struct Entry {
     reported: bool,
     last_error: Option<String>,
     instructions: Option<String>,
-    /// The model's names for the tools the server offers now, by the
-    /// server's names.
-    tools: HashMap<String, String>,
+    /// The tools the server offers now, by the server's names for them.
+    tools: HashMap<String, Arc<McpTool>>,
+    /// The number of the server reading the tools and instructions came
+    /// from; an older reading that arrives late is dropped.
+    reading: u64,
+}
+
+/// An open subagent session that takes the task's servers' tools.
+#[derive(Clone)]
+struct Child {
+    context: ExtensionContext,
+    active_tools: ActiveToolsLock,
 }
 
 /// The MCP servers of one loaded task.
@@ -228,8 +244,11 @@ pub(crate) struct TaskMcp {
     cwd: PathBuf,
     output_dir: Option<PathBuf>,
     search_path: Option<String>,
-    /// The session's handle on this extension, once the session loads it.
+    /// The task session's handle on this extension, once the session loads it.
     context: OnceLock<ExtensionContext>,
+    /// The handles of the task's open Maple subagent sessions, by attachment.
+    children: Mutex<HashMap<u64, Child>>,
+    next_child: AtomicU64,
     /// By server key.
     servers: Mutex<HashMap<String, Entry>>,
     /// The model's name for every tool the session was given, by server key
@@ -258,6 +277,8 @@ impl TaskMcp {
             output_dir,
             search_path,
             context: OnceLock::new(),
+            children: Mutex::new(HashMap::new()),
+            next_child: AtomicU64::new(0),
             servers: Mutex::new(HashMap::new()),
             names: Mutex::new(HashMap::new()),
             changed: Notify::new(),
@@ -278,27 +299,7 @@ impl TaskMcp {
         let mcp = Arc::clone(self);
         extension("maple-mcp", move |api| {
             let _ = mcp.context.set(api.context());
-            let prompt = Arc::clone(&mcp);
-            api.on(move |event: BeforeAgentStart, _context| {
-                let section = prompt.instructions_section();
-                async move {
-                    let mut options = event.options;
-                    match section {
-                        Some(section) => {
-                            options
-                                .sections
-                                .insert(INSTRUCTIONS_SECTION.to_string(), section);
-                        }
-                        None => {
-                            options.sections.shift_remove(INSTRUCTIONS_SECTION);
-                        }
-                    }
-                    Ok(BeforeAgentStartResult {
-                        options: Some(options),
-                        ..BeforeAgentStartResult::default()
-                    })
-                }
-            });
+            mcp.add_instructions(api);
             let shutdown = Arc::clone(&mcp);
             api.on(move |_event: SessionShutdown, _context| {
                 let shutdown = Arc::clone(&shutdown);
@@ -310,6 +311,73 @@ impl TaskMcp {
         })
     }
 
+    /// The extension a Maple subagent's session loads to share the task's
+    /// running servers: from its start, the session is offered the tools the
+    /// task's servers offer now and their instructions, and follows as
+    /// servers connect, change their tools, or are switched off. Its
+    /// shutdown only lets go of the servers; they stay with the task.
+    ///
+    /// Sharing means one connection per server for the task and all its
+    /// subagents. A stateful MCP server, one that keeps state per
+    /// connection such as an open browser tab, a working directory or a
+    /// database transaction, sees the task's calls and its subagents'
+    /// interleaved on that connection, and each caller can change what the
+    /// others see.
+    ///
+    /// `active_tools` is the lock the session's Settings → Tools changes
+    /// take, which offering it tools takes too.
+    pub(crate) fn child_extension(
+        self: &Arc<Self>,
+        active_tools: ActiveToolsLock,
+    ) -> Arc<dyn Extension> {
+        let mcp = Arc::clone(self);
+        extension("maple-mcp", move |api| {
+            mcp.add_instructions(api);
+            let attachment = Arc::new(ChildAttachment {
+                mcp: Arc::downgrade(&mcp),
+                id: mcp.next_child.fetch_add(1, Ordering::Relaxed),
+                active_tools: active_tools.clone(),
+            });
+            // Pi lets an extension register tools only once its session
+            // exists, which is when it starts.
+            let start = Arc::clone(&attachment);
+            api.on(move |_event: SessionStart, context| {
+                start.attach(context);
+                async { Ok(()) }
+            });
+            api.on(move |_event: SessionShutdown, _context| {
+                attachment.detach();
+                async { Ok(()) }
+            });
+        })
+    }
+
+    /// Give each prompt the instructions of the servers whose tools the
+    /// model has.
+    fn add_instructions(self: &Arc<Self>, api: &mut ExtensionApi<'_>) {
+        let mcp = Arc::clone(self);
+        api.on(move |event: BeforeAgentStart, _context| {
+            let section = mcp.instructions_section();
+            async move {
+                let mut options = event.options;
+                match section {
+                    Some(section) => {
+                        options
+                            .sections
+                            .insert(INSTRUCTIONS_SECTION.to_string(), section);
+                    }
+                    None => {
+                        options.sections.shift_remove(INSTRUCTIONS_SECTION);
+                    }
+                }
+                Ok(BeforeAgentStartResult {
+                    options: Some(options),
+                    ..BeforeAgentStartResult::default()
+                })
+            }
+        });
+    }
+
     fn servers(&self) -> MutexGuard<'_, HashMap<String, Entry>> {
         lock(&self.servers)
     }
@@ -318,7 +386,8 @@ impl TaskMcp {
         *lock(&self.last_used) = Some(Instant::now());
     }
 
-    /// When the task last ran or changed a server, while it has servers.
+    /// When the task last ran, called or changed a server, while it has
+    /// servers.
     pub(crate) fn last_used(&self) -> Option<Instant> {
         if self.servers().is_empty() {
             None
@@ -332,9 +401,14 @@ impl TaskMcp {
         let (mcp, key) = (self.weak.clone(), key.to_string());
         Arc::new_cyclic(|server: &Weak<McpServer>| {
             let server = server.clone();
-            let tools_changed: ToolsChanged = Arc::new(move || {
+            let tools_changed: ToolsChanged = Arc::new(move |change| {
                 if let (Some(mcp), Some(server)) = (mcp.upgrade(), server.upgrade()) {
-                    mcp.refresh(&key, server);
+                    match change {
+                        ToolsChange::Listed => mcp.refresh(&key, server),
+                        // Applied at once, so the call that reopened it
+                        // returns to sessions offered what it offers now.
+                        ToolsChange::Reopened(listing) => mcp.apply(&key, &server, listing),
+                    }
                 }
             });
             McpServer::new(config, &self.cwd, self.search_path.clone(), tools_changed)
@@ -354,6 +428,7 @@ impl TaskMcp {
             last_error: None,
             instructions: None,
             tools: HashMap::new(),
+            reading: 0,
         }
     }
 
@@ -384,7 +459,9 @@ impl TaskMcp {
                     entry.last_error = None;
                     entry.reported = false;
                     entry.instructions = listing.instructions;
+                    entry.reading = listing.reading;
                     self.register(key, entry, listing.tools);
+                    self.offer_to_children(&servers);
                 }
                 Err(error) => {
                     log::warn!(
@@ -400,8 +477,7 @@ impl TaskMcp {
         self.changed.notify_waiters();
     }
 
-    /// Read a server's tools again: it said they changed, or it connected
-    /// again.
+    /// Read a server's tools again, after it said they changed.
     fn refresh(&self, key: &str, server: Arc<McpServer>) {
         let (mcp, key) = (self.weak.clone(), key.to_string());
         tokio::spawn(async move {
@@ -415,16 +491,29 @@ impl TaskMcp {
                     return;
                 }
             };
-            let Some(mcp) = mcp.upgrade() else {
-                return;
-            };
-            let mut servers = mcp.servers();
-            if let Some(entry) = servers.get_mut(&key).filter(|entry| {
-                Arc::ptr_eq(&entry.server, &server) && matches!(entry.status, Status::Connected)
-            }) {
-                mcp.register(&key, entry, listing.tools);
+            if let Some(mcp) = mcp.upgrade() {
+                mcp.apply(&key, &server, listing);
             }
         });
+    }
+
+    /// Give the task and its subagents what a connected server offers now:
+    /// its tools and instructions. A reading older than the one applied,
+    /// which can finish later, is dropped.
+    fn apply(&self, key: &str, server: &Arc<McpServer>, listing: Listing) {
+        let mut servers = self.servers();
+        let Some(entry) = servers.get_mut(key).filter(|entry| {
+            Arc::ptr_eq(&entry.server, server) && matches!(entry.status, Status::Connected)
+        }) else {
+            return;
+        };
+        if listing.reading <= entry.reading {
+            return;
+        }
+        entry.instructions = listing.instructions;
+        entry.reading = listing.reading;
+        self.register(key, entry, listing.tools);
+        self.offer_to_children(&servers);
     }
 
     /// Give the session a server's tools as they are now: new ones join and
@@ -435,6 +524,8 @@ impl TaskMcp {
         let Some(context) = self.context.get() else {
             return;
         };
+        // A subagent's session has a subset of the task session's tools, so
+        // a name free in the task's is free in each subagent's.
         let registered: HashSet<String> = context
             .all_tools()
             .into_iter()
@@ -467,25 +558,89 @@ impl TaskMcp {
             offered.insert(tool.name.to_string(), name);
         }
         drop(names);
+        entry.tools.clear();
         for tool in &tools {
             let declaration = pi_ai::Tool::new(
                 offered[tool.name.as_ref()].clone(),
                 description(&entry.config.name, tool),
                 parameters(&tool.input_schema),
             );
-            context.register_tool(
-                Arc::new(McpTool {
-                    declaration,
-                    mcp: self.weak.clone(),
-                    key: key.to_string(),
-                    server_name: entry.config.name.clone(),
-                    tool: tool.name.to_string(),
-                }),
-                ToolPrompt::default(),
-                true,
-            );
+            let mcp_tool = Arc::new(McpTool {
+                declaration,
+                mcp: self.weak.clone(),
+                key: key.to_string(),
+                server_name: entry.config.name.clone(),
+                tool: tool.name.to_string(),
+            });
+            context.register_tool(mcp_tool.clone(), ToolPrompt::default(), true);
+            entry.tools.insert(tool.name.to_string(), mcp_tool);
         }
-        entry.tools = offered;
+    }
+
+    /// Bring every open subagent session to what `servers` offer now. Call
+    /// it with the servers' lock held after any change to them, so changes
+    /// reach the subagents in the order they happened.
+    fn offer_to_children(&self, servers: &HashMap<String, Entry>) {
+        // Copied out, so a subagent session that ends during the offer can
+        // let go of its attachment without waiting on this lock.
+        let children: Vec<Child> = lock(&self.children).values().cloned().collect();
+        for child in &children {
+            self.offer_to_child(child, servers);
+        }
+    }
+
+    /// Offer one subagent session exactly the tools `servers` offer now, in
+    /// a stable order. Unlike the task's session, a subagent's sets aside
+    /// the tools of a server switched off, stopped or withdrawing them, so
+    /// it is never offered what its task no longer runs; they return when
+    /// offered again.
+    fn offer_to_child(&self, child: &Child, servers: &HashMap<String, Entry>) {
+        let mut connected: Vec<(&String, &Entry)> = servers
+            .iter()
+            .filter(|(_, entry)| matches!(entry.status, Status::Connected))
+            .collect();
+        connected.sort_by_key(|(key, _)| *key);
+        let mut offered: Vec<&Arc<McpTool>> = Vec::new();
+        for (_, entry) in connected {
+            let mut tools: Vec<&Arc<McpTool>> = entry.tools.values().collect();
+            tools.sort_by(|a, b| a.tool.cmp(&b.tool));
+            offered.extend(tools);
+        }
+        let offered_names: HashSet<&str> = offered
+            .iter()
+            .map(|tool| tool.declaration.name.as_str())
+            .collect();
+        let mcp_names: HashSet<String> = lock(&self.names).values().cloned().collect();
+
+        let context = &child.context;
+        let _active_tools = child.active_tools.hold();
+        for &tool in &offered {
+            let tool: Arc<McpTool> = Arc::clone(tool);
+            context.register_tool(tool, ToolPrompt::default(), true);
+        }
+        let current = context.active_tools();
+        let mut next: Vec<String> = current
+            .iter()
+            .filter(|name| !mcp_names.contains(*name) || offered_names.contains(name.as_str()))
+            .cloned()
+            .collect();
+        for tool in &offered {
+            let name = &tool.declaration.name;
+            if !next.contains(name) {
+                next.push(name.clone());
+            }
+        }
+        if next != current {
+            context.set_active_tools(&next);
+        }
+    }
+
+    /// The folder a call of `tool` runs in, when it is one of these
+    /// servers' tools: the task's, which a stdio server starts in and is
+    /// given as its root, whatever folder the calling session works in.
+    pub(crate) fn call_dir(&self, tool: &str) -> Option<&Path> {
+        let ours = lock(&self.names).values().any(|name| name == tool);
+        ours.then_some(self.cwd.as_path())
     }
 
     /// Whether the server offers `tool` now.
@@ -494,6 +649,14 @@ impl TaskMcp {
         self.servers()
             .get(key)
             .is_some_and(|entry| entry.tools.contains_key(tool))
+    }
+
+    /// How many calls wait for the server's connection.
+    #[cfg(test)]
+    pub(crate) fn queued_calls(&self, key: &str) -> u64 {
+        self.servers()
+            .get(key)
+            .map_or(0, |entry| entry.server.queued_calls())
     }
 
     /// The server to call one of its tools on, found when the model calls it,
@@ -550,6 +713,7 @@ impl TaskMcp {
                     }
                 }
             }
+            self.offer_to_children(&servers);
         }
         for server in stopped {
             tokio::spawn(async move { server.shutdown().await });
@@ -630,6 +794,7 @@ impl TaskMcp {
                     let entry = self.entry(&key, config);
                     let server = Arc::clone(&entry.server);
                     servers.insert(key.clone(), entry);
+                    self.offer_to_children(&servers);
                     (server, replaced)
                 }
             }
@@ -667,7 +832,12 @@ impl TaskMcp {
 
     /// Switch a server off for the task and stop it.
     pub(crate) async fn disable(&self, key: &str) {
-        let entry = self.servers().remove(key);
+        let entry = {
+            let mut servers = self.servers();
+            let entry = servers.remove(key);
+            self.offer_to_children(&servers);
+            entry
+        };
         if let Some(entry) = entry {
             entry.server.shutdown().await;
         }
@@ -682,13 +852,14 @@ impl TaskMcp {
 
     /// Take every server from the task and return them to be shut down.
     pub(crate) fn take_all(&self) -> Vec<Arc<McpServer>> {
-        let servers: Vec<Arc<McpServer>> = self
-            .servers()
-            .drain()
-            .map(|(_, entry)| entry.server)
-            .collect();
+        let taken: Vec<Arc<McpServer>> = {
+            let mut servers = self.servers();
+            let taken = servers.drain().map(|(_, entry)| entry.server).collect();
+            self.offer_to_children(&servers);
+            taken
+        };
         self.changed.notify_waiters();
-        servers
+        taken
     }
 
     /// The prompt section with the instructions of the servers whose tools
@@ -748,6 +919,45 @@ fn failures_notice(failed: &[(String, String)]) -> String {
     )
 }
 
+/// A subagent session's place among those [`TaskMcp`] offers its servers'
+/// tools to. Leaving, when the session shuts down or is dropped, never
+/// stops a server.
+struct ChildAttachment {
+    mcp: Weak<TaskMcp>,
+    id: u64,
+    active_tools: ActiveToolsLock,
+}
+
+impl ChildAttachment {
+    /// Join once the session exists, with the tools offered now.
+    fn attach(&self, context: ExtensionContext) {
+        let Some(mcp) = self.mcp.upgrade() else {
+            return;
+        };
+        // Under the servers' lock, so no change is missed between the
+        // offer and the join.
+        let servers = mcp.servers();
+        let child = Child {
+            context,
+            active_tools: self.active_tools.clone(),
+        };
+        lock(&mcp.children).insert(self.id, child.clone());
+        mcp.offer_to_child(&child, &servers);
+    }
+
+    fn detach(&self) {
+        if let Some(mcp) = self.mcp.upgrade() {
+            lock(&mcp.children).remove(&self.id);
+        }
+    }
+}
+
+impl Drop for ChildAttachment {
+    fn drop(&mut self) {
+        self.detach();
+    }
+}
+
 /// One of a server's tools, as the model calls it.
 struct McpTool {
     declaration: pi_ai::Tool,
@@ -773,6 +983,7 @@ impl AgentTool for McpTool {
             Some(mcp) => mcp,
             None => return Err(format!("MCP server \"{}\" is disabled.", self.server_name).into()),
         };
+        mcp.touch();
         let server = mcp.server_for(&self.key, &self.server_name, &self.tool)?;
         let result = server
             .call_tool(&self.tool, arguments, invocation.cancel, invocation.updates)
@@ -834,6 +1045,9 @@ impl AgentRuntimeHandle {
             return Err("That MCP server cannot be changed".to_string());
         }
         let runtime = self.runtime().await?;
+        // Held until the change is saved and applied, so a run starting
+        // meanwhile reads the new choice rather than applying the old one.
+        let choice = runtime.hold_mcp_choice(&session_id).await;
         if runtime.runs.is_running(&session_id) {
             return Err("Stop the running agent before changing MCP servers".to_string());
         }
@@ -881,6 +1095,7 @@ impl AgentRuntimeHandle {
             }
             row
         };
+        drop(choice);
         let row = row.ok_or_else(|| format!("Failed to find Agent task {session_id}"))?;
         let cards = self.external_agent_cards().await?;
         Ok(self.menu_rows_with(&saved, &cards, &row))

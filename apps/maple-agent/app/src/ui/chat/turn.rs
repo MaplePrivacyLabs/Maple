@@ -955,14 +955,28 @@ impl ChatScreen {
             .find_map(|entry| entry.permission.as_ref())
     }
 
-    /// The tool call the permission request on screen is about: the row
-    /// with the call id the request names, while that call still runs and
-    /// has no answer. Some providers number calls per reply, so an id can
-    /// repeat within a task; the newest row with it is the call waiting. A
-    /// request from a host that names no call marks no row, since a wrong
-    /// one would keep an answer that was not its own.
+    /// The transcript row the approval names. Some providers reuse model
+    /// call IDs, so a parent prompt matches the newest row with that call ID.
+    /// A subagent prompt can mark either the live activity or its stored tool
+    /// row, even after the parent run finishes.
     pub(super) fn waiting_step(&self) -> Option<usize> {
-        let call = self.current_permission()?.call_id.as_deref()?;
+        let permission = self.current_permission()?;
+        if let Some(subagent) = &permission.subagent {
+            return self.timeline.iter().rposition(|item| {
+                // `update_seq` is left out: it changes each time the row is
+                // rewritten, while the prompt keeps the one it was asked at.
+                let stored_row = match (&subagent.persisted, &item.persisted) {
+                    (Some(target), Some(row)) => {
+                        target.task_id == row.task_id
+                            && target.rows_epoch == row.rows_epoch
+                            && target.row_seq == row.row_seq
+                    }
+                    _ => false,
+                };
+                is_tool(item) && (stored_row || item.live.as_ref() == Some(&subagent.row))
+            });
+        }
+        let call = permission.call_id.as_deref()?;
         self.timeline
             .iter()
             .rposition(|item| is_tool(item) && item.call_id.as_deref() == Some(call))
@@ -985,21 +999,26 @@ impl ChatScreen {
     /// same decision instead of reporting a refused call as a failure.
     pub(super) fn step_asked(&self, index: usize, waiting: Option<usize>) -> Option<step::Asked> {
         let item = self.timeline.get(index)?;
-        let live = self
-            .turns
-            .turn_of(index)
-            .is_some_and(|lead| self.turn_runs(lead));
-        if live && waiting == Some(index) {
-            Some(step::Asked::Waiting)
-        } else {
-            self.step_permissions.get(&item.id).map(|allowed| {
-                if *allowed {
-                    step::Asked::Allowed
-                } else {
-                    step::Asked::Denied
-                }
-            })
+        if waiting == Some(index) {
+            // A child can wait on its row even after the parent run ends.
+            let subagent = self
+                .current_permission()
+                .is_some_and(|prompt| prompt.subagent.is_some());
+            let live = self
+                .turns
+                .turn_of(index)
+                .is_some_and(|lead| self.turn_runs(lead));
+            if live || subagent {
+                return Some(step::Asked::Waiting);
+            }
         }
+        self.step_permissions.get(&item.id).map(|allowed| {
+            if *allowed {
+                step::Asked::Allowed
+            } else {
+                step::Asked::Denied
+            }
+        })
     }
 
     /// Paint once a second while a run is timed, so the time on its line

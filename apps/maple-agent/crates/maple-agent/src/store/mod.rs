@@ -8,6 +8,8 @@ mod attachment_migration;
 mod attachments;
 #[cfg(feature = "store-bench")]
 pub mod bench;
+#[cfg(test)]
+mod child_task_tests;
 mod codec;
 mod connection;
 #[cfg(test)]
@@ -523,6 +525,13 @@ impl Store {
         self.freeze_damage(&result);
         drop(guard);
         self.observe_result(result)
+    }
+
+    /// Run `sql` on the writer's connection, for tests that make saving fail
+    /// with a temporary trigger and then let it succeed.
+    #[cfg(test)]
+    pub(crate) fn execute_batch_for_test(&self, sql: &str) -> StoreResult<()> {
+        self.write(Durability::Durable, |tx| Ok(tx.execute_batch(sql)?))
     }
 
     /// Background collectors/rebuilds yield to every queued foreground write.

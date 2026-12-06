@@ -28,7 +28,7 @@ pub(crate) use python::{
 pub(crate) use read_image::ReadImageFor;
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use pi_coding_agent::AgentSession;
 use pi_coding_agent::extensions::{Extension, RegisteredTool};
@@ -66,7 +66,7 @@ pub(crate) struct TaskToolsFor {
     /// The login shell's PATH, when it could be read.
     pub(crate) login_path: Option<String>,
     /// Takes the questions the user answers.
-    pub(crate) questions: QuestionBroker,
+    pub(crate) questions: Option<QuestionBroker>,
     /// Maple's web provider.
     pub(crate) web: Arc<dyn MapleWebTransport>,
     pub(crate) read_image: ReadImageFor,
@@ -122,6 +122,39 @@ pub(crate) fn task_tools(task: TaskToolsFor) -> TaskTools {
         shell,
         extension: read_image::read_image_extension(task.read_image),
         maple,
+    }
+}
+
+/// Taken around each change to one Maple subagent session's active tools.
+/// Settings → Tools and the task's MCP servers both read the session's list
+/// and write it back, so without it one could undo the other's change. It is
+/// the innermost lock: take the sessions' or the MCP servers' lock first,
+/// never while holding it, and never hold it across an await.
+#[derive(Clone, Default)]
+pub(crate) struct ActiveToolsLock {
+    lock: Arc<Mutex<()>>,
+    /// Holds that found the lock taken, for tests that check a change waited.
+    #[cfg(test)]
+    waited: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl ActiveToolsLock {
+    pub(crate) fn hold(&self) -> MutexGuard<'_, ()> {
+        #[cfg(test)]
+        match self.lock.try_lock() {
+            Ok(guard) => return guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => return poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.waited
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        self.lock.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waited(&self) -> u64 {
+        self.waited.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 

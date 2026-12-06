@@ -246,6 +246,7 @@ fn a_prompt_without_a_call_id_reads_and_writes_as_before() {
     let earlier = json!({"reason": "sendsOut", "tool": "bash", "action": "git push"});
     let prompt: AgentPermissionPrompt = serde_json::from_value(earlier.clone()).unwrap();
     assert_eq!(prompt.call_id, None);
+    assert_eq!(prompt.subagent, None);
     assert_eq!(serde_json::to_value(&prompt).unwrap(), earlier);
     let named = AgentPermissionPrompt {
         call_id: Some("call".into()),
@@ -375,8 +376,10 @@ fn bash(command: &str) -> ToolCall {
 }
 
 async fn check(gate: &PermissionGate, call: &ToolCall) -> Option<BeforeToolCallResult> {
-    gate.check(call, None, "/work", &CancellationToken::new())
+    gate.check(call, None, "/work", &CancellationToken::new(), None)
         .await
+        .err()
+        .map(|refusal| BeforeToolCallResult::block(refusal.for_model()))
 }
 
 const CARD_ALLOW: &str = r#"{"answers":{"permission":{"answers":["Allow once"]}}}"#;
@@ -526,7 +529,7 @@ async fn stopping_the_run_blocks_a_call_waiting_on_the_card() {
     let waiting = {
         let cancel = cancel.clone();
         tokio::spawn(async move {
-            gate.check(&bash("git push -f"), None, "/work", &cancel)
+            gate.check(&bash("git push -f"), None, "/work", &cancel, None)
                 .await
         })
     };
@@ -534,9 +537,7 @@ async fn stopping_the_run_blocks_a_call_waiting_on_the_card() {
         tokio::task::yield_now().await;
     }
     cancel.cancel();
-    let decision = waiting.await.unwrap().unwrap();
-    assert!(decision.block);
-    assert_eq!(decision.reason.as_deref(), Some(STOPPED));
+    assert_eq!(waiting.await.unwrap(), Err(Refusal::Stopped));
     assert_eq!(questions.pending_count().await, 0);
 }
 

@@ -11,8 +11,8 @@ use std::time::Instant;
 
 use gpui::{Bounds, Div, Entity, IntoElement, Pixels, SharedString, Window, div, prelude::*, px};
 use maple_agent::agent::{
-    AgentPermissionReason, AgentTimelineItem, EXTERNAL_AGENT_ACTIVITY_KEY, ExternalAgentActivity,
-    ExternalAgentRef, USAGE_LIMIT_MESSAGE,
+    ActivityRefusal, ActivityRefusalKind, AgentPermissionReason, AgentTimelineItem,
+    EXTERNAL_AGENT_ACTIVITY_KEY, ExternalAgentActivity, ExternalAgentRef, USAGE_LIMIT_MESSAGE,
 };
 
 use super::cache::{MAX_DIFF_LINES, MarkdownKind};
@@ -205,9 +205,10 @@ impl ChatScreen {
             });
             let body = if let Some(chunk) = chat.turns.chunk(ix) {
                 let range = ix..chat.turns.end(ix);
-                let outcome = if chat.turn_runs(ix)
-                    && waiting_step.is_some_and(|step| range.contains(&step))
-                {
+                let outcome = if waiting_step.is_some_and(|index| {
+                    range.contains(&index)
+                        && chat.step_asked(index, waiting_step) == Some(step::Asked::Waiting)
+                }) {
                     Some(step::StepState::Waiting)
                 } else if range.into_iter().any(|step| {
                     step::state(
@@ -2332,6 +2333,31 @@ fn render_external_agent_activity(
             ),
         ));
     }
+    if !activity.refusals.is_empty() || !activity.declined.is_empty() {
+        body = body.child(
+            div()
+                .id(SharedString::from(format!("not-approved-{}", item.id)))
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(gpui::text!(tr("chat-external-not-approved"))),
+                )
+                .children(
+                    activity_refusal_labels(activity, transcript.messages)
+                        .enumerate()
+                        .map(|(index, detail)| {
+                            div().text_xs().text_color(secondary).child(gpui::text!(
+                                id = SharedString::from(format!("refusal-{index}")),
+                                detail
+                            ))
+                        }),
+                ),
+        );
+    }
     if !activity.commands.is_empty() {
         let mut list = div().flex().flex_col().gap_0p5();
         for command in &activity.commands {
@@ -2404,6 +2430,40 @@ fn render_external_agent_activity(
             .child(list);
     }
     body
+}
+
+fn activity_refusal_labels<'a>(
+    activity: &'a ExternalAgentActivity,
+    messages: &'a MessageCache,
+) -> impl Iterator<Item = SharedString> + 'a {
+    let legacy = if activity.refusals.is_empty() {
+        activity.declined.as_slice()
+    } else {
+        &[]
+    };
+    activity
+        .refusals
+        .iter()
+        .map(|refusal| refusal_text(refusal, messages))
+        .chain(legacy.iter().cloned().map(SharedString::from))
+}
+
+fn refusal_text(refusal: &ActivityRefusal, messages: &MessageCache) -> SharedString {
+    let action = || refusal.action.clone().into();
+    match (refusal.kind, &refusal.note) {
+        (ActivityRefusalKind::Declined, Some(note)) => messages.get(
+            "chat-external-declined-with-note",
+            [("action", action()), ("note", note.clone().into())],
+        ),
+        (ActivityRefusalKind::Declined, None) => {
+            messages.get("chat-external-declined", [("action", action())])
+        }
+        (ActivityRefusalKind::NoInterface, _) => messages.get(
+            "chat-external-no-approval-interface",
+            [("action", action())],
+        ),
+        (ActivityRefusalKind::ModeChange, _) => tr("chat-external-mode-change-refused"),
+    }
 }
 
 /// Extract readable text from a tool output for markdown rendering.
@@ -2606,6 +2666,19 @@ pub(super) fn permission_notification_body(
     .collect()
 }
 
+pub(super) fn permission_card_label(
+    prompt: &maple_agent::agent::AgentPermissionPrompt,
+    messages: &MessageCache,
+) -> SharedString {
+    match &prompt.subagent {
+        Some(subagent) => messages.get(
+            "chat-subagent-permission-label",
+            [("agent", subagent.name.clone().into())],
+        ),
+        None => tr("chat-permission-label"),
+    }
+}
+
 /// The catalog key that words why a tool call needs the user.
 pub(super) fn permission_reason_key(reason: AgentPermissionReason) -> &'static str {
     match reason {
@@ -2676,13 +2749,12 @@ pub(super) fn render_question_card(
             [("mode", mode.to_string().into())],
         )
     });
-    let card_label = if permission.is_some() {
-        tr("chat-permission-label")
-    } else {
-        tr("chat-question-label")
-    };
+    let card_label = permission.map_or_else(
+        || tr("chat-question-label"),
+        |prompt| permission_card_label(prompt, messages),
+    );
     // The line names the question itself, so the card needs no title row
-    // above it. A permission request keeps its fixed wording.
+    // above it. Permission requests use the label, including the requester.
     let title = match entry {
         Some(entry) if permission.is_none() => {
             if entry.question.trim().is_empty() {
@@ -3052,6 +3124,83 @@ pub(super) fn render_question_card(
         );
     }
     card.child(footer)
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+    use crate::ui::i18n::{TestLocalizationGuard, apply_preference};
+
+    #[test]
+    fn external_refusal_labels_follow_the_active_locale() {
+        let _locale = TestLocalizationGuard::enable();
+        let refusal = |kind, note: Option<&str>| ActivityRefusal {
+            action: "touch denied.txt".into(),
+            kind,
+            note: note.map(str::to_owned),
+        };
+        let activity = ExternalAgentActivity {
+            declined: vec!["touch denied.txt: the user declined it.".into()],
+            refusals: vec![
+                refusal(ActivityRefusalKind::Declined, None),
+                refusal(ActivityRefusalKind::Declined, Some("later")),
+                refusal(ActivityRefusalKind::NoInterface, None),
+                refusal(ActivityRefusalKind::ModeChange, None),
+            ],
+            ..Default::default()
+        };
+        let messages = MessageCache::default();
+        apply_preference(Some("en"));
+        let labels: Vec<_> = activity_refusal_labels(&activity, &messages)
+            .map(|label| label.to_string())
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "touch denied.txt — You declined this.",
+                "touch denied.txt — You declined this: later",
+                "touch denied.txt — No connected app could ask for approval.",
+                "Maple kept the agent in the task’s permission mode.",
+            ]
+        );
+        apply_preference(Some("es"));
+        let labels: Vec<_> = activity_refusal_labels(&activity, &messages)
+            .map(|label| label.to_string())
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "touch denied.txt — Rechazaste esta acción.",
+                "touch denied.txt — Rechazaste esta acción: later",
+                "touch denied.txt — Ninguna aplicación conectada pudo pedirte permiso.",
+                "Maple mantuvo al agente en el modo de permisos de la tarea.",
+            ]
+        );
+    }
+
+    #[test]
+    fn external_refusal_labels_use_saved_text_for_legacy_activity() {
+        let activity: ExternalAgentActivity = serde_json::from_value(serde_json::json!({
+            "provider": "maple",
+            "agentId": "maple-1",
+            "status": "completed",
+            "text": "",
+            "declined": ["touch denied.txt: the user declined it."]
+        }))
+        .unwrap();
+        assert!(activity.refusals.is_empty());
+        assert!(
+            serde_json::to_value(&activity)
+                .unwrap()
+                .get("refusals")
+                .is_none()
+        );
+        let messages = MessageCache::default();
+        let labels: Vec<_> = activity_refusal_labels(&activity, &messages)
+            .map(|label| label.to_string())
+            .collect();
+        assert_eq!(labels, ["touch denied.txt: the user declined it."]);
+    }
 }
 
 #[cfg(test)]

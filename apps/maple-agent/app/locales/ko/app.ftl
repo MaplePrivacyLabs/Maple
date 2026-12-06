@@ -832,6 +832,8 @@ settings-integration-cua-name = 컴퓨터 사용
 settings-integration-cua-description = Maple이 화면을 보고 이 컴퓨터의 앱을 대신 사용하도록 허용해요: 클릭, 입력, 스크롤.
 settings-integration-codex-description = 작업이 이 컴퓨터에 설치된 Codex CLI에 해당 CLI의 계정으로 일을 넘길 수 있게 해요.
 settings-integration-claude-description = 작업이 이 컴퓨터에 설치된 Claude Code CLI에 해당 CLI의 계정으로 일을 넘길 수 있게 해요.
+settings-integration-maple-description = 작업이 자체 컨텍스트를 가진 다른 Maple 모델에 일을 넘길 수 있게 해요. 설치하거나 로그인할 필요가 없어요.
+settings-integration-built-in = 기본 제공
 # $date is a formatted date.
 settings-billing-renews = 갱신일: { $date }
 # $date is a formatted date.
@@ -1534,6 +1536,7 @@ chat-usage-limit-title = 사용량 소진
 chat-usage-limit-body = 계속 작업할 수 있도록 결제에서 선택지를 확인하세요.
 chat-question-label = Maple의 질문
 chat-permission-label = 이 동작을 허용할까요?
+chat-subagent-permission-label = { $agent }의 동작을 허용할까요?
 chat-permission-allow = 한 번 허용
 chat-permission-deny = 거부
 chat-permission-note-placeholder = 또는 Maple에게 대신 할 일을 알려주세요…
@@ -1848,6 +1851,11 @@ chat-month-11 = 11월
 chat-month-12 = 12월
 # $action is unmodified provider text describing the request.
 chat-external-permission = 사용자 조치를 기다리는 중: { $action }
+chat-external-not-approved = 승인되지 않은 동작
+chat-external-declined = { $action } — 이 동작을 거부했어요.
+chat-external-declined-with-note = { $action } — 이 동작을 거부했어요: { $note }
+chat-external-no-approval-interface = { $action } — 연결된 앱이 없어 승인을 요청할 수 없었어요.
+chat-external-mode-change-refused = Maple이 에이전트를 작업의 권한 모드로 유지했어요.
 # $code is a process exit code. Keep the leading space.
 chat-command-exit = { " " }(종료 코드 { $code })
 # $month is a translated month name; $day is a number; $time is the time as HH:MM.

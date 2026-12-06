@@ -247,7 +247,7 @@ impl Store {
         task: &str,
     ) -> StoreResult<TaskHistoryStamp> {
         validate_task(task)?;
-        self.read(|tx| Ok(tx.query_row("SELECT rows_epoch,last_seq FROM tasks WHERE account_id=?1 AND uuid=?2 AND deleted_ms IS NULL",
+        self.read(|tx| Ok(tx.query_row("SELECT rows_epoch,last_seq FROM tasks WHERE account_id=?1 AND uuid=?2 AND deleted_ms IS NULL AND parent_task_id IS NULL",
             params![account.0,task],|row|Ok(TaskHistoryStamp {rows_epoch:row.get(0)?,last_seq:row.get(1)?}))?))
     }
 
@@ -469,7 +469,7 @@ impl Store {
         self.read(|tx| {
             let raw:(Option<String>,Option<String>,Option<i64>,i64,i64)=tx.query_row(
                 "SELECT model,thinking_level,context_usage,context_estimate,message_count FROM tasks
-                 WHERE account_id=?1 AND uuid=?2 AND deleted_ms IS NULL",params![account.0,task],
+                 WHERE account_id=?1 AND uuid=?2 AND deleted_ms IS NULL AND parent_task_id IS NULL",params![account.0,task],
                 |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)))?;
             let usage = raw.2.map(nonnegative).transpose()?;
             let estimate = nonnegative(raw.3)?;
@@ -501,7 +501,7 @@ fn task_snapshot(
     account: AccountId,
     uuid: &str,
 ) -> StoreResult<TaskSnapshot> {
-    Ok(tx.query_row("SELECT id,rows_epoch,timeline_format FROM tasks WHERE account_id=?1 AND uuid=?2 AND deleted_ms IS NULL",
+    Ok(tx.query_row("SELECT id,rows_epoch,timeline_format FROM tasks WHERE account_id=?1 AND uuid=?2 AND deleted_ms IS NULL AND parent_task_id IS NULL",
         params![account.0,uuid],|row|Ok(TaskSnapshot {key:TaskKey(row.get(0)?),epoch:row.get(1)?,format:row.get(2)?}))?)
 }
 
@@ -1003,6 +1003,8 @@ impl RowReader {
         if len > MAX_ROW_RANGE_BYTES {
             return Err(StoreError::InvalidInput);
         }
+        self.store
+            .read(|tx| super::tasks::task_key_tx(tx, account, task))?;
         let range = self
             .store
             .read_attachment(account, task, attachment, offset, len)?;

@@ -19,7 +19,7 @@ use pi_coding_agent::store::{MemoryStore, SessionStore};
 use rusqlite::{OptionalExtension, Transaction, params};
 
 use super::attachments::PreparedEntryImages;
-use super::tasks::{TaskKey, task_key_tx, writable_account};
+use super::tasks::{TaskKey, child_task_key_tx, task_key_tx, writable_account};
 use super::{
     AccountId, Durability, Store, StoreChange, StoreError, StoreResult, StoredRowChange,
     StoredRowIdentity, codec,
@@ -70,6 +70,7 @@ pub(crate) struct SqliteSessionStore {
     store: Arc<Store>,
     account: AccountId,
     uuid: String,
+    parent: Option<String>,
     task: TaskKey,
     header: Option<SessionHeader>,
     state: SessionState,
@@ -337,8 +338,28 @@ impl Store {
         uuid: &str,
         mode: SessionLoad,
     ) -> StoreResult<LoadedSession> {
+        self.load_task_session(account, uuid, None, mode)
+    }
+
+    pub(crate) fn load_child_session(
+        self: &Arc<Self>,
+        account: AccountId,
+        parent: &str,
+        uuid: &str,
+        mode: SessionLoad,
+    ) -> StoreResult<LoadedSession> {
+        self.load_task_session(account, uuid, Some(parent), mode)
+    }
+
+    fn load_task_session(
+        self: &Arc<Self>,
+        account: AccountId,
+        uuid: &str,
+        parent: Option<&str>,
+        mode: SessionLoad,
+    ) -> StoreResult<LoadedSession> {
         let (task, header, base, from, last, count) = self.read_bulk(|tx| {
-            let task = task_key_tx(tx, account, uuid)?;
+            let task = session_task_key(tx, account, uuid, parent)?;
             let (header, start, base, last, count): (Option<String>, Option<i64>, Option<String>, i64, i64) = tx.query_row(
                 "SELECT pi_header,context_start_seq,context_base,last_seq,message_count FROM tasks WHERE id=?1",
                 [task.0], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
@@ -353,12 +374,13 @@ impl Store {
             if from < 1 || last < 0 || count < 0 || from > last.saturating_add(1) { return Err(StoreError::InvalidData); }
             Ok((task, header, base, from, last, count as u64))
         })?;
-        let entries = self.load_source_range(account, uuid, task, from, last)?;
+        let entries = self.load_source_range(account, uuid, parent, task, from, last)?;
         let state = SessionState::new(base.clone(), entries.clone(), count, last);
         let adapter = SqliteSessionStore {
             store: Arc::clone(self),
             account,
             uuid: uuid.to_owned(),
+            parent: parent.map(str::to_owned),
             task,
             header: header.clone(),
             receipts: SourceReceipts::new(entries.last().map(|entry| entry.id.clone())),
@@ -376,6 +398,7 @@ impl Store {
         &self,
         account: AccountId,
         uuid: &str,
+        parent: Option<&str>,
         task: TaskKey,
         from: i64,
         through: i64,
@@ -385,7 +408,7 @@ impl Store {
         while next <= through {
             // Release the WAL snapshot before parsing or reading image chunks.
             let batch = self.read_bulk(|tx| {
-                if task_key_tx(tx, account, uuid)? != task { return Err(StoreError::NotFound); }
+                if session_task_key(tx, account, uuid, parent)? != task { return Err(StoreError::NotFound); }
                 let mut statement = tx.prepare_cached("SELECT seq,flags,codec,bytes,payload FROM entries WHERE task_id=?1 AND seq>=?2 AND seq<=?3 ORDER BY seq LIMIT ?4")?;
                 let mut rows = statement.query(params![task.0,next,through,LOAD_BATCH])?;
                 let mut values = Vec::new();
@@ -413,6 +436,18 @@ impl Store {
             }
         }
         Ok(entries)
+    }
+}
+
+fn session_task_key(
+    tx: &Transaction<'_>,
+    account: AccountId,
+    uuid: &str,
+    parent: Option<&str>,
+) -> StoreResult<TaskKey> {
+    match parent {
+        Some(parent) => child_task_key_tx(tx, account, parent, uuid),
+        None => task_key_tx(tx, account, uuid),
     }
 }
 
@@ -563,7 +598,11 @@ impl SqliteSessionStore {
 
     fn guard(&self, tx: &Transaction<'_>) -> StoreResult<()> {
         writable_account(tx, self.account)?;
-        if task_key_tx(tx, self.account, &self.uuid)? != self.task {
+        self.check_task(tx)
+    }
+
+    fn check_task(&self, tx: &Transaction<'_>) -> StoreResult<()> {
+        if session_task_key(tx, self.account, &self.uuid, self.parent.as_deref())? != self.task {
             return Err(StoreError::NotFound);
         }
         Ok(())
@@ -629,6 +668,7 @@ impl SqliteSessionStore {
             let entries = self.store.load_source_range(
                 self.account,
                 &self.uuid,
+                self.parent.as_deref(),
                 self.task,
                 1,
                 self.state.last_seq,
@@ -681,7 +721,7 @@ impl SqliteSessionStore {
             )?;
             change.account = Some(self.account);
             change.task = Some(self.uuid.clone());
-            Ok((seq, Some(change)))
+            Ok((seq, self.parent.is_none().then_some(change)))
         })?;
         if let Some(state) = replacement {
             self.state = state;
@@ -956,7 +996,10 @@ impl SqliteSessionStore {
                 change.summary_changed |= next.summary_changed;
                 change.listed_changed |= next.listed_changed;
             }
-            Ok(((), change.summary_changed.then_some(change)))
+            Ok((
+                (),
+                (self.parent.is_none() && change.summary_changed).then_some(change),
+            ))
         })?;
         self.header = Some(header.clone());
         self.state = final_state;
@@ -1093,9 +1136,7 @@ impl SessionStore for SqliteSessionStore {
     fn contains_entry(&self, id: &str) -> io::Result<bool> {
         self.store
             .read(|tx| {
-                if task_key_tx(tx, self.account, &self.uuid)? != self.task {
-                    return Err(StoreError::NotFound);
-                }
+                self.check_task(tx)?;
                 Ok(tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM entries WHERE task_id=?1 AND entry_id=?2)",
                     params![self.task.0, id],

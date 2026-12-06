@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -54,9 +55,18 @@ const TOOLS_WATCH_RETRY: Duration = Duration::from_secs(30);
 /// progress, which would otherwise extend the ordinary per-request timeout.
 const ACP_TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
-/// Something to tell the task about a server: its tools changed, or it
-/// connected again and may offer others.
-pub(crate) type ToolsChanged = Arc<dyn Fn() + Send + Sync>;
+/// Something to tell the task about a server's tools.
+pub(crate) type ToolsChanged = Arc<dyn Fn(ToolsChange) + Send + Sync>;
+
+/// How a server's tools changed.
+#[derive(Debug)]
+pub(crate) enum ToolsChange {
+    /// The server said they changed; the task reads them again.
+    Listed,
+    /// It connected again, and this is what it offers now, empty when it
+    /// offers no tools any more.
+    Reopened(Listing),
+}
 
 /// The tool calls waiting for progress, by token.
 type Progress = Arc<StdMutex<HashMap<ProgressToken, pi_agent_core::ToolUpdates>>>;
@@ -67,6 +77,9 @@ pub(crate) struct Listing {
     pub(crate) tools: Vec<Tool>,
     /// How to use the server, from its first answer.
     pub(crate) instructions: Option<String>,
+    /// Which reading of the server this is; a later reading has a larger
+    /// number, so a task can drop one that arrives after a newer one.
+    pub(crate) reading: u64,
 }
 
 /// The client side of one connection: who Maple is, the task's folder as a
@@ -123,7 +136,7 @@ impl ClientHandler for Client {
     }
 
     async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
-        (self.tools_changed)();
+        (self.tools_changed)(ToolsChange::Listed);
     }
 }
 
@@ -174,7 +187,7 @@ async fn watch_tools(peer: Peer<RoleClient>, tools_changed: ToolsChanged) {
         match peer.listen(filter.clone()).await {
             Ok(mut subscription) => {
                 if watched {
-                    tools_changed();
+                    tools_changed(ToolsChange::Listed);
                 }
                 watched = true;
                 while let Ok(Some(notification)) = subscription.next().await {
@@ -182,7 +195,7 @@ async fn watch_tools(peer: Peer<RoleClient>, tools_changed: ToolsChanged) {
                         notification,
                         ServerNotification::ToolListChangedNotification(_)
                     ) {
-                        tools_changed();
+                        tools_changed(ToolsChange::Listed);
                     }
                 }
             }
@@ -286,6 +299,26 @@ struct AcpMcpConnection {
     id: String,
 }
 
+/// One call counted in [`McpServer::queued_calls`] until it has the lock or
+/// is dropped.
+#[cfg(test)]
+struct QueuedCall<'a>(&'a AtomicU64);
+
+#[cfg(test)]
+impl<'a> QueuedCall<'a> {
+    fn new(count: &'a AtomicU64) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+#[cfg(test)]
+impl Drop for QueuedCall<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// One MCP server of a task.
 pub(crate) struct McpServer {
     config: AgentMcpServer,
@@ -294,6 +327,15 @@ pub(crate) struct McpServer {
     search_path: Option<String>,
     tools_changed: ToolsChanged,
     connection: tokio::sync::Mutex<Option<Connection>>,
+    /// Whether a connection ever opened: every later one is a reconnection,
+    /// even after attempts that failed in between.
+    opened: AtomicBool,
+    /// The number of the last reading taken, under the connection's lock.
+    readings: AtomicU64,
+    /// Calls waiting for the connection's lock, for tests that line a call
+    /// up behind another that is opening the connection again.
+    #[cfg(test)]
+    queued_calls: AtomicU64,
     shutdown: CancellationToken,
     oauth: Option<super::oauth::OAuthAccountContext>,
 }
@@ -311,6 +353,10 @@ impl McpServer {
             search_path,
             tools_changed,
             connection: tokio::sync::Mutex::new(None),
+            opened: AtomicBool::new(false),
+            readings: AtomicU64::new(0),
+            #[cfg(test)]
+            queued_calls: AtomicU64::new(0),
             shutdown: CancellationToken::new(),
             oauth: None,
         }
@@ -326,6 +372,11 @@ impl McpServer {
 
     pub(crate) fn name(&self) -> &str {
         &self.config.name
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued_calls(&self) -> u64 {
+        self.queued_calls.load(Ordering::SeqCst)
     }
 
     /// The per-request timeout, which progress resets.
@@ -354,12 +405,22 @@ impl McpServer {
             .await
             .map_err(|_| "listing its tools took too long".to_string())?
             .map_err(|error| self.without_secrets(format!("listing its tools failed: {error}")))?;
-        open.listing.tools = tools;
+        open.listing = self.read(Listing {
+            tools,
+            ..open.listing.clone()
+        });
         Ok(open.listing.clone())
     }
 
+    /// Number a reading. Called with the connection's lock held, so the
+    /// numbers follow the order the readings were taken in.
+    fn read(&self, listing: Listing) -> Listing {
+        let reading = self.readings.fetch_add(1, Ordering::Relaxed) + 1;
+        Listing { reading, ..listing }
+    }
+
     /// Connect when there is no open connection, or the last one dropped. A
-    /// connection opened again tells the task, which reads its tools anew.
+    /// connection opened again tells the task what it found.
     async fn open(&self, connection: &mut Option<Connection>) -> Result<(), String> {
         if self.shutdown.is_cancelled() {
             return Err("it was stopped".to_string());
@@ -379,18 +440,19 @@ impl McpServer {
         }) {
             return Ok(());
         }
-        let dropped = connection.take();
-        let reopened = dropped.is_some();
-        if let Some(dropped) = dropped {
+        if let Some(dropped) = connection.take() {
             close(dropped).await;
         }
         let opened = tokio::select! {
             opened = self.open_connection() => opened,
             _ = self.shutdown.cancelled() => Err("it was stopped".to_string()),
         };
-        *connection = Some(opened.map_err(|error| self.without_secrets(error))?);
-        if reopened {
-            (self.tools_changed)();
+        let mut opened = opened.map_err(|error| self.without_secrets(error))?;
+        opened.listing = self.read(opened.listing);
+        let listing = opened.listing.clone();
+        *connection = Some(opened);
+        if self.opened.swap(true, Ordering::Relaxed) {
+            (self.tools_changed)(ToolsChange::Reopened(listing));
         }
         Ok(())
     }
@@ -609,6 +671,7 @@ impl McpServer {
             Listing {
                 tools,
                 instructions,
+                reading: 0,
             },
         ))
     }
@@ -690,9 +753,12 @@ impl McpServer {
         })
     }
 
-    /// Call a tool. A dropped connection opens again first; a call is never
-    /// sent twice, since the server may already have run it. Stop sends the
-    /// server a cancellation. Errors are written for the model.
+    /// Call a tool. A dropped connection opens again first. A tool the
+    /// connection's latest listing does not offer is not called, which
+    /// covers a call that waited while another opened the connection again;
+    /// a call is never sent twice, since the server may already have run
+    /// it. Stop sends the server a cancellation. Errors are written for the
+    /// model.
     pub(crate) async fn call_tool(
         &self,
         tool: &str,
@@ -700,14 +766,59 @@ impl McpServer {
         cancel: CancellationToken,
         updates: pi_agent_core::ToolUpdates,
     ) -> Result<CallToolResult, String> {
+        self.call(tool, arguments, cancel, updates, true).await
+    }
+
+    /// Call a tool whether or not the server lists it, for tests of what the
+    /// server itself answers.
+    #[cfg(test)]
+    pub(crate) async fn call_unlisted_tool(
+        &self,
+        tool: &str,
+        arguments: JsonObject,
+    ) -> Result<CallToolResult, String> {
+        let (cancel, updates) = (CancellationToken::new(), pi_agent_core::ToolUpdates::none());
+        self.call(tool, arguments, cancel, updates, false).await
+    }
+
+    /// Take the connection's lock, counting the wait for tests when another
+    /// call holds it.
+    async fn wait_for_connection(&self) -> tokio::sync::MutexGuard<'_, Option<Connection>> {
+        #[cfg(test)]
+        let _queued = match self.connection.try_lock() {
+            Ok(connection) => return connection,
+            Err(_) => QueuedCall::new(&self.queued_calls),
+        };
+        self.connection.lock().await
+    }
+
+    async fn call(
+        &self,
+        tool: &str,
+        arguments: JsonObject,
+        cancel: CancellationToken,
+        updates: pi_agent_core::ToolUpdates,
+        listed_only: bool,
+    ) -> Result<CallToolResult, String> {
         let (peer, progress) = {
-            let mut connection = self.connection.lock().await;
+            let mut connection = self.wait_for_connection().await;
             self.open(&mut connection).await.map_err(|error| {
                 format!("MCP server \"{}\" is not connected: {error}", self.name())
             })?;
             let open = connection
                 .as_ref()
                 .ok_or_else(|| format!("MCP server \"{}\" is not connected", self.name()))?;
+            let listed = open
+                .listing
+                .tools
+                .iter()
+                .any(|offered| offered.name == tool);
+            if listed_only && !listed {
+                return Err(format!(
+                    "MCP server \"{}\" no longer offers {tool}",
+                    self.name()
+                ));
+            }
             (open.service.peer().clone(), Arc::clone(&open.progress))
         };
         let request = ClientRequest::CallToolRequest(CallToolRequest::new(

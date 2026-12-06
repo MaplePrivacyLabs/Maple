@@ -736,6 +736,96 @@ mod tests {
     }
 
     #[test]
+    fn idle_collection_removes_deleted_child_spill_and_attachment_files() {
+        use base64::Engine;
+        use pi_ai::{ImageContent, ToolResultMessage};
+
+        const CHILD: &str = "00000000-0000-7000-8000-000000000002";
+        let (_directory, store, service, _events, account) = fixture();
+        create_task(&store, account);
+        store
+            .create_child_task(account, TASK, CHILD, "model", 2)
+            .unwrap();
+        let spills = crate::store::spill::SpillRoot::new(store.paths()).unwrap();
+        let spill = spills.output_dir(CHILD).unwrap().join("output.txt");
+        std::fs::write(&spill, "child command output").unwrap();
+        let mut manager = store
+            .load_child_session(account, TASK, CHILD, SessionLoad::Full)
+            .unwrap()
+            .into_manager("/project");
+        manager.append_message(SessionMessage::Llm(Message::User(UserMessage {
+            content: vec![Content::text("Read the image")],
+            timestamp: 3,
+        })));
+        let image = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nfixture");
+        manager.append_message(SessionMessage::Llm(Message::ToolResult(
+            ToolResultMessage {
+                tool_call_id: "image-call".into(),
+                tool_name: "read".into(),
+                content: vec![Content::Image(ImageContent {
+                    data: image,
+                    mime_type: "image/png".into(),
+                })],
+                details: None,
+                usage: None,
+                is_error: false,
+                timestamp: 4,
+            },
+        )));
+        manager.flush().unwrap();
+        drop(manager);
+        let loaded = store
+            .load_child_session(account, TASK, CHILD, SessionLoad::Full)
+            .unwrap();
+        let attachment_id = loaded
+            .entries
+            .iter()
+            .find_map(|entry| {
+                use pi_coding_agent::session::EntryKind;
+                let EntryKind::Message {
+                    message: SessionMessage::Llm(Message::ToolResult(result)),
+                } = &entry.kind
+                else {
+                    return None;
+                };
+                let Content::Image(image) = &result.content[0] else {
+                    return None;
+                };
+                image
+                    .data
+                    .strip_prefix(crate::store::ATTACHMENT_SOURCE_PREFIX)
+                    .map(str::to_owned)
+            })
+            .unwrap();
+        let attachment = store
+            .attachment_metadata(account, CHILD, &attachment_id)
+            .unwrap();
+        let attachment = std::path::PathBuf::from(attachment.execution_path);
+        assert!(attachment.is_file());
+        let reader = crate::store::RowReader::new(store.clone());
+        assert!(
+            reader
+                .read_attachment(
+                    account,
+                    CHILD,
+                    &attachment_id,
+                    0,
+                    8,
+                    crate::store::PageTransport::Remote,
+                )
+                .is_err()
+        );
+        store.mark_task_deleted(account, TASK, 5).unwrap();
+        let mut worker = Worker::default();
+        for _ in 0..12 {
+            worker.collect_deleted_tasks(&service.state, &store);
+        }
+        assert!(!spill.exists());
+        assert!(!attachment.exists());
+        assert!(store.deleted_tasks(10).unwrap().is_empty());
+    }
+
+    #[test]
     fn later_cancelled_attachments_are_collected_after_an_empty_pass() {
         use sha2::{Digest, Sha256};
         let (_directory, store, service, _events, account) = fixture();

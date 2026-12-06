@@ -6193,6 +6193,10 @@ impl ChatScreen {
     /// Capture the call and what the encoded answer means to the host before
     /// sending. Neither is committed until `Ok(true)` comes back.
     fn permission_answer_intent(&self, answer: &str) -> Option<(String, bool)> {
+        // A decision about one of the child's calls does not settle its turn.
+        if self.current_permission()?.subagent.is_some() {
+            return None;
+        }
         let call = self
             .waiting_step()
             .and_then(|step| self.timeline.get(step))?
