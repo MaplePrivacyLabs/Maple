@@ -3,6 +3,7 @@
 //! account comes from.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -1113,6 +1114,21 @@ impl AgentRuntime {
         Ok(tools.shell)
     }
 
+    /// The task's current model and the Maple catalog models a subagent may
+    /// pick, formatted for `list_agent_providers`.
+    pub(super) async fn subagent_model_summary(&self, session_id: &str) -> SubagentModelSummary {
+        let current = self
+            .loaded_session(session_id)
+            .await
+            .and_then(|session| session.model())
+            .map(|model| model.id);
+        let available = match self.thinking_catalog().await {
+            Some(catalog) => format_selectable_models(&catalog, true),
+            None => Vec::new(),
+        };
+        SubagentModelSummary { current, available }
+    }
+
     /// A Maple catalog model a subagent call names, with the thinking level
     /// its catalog entry recommends.
     pub(super) async fn subagent_model(&self, id: &str) -> Result<(Model, ThinkingLevel), String> {
@@ -1120,16 +1136,25 @@ impl AgentRuntime {
             "Maple's model catalog is unavailable. Omit model to use your current model."
                 .to_string()
         })?;
-        let entry = catalog_entry(&catalog, id).ok_or_else(|| {
-            let available = catalog
-                .data
-                .iter()
-                .map(|model| model.id.as_str())
-                .chain(catalog.aliases.iter().map(|alias| alias.id.as_str()))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("Unknown Maple model '{id}'. Available Maple models: {available}")
-        })?;
+        let selectable = super::catalog::selectable_catalog_models(&catalog);
+        let entry = selectable
+            .iter()
+            .any(|allowed| allowed == id)
+            .then(|| catalog_entry(&catalog, id))
+            .flatten()
+            .ok_or_else(|| {
+                let available = format_selectable_models(&catalog, false);
+                if available.is_empty() {
+                    format!(
+                        "Unknown Maple model '{id}'. No Maple models are available in the catalog. Omit model to use your current model."
+                    )
+                } else {
+                    format!(
+                        "Unknown Maple model '{id}'. Available Maple models: {}",
+                        available.join(", ")
+                    )
+                }
+            })?;
         let model = maple_model(id, Some(&entry), context_limit_override());
         let level = recommended_thinking_level(&model, Some(&entry));
         Ok((model, level))
@@ -1508,6 +1533,67 @@ impl AgentRuntime {
         self.sessions.lock().await.clear();
         self.external_agents.clear_drained().await;
     }
+}
+
+/// A task's current model and selectable Maple catalog models for subagent
+/// discovery.
+#[derive(Default)]
+pub(super) struct SubagentModelSummary {
+    pub(super) current: Option<String>,
+    pub(super) available: Vec<String>,
+}
+
+fn format_selectable_models(
+    catalog: &maple_sdk::ModelCatalogResponse,
+    include_efforts: bool,
+) -> Vec<String> {
+    let selectable = super::catalog::selectable_catalog_models(catalog);
+    selectable
+        .into_iter()
+        .filter_map(|id| catalog.data.iter().find(|model| model.id == id))
+        .map(|model| format_subagent_model(model, catalog, include_efforts))
+        .collect()
+}
+
+fn format_subagent_model(
+    model: &maple_sdk::CatalogModel,
+    catalog: &maple_sdk::ModelCatalogResponse,
+    include_efforts: bool,
+) -> String {
+    let short = model
+        .short_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case(&model.id));
+    let display = model.display_name.as_deref().map(str::trim).filter(|name| {
+        !name.is_empty()
+            && !name.eq_ignore_ascii_case(&model.id)
+            && short.is_none_or(|short| !name.eq_ignore_ascii_case(short))
+    });
+    let mut out = model.id.clone();
+    match (short, display) {
+        (Some(short), Some(display)) => {
+            let _ = write!(out, " ({short} / {display})");
+        }
+        (Some(name), None) | (None, Some(name)) => {
+            let _ = write!(out, " ({name})");
+        }
+        (None, None) => {}
+    }
+    if include_efforts
+        && let Some(entry) = catalog_entry(catalog, &model.id)
+        && entry.reasoning.is_some()
+    {
+        let levels = maple_model(&model.id, Some(&entry), None)
+            .thinking_levels()
+            .into_iter()
+            .map(ThinkingLevel::as_str)
+            .collect::<Vec<_>>();
+        if !levels.is_empty() {
+            let _ = write!(out, " [effort: {}]", levels.join(", "));
+        }
+    }
+    out
 }
 
 /// The sessions a core session's tools serve.

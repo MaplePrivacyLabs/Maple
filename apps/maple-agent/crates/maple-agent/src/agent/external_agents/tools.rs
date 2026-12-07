@@ -256,7 +256,7 @@ Call {LIST_AGENT_PROVIDERS_TOOL} to see which providers this task may use and wh
                         },
                         "model": {
                             "type": "string",
-                            "description": "Optional model override for the provider. See list_agent_providers for its default."
+                            "description": "Optional model override for the provider. Call list_agent_providers to see available Maple models and each provider's defaults."
                         },
                         "effort": {
                             "type": "string",
@@ -327,7 +327,7 @@ When the agent asked a question, this answers it: the prompt answers a single qu
             Action::ListProviders,
             Tool::new(
                 LIST_AGENT_PROVIDERS_TOOL,
-                "List the coding agents this task may delegate to, with version and sign-in state for CLI providers.",
+                "List the coding agents this task may delegate to, including available Maple models and CLI provider status.",
                 json!({
                     "type": "object",
                     "properties": {}

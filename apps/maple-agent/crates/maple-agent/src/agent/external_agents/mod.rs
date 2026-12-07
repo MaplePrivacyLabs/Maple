@@ -694,11 +694,32 @@ impl ExternalAgentRegistry {
             .filter(|entry| providers.contains(&entry.id))
         {
             if entry.is_built_in() {
-                let _ = writeln!(
-                    out,
-                    "- {}: {}, built in. {} Pass a Maple catalog model or omit `model` to use your current model. Use `effort` to choose a supported thinking level.",
-                    entry.id, entry.name, entry.summary
-                );
+                let summary = match self.host.runtime.upgrade() {
+                    Some(runtime) => runtime.subagent_model_summary(&call.session_id).await,
+                    None => Default::default(),
+                };
+                let current = summary
+                    .current
+                    .as_deref()
+                    .map(|id| format!(" ({id})"))
+                    .unwrap_or_default();
+                if summary.available.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "- {}: {}, built in. {} Pass a Maple catalog model or omit `model` to use your current model{current}. Use `effort` to choose a supported thinking level.",
+                        entry.id, entry.name, entry.summary
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "- {}: {}, built in. {} Pass one of the Maple model IDs below in `model`, or omit `model` to use your current model{current}. Use `effort` to choose a supported thinking level.",
+                        entry.id, entry.name, entry.summary
+                    );
+                    let _ = writeln!(out, "  Available Maple models:");
+                    for model in summary.available {
+                        let _ = writeln!(out, "  - {model}");
+                    }
+                }
                 continue;
             }
             let detection = super::integrations::detect(entry, call.login_path.as_deref()).await;

@@ -180,7 +180,7 @@ async fn named_maple_model_uses_the_catalog_and_clamps_effort() {
     let task = maple_task(&harness).await;
     harness.serve_catalog(json!({
         "object": "list",
-        "data": [{"id": "child-model", "context_window": 64000, "capabilities": {"vision": true}}]
+        "data": [{"id": "child-model", "context_window": 64000, "capabilities": {"chat": true, "vision": true}}]
     })).await;
     harness.faux.push_tool_call(AGENT_START_TOOL, json!({
         "provider": "maple", "prompt": "Use the catalog model", "model": "child-model", "effort": "max"
@@ -2130,4 +2130,141 @@ async fn a_subagent_saved_by_a_retry_after_a_failed_unload_takes_its_next_turn()
     let history =
         serde_json::to_string(&harness.faux.requests().pop().unwrap().context.messages).unwrap();
     assert!(history.contains("Remember the word plum."), "{history}");
+}
+
+#[tokio::test]
+async fn list_agent_providers_lists_selectable_maple_models_and_current_model() {
+    let harness = Harness::new().await;
+    let task = maple_task(&harness).await;
+    harness
+        .serve_catalog(json!({
+            "object": "list",
+            "data": [
+                {
+                    "id": "deepseek-uncensored",
+                    "short_name": "DeepSeek Uncensored",
+                    "display_name": "DeepSeek Uncensored",
+                    "reasoning": {
+                        "mandatory": false,
+                        "supported_efforts": ["low", "medium", "high"]
+                    }
+                },
+                {
+                    "id": "glm-4-5-flash",
+                    "short_name": "GLM Flash",
+                    "display_name": "GLM 4.5 Flash"
+                },
+                {
+                    "id": "disabled-model",
+                    "display_name": "Disabled",
+                    "enabled": false
+                },
+                {
+                    "id": "old-model",
+                    "display_name": "Deprecated",
+                    "deprecated": true
+                },
+                {
+                    "id": "chat-only-model",
+                    "display_name": "Chat Only",
+                    "available_in_agent": false
+                },
+                {
+                    "id": "whisper-large",
+                    "display_name": "Whisper"
+                }
+            ]
+        }))
+        .await;
+    harness
+        .faux
+        .push_tool_call(LIST_AGENT_PROVIDERS_TOOL, json!({}));
+    harness.faux.push_text("Listed.");
+    let mut run = harness.send(&task, "List providers").await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    let result = tool_results(&harness.faux.requests()[1]).pop().unwrap();
+    assert!(result.contains("Available Maple models:"), "{result}");
+    assert!(
+        result.contains("use your current model (glm-5-3)"),
+        "{result}"
+    );
+    assert!(
+        result.contains(
+            "  - deepseek-uncensored (DeepSeek Uncensored) [effort: off, low, medium, high]"
+        ),
+        "{result}"
+    );
+    assert!(
+        result.contains("  - glm-4-5-flash (GLM Flash / GLM 4.5 Flash)"),
+        "{result}"
+    );
+    for hidden in [
+        "disabled-model",
+        "old-model",
+        "chat-only-model",
+        "whisper-large",
+    ] {
+        assert!(!result.contains(hidden), "{hidden} leaked into {result}");
+    }
+}
+
+#[tokio::test]
+async fn list_agent_providers_falls_back_when_the_maple_catalog_is_unavailable() {
+    let harness = Harness::new().await;
+    let task = maple_task(&harness).await;
+    harness
+        .faux
+        .push_tool_call(LIST_AGENT_PROVIDERS_TOOL, json!({}));
+    harness.faux.push_text("Listed.");
+    let mut run = harness.send(&task, "List providers").await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    let result = tool_results(&harness.faux.requests()[1]).pop().unwrap();
+    assert!(result.contains("- maple: Maple, built in."), "{result}");
+    assert!(
+        result.contains("use your current model (glm-5-3)"),
+        "{result}"
+    );
+    assert!(!result.contains("Available Maple models:"), "{result}");
+}
+
+#[tokio::test]
+async fn unselectable_maple_model_is_refused_with_selectable_alternatives() {
+    let harness = Harness::new().await;
+    let task = maple_task(&harness).await;
+    harness
+        .serve_catalog(json!({
+            "object": "list",
+            "data": [
+                {
+                    "id": "glm-4-5-flash",
+                    "short_name": "GLM Flash",
+                    "display_name": "GLM 4.5 Flash"
+                },
+                {
+                    "id": "chat-only-model",
+                    "display_name": "Chat Only",
+                    "available_in_agent": false
+                }
+            ]
+        }))
+        .await;
+    harness.faux.push_tool_call(
+        AGENT_START_TOOL,
+        json!({
+            "provider": "maple",
+            "prompt": "Never sent",
+            "model": "chat-only-model"
+        }),
+    );
+    harness.faux.push_text("Parent reply.");
+    let mut run = harness.send(&task, "Delegate").await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    let result = tool_results(&harness.faux.requests()[1]).pop().unwrap();
+    assert!(
+        result.contains(
+            "Unknown Maple model 'chat-only-model'. Available Maple models: glm-4-5-flash (GLM Flash / GLM 4.5 Flash)"
+        ),
+        "{result}"
+    );
+    assert!(activity_rows(&harness).is_empty());
 }
