@@ -3,6 +3,9 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    # Fixed Git from the binary cache. An override of the locked recipe has no
+    # cached build, so every CI job compiled Git and ran its test suite.
+    git-nixpkgs.url = "github:NixOS/nixpkgs/c555305170f8bdcc9d420912c04cdf3d6d61d08c";
 
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
@@ -13,6 +16,7 @@
   outputs =
     {
       nixpkgs,
+      git-nixpkgs,
       rust-overlay,
       ...
     }:
@@ -199,14 +203,9 @@
             inherit system;
             overlays = [ (import rust-overlay) ];
           };
-          # Reuse the locked Nixpkgs recipe with the fixed Git point release.
-          patchedGit = pkgs.git.overrideAttrs (_: {
-            version = "2.55.1";
-            src = pkgs.fetchurl {
-              url = "https://www.kernel.org/pub/software/scm/git/git-2.55.1.tar.xz";
-              hash = "sha256-e8NF26I8kIn6cbz055PRPSBP3Jm5arwRizopwYFZ6xY=";
-            };
-          });
+          # The locked Nixpkgs still ships Git 2.55.0. Use the fixed 2.56.1
+          # that git-nixpkgs serves from the binary cache.
+          patchedGit = git-nixpkgs.legacyPackages.${system}.git;
           rustToolchain = pkgs.rust-bin.stable.latest.default.override {
             extensions = [
               "clippy"
