@@ -808,6 +808,9 @@ pub struct ChatScreen {
     btw_sequence: u64,
     /// Tasks whose pinned plan card shows only its header.
     plan_collapsed: HashSet<String>,
+    /// Tasks whose pinned subagents card is expanded to show each agent row.
+    /// Starts collapsed so the card stack stays compact until opened.
+    subagents_expanded: HashSet<String>,
     /// External agents working for the selected task, pinned above the
     /// composer. Empty unless an external agent is working.
     subagents: Vec<ActiveSubagent>,
@@ -1854,6 +1857,7 @@ impl ChatScreen {
             btw: None,
             btw_sequence: 0,
             plan_collapsed: HashSet::new(),
+            subagents_expanded: HashSet::new(),
             subagents: Vec::new(),
             subagent_tick_pending: std::cell::Cell::new(false),
             runtime_running_seen: false,

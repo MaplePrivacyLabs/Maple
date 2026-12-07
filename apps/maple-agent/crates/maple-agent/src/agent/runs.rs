@@ -999,13 +999,17 @@ impl AgentRuntimeHandle {
         Ok(())
     }
 
-    /// Stop a desktop run. The reply so far is kept, and the task gets a
-    /// "Stopped by user" notice.
+    /// Stop a desktop run and any Maple subagents running for its task. The
+    /// reply so far is kept, and the task gets a "Stopped by user" notice.
     pub async fn cancel_desktop_run(&self, run_id: String) -> Result<(), String> {
         let Some(runtime) = self.current_runtime().await? else {
             return Ok(());
         };
-        runtime.stop_run(&run_id)
+        let session_id = runtime.stop_run_session(&run_id);
+        if let Some(session_id) = session_id {
+            runtime.external_agents.stop_native_turns(&session_id).await;
+        }
+        Ok(())
     }
 
     /// Stop the shared task regardless of the interface that admitted it.
@@ -1117,46 +1121,58 @@ impl AgentRuntime {
         Ok(handle)
     }
 
-    /// Stop the task's run, whoever drives it, and wait at most `timeout`
-    /// for it to end.
+    /// Stop the task's run, whoever drives it, along with any Maple subagents
+    /// working for the task, and wait at most `timeout` for them to end.
     pub(super) async fn stop_task_run(&self, session_id: &str, timeout: Duration) {
         let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            let finished = self.runs.finished.notified();
-            tokio::pin!(finished);
-            finished.as_mut().enable();
-            {
-                let mut state = self.runs.state();
-                let Some(run) = state
-                    .runs
-                    .values_mut()
-                    .find(|run| run.session_id == session_id)
-                else {
+        let stop_subagents = self.external_agents.stop_native_turns(session_id);
+        let stop_run = async {
+            loop {
+                let finished = self.runs.finished.notified();
+                tokio::pin!(finished);
+                finished.as_mut().enable();
+                {
+                    let mut state = self.runs.state();
+                    let Some(run) = state
+                        .runs
+                        .values_mut()
+                        .find(|run| run.session_id == session_id)
+                    else {
+                        return;
+                    };
+                    run.accepting = false;
+                    run.stopped.cancel();
+                    if let Some(session) = &run.session {
+                        session.abort();
+                    }
+                }
+                if tokio::time::timeout_at(deadline, finished).await.is_err() {
                     return;
-                };
-                run.accepting = false;
-                run.stopped.cancel();
-                if let Some(session) = &run.session {
-                    session.abort();
                 }
             }
-            if tokio::time::timeout_at(deadline, finished).await.is_err() {
-                return;
-            }
-        }
+        };
+        let _ = tokio::time::timeout_at(deadline, async {
+            tokio::join!(stop_run, stop_subagents);
+        })
+        .await;
     }
 
+    #[cfg(test)]
     pub(super) fn stop_run(&self, run_id: &str) -> Result<(), String> {
+        let _ = self.stop_run_session(run_id);
+        Ok(())
+    }
+
+    fn stop_run_session(&self, run_id: &str) -> Option<String> {
         let mut state = self.runs.state();
-        let Some(run) = state.runs.get_mut(run_id) else {
-            return Ok(());
-        };
+        let run = state.runs.get_mut(run_id)?;
+        let session_id = run.session_id.clone();
         run.accepting = false;
         run.stopped.cancel();
         if let Some(session) = &run.session {
             session.abort();
         }
-        Ok(())
+        Some(session_id)
     }
 
     async fn send_desktop(

@@ -1299,7 +1299,8 @@ async fn keep_row(
 }
 
 /// Tell the model that a turn nobody waited on ended, with the result entry,
-/// notice and hidden message a CLI agent's report leaves.
+/// notice and hidden message a CLI agent's report leaves. A stopped turn
+/// leaves its result for the next user prompt instead of waking an idle task.
 pub(super) async fn report(
     info: &AgentInfo,
     activity: ExternalAgentActivity,
@@ -1309,10 +1310,19 @@ pub(super) async fn report(
     let Some(runtime) = info.host.runtime.upgrade() else {
         return;
     };
+    let cancelled = outcome == TurnOutcome::Cancelled;
     let left = write_parent(info, |parent| {
-        leave_turn_end(info, &parent.extension_context(), activity, row_id, outcome)
+        let context = parent.extension_context();
+        let for_model = leave_turn_end(info, &context, activity, row_id, outcome);
+        if cancelled {
+            info.leave_for_next_prompt(&context, BACKGROUND_RESULT_MESSAGE, for_model);
+            None
+        } else {
+            Some(for_model)
+        }
     })
-    .await;
+    .await
+    .flatten();
     let Some(for_model) = left else {
         return;
     };

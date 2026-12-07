@@ -12,8 +12,8 @@
 //! content, out of the timeline and the logs.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -29,6 +29,7 @@ use pi_ai::{
 };
 use pi_coding_agent::{ApiKeySource, DEFAULT_THINKING_LEVEL, ModelRegistry};
 use serde_json::{Value, json};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 /// The provider name Maple's models carry in Pi.
@@ -142,6 +143,19 @@ impl MapleInferenceTransport for OpenSecretClient {
     }
 }
 
+/// Maximum concurrent Maple chat completion streams per account. Keeps
+/// overlapping subagents from flooding the inference enclave.
+const MAX_CONCURRENT_COMPLETIONS: usize = 2;
+/// Maximum concurrent System One permission checks per account. Classifier
+/// calls finish quickly (~300 ms), so serializing them prevents bursts across
+/// concurrent subagents.
+const MAX_CONCURRENT_CLASSIFIERS: usize = 1;
+/// Shared cooldown after an HTTP 429 when the server omits `Retry-After`.
+const DEFAULT_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(2);
+/// Upper bound on a server-supplied `Retry-After` cooldown so a single header
+/// cannot stall sibling turns indefinitely.
+const MAX_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(10);
+
 /// The registry of Maple's models for one account: Maple's stream function
 /// and System One over that account's transport, the catalog's models, and
 /// System One's model.
@@ -149,16 +163,14 @@ pub(crate) fn maple_model_registry(
     transport: Arc<dyn MapleInferenceTransport>,
     models: impl IntoIterator<Item = Model>,
 ) -> ModelRegistry {
+    let http = Arc::new(MapleTransport::new(transport));
     let registry = ModelRegistry::new(Arc::new(NoKeys));
     registry.register_api(
         MAPLE_API,
-        Arc::new(MapleStreamFn::new(Arc::clone(&transport))),
+        Arc::new(MapleStreamFn::with_http(Arc::clone(&http))),
     );
     registry.register_models(models);
-    registry.register_classifier_api(
-        system_one::API,
-        Arc::new(SystemOne::new(Arc::new(MapleTransport { transport }))),
-    );
+    registry.register_classifier_api(system_one::API, Arc::new(SystemOne::new(http)));
     registry.register_classifier_models(
         std::iter::once(system_one_model()).chain(system_one_decision_models()),
     );
@@ -494,9 +506,14 @@ pub(crate) struct MapleStreamFn {
 }
 
 impl MapleStreamFn {
+    #[cfg(test)]
     pub(crate) fn new(transport: Arc<dyn MapleInferenceTransport>) -> Self {
+        Self::with_http(Arc::new(MapleTransport::new(transport)))
+    }
+
+    fn with_http(http: Arc<MapleTransport>) -> Self {
         Self {
-            completions: OpenAiCompletions::new(Arc::new(MapleTransport { transport })),
+            completions: OpenAiCompletions::new(http),
         }
     }
 }
@@ -608,9 +625,120 @@ fn kimi_replacement(replacements: &mut HashMap<String, String>, id: &str) -> Str
         .clone()
 }
 
+/// Account-scoped concurrency gates and shared 429 cooldown for Maple
+/// inference and System One classifier traffic.
+struct MaplePacer {
+    completions: Arc<Semaphore>,
+    classifiers: Arc<Semaphore>,
+    cooldown_until: StdMutex<Option<Instant>>,
+    default_cooldown: Duration,
+}
+
+impl MaplePacer {
+    fn new() -> Self {
+        Self::with_limits(
+            MAX_CONCURRENT_COMPLETIONS,
+            MAX_CONCURRENT_CLASSIFIERS,
+            DEFAULT_RATE_LIMIT_COOLDOWN,
+        )
+    }
+
+    fn with_limits(completions: usize, classifiers: usize, default_cooldown: Duration) -> Self {
+        Self {
+            completions: Arc::new(Semaphore::new(completions)),
+            classifiers: Arc::new(Semaphore::new(classifiers)),
+            cooldown_until: StdMutex::new(None),
+            default_cooldown,
+        }
+    }
+
+    async fn acquire(
+        &self,
+        path: &'static str,
+        cancel: &CancellationToken,
+    ) -> Result<OwnedSemaphorePermit, String> {
+        let semaphore = match path {
+            SYSTEM_ONE_PATH => &self.classifiers,
+            _ => &self.completions,
+        };
+        let permit = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(CANCELLED_MESSAGE.to_string()),
+            permit = Arc::clone(semaphore).acquire_owned() => {
+                permit.map_err(|_| NETWORK_ERROR_MESSAGE.to_string())?
+            }
+        };
+        loop {
+            let wait = {
+                let guard = self
+                    .cooldown_until
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.and_then(|until| until.checked_duration_since(Instant::now()))
+            };
+            let Some(wait) = wait.filter(|wait| !wait.is_zero()) else {
+                return Ok(permit);
+            };
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(CANCELLED_MESSAGE.to_string()),
+                _ = tokio::time::sleep(wait) => {}
+            }
+        }
+    }
+
+    fn note_rate_limit(&self, headers: &http::HeaderMap) {
+        let delay = parse_rate_limit_delay(headers)
+            .unwrap_or(self.default_cooldown)
+            .min(MAX_RATE_LIMIT_COOLDOWN);
+        if delay.is_zero() {
+            return;
+        }
+        let target = Instant::now() + delay;
+        let mut guard = self
+            .cooldown_until
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(match *guard {
+            Some(existing) if existing > target => existing,
+            _ => target,
+        });
+    }
+}
+
+fn parse_rate_limit_delay(headers: &http::HeaderMap) -> Option<Duration> {
+    if let Some(ms) = headers
+        .get("retry-after-ms")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+    {
+        return Some(Duration::from_millis(ms));
+    }
+    let header = headers
+        .get(http::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if let Ok(seconds) = header.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let date = httpdate::parse_http_date(header).ok()?;
+    Some(date.duration_since(SystemTime::now()).unwrap_or_default())
+}
+
 /// Sends Pi's requests as OpenSecret inference requests.
 struct MapleTransport {
     transport: Arc<dyn MapleInferenceTransport>,
+    pacer: Arc<MaplePacer>,
+}
+
+impl MapleTransport {
+    fn new(transport: Arc<dyn MapleInferenceTransport>) -> Self {
+        Self {
+            transport,
+            pacer: Arc::new(MaplePacer::new()),
+        }
+    }
 }
 
 #[async_trait]
@@ -626,6 +754,7 @@ impl HttpTransport for MapleTransport {
             SYSTEM_ONE_PATH => (SYSTEM_ONE_PATH, "application/json"),
             _ => return Err(PREPARE_ERROR_MESSAGE.to_string()),
         };
+        let permit = self.pacer.acquire(path, &cancel).await?;
         let inference = inference_request(path, accept, request.body);
         // The send runs in its own task. The transport owns credential
         // reconciliation and must get to finish it even when the run is
@@ -633,6 +762,7 @@ impl HttpTransport for MapleTransport {
         // on a stop or a timeout the task cancels the transport and still
         // waits for it to settle, also after this future is dropped.
         let transport = Arc::clone(&self.transport);
+        let pacer = Arc::clone(&self.pacer);
         let send = tokio::spawn(async move {
             let transport_cancel = cancel.child_token();
             let response = transport.send_inference_request(inference, transport_cancel.clone());
@@ -652,7 +782,12 @@ impl HttpTransport for MapleTransport {
                     Err(REQUEST_TIMEOUT_MESSAGE.to_string())
                 }
                 response = &mut response => match response {
-                    Ok(response) => into_http_response(response, cancel).await,
+                    Ok(response) => {
+                        if response.status() == http::StatusCode::TOO_MANY_REQUESTS {
+                            pacer.note_rate_limit(response.headers());
+                        }
+                        into_http_response_with_permit(response, cancel, Some(permit)).await
+                    }
                     Err(error) => Err(opensecret_error_message(error)),
                 },
             }
@@ -682,9 +817,18 @@ pub(super) fn inference_request(
 
 /// A successful response streams on; a failed one becomes its fixed Maple
 /// message, which Pi reports after the status.
+#[cfg(test)]
 pub(super) async fn into_http_response(
     response: InferenceResponse,
     cancel: CancellationToken,
+) -> Result<HttpResponse, String> {
+    into_http_response_with_permit(response, cancel, None).await
+}
+
+async fn into_http_response_with_permit(
+    response: InferenceResponse,
+    cancel: CancellationToken,
+    permit: Option<OwnedSemaphorePermit>,
 ) -> Result<HttpResponse, String> {
     let status = response.status();
     let headers = response_headers(response.headers());
@@ -692,7 +836,7 @@ pub(super) async fn into_http_response(
         return Ok(HttpResponse {
             status: status.as_u16(),
             headers,
-            body: guarded_body(response.into_body(), cancel),
+            body: guarded_body(response.into_body(), cancel, permit),
         });
     }
     if has_exact_session_not_found_contract(status, response.headers()) {
@@ -724,13 +868,15 @@ fn response_headers(headers: &http::HeaderMap) -> Vec<(String, String)> {
 }
 
 /// The decrypted body with an idle timeout per chunk and fixed error texts.
+/// Keeps `permit` alive until the stream finishes, errors, or is dropped.
 fn guarded_body(
     body: OpenSecretResponseBody,
     cancel: CancellationToken,
+    permit: Option<OwnedSemaphorePermit>,
 ) -> BoxStream<'static, Result<Bytes, String>> {
     futures_util::stream::unfold(
-        (body, cancel, false),
-        |(mut body, cancel, finished)| async move {
+        (body, cancel, permit, false),
+        |(mut body, cancel, permit, finished)| async move {
             if finished {
                 return None;
             }
@@ -745,7 +891,7 @@ fn guarded_body(
                 },
             };
             let finished = item.is_err();
-            Some((item, (body, cancel, finished)))
+            Some((item, (body, cancel, permit, finished)))
         },
     )
     .boxed()

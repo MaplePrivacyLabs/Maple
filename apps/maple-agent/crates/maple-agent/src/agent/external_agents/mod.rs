@@ -944,6 +944,22 @@ impl ExternalAgentRegistry {
         Ok(agent.activity())
     }
 
+    /// Stop every running Maple subagent turn in `session_id`, keeping their
+    /// sessions open for later follow-ups. CLI external agents are left alone.
+    pub(crate) async fn stop_native_turns(&self, session_id: &str) {
+        let native: Vec<_> = self
+            .sessions
+            .lock()
+            .await
+            .get(session_id)
+            .map(|session| session.native.values().cloned().collect())
+            .unwrap_or_default();
+        if native.is_empty() {
+            return;
+        }
+        futures_util::future::join_all(native.iter().map(|agent| agent.stop(None))).await;
+    }
+
     /// The agents of a task that are still working, for a caller that
     /// opens the task after the run that started them ended.
     pub(crate) async fn snapshot(&self, session_id: &str) -> Vec<AgentSubagent> {

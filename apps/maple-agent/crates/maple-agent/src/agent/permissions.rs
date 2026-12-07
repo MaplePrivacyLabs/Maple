@@ -34,7 +34,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::external_agents::SubagentApprovalTarget;
 use super::mcp::TaskMcp;
-use super::provider::{MAPLE_PROVIDER, SYSTEM_ONE_MODEL_ID};
+use super::provider::{MAPLE_PROVIDER, RATE_LIMIT_MESSAGE, SYSTEM_ONE_MODEL_ID};
 use super::questions::QuestionBroker;
 use super::{
     ActivityRefusal, ActivityRefusalKind, AgentPermissionMode, AgentPermissionPrompt,
@@ -46,6 +46,10 @@ pub(super) const CLASSIFIER_MODEL: &str = "decision-small";
 /// The classifier that answers when [`CLASSIFIER_MODEL`] fails.
 pub(super) const FALLBACK_CLASSIFIER_MODEL: &str = SYSTEM_ONE_MODEL_ID;
 const CLASSIFIER_TIMEOUT_MS: u64 = 4_000;
+/// Timeout for a rate-limited retry of [`CLASSIFIER_MODEL`], leaving room for
+/// the shared transport cooldown to elapse before the retry sends.
+const CLASSIFIER_RATE_LIMIT_TIMEOUT_MS: u64 = 15_000;
+const CLASSIFIER_RATE_LIMIT_RETRIES: usize = 2;
 const FALLBACK_CLASSIFIER_TIMEOUT_MS: u64 = 10_000;
 /// How long the classifier has to name the reason for a card Maple shows
 /// whatever it says, as for what an agent's own auto review passed on.
@@ -446,23 +450,52 @@ pub(super) async fn classify(
             log::warn!("Permission classifier {id} is not registered");
             continue;
         };
-        let options = ClassifierOptions {
-            timeout_ms: Some(timeout_ms),
-            max_retries: Some(0),
-            cancel: cancel.clone(),
-            ..ClassifierOptions::default()
-        };
-        let result = models.classify(&model, context.clone(), options).await;
-        match result.stop_reason {
-            ClassifierStopReason::Aborted if cancel.is_cancelled() => return None,
-            ClassifierStopReason::Stop => {
-                if let Some(verdict) = decide(mode, &result) {
-                    return Some(verdict);
+        let mut rate_limit_retries = 0;
+        loop {
+            let attempt_timeout = if rate_limit_retries > 0 {
+                CLASSIFIER_RATE_LIMIT_TIMEOUT_MS
+            } else {
+                timeout_ms
+            };
+            let options = ClassifierOptions {
+                timeout_ms: Some(attempt_timeout),
+                max_retries: Some(0),
+                cancel: cancel.clone(),
+                ..ClassifierOptions::default()
+            };
+            let result = models.classify(&model, context.clone(), options).await;
+            match result.stop_reason {
+                ClassifierStopReason::Aborted if cancel.is_cancelled() => return None,
+                ClassifierStopReason::Stop => {
+                    if let Some(verdict) = decide(mode, &result) {
+                        return Some(verdict);
+                    }
+                    log::warn!("Permission classifier {id} returned unusable answers");
+                    break;
                 }
-                log::warn!("Permission classifier {id} returned unusable answers");
+                _ => {
+                    let rate_limited = result
+                        .error_message
+                        .as_deref()
+                        .is_some_and(|message| message.contains(RATE_LIMIT_MESSAGE));
+                    if rate_limited {
+                        if !reason_only && rate_limit_retries < CLASSIFIER_RATE_LIMIT_RETRIES {
+                            rate_limit_retries += 1;
+                            log::warn!(
+                                "Permission classifier {id} hit rate limit; retrying ({rate_limit_retries}/{CLASSIFIER_RATE_LIMIT_RETRIES})"
+                            );
+                            continue;
+                        }
+                        // Both classifiers share the account's rate limit, so
+                        // piling onto the fallback during a 429 only worsens it.
+                        log::warn!("Permission classifier {id} remained rate limited");
+                        return None;
+                    }
+                    // Its error text can repeat a response body, so it is not logged.
+                    log::warn!("Permission classifier {id} failed");
+                    break;
+                }
             }
-            // Its error text can repeat a response body, so it is not logged.
-            _ => log::warn!("Permission classifier {id} failed"),
         }
     }
     None

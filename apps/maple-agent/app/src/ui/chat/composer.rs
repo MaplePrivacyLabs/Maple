@@ -905,6 +905,22 @@ impl ChatScreen {
         cx.notify();
     }
 
+    pub(super) fn toggle_subagents_expanded(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.selected_session.clone() else {
+            return;
+        };
+        if !self.subagents_expanded.remove(&session) {
+            self.subagents_expanded.insert(session);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn subagents_card_expanded(&self) -> bool {
+        self.selected_session
+            .as_ref()
+            .is_some_and(|session| self.subagents_expanded.contains(session))
+    }
+
     /// Pinned checklist of the latest todo list, or `None` without one.
     /// Ask a `/btw` side question against the selected task. While the card
     /// is open, the question continues its thread; the earlier turns go with
@@ -1108,18 +1124,38 @@ impl ChatScreen {
     }
 
     /// The subagents working for this task, pinned above the composer.
-    /// `None` when none are working, which is the common case.
+    /// `None` when none are working, which is the common case. Starts
+    /// collapsed to its header so the card stack stays compact until opened.
     pub(super) fn render_subagents_card(&self, cx: &mut Context<Self>) -> Option<Div> {
         if self.subagents.is_empty() {
             return None;
         }
+        let expanded = self.subagents_card_expanded();
         let now = std::time::Instant::now();
         let header = div()
+            .id("subagents-card-header")
+            .debug_selector(|| "subagents-card-header".to_string())
+            .role(gpui::Role::DisclosureTriangle)
+            .aria_expanded(expanded)
             .flex()
             .items_center()
             .gap_2()
             .px_3()
             .py_2()
+            .cursor_pointer()
+            .hover_bg(gpui::rgb(theme::bg_elevated()))
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.toggle_subagents_expanded(cx);
+            }))
+            .child(icon(
+                if expanded {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                },
+                px(14.),
+                theme::text_secondary(),
+            ))
             .child(icon("users", px(14.), theme::text_secondary()))
             .child(
                 div()
@@ -1137,31 +1173,32 @@ impl ChatScreen {
                         [("count", self.subagents.len().into())],
                     )),
             );
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .mb_2()
-                .rounded(theme::RADIUS_SM)
-                .bg(gpui::rgb(theme::bg_tool_card()))
-                .border_1()
-                .border_color(gpui::rgb(theme::border_subtle()))
-                .overflow_hidden()
-                .child(header)
-                .child(div().flex().flex_col().gap_1().px_3().pb_2().children(
-                    self.subagents.iter().map(|subagent| {
-                        let on_stop = subagent.external.as_ref().map(|external| {
-                            let agent_id = external.agent_id.clone();
-                            let listener =
-                                cx.listener(move |this: &mut ChatScreen, _event, _window, cx| {
-                                    this.stop_external_agent(&agent_id, cx);
-                                });
-                            Box::new(listener) as super::transcript::StopHandler
-                        });
-                        render_subagent_row(subagent, now, on_stop)
-                    }),
-                )),
-        )
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .mb_2()
+            .rounded(theme::RADIUS_SM)
+            .bg(gpui::rgb(theme::bg_tool_card()))
+            .border_1()
+            .border_color(gpui::rgb(theme::border_subtle()))
+            .overflow_hidden()
+            .child(header);
+        if expanded {
+            card = card.child(div().flex().flex_col().gap_1().px_3().pb_2().children(
+                self.subagents.iter().map(|subagent| {
+                    let on_stop = subagent.external.as_ref().map(|external| {
+                        let agent_id = external.agent_id.clone();
+                        let listener =
+                            cx.listener(move |this: &mut ChatScreen, _event, _window, cx| {
+                                this.stop_external_agent(&agent_id, cx);
+                            });
+                        Box::new(listener) as super::transcript::StopHandler
+                    });
+                    render_subagent_row(subagent, now, on_stop)
+                }),
+            ));
+        }
+        Some(card)
     }
 
     pub(super) fn render_plan_card(&self, cx: &mut Context<Self>) -> Option<Div> {

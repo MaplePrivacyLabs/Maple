@@ -93,7 +93,9 @@ the next turn in the same session, so the subagent keeps its conversation;
 the call's `model` and `effort` apply from that turn on. A send while a turn
 runs is refused, as for a CLI agent. Stop and `agent_cancel` end the turn,
 withdrawing any approval card it waits on, and keep the session for the next
-send. Stopping the parent run stops a subagent it waits on.
+send. Stopping the parent run also stops any Maple subagents running for that
+task (including background ones), and stopping a background Maple subagent
+leaves its cancellation for the next prompt instead of waking an idle task.
 
 The tool row shows text, shell commands, changed files, and todos while the
 subagent works. Unloading the parent or quitting Maple stops the subagent.
