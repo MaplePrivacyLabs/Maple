@@ -1087,20 +1087,17 @@ async fn a_working_subagent_refuses_a_send_and_continues_after_agent_cancel() {
         .unwrap_err();
     assert_eq!(busy, machine::busy_message("maple-1"));
 
-    // agent_cancel ends the turn; the model hears of it as of any
-    // background turn's end.
-    harness.faux.push_text("Noted the stop.");
+    // agent_cancel ends the turn without waking an idle parent; once its
+    // cancellation report finishes, maintenance sees the task idle again.
     let cancelled = registry
         .cancel_tool(&direct_call(&harness, &task, "row-4").await, maple_1())
         .await;
     assert!(result_text(&cancelled).starts_with("Status: cancelled"));
     assert!(harness.faux.requests()[1].options.cancel.is_cancelled());
     assert!(registry.snapshot(&task).await.is_empty());
-    eventually(|| harness.faux.requests().len() == 3).await;
-    eventually(|| !runtime.runs.is_running(&task)).await;
-    let notice = last_user_text(&harness.faux.requests()[2]);
-    assert!(notice.contains("\"status\":\"cancelled\""), "{notice}");
-    assert!(registry.while_session_idle(&task, || Ok(())).is_ok());
+    eventually(|| registry.while_session_idle(&task, || Ok(())).is_ok()).await;
+    assert_eq!(harness.faux.requests().len(), 2);
+    assert!(!runtime.runs.is_running(&task));
 
     // The next send is a new turn in the same conversation, and status
     // reads what it did.
@@ -1118,8 +1115,8 @@ async fn a_working_subagent_refuses_a_send_and_continues_after_agent_cancel() {
         .await;
     assert!(result_text(&done).starts_with("Status: completed"));
     let requests = harness.faux.requests();
-    assert!(user_texts(&requests[3]).contains(&"Find the bug".to_string()));
-    assert_eq!(last_user_text(&requests[3]), "Carry on");
+    assert!(user_texts(&requests[2]).contains(&"Find the bug".to_string()));
+    assert_eq!(last_user_text(&requests[2]), "Carry on");
     let status = registry
         .status(&direct_call(&harness, &task, "row-6").await, maple_1())
         .await;
@@ -1150,7 +1147,6 @@ async fn agent_cancel_withdraws_a_background_subagents_card() {
             json!({"command": "touch denied.txt"}),
         )])
     });
-    harness.faux.push_text("Noted the stop.");
     let started = runtime
         .external_agents
         .start(
@@ -1180,8 +1176,15 @@ async fn agent_cancel_withdraws_a_background_subagents_card() {
             .await
     );
     assert!(!harness.project.path().join("denied.txt").exists());
-    eventually(|| harness.faux.requests().len() == 3).await;
-    eventually(|| !runtime.runs.is_running(&task)).await;
+    eventually(|| {
+        runtime
+            .external_agents
+            .while_session_idle(&task, || Ok(()))
+            .is_ok()
+    })
+    .await;
+    assert_eq!(harness.faux.requests().len(), 2);
+    assert!(!runtime.runs.is_running(&task));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1602,13 +1605,12 @@ async fn a_send_naming_a_model_while_a_turn_runs_is_refused_before_the_catalog()
     assert_eq!(refused, machine::busy_message("maple-1"));
 
     // Once the turn is over and the catalog answers, nothing runs late.
-    harness.faux.push_text("Noted the stop.");
     registry.cancel(&task, "maple-1").await.unwrap();
-    eventually(|| harness.faux.requests().len() == 3).await;
-    eventually(|| !runtime.runs.is_running(&task)).await;
+    eventually(|| registry.while_session_idle(&task, || Ok(())).is_ok()).await;
     gate.add_permits(10);
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(harness.faux.requests().len(), 3);
+    assert_eq!(harness.faux.requests().len(), 2);
+    assert!(!runtime.runs.is_running(&task));
 }
 
 #[tokio::test]
@@ -2267,4 +2269,82 @@ async fn unselectable_maple_model_is_refused_with_selectable_alternatives() {
         "{result}"
     );
     assert!(activity_rows(&harness).is_empty());
+}
+
+#[tokio::test]
+async fn stopping_the_parent_stops_background_maple_subagents_without_waking_it() {
+    let harness = Harness::new().await;
+    let task = maple_task(&harness).await;
+    harness.faux.push_message(vec![
+        faux_tool_call(
+            AGENT_START_TOOL,
+            json!({"provider": "maple", "prompt": "Background one", "background": true}),
+        ),
+        faux_tool_call(
+            AGENT_START_TOOL,
+            json!({"provider": "maple", "prompt": "Background two", "background": true}),
+        ),
+        start("Foreground three"),
+    ]);
+    harness.faux.push_hang();
+    harness.faux.push_hang();
+    harness.faux.push_hang();
+    let mut run = harness.send(&task, "Start three").await;
+    eventually(|| harness.faux.requests().len() == 4).await;
+
+    harness
+        .handle
+        .cancel_desktop_run(run.run_id.clone())
+        .await
+        .unwrap();
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Cancelled);
+    eventually(|| {
+        harness.faux.requests()[1..4]
+            .iter()
+            .all(|r| r.options.cancel.is_cancelled())
+    })
+    .await;
+    // Give any background report task a moment to run and confirm no wake-up turn starts.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(harness.faux.requests().len(), 4);
+    assert!(harness.handle.session_subagents(&task).await.is_empty());
+}
+
+#[tokio::test]
+async fn stopping_a_background_maple_subagent_does_not_wake_an_idle_parent() {
+    let harness = Harness::new().await;
+    let task = maple_task(&harness).await;
+    harness.faux.push_message(vec![faux_tool_call(
+        AGENT_START_TOOL,
+        json!({"provider": "maple", "prompt": "Work in background", "background": true}),
+    )]);
+    harness.faux.push_hang();
+    harness.faux.push_text("Started in background.");
+    let mut run = harness.send(&task, "Delegate").await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    eventually(|| harness.faux.requests().len() == 3).await;
+
+    let agent_id = harness
+        .handle
+        .session_subagents(&task)
+        .await
+        .into_iter()
+        .find_map(|row| row.external.map(|ext| ext.agent_id))
+        .expect("background subagent running");
+    harness
+        .handle
+        .cancel_external_agent(&task, &agent_id)
+        .await
+        .unwrap();
+    // Wait for the cancellation report to settle; the idle parent must not start a run.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(harness.faux.requests().len(), 3);
+    assert!(harness.handle.session_subagents(&task).await.is_empty());
+
+    // The cancellation notice is delivered on the user's next prompt.
+    harness.faux.push_text("Noted.");
+    let mut follow_up = harness.send(&task, "What happened?").await;
+    assert_eq!(finished(&mut follow_up).await, AgentRunTerminal::Completed);
+    let context = serde_json::to_string(&harness.faux.requests()[3].context.messages).unwrap();
+    assert!(context.contains("Status: cancelled"), "{context}");
 }

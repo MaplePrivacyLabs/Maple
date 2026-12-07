@@ -1711,6 +1711,42 @@ mod state_tests {
         });
     }
 
+    #[gpui::test]
+    fn subagents_card_starts_collapsed_and_toggles_per_session(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        use maple_agent::agent::AgentSubagent;
+
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            this.set_subagents(
+                vec![AgentSubagent {
+                    id: "maple-1".to_string(),
+                    task: "Research protocols".to_string(),
+                    background: true,
+                    elapsed_ms: 1_000,
+                    activity: Some("Searching".to_string()),
+                    external: None,
+                }],
+                cx,
+            );
+            assert!(this.render_subagents_card(cx).is_some());
+            assert!(!this.subagents_card_expanded());
+
+            this.toggle_subagents_expanded(cx);
+            assert!(this.subagents_card_expanded());
+
+            // Another task starts collapsed independently.
+            this.selected_session = Some("s2".to_string());
+            assert!(!this.subagents_card_expanded());
+
+            // Switching back keeps the first task expanded until collapsed again.
+            this.selected_session = Some("s1".to_string());
+            assert!(this.subagents_card_expanded());
+            this.toggle_subagents_expanded(cx);
+            assert!(!this.subagents_card_expanded());
+        });
+    }
+
     /// A snapshot describes the moment it was asked for. A row that an
     /// event added while the snapshot was in flight must survive it;
     /// nothing re-creates a wiped row until the task is reopened.
