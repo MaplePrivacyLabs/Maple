@@ -334,7 +334,7 @@ When the agent asked a question, this answers it: the prompt answers a single qu
             Action::ListProviders,
             Tool::new(
                 LIST_AGENT_PROVIDERS_TOOL,
-                "List the coding agents this task may delegate to, with version and sign-in state for CLI providers.",
+                "List the coding agents this task may delegate to, including available Maple models and CLI provider status.",
                 json!({
                     "type": "object",
                     "properties": {}
