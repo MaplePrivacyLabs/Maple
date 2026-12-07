@@ -1056,6 +1056,7 @@ pub fn pulse(phase: f32, shift: f32, low: f32, high: f32) -> f32 {
 // separate targets under the same element id.
 struct HoverPlate(Tween);
 struct Reveal(Tween);
+struct QuietRest(Tween);
 
 /// The color `amount` of the way from `from` to `to`. Premultiplied RGB
 /// avoids a dark flash when fading from transparent.
@@ -1135,6 +1136,7 @@ fn hover_background(
         hover,
         highlighted: None,
         revealed: None,
+        quiet: None,
         instant: false,
         #[cfg(test)]
         observed: None,
@@ -1149,6 +1151,8 @@ pub struct HoverBackground {
     hover: gpui::Hsla,
     highlighted: Option<bool>,
     revealed: Option<bool>,
+    /// Opacity at rest; the pointer eases it to full on the hover tween.
+    quiet: Option<f32>,
     instant: bool,
     #[cfg(test)]
     observed: Option<std::rc::Rc<RefCell<gpui::Fill>>>,
@@ -1175,6 +1179,16 @@ impl HoverBackground {
     /// Native focus styles can still reveal a keyboard target immediately.
     pub fn revealed(mut self, visible: bool) -> Self {
         self.revealed = Some(visible);
+        self
+    }
+
+    /// Rest at `opacity` and ease to full under the pointer with the
+    /// background, for a control that should recede until it is wanted.
+    /// A new level eases down on `HOVER` and comes back up at once. Pair it
+    /// with `.focus_visible(|style| style.opacity(1.))` so the keyboard
+    /// finds it at full strength too.
+    pub fn quiet(mut self, opacity: Option<f32>) -> Self {
+        self.quiet = opacity;
         self
     }
 
@@ -1289,6 +1303,26 @@ impl Element for HoverBackground {
             },
         );
         self.element.style().background = Some(mix(self.rest, self.hover, amount).into());
+        let quiet_animating = if let Some(target) = self.quiet {
+            let (rest, moving) = window.with_element_state(
+                id.expect("quiet controls have an id"),
+                |state: Option<QuietRest>, _| {
+                    // A control mounts at its level. It recedes on `HOVER`,
+                    // and comes back to full at once: a state worth seeing
+                    // must not trail in.
+                    let mut state = state.unwrap_or_else(|| QuietRest(Tween::new(target)));
+                    if target > state.0.target() {
+                        state.0 = Tween::new(target);
+                    }
+                    let frame = state.0.step(target, HOVER, now, reduced);
+                    (frame, state)
+                },
+            );
+            self.element.style().opacity = Some(rest + (1. - rest) * amount);
+            moving
+        } else {
+            false
+        };
         let reveal_animating = if let Some(visible) = self.revealed {
             let target = if visible { 1. } else { 0. };
             let (opacity, animating) = window.with_element_state(
@@ -1305,7 +1339,7 @@ impl Element for HoverBackground {
         } else {
             false
         };
-        if animating || reveal_animating {
+        if animating || reveal_animating || quiet_animating {
             window.request_animation_frame();
         }
         if self.highlighted.is_none()
@@ -1723,6 +1757,93 @@ mod hover_tests {
         cx.run_until_parked();
         assert_eq!(observed.get(), 1., "keyboard focus reveals immediately");
         assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
+        set_test_now(None);
+    }
+
+    /// A quiet control rests dim, eases to full under the pointer and back
+    /// on the hover tween, and the keyboard finds it at full strength.
+    #[gpui::test]
+    fn quiet_rests_dim_and_comes_up_under_the_pointer_and_focus(cx: &mut gpui::TestAppContext) {
+        use gpui::{Modifiers, div, prelude::*, px};
+        use std::{cell::Cell, rc::Rc};
+        struct Host {
+            level: f32,
+            now: Instant,
+            focus: gpui::FocusHandle,
+            observed: Rc<Cell<f32>>,
+        }
+        impl gpui::Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                let mut button = super::super::widgets::secondary_button("quiet-test")
+                    .debug_selector(|| "quiet-test".into())
+                    .track_focus(&self.focus)
+                    .focus_visible(|style| style.opacity(1.))
+                    .quiet(Some(self.level))
+                    .child("Steps");
+                button.observed_opacity = Some(self.observed.clone());
+                set_test_now(Some(self.now));
+                div().size_full().p(px(20.)).child(button)
+            }
+        }
+        let observed = Rc::new(Cell::new(0.));
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let (host, cx) = cx.add_window_view(|_, cx| Host {
+            level: 0.5,
+            now: Instant::now(),
+            focus: cx.focus_handle(),
+            observed: observed.clone(),
+        });
+        cx.run_until_parked();
+        assert_eq!(observed.get(), 0.5, "rests dim, with no fade on mount");
+        let frame_after = |duration, cx: &mut gpui::VisualTestContext| {
+            host.update(cx, |host, cx| {
+                host.now += duration;
+                cx.notify();
+            });
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+            });
+            cx.run_until_parked();
+        };
+        let bounds = cx.debug_bounds("quiet-test").unwrap();
+        cx.simulate_mouse_move(bounds.center(), None, Modifiers::default());
+        assert!(observed.get() < 1., "the pointer eases it up, not a snap");
+        frame_after(HOVER.settle / 4, cx);
+        assert!(observed.get() > 0.5 && observed.get() < 1.);
+        frame_after(HOVER.settle, cx);
+        assert_eq!(observed.get(), 1.);
+        cx.simulate_mouse_move(
+            bounds.bottom_right() + gpui::point(px(40.), px(40.)),
+            None,
+            Modifiers::default(),
+        );
+        frame_after(HOVER.settle * 2, cx);
+        assert_eq!(observed.get(), 0.5, "eases back when the pointer leaves");
+
+        // A state worth seeing brings it to full at once; settling again
+        // recedes on the hover token instead of snapping.
+        let set_level = |level, cx: &mut gpui::VisualTestContext| {
+            host.update(cx, |host, cx| {
+                host.level = level;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        set_level(1., cx);
+        assert_eq!(observed.get(), 1., "comes back to full at once");
+        set_level(0.5, cx);
+        assert!(observed.get() > 0.5, "recedes without a snap");
+        frame_after(HOVER.settle / 4, cx);
+        assert!(observed.get() > 0.5 && observed.get() < 1.);
+        frame_after(HOVER.settle * 2, cx);
+        assert_eq!(observed.get(), 0.5);
+        assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
+
+        let focus = host.update(cx, |host, _| host.focus.clone());
+        cx.simulate_keystrokes("tab");
+        cx.update(|window, cx| focus.focus(window, cx));
+        cx.run_until_parked();
+        assert_eq!(observed.get(), 1., "keyboard focus shows it at full");
         set_test_now(None);
     }
 
