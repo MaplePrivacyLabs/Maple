@@ -49,7 +49,7 @@ use axum::http::{header, HeaderMap, HeaderName, StatusCode};
 use axum::{
     body::Body,
     extract::State,
-    response::sse::{Event, Sse},
+    response::sse::{Event, KeepAlive, Sse},
     response::{IntoResponse, Response},
     routing::{get, post},
     Router,
@@ -60,6 +60,7 @@ use futures::StreamExt;
 use reqwest::Method;
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::convert::Infallible;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -80,6 +81,9 @@ const NON_STREAMING_CHAT_COMPLETION_RESPONSE_START_TIMEOUT_SECS: u64 = 300;
 // Providers may buffer a complete tool call before emitting its arguments.
 // This is an idle read limit for every provider/model, not a total generation deadline.
 const STREAM_CHUNK_TIMEOUT_SECS: u64 = 300;
+// Keep the downstream connection active during silent provider reads, including
+// buffered tool calls. Only provider data advances the upstream idle timer.
+const CHAT_SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
 fn chat_completion_response_start_timeout(is_streaming: bool) -> Duration {
     Duration::from_secs(if is_streaming {
@@ -2240,7 +2244,7 @@ async fn proxy_openai(
                 CompletionChunk::StreamChunk(json) => {
                     // Pass through full JSON (includes all metadata from upstream)
                     match encrypt_sse_event(&state, &session_id, &json).await {
-                        Ok(event) => yield Ok::<Event, std::convert::Infallible>(event),
+                        Ok(event) => yield Ok::<Event, Infallible>(event),
                         Err(e) => {
                             error!("Failed to encrypt event data: {:?}", e);
                             break;
@@ -2304,7 +2308,23 @@ async fn proxy_openai(
             }
         }
     };
-    Ok(Sse::new(stream).into_response())
+    Ok(chat_completion_sse_response(
+        stream,
+        CHAT_SSE_KEEPALIVE_INTERVAL,
+    ))
+}
+
+fn chat_completion_sse_response(
+    stream: impl futures::Stream<Item = Result<Event, Infallible>> + Send + 'static,
+    keepalive_interval: Duration,
+) -> Response {
+    Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(keepalive_interval)
+                .text("keep-alive"),
+        )
+        .into_response()
 }
 
 fn retain_active_route_after_shadow_observation(
@@ -6235,6 +6255,32 @@ mod tests {
         // The gateway encrypts the response carrier; the logical event the
         // client decrypts is the JSON payload itself.
         assert_eq!(data, plaintext);
+    }
+
+    #[tokio::test]
+    async fn chat_sse_sends_a_keepalive_while_waiting_for_provider_data() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let stream = async_stream::stream! {
+            while let Some(event) = rx.recv().await {
+                yield Ok(event);
+            }
+        };
+        let response = chat_completion_sse_response(stream, Duration::from_millis(10));
+        let mut body = response.into_body().into_data_stream();
+        tx.send(Event::default().data("first")).await.unwrap();
+        assert_eq!(body.next().await.unwrap().unwrap(), "data: first\n\n");
+
+        let heartbeat = timeout(Duration::from_secs(2), body.next())
+            .await
+            .expect("keepalive before the provider yields again")
+            .unwrap()
+            .unwrap();
+        assert_eq!(heartbeat, ": keep-alive\n\n");
+
+        tx.send(Event::default().data("[DONE]")).await.unwrap();
+        drop(tx);
+        assert_eq!(body.next().await.unwrap().unwrap(), "data: [DONE]\n\n");
+        assert!(body.next().await.is_none());
     }
 
     #[tokio::test]
