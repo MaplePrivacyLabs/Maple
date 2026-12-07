@@ -1044,7 +1044,11 @@ fi
 
 # Start the opensecret
 log "Starting opensecret..."
-RUST_LOG_STYLE=never RUST_LOG="${RUST_LOG:-info,opensecret=debug}" APP_MODE="$APP_MODE" OPENAI_API_BASE="$OPENAI_API_BASE" TINFOIL_API_KEY="$tinfoil_proxy_api_key" MAPLE_INFERENCE_API_KEY="${MAPLE_INFERENCE_API_KEY:-}" /app/opensecret &
+default_rust_log=info,opensecret=debug
+case "$APP_MODE" in
+    dev|prod) default_rust_log+=,maple_stream_progress=debug ;;
+esac
+RUST_LOG_STYLE=never RUST_LOG="${RUST_LOG:-$default_rust_log}" APP_MODE="$APP_MODE" OPENAI_API_BASE="$OPENAI_API_BASE" TINFOIL_API_KEY="$tinfoil_proxy_api_key" MAPLE_INFERENCE_API_KEY="${MAPLE_INFERENCE_API_KEY:-}" /app/opensecret &
 
 # Wait for the opensecret to start
 log "Waiting for opensecret to start"

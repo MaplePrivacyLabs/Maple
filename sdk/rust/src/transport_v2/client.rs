@@ -46,6 +46,18 @@ const REQUEST_CONTENT_TYPE: &str = "application/octet-stream";
 pub(crate) type ResponseEventStream =
     Pin<Box<dyn Stream<Item = Result<ResponseEvent>> + Send + 'static>>;
 
+pub(crate) struct SealedResponse {
+    pub(crate) events: ResponseEventStream,
+    pub(crate) edge_ray_id: Option<String>,
+}
+
+fn cloudflare_ray_id(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let value = headers.get("cf-ray")?.to_str().ok()?;
+    let id = value.split_once('-').map_or(value, |(id, _)| id);
+    (id.len() == 16 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| id.to_ascii_lowercase())
+}
+
 #[cfg(test)]
 type AttestationVerifierForTest = dyn Fn(&str, &[u8]) -> Result<AttestationDocument> + Send + Sync;
 #[cfg(test)]
@@ -403,7 +415,7 @@ impl TransportV2Client {
         request: LogicalRequest,
     ) -> Result<ResponseEventStream> {
         let sealed = self.seal(session, request)?;
-        self.send_sealed(sealed).await
+        Ok(self.send_sealed(sealed).await?.events)
     }
 
     #[cfg(test)]
@@ -414,7 +426,7 @@ impl TransportV2Client {
         request: LogicalRequest,
     ) -> Result<ResponseEventStream> {
         let sealed = self.seal_with_id(session, prepared, request)?;
-        self.send_sealed(sealed).await
+        Ok(self.send_sealed(sealed).await?.events)
     }
 
     /// Allocate a one-time request ID and synchronously seal one logical
@@ -479,7 +491,7 @@ impl TransportV2Client {
 
     /// Transmit one already-sealed request exactly once. Callers must not
     /// retain or reconstruct `sealed` after this function begins.
-    pub(crate) async fn send_sealed(&self, sealed: SealedRequest) -> Result<ResponseEventStream> {
+    pub(crate) async fn send_sealed(&self, sealed: SealedRequest) -> Result<SealedResponse> {
         let response = self
             .client
             .post(format!("{}/v2/request", self.base_url))
@@ -499,6 +511,7 @@ impl TransportV2Client {
             return Err(TransportV2Error::UntrustedOuterResponse);
         }
 
+        let edge_ray_id = cloudflare_ray_id(response.headers());
         let mut source = response.bytes_stream();
         let mut decoder = ResponseDecoder::new(sealed.response_opener);
         let stream = async_stream::try_stream! {
@@ -510,7 +523,10 @@ impl TransportV2Client {
             }
             yield decoder.finish()?;
         };
-        Ok(Box::pin(stream))
+        Ok(SealedResponse {
+            events: Box::pin(stream),
+            edge_ray_id,
+        })
     }
 }
 
@@ -733,6 +749,19 @@ mod tests {
         Mock, MockServer, Request, Respond, ResponseTemplate,
     };
     use x25519_dalek::StaticSecret;
+
+    #[test]
+    fn edge_ray_id_keeps_only_the_bounded_hex_identifier() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert!(cloudflare_ray_id(&headers).is_none());
+        headers.insert("cf-ray", "ABCDEF0123456789-ORD".parse().unwrap());
+        assert_eq!(
+            cloudflare_ray_id(&headers).as_deref(),
+            Some("abcdef0123456789")
+        );
+        headers.insert("cf-ray", "untrusted-header-value".parse().unwrap());
+        assert!(cloudflare_ray_id(&headers).is_none());
+    }
 
     #[derive(Clone)]
     pub(crate) struct TestV2ServerState {

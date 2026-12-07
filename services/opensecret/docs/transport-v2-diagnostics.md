@@ -111,9 +111,9 @@ enclave's `RUST_LOG` includes the target at `info` (for example
 `opensecret.transport_v2.diagnostics=info`); the default `opensecret=debug`
 also matches it.
 
-## Correlation is explicitly unavailable
+## Request correlation
 
-There is no opaque correlation key spanning edge and enclave diagnostics. The
+There is no opaque correlation key in the general gateway diagnostic events. The
 only identifiers on this path — `X-Session-Id`, `X-OpenSecret-Routing-Key`, and
 the client-chosen request ID — are client-controlled or transport material, and
 the issue forbids trusting a client-supplied header or exposing raw transport
@@ -122,6 +122,70 @@ gateway event therefore cannot be joined by key; use the time window, stage and
 route class to compare aggregates, not to attribute an individual edge 502 to
 an inner route. Treat the absence of a gateway event as unknown rather than
 proof the request never reached the host.
+
+Streaming Chat Completions have a separate diagnostic path after the response
+starts. OpenSecret generates an inference attempt ID inside the enclave. The
+gateway includes it as an authenticated inner response header and Maple Proxy
+uses it for logging without forwarding the header to the application. The
+inference attempt ID is distinct from the client-selected V2 request ID.
+Maple Proxy also captures the bounded Cloudflare Ray ID, when present on the
+outer HTTP response. Ray IDs are external observations and may be reused.
+Join them with a narrow time window and origin, and treat missing or ambiguous
+matches as unknown.
+
+## Diagnose a stalled Chat Completions stream
+
+Search for the Maple Proxy stream error or local response-body drop. Use its
+`attempt_id` to find `inference provider stream progress` and
+`chat response output progress` in OpenSecret. Detailed stream summaries and
+local proxy response-body drops use the `maple_stream_progress` debug target.
+The Dev and Prod enclave entrypoint enables this target in its default
+`RUST_LOG`. An explicit `RUST_LOG` takes precedence. For other environments or
+a Maple Proxy process, append `,maple_stream_progress=debug` to that process's
+log filter when investigating a stream. Ordinary warnings and errors for resets
+and timeouts still appear at their existing levels.
+
+With the target enabled, provider progress emits one summary per provider
+failure or model-delta gap of at least 60 seconds. A downstream cancellation
+qualifies only if the stream had a gap that long. Gateway progress emits one
+summary per gateway failure or data-frame gap of at least 60 seconds, subject
+to the per-outcome exception budget. Regular Transport V2 terminal logging
+still follows its sampling and exception budget. The proxy records one debug
+event when a local response body is abandoned.
+
+The detail events carry only service-generated attempt IDs, a validated
+hexadecimal edge identifier where available, provider and model labels,
+timings, counts and fixed outcomes. The proxy HTTP trace adds the matched
+route template, a bounded method label, protocol version, status and latency.
+
+| Evidence | What it establishes |
+| --- | --- |
+| `provider_body_idle_ms` grows | No nonempty chunk reached the OpenSecret provider client during that interval. A missing provider response chunk alone cannot distinguish the model, the provider gateway, or the enclave's outbound network path. Check `blocked_on_queue_ms` first because Maple may have stopped reading while waiting to deliver an event. |
+| Body chunks arrive but `provider_sse_idle_ms` grows | OpenSecret got bytes without a complete SSE data frame. The provider may send comments or a partial frame. A typed body or parse error is logged separately. |
+| Frames arrive but `provider_delta_idle_ms` grows | OpenSecret parsed SSE but saw no nonempty text, reasoning, refusal or tool-call delta. Control events, usage and `[DONE]` are excluded. |
+| Events are queued but `sse_data_idle_ms` grows | Inspect the app response body and consumer backpressure. The gateway distinguishes data frames from keepalive comments. |
+| `encrypted_body_idle_ms` stays low but the proxy has a gap | The gateway produced encrypted records for the HTTP server. This does not establish socket delivery. Compare origin and edge evidence to narrow the gap. |
+| Proxy logs a peer HTTP/2 reset, or logs a local response-body drop | These are different observations. A peer reset is from the proxy's HTTPS peer. A local drop means its response body was abandoned before an authenticated end and does not identify who initiated the cancellation. |
+
+To isolate the network hops, join scoped origin nginx access/error logs and
+Cloudflare HTTP request logs by Ray ID and time. At nginx, compare upstream
+bytes received, body bytes sent, upstream header and response times, request
+completion and upstream errors. This distinguishes nginx losing its upstream
+connection from nginx observing its downstream close. To split nginx-to-socat
+from the inbound VSOCK hop, use a bounded capture of connection timings and
+byte counts on the parent, with socat service errors. To split the outbound
+VSOCK hop from Tinfoil, pair the enclave read gap with parent egress socket
+metadata and the provider's server-side request timeline. HTTP 200 can survive
+a mid-body reset in request logs. Keep payloads, credentials and arbitrary
+header values out of these captures.
+
+For a controlled reproduction, serve a synthetic stream that sends one data
+frame, pauses for longer than the edge timeout, then sends another data frame
+and ends. Compare the same fixture with and without SSE comments on an approved
+staging path. Independently drop the upstream body and the local consumer to
+check their terminal diagnostics. A heartbeat that reaches the client proves
+progress through the response path during the pause. It provides no evidence
+that the provider was generating tokens.
 
 ## Operator query
 

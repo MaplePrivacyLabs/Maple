@@ -32,6 +32,7 @@ use crate::provider_routing::{
 };
 use crate::proxy_config::{ProxyConfig, ProxyRouter};
 use crate::sqs::UsageEvent;
+use crate::stream_progress::{StreamProgress, LOG_TARGET as STREAM_PROGRESS_LOG, SLOW_STREAM_GAP};
 use crate::tokens::count_tokens;
 use crate::web::encryption_middleware::{
     decrypt_request, encrypt_response, Decrypted, TransportSession,
@@ -63,7 +64,7 @@ use std::collections::HashSet;
 use std::convert::Infallible;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 use tracing::{debug, error, info, warn};
@@ -1267,11 +1268,93 @@ struct StreamProcessResult {
     usage: Option<CompletionUsage>,
 }
 
+struct ProviderStreamProgress {
+    started: Instant,
+    body: StreamProgress,
+    frames: StreamProgress,
+    deltas: StreamProgress,
+    queued: StreamProgress,
+    waiting_to_send_since: Option<Instant>,
+}
+
+impl ProviderStreamProgress {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            body: StreamProgress::default(),
+            frames: StreamProgress::default(),
+            deltas: StreamProgress::default(),
+            queued: StreamProgress::default(),
+            waiting_to_send_since: None,
+        }
+    }
+
+    fn report(&self, terminal: &AttemptTerminal, finalization: StreamUsageFinalization) {
+        let now = Instant::now();
+        let deltas = self.deltas.snapshot(self.started, now);
+        let routine_end = matches!(terminal, AttemptTerminal::Completed { .. })
+            || finalization == StreamUsageFinalization::ConsumerDropped;
+        if routine_end && deltas.max_gap_ms < SLOW_STREAM_GAP.as_millis() as u64 {
+            return;
+        }
+        let body = self.body.snapshot(self.started, now);
+        let frames = self.frames.snapshot(self.started, now);
+        let queued = self.queued.snapshot(self.started, now);
+        let attempt = terminal.attempt();
+        debug!(
+            target: STREAM_PROGRESS_LOG,
+            parent: None,
+            attempt_id = %attempt.attempt_id,
+            provider = attempt.route.provider.as_str(),
+            model = attempt.route.public_model_id,
+            outcome = ?finalization,
+            age_ms = (now - self.started).as_millis() as u64,
+            provider_body_chunks = body.count,
+            provider_body_idle_ms = body.idle_ms,
+            provider_body_max_gap_ms = body.max_gap_ms,
+            provider_sse_frames = frames.count,
+            provider_sse_idle_ms = frames.idle_ms,
+            provider_sse_max_gap_ms = frames.max_gap_ms,
+            provider_model_deltas = deltas.count,
+            provider_delta_idle_ms = deltas.idle_ms,
+            provider_delta_max_gap_ms = deltas.max_gap_ms,
+            queued_events = queued.count,
+            queued_event_idle_ms = queued.idle_ms,
+            blocked_on_queue_ms = self.waiting_to_send_since.map(|since| (now - since).as_millis() as u64),
+            "inference provider stream progress"
+        );
+    }
+}
+
+fn has_model_delta(frame: &Value) -> bool {
+    let Some(choices) = frame.get("choices").and_then(Value::as_array) else {
+        return false;
+    };
+    choices
+        .iter()
+        .filter_map(|choice| choice.get("delta"))
+        .any(|delta| {
+            ["content", "reasoning", "refusal"].iter().any(|field| {
+                delta
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| !text.is_empty())
+            }) || delta
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|calls| !calls.is_empty())
+        })
+}
+
 fn finish_stream_processing(
     accumulator: &mut StreamUsageAccumulator,
+    progress: Option<&ProviderStreamProgress>,
     finalization: StreamUsageFinalization,
     terminal: AttemptTerminal,
 ) -> StreamProcessResult {
+    if let Some(progress) = progress {
+        progress.report(&terminal, finalization);
+    }
     StreamProcessResult {
         terminal,
         finalization,
@@ -1434,9 +1517,11 @@ async fn process_completion_stream_with_frame_limit(
     response_execution: Option<&ResponseExecution>,
     frame_limit: Option<usize>,
 ) -> StreamProcessResult {
-    let mut body_stream = response.bytes_stream();
+    let mut body_stream = std::pin::pin!(response.body_stream());
     let mut buffer = Vec::new();
     let mut usage_accumulator = StreamUsageAccumulator::default();
+    let mut progress = tracing::enabled!(target: STREAM_PROGRESS_LOG, tracing::Level::DEBUG)
+        .then(ProviderStreamProgress::new);
 
     loop {
         let next_chunk = tokio::select! {
@@ -1444,6 +1529,7 @@ async fn process_completion_stream_with_frame_limit(
             _ = completion_consumer_cancelled(tx_consumer, response_execution) => {
                 return finish_stream_processing(
                     &mut usage_accumulator,
+                    progress.as_ref(),
                     StreamUsageFinalization::ConsumerDropped,
                     AttemptTerminal::Failed {
                         attempt,
@@ -1459,6 +1545,11 @@ async fn process_completion_stream_with_frame_limit(
         };
         match next_chunk {
             Ok(Some(Ok(bytes))) => {
+                if let Some(progress) = &mut progress {
+                    if !bytes.is_empty() {
+                        progress.body.advance(progress.started, Instant::now());
+                    }
+                }
                 let mut unread = bytes.as_ref();
                 loop {
                     let append_len = frame_limit.map_or(unread.len(), |limit| {
@@ -1467,6 +1558,7 @@ async fn process_completion_stream_with_frame_limit(
                     if append_len == 0 && !unread.is_empty() {
                         return finish_stream_processing(
                             &mut usage_accumulator,
+                            progress.as_ref(),
                             StreamUsageFinalization::InvalidData,
                             AttemptTerminal::Failed {
                                 attempt,
@@ -1482,9 +1574,13 @@ async fn process_completion_stream_with_frame_limit(
                     unread = &unread[append_len..];
 
                     while let Some(frame) = extract_sse_frame(&mut buffer) {
+                        if let Some(progress) = &mut progress {
+                            progress.frames.advance(progress.started, Instant::now());
+                        }
                         if frame == b"[DONE]" {
                             return finish_stream_processing(
                                 &mut usage_accumulator,
+                                progress.as_ref(),
                                 StreamUsageFinalization::ProviderDone,
                                 AttemptTerminal::Completed {
                                     attempt,
@@ -1497,14 +1593,13 @@ async fn process_completion_stream_with_frame_limit(
                             Ok(json) => json,
                             Err(error) => {
                                 error!(
-                                "Received invalid inference stream data: request_id={}, execution_id={}, attempt_id={}, error={}",
-                                attempt.request_id,
-                                attempt.execution_id,
-                                attempt.attempt_id,
-                                error
-                            );
+                                    attempt_id = %attempt.attempt_id,
+                                    error = %crate::log_redaction::JsonErrorSummary(&error),
+                                    "invalid inference SSE frame"
+                                );
                                 return finish_stream_processing(
                                     &mut usage_accumulator,
+                                    progress.as_ref(),
                                     StreamUsageFinalization::InvalidData,
                                     AttemptTerminal::Failed {
                                         attempt,
@@ -1528,6 +1623,7 @@ async fn process_completion_stream_with_frame_limit(
                         );
                             return finish_stream_processing(
                                 &mut usage_accumulator,
+                                progress.as_ref(),
                                 StreamUsageFinalization::ProviderError,
                                 AttemptTerminal::Failed { attempt, failure },
                             );
@@ -1535,6 +1631,12 @@ async fn process_completion_stream_with_frame_limit(
 
                         usage_accumulator.observe(&json);
                         canonicalize_completion_response(&mut json, response_model_id);
+                        if let Some(progress) = &mut progress {
+                            if has_model_delta(&json) {
+                                progress.deltas.advance(progress.started, Instant::now());
+                            }
+                            progress.waiting_to_send_since = Some(Instant::now());
+                        }
 
                         let sent = tokio::select! {
                             biased;
@@ -1544,6 +1646,7 @@ async fn process_completion_stream_with_frame_limit(
                         if !sent {
                             return finish_stream_processing(
                                 &mut usage_accumulator,
+                                progress.as_ref(),
                                 StreamUsageFinalization::ConsumerDropped,
                                 AttemptTerminal::Failed {
                                     attempt,
@@ -1555,6 +1658,10 @@ async fn process_completion_stream_with_frame_limit(
                                 },
                             );
                         }
+                        if let Some(progress) = &mut progress {
+                            progress.waiting_to_send_since = None;
+                            progress.queued.advance(progress.started, Instant::now());
+                        }
                     }
                     if unread.is_empty() {
                         break;
@@ -1563,11 +1670,16 @@ async fn process_completion_stream_with_frame_limit(
             }
             Ok(Some(Err(error))) => {
                 error!(
-                    "Inference stream transport error: request_id={}, execution_id={}, attempt_id={}, error={}",
-                    attempt.request_id, attempt.execution_id, attempt.attempt_id, error
+                    attempt_id = %attempt.attempt_id,
+                    timeout = error.is_timeout(),
+                    connect = error.is_connect(),
+                    body = error.is_body(),
+                    decode = error.is_decode(),
+                    "inference provider body read error"
                 );
                 return finish_stream_processing(
                     &mut usage_accumulator,
+                    progress.as_ref(),
                     StreamUsageFinalization::TransportError,
                     AttemptTerminal::Failed {
                         attempt,
@@ -1583,6 +1695,7 @@ async fn process_completion_stream_with_frame_limit(
                 let terminal = stream_end_terminal(attempt);
                 return finish_stream_processing(
                     &mut usage_accumulator,
+                    progress.as_ref(),
                     StreamUsageFinalization::EndOfStream,
                     terminal,
                 );
@@ -1597,6 +1710,7 @@ async fn process_completion_stream_with_frame_limit(
                 );
                 return finish_stream_processing(
                     &mut usage_accumulator,
+                    progress.as_ref(),
                     StreamUsageFinalization::Timeout,
                     AttemptTerminal::Failed {
                         attempt,
@@ -2236,6 +2350,7 @@ async fn proxy_openai(
     // For streaming responses, process CompletionChunk stream
     debug!("Handling streaming response");
     let mut rx = completion.stream;
+    let attempt_id = completion.metadata.attempt.attempt_id;
 
     let stream = async_stream::stream! {
         let mut saw_terminal = false;
@@ -2308,10 +2423,9 @@ async fn proxy_openai(
             }
         }
     };
-    Ok(chat_completion_sse_response(
-        stream,
-        CHAT_SSE_KEEPALIVE_INTERVAL,
-    ))
+    let mut response = chat_completion_sse_response(stream, CHAT_SSE_KEEPALIVE_INTERVAL);
+    response.extensions_mut().insert(attempt_id);
+    Ok(response)
 }
 
 fn chat_completion_sse_response(
@@ -4421,6 +4535,24 @@ mod tests {
         tracing::subscriber::with_default(subscriber, f);
         let bytes = logs.0.lock().unwrap().clone();
         String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn model_delta_progress_excludes_control_frames() {
+        for frame in [
+            json!({"choices": [{"delta": {"role": "assistant", "content": ""}}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+            json!({"choices": [], "usage": {"completion_tokens": 1}}),
+        ] {
+            assert!(!has_model_delta(&frame));
+        }
+        for delta in [
+            json!({"content": "text"}),
+            json!({"reasoning": "reasoning"}),
+            json!({"tool_calls": [{"index": 0}]}),
+        ] {
+            assert!(has_model_delta(&json!({"choices": [{"delta": delta}]})));
+        }
     }
 
     #[test]

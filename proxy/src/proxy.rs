@@ -8,14 +8,17 @@ use axum::{
 };
 use futures::{future::BoxFuture, Stream, StreamExt};
 use maple_sdk::{
-    client::OpenSecretResponseBody, ClientApp, OpenSecretClient, Result as OpenSecretResult,
+    client::{OpenSecretResponseBody, TransportEdgeRay},
+    ClientApp, Error as OpenSecretError, OpenSecretClient, Result as OpenSecretResult,
     TransportV2CacheNamespaceRoot,
 };
-use std::{collections::HashSet, io, pin::Pin, sync::Arc, time::Duration};
+use std::{collections::HashSet, error::Error, io, pin::Pin, sync::Arc, time::Duration};
 use tokio::{sync::OnceCell, time::Instant};
 use tracing::{debug, error, warn};
 
 type ProxyError = (StatusCode, Json<OpenAIError>);
+
+const CHAT_ATTEMPT_HEADER: &str = "x-maple-inference-attempt-id";
 
 trait InferenceTransport: Send + Sync {
     fn send_inference_request_with_api_key(
@@ -198,8 +201,6 @@ pub(crate) async fn proxy_openai_request(
     let api_key = extract_api_key(&headers, default_api_key)
         .map_err(|e| (StatusCode::UNAUTHORIZED, Json(e)))?;
 
-    debug!("Proxying {} {}", method, uri.path());
-
     let transport = state.transport().await?;
     let request = build_upstream_request(method, uri, &headers, body);
     let request_timeout = state.config.request_timeout();
@@ -281,8 +282,14 @@ fn is_unsafe_request_header(name: &HeaderName) -> bool {
     )
 }
 
-fn transport_error_response(operation: &str, error: &impl std::fmt::Display) -> ProxyError {
-    error!("{} failed: {}", operation, error);
+fn transport_error_response(operation: &'static str, error: &OpenSecretError) -> ProxyError {
+    let failure = StreamFailure::from_upstream(error);
+    error!(
+        operation,
+        category = failure.category,
+        status = error.api_status(),
+        "OpenSecret request failed"
+    );
     (
         StatusCode::BAD_GATEWAY,
         Json(OpenAIError::server_error(
@@ -300,14 +307,32 @@ fn build_downstream_response(
     // V2 returns at authenticated Start, before the body completes. Ordinary
     // responses retain the original request deadline; SSE uses only idle time.
     let request_deadline = (!is_event_stream(&parts.headers)).then_some(request_deadline);
+    let identifiers = StreamIdentifiers {
+        attempt_id: parts
+            .headers
+            .get(CHAT_ATTEMPT_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .filter(|id| is_inference_attempt_id(id))
+            .map(str::to_owned),
+        edge_ray_id: parts.extensions.get::<TransportEdgeRay>().cloned(),
+    };
     let mut response = Response::new(Body::from_stream(stream_with_timeouts(
         body,
         stream_idle_timeout,
         request_deadline,
+        identifiers,
     )));
     *response.status_mut() = parts.status;
     copy_safe_response_headers(&parts.headers, response.headers_mut());
     response
+}
+
+fn is_inference_attempt_id(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
 }
 
 fn is_event_stream(headers: &HeaderMap) -> bool {
@@ -344,14 +369,130 @@ fn is_unsafe_response_header(name: &HeaderName) -> bool {
             | "te"
             | "trailer"
             | "upgrade"
+            | CHAT_ATTEMPT_HEADER
     )
+}
+
+// Inspect the typed causes without rendering arbitrary error text. A reqwest decode error can
+// wrap an HTTP/2 reset or an I/O error before the transport decoder sees any bytes.
+#[derive(Debug, PartialEq, Eq)]
+struct StreamFailure {
+    category: &'static str,
+    io_kind: Option<io::ErrorKind>,
+    h2_reason: Option<h2::Reason>,
+    h2_frame: Option<&'static str>,
+    h2_remote: Option<bool>,
+}
+
+impl StreamFailure {
+    fn from_upstream(error: &OpenSecretError) -> Self {
+        let category = match error {
+            OpenSecretError::Http(error) if error.is_timeout() => "http_timeout",
+            OpenSecretError::Http(error) if error.is_connect() => "http_connect",
+            OpenSecretError::Http(error) if error.is_body() || error.is_decode() => "http_body",
+            OpenSecretError::Http(_) => "http",
+            OpenSecretError::InvalidResponse(_) => "invalid_response",
+            OpenSecretError::Authentication(_) | OpenSecretError::Decryption(_) => "authentication",
+            OpenSecretError::AttestationVerificationFailed(_) => "attestation",
+            OpenSecretError::Configuration(_) => "configuration",
+            OpenSecretError::Session(_) => "session",
+            OpenSecretError::Api { .. } => "api",
+            OpenSecretError::Io(_) => "io",
+            _ => "other",
+        };
+        let mut failure = Self {
+            category,
+            io_kind: None,
+            h2_reason: None,
+            h2_frame: None,
+            h2_remote: None,
+        };
+        let mut cause: Option<&(dyn Error + 'static)> = Some(error);
+        while let Some(error) = cause {
+            if let Some(io) = error.downcast_ref::<io::Error>() {
+                failure.io_kind.get_or_insert(io.kind());
+                if let Some(inner) = io.get_ref() {
+                    cause = Some(inner);
+                    continue;
+                }
+            }
+            if let Some(protocol) = error.downcast_ref::<h2::Error>() {
+                failure.h2_reason = protocol.reason();
+                failure.h2_frame = if protocol.is_reset() {
+                    Some("rst_stream")
+                } else if protocol.is_go_away() {
+                    Some("goaway")
+                } else {
+                    None
+                };
+                failure.h2_remote = failure.h2_frame.map(|_| protocol.is_remote());
+                if let Some(io) = protocol.get_io() {
+                    failure.io_kind.get_or_insert(io.kind());
+                }
+            }
+            cause = error.source();
+        }
+        failure
+    }
+}
+
+#[derive(Default)]
+struct StreamIdentifiers {
+    attempt_id: Option<String>,
+    edge_ray_id: Option<TransportEdgeRay>,
+}
+
+struct StreamForwardingProgress {
+    identifiers: StreamIdentifiers,
+    started: Instant,
+    last_chunk: Instant,
+    chunks: u64,
+    watching_sse: bool,
+    finished: bool,
+}
+
+impl StreamForwardingProgress {
+    fn finish(&mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for StreamForwardingProgress {
+    fn drop(&mut self) {
+        if self.watching_sse && !self.finished {
+            debug!(
+                target: "maple_stream_progress",
+                parent: None,
+                attempt_id = self.identifiers.attempt_id.as_deref(),
+                edge_ray_id = self
+                    .identifiers
+                    .edge_ray_id
+                    .as_ref()
+                    .map(TransportEdgeRay::as_str),
+                chunks_forwarded = self.chunks,
+                stream_age_ms = self.started.elapsed().as_millis() as u64,
+                idle_ms = self.last_chunk.elapsed().as_millis() as u64,
+                "local response body dropped before authenticated stream end"
+            );
+        }
+    }
 }
 
 fn stream_with_timeouts(
     mut stream: OpenSecretResponseBody,
     stream_idle_timeout: Duration,
     request_deadline: Option<Instant>,
+    identifiers: StreamIdentifiers,
 ) -> Pin<Box<dyn Stream<Item = Result<Bytes, io::Error>> + Send>> {
+    let now = Instant::now();
+    let mut progress = StreamForwardingProgress {
+        identifiers,
+        started: now,
+        last_chunk: now,
+        chunks: 0,
+        watching_sse: request_deadline.is_none(),
+        finished: false,
+    };
     Box::pin(async_stream::stream! {
         loop {
             let idle_deadline = tokio::time::sleep(stream_idle_timeout).deadline();
@@ -365,7 +506,15 @@ fn stream_with_timeouts(
                 // ready, including when the downstream consumer resumes late.
                 biased;
                 _ = tokio::time::sleep_until(deadline) => {
-                    error!("{message}");
+                    progress.finish();
+                    error!(
+                        attempt_id = progress.identifiers.attempt_id.as_deref(),
+                        edge_ray_id = progress.identifiers.edge_ray_id.as_ref().map(TransportEdgeRay::as_str),
+                        chunks_forwarded = progress.chunks,
+                        stream_age_ms = progress.started.elapsed().as_millis() as u64,
+                        idle_ms = progress.last_chunk.elapsed().as_millis() as u64,
+                        "{message}"
+                    );
                     drop(stream);
                     yield Err(io::Error::new(
                         io::ErrorKind::TimedOut,
@@ -375,14 +524,36 @@ fn stream_with_timeouts(
                 },
                 chunk = stream.next() => match chunk {
                     Some(chunk_result) => chunk_result,
-                    None => break,
+                    None => {
+                        progress.finish();
+                        break;
+                    }
                 },
             };
 
             match chunk_result {
-                Ok(bytes) => yield Ok(bytes),
+                Ok(bytes) => {
+                    progress.last_chunk = Instant::now();
+                    progress.chunks += 1;
+                    yield Ok(bytes);
+                }
                 Err(error) => {
-                    error!("OpenSecret response stream failed: {}", error);
+                    progress.finish();
+                    let failure = StreamFailure::from_upstream(&error);
+                    error!(
+                        attempt_id = progress.identifiers.attempt_id.as_deref(),
+                        edge_ray_id = progress.identifiers.edge_ray_id.as_ref().map(TransportEdgeRay::as_str),
+                        category = failure.category,
+                        io_kind = ?failure.io_kind,
+                        h2_reason = ?failure.h2_reason,
+                        h2_frame = ?failure.h2_frame,
+                        h2_remote = ?failure.h2_remote,
+                        chunks_forwarded = progress.chunks,
+                        stream_age_ms = progress.started.elapsed().as_millis() as u64,
+                        idle_ms = progress.last_chunk.elapsed().as_millis() as u64,
+                        "OpenSecret response stream failed"
+                    );
+                    drop(stream);
                     yield Err(io::Error::other("Maple backend response stream failed"));
                     break;
                 }
@@ -946,6 +1117,7 @@ mod tests {
             body,
             Duration::from_secs(5),
             Some(Instant::now() + Duration::from_secs(1)),
+            StreamIdentifiers::default(),
         );
         for _ in 0..3 {
             assert_eq!(stream.next().await.unwrap().unwrap(), "chunk");
@@ -965,6 +1137,7 @@ mod tests {
             body,
             Duration::from_secs(5),
             Some(Instant::now() + Duration::from_secs(1)),
+            StreamIdentifiers::default(),
         );
         tokio::time::advance(Duration::from_secs(2)).await;
         assert_eq!(
@@ -1044,7 +1217,12 @@ mod tests {
             yield Ok(Bytes::new());
         });
         let started = Instant::now();
-        let mut stream = stream_with_timeouts(body, config.stream_idle_timeout(), None);
+        let mut stream = stream_with_timeouts(
+            body,
+            config.stream_idle_timeout(),
+            None,
+            StreamIdentifiers::default(),
+        );
         assert_eq!(
             stream.next().await.unwrap().unwrap_err().kind(),
             io::ErrorKind::TimedOut
@@ -1158,19 +1336,101 @@ mod tests {
             "session=backend-secret".parse().unwrap(),
         );
         source.insert("x-request-id", "req-1".parse().unwrap());
+        source.insert(
+            CHAT_ATTEMPT_HEADER,
+            "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+        );
 
         let mut destination = HeaderMap::new();
         copy_safe_response_headers(&source, &mut destination);
 
         assert!(destination.get(header::SET_COOKIE).is_none());
+        assert!(destination.get(CHAT_ATTEMPT_HEADER).is_none());
         assert_eq!(destination.get("x-request-id").unwrap(), "req-1");
+    }
+
+    #[tokio::test]
+    async fn proxy_diagnostics_log_stream_progress_without_request_or_payload_text() {
+        #[derive(Clone, Default)]
+        struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl io::Write for LogBuffer {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let log = LogBuffer::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_env_filter("info,maple_stream_progress=debug")
+            .with_writer(move || writer.clone())
+            .finish();
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let config = test_config();
+        let transport = Arc::new(MockTransport::new(vec![Err(OpenSecretError::Api {
+            status: 502,
+            message: "fixture sensitive backend error".into(),
+        })]));
+        let state = Arc::new(ProxyState::with_transport(config.clone(), transport));
+        let response = crate::create_app_with_state(config, state)
+            .oneshot(
+                AxumRequest::post("/v1/chat/completions?fixture_sensitive_query=plaintext")
+                    .header(header::AUTHORIZATION, "Bearer fixture_private_key")
+                    .body(Body::from("fixture sensitive prompt"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+
+        let body = futures::stream::once(async { Ok(Bytes::from_static(b"fixture payload")) })
+            .chain(futures::stream::pending());
+        let attempt_id = "00000000-0000-4000-8000-000000000001";
+        let mut downstream = stream_with_timeouts(
+            Box::pin(body),
+            Duration::from_secs(60),
+            None,
+            StreamIdentifiers {
+                attempt_id: Some(attempt_id.to_owned()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(downstream.next().await.unwrap().unwrap(), "fixture payload");
+        drop(downstream);
+        let captured = log.0.lock().unwrap();
+        let log_text = std::str::from_utf8(&captured).unwrap();
+        assert!(log_text.contains("local response body dropped"));
+        assert!(log_text.contains(attempt_id));
+        assert!(log_text.contains("chunks_forwarded=1"));
+        assert!(log_text.contains("category=\"api\""), "{log_text}");
+        for private in [
+            "fixture payload",
+            "fixture_sensitive_query",
+            "fixture_private_key",
+            "fixture sensitive prompt",
+            "fixture sensitive backend error",
+        ] {
+            assert!(!log_text.contains(private));
+        }
     }
 
     #[tokio::test]
     async fn response_stream_reports_idle_timeout() {
         let backend_stream: OpenSecretResponseBody =
             Box::pin(futures::stream::pending::<OpenSecretResult<Bytes>>());
-        let mut stream = stream_with_timeouts(backend_stream, Duration::from_millis(1), None);
+        let mut stream = stream_with_timeouts(
+            backend_stream,
+            Duration::from_millis(1),
+            None,
+            StreamIdentifiers::default(),
+        );
 
         let error = tokio::time::timeout(Duration::from_secs(1), stream.next())
             .await
@@ -1178,6 +1438,67 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn stream_failure_extracts_typed_causes_without_rendering_error_text() {
+        let error = OpenSecretError::Io(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            h2::Error::from(h2::Reason::CANCEL),
+        ));
+        assert_eq!(
+            StreamFailure::from_upstream(&error),
+            StreamFailure {
+                category: "io",
+                io_kind: Some(io::ErrorKind::ConnectionReset),
+                h2_reason: Some(h2::Reason::CANCEL),
+                h2_frame: None,
+                h2_remote: None,
+            }
+        );
+
+        let error = OpenSecretError::InvalidResponse("private fixture detail".into());
+        let diagnostic = StreamFailure::from_upstream(&error);
+        assert_eq!(diagnostic.category, "invalid_response");
+        assert!(!format!("{diagnostic:?}").contains("private fixture detail"));
+    }
+
+    #[tokio::test]
+    async fn stream_failure_identifies_a_peer_reset_after_response_data() {
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let (reset, reset_requested) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut connection = h2::server::handshake(server_io).await.unwrap();
+            let (_, mut reply) = connection.accept().await.unwrap().unwrap();
+            let mut body = reply.send_response(http::Response::new(()), false).unwrap();
+            body.send_data(Bytes::from_static(b"first chunk"), false)
+                .unwrap();
+            tokio::select! {
+                result = reset_requested => result.unwrap(),
+                _ = connection.accept() => panic!("connection closed before the reset"),
+            }
+            body.send_reset(h2::Reason::CANCEL);
+            let _ = connection.accept().await;
+        });
+        let (mut client, connection) = h2::client::handshake(client_io).await.unwrap();
+        let driver = tokio::spawn(connection);
+        let (response, _) = client
+            .send_request(
+                Request::get("https://fixture.invalid/").body(()).unwrap(),
+                true,
+            )
+            .unwrap();
+        let mut body = response.await.unwrap().into_body();
+        assert_eq!(body.data().await.unwrap().unwrap(), "first chunk");
+        reset.send(()).unwrap();
+        let error = body.data().await.unwrap().unwrap_err();
+        let failure = StreamFailure::from_upstream(&OpenSecretError::Io(io::Error::other(error)));
+        assert_eq!(failure.h2_reason, Some(h2::Reason::CANCEL));
+        assert_eq!(failure.h2_frame, Some("rst_stream"));
+        assert_eq!(failure.h2_remote, Some(true));
+        drop(client);
+        driver.abort();
+        server.abort();
     }
 
     #[test]

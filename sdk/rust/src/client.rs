@@ -47,6 +47,18 @@ pub type InferenceRequest = HttpRequest<Bytes>;
 /// A decrypted HTTP response from an OpenSecret inference endpoint.
 pub type InferenceResponse = HttpResponse<OpenSecretResponseBody>;
 
+/// Ray ID reported by the outer HTTP peer, when available as a response
+/// extension. It is untrusted diagnostic metadata, outside the authenticated
+/// OpenSecret headers, and may be shared by multiple requests.
+#[derive(Clone, Debug)]
+pub struct TransportEdgeRay(String);
+
+impl TransportEdgeRay {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// A cloneable, request-local ceiling on inference HTTP sends.
 ///
 /// Attestation, token refresh, and other control-plane requests do not consume
@@ -1002,7 +1014,7 @@ impl OpenSecretClient {
         drop(grant);
 
         let events = match self.transport_v2.send_sealed(sealed).await {
-            Ok(events) => events,
+            Ok(response) => response.events,
             Err(error) => {
                 // Delivery may have happened even when no authenticated
                 // response arrived. The enclave may therefore have bound the
@@ -1316,16 +1328,22 @@ impl OpenSecretClient {
                 }
             }
             match self.transport_v2.send_sealed(sealed).await {
-                Ok(events) => {
+                Ok(response) => {
                     drop(auth);
                     drop(plaintext);
                     // Once encrypted response processing begins, neither
                     // authentication/framing errors nor partial bodies replay.
-                    return response_from_events(
-                        events,
+                    let mut inference_response = response_from_events(
+                        response.events,
                         Some((Arc::clone(&self.transport_session), session)),
                     )
-                    .await;
+                    .await?;
+                    if let Some(ray_id) = response.edge_ray_id {
+                        inference_response
+                            .extensions_mut()
+                            .insert(TransportEdgeRay(ray_id));
+                    }
+                    return Ok(inference_response);
                 }
                 Err(error) => {
                     if should_retire_transport_session(&error) {
@@ -3795,6 +3813,62 @@ mod tests {
         assert_eq!(logical[1]["target"], "/v1/models");
         assert_eq!(logical[1]["credential"]["value"], "fresh-access");
         server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn inference_keeps_edge_ray_separate_from_authenticated_headers() {
+        let server = MockServer::start().await;
+        let state = TestV2ServerState::new();
+        state.queue_json_response_with_headers(
+            200,
+            serde_json::json!({"data": []}),
+            &[(
+                "x-maple-inference-attempt-id",
+                "00000000-0000-4000-8000-000000000001",
+            )],
+        );
+        Mock::given(method("POST"))
+            .and(path("/v2/session"))
+            .respond_with(SessionResponder {
+                server_secret: [0x76; 32],
+                state: Some(state.clone()),
+                delay: None,
+            })
+            .mount(&server)
+            .await;
+        let responder = state.request_responder();
+        Mock::given(method("POST"))
+            .and(path("/v2/request"))
+            .respond_with(move |request: &wiremock::Request| {
+                wiremock::Respond::respond(&responder, request)
+                    .insert_header("cf-ray", "abcdef0123456789-ORD")
+            })
+            .mount(&server)
+            .await;
+        let client =
+            OpenSecretClient::new_with_api_key(server.uri(), "api-key".to_string()).unwrap();
+        let response = client
+            .send_inference_request(HttpRequest::get("/v1/models").body(Bytes::new()).unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            response.headers()["x-maple-inference-attempt-id"],
+            "00000000-0000-4000-8000-000000000001"
+        );
+        assert!(!response.headers().contains_key("cf-ray"));
+        assert_eq!(
+            response
+                .extensions()
+                .get::<TransportEdgeRay>()
+                .unwrap()
+                .as_str(),
+            "abcdef0123456789"
+        );
+        assert!(!collect_response_body(response.into_body())
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]

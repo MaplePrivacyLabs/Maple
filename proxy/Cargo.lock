@@ -1812,6 +1812,7 @@ dependencies = [
  "clap",
  "dotenvy",
  "futures",
+ "h2",
  "http",
  "maple-sdk",
  "serde",

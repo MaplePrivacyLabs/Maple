@@ -27,6 +27,7 @@ use tower::ServiceExt;
 use x25519_dalek::{EphemeralSecret, PublicKey};
 
 use crate::{
+    inference::InferenceAttemptId,
     web::{
         attestation_routes::generate_attestation_document, encryption_middleware::TransportSession,
     },
@@ -62,6 +63,7 @@ const MAX_REQUEST_RECORD_BYTES: usize =
 const SESSION_ID_HEADER: HeaderName = HeaderName::from_static("x-session-id");
 const ROUTING_KEY_HEADER: HeaderName = HeaderName::from_static("x-opensecret-routing-key");
 const OUTER_CONTENT_TYPE: HeaderValue = HeaderValue::from_static("application/octet-stream");
+const CHAT_ATTEMPT_HEADER: HeaderName = HeaderName::from_static("x-maple-inference-attempt-id");
 
 #[derive(Clone)]
 pub(crate) struct TransportV2Gateway {
@@ -476,6 +478,15 @@ fn encrypted_response(
     diagnostics: Arc<Diagnostics>,
     request: RequestDiagnostics,
 ) -> Result<Response, OuterError> {
+    let chat_attempt = response.extensions_mut().remove::<InferenceAttemptId>();
+    // The inference ID is generated inside the enclave and exposed only inside
+    // the authenticated response head. It is separate from the V2 request ID.
+    if let Some(attempt) = chat_attempt {
+        response.headers_mut().insert(
+            CHAT_ATTEMPT_HEADER,
+            HeaderValue::from_str(&attempt.to_string()).expect("UUID is a valid header value"),
+        );
+    }
     let response_start = ResponseStart::new(
         response.status().as_u16(),
         logical_response_headers(response.headers()),
@@ -539,6 +550,9 @@ fn encrypted_response(
         None,
     );
     let mut terminal = TerminalGuard::new(Arc::clone(&diagnostics), request);
+    if let Some(attempt) = chat_attempt {
+        terminal = terminal.with_chat_attempt(attempt);
+    }
     let stream = try_stream! {
         yield Bytes::from(start);
         while let Some(frame) = poll_fn(|context| Pin::new(&mut body).poll_frame(context)).await {
@@ -564,6 +578,7 @@ fn encrypted_response(
             };
             match frame.into_data() {
                 Ok(bytes) => {
+                    terminal.observe_sse_frame(&bytes);
                     for chunk in bytes.chunks(MAX_RESPONSE_CHUNK_BYTES) {
                         let encrypted = match seal_framed(
                             &mut writer,
@@ -575,6 +590,7 @@ fn encrypted_response(
                                 Err(io_error(seal))?
                             }
                         };
+                        terminal.observe_encrypted_body_record();
                         yield Bytes::from(encrypted);
                     }
                 }
@@ -2029,6 +2045,72 @@ mod tests {
         assert!(!failure
             .iter()
             .any(|record| matches!(record, ResponseRecord::End)));
+    }
+
+    #[tokio::test]
+    async fn chat_stream_heartbeat_and_attempt_id_are_inside_the_authenticated_response() {
+        use crate::{
+            inference::{InferenceIntent, InferenceSurface, RouteIdentity, WorkloadClass},
+            model_config::ModelPlan,
+            provider_registry::{ProviderId, RouteSelectionSource},
+        };
+
+        let route = RouteIdentity::new(
+            ProviderId::Tinfoil,
+            "test",
+            "test",
+            "test",
+            RouteSelectionSource::StaticSplit,
+            None,
+        );
+        let attempt = InferenceIntent::new(
+            uuid::Uuid::nil(),
+            "test",
+            "test",
+            ModelPlan::Paid,
+            InferenceSurface::ChatCompletions,
+            WorkloadClass::Interactive,
+        )
+        .begin_execution()
+        .begin_attempt(route)
+        .attempt_id;
+        let application = Router::new().route(
+            "/v1/chat/completions",
+            any(move || async move {
+                let mut response = Response::new(Body::from_stream(stream::iter([
+                    Ok::<_, io::Error>(Bytes::from_static(b"data: first\n\n")),
+                    Ok(Bytes::from_static(b": keep-alive\n\n")),
+                    Ok(Bytes::from_static(b"data: [DONE]\n\n")),
+                ])));
+                response.extensions_mut().insert(attempt);
+                response
+            }),
+        );
+        let test = test_session(6);
+        let sessions = Arc::new(SessionStore::new(NonZeroUsize::new(2).unwrap()));
+        sessions.insert(Arc::clone(&test.server)).unwrap();
+        let request_id = RequestId::from_bytes([0x63; 16]);
+        let response = request_router(application, sessions)
+            .oneshot(outer_request(
+                test.server.id(),
+                &test.routing_key,
+                seal_request(&test.client, request_id, "/v1/chat/completions", None),
+            ))
+            .await
+            .unwrap();
+        assert!(!response.headers().contains_key(&CHAT_ATTEMPT_HEADER));
+        let records = decrypt_records(&test.client, request_id, response).await;
+        let [ResponseRecord::Start(start), ResponseRecord::Chunk(first), ResponseRecord::Chunk(heartbeat), ResponseRecord::Chunk(done), ResponseRecord::End] =
+            records.as_slice()
+        else {
+            panic!("expected start, three SSE frames, and authenticated end");
+        };
+        assert!(start.headers().iter().any(|header| {
+            header.name() == CHAT_ATTEMPT_HEADER.as_str() && header.value() == attempt.to_string()
+        }));
+        assert_eq!(first, "data: first\n\n");
+        assert_eq!(heartbeat, ": keep-alive\n\n");
+        assert_eq!(done, "data: [DONE]\n\n");
     }
 
     #[tokio::test]

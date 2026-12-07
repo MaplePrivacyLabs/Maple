@@ -27,6 +27,11 @@ use std::{
     time::Instant,
 };
 
+use crate::{
+    inference::InferenceAttemptId,
+    stream_progress::{StreamProgress, LOG_TARGET as STREAM_PROGRESS_LOG, SLOW_STREAM_GAP},
+};
+
 /// Dedicated tracing target for Transport V2 diagnostics.
 pub(crate) const TARGET: &str = "opensecret.transport_v2.diagnostics";
 
@@ -420,6 +425,17 @@ impl Diagnostics {
         reason: Option<&'static str>,
         outer_status: Option<u16>,
     ) {
+        self.record_request(stage, request, outcome, reason, outer_status);
+    }
+
+    fn record_request(
+        &self,
+        stage: Stage,
+        request: RequestDiagnostics,
+        outcome: Outcome,
+        reason: Option<&'static str>,
+        outer_status: Option<u16>,
+    ) -> bool {
         let index = cell(stage, request.route, outcome);
         self.window.add(index);
         self.total.add(index);
@@ -431,7 +447,7 @@ impl Diagnostics {
         };
         if !emit {
             self.suppressed.add(index);
-            return;
+            return false;
         }
 
         emit_event(
@@ -442,6 +458,7 @@ impl Diagnostics {
             reason,
             outer_status,
         );
+        true
     }
 
     fn should_sample(&self) -> bool {
@@ -617,6 +634,43 @@ pub(crate) struct TerminalGuard {
     diagnostics: std::sync::Arc<Diagnostics>,
     request: RequestDiagnostics,
     finished: bool,
+    chat: Option<ChatOutputProgress>,
+}
+
+struct ChatOutputProgress {
+    attempt_id: InferenceAttemptId,
+    started: Instant,
+    data: StreamProgress,
+    comments: StreamProgress,
+    records: StreamProgress,
+}
+
+impl ChatOutputProgress {
+    fn had_sse_gap(&self) -> bool {
+        self.data.snapshot(self.started, Instant::now()).max_gap_ms
+            >= SLOW_STREAM_GAP.as_millis() as u64
+    }
+
+    fn report(&self, outcome: Outcome) {
+        let now = Instant::now();
+        let data = self.data.snapshot(self.started, now);
+        let comments = self.comments.snapshot(self.started, now);
+        let records = self.records.snapshot(self.started, now);
+        tracing::debug!(
+            target: STREAM_PROGRESS_LOG,
+            parent: None,
+            attempt_id = %self.attempt_id,
+            outcome = outcome.as_str(),
+            age_ms = (now - self.started).as_millis() as u64,
+            sse_data_frames = data.count,
+            sse_data_idle_ms = data.idle_ms,
+            sse_comments = comments.count,
+            sse_comment_idle_ms = comments.idle_ms,
+            encrypted_body_records = records.count,
+            encrypted_body_idle_ms = records.idle_ms,
+            "chat response output progress"
+        );
+    }
 }
 
 impl TerminalGuard {
@@ -628,26 +682,73 @@ impl TerminalGuard {
             diagnostics,
             request,
             finished: false,
+            chat: None,
+        }
+    }
+
+    pub(crate) fn with_chat_attempt(mut self, attempt: InferenceAttemptId) -> Self {
+        if tracing::enabled!(target: STREAM_PROGRESS_LOG, tracing::Level::DEBUG) {
+            self.chat = Some(ChatOutputProgress {
+                attempt_id: attempt,
+                started: Instant::now(),
+                data: StreamProgress::default(),
+                comments: StreamProgress::default(),
+                records: StreamProgress::default(),
+            });
+        }
+        self
+    }
+
+    pub(crate) fn observe_sse_frame(&mut self, bytes: &[u8]) {
+        if let Some(chat) = &mut self.chat {
+            if bytes.starts_with(b":") {
+                chat.comments.advance(chat.started, Instant::now());
+            } else if !bytes.is_empty() {
+                chat.data.advance(chat.started, Instant::now());
+            }
+        }
+    }
+
+    pub(crate) fn observe_encrypted_body_record(&mut self) {
+        if let Some(chat) = &mut self.chat {
+            chat.records.advance(chat.started, Instant::now());
         }
     }
 
     pub(crate) fn finish(&mut self, outcome: Outcome, reason: Option<&'static str>) {
-        self.diagnostics
-            .record(Stage::StreamTerminal, self.request, outcome, reason, None);
         self.finished = true;
+        let emitted = self.diagnostics.record_request(
+            Stage::StreamTerminal,
+            self.request,
+            outcome,
+            reason,
+            None,
+        );
+        if let Some(chat) = &self.chat {
+            let report = match outcome {
+                Outcome::Ended => {
+                    chat.had_sse_gap()
+                        && self.diagnostics.allow_exceptional(cell(
+                            Stage::StreamTerminal,
+                            self.request.route,
+                            outcome,
+                        ))
+                }
+                Outcome::Disconnected => emitted && chat.had_sse_gap(),
+                Outcome::Failed => emitted,
+                _ => false,
+            };
+            if report {
+                chat.report(outcome);
+            }
+        }
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         if !self.finished {
-            self.diagnostics.record(
-                Stage::StreamTerminal,
-                self.request,
-                Outcome::Disconnected,
-                Some("response_stream_dropped"),
-                None,
-            );
+            self.finish(Outcome::Disconnected, Some("response_stream_dropped"));
         }
     }
 }
@@ -665,7 +766,7 @@ mod tests {
 
     impl<S: tracing::Subscriber> Layer<S> for Captured {
         fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
-            if event.metadata().target() != TARGET {
+            if !matches!(event.metadata().target(), TARGET | STREAM_PROGRESS_LOG) {
                 return;
             }
             let mut visitor = Fields::default();
@@ -912,5 +1013,60 @@ mod tests {
         drop(TerminalGuard::new(diagnostics, request));
         assert_eq!(captured.0.lock().unwrap().len(), 2);
         assert_eq!(captured.0.lock().unwrap()[1]["outcome"], "disconnected");
+    }
+
+    #[test]
+    fn chat_progress_logs_only_slow_streams_and_gateway_failures() {
+        use std::time::Duration;
+
+        use crate::{
+            inference::{InferenceIntent, InferenceSurface, RouteIdentity, WorkloadClass},
+            model_config::ModelPlan,
+            provider_registry::{ProviderId, RouteSelectionSource},
+        };
+        let (captured, _guard) = capture();
+        let diagnostics = Arc::new(Diagnostics::with_volume(volume(1000, 2.0, 0.0)));
+        let request = RequestDiagnostics::from_envelope("POST", "/v1/chat/completions");
+        let attempt = InferenceIntent::new(
+            uuid::Uuid::nil(),
+            "fixture",
+            "fixture",
+            ModelPlan::Paid,
+            InferenceSurface::ChatCompletions,
+            WorkloadClass::Interactive,
+        )
+        .begin_execution()
+        .begin_attempt(RouteIdentity::new(
+            ProviderId::Tinfoil,
+            "fixture",
+            "fixture",
+            "fixture",
+            RouteSelectionSource::StaticSplit,
+            None,
+        ))
+        .attempt_id;
+
+        for (outcome, delay) in [
+            (Outcome::Ended, Duration::ZERO),
+            (Outcome::Disconnected, Duration::ZERO),
+            (Outcome::Ended, SLOW_STREAM_GAP),
+            (Outcome::Ended, SLOW_STREAM_GAP),
+            (Outcome::Ended, SLOW_STREAM_GAP),
+            (Outcome::Disconnected, SLOW_STREAM_GAP),
+            (Outcome::Failed, Duration::ZERO),
+        ] {
+            let mut guard =
+                TerminalGuard::new(Arc::clone(&diagnostics), request).with_chat_attempt(attempt);
+            guard.chat.as_mut().unwrap().started -= delay;
+            guard.finish(outcome, None);
+        }
+
+        let events = captured.0.lock().unwrap();
+        let summaries: Vec<_> = events
+            .iter()
+            .filter(|event| event.contains_key("sse_data_frames"))
+            .map(|event| event["outcome"].as_str())
+            .collect();
+        assert_eq!(summaries, ["ended", "ended", "disconnected", "failed"]);
     }
 }

@@ -125,6 +125,7 @@ mod remote_enrollment;
 mod security_invariants;
 mod seed_wrapping;
 mod sqs;
+mod stream_progress;
 mod tokens;
 #[allow(dead_code)] // Includes client-side vector helpers shared with the SDK implementation.
 mod transport_v2;

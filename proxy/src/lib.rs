@@ -6,8 +6,8 @@ pub use maple_sdk::{ClientApp, Pcr0Environment};
 use proxy::{health_check, proxy_openai_request, ProxyState};
 
 use axum::{
-    extract::DefaultBodyLimit,
-    http::Method,
+    extract::{DefaultBodyLimit, MatchedPath},
+    http::{Method, Request},
     routing::{get, post},
     Router,
 };
@@ -15,7 +15,7 @@ use std::sync::Arc;
 use tower::ServiceBuilder;
 use tower_http::{
     cors::{AllowHeaders, Any, CorsLayer},
-    trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer},
+    trace::{DefaultOnResponse, TraceLayer},
 };
 use tracing::Level;
 
@@ -43,7 +43,20 @@ pub(crate) fn create_app_with_state(config: Config, state: Arc<ProxyState>) -> R
                 .layer(DefaultBodyLimit::max(MAX_PROXY_REQUEST_BODY_BYTES))
                 .layer(
                     TraceLayer::new_for_http()
-                        .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
+                        .make_span_with(|request: &Request<_>| {
+                            let route = request
+                                .extensions()
+                                .get::<MatchedPath>()
+                                .map(MatchedPath::as_str)
+                                .unwrap_or("unknown");
+                            let method = match *request.method() {
+                                Method::GET => "GET",
+                                Method::POST => "POST",
+                                Method::OPTIONS => "OPTIONS",
+                                _ => "other",
+                            };
+                            tracing::info_span!("request", method, route, version = ?request.version())
+                        })
                         .on_response(DefaultOnResponse::new().level(Level::INFO)),
                 ),
         );

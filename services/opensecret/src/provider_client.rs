@@ -225,17 +225,15 @@ impl ProviderResponse {
     pub fn bytes_stream(
         self,
     ) -> Pin<Box<dyn Stream<Item = Result<Bytes, String>> + Send + 'static>> {
+        Box::pin(
+            self.body_stream()
+                .map(|result| result.map_err(|error| error.to_string())),
+        )
+    }
+
+    pub(crate) fn body_stream(self) -> impl Stream<Item = Result<Bytes, reqwest::Error>> + Send {
         match self {
-            Self::Tinfoil(response) => Box::pin(
-                response
-                    .bytes_stream()
-                    .map(|result| result.map_err(|e| e.to_string())),
-            ),
-            Self::Standard(response) => Box::pin(
-                response
-                    .bytes_stream()
-                    .map(|result| result.map_err(|e| e.to_string())),
-            ),
+            Self::Tinfoil(response) | Self::Standard(response) => response.bytes_stream(),
         }
     }
 }
