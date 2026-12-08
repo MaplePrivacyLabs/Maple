@@ -1,0 +1,540 @@
+//! The hybrid `X25519MLKEM768` key exchange behind the V3 session handshake.
+//!
+//! RFC 10024 layouts: the client share is the ML-KEM-768 encapsulation key
+//! (1184 bytes) followed by the client's X25519 public key (32 bytes); the
+//! server share is the ML-KEM-768 ciphertext (1088 bytes) followed by the
+//! server's X25519 public key. The shared secret is the ML-KEM shared secret
+//! followed by the X25519 shared secret, 64 bytes in total.
+//!
+//! This module is transport only. Key derivation from the shared secret
+//! happens in `super::crypto`.
+
+use std::fmt;
+
+use aws_lc_rs::kem;
+use subtle::ConstantTimeEq;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
+
+use super::crypto::X25519_PUBLIC_KEY_BYTES;
+
+pub(crate) const ML_KEM_768_PUBLIC_KEY_BYTES: usize = 1184;
+pub(crate) const ML_KEM_768_CIPHERTEXT_BYTES: usize = 1088;
+pub(crate) const ML_KEM_768_SECRET_KEY_BYTES: usize = 2400;
+pub(crate) const SHARED_SECRET_BYTES: usize = 64;
+
+const ML_KEM_SHARED_SECRET_BYTES: usize = 32;
+
+#[derive(Debug, thiserror::Error, Eq, PartialEq)]
+pub(crate) enum KeyExchangeError {
+    #[error("key exchange share has the wrong length")]
+    ShareLength,
+    #[error("ML-KEM encapsulation key rejected")]
+    EncapsulationKey,
+    #[error("ML-KEM key exchange failed")]
+    MlKem,
+    #[error("non-contributory X25519 shared secret")]
+    NonContributoryKey,
+    #[error("system random number generator failed")]
+    Randomness,
+}
+
+pub(crate) trait KeyExchange {
+    const NAME: &'static str;
+    const CLIENT_SHARE_BYTES: usize;
+    const SERVER_SHARE_BYTES: usize;
+
+    type ClientState;
+
+    fn client_start() -> Result<(Vec<u8>, Self::ClientState), KeyExchangeError>;
+    fn server_respond(client_share: &[u8]) -> Result<(Vec<u8>, SharedSecret), KeyExchangeError>;
+    fn client_finish(
+        state: Self::ClientState,
+        server_share: &[u8],
+    ) -> Result<SharedSecret, KeyExchangeError>;
+}
+
+/// The combined key exchange secret. Wiped on drop; never printed.
+#[derive(ZeroizeOnDrop)]
+pub(crate) struct SharedSecret([u8; SHARED_SECRET_BYTES]);
+
+impl SharedSecret {
+    pub(crate) fn as_bytes(&self) -> &[u8; SHARED_SECRET_BYTES] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SharedSecret {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SharedSecret(..)")
+    }
+}
+
+/// Client-side state between sending the client share and processing the
+/// server share. Holds the ML-KEM decapsulation key and the X25519 secret,
+/// both wiped on drop.
+pub(crate) struct X25519MlKem768ClientState {
+    ml_kem_secret_key: Zeroizing<Vec<u8>>,
+    x25519_secret: Zeroizing<[u8; X25519_PUBLIC_KEY_BYTES]>,
+}
+
+impl fmt::Debug for X25519MlKem768ClientState {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("X25519MlKem768ClientState(..)")
+    }
+}
+
+pub(crate) struct X25519MlKem768;
+
+impl KeyExchange for X25519MlKem768 {
+    const NAME: &'static str = "X25519MLKEM768";
+    const CLIENT_SHARE_BYTES: usize = ML_KEM_768_PUBLIC_KEY_BYTES + X25519_PUBLIC_KEY_BYTES;
+    const SERVER_SHARE_BYTES: usize = ML_KEM_768_CIPHERTEXT_BYTES + X25519_PUBLIC_KEY_BYTES;
+
+    type ClientState = X25519MlKem768ClientState;
+
+    fn client_start() -> Result<(Vec<u8>, Self::ClientState), KeyExchangeError> {
+        let decapsulation_key = kem::DecapsulationKey::generate(&kem::ML_KEM_768)
+            .map_err(|_| KeyExchangeError::MlKem)?;
+        let encapsulation_key_bytes = decapsulation_key
+            .encapsulation_key()
+            .and_then(|key| key.key_bytes())
+            .map_err(|_| KeyExchangeError::MlKem)?;
+        let secret_key_bytes = decapsulation_key
+            .key_bytes()
+            .map_err(|_| KeyExchangeError::MlKem)?;
+
+        let x25519_secret = random_x25519_secret()?;
+        let x25519_public =
+            x25519_dalek::x25519(*x25519_secret, x25519_dalek::X25519_BASEPOINT_BYTES);
+
+        let mut share = Vec::with_capacity(Self::CLIENT_SHARE_BYTES);
+        share.extend_from_slice(encapsulation_key_bytes.as_ref());
+        share.extend_from_slice(&x25519_public);
+
+        let state = X25519MlKem768ClientState {
+            ml_kem_secret_key: Zeroizing::new(secret_key_bytes.as_ref().to_vec()),
+            x25519_secret,
+        };
+        Ok((share, state))
+    }
+
+    fn server_respond(client_share: &[u8]) -> Result<(Vec<u8>, SharedSecret), KeyExchangeError> {
+        if client_share.len() != Self::CLIENT_SHARE_BYTES {
+            return Err(KeyExchangeError::ShareLength);
+        }
+        let (ml_kem_public_key, client_x25519_public) =
+            client_share.split_at(ML_KEM_768_PUBLIC_KEY_BYTES);
+
+        let x25519_secret = random_x25519_secret()?;
+        let server_x25519_public =
+            x25519_dalek::x25519(*x25519_secret, x25519_dalek::X25519_BASEPOINT_BYTES);
+        let client_x25519_public: &[u8; X25519_PUBLIC_KEY_BYTES] = client_x25519_public
+            .try_into()
+            .expect("client share length was checked");
+        let x25519_shared = x25519_dalek::x25519(*x25519_secret, *client_x25519_public);
+        reject_all_zero(&x25519_shared)?;
+
+        let encapsulation_key = kem::EncapsulationKey::new(&kem::ML_KEM_768, ml_kem_public_key)
+            .map_err(|_| KeyExchangeError::EncapsulationKey)?;
+        let (ciphertext, ml_kem_shared) = encapsulation_key
+            .encapsulate()
+            .map_err(|_| KeyExchangeError::EncapsulationKey)?;
+
+        let mut share = Vec::with_capacity(Self::SERVER_SHARE_BYTES);
+        share.extend_from_slice(ciphertext.as_ref());
+        share.extend_from_slice(&server_x25519_public);
+
+        Ok((
+            share,
+            combine_secrets(ml_kem_shared.as_ref(), &x25519_shared),
+        ))
+    }
+
+    fn client_finish(
+        state: Self::ClientState,
+        server_share: &[u8],
+    ) -> Result<SharedSecret, KeyExchangeError> {
+        if server_share.len() != Self::SERVER_SHARE_BYTES {
+            return Err(KeyExchangeError::ShareLength);
+        }
+        let (ciphertext_bytes, server_x25519_public) =
+            server_share.split_at(ML_KEM_768_CIPHERTEXT_BYTES);
+        let server_x25519_public: &[u8; X25519_PUBLIC_KEY_BYTES] = server_x25519_public
+            .try_into()
+            .expect("server share length was checked");
+
+        let decapsulation_key =
+            kem::DecapsulationKey::new(&kem::ML_KEM_768, &state.ml_kem_secret_key)
+                .map_err(|_| KeyExchangeError::MlKem)?;
+        let ml_kem_shared = decapsulation_key
+            .decapsulate(kem::Ciphertext::from(ciphertext_bytes))
+            .map_err(|_| KeyExchangeError::MlKem)?;
+
+        let x25519_shared = x25519_dalek::x25519(*state.x25519_secret, *server_x25519_public);
+        reject_all_zero(&x25519_shared)?;
+
+        Ok(combine_secrets(ml_kem_shared.as_ref(), &x25519_shared))
+    }
+}
+
+fn random_x25519_secret() -> Result<Zeroizing<[u8; X25519_PUBLIC_KEY_BYTES]>, KeyExchangeError> {
+    let mut secret = Zeroizing::new([0; X25519_PUBLIC_KEY_BYTES]);
+    getrandom::getrandom(&mut secret[..]).map_err(|_| KeyExchangeError::Randomness)?;
+    Ok(secret)
+}
+
+fn reject_all_zero(shared: &[u8; X25519_PUBLIC_KEY_BYTES]) -> Result<(), KeyExchangeError> {
+    if bool::from(shared.ct_eq(&[0; X25519_PUBLIC_KEY_BYTES])) {
+        return Err(KeyExchangeError::NonContributoryKey);
+    }
+    Ok(())
+}
+
+fn combine_secrets(
+    ml_kem_shared: &[u8],
+    x25519_shared: &[u8; X25519_PUBLIC_KEY_BYTES],
+) -> SharedSecret {
+    let ml_kem_shared: &[u8; ML_KEM_SHARED_SECRET_BYTES] = ml_kem_shared
+        .try_into()
+        .expect("ML-KEM-768 shared secret is 32 bytes");
+    let mut combined = [0; SHARED_SECRET_BYTES];
+    combined[..ML_KEM_SHARED_SECRET_BYTES].copy_from_slice(ml_kem_shared);
+    combined[ML_KEM_SHARED_SECRET_BYTES..].copy_from_slice(x25519_shared);
+    SharedSecret(combined)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[allow(deprecated)]
+    use ml_kem::ExpandedKeyEncoding;
+    use ml_kem::KeyExport;
+    use ml_kem::{DecapsulationKey as MlKemDecapsulationKey, MlKem768, Seed};
+    use serde::Deserialize;
+
+    const ML_KEM_SEED: [u8; 64] = [0xa1; 64];
+    const ENCAPSULATION_SEED: [u8; 32] = [0x5c; 32];
+    const CLIENT_X25519_SECRET: [u8; 32] = [0xc3; 32];
+    const SERVER_X25519_SECRET: [u8; 32] = [0x3c; 32];
+
+    #[derive(Deserialize)]
+    struct Fixture {
+        ml_kem_seed: String,
+        encapsulation_seed: String,
+        client_x25519_secret: String,
+        server_x25519_secret: String,
+        ml_kem_secret_key: String,
+        client_share: String,
+        server_share: String,
+        ml_kem_shared_secret: String,
+        x25519_shared_secret: String,
+        shared_secret: String,
+    }
+
+    impl Fixture {
+        fn load() -> Self {
+            serde_json::from_str(include_str!("testdata/x25519mlkem768.json"))
+                .expect("fixture parses")
+        }
+
+        fn generated() -> Self {
+            let decapsulation_key =
+                MlKemDecapsulationKey::<MlKem768>::from_seed(Seed::from(ML_KEM_SEED));
+            #[allow(deprecated)]
+            let ml_kem_secret_key = decapsulation_key.to_expanded_bytes();
+            let encapsulation_key = decapsulation_key.encapsulation_key();
+            let encapsulation_key_bytes = encapsulation_key.to_bytes();
+            let (ciphertext, ml_kem_shared) =
+                encapsulation_key.encapsulate_deterministic(&ml_kem::B32::from(ENCAPSULATION_SEED));
+
+            let client_x25519_public =
+                x25519_dalek::x25519(CLIENT_X25519_SECRET, x25519_dalek::X25519_BASEPOINT_BYTES);
+            let server_x25519_public =
+                x25519_dalek::x25519(SERVER_X25519_SECRET, x25519_dalek::X25519_BASEPOINT_BYTES);
+
+            let mut client_share = Vec::with_capacity(X25519MlKem768::CLIENT_SHARE_BYTES);
+            client_share.extend_from_slice(encapsulation_key_bytes.as_ref());
+            client_share.extend_from_slice(&client_x25519_public);
+
+            let mut server_share = Vec::with_capacity(X25519MlKem768::SERVER_SHARE_BYTES);
+            server_share.extend_from_slice(ciphertext.as_ref());
+            server_share.extend_from_slice(&server_x25519_public);
+
+            let client_x25519_shared =
+                x25519_dalek::x25519(CLIENT_X25519_SECRET, server_x25519_public);
+            let server_x25519_shared =
+                x25519_dalek::x25519(SERVER_X25519_SECRET, client_x25519_public);
+            assert_eq!(client_x25519_shared, server_x25519_shared);
+
+            let mut shared_secret = Vec::with_capacity(SHARED_SECRET_BYTES);
+            shared_secret.extend_from_slice(ml_kem_shared.as_ref());
+            shared_secret.extend_from_slice(&server_x25519_shared);
+
+            Self {
+                ml_kem_seed: hex::encode(ML_KEM_SEED),
+                encapsulation_seed: hex::encode(ENCAPSULATION_SEED),
+                client_x25519_secret: hex::encode(CLIENT_X25519_SECRET),
+                server_x25519_secret: hex::encode(SERVER_X25519_SECRET),
+                ml_kem_secret_key: hex::encode(ml_kem_secret_key),
+                client_share: hex::encode(client_share),
+                server_share: hex::encode(server_share),
+                ml_kem_shared_secret: hex::encode(ml_kem_shared.as_slice()),
+                x25519_shared_secret: hex::encode(server_x25519_shared),
+                shared_secret: hex::encode(shared_secret),
+            }
+        }
+    }
+
+    fn fixture_bytes(fixture: &Fixture, field: fn(&Fixture) -> &str) -> Vec<u8> {
+        hex::decode(field(fixture)).expect("fixture hex decodes")
+    }
+
+    fn array<const N: usize>(bytes: &[u8]) -> [u8; N] {
+        bytes
+            .try_into()
+            .expect("fixture field has the expected length")
+    }
+
+    #[test]
+    fn wire_constants_match_the_rfc_layout() {
+        assert_eq!(X25519MlKem768::NAME, "X25519MLKEM768");
+        assert_eq!(X25519MlKem768::CLIENT_SHARE_BYTES, 1216);
+        assert_eq!(X25519MlKem768::SERVER_SHARE_BYTES, 1120);
+    }
+
+    #[test]
+    fn client_and_server_reach_the_same_secret() {
+        let (client_share, state) = X25519MlKem768::client_start().expect("client start");
+        assert_eq!(client_share.len(), X25519MlKem768::CLIENT_SHARE_BYTES);
+
+        let (server_share, server_secret) =
+            X25519MlKem768::server_respond(&client_share).expect("server respond");
+        assert_eq!(server_share.len(), X25519MlKem768::SERVER_SHARE_BYTES);
+
+        let client_secret =
+            X25519MlKem768::client_finish(state, &server_share).expect("client finish");
+        assert_eq!(client_secret.as_bytes()[..], server_secret.as_bytes()[..]);
+    }
+
+    #[test]
+    fn committed_fixture_matches_regeneration() {
+        let committed = Fixture::load();
+        let generated = Fixture::generated();
+        for (name, committed, generated) in [
+            (
+                "ml_kem_seed",
+                &committed.ml_kem_seed,
+                &generated.ml_kem_seed,
+            ),
+            (
+                "encapsulation_seed",
+                &committed.encapsulation_seed,
+                &generated.encapsulation_seed,
+            ),
+            (
+                "client_x25519_secret",
+                &committed.client_x25519_secret,
+                &generated.client_x25519_secret,
+            ),
+            (
+                "server_x25519_secret",
+                &committed.server_x25519_secret,
+                &generated.server_x25519_secret,
+            ),
+            (
+                "ml_kem_secret_key",
+                &committed.ml_kem_secret_key,
+                &generated.ml_kem_secret_key,
+            ),
+            (
+                "client_share",
+                &committed.client_share,
+                &generated.client_share,
+            ),
+            (
+                "server_share",
+                &committed.server_share,
+                &generated.server_share,
+            ),
+            (
+                "ml_kem_shared_secret",
+                &committed.ml_kem_shared_secret,
+                &generated.ml_kem_shared_secret,
+            ),
+            (
+                "x25519_shared_secret",
+                &committed.x25519_shared_secret,
+                &generated.x25519_shared_secret,
+            ),
+            (
+                "shared_secret",
+                &committed.shared_secret,
+                &generated.shared_secret,
+            ),
+        ] {
+            assert_eq!(committed, generated, "fixture field {name} drifted");
+        }
+    }
+
+    #[test]
+    fn aws_lc_rs_client_half_reaches_the_fixture_secret() {
+        let fixture = Fixture::load();
+        let server_share = hex_decode(&fixture.server_share);
+        let ml_kem_secret_key = hex_decode(&fixture.ml_kem_secret_key);
+
+        let decapsulation_key = kem::DecapsulationKey::new(&kem::ML_KEM_768, &ml_kem_secret_key)
+            .expect("fixture ML-KEM secret key imports");
+        let ciphertext = kem::Ciphertext::from(&server_share[..ML_KEM_768_CIPHERTEXT_BYTES]);
+        let ml_kem_shared = decapsulation_key
+            .decapsulate(ciphertext)
+            .expect("fixture ciphertext decapsulates");
+        assert_eq!(
+            ml_kem_shared.as_ref(),
+            fixture_bytes(&fixture, |f| &f.ml_kem_shared_secret),
+        );
+
+        let server_x25519_public: [u8; X25519_PUBLIC_KEY_BYTES] = server_share
+            [ML_KEM_768_CIPHERTEXT_BYTES..]
+            .try_into()
+            .unwrap();
+        let client_x25519_secret = array(&hex_decode(&fixture.client_x25519_secret));
+        let x25519_shared = x25519_dalek::x25519(client_x25519_secret, server_x25519_public);
+        assert_eq!(
+            x25519_shared,
+            fixture_bytes(&fixture, |f| &f.x25519_shared_secret).as_slice(),
+        );
+
+        let mut combined = Vec::with_capacity(SHARED_SECRET_BYTES);
+        combined.extend_from_slice(ml_kem_shared.as_ref());
+        combined.extend_from_slice(&x25519_shared);
+        assert_eq!(combined, fixture_bytes(&fixture, |f| &f.shared_secret));
+    }
+
+    #[test]
+    fn client_finish_recovers_the_fixture_secret() {
+        let fixture = Fixture::load();
+        let state = X25519MlKem768ClientState {
+            ml_kem_secret_key: Zeroizing::new(hex_decode(&fixture.ml_kem_secret_key)),
+            x25519_secret: Zeroizing::new(array(&hex_decode(&fixture.client_x25519_secret))),
+        };
+        let server_share = hex_decode(&fixture.server_share);
+
+        let secret = X25519MlKem768::client_finish(state, &server_share).expect("client finish");
+        assert_eq!(
+            secret.as_bytes()[..],
+            fixture_bytes(&fixture, |f| &f.shared_secret)[..]
+        );
+    }
+
+    #[test]
+    fn ml_kem_client_and_aws_lc_rs_server_half_agree() {
+        let decapsulation_key =
+            MlKemDecapsulationKey::<MlKem768>::from_seed(Seed::from(ML_KEM_SEED));
+        let encapsulation_key_bytes = decapsulation_key.encapsulation_key().to_bytes();
+        let client_x25519_public =
+            x25519_dalek::x25519(CLIENT_X25519_SECRET, x25519_dalek::X25519_BASEPOINT_BYTES);
+
+        let mut client_share = Vec::with_capacity(X25519MlKem768::CLIENT_SHARE_BYTES);
+        client_share.extend_from_slice(encapsulation_key_bytes.as_ref());
+        client_share.extend_from_slice(&client_x25519_public);
+
+        let (server_share, server_secret) =
+            X25519MlKem768::server_respond(&client_share).expect("server respond");
+
+        let ciphertext =
+            ml_kem::Ciphertext::<MlKem768>::try_from(&server_share[..ML_KEM_768_CIPHERTEXT_BYTES])
+                .expect("server share carries a ciphertext");
+        let ml_kem_shared = ml_kem::Decapsulate::decapsulate(&decapsulation_key, &ciphertext);
+
+        let server_x25519_public: [u8; X25519_PUBLIC_KEY_BYTES] = server_share
+            [ML_KEM_768_CIPHERTEXT_BYTES..]
+            .try_into()
+            .unwrap();
+        let x25519_shared = x25519_dalek::x25519(CLIENT_X25519_SECRET, server_x25519_public);
+
+        let mut combined = Vec::with_capacity(SHARED_SECRET_BYTES);
+        combined.extend_from_slice(ml_kem_shared.as_ref());
+        combined.extend_from_slice(&x25519_shared);
+        assert_eq!(combined[..], server_secret.as_bytes()[..]);
+    }
+
+    #[test]
+    fn server_respond_rejects_shares_of_the_wrong_length() {
+        let undersized = vec![0x11; X25519MlKem768::CLIENT_SHARE_BYTES - 1];
+        let oversized = vec![0x11; X25519MlKem768::CLIENT_SHARE_BYTES + 1];
+        assert_eq!(
+            X25519MlKem768::server_respond(&undersized).unwrap_err(),
+            KeyExchangeError::ShareLength
+        );
+        assert_eq!(
+            X25519MlKem768::server_respond(&oversized).unwrap_err(),
+            KeyExchangeError::ShareLength
+        );
+    }
+
+    #[test]
+    fn server_respond_rejects_unreduced_ml_kem_coefficients() {
+        let (client_share, _state) = X25519MlKem768::client_start().expect("client start");
+        let mut share = client_share;
+        share[..3].fill(0xff);
+        assert_eq!(
+            X25519MlKem768::server_respond(&share).unwrap_err(),
+            KeyExchangeError::EncapsulationKey
+        );
+    }
+
+    #[test]
+    fn server_respond_rejects_a_zero_x25519_public_key() {
+        let (client_share, _state) = X25519MlKem768::client_start().expect("client start");
+        let mut share = client_share;
+        let split = share.len() - X25519_PUBLIC_KEY_BYTES;
+        share[split..].fill(0);
+        assert_eq!(
+            X25519MlKem768::server_respond(&share).unwrap_err(),
+            KeyExchangeError::NonContributoryKey
+        );
+    }
+
+    #[test]
+    fn client_finish_rejects_shares_of_the_wrong_length() {
+        for length in [
+            X25519MlKem768::SERVER_SHARE_BYTES - 1,
+            X25519MlKem768::SERVER_SHARE_BYTES + 1,
+        ] {
+            let (_, state) = X25519MlKem768::client_start().expect("client start");
+            let share = vec![0x11; length];
+            assert_eq!(
+                X25519MlKem768::client_finish(state, &share).unwrap_err(),
+                KeyExchangeError::ShareLength
+            );
+        }
+    }
+
+    #[test]
+    fn client_finish_rejects_a_zero_x25519_public_key() {
+        let (_, state) = X25519MlKem768::client_start().expect("client start");
+        let mut share = vec![0x11; X25519MlKem768::SERVER_SHARE_BYTES];
+        share[ML_KEM_768_CIPHERTEXT_BYTES..].fill(0);
+        assert_eq!(
+            X25519MlKem768::client_finish(state, &share).unwrap_err(),
+            KeyExchangeError::NonContributoryKey
+        );
+    }
+
+    #[test]
+    fn debug_output_does_not_leak_secret_bytes() {
+        let secret = SharedSecret([0xab; SHARED_SECRET_BYTES]);
+        assert_eq!(format!("{secret:?}"), "SharedSecret(..)");
+
+        let state = X25519MlKem768ClientState {
+            ml_kem_secret_key: Zeroizing::new(vec![0xcd; ML_KEM_768_SECRET_KEY_BYTES]),
+            x25519_secret: Zeroizing::new([0xef; X25519_PUBLIC_KEY_BYTES]),
+        };
+        assert_eq!(format!("{state:?}"), "X25519MlKem768ClientState(..)");
+    }
+
+    fn hex_decode(encoded: &str) -> Vec<u8> {
+        hex::decode(encoded).expect("fixture hex decodes")
+    }
+}
