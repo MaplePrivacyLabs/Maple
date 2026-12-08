@@ -1517,6 +1517,7 @@ chat-manage-integrations = Integrationen verwalten…
 chat-side-thread-hint = Nebengespräch; Nachrichten bleiben bis Esc hier
 chat-thinking = Denkt nach…
 chat-external-agents = Externe Agenten
+chat-maple-subagents = Maple-Subagenten
 chat-plan = Plan
 chat-starting = Maple wird gestartet…
 chat-opening-task = Aufgabe wird geöffnet…
@@ -2051,6 +2052,12 @@ runtime-timeline-external-completed = Externer Agent { $name } ({ $provider }) a
 runtime-timeline-external-failed = Externer Agent { $name } ({ $provider }) fehlgeschlagen.
 # $name is the external agent name and $provider is its provider. Neither is translated.
 runtime-timeline-external-cancelled = Externer Agent { $name } ({ $provider }) wurde unterbrochen.
+# $name is the Maple subagent ID and $model is its model name. Neither is translated.
+runtime-timeline-subagent-completed = Maple-Subagent { $name } ({ $model }) abgeschlossen.
+# $name is the Maple subagent ID and $model is its model name. Neither is translated.
+runtime-timeline-subagent-failed = Maple-Subagent { $name } ({ $model }) fehlgeschlagen.
+# $name is the Maple subagent ID and $model is its model name. Neither is translated.
+runtime-timeline-subagent-cancelled = Maple-Subagent { $name } ({ $model }) wurde unterbrochen.
 
 runtime-error-host-disconnected-current = Die Verbindung zum Maple-Host wurde getrennt
 

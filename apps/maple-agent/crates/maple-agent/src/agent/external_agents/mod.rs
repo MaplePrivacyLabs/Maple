@@ -544,18 +544,32 @@ impl ExternalAgentRegistry {
             record.activity = records::after_restart(record.activity);
             let agent_id = record.activity.agent_id.clone();
             let provider = record.activity.provider.clone();
-            let name = catalog::entry(&provider)
-                .map_or_else(|| provider.clone(), |entry| entry.name.clone());
+            let entry = catalog::entry(&provider);
+            let name = entry.map_or_else(|| provider.clone(), |entry| entry.name.clone());
             if let Ok(data) = serde_json::to_value(&record) {
                 context.append_entry(records::AGENT_RECORD_ENTRY, Some(data));
             }
             // The same notice as a turn Stop ends, shown at once and kept.
             let id = format!("external-{agent_id}-restart-{}", unix_ms());
-            let text = format!("External agent {agent_id} ({name}) was interrupted.");
-            let label = AgentTimelineLabel {
-                kind: "external-cancelled".to_string(),
-                name: Some(agent_id.clone()),
-                detail: Some(name.clone()),
+            let (text, label) = if entry.is_some_and(CatalogEntry::is_built_in) {
+                let detail = record.activity.model.clone().unwrap_or(name);
+                (
+                    format!("Maple subagent {agent_id} ({detail}) was interrupted."),
+                    AgentTimelineLabel {
+                        kind: "subagent-cancelled".to_string(),
+                        name: Some(agent_id.clone()),
+                        detail: Some(detail),
+                    },
+                )
+            } else {
+                (
+                    format!("External agent {agent_id} ({name}) was interrupted."),
+                    AgentTimelineLabel {
+                        kind: "external-cancelled".to_string(),
+                        name: Some(agent_id.clone()),
+                        detail: Some(name.clone()),
+                    },
+                )
             };
             context.append_entry(
                 MAPLE_NOTICE_ENTRY,

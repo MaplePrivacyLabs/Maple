@@ -150,6 +150,7 @@ chat-loading-archived 538197aecb4268fa
 chat-loading-projects 0a264f531e7b8f70
 chat-loading-tasks 9b2f3155761a5782
 chat-manage-integrations 837d63140c402220
+chat-maple-subagents 4f9f370f021e2bd2
 chat-message-date e34e4dbfa4854478
 chat-mode 6867d6de72f3b6dc
 chat-mode-auto 93b16e9ddfd98563
@@ -1023,6 +1024,9 @@ runtime-timeline-skill-failed 1134bacf7e458fb2
 runtime-timeline-skill-loaded d571c15232a1e4b9
 runtime-timeline-skill-loading 04992a366caa7389
 runtime-timeline-stopped af35f61a38700aef
+runtime-timeline-subagent-cancelled 2a045873c3622a8e
+runtime-timeline-subagent-completed f6cfc8514dfb8bcb
+runtime-timeline-subagent-failed 582a1013d378bc44
 runtime-timeline-terminal 722369d14a1c8cbd
 runtime-timeline-thinking cff0888879c57f39
 runtime-timeline-tool-detail 084413c44ed5ffaf

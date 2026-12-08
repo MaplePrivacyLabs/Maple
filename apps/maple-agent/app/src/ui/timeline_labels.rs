@@ -88,6 +88,21 @@ pub(crate) fn body(item: &AgentTimelineItem, cache: &MessageCache) -> Option<Sha
                 ],
             )
         }
+        "subagent-completed" | "subagent-failed" | "subagent-cancelled" => {
+            let label = item.label.as_ref()?;
+            let key = match label.kind.as_str() {
+                "subagent-completed" => "runtime-timeline-subagent-completed",
+                "subagent-failed" => "runtime-timeline-subagent-failed",
+                _ => "runtime-timeline-subagent-cancelled",
+            };
+            cache.get(
+                key,
+                [
+                    ("name", label.name.clone()?.into()),
+                    ("model", label.detail.clone()?.into()),
+                ],
+            )
+        }
         "error-usage" => tr("runtime-timeline-error-usage-body"),
         "stopped" => tr("runtime-timeline-stopped"),
         "model-switched" => cache.get(
@@ -136,4 +151,64 @@ pub(crate) fn tool_label(item: &AgentTimelineItem, _cache: &MessageCache) -> Opt
         "grep" => tr("runtime-timeline-search"),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maple_agent::agent::AgentTimelineLabel;
+
+    fn notice(kind: &str, name: &str, detail: &str) -> AgentTimelineItem {
+        AgentTimelineItem {
+            id: "n1".into(),
+            item_type: "notice".into(),
+            role: None,
+            call_id: None,
+            title: None,
+            text: None,
+            status: None,
+            input: None,
+            output: None,
+            created_ms: 0,
+            merge: "replace".into(),
+            revision: 0,
+            truncated: None,
+            live: None,
+            persisted: None,
+            label: Some(AgentTimelineLabel {
+                kind: kind.into(),
+                name: Some(name.into()),
+                detail: Some(detail.into()),
+            }),
+        }
+    }
+
+    #[test]
+    fn subagent_and_external_notices_use_distinct_wording() {
+        let cache = MessageCache::default();
+        assert_eq!(
+            body(
+                &notice("subagent-completed", "maple-2", "DeepSeek Uncensored"),
+                &cache
+            )
+            .as_deref(),
+            Some("Maple subagent maple-2 (DeepSeek Uncensored) finished.")
+        );
+        assert_eq!(
+            body(&notice("subagent-failed", "maple-2", "GLM Flash"), &cache).as_deref(),
+            Some("Maple subagent maple-2 (GLM Flash) failed.")
+        );
+        assert_eq!(
+            body(
+                &notice("subagent-cancelled", "maple-2", "Inkling Uncensored"),
+                &cache
+            )
+            .as_deref(),
+            Some("Maple subagent maple-2 (Inkling Uncensored) was interrupted.")
+        );
+        assert_eq!(
+            body(&notice("external-completed", "codex-1", "Codex"), &cache).as_deref(),
+            Some("External agent codex-1 (Codex) finished.")
+        );
+    }
 }

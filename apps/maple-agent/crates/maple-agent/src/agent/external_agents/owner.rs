@@ -381,6 +381,7 @@ impl ExternalAgent {
             external: Some(ExternalAgentRef {
                 provider: self.provider.clone(),
                 agent_id: self.agent_id.clone(),
+                model: None,
             }),
         })
     }
@@ -580,7 +581,7 @@ impl ExternalAgent {
 }
 
 impl AgentInfo {
-    pub(super) fn emit_subagent_started(&self, background: bool) {
+    pub(super) fn emit_subagent_started(&self, background: bool, model: Option<String>) {
         self.emit_run_event(AgentRunEvent::SubagentStarted {
             id: subagent_row_id(&self.agent_id),
             task: self.task.clone(),
@@ -588,6 +589,7 @@ impl AgentInfo {
             external: Some(ExternalAgentRef {
                 provider: self.provider.clone(),
                 agent_id: self.agent_id.clone(),
+                model,
             }),
         });
     }
@@ -801,22 +803,41 @@ pub(super) fn leave_turn_end(
         "structuredContent": { ACTIVITY_KEY: activity },
         "content": [],
     }));
+    let (notice_text, notice_label) = if info.entry.is_built_in() {
+        let detail = activity
+            .model
+            .as_deref()
+            .unwrap_or(info.entry.name.as_str())
+            .to_string();
+        (
+            format!(
+                "Maple subagent {} ({detail}) {}.",
+                info.agent_id,
+                outcome.verb()
+            ),
+            AgentTimelineLabel {
+                kind: format!("subagent-{}", outcome.status()),
+                name: Some(info.agent_id.clone()),
+                detail: Some(detail),
+            },
+        )
+    } else {
+        (
+            format!(
+                "External agent {} ({}) {}.",
+                info.agent_id,
+                info.entry.name,
+                outcome.verb()
+            ),
+            AgentTimelineLabel {
+                kind: format!("external-{}", outcome.status()),
+                name: Some(info.agent_id.clone()),
+                detail: Some(info.entry.name.clone()),
+            },
+        )
+    };
     info.emit_item(row);
-    info.notice(
-        context,
-        "end",
-        &format!(
-            "External agent {} ({}) {}.",
-            info.agent_id,
-            info.entry.name,
-            outcome.verb()
-        ),
-        AgentTimelineLabel {
-            kind: format!("external-{}", outcome.status()),
-            name: Some(info.agent_id.clone()),
-            detail: Some(info.entry.name.clone()),
-        },
-    );
+    info.notice(context, "end", &notice_text, notice_label);
     for_model
 }
 
@@ -1524,7 +1545,9 @@ impl Owner {
                 }
             }
             Effect::Row(item) => self.info.emit_item(item),
-            Effect::SubagentStarted { background } => self.info.emit_subagent_started(background),
+            Effect::SubagentStarted { background } => {
+                self.info.emit_subagent_started(background, None)
+            }
             Effect::SubagentActivity(label) => self.info.emit_subagent_activity(label),
             Effect::SubagentFinished => self.info.emit_subagent_finished(),
             Effect::Record(activity) => {

@@ -145,7 +145,7 @@ impl MapleInferenceTransport for OpenSecretClient {
 
 /// Maximum concurrent Maple chat completion streams per account. Keeps
 /// overlapping subagents from flooding the inference enclave.
-const MAX_CONCURRENT_COMPLETIONS: usize = 2;
+const MAX_CONCURRENT_COMPLETIONS: usize = 3;
 /// Maximum concurrent System One permission checks per account. Classifier
 /// calls finish quickly (~300 ms), so serializing them prevents bursts across
 /// concurrent subagents.

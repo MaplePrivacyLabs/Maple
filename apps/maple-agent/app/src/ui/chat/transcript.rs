@@ -1818,12 +1818,16 @@ pub(super) fn render_subagent_row(
                 .child(subagent.task.clone()),
         );
     if let Some(external) = &subagent.external {
+        let badge = match &external.model {
+            Some(model) => format!("{} · {model}", external.agent_id),
+            None => external.provider.clone(),
+        };
         row = row.child(
             div()
                 .flex_none()
                 .text_xs()
                 .text_color(gpui::rgb(theme::text_muted()))
-                .child(external.provider.clone()),
+                .child(badge),
         );
     }
     if subagent.background {
@@ -2307,7 +2311,10 @@ fn render_external_agent_activity(
     let muted = gpui::rgb(theme::text_muted());
     let secondary = gpui::rgb(theme::text_secondary());
     let mut body = div().flex().flex_col().gap_1p5().mt_1();
-    let mut meta = format!("{} · {}", activity.provider, activity.agent_id);
+    let mut meta = match &activity.model {
+        Some(model) => format!("{model} · {}", activity.agent_id),
+        None => format!("{} · {}", activity.provider, activity.agent_id),
+    };
     if let Some(error) = &activity.error {
         meta.push_str(" · ");
         meta.push_str(error);

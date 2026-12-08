@@ -912,6 +912,9 @@ pub struct AgentSubagent {
 pub struct ExternalAgentRef {
     pub provider: String,
     pub agent_id: String,
+    /// The model name shown for a Maple subagent, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// Where a tool result carries an external agent's activity.
@@ -924,6 +927,9 @@ pub const EXTERNAL_AGENT_ACTIVITY_KEY: &str = "mapleExternalAgent";
 pub struct ExternalAgentActivity {
     pub provider: String,
     pub agent_id: String,
+    /// The model label used for the turn, when the provider runs a named model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
     /// `running`, `waiting` (on its caller's answer), `completed`,

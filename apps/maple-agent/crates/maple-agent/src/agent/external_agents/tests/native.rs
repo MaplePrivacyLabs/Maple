@@ -462,11 +462,11 @@ async fn child_permission_card_belongs_to_parent_and_denial_prevents_execution()
         encoded["subagent"]["row"],
         json!({"runId":"external-maple-1","occurrence":1})
     );
-    assert_eq!(encoded["subagent"]["name"], "Maple (maple-1)");
+    assert_eq!(encoded["subagent"]["name"], "glm-5-3 (maple-1)");
     assert!(encoded.get("callId").is_none());
     assert_legacy_permission_prompt(encoded, prompt.reason);
     let target = prompt.subagent.unwrap();
-    assert_eq!(target.name, "Maple (maple-1)");
+    assert_eq!(target.name, "glm-5-3 (maple-1)");
     let runtime = harness.runtime().await;
     let live = runtime.external_agents.live_rows(&task).await;
     assert_eq!(live[0].live.as_ref(), Some(&target.row));
@@ -1033,7 +1033,7 @@ async fn a_background_subagent_reports_to_its_idle_task() {
         detail
             .timeline
             .iter()
-            .any(|item| item.text.as_deref() == Some("External agent maple-1 (Maple) finished."))
+            .any(|item| item.text.as_deref() == Some("Maple subagent maple-1 (glm-5-3) finished."))
     );
     assert!(!detail.timeline.iter().any(|item| {
         item.text
@@ -1391,7 +1391,7 @@ async fn restart_reports_an_interrupted_child_once_and_agent_send_continues_its_
         .timeline
         .iter()
         .filter(|item| {
-            item.text.as_deref() == Some("External agent maple-1 (Maple) was interrupted.")
+            item.text.as_deref() == Some("Maple subagent maple-1 (glm-5-3) was interrupted.")
         })
         .count();
     assert_eq!(notices, 1);
@@ -1563,7 +1563,7 @@ async fn a_finished_turn_never_reopens_a_closed_task_to_report() {
         !detail
             .timeline
             .iter()
-            .any(|item| item.text.as_deref() == Some("External agent maple-1 (Maple) finished."))
+            .any(|item| item.text.as_deref() == Some("Maple subagent maple-1 (Maple) finished."))
     );
     assert_eq!(harness.faux.requests().len(), 1);
 }
@@ -1810,7 +1810,7 @@ async fn an_unload_that_starts_during_a_report_takes_nothing_more_from_it() {
             .iter()
             .any(|item| item.text.as_deref() == Some(text))
     };
-    assert!(shown("External agent maple-1 (Maple) finished."));
+    assert!(shown("Maple subagent maple-1 (Maple) finished."));
     assert!(!shown(
         "The task could not be resumed. Send a message to read the agent's result."
     ));
@@ -2347,4 +2347,179 @@ async fn stopping_a_background_maple_subagent_does_not_wake_an_idle_parent() {
     assert_eq!(finished(&mut follow_up).await, AgentRunTerminal::Completed);
     let context = serde_json::to_string(&harness.faux.requests()[3].context.messages).unwrap();
     assert!(context.contains("Status: cancelled"), "{context}");
+}
+
+#[tokio::test]
+async fn parallel_starts_keep_call_order_ids_and_carry_catalog_model_labels() {
+    let harness = Harness::new().await;
+    let task = maple_task(&harness).await;
+    harness
+        .serve_catalog(json!({
+            "object": "list",
+            "data": [
+                {"id": "inkling-uncensored", "short_name": "Inkling Uncensored"},
+                {"id": "deepseek-uncensored", "short_name": "DeepSeek Uncensored"},
+                {"id": "glm-4-5-flash", "short_name": "GLM Flash"}
+            ]
+        }))
+        .await;
+    harness.faux.push_message(vec![
+        faux_tool_call(
+            AGENT_START_TOOL,
+            json!({
+                "provider": "maple",
+                "model": "inkling-uncensored",
+                "prompt": "Subagent 1 of 3",
+                "background": true
+            }),
+        ),
+        faux_tool_call(
+            AGENT_START_TOOL,
+            json!({
+                "provider": "maple",
+                "model": "deepseek-uncensored",
+                "prompt": "Subagent 2 of 3",
+                "background": true
+            }),
+        ),
+        faux_tool_call(
+            AGENT_START_TOOL,
+            json!({
+                "provider": "maple",
+                "model": "glm-4-5-flash",
+                "prompt": "Subagent 3 of 3",
+                "background": true
+            }),
+        ),
+    ]);
+    // 1st and 3rd hang; 2nd completes quickly so we can verify its notice.
+    harness.faux.push_hang();
+    harness.faux.push_text("DeepSeek report ready.");
+    harness.faux.push_hang();
+    harness.faux.push_text("Launched all three.");
+    harness.faux.push_text("Received DeepSeek report.");
+
+    let mut run = harness.send(&task, "Delegate three models").await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+
+    // Every SubagentStarted event preserves call order and carries its catalog model label.
+    eventually(|| {
+        harness
+            .recorder
+            .events()
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    AgentServiceEvent::Run {
+                        event: AgentRunEvent::SubagentStarted { .. },
+                        ..
+                    }
+                )
+            })
+            .count()
+            == 3
+    })
+    .await;
+
+    let mut started: Vec<(String, String, Option<String>)> = harness
+        .recorder
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            AgentServiceEvent::Run {
+                event:
+                    AgentRunEvent::SubagentStarted {
+                        task,
+                        external: Some(ext),
+                        ..
+                    },
+                ..
+            } => Some((ext.agent_id, task, ext.model)),
+            _ => None,
+        })
+        .collect();
+    started.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        started,
+        vec![
+            (
+                "maple-1".into(),
+                "Subagent 1 of 3".into(),
+                Some("Inkling Uncensored".into())
+            ),
+            (
+                "maple-2".into(),
+                "Subagent 2 of 3".into(),
+                Some("DeepSeek Uncensored".into())
+            ),
+            (
+                "maple-3".into(),
+                "Subagent 3 of 3".into(),
+                Some("GLM Flash".into())
+            ),
+        ]
+    );
+
+    // Wait for the one that completed and check its Maple subagent notice.
+    eventually(|| {
+        harness.recorder.events().iter().any(|event| {
+            matches!(
+                event,
+                AgentServiceEvent::TimelineItem { item, .. }
+                    if item.label.as_ref().is_some_and(|label| label.kind == "subagent-completed")
+            )
+        })
+    })
+    .await;
+
+    let notice = harness
+        .recorder
+        .events()
+        .into_iter()
+        .find_map(|event| match event {
+            AgentServiceEvent::TimelineItem { item, .. }
+                if item
+                    .label
+                    .as_ref()
+                    .is_some_and(|label| label.kind == "subagent-completed") =>
+            {
+                Some(item)
+            }
+            _ => None,
+        })
+        .expect("subagent completion notice");
+    let label = notice.label.as_ref().unwrap();
+    assert_eq!(label.kind, "subagent-completed");
+    let finished_id = label.name.as_deref().unwrap();
+    let finished_model = label.detail.as_deref().unwrap();
+    assert_eq!(
+        notice.text.as_deref(),
+        Some(format!("Maple subagent {finished_id} ({finished_model}) finished.").as_str())
+    );
+
+    // Remaining running subagents snapshot carries model labels and excludes the finished one.
+    let mut remaining: Vec<(String, Option<String>)> = harness
+        .handle
+        .session_subagents(&task)
+        .await
+        .into_iter()
+        .filter_map(|row| row.external.map(|ext| (ext.agent_id, ext.model)))
+        .collect();
+    remaining.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(remaining.len(), 2, "{remaining:?}");
+    assert!(!remaining.iter().any(|(id, _)| id == finished_id));
+    for (_, model) in &remaining {
+        assert!(model.is_some());
+    }
+
+    // Stop the remaining two cleanly.
+    for (id, _) in remaining {
+        harness
+            .handle
+            .cancel_external_agent(&task, &id)
+            .await
+            .unwrap();
+    }
+    assert!(harness.handle.session_subagents(&task).await.is_empty());
 }

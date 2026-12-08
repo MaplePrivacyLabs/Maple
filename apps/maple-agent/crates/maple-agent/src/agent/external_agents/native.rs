@@ -72,17 +72,25 @@ impl ExternalAgentRegistry {
         recorded: &HashSet<String>,
     ) -> Result<AgentToolResult, String> {
         let runtime = self.host.runtime.upgrade().ok_or("Agent runtime stopped")?;
-        if self
-            .sessions
-            .lock()
-            .await
-            .get(&call.session_id)
-            .map_or(recorded.len() >= super::MAX_AGENTS_PER_SESSION, |session| {
-                session.full(recorded)
-            })
-        {
-            return Err(too_many_agents());
-        }
+        // Reserve the agent ID in call order before `prepare` hits blocking
+        // storage and session setup, so parallel starts stay numbered as the
+        // model issued them.
+        let agent_id = {
+            let sessions = self.sessions.lock().await;
+            if sessions
+                .get(&call.session_id)
+                .map_or(recorded.len() >= super::MAX_AGENTS_PER_SESSION, |session| {
+                    session.full(recorded)
+                })
+            {
+                return Err(too_many_agents());
+            }
+            format!(
+                "{}-{}",
+                entry.id,
+                self.next_agent.fetch_add(1, Ordering::Relaxed)
+            )
+        };
         let parent = runtime
             .subagent_parent(&call.session_id)
             .await
@@ -107,11 +115,6 @@ impl ExternalAgentRegistry {
             if session.full(recorded) {
                 return Err(too_many_agents());
             }
-            let agent_id = format!(
-                "{}-{}",
-                entry.id,
-                self.next_agent.fetch_add(1, Ordering::Relaxed)
-            );
             let info = AgentInfo {
                 entry,
                 agent_id: agent_id.clone(),
@@ -572,6 +575,7 @@ impl NativeAgent {
             external: Some(ExternalAgentRef {
                 provider: self.info().provider.clone(),
                 agent_id: self.info().agent_id.clone(),
+                model: view.activity.model.clone(),
             }),
         })
     }
@@ -670,18 +674,20 @@ pub(in crate::agent) struct SubagentApprovalTarget(Arc<OnceLock<Weak<Shared>>>);
 impl SubagentApprovalTarget {
     pub(in crate::agent) fn target(&self) -> Option<AgentSubagentPermission> {
         let shared = self.0.get()?.upgrade()?;
-        let (row, row_id) = {
+        let (row, row_id, model) = {
             let view = lock(&shared.view);
             view.running?;
             (
                 shared.live_identity(view.activity.turns),
                 view.row_id.clone(),
+                view.activity.model.clone(),
             )
         };
+        let label = model.as_deref().unwrap_or(&shared.info.entry.name);
         Some(AgentSubagentPermission {
             row,
             persisted: shared.info.persisted_row(&row_id),
-            name: format!("{} ({})", shared.info.entry.name, shared.info.agent_id),
+            name: format!("{label} ({})", shared.info.agent_id),
         })
     }
 
@@ -1087,13 +1093,24 @@ impl Owner {
                 .await;
         }
         turn.options.apply(&self.child).await;
+        let model_label = match (self.child.model(), info.host.runtime.upgrade()) {
+            (Some(model), Some(runtime)) => tokio::select! {
+                biased;
+                () = caller.cancelled() => return Err(START_CANCELLED.to_string()),
+                () = info.cancel.cancelled() => return Err(START_CANCELLED.to_string()),
+                label = runtime.cached_model_label(&model.id) => Some(label),
+            },
+            (Some(model), None) => Some(model.id),
+            (None, _) => None,
+        };
         let working = self.admission.enter(&info.session_id);
         // Recorded before the turn shows or its caller hears it started, so a
         // restart from here on finds it working. Setting the turn up can wait
         // on the task's lock: a turn whose caller stopped meanwhile, or whose
         // subagent ended, is neither recorded nor started, and nothing of it
         // shows.
-        let activity = self.shared.next_activity();
+        let mut activity = self.shared.next_activity();
+        activity.model = model_label.clone();
         if !record_start(&self.shared, &activity, caller).await {
             return Err(START_CANCELLED.into());
         }
@@ -1102,7 +1119,7 @@ impl Owner {
         }
         let number = self.shared.begin(row_id, turn.background, activity.clone());
         log::info!("Maple subagent {} turn starts", info.agent_id);
-        info.emit_subagent_started(turn.background);
+        info.emit_subagent_started(turn.background, model_label);
         self.shared.publish(None, false);
         let stop = info.cancel.child_token();
         if caller.is_cancelled() {

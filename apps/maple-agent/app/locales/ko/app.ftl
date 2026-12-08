@@ -1466,6 +1466,7 @@ chat-manage-integrations = 연동 관리…
 chat-side-thread-hint = 곁가지 스레드예요. Esc를 누를 때까지 메시지가 여기에 머물러요
 chat-thinking = 생각하는 중…
 chat-external-agents = 외부 에이전트
+chat-maple-subagents = Maple 서브에이전트
 chat-plan = 계획
 chat-starting = Maple 시작하는 중…
 chat-opening-task = 작업 여는 중…
@@ -1971,6 +1972,12 @@ runtime-timeline-external-completed = 외부 에이전트 { $name } ({ $provider
 runtime-timeline-external-failed = 외부 에이전트 { $name } ({ $provider }) 작업이 실패했어요.
 # $name is the external agent name and $provider is its provider. Neither is translated.
 runtime-timeline-external-cancelled = 외부 에이전트 { $name } ({ $provider }) 작업이 중단됐어요.
+# $name is the Maple subagent ID and $model is its model name. Neither is translated.
+runtime-timeline-subagent-completed = Maple 서브에이전트 { $name } ({ $model }) 작업이 완료됐어요.
+# $name is the Maple subagent ID and $model is its model name. Neither is translated.
+runtime-timeline-subagent-failed = Maple 서브에이전트 { $name } ({ $model }) 작업이 실패했어요.
+# $name is the Maple subagent ID and $model is its model name. Neither is translated.
+runtime-timeline-subagent-cancelled = Maple 서브에이전트 { $name } ({ $model }) 작업이 중단됐어요.
 
 runtime-error-host-disconnected-current = Maple 호스트 연결이 끊어졌어요
 

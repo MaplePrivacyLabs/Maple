@@ -372,7 +372,7 @@ async fn a_read_only_subagents_mcp_call_asks_on_its_row_and_a_denial_blocks_it()
     let (request_id, prompt) = permission_card(&harness, &task, 0).await;
     assert_eq!(prompt.tool, "mcp__fake__echo");
     let target = prompt.subagent.unwrap();
-    assert_eq!(target.name, "Maple (maple-1)");
+    assert_eq!(target.name, "glm-5-3 (maple-1)");
     let live = runtime.external_agents.live_rows(&task).await;
     assert_eq!(live[0].live.as_ref(), Some(&target.row));
     assert!(
