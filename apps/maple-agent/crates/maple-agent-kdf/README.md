@@ -8,6 +8,5 @@ parameters and supplies the locked output buffer.
 [RustCrypto issue #957](https://github.com/RustCrypto/password-hashes/issues/957)
 
 Rust compiles the generic `Vec<Block>` wipe in the crate that calls it.
-Keeping that call in a crate built at `opt-level = 1` keeps the wipe fast
-while the rest of the Agent workspace builds at `opt-level = 0` in dev and
-test builds.
+Keeping that call in a crate pinned to `opt-level = 1` keeps the wipe fast
+whatever level the rest of the Agent workspace uses in dev and test builds.
