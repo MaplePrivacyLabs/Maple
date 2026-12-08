@@ -762,14 +762,13 @@ mod tests {
 
     #[test]
     fn smaller_alternate_rejects_a_prompt_at_its_context_boundary() {
-        // Synthetic pairing exercises the generic guard: the current Auto tiers
-        // have equal-size windows, but Kimi is smaller than a 1M preferred model.
+        // Exercise the generic guard with a smaller, synthetic alternate.
         let preferred_window = model_context_window(DEEPSEEK_V4_1_FLASH_MODEL_ID);
-        let candidate_window = model_context_window(KIMI_K3_1_PRO_MODEL_ID);
+        let candidate_window = model_context_window(GLM_5_3_MODEL_ID);
         assert!(candidate_window < preferred_window);
         for tokens in [candidate_window - 1, candidate_window, candidate_window + 1] {
             let rejection = incompatible_alternate(
-                KIMI_K3_1_PRO_MODEL_ID,
+                GLM_5_3_MODEL_ID,
                 preferred_window,
                 &AutoModelRequirements {
                     prompt_tokens: PromptTokenEstimate::Known(tokens),
@@ -792,7 +791,7 @@ mod tests {
         // Synthetic smaller-window pairing keeps the lazy exact-count contract
         // covered without changing the production Auto candidate lists.
         let preferred_window = model_context_window(DEEPSEEK_V4_1_FLASH_MODEL_ID);
-        let candidate_window = model_context_window(KIMI_K3_1_PRO_MODEL_ID);
+        let candidate_window = model_context_window(GLM_5_3_MODEL_ID);
         let calls = std::cell::Cell::new(0usize);
         let exact = || {
             calls.set(calls.get() + 1);
@@ -802,7 +801,7 @@ mod tests {
 
         // A byte bound below the window admits the alternate without counting.
         let rejection = incompatible_alternate(
-            KIMI_K3_1_PRO_MODEL_ID,
+            GLM_5_3_MODEL_ID,
             preferred_window,
             &AutoModelRequirements {
                 vision: false,
@@ -821,7 +820,7 @@ mod tests {
         // Repeated checks above the window share a single exact count.
         for _ in 0..2 {
             let rejection = incompatible_alternate(
-                KIMI_K3_1_PRO_MODEL_ID,
+                GLM_5_3_MODEL_ID,
                 preferred_window,
                 &AutoModelRequirements {
                     vision: false,
@@ -838,7 +837,7 @@ mod tests {
             assert_eq!(calls.get(), 1);
         }
 
-        // Kimi's window equals GLM 5.3's, so Powerful never counts tokens, and
+        // Kimi's window is larger than GLM 5.3's, so Powerful skips counting, and
         // an unavailable candidate is rejected before any compatibility work.
         calls.set(0);
         let lookup_available = |_: &str| available();

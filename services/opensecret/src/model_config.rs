@@ -1266,9 +1266,11 @@ const MODEL_CONFIGS: &[ModelConfigEntry] = &[
         true,
         false,
         28,
-        262_144,
+        // Tinfoil raised the served window: https://github.com/tinfoilsh/confidential-kimi-k3-1-pro/commit/3f5aa5f48f71
+        1_048_576,
         KIMI_K3_1_PRO_RESPONSES_MODEL_CONFIG,
     )
+    .with_max_completion_tokens(262_144)
     .with_reasoning(KIMI_K3_1_PRO_REASONING)
     .in_group(ModelGroup::Capable)
     .with_developer_role_as_system()
@@ -1702,7 +1704,7 @@ mod tests {
         assert_eq!(model_context_window("glm-5-3"), 262_144);
         assert_eq!(model_context_window("glm-5-3-flash"), 1_048_576);
         assert_eq!(model_context_window(ERGO_MODEL_ID), 1_048_576);
-        assert_eq!(model_context_window("kimi-k3-1-pro"), 262_144);
+        assert_eq!(model_context_window("kimi-k3-1-pro"), 1_048_576);
         assert_eq!(model_context_window(INKLING_2_SMALL_MODEL_ID), 524_288);
         assert_eq!(
             model_context_window(INKLING_2_SMALL_UNCENSORED_MODEL_ID),
@@ -2442,7 +2444,15 @@ mod tests {
         assert_eq!(kimi["access"], "pro");
         assert_eq!(kimi["display_name"], "Kimi K3.1 Pro");
         assert_eq!(kimi["provider_id"], "kimi-k3-1-pro");
-        assert_eq!(kimi["context_window"], 262_144);
+        assert_eq!(kimi["context_window"], 1_048_576);
+        assert_eq!(kimi["max_completion_tokens"], 262_144);
+        let listed_models = openai_models_response();
+        let listed_kimi = catalog_model(&listed_models, KIMI_K3_1_PRO_MODEL_ID);
+        assert_eq!(listed_kimi["context_window"], kimi["context_window"]);
+        assert_eq!(
+            listed_kimi["max_completion_tokens"],
+            kimi["max_completion_tokens"]
+        );
         assert_eq!(kimi["input_modalities"], json!(["text", "image"]));
         assert_eq!(kimi["output_modalities"], json!(["text"]));
         assert_eq!(kimi["parameter_size"], "2.8T");

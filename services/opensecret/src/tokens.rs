@@ -102,7 +102,7 @@ mod tests {
         assert_eq!(model_max_ctx("gemma4-31b"), 262_144);
         assert_eq!(model_max_ctx("glm-5-3"), 262_144);
         assert_eq!(model_max_ctx("glm-5-3-flash"), 1_048_576);
-        assert_eq!(model_max_ctx("kimi-k3-1-pro"), 262_144);
+        assert_eq!(model_max_ctx("kimi-k3-1-pro"), 1_048_576);
         assert_eq!(model_max_ctx("inkling-2-small"), 524_288);
         assert_eq!(model_max_ctx("inkling-2-small-uncensored"), 1_048_576);
         assert_eq!(model_max_ctx("deepseek-v4-1-flash"), 1_048_576);
