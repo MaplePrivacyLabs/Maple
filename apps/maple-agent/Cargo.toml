@@ -33,12 +33,12 @@ maple-sdk = { path = "../../sdk/rust" }
 maple-proxy = { version = "0.5.0", path = "../../proxy" }
 
 [profile.dev]
+# Unoptimized workspace crates overflow a test thread's stack on Windows.
+opt-level = 1
 debug = "line-tables-only"
 
-[profile.dev.package."*"]
-opt-level = 1
-
-# Keep the Argon2 scratch buffer's byte-by-byte wipe optimized in dev builds.
+# Keep the Argon2 scratch buffer's byte-by-byte wipe optimized even if the
+# workspace level above is lowered.
 [profile.dev.package.maple-agent-kdf]
 opt-level = 1
 
