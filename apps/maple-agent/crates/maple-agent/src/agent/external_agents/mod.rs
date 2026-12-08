@@ -1171,7 +1171,7 @@ async fn end_agents(sessions: impl IntoIterator<Item = SessionAgents>, timeout: 
 
 fn too_many_agents() -> String {
     format!(
-        "This task already has {MAX_AGENTS_PER_SESSION} external agents. Reuse one with {AGENT_SEND_TOOL}."
+        "This task already has {MAX_AGENTS_PER_SESSION} agents (the per-task limit). {AGENT_CANCEL_TOOL} stops a running turn but does not delete an agent or free a slot. Reuse an existing agent with {AGENT_SEND_TOOL} (for Maple subagents, you can pass a different `model`)."
     )
 }
 

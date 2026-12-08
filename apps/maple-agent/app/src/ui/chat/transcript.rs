@@ -2315,6 +2315,29 @@ fn render_external_agent_activity(
         Some(model) => format!("{model} · {}", activity.agent_id),
         None => format!("{} · {}", activity.provider, activity.agent_id),
     };
+    let is_cancel = item
+        .label
+        .as_ref()
+        .is_some_and(|label| label.kind == "tool" && label.name.as_deref() == Some("agent_cancel"));
+    if is_cancel {
+        let status = match activity.status.as_str() {
+            "cancelled" => Some(tr("chat-status-stopped")),
+            "completed" => Some(tr("chat-status-done")),
+            "failed" => Some(tr("chat-status-failed")),
+            "running" => Some(tr("chat-status-running")),
+            "waiting" => Some(tr("chat-status-waiting")),
+            _ => None,
+        };
+        if let Some(status) = status {
+            meta.push_str(" · ");
+            meta.push_str(&status);
+        }
+        if let Some(error) = &activity.error {
+            meta.push_str(" · ");
+            meta.push_str(error);
+        }
+        return body.child(div().text_xs().text_color(muted).child(meta));
+    }
     if let Some(error) = &activity.error {
         meta.push_str(" · ");
         meta.push_str(error);

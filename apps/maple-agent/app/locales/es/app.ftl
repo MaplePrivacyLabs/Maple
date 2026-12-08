@@ -1885,6 +1885,10 @@ runtime-timeline-agent-send = Agente externo: continuar
 runtime-timeline-agent-status = Agente externo: estado
 runtime-timeline-agent-cancel = Agente externo: detener
 runtime-timeline-agent-providers = Agente externo: proveedores
+runtime-timeline-subagent-start = Subagente de Maple: iniciar
+runtime-timeline-subagent-send = Subagente de Maple: continuar
+runtime-timeline-subagent-status = Subagente de Maple: estado
+runtime-timeline-subagent-cancel = Subagente de Maple: detener
 
 # External-agent identifiers and provider names remain unchanged.
 runtime-timeline-external-undelivered = No se pudo reanudar la tarea. Envía un mensaje para leer el resultado del agente.

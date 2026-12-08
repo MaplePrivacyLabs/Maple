@@ -2055,6 +2055,10 @@ runtime-timeline-agent-send = External agent: continue
 runtime-timeline-agent-status = External agent: status
 runtime-timeline-agent-cancel = External agent: stop
 runtime-timeline-agent-providers = External agent: providers
+runtime-timeline-subagent-start = Maple subagent: start
+runtime-timeline-subagent-send = Maple subagent: continue
+runtime-timeline-subagent-status = Maple subagent: status
+runtime-timeline-subagent-cancel = Maple subagent: stop
 
 # External-agent identifiers and provider names remain unchanged.
 runtime-timeline-external-undelivered = The task could not be resumed. Send a message to read the agent's result.

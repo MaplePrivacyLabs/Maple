@@ -1024,9 +1024,13 @@ runtime-timeline-skill-failed 1134bacf7e458fb2
 runtime-timeline-skill-loaded d571c15232a1e4b9
 runtime-timeline-skill-loading 04992a366caa7389
 runtime-timeline-stopped af35f61a38700aef
+runtime-timeline-subagent-cancel 967f17a2d27ad963
 runtime-timeline-subagent-cancelled 2a045873c3622a8e
 runtime-timeline-subagent-completed f6cfc8514dfb8bcb
 runtime-timeline-subagent-failed 582a1013d378bc44
+runtime-timeline-subagent-send a97d436cbf9a3ee0
+runtime-timeline-subagent-start 94b6b0a33f4bd66f
+runtime-timeline-subagent-status 4adaa425072b0789
 runtime-timeline-terminal 722369d14a1c8cbd
 runtime-timeline-thinking cff0888879c57f39
 runtime-timeline-tool-detail 084413c44ed5ffaf

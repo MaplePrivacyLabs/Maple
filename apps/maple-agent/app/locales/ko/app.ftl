@@ -1963,6 +1963,10 @@ runtime-timeline-agent-send = 외부 에이전트: 계속
 runtime-timeline-agent-status = 외부 에이전트: 상태
 runtime-timeline-agent-cancel = 외부 에이전트: 중지
 runtime-timeline-agent-providers = 외부 에이전트: 제공자
+runtime-timeline-subagent-start = Maple 서브에이전트: 시작
+runtime-timeline-subagent-send = Maple 서브에이전트: 계속
+runtime-timeline-subagent-status = Maple 서브에이전트: 상태
+runtime-timeline-subagent-cancel = Maple 서브에이전트: 중지
 
 # External-agent identifiers and provider names remain unchanged.
 runtime-timeline-external-undelivered = 작업을 다시 시작하지 못했어요. 에이전트의 결과를 읽으려면 메시지를 보내세요.

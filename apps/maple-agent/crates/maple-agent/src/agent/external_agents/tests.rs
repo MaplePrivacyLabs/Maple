@@ -745,7 +745,8 @@ async fn registry_rejects_unknown_providers_bad_cwd_and_too_many_agents() {
         .registry
         .start(harness.call("session-5", "r"), codex_start("x", false))
         .await;
-    assert!(result_text(&full).contains("already has 4 external agents"));
+    assert!(result_text(&full).contains("already has 4 agents"));
+    assert!(result_text(&full).contains("does not delete an agent or free a slot"));
     let missing = harness
         .registry
         .status(
