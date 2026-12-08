@@ -540,6 +540,7 @@ maple-agent proxy [FLAGS]   Serve an OpenAI-compatible HTTP endpoint.
 maple-agent login           Sign in with email and password from a terminal.
 maple-agent logout          Sign out and remove the saved session.
 maple-agent unlock          Unlock the local store using a hidden TTY prompt.
+maple-agent usage [--json]  Show plan usage and credit balances.
 maple-agent host stop       Stop this profile's host and its running tasks.
 maple-agent --version       Print the version.
 ```
@@ -578,6 +579,15 @@ Prompts for the local unlock password through the controlling terminal. No
 password argument or environment variable is accepted. Unlock here or in the
 desktop app before starting ACP against a locked store. See
 [local storage](docs/local-store.md) for password scope, Close/Quit and recovery.
+
+### `maple-agent usage`
+
+Displays the signed-in account's current plan, billing-period allowance, reset
+time, and extra credit balance. Pass `--json` for structured JSON output with
+account identity, quota windows (`used_pct`, `remaining_pct`, `period_start`,
+`resets_at`, `duration_seconds`), and credit balances suitable for external
+monitors such as Paseo usage-source plugins. Requires an unlocked store and a
+saved sign-in.
 
 ### `maple-agent acp`
 
