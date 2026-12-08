@@ -36,25 +36,19 @@
         "type": "github"
       }
     },
-    "nitro-util": {
-      "inputs": {
-        "flake-utils": "flake-utils_2",
-        "nixpkgs": [
-          "nixpkgs"
-        ]
-      },
+    "git-nixpkgs": {
       "locked": {
-        "lastModified": 1727353784,
-        "narHash": "sha256-OpxNvShY8MMlFFGg1cZZsEupph+zncXgfh3SImFCjH4=",
-        "owner": "monzo",
-        "repo": "aws-nitro-util",
-        "rev": "7d755578b0b0b9850c0d7c4738a6c8daf3ff55c0",
+        "lastModified": 1796087880,
+        "narHash": "sha256-P2MPChVGraSc3Lt8RCUpTwu07reSinLxqmVV/rzq2io=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "c555305170f8bdcc9d420912c04cdf3d6d61d08c",
         "type": "github"
       },
       "original": {
-        "owner": "monzo",
-        "repo": "aws-nitro-util",
-        "rev": "7d755578b0b0b9850c0d7c4738a6c8daf3ff55c0",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "c555305170f8bdcc9d420912c04cdf3d6d61d08c",
         "type": "github"
       }
     },
@@ -79,6 +73,28 @@
         "type": "github"
       }
     },
+    "nitro-util": {
+      "inputs": {
+        "flake-utils": "flake-utils_2",
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1727353784,
+        "narHash": "sha256-OpxNvShY8MMlFFGg1cZZsEupph+zncXgfh3SImFCjH4=",
+        "owner": "monzo",
+        "repo": "aws-nitro-util",
+        "rev": "7d755578b0b0b9850c0d7c4738a6c8daf3ff55c0",
+        "type": "github"
+      },
+      "original": {
+        "owner": "monzo",
+        "repo": "aws-nitro-util",
+        "rev": "7d755578b0b0b9850c0d7c4738a6c8daf3ff55c0",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1785858998,
@@ -98,12 +114,13 @@
     "root": {
       "inputs": {
         "flake-utils": "flake-utils",
+        "git-nixpkgs": "git-nixpkgs",
         "nitro-rust-overlay": "nitro-rust-overlay",
         "nitro-util": "nitro-util",
         "nixpkgs": "nixpkgs",
         "rust-overlay": "rust-overlay",
-        "security-tools-nixpkgs": "security-tools-nixpkgs",
-        "secrets-nixpkgs": "secrets-nixpkgs"
+        "secrets-nixpkgs": "secrets-nixpkgs",
+        "security-tools-nixpkgs": "security-tools-nixpkgs"
       }
     },
     "rust-overlay": {
@@ -124,6 +141,22 @@
         "owner": "oxalica",
         "repo": "rust-overlay",
         "rev": "b6916ba032e02122d6ed3064f40cabe937363d43",
+        "type": "github"
+      }
+    },
+    "secrets-nixpkgs": {
+      "locked": {
+        "lastModified": 1788490200,
+        "narHash": "sha256-wX7GJ/pe7147AKZPfmVGIqFnEdlrnAJRhlhciaeKzWs=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "e5ead30d0824debba629dcf0720abeddee57b7d6",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "e5ead30d0824debba629dcf0720abeddee57b7d6",
         "type": "github"
       }
     },
@@ -170,22 +203,6 @@
       "original": {
         "owner": "nix-systems",
         "repo": "default",
-        "type": "github"
-      }
-    },
-    "secrets-nixpkgs": {
-      "locked": {
-        "lastModified": 1788490200,
-        "narHash": "sha256-wX7GJ/pe7147AKZPfmVGIqFnEdlrnAJRhlhciaeKzWs=",
-        "owner": "NixOS",
-        "repo": "nixpkgs",
-        "rev": "e5ead30d0824debba629dcf0720abeddee57b7d6",
-        "type": "github"
-      },
-      "original": {
-        "owner": "NixOS",
-        "repo": "nixpkgs",
-        "rev": "e5ead30d0824debba629dcf0720abeddee57b7d6",
         "type": "github"
       }
     }

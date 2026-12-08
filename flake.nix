@@ -3,6 +3,9 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    # Fixed Git from the binary cache. An override of the locked recipe has no
+    # cached build, so every CI job compiled Git and ran its test suite.
+    git-nixpkgs.url = "github:NixOS/nixpkgs/c555305170f8bdcc9d420912c04cdf3d6d61d08c";
     flake-utils.url = "github:numtide/flake-utils";
     rust-overlay.url = "github:oxalica/rust-overlay";
   };
@@ -11,6 +14,7 @@
     {
       self,
       nixpkgs,
+      git-nixpkgs,
       flake-utils,
       rust-overlay,
     }:
@@ -59,15 +63,9 @@
           };
         };
         lib = pkgs.lib;
-        # The locked nixpkgs still ships Git 2.56.0. Keep its packaging and
-        # use the fixed upstream point release for repository and CI tools.
-        patchedGit = pkgs.git.overrideAttrs (_: {
-          version = "2.56.1";
-          src = pkgs.fetchurl {
-            url = "https://www.kernel.org/pub/software/scm/git/git-2.56.1.tar.xz";
-            hash = "sha256-8LC/iSZLm9LhxkA2PnUpZDmJ2nYoFgBHPFB0XNNKYH8=";
-          };
-        });
+        # The locked nixpkgs still ships Git 2.56.0. Repository and CI tools
+        # use the fixed 2.56.1 that git-nixpkgs serves from the binary cache.
+        patchedGit = git-nixpkgs.legacyPackages.${system}.git;
         # Darwin can expose 512-byte pipes. Larger heredocs must use Bash's
         # tempfile path instead of filling a pipe before starting its reader.
         mapleBash = if pkgs.stdenv.hostPlatform.isDarwin then
