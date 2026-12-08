@@ -51,7 +51,9 @@ const REDACTED_DEBUG_TYPES: &[&str] = &[
     "RecoveryCodeResponse",
     "RefreshRequest",
     "RotateRecoveryRequest",
+    "SharedSecret",
     "ThirdPartyTokenResponse",
+    "X25519MlKem768ClientState",
 ];
 
 /// Trace output is disabled in every deployment (the attested entrypoint pins
