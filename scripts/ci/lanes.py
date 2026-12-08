@@ -366,7 +366,15 @@ LANES: Tuple[Lane, ...] = (
 
     # Research web and Rust on PRs; frontend-tests.yml, web-build.yml and
     # rust-tests.yml verify master (rust-tests.yml also writes research-rust's cache).
-    Lane("research-web", (RESEARCH + "**", "!" + TAURI + "**", *SDK_TS_BUILD, "scripts/prepare-*.sh",
+    # The web lane stays off the Rust app, but not off the bundle configuration:
+    # the frontend suite checks the content security policy in tauri.conf.json.
+    Lane("research-web", (RESEARCH + "**",
+                          "!" + TAURI + "*/**",
+                          "!" + TAURI + "Cargo.toml", "!" + TAURI + "Cargo.lock", "!" + TAURI + "build.rs",
+                          "!" + TAURI + "Info.plist", "!" + TAURI + "Info.ios.plist",
+                          "!" + TAURI + "Entitlements.plist", "!" + TAURI + "apple-sign-in-info.md",
+                          "!" + TAURI + "desktop-dev-profile.json",
+                          *SDK_TS_BUILD, "scripts/prepare-*.sh",
                           "scripts/ci/frontend.sh", "scripts/ci/web.sh", "scripts/ci/_common.sh",
                           "flake.nix", "flake.lock"),
          events=PR_SIDE, runner=GITHUB, flake=".#ci",

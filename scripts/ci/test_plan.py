@@ -301,6 +301,7 @@ class HookTests(unittest.TestCase):
         for paths, names in (
             (["apps/maple-research/frontend/src/App.tsx"], ("research_frontend",)),
             (["apps/maple-research/frontend/src-tauri/src/lib.rs"], ("research_rust",)),
+            (["apps/maple-research/frontend/src-tauri/tauri.conf.json"], ("repo", "research_frontend", "research_rust")),
             (["apps/maple-research/frontend/src-tauri/Cargo.lock"], ("research_rust",)),
             (["apps/maple-research/frontend/src/App.tsx", "apps/maple-research/frontend/src-tauri/src/lib.rs"],
              ("research_frontend", "research_rust")),
@@ -520,6 +521,8 @@ class ClientLaneTests(unittest.TestCase):
             # Master runs these in frontend-tests.yml, web-build.yml and rust-tests.yml.
             ("apps/maple-research/frontend/src/App.tsx", {"research-web"}, set()),
             ("apps/maple-research/frontend/src-tauri/src/lib.rs", {"research-rust"}, set()),
+            ("apps/maple-research/frontend/src-tauri/tauri.conf.json", {"repo", "research-web", "research-rust"},
+             {"repo"}),
         ):
             with self.subTest(path=path):
                 self.assertEqual(selected([path]), pr)
@@ -571,7 +574,7 @@ class ClientLaneTests(unittest.TestCase):
                               {"research-android", "research-rust"}),
                              (tauri + "gen/android/app/build.gradle.kts", {"research-android"}),
                              (tauri + "dmg/background.tiff", {"research-rust"}),
-                             (tauri + "tauri.conf.json", {"research-rust", "repo"}),
+                             (tauri + "tauri.conf.json", {"research-rust", "repo", "research-web"}),
                              (tauri + "resources/windows/README.md", {"research-rust"}),
                              ("scripts/ci/desktop-windows-pr.sh", {"repo"}),
                              (tauri + "scripts/onnxruntime-pins.sh", {"research-ios", "research-rust"}),

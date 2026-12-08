@@ -55,7 +55,7 @@
   },
   "devDependencies": {
     "@eslint/js": "9.39.5",
-    "@freedomofpress/sigstore-browser": "git+https://github.com/MaplePrivacyLabs/sigstore-browser.git#b2b056000dec3e70f4fe5fd00f8ec2ae44758308",
+    "@freedomofpress/sigstore-browser": "git+https://github.com/MaplePrivacyLabs/sigstore-browser.git#4d6fb3531d5d2def0fa21c84a5f56f68af0a6bf1",
     "@noble/curves": "1.9.7",
     "@noble/hashes": "1.8.0",
     "@types/bun": "1.1.13",
