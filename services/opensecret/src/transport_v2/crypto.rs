@@ -339,12 +339,12 @@ impl SessionSecrets {
     }
 
     #[cfg(test)]
-    fn request_key_bytes(&self) -> &[u8; 32] {
+    pub(super) fn request_key_bytes(&self) -> &[u8; 32] {
         &self.request_key.0
     }
 
     #[cfg(test)]
-    fn response_key_bytes(&self) -> &[u8; 32] {
+    pub(super) fn response_key_bytes(&self) -> &[u8; 32] {
         &self.response_key.0
     }
 }

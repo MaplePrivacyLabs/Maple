@@ -77,6 +77,19 @@ pub(crate) struct X25519MlKem768ClientState {
     x25519_secret: Zeroizing<[u8; X25519_PUBLIC_KEY_BYTES]>,
 }
 
+impl X25519MlKem768ClientState {
+    #[cfg(test)]
+    pub(super) fn from_raw_keys(
+        ml_kem_secret_key: Vec<u8>,
+        x25519_secret: [u8; X25519_PUBLIC_KEY_BYTES],
+    ) -> Self {
+        Self {
+            ml_kem_secret_key: Zeroizing::new(ml_kem_secret_key),
+            x25519_secret: Zeroizing::new(x25519_secret),
+        }
+    }
+}
+
 impl fmt::Debug for X25519MlKem768ClientState {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("X25519MlKem768ClientState(..)")
@@ -203,14 +216,79 @@ fn combine_secrets(
     SharedSecret(combined)
 }
 
+/// Every intermediate value of one X25519MLKEM768 exchange, computed from
+/// fixed seeds so fixtures can commit the exact bytes.
+#[cfg(test)]
+pub(super) struct DeterministicExchange {
+    pub(super) ml_kem_secret_key: Vec<u8>,
+    pub(super) client_share: Vec<u8>,
+    pub(super) server_share: Vec<u8>,
+    pub(super) ml_kem_shared_secret: [u8; ML_KEM_SHARED_SECRET_BYTES],
+    pub(super) x25519_shared_secret: [u8; X25519_PUBLIC_KEY_BYTES],
+    pub(super) shared_secret: [u8; SHARED_SECRET_BYTES],
+}
+
+/// Computes [`DeterministicExchange`] from the given seeds instead of system
+/// randomness.
+#[cfg(test)]
+pub(super) fn generate_deterministic_exchange(
+    ml_kem_seed: [u8; 64],
+    encapsulation_seed: [u8; 32],
+    client_x25519_secret: [u8; X25519_PUBLIC_KEY_BYTES],
+    server_x25519_secret: [u8; X25519_PUBLIC_KEY_BYTES],
+) -> DeterministicExchange {
+    #[allow(deprecated)]
+    use ml_kem::ExpandedKeyEncoding;
+    use ml_kem::{DecapsulationKey as MlKemDecapsulationKey, KeyExport, MlKem768, Seed};
+
+    let decapsulation_key = MlKemDecapsulationKey::<MlKem768>::from_seed(Seed::from(ml_kem_seed));
+    #[allow(deprecated)]
+    let ml_kem_secret_key = decapsulation_key.to_expanded_bytes();
+    let encapsulation_key = decapsulation_key.encapsulation_key();
+    let encapsulation_key_bytes = encapsulation_key.to_bytes();
+    let (ciphertext, ml_kem_shared) =
+        encapsulation_key.encapsulate_deterministic(&ml_kem::B32::from(encapsulation_seed));
+
+    let client_x25519_public =
+        x25519_dalek::x25519(client_x25519_secret, x25519_dalek::X25519_BASEPOINT_BYTES);
+    let server_x25519_public =
+        x25519_dalek::x25519(server_x25519_secret, x25519_dalek::X25519_BASEPOINT_BYTES);
+
+    let mut client_share = Vec::with_capacity(X25519MlKem768::CLIENT_SHARE_BYTES);
+    client_share.extend_from_slice(encapsulation_key_bytes.as_ref());
+    client_share.extend_from_slice(&client_x25519_public);
+
+    let mut server_share = Vec::with_capacity(X25519MlKem768::SERVER_SHARE_BYTES);
+    server_share.extend_from_slice(ciphertext.as_ref());
+    server_share.extend_from_slice(&server_x25519_public);
+
+    let client_x25519_shared = x25519_dalek::x25519(client_x25519_secret, server_x25519_public);
+    let server_x25519_shared = x25519_dalek::x25519(server_x25519_secret, client_x25519_public);
+    assert_eq!(client_x25519_shared, server_x25519_shared);
+
+    let ml_kem_shared_secret: [u8; ML_KEM_SHARED_SECRET_BYTES] = ml_kem_shared
+        .as_slice()
+        .try_into()
+        .expect("ML-KEM-768 shared secret is 32 bytes");
+    let mut shared_secret = [0; SHARED_SECRET_BYTES];
+    shared_secret[..ML_KEM_SHARED_SECRET_BYTES].copy_from_slice(&ml_kem_shared_secret);
+    shared_secret[ML_KEM_SHARED_SECRET_BYTES..].copy_from_slice(&server_x25519_shared);
+
+    DeterministicExchange {
+        ml_kem_secret_key: ml_kem_secret_key.as_slice().to_vec(),
+        client_share,
+        server_share,
+        ml_kem_shared_secret,
+        x25519_shared_secret: server_x25519_shared,
+        shared_secret,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[allow(deprecated)]
-    use ml_kem::ExpandedKeyEncoding;
-    use ml_kem::KeyExport;
-    use ml_kem::{DecapsulationKey as MlKemDecapsulationKey, MlKem768, Seed};
+    use ml_kem::{DecapsulationKey as MlKemDecapsulationKey, KeyExport, MlKem768, Seed};
     use serde::Deserialize;
 
     const ML_KEM_SEED: [u8; 64] = [0xa1; 64];
@@ -239,49 +317,24 @@ mod tests {
         }
 
         fn generated() -> Self {
-            let decapsulation_key =
-                MlKemDecapsulationKey::<MlKem768>::from_seed(Seed::from(ML_KEM_SEED));
-            #[allow(deprecated)]
-            let ml_kem_secret_key = decapsulation_key.to_expanded_bytes();
-            let encapsulation_key = decapsulation_key.encapsulation_key();
-            let encapsulation_key_bytes = encapsulation_key.to_bytes();
-            let (ciphertext, ml_kem_shared) =
-                encapsulation_key.encapsulate_deterministic(&ml_kem::B32::from(ENCAPSULATION_SEED));
-
-            let client_x25519_public =
-                x25519_dalek::x25519(CLIENT_X25519_SECRET, x25519_dalek::X25519_BASEPOINT_BYTES);
-            let server_x25519_public =
-                x25519_dalek::x25519(SERVER_X25519_SECRET, x25519_dalek::X25519_BASEPOINT_BYTES);
-
-            let mut client_share = Vec::with_capacity(X25519MlKem768::CLIENT_SHARE_BYTES);
-            client_share.extend_from_slice(encapsulation_key_bytes.as_ref());
-            client_share.extend_from_slice(&client_x25519_public);
-
-            let mut server_share = Vec::with_capacity(X25519MlKem768::SERVER_SHARE_BYTES);
-            server_share.extend_from_slice(ciphertext.as_ref());
-            server_share.extend_from_slice(&server_x25519_public);
-
-            let client_x25519_shared =
-                x25519_dalek::x25519(CLIENT_X25519_SECRET, server_x25519_public);
-            let server_x25519_shared =
-                x25519_dalek::x25519(SERVER_X25519_SECRET, client_x25519_public);
-            assert_eq!(client_x25519_shared, server_x25519_shared);
-
-            let mut shared_secret = Vec::with_capacity(SHARED_SECRET_BYTES);
-            shared_secret.extend_from_slice(ml_kem_shared.as_ref());
-            shared_secret.extend_from_slice(&server_x25519_shared);
+            let exchange = generate_deterministic_exchange(
+                ML_KEM_SEED,
+                ENCAPSULATION_SEED,
+                CLIENT_X25519_SECRET,
+                SERVER_X25519_SECRET,
+            );
 
             Self {
                 ml_kem_seed: hex::encode(ML_KEM_SEED),
                 encapsulation_seed: hex::encode(ENCAPSULATION_SEED),
                 client_x25519_secret: hex::encode(CLIENT_X25519_SECRET),
                 server_x25519_secret: hex::encode(SERVER_X25519_SECRET),
-                ml_kem_secret_key: hex::encode(ml_kem_secret_key),
-                client_share: hex::encode(client_share),
-                server_share: hex::encode(server_share),
-                ml_kem_shared_secret: hex::encode(ml_kem_shared.as_slice()),
-                x25519_shared_secret: hex::encode(server_x25519_shared),
-                shared_secret: hex::encode(shared_secret),
+                ml_kem_secret_key: hex::encode(exchange.ml_kem_secret_key),
+                client_share: hex::encode(exchange.client_share),
+                server_share: hex::encode(exchange.server_share),
+                ml_kem_shared_secret: hex::encode(exchange.ml_kem_shared_secret),
+                x25519_shared_secret: hex::encode(exchange.x25519_shared_secret),
+                shared_secret: hex::encode(exchange.shared_secret),
             }
         }
     }

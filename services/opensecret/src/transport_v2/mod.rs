@@ -9,5 +9,6 @@ pub(crate) mod diagnostics;
 pub(crate) mod envelope;
 pub(crate) mod framing;
 pub(crate) mod gateway;
+pub(crate) mod handshake_v3;
 pub(crate) mod key_exchange;
 pub(crate) mod session;
