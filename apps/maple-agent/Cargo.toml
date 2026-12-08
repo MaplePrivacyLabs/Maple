@@ -42,6 +42,12 @@ opt-level = 1
 [profile.dev.package.maple-agent-kdf]
 opt-level = 1
 
+# Unoptimized async code keeps a stack slot per temporary. At `opt-level = 0`
+# the app's request dispatch and its tests need frames of 500 KiB and more,
+# which overflows the 2 MiB test-thread stack on Windows.
+[profile.dev.package.maple-agent-app]
+opt-level = 1
+
 [profile.release]
 lto = "fat"
 codegen-units = 1
