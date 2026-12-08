@@ -22,6 +22,8 @@ pub(crate) const MIN_RESPONSE_RECORD_BYTES: usize = RECORD_TAG_BYTES;
 
 const HANDSHAKE_DOMAIN: &[u8] = b"opensecret/transport-v2/session/v1";
 const ATTESTATION_USER_DATA_DOMAIN: &[u8] = b"opensecret/transport-v2/session/v1/client-public-key";
+const V3_HANDSHAKE_DOMAIN: &[u8] = b"opensecret/transport-v3/session/v1";
+const V3_ATTESTATION_USER_DATA_DOMAIN: &[u8] = b"opensecret/transport-v3/session/v1/transcript";
 const REQUEST_KEY_INFO: &[u8] = b"opensecret/transport-v2/request-key/v1";
 const RESPONSE_KEY_INFO: &[u8] = b"opensecret/transport-v2/response-key/v1";
 const SESSION_ID_INFO: &[u8] = b"opensecret/transport-v2/session-id/v1";
@@ -151,11 +153,34 @@ pub(crate) fn attestation_user_data(client_public_key: &[u8; X25519_PUBLIC_KEY_B
     bytes
 }
 
+/// Hash the exact V3 handshake messages. Each message length must fit in a u32.
+pub(crate) fn v3_transcript_hash(request_body: &[u8], server_hello: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(V3_HANDSHAKE_DOMAIN);
+    hasher.update([0]);
+    hasher.update((request_body.len() as u32).to_be_bytes());
+    hasher.update(request_body);
+    hasher.update((server_hello.len() as u32).to_be_bytes());
+    hasher.update(server_hello);
+    hasher.finalize().into()
+}
+
+/// Exact user-data bytes placed in the attestation document. The document's
+/// nonce carries the challenge.
+pub(crate) fn v3_attestation_user_data(transcript_hash: &[u8; 32]) -> Vec<u8> {
+    let mut bytes =
+        Vec::with_capacity(V3_ATTESTATION_USER_DATA_DOMAIN.len() + 1 + transcript_hash.len());
+    bytes.extend_from_slice(V3_ATTESTATION_USER_DATA_DOMAIN);
+    bytes.push(0);
+    bytes.extend_from_slice(transcript_hash);
+    bytes
+}
+
 #[derive(ZeroizeOnDrop)]
 struct TrafficKey([u8; 32]);
 
-/// Directional keys plus the public identifier derived from one verified
-/// attested X25519 transcript. Raw key material is never exposed by this type.
+/// Directional keys plus the public identifier bound to the attested
+/// handshake transcript. Raw key material is never exposed by this type.
 #[derive(ZeroizeOnDrop)]
 pub(crate) struct SessionSecrets {
     #[zeroize(skip)]
@@ -354,23 +379,43 @@ fn derive_session_secrets(
         return Err(CryptoError::NonContributoryKey);
     }
 
-    let transcript_digest = transcript.digest();
-    let hkdf = Hkdf::<Sha256>::new(Some(transcript.challenge()), shared_secret);
+    derive_session_keys(transcript.challenge(), shared_secret, &transcript.digest())
+}
+
+pub(crate) fn derive_v3_session(
+    challenge: &[u8; HANDSHAKE_CHALLENGE_BYTES],
+    shared_secret: &[u8],
+    transcript_hash: &[u8; 32],
+) -> Result<SessionSecrets, CryptoError> {
+    // The selected key exchange validates its secret before this schedule runs.
+    if shared_secret.is_empty() {
+        return Err(CryptoError::KeyDerivation);
+    }
+
+    derive_session_keys(challenge, shared_secret, transcript_hash)
+}
+
+fn derive_session_keys(
+    challenge: &[u8; HANDSHAKE_CHALLENGE_BYTES],
+    shared_secret: &[u8],
+    transcript_digest: &[u8; 32],
+) -> Result<SessionSecrets, CryptoError> {
+    let hkdf = Hkdf::<Sha256>::new(Some(challenge), shared_secret);
     let mut request_key = [0; 32];
     let mut response_key = [0; 32];
     let mut session_id = [0; SESSION_ID_BYTES];
     hkdf.expand(
-        &key_info(REQUEST_KEY_INFO, &transcript_digest),
+        &key_info(REQUEST_KEY_INFO, transcript_digest),
         &mut request_key,
     )
     .map_err(|_| CryptoError::KeyDerivation)?;
     hkdf.expand(
-        &key_info(RESPONSE_KEY_INFO, &transcript_digest),
+        &key_info(RESPONSE_KEY_INFO, transcript_digest),
         &mut response_key,
     )
     .map_err(|_| CryptoError::KeyDerivation)?;
     hkdf.expand(
-        &key_info(SESSION_ID_INFO, &transcript_digest),
+        &key_info(SESSION_ID_INFO, transcript_digest),
         &mut session_id,
     )
     .map_err(|_| CryptoError::KeyDerivation)?;
@@ -561,6 +606,104 @@ mod tests {
         assert_eq!(
             hex::encode(record),
             "25a2d5ed89864bd7b5e13c83eb49b1f314a70abf8bd7e871b706bb6768c9e1"
+        );
+    }
+
+    #[test]
+    fn deterministic_v3_transcript_and_keys() {
+        let request_body = br#"{"version":3}"#;
+        let server_hello = br#"{"key_exchange":"X25519MLKEM768"}"#;
+        let challenge = [0x11; HANDSHAKE_CHALLENGE_BYTES];
+        let shared_secret: [u8; 64] = std::array::from_fn(|index| index as u8);
+
+        let transcript_hash = v3_transcript_hash(request_body, server_hello);
+        assert_eq!(
+            hex::encode(transcript_hash),
+            "436e3b39eaa29760153046c5c1bb9d7c3cbefe0af05ec90c9f3facd69a964093"
+        );
+
+        let user_data = v3_attestation_user_data(&transcript_hash);
+        assert_eq!(user_data.len(), 78);
+        assert!(user_data.starts_with(b"opensecret/transport-v3/session/v1/transcript\0"));
+        assert_eq!(
+            hex::encode(user_data),
+            concat!(
+                "6f70656e7365637265742f7472616e73706f72742d76332f73657373696f6e2f76312f7472616e73637269707400",
+                "436e3b39eaa29760153046c5c1bb9d7c3cbefe0af05ec90c9f3facd69a964093"
+            )
+        );
+
+        let session = derive_v3_session(&challenge, &shared_secret, &transcript_hash).unwrap();
+        assert_eq!(
+            session.session_id().to_string(),
+            "35080a989b3c8128438334cb600bae9b"
+        );
+        assert_eq!(
+            hex::encode(session.request_key_bytes()),
+            "952bd7a979113c72033a7cfa47c7d298dfb7520074b24fd67bed9c400ba129df"
+        );
+        assert_eq!(
+            hex::encode(session.response_key_bytes()),
+            "1acd9d0b9d7062803c2f4f54ecae5df73914f986c8cdbed2f4a8ead7a9295d5a"
+        );
+    }
+
+    #[test]
+    fn v3_transcript_binds_the_message_boundary() {
+        assert_ne!(
+            v3_transcript_hash(b"abc", b"def"),
+            v3_transcript_hash(b"ab", b"cdef")
+        );
+    }
+
+    #[test]
+    fn v3_transcript_uses_a_distinct_domain() {
+        let request_body = b"abc";
+        let server_hello = b"def";
+        let message_length = 3u32.to_be_bytes();
+        let v2_domain_hash: [u8; 32] = Sha256::new()
+            .chain_update(HANDSHAKE_DOMAIN)
+            .chain_update([0])
+            .chain_update(message_length)
+            .chain_update(request_body)
+            .chain_update(message_length)
+            .chain_update(server_hello)
+            .finalize()
+            .into();
+        assert_ne!(
+            v3_transcript_hash(request_body, server_hello),
+            v2_domain_hash
+        );
+    }
+
+    #[test]
+    fn v3_session_rejects_an_empty_secret() {
+        let challenge = [0x11; HANDSHAKE_CHALLENGE_BYTES];
+        let transcript_hash = v3_transcript_hash(b"request body", b"server hello");
+        assert_eq!(
+            derive_v3_session(&challenge, &[], &transcript_hash).unwrap_err(),
+            CryptoError::KeyDerivation
+        );
+    }
+
+    #[test]
+    fn v3_session_uses_existing_request_and_response_records() {
+        let challenge = [0x11; HANDSHAKE_CHALLENGE_BYTES];
+        let transcript_hash = v3_transcript_hash(b"request body", b"server hello");
+        // The schedule accepts the key exchange output without an all-zero check.
+        let session = derive_v3_session(&challenge, &[0; 64], &transcript_hash).unwrap();
+        let request_id = RequestId::from_bytes([9; REQUEST_ID_BYTES]);
+        let request = session.encrypt_request(request_id, b"request").unwrap();
+        assert_eq!(
+            session.decrypt_request(&request).unwrap(),
+            (request_id, b"request".to_vec())
+        );
+
+        let mut sealer = session.response_sealer(request_id).unwrap();
+        let response = sealer.seal_next(b"response").unwrap();
+        assert_eq!(
+            session.decrypt_response(request_id, 0, &response).unwrap(),
+            b"response"
         );
     }
 
