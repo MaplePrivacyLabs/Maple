@@ -7,6 +7,10 @@ edition = "2024"
 version = "0.0.27"
 license = "MIT"
 
+# Apply the warning gate to each member without changing dependency-wide flags.
+[workspace.lints.rust]
+warnings = "deny"
+
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
@@ -30,6 +34,7 @@ maple-proxy = { version = "0.5.0", path = "../../proxy" }
 
 [profile.dev]
 opt-level = 1
+debug = "line-tables-only"
 
 [profile.release]
 lto = "fat"

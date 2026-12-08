@@ -6,6 +6,9 @@ version.workspace = true
 license.workspace = true
 publish = false
 
+[lints]
+workspace = true
+
 [[bin]]
 name = "maple-agent"
 path = "src/main.rs"

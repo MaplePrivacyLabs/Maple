@@ -170,7 +170,6 @@ class Lane:
 AGENT_DIR = dict(
     workdir="apps/maple-agent", workspaces="apps/maple-agent -> target",
     cache_files=("apps/maple-agent/flake.lock",),
-    env=(("RUSTFLAGS", "-D warnings"),),
 )
 AGENT_FLAKE = dict(flake="./apps/maple-agent", **AGENT_DIR)
 # The macOS lanes also key their caches on the Xcode pin, so an Xcode upgrade never
@@ -186,7 +185,7 @@ RUNTIME_SHADERS = "-F gpui-platform/runtime_shaders"
 AGENT_CARGO_HOME = dict(AGENT_FLAKE, cache="agent-cargo-home", cache_targets=False)
 AGENT_WIN = dict(job="windows", runner=WINDOWS, **AGENT_DIR)  # pinned rustup, no flake
 FAST_RELEASE = (("CARGO_PROFILE_RELEASE_LTO", "thin"), ("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "16"))
-AGENT_PACKAGE_FLAKE = dict(AGENT_FLAKE, env=AGENT_DIR["env"] + FAST_RELEASE)
+AGENT_PACKAGE_FLAKE = dict(AGENT_FLAKE, env=(("RUSTFLAGS", "-D warnings"),) + FAST_RELEASE)
 AGENT_DEPENDENCIES = tuple("apps/maple-agent/" + glob for glob in (
     "Cargo.lock", "**/Cargo.toml", "deny.toml", "flake.nix", "flake.lock", "dependencies/**",
     "scripts/audit-sqlcipher-dependencies.py", "scripts/verify-sqlcipher-build.py",
@@ -280,13 +279,14 @@ LANES: Tuple[Lane, ...] = (
     # Pinned SQLCipher sources, per-target advisories and bans.
     Lane("agent-supply-chain", AGENT_DEPENDENCIES, run="just supply-chain", timeout=30, **AGENT_CARGO_HOME),
     # Released rusqlite's own tests against the static SQLCipher provider (nightly.yml: all three OSes).
+    # The provider suite compiles a copy of upstream rusqlite outside the workspace.
     Lane("agent-provider", tuple("apps/maple-agent/" + glob for glob in (
         "Cargo.lock", "dependencies/sqlcipher/**", "scripts/test-rusqlite-provider.py",
         "scripts/test_rusqlite_provider.py",
     )), events=NOT_NIGHTLY, run="python3 scripts/test_rusqlite_provider.py && mkdir -p target"
                               " && cargo metadata --locked --format-version 1 > target/provider-metadata.json"
                               " && python3 scripts/test-rusqlite-provider.py target/provider-metadata.json",
-         timeout=20, **AGENT_CARGO_HOME),
+         env=(("RUSTFLAGS", "-D warnings"),), timeout=20, **AGENT_CARGO_HOME),
     # Unsigned Dev packages through the scripts agent-desktop-build.yml uses on master.
     # The rehearsal proves packaging, not the optimizer: thin LTO with parallel codegen
     # instead of master's fat LTO, from its own cache that the nightly run refreshes.
