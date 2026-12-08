@@ -1388,6 +1388,15 @@ impl AgentRuntime {
             .unwrap_or_else(|| model_id.to_string())
     }
 
+    /// The cached catalog name for a model, or its id. Never waits on the
+    /// network once the catalog has been fetched.
+    pub(super) async fn cached_model_label(&self, model_id: &str) -> String {
+        self.thinking_catalog()
+            .await
+            .and_then(|catalog| super::catalog_model_labels(&catalog).remove(model_id))
+            .unwrap_or_else(|| model_id.to_string())
+    }
+
     /// The skills, prompt templates and instruction files of a task in
     /// `cwd`, or `None` when they cannot be read.
     async fn resources(&self, cwd: &str) -> Option<Resources> {

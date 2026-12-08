@@ -1383,9 +1383,9 @@ async fn maple_transport_caps_concurrent_completions_and_serializes_classifiers(
     let blocking = BlockingTransport::new();
     let http = Arc::new(MapleTransport::new(blocking.clone()));
 
-    // Start 3 concurrent chat completions; only 2 may be in flight at once.
+    // Start 4 concurrent chat completions; only 3 may be in flight at once.
     let mut completions = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..4 {
         let http = Arc::clone(&http);
         completions.push(tokio::spawn(async move {
             let mut response = http
@@ -1402,17 +1402,17 @@ async fn maple_transport_caps_concurrent_completions_and_serializes_classifiers(
             while response.body.next().await.is_some() {}
         }));
     }
-    while blocking.current() < 2 {
+    while blocking.current() < 3 {
         blocking.started.notified().await;
     }
     tokio::time::sleep(Duration::from_millis(25)).await;
-    assert_eq!(blocking.peak(), 2);
+    assert_eq!(blocking.peak(), 3);
     blocking.release.notify_waiters();
     for task in completions {
         blocking.release.notify_waiters();
         task.await.unwrap();
     }
-    assert_eq!(blocking.peak(), 2);
+    assert_eq!(blocking.peak(), 3);
 
     // Start 2 concurrent System One requests; they serialize to 1 at a time.
     let blocking_so = BlockingTransport::new();
