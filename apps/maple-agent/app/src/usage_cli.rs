@@ -25,6 +25,7 @@ pub(crate) struct UsageOutput {
     pub windows: Vec<UsageWindow>,
     pub balances: Vec<UsageBalance>,
     pub can_chat: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub chats_remaining: Option<i64>,
 }
 
@@ -32,17 +33,24 @@ pub(crate) struct UsageOutput {
 pub(crate) struct UsageAccount {
     /// Stable OpenSecret user ID (safe for external account keys).
     pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct UsagePlan {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub product_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
     pub is_subscribed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub subscription_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub payment_provider: Option<String>,
 }
 
@@ -53,8 +61,11 @@ pub(crate) struct UsageWindow {
     pub short_label: String,
     pub used_pct: f64,
     pub remaining_pct: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub period_start: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub resets_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_seconds: Option<i64>,
 }
 
@@ -415,6 +426,7 @@ mod tests {
         assert_eq!(plan["remaining"], 5_750);
         assert_eq!(plan["limit"], 10_000);
         assert_eq!(plan["unit"], "credits");
+        assert_eq!(plan["resets_at"], "2027-01-01T00:00:00Z");
 
         let extra = &json["balances"][1];
         assert_eq!(extra["id"], "extra_credits");
@@ -423,6 +435,36 @@ mod tests {
         assert_eq!(extra["credits_per_usd"], 1_000);
         assert_eq!(extra["remaining_usd"], 100.0);
         assert_eq!(extra["in_use"], false);
+    }
+
+    #[test]
+    fn json_output_omits_missing_optional_fields() {
+        let status = BillingStatus {
+            product_name: None,
+            plan_display_name: None,
+            plan_key: None,
+            plan_group: None,
+            subscription_status: None,
+            payment_provider: None,
+            usage_period_start: None,
+            usage_reset_date: None,
+            ..paid_status()
+        };
+
+        let output = UsageOutput::from_status("user-1", None, &status, now_utc());
+        let mut buf = Vec::new();
+        write_json(&mut buf, &output).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+
+        assert_eq!(json["account"], serde_json::json!({ "id": "user-1" }));
+        assert_eq!(json["plan"], serde_json::json!({ "is_subscribed": true }));
+        assert!(json.get("chats_remaining").is_none());
+
+        let window = &json["windows"][0];
+        assert!(window.get("period_start").is_none());
+        assert!(window.get("resets_at").is_none());
+        assert!(window.get("duration_seconds").is_none());
+        assert!(json["balances"][0].get("resets_at").is_none());
     }
 
     #[test]
