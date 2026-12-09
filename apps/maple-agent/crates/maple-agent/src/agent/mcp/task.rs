@@ -652,7 +652,7 @@ impl TaskMcp {
     }
 
     /// How many calls wait for the server's connection.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn queued_calls(&self, key: &str) -> u64 {
         self.servers()
             .get(key)

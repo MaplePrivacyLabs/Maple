@@ -763,6 +763,7 @@ impl MapleApiSession {
     }
 
     /// Hold catalog lookups until `gate` has permits.
+    #[cfg(unix)]
     pub(crate) fn set_test_catalog_gate(&self, gate: Arc<tokio::sync::Semaphore>) {
         *self
             .test_catalog_gate

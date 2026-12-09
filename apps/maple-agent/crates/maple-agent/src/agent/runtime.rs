@@ -332,7 +332,7 @@ impl AgentRuntime {
 
     /// Mark a loaded task as unloading, as `unload_task` does first, until the
     /// result is dropped: for tests of what may reach a task that is closing.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) async fn mark_unloading(&self, session_id: &str) -> impl Sized + use<> {
         let sessions = self.sessions.lock().await;
         let task = sessions.get(session_id).expect("the task is loaded");
@@ -342,7 +342,7 @@ impl AgentRuntime {
 
     /// A loaded task's permission gate, as its tools hold it, for tests that
     /// call the external agents' registry directly.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) async fn task_gate(&self, session_id: &str) -> Option<PermissionGate> {
         let sessions = self.sessions.lock().await;
         let task = sessions.get(session_id)?;
@@ -499,7 +499,7 @@ impl AgentRuntime {
     }
 
     /// How many hold the lock on a task's chosen MCP servers or wait for it.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn mcp_choice_users(&self, session_id: &str) -> usize {
         lock(&self.mcp_choices)
             .get(session_id)
