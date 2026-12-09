@@ -536,12 +536,12 @@ describe("session wiring", () => {
   });
 
   for (const environment of ["production", "development"] as const) {
-    test(`a ${environment} policy with release verification on is observed`, async () => {
+    test(`an official ${environment} policy is observed`, async () => {
       let observed: ReleaseEvidenceObservation | undefined;
       const dependencies = sessionDependencies(document, async (observation) => {
         observed = observation;
       });
-      const policy = snapshotPcrConfig({ environment, releaseVerification: true });
+      const policy = snapshotPcrConfig({ environment });
       await verifyTransportV2AttestationDocumentWithDependencies(
         "document",
         challenge,
@@ -555,20 +555,9 @@ describe("session wiring", () => {
     });
   }
 
-  describe("a custom PCR0 allowlist", () => {
-    const customDocument = { ...document, pcrs: pcrMap(CUSTOM_RELEASE) };
-    const allowlist: PcrConfig = {
-      pcr0Values: [CUSTOM_RELEASE.pcr0],
-      remoteAttestation: false
-    };
-    const optedOut = snapshotPcrConfig({ ...allowlist, releaseVerification: false });
-
-    // The real PCR gate admits the custom enclave from the caller's allowlist.
-    function customSessionDependencies(
-      observer: TransportV2AttestationVerificationDependencies["observeReleaseEvidence"]
-    ): TransportV2AttestationVerificationDependencies {
-      return { ...sessionDependencies(customDocument, observer), requireTrustedPcr0 };
-    }
+  describe("a static PCR0 allowlist", () => {
+    const allowlistedDocument = { ...document, pcrs: pcrMap(CUSTOM_RELEASE) };
+    const allowlist: PcrConfig = { staticAllowlist: [CUSTOM_RELEASE.pcr0] };
 
     // Wraps the SDK's observer so a test can wait for every observation it
     // started to finish, fetch and log included, instead of for a deadline.
@@ -583,7 +572,7 @@ describe("session wiring", () => {
       return { observe, finished };
     }
 
-    function verifyCustom(
+    function verifyRemote(
       policy: PcrConfig,
       dependencies: TransportV2AttestationVerificationDependencies
     ): Promise<Uint8Array> {
@@ -597,43 +586,46 @@ describe("session wiring", () => {
       );
     }
 
-    test("is still observed without the opt-out", async () => {
-      let observed: ReleaseEvidenceObservation | undefined;
-      const dependencies = customSessionDependencies(async (observation) => {
-        observed = observation;
-      });
-      await verifyCustom(snapshotPcrConfig(allowlist), dependencies);
-      await waitFor(() => observed);
-      expect(observed).toEqual(CUSTOM_RELEASE);
-    });
+    // The real PCR gate admits the caller's enclave from the static allowlist.
+    function staticAllowlistDependencies(
+      observer: TransportV2AttestationVerificationDependencies["observeReleaseEvidence"]
+    ): TransportV2AttestationVerificationDependencies {
+      return { ...sessionDependencies(allowlistedDocument, observer), requireTrustedPcr0 };
+    }
 
-    test("with release verification off never calls the observer", async () => {
+    test("never calls the observer", async () => {
       let observed = false;
-      const dependencies = customSessionDependencies(async () => {
+      const dependencies = staticAllowlistDependencies(async () => {
         observed = true;
       });
       // The transport enters the observer on a microtask queued before
       // verification returns, so a call would already have happened here.
-      const returned = await verifyCustom(optedOut, dependencies);
+      const returned = await verifyRemote(snapshotPcrConfig(allowlist), dependencies);
       expect(returned).toEqual(serverPublicKey);
       expect(observed).toBe(false);
     });
 
-    test("with release verification off requests no release bundle", async () => {
+    test("requests no release bundle", async () => {
       const lookup = countingFetch(notFound);
       const observer = trackedObserver(lookup.fetchImpl);
-      await verifyCustom(optedOut, customSessionDependencies(observer.observe));
+      await verifyRemote(
+        snapshotPcrConfig(allowlist),
+        staticAllowlistDependencies(observer.observe)
+      );
       await observer.finished();
       expect(lookup.calls()).toBe(0);
     });
 
-    test("with release verification off logs no release evidence", async () => {
+    test("logs no release evidence", async () => {
       const warn = spyOn(console, "warn").mockImplementation(() => {});
       const info = spyOn(console, "info").mockImplementation(() => {});
       try {
         const lookup = countingFetch(notFound);
         const observer = trackedObserver(lookup.fetchImpl);
-        await verifyCustom(optedOut, customSessionDependencies(observer.observe));
+        await verifyRemote(
+          snapshotPcrConfig(allowlist),
+          staticAllowlistDependencies(observer.observe)
+        );
         await observer.finished();
         expect(warn).not.toHaveBeenCalled();
         expect(info).not.toHaveBeenCalled();

@@ -155,8 +155,9 @@ let platformPcrConfig: PcrConfig = snapshotPcrConfig();
 clearLegacyTransportV1Credentials();
 
 export function setPlatformApiUrl(url: string, pcrConfig?: PcrConfig) {
+  const configuredPcrConfig = snapshotPcrConfig(pcrConfig);
   platformApiUrl = url;
-  platformPcrConfig = snapshotPcrConfig(pcrConfig);
+  platformPcrConfig = configuredPcrConfig;
   clearLegacyTransportV1Credentials();
 }
 
