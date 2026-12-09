@@ -1681,94 +1681,111 @@ impl AgentRuntime {
         let mut unsubmitted = Vec::new();
         let mut deferred = DeferredSteering::default();
         while !stopped.is_cancelled() {
-            // Messages the user sent go together, as one turn; a hidden
-            // message goes on its own.
-            let batch = match prompts.iter().position(|message| message.hidden.is_some()) {
-                Some(0) => 1,
-                Some(index) => index,
-                None => prompts.len(),
-            };
+            // Consecutive messages of the same visibility go together as one
+            // turn: visible user messages via steering, hidden messages by
+            // appending earlier ones before triggering the turn with the last.
+            let first_hidden = prompts
+                .first()
+                .is_some_and(|message| message.hidden.is_some());
+            let batch = prompts
+                .iter()
+                .position(|message| message.hidden.is_some() != first_hidden)
+                .unwrap_or(prompts.len());
             if batch == 0 {
                 break;
             }
             let mut sending: Vec<Outgoing> = prompts.drain(..batch).collect();
-            let first = sending.remove(0);
-            // Preparation can fail before Pi records the first message. Keep
-            // ownership of the entire batch until that preparation succeeds.
-            let prepared_first = if first.hidden.is_none() {
-                match first.prompt(&attachments, &session_id).await {
-                    Ok(prepared) => Some(prepared),
+            let result = if first_hidden {
+                if stopped.is_cancelled() {
+                    unsubmitted.extend(sending);
+                    break;
+                }
+                while let Ok(message) = steers.try_recv() {
+                    deferred
+                        .steer(message, &session, &attachments, &session_id, &events)
+                        .await;
+                }
+                if stopped.is_cancelled() || deferred.failure.is_some() {
+                    unsubmitted.extend(sending);
+                    break;
+                }
+                let last = sending.pop().expect("hidden batch is non-empty");
+                let context = session.extension_context();
+                for draft in sending.iter().filter_map(Outgoing::custom_draft) {
+                    context.send_message(draft, Delivery::Append);
+                }
+                prompted = true;
+                let draft = last
+                    .custom_draft()
+                    .expect("hidden message has a custom draft");
+                until_stopped(
+                    &session,
+                    &stopped,
+                    with_steering(
+                        &session,
+                        &attachments,
+                        &session_id,
+                        &mut steers,
+                        &mut deferred,
+                        &events,
+                        session.send_custom_message(draft),
+                    ),
+                )
+                .await
+            } else {
+                let first = sending.remove(0);
+                // Preparation can fail before Pi records the first message. Keep
+                // ownership of the entire batch until that preparation succeeds.
+                let (text, images) = match first.prompt(&attachments, &session_id).await {
+                    Ok(prepared) => prepared,
                     Err(error) => {
                         failure = Some(error.to_string());
                         unsubmitted.push(first);
                         unsubmitted.extend(sending);
                         break;
                     }
+                };
+                if stopped.is_cancelled() {
+                    unsubmitted.push(first);
+                    unsubmitted.extend(sending);
+                    break;
                 }
-            } else {
-                None
-            };
-            if stopped.is_cancelled() {
-                unsubmitted.push(first);
-                unsubmitted.extend(sending);
-                break;
-            }
-            // Steering queued before the prompt joins its first turn, so
-            // several messages make one turn.
-            while let Ok(message) = steers.try_recv() {
-                deferred
-                    .steer(message, &session, &attachments, &session_id, &events)
-                    .await;
-            }
-            for message in sending {
-                deferred
-                    .steer(message, &session, &attachments, &session_id, &events)
-                    .await;
-            }
-            if stopped.is_cancelled() {
-                unsubmitted.push(first);
-                break;
-            }
-            prompted = true;
-            let result = match first.custom_draft() {
-                Some(draft) => {
-                    until_stopped(
+                // Steering queued before the prompt joins its first turn, so
+                // several messages make one turn.
+                while let Ok(message) = steers.try_recv() {
+                    deferred
+                        .steer(message, &session, &attachments, &session_id, &events)
+                        .await;
+                }
+                for message in sending {
+                    deferred
+                        .steer(message, &session, &attachments, &session_id, &events)
+                        .await;
+                }
+                if stopped.is_cancelled() {
+                    unsubmitted.push(first);
+                    break;
+                }
+                prompted = true;
+                let options = PromptOptions {
+                    images,
+                    expand: false,
+                    ..PromptOptions::default()
+                };
+                until_stopped(
+                    &session,
+                    &stopped,
+                    with_steering(
                         &session,
-                        &stopped,
-                        with_steering(
-                            &session,
-                            &attachments,
-                            &session_id,
-                            &mut steers,
-                            &mut deferred,
-                            &events,
-                            session.send_custom_message(draft),
-                        ),
-                    )
-                    .await
-                }
-                None => {
-                    let (text, images) = prepared_first.expect("a user message was prepared");
-                    let options = PromptOptions {
-                        images,
-                        expand: false,
-                        ..PromptOptions::default()
-                    };
-                    until_stopped(
-                        &session,
-                        &stopped,
-                        with_steering(
-                            &session,
-                            &attachments,
-                            &session_id,
-                            &mut steers,
-                            &mut deferred,
-                            &events,
-                            session.prompt(&text, options),
-                        ),
-                    )
-                    .await
-                }
+                        &attachments,
+                        &session_id,
+                        &mut steers,
+                        &mut deferred,
+                        &events,
+                        session.prompt(&text, options),
+                    ),
+                )
+                .await
             };
             if let Err(error) = result {
                 // What was not sent yet goes back to the queue below.

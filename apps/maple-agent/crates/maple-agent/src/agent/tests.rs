@@ -1124,6 +1124,33 @@ async fn a_hidden_message_reaches_the_model_but_not_the_timeline() {
 }
 
 #[tokio::test]
+async fn consecutive_queued_hidden_messages_deliver_together_in_one_turn() {
+    let harness = Harness::new().await;
+    let runtime = harness.service.state.runtime.lock().await.clone().unwrap();
+    let task = harness.create_task().await;
+    harness
+        .faux
+        .push_text("First reply, streamed slowly enough for three results to queue behind it.");
+    harness.faux.push_text("Got all three results at once.");
+    let mut run = harness.send(&task, "Start three").await;
+    for result in ["result one", "result two", "result three"] {
+        runtime
+            .deliver_hidden(&task, "maple.test", result.to_string())
+            .await
+            .unwrap();
+    }
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    let requests = harness.faux.requests();
+    // Initial turn + one combined follow-up turn for all three hidden messages.
+    assert_eq!(requests.len(), 2);
+    let sent = user_texts(&requests[1]);
+    assert_eq!(
+        sent[sent.len() - 3..],
+        ["result one", "result two", "result three"]
+    );
+}
+
+#[tokio::test]
 async fn chips_can_be_cancelled_and_several_go_as_one_turn() {
     let harness =
         Harness::with_faux(FauxProvider::new().with_chunk_delay(Duration::from_millis(10))).await;
