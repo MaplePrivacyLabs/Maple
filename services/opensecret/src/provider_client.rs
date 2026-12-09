@@ -499,6 +499,16 @@ impl SecureTinfoilTransport {
                         provider = transport.target.label(),
                         "Provider attestation renewed"
                     ),
+                    // The SDK discards the current verification when a new
+                    // one fails attestation. The client is then no longer
+                    // fresh, and the next request or readiness check starts
+                    // its replacement.
+                    Err(diagnostic) if diagnostic.is_attestation() => tracing::warn!(
+                        provider = transport.target.label(),
+                        error_category = diagnostic.category,
+                        error_reason = diagnostic.reason,
+                        "Provider attestation renewal was rejected; the current verification is discarded"
+                    ),
                     Err(diagnostic) => tracing::warn!(
                         provider = transport.target.label(),
                         error_category = diagnostic.category,

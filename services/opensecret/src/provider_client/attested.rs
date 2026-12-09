@@ -281,7 +281,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unreachable_guest_is_a_network_failure_that_proves_nothing_was_sent() {
+    async fn unreachable_guest_is_labelled_as_a_network_connect_failure() {
         crate::http_client::install_crypto_provider().unwrap();
         // Bind and drop to get a loopback port that refuses connections.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
