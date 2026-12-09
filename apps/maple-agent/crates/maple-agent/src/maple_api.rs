@@ -1,7 +1,6 @@
-use crate::open_secret_config::configured_pcr0_environment;
 use maple_sdk::{
-    ClientApp, InferenceRequest, InferenceResponse, OpenSecretClient, WebExtractRequest,
-    WebExtractResponse, WebSearchRequest, WebSearchResponse,
+    ClientApp, InferenceRequest, InferenceResponse, OpenSecretClient, ReleaseVerifier,
+    WebExtractRequest, WebExtractResponse, WebSearchRequest, WebSearchResponse,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -748,11 +747,24 @@ impl MapleApiSession {
     }
 }
 
+/// A verifier for the configured environment, separate from every other test's.
+#[cfg(test)]
+pub(crate) fn test_release_verifier() -> ReleaseVerifier {
+    let environment = crate::open_secret_config::configured_pcr0_environment().unwrap();
+    ReleaseVerifier::new(environment).unwrap()
+}
+
 #[cfg(test)]
 pub(crate) fn test_maple_api_session(user_id: &str) -> Arc<MapleApiSession> {
     let user_id = normalized_user_id(user_id).unwrap();
     let account_scope = account_scope(&user_id).unwrap();
-    let client = build_client("http://127.0.0.1:1", "test-access-token".to_string(), None).unwrap();
+    let client = build_client(
+        "http://127.0.0.1:1",
+        &test_release_verifier(),
+        "test-access-token".to_string(),
+        None,
+    )
+    .unwrap();
     Arc::new(
         MapleApiSession::new(
             Arc::new(TestMapleApiAuthEventSink),
@@ -943,6 +955,7 @@ fn normalize_api_url(api_url: &str) -> Result<String, String> {
 
 fn build_client(
     api_url: &str,
+    release_verifier: &ReleaseVerifier,
     access_token: String,
     refresh_token: Option<String>,
 ) -> Result<Arc<OpenSecretClient>, String> {
@@ -950,12 +963,9 @@ fn build_client(
         return Err("Maple API access token is missing".to_string());
     }
     let refresh_token = refresh_token.filter(|token| !token.trim().is_empty());
-    let client = OpenSecretClient::new_with_pcr0_environment(
-        api_url.to_string(),
-        configured_pcr0_environment()?,
-    )
-    .map_err(map_sdk_error)?
-    .with_client_app(ClientApp::Work);
+    let client = OpenSecretClient::new_with_release_verifier(api_url, release_verifier.clone())
+        .map_err(map_sdk_error)?
+        .with_client_app(ClientApp::Work);
     client
         .set_tokens(access_token, refresh_token)
         .map_err(map_sdk_error)?;
@@ -975,6 +985,9 @@ pub struct MapleApiAuthState {
     clear_epoch: AtomicU64,
     native_instance_id: String,
     credential_validator: Arc<dyn MapleApiCredentialValidator>,
+    /// Shared with every other client the host builds, so a release verified
+    /// at sign-in is not fetched and verified again for the session.
+    release_verifier: ReleaseVerifier,
 }
 
 #[async_trait::async_trait]
@@ -1015,25 +1028,28 @@ fn new_native_instance_id() -> String {
     new_opaque_auth_id()
 }
 
-impl Default for MapleApiAuthState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl MapleApiAuthState {
-    pub fn new() -> Self {
-        Self::with_validator(Arc::new(BackendCredentialValidator))
+    pub fn new(release_verifier: ReleaseVerifier) -> Self {
+        Self::with_validator(Arc::new(BackendCredentialValidator), release_verifier)
     }
 
-    fn with_validator(credential_validator: Arc<dyn MapleApiCredentialValidator>) -> Self {
+    fn with_validator(
+        credential_validator: Arc<dyn MapleApiCredentialValidator>,
+        release_verifier: ReleaseVerifier,
+    ) -> Self {
         Self {
             inner: Mutex::new(None),
             mutation: Mutex::new(()),
             clear_epoch: AtomicU64::new(0),
             native_instance_id: new_native_instance_id(),
             credential_validator,
+            release_verifier,
         }
+    }
+
+    /// The release verifier this state's session clients use.
+    pub fn release_verifier(&self) -> &ReleaseVerifier {
+        &self.release_verifier
     }
 
     pub async fn set_auth(
@@ -1052,7 +1068,12 @@ impl MapleApiAuthState {
         let user_id = normalized_user_id(&request.user_id)?;
         let requested_scope = account_scope(&user_id)?;
         let api_url = normalize_api_url(&request.api_url)?;
-        let client = build_client(&api_url, request.access_token, request.refresh_token)?;
+        let client = build_client(
+            &api_url,
+            &self.release_verifier,
+            request.access_token,
+            request.refresh_token,
+        )?;
         // Validate without holding `mutation`: validation can take up to
         // CREDENTIAL_VALIDATION_TIMEOUT and a sign-out must not wait for it.
         // Agent calls keep using the prior client until the replacement is
@@ -1141,7 +1162,13 @@ mod tests {
 
     #[test]
     fn authenticated_clients_report_work_without_replacing_account_credentials() {
-        let client = build_client("http://127.0.0.1:3000", "fixture-access".into(), None).unwrap();
+        let client = build_client(
+            "http://127.0.0.1:3000",
+            &test_release_verifier(),
+            "fixture-access".into(),
+            None,
+        )
+        .unwrap();
         assert_eq!(client.client_app(), Some(ClientApp::Work));
         assert!(client.get_tokens().unwrap().is_some());
     }
@@ -1607,7 +1634,47 @@ mod tests {
     }
 
     fn test_state() -> MapleApiAuthState {
-        MapleApiAuthState::with_validator(Arc::new(TokenPrefixCredentialValidator))
+        MapleApiAuthState::with_validator(
+            Arc::new(TokenPrefixCredentialValidator),
+            test_release_verifier(),
+        )
+    }
+
+    /// Records the release verifier of the client it was asked to validate.
+    #[derive(Default)]
+    struct VerifierRecordingValidator {
+        seen: std::sync::Mutex<Option<ReleaseVerifier>>,
+    }
+
+    #[async_trait::async_trait]
+    impl MapleApiCredentialValidator for VerifierRecordingValidator {
+        async fn validate(
+            &self,
+            client: &OpenSecretClient,
+            expected_user_id: &str,
+        ) -> Result<(), String> {
+            *self.seen.lock().unwrap() = client.release_verifier().cloned();
+            TokenPrefixCredentialValidator
+                .validate(client, expected_user_id)
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn session_client_uses_the_state_release_verifier() {
+        let validator = Arc::new(VerifierRecordingValidator::default());
+        let state = MapleApiAuthState::with_validator(validator.clone(), test_release_verifier());
+        state
+            .set_auth_with_sink(
+                Arc::new(RecordingEventSink::default()),
+                auth_request("user-a", "access-one"),
+            )
+            .await
+            .unwrap();
+
+        let seen = validator.seen.lock().unwrap().take();
+        let session_verifier = seen.expect("the session client has a release verifier");
+        assert!(session_verifier.shares_state_with(state.release_verifier()));
     }
 
     fn auth_request(user_id: &str, access_token: &str) -> MapleApiAuthRequest {
@@ -1914,12 +1981,13 @@ mod tests {
     async fn clear_ordering_cannot_be_overtaken_by_in_flight_validation() {
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
-        let state = Arc::new(MapleApiAuthState::with_validator(Arc::new(
-            BlockingCredentialValidator {
+        let state = Arc::new(MapleApiAuthState::with_validator(
+            Arc::new(BlockingCredentialValidator {
                 entered: Arc::clone(&entered),
                 release: Arc::clone(&release),
-            },
-        )));
+            }),
+            test_release_verifier(),
+        ));
         let setter_state = Arc::clone(&state);
         let setter = tokio::spawn(async move {
             setter_state
@@ -1950,12 +2018,13 @@ mod tests {
     async fn sign_out_of_existing_session_does_not_wait_for_a_new_sign_in() {
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
-        let state = Arc::new(MapleApiAuthState::with_validator(Arc::new(
-            BlockingCredentialValidator {
+        let state = Arc::new(MapleApiAuthState::with_validator(
+            Arc::new(BlockingCredentialValidator {
                 entered: Arc::clone(&entered),
                 release: Arc::clone(&release),
-            },
-        )));
+            }),
+            test_release_verifier(),
+        ));
         let first = Arc::clone(&state);
         let first = tokio::spawn(async move {
             first

@@ -24,7 +24,7 @@ use maple_agent::maple_api::{
     MapleApiAuthEventSink, MapleApiAuthRequest, MapleApiAuthSnapshot, MapleApiAuthState,
 };
 use maple_agent::open_secret_config::configured_pcr0_environment;
-use maple_sdk::OpenSecretClient;
+use maple_sdk::{OpenSecretClient, ReleaseVerifier};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -1295,9 +1295,14 @@ impl LocalBackend {
         }
         // reqwest clients must be built inside a Tokio runtime context; one
         // built outside never completes a request.
-        let billing = {
+        let (billing, release_verifier) = {
             let _guard = runtime.enter();
-            crate::billing::BillingClient::new(crate::billing::configured_billing_api_url())?
+            let billing =
+                crate::billing::BillingClient::new(crate::billing::configured_billing_api_url())?;
+            // One verifier for every OpenSecret client this backend builds.
+            let release_verifier = ReleaseVerifier::new(configured_pcr0_environment()?)
+                .map_err(|error| error.to_string())?;
+            (billing, release_verifier)
         };
         let row_reader = store
             .as_ref()
@@ -1318,7 +1323,7 @@ impl LocalBackend {
             ui_settings_gate: tokio::sync::Mutex::new(()),
             account_gate: Arc::new(tokio::sync::RwLock::new(())),
             service,
-            auth: MapleApiAuthState::new(),
+            auth: MapleApiAuthState::new(release_verifier),
             api_url,
             persisted_auth,
             pending_oauth: Arc::new(PendingOAuthStore::default()),
@@ -1685,12 +1690,7 @@ impl LocalBackend {
             ));
         }
         self.cancel_oauth();
-        let environment = configured_pcr0_environment()?;
-        let client = OpenSecretClient::new_with_pcr0_environment(self.api_url.clone(), environment)
-            .map_err(|_| {
-                super::HostFailure::new("api-authentication", "Maple API authentication failed")
-            })?
-            .with_client_app(maple_sdk::ClientApp::Work);
+        let client = self.sign_in_client()?;
         let response = client
             .login(email, password, self.client_id)
             .await
@@ -1731,12 +1731,7 @@ impl LocalBackend {
             ));
         }
         self.cancel_oauth();
-        let environment = configured_pcr0_environment()?;
-        let client = OpenSecretClient::new_with_pcr0_environment(self.api_url.clone(), environment)
-            .map_err(|_| {
-                super::HostFailure::new("api-authentication", "Maple API authentication failed")
-            })?
-            .with_client_app(maple_sdk::ClientApp::Work);
+        let client = self.sign_in_client()?;
         let response = client
             .login_with_id(account_id, password, self.client_id)
             .await
@@ -1967,9 +1962,12 @@ impl LocalBackend {
         result
     }
 
-    fn oauth_client(&self) -> Result<OpenSecretClient, HostFailure> {
-        let environment = configured_pcr0_environment()?;
-        OpenSecretClient::new_with_pcr0_environment(self.api_url.clone(), environment)
+    /// A client for password, guest, or OAuth sign-in. It shares the session
+    /// clients' release verifier, so the session does not verify the same
+    /// release again right after sign-in.
+    fn sign_in_client(&self) -> Result<OpenSecretClient, HostFailure> {
+        let release_verifier = self.auth.release_verifier().clone();
+        OpenSecretClient::new_with_release_verifier(self.api_url.clone(), release_verifier)
             .map(|client| client.with_client_app(maple_sdk::ClientApp::Work))
             .map_err(|_| HostFailure::new("api-authentication", "Maple API authentication failed"))
     }
@@ -2037,7 +2035,7 @@ impl LocalBackend {
         provider: OAuthProvider,
         locale: String,
     ) -> Result<String, HostFailure> {
-        let attempt = self.pending_oauth.begin(provider, self.oauth_client()?);
+        let attempt = self.pending_oauth.begin(provider, self.sign_in_client()?);
         let mut guard = OAuthAttemptGuard {
             store: &self.pending_oauth,
             attempt: &attempt,

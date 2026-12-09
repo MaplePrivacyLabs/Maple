@@ -146,7 +146,7 @@ pub(crate) struct TransportV2Client {
     pcr0_trust_policy: Pcr0TrustPolicy,
     /// `None` when the trust policy is a custom allowlist with no official
     /// Maple release to verify.
-    release_verifier: Option<Arc<ReleaseVerifier>>,
+    release_verifier: Option<ReleaseVerifier>,
     release_observations: Arc<ReleaseObservationOwner>,
     #[cfg(test)]
     attestation_verifier_for_test: Option<Arc<AttestationVerifierForTest>>,
@@ -235,7 +235,35 @@ struct CreateSessionResponse {
 }
 
 impl TransportV2Client {
+    /// Construct a client with a release verifier of its own for an official
+    /// policy, and none for a custom allowlist.
     pub(crate) fn new(base_url: String, pcr0_trust_policy: Pcr0TrustPolicy) -> Result<Self> {
+        let release_verifier = match pcr0_trust_policy.release_environment() {
+            Some(environment) => {
+                let verifier = ReleaseVerifier::new(environment)
+                    .map_err(|_| TransportV2Error::InvalidConfiguration)?;
+                Some(verifier)
+            }
+            None => None,
+        };
+        Self::with_release_verifier(base_url, pcr0_trust_policy, release_verifier)
+    }
+
+    /// Construct a client that observes releases through `release_verifier`.
+    ///
+    /// The verifier must check the policy's official environment, and a custom
+    /// allowlist, which names no official release, must come without one.
+    pub(crate) fn with_release_verifier(
+        base_url: String,
+        pcr0_trust_policy: Pcr0TrustPolicy,
+        release_verifier: Option<ReleaseVerifier>,
+    ) -> Result<Self> {
+        let verifier_environment = release_verifier.as_ref().map(ReleaseVerifier::environment);
+        let verifier_matches_policy =
+            verifier_environment == pcr0_trust_policy.release_environment();
+        if !verifier_matches_policy {
+            return Err(TransportV2Error::InvalidConfiguration);
+        }
         let (base_url, use_mock_attestation) = canonical_base_url(base_url)?;
         let client = Client::builder()
             .use_preconfigured_tls(crate::tls::http2_client_config())
@@ -243,14 +271,6 @@ impl TransportV2Client {
             .retry(reqwest::retry::never())
             .build()
             .map_err(|_| TransportV2Error::InvalidConfiguration)?;
-        let release_verifier = match pcr0_trust_policy.release_environment() {
-            Some(environment) => {
-                let verifier = ReleaseVerifier::new(environment)
-                    .map_err(|_| TransportV2Error::InvalidConfiguration)?;
-                Some(Arc::new(verifier))
-            }
-            None => None,
-        };
         Ok(Self {
             client,
             base_url,
@@ -290,7 +310,7 @@ impl TransportV2Client {
             self.release_observations.start(observer(document));
             return;
         }
-        let verifier = Arc::clone(verifier);
+        let verifier = verifier.clone();
         self.release_observations
             .start(async move { verifier.observe(&document).await });
     }
@@ -320,6 +340,10 @@ impl TransportV2Client {
 
     pub(crate) fn last_release_verification(&self) -> Option<ReleaseVerificationResult> {
         self.release_observations.last_result()
+    }
+
+    pub(crate) fn release_verifier(&self) -> Option<&ReleaseVerifier> {
+        self.release_verifier.as_ref()
     }
 
     /// Establish one session from a single attested X25519 exchange.
@@ -718,6 +742,7 @@ pub(crate) use tests::{SessionResponder, TestV2ServerState};
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::release_verification::ReleaseBundleSource;
     use crate::transport_v2::{
         crypto::{open_request_for_test, session_from_shared_for_test, HandshakeTranscript},
         envelope::{Credential, CredentialKind, LogicalHeader, LogicalRequest},
@@ -1183,8 +1208,32 @@ mod tests {
         MockServer,
         Arc<std::sync::atomic::AtomicBool>,
     ) {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        let server = measured_session_server().await;
+        let client = TransportV2Client::new(server.uri(), policy).unwrap();
+        let (client, authenticated) = with_fixture_attestation(client, pcrs);
+        (client, server, authenticated)
+    }
 
+    /// An authenticated session client that observes releases through a
+    /// clone of `verifier`, as every client of one application would.
+    async fn authenticated_session_client_sharing(
+        verifier: &ReleaseVerifier,
+        pcrs: HashMap<usize, Vec<u8>>,
+    ) -> (
+        TransportV2Client,
+        MockServer,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let server = measured_session_server().await;
+        let policy = release_policy(verifier.environment(), &pcrs);
+        let client =
+            TransportV2Client::with_release_verifier(server.uri(), policy, Some(verifier.clone()))
+                .unwrap();
+        let (client, authenticated) = with_fixture_attestation(client, pcrs);
+        (client, server, authenticated)
+    }
+
+    async fn measured_session_server() -> MockServer {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v2/session"))
@@ -1194,25 +1243,31 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
+        server
+    }
+
+    fn with_fixture_attestation(
+        client: TransportV2Client,
+        pcrs: HashMap<usize, Vec<u8>>,
+    ) -> (TransportV2Client, Arc<std::sync::atomic::AtomicBool>) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         let authenticated = Arc::new(AtomicBool::new(false));
         let authenticated_by_verifier = Arc::clone(&authenticated);
-        let authenticated_pcrs = pcrs.clone();
-        let client = TransportV2Client::new(server.uri(), policy)
-            .unwrap()
-            .with_attestation_verifier_for_test(move |document, challenge| {
-                let mut document = parse_mock_attestation(document)?;
-                let has_expected_nonce = document.nonce.as_deref() == Some(challenge);
-                if !has_expected_nonce {
-                    return Err(TransportV2Error::AttestationRejected);
-                }
-                // This callback represents the successful verifier boundary,
-                // including measurements returned by a real Nitro verifier.
-                // The real PCR0 and transcript gates still run below it.
-                document.pcrs = authenticated_pcrs.clone();
-                authenticated_by_verifier.store(true, Ordering::Release);
-                Ok(document)
-            });
-        (client, server, authenticated)
+        let client = client.with_attestation_verifier_for_test(move |document, challenge| {
+            let mut document = parse_mock_attestation(document)?;
+            let has_expected_nonce = document.nonce.as_deref() == Some(challenge);
+            if !has_expected_nonce {
+                return Err(TransportV2Error::AttestationRejected);
+            }
+            // This callback represents the successful verifier boundary,
+            // including measurements returned by a real Nitro verifier.
+            // The real PCR0 and transcript gates still run below it.
+            document.pcrs = pcrs.clone();
+            authenticated_by_verifier.store(true, Ordering::Release);
+            Ok(document)
+        });
+        (client, authenticated)
     }
 
     fn verified_observer_result() -> ReleaseVerificationResult {
@@ -1271,10 +1326,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn verified_release_log_names_the_environment_and_authenticated_pcr0() {
-        let verifier = ReleaseVerifier::new(crate::pcr::Pcr0Environment::Development).unwrap();
-        let document = crate::attestation::AttestationDocument {
+    fn release_document() -> AttestationDocument {
+        AttestationDocument {
             module_id: "local-test".to_owned(),
             timestamp: 0,
             digest: "SHA384".to_owned(),
@@ -1284,8 +1337,13 @@ mod tests {
             public_key: None,
             user_data: None,
             nonce: None,
-        };
-        let result = verifier.observe(&document).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn verified_release_log_names_the_environment_and_authenticated_pcr0() {
+        let verifier = ReleaseVerifier::new(crate::pcr::Pcr0Environment::Development).unwrap();
+        let result = verifier.observe(&release_document()).await;
         assert_eq!(
             result.outcome,
             crate::release_verification::ReleaseVerificationOutcome::Verified
@@ -1378,36 +1436,56 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn blocked_bundle_host_does_not_delay_session_establishment() {
-        let measurements = release_pcrs();
-        let bundle_path = format!("/{}.json", hex::encode(&measurements[&0]));
-        let bundle = include_bytes!(
-            "../../assets/release/development/9caf0196d84084520477ddb71097be01fedcf2fa9aa18c3864891a6c3b833f549e74720697314986cbe439bffdd3c6ce.json"
-        )
-        .to_vec();
+    const DEVELOPMENT_BUNDLE: &[u8] = include_bytes!(
+        "../../assets/release/development/9caf0196d84084520477ddb71097be01fedcf2fa9aa18c3864891a6c3b833f549e74720697314986cbe439bffdd3c6ce.json"
+    );
+
+    fn release_bundle_path() -> String {
+        format!("/{}.json", hex::encode(&release_pcrs()[&0]))
+    }
+
+    /// A bundle host that holds the one expected bundle request until the
+    /// returned sender releases it. Bind the pair as `(server, sender)` so the
+    /// sender drops first on unwind, which unblocks a responder parked in
+    /// `respond` instead of deadlocking `MockServer::drop`.
+    async fn gated_bundle_server() -> (MockServer, std::sync::mpsc::Sender<()>) {
         let bundle_server = MockServer::start().await;
-        // Declared after the server so the sender drops first on unwind,
-        // which unblocks a responder parked in `respond` instead of
-        // deadlocking `MockServer::drop`.
         let (release_bundle, bundle_gate) = std::sync::mpsc::channel::<()>();
         Mock::given(method("GET"))
-            .and(path(bundle_path))
+            .and(path(release_bundle_path()))
             .respond_with(GatedBundleResponder {
-                bundle,
+                bundle: DEVELOPMENT_BUNDLE.to_vec(),
                 release: std::sync::Mutex::new(bundle_gate),
             })
             .expect(1)
             .mount(&bundle_server)
             .await;
-        let (mut client, _session_server, authenticated) =
-            authenticated_session_client(crate::pcr::Pcr0Environment::Development, measurements)
-                .await;
-        client.release_verifier = Some(Arc::new(
-            crate::release_verification::ReleaseVerifier::fetching_for_test(
-                Url::parse(&bundle_server.uri()).unwrap(),
-            ),
-        ));
+        (bundle_server, release_bundle)
+    }
+
+    async fn bundle_requests(bundle_server: &MockServer) -> usize {
+        let requests = bundle_server.received_requests().await;
+        requests.expect("request recording is enabled").len()
+    }
+
+    async fn wait_for_flight_waiters(verifier: &ReleaseVerifier, expected: usize) {
+        let document = release_document();
+        tokio::time::timeout(HANG_GUARD, async {
+            while verifier.flight_waiters(&document) != expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {expected} release observers"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocked_bundle_host_does_not_delay_session_establishment() {
+        let (bundle_server, release_bundle) = gated_bundle_server().await;
+        let verifier =
+            ReleaseVerifier::fetching_for_test(Url::parse(&bundle_server.uri()).unwrap());
+        let (client, _session_server, authenticated) =
+            authenticated_session_client_sharing(&verifier, release_pcrs()).await;
 
         // The gate stays closed until establish_session has returned, so the
         // bundle host cannot answer before then; the hang guard fails the
@@ -1420,16 +1498,136 @@ mod tests {
         assert!(client.last_release_verification().is_none());
         release_bundle.send(()).expect("release the bundle gate");
         let result = completed_release_result(&client).await;
-        assert_eq!(
-            result.outcome,
-            crate::release_verification::ReleaseVerificationOutcome::Verified
-        );
-        assert_eq!(
-            result.source,
-            crate::release_verification::ReleaseBundleSource::Remote
-        );
+        assert_eq!(result.outcome, ReleaseVerificationOutcome::Verified);
+        assert_eq!(result.source, ReleaseBundleSource::Remote);
         assert!(result.tlog_verified);
         drop(session);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clients_sharing_a_verifier_reuse_its_verified_release() {
+        let bundle_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(release_bundle_path()))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(DEVELOPMENT_BUNDLE))
+            .expect(1)
+            .mount(&bundle_server)
+            .await;
+        let verifier =
+            ReleaseVerifier::fetching_for_test(Url::parse(&bundle_server.uri()).unwrap());
+        let (first_client, _first_server, _) =
+            authenticated_session_client_sharing(&verifier, release_pcrs()).await;
+        let (second_client, _second_server, _) =
+            authenticated_session_client_sharing(&verifier, release_pcrs()).await;
+
+        let _first_session = first_client.establish_session().await.unwrap();
+        let first = completed_release_result(&first_client).await;
+        assert_eq!(first.outcome, ReleaseVerificationOutcome::Verified);
+        assert_eq!(first.source, ReleaseBundleSource::Remote);
+
+        let _second_session = second_client.establish_session().await.unwrap();
+        let second = completed_release_result(&second_client).await;
+        assert_eq!(second.outcome, ReleaseVerificationOutcome::Verified);
+        assert_eq!(second.source, ReleaseBundleSource::Cache);
+        assert_eq!(bundle_requests(&bundle_server).await, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn overlapping_clients_share_one_bundle_fetch_and_verification() {
+        let (bundle_server, release_bundle) = gated_bundle_server().await;
+        let worker_starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let verifier =
+            ReleaseVerifier::fetching_for_test(Url::parse(&bundle_server.uri()).unwrap())
+                .with_worker_start_counter(Arc::clone(&worker_starts));
+        let (first_client, _first_server, _) =
+            authenticated_session_client_sharing(&verifier, release_pcrs()).await;
+        let (second_client, _second_server, _) =
+            authenticated_session_client_sharing(&verifier, release_pcrs()).await;
+
+        let _first_session = first_client.establish_session().await.unwrap();
+        wait_for_flight_waiters(&verifier, 1).await;
+        let _second_session = second_client.establish_session().await.unwrap();
+        wait_for_flight_waiters(&verifier, 2).await;
+        release_bundle.send(()).expect("release the bundle gate");
+
+        let first = completed_release_result(&first_client).await;
+        let second = completed_release_result(&second_client).await;
+        assert_eq!(first.outcome, ReleaseVerificationOutcome::Verified);
+        assert_eq!(first.source, ReleaseBundleSource::Remote);
+        assert_eq!(second.outcome, ReleaseVerificationOutcome::Verified);
+        assert_eq!(second.source, ReleaseBundleSource::Cache);
+        assert_eq!(bundle_requests(&bundle_server).await, 1);
+        assert_eq!(worker_starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_one_client_leaves_the_shared_observation_running() {
+        let (bundle_server, release_bundle) = gated_bundle_server().await;
+        let verifier =
+            ReleaseVerifier::fetching_for_test(Url::parse(&bundle_server.uri()).unwrap());
+        let (first_client, _first_server, _) =
+            authenticated_session_client_sharing(&verifier, release_pcrs()).await;
+        let (second_client, _second_server, _) =
+            authenticated_session_client_sharing(&verifier, release_pcrs()).await;
+
+        let first_session = first_client.establish_session().await.unwrap();
+        wait_for_flight_waiters(&verifier, 1).await;
+        let _second_session = second_client.establish_session().await.unwrap();
+        wait_for_flight_waiters(&verifier, 2).await;
+        // Dropping the client that started the fetch aborts its observation.
+        drop(first_session);
+        drop(first_client);
+        wait_for_flight_waiters(&verifier, 1).await;
+        release_bundle.send(()).expect("release the bundle gate");
+
+        let second = completed_release_result(&second_client).await;
+        assert_eq!(second.outcome, ReleaseVerificationOutcome::Verified);
+        assert!(second.tlog_verified);
+        assert_eq!(bundle_requests(&bundle_server).await, 1);
+    }
+
+    #[test]
+    fn release_verifier_for_another_environment_is_rejected() {
+        let verifier = ReleaseVerifier::new(crate::pcr::Pcr0Environment::Development).unwrap();
+        let production = Pcr0TrustPolicy::official_for(crate::pcr::Pcr0Environment::Production);
+        let client = TransportV2Client::with_release_verifier(
+            "https://enclave.example.test".into(),
+            production,
+            Some(verifier),
+        );
+        assert!(matches!(
+            client,
+            Err(TransportV2Error::InvalidConfiguration)
+        ));
+    }
+
+    #[test]
+    fn static_allowlist_cannot_be_paired_with_a_release_verifier() {
+        let verifier = ReleaseVerifier::new(crate::pcr::Pcr0Environment::Development).unwrap();
+        let policy = static_allowlist_policy(&release_pcrs());
+        let client = TransportV2Client::with_release_verifier(
+            "https://enclave.example.test".into(),
+            policy,
+            Some(verifier),
+        );
+        assert!(matches!(
+            client,
+            Err(TransportV2Error::InvalidConfiguration)
+        ));
+    }
+
+    #[test]
+    fn official_policy_cannot_skip_its_release_verifier() {
+        let development = Pcr0TrustPolicy::official_for(crate::pcr::Pcr0Environment::Development);
+        let client = TransportV2Client::with_release_verifier(
+            "https://enclave.example.test".into(),
+            development,
+            None,
+        );
+        assert!(matches!(
+            client,
+            Err(TransportV2Error::InvalidConfiguration)
+        ));
     }
 
     #[tokio::test]

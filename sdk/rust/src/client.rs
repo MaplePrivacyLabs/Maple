@@ -806,15 +806,27 @@ impl OpenSecretClient {
     ) -> Result<Self> {
         let transport_v2 =
             TransportV2Client::new(base_url.into(), pcr0_trust_policy).map_err(transport_error)?;
-        Ok(Self {
-            session_manager: SessionManager::new(),
-            refresh_lock: Mutex::new(()),
-            session_gate: Mutex::new(()),
-            transport_session: Arc::new(RwLock::new(None)),
-            transport_v2,
-            cache_namespace_root: TransportV2CacheNamespaceRoot::generate()?,
-            client_app: None,
-        })
+        Self::with_transport(SessionManager::new(), transport_v2)
+    }
+
+    /// Construct a client for the verifier's official environment that shares
+    /// `release_verifier` with every other client given a clone of it.
+    ///
+    /// Use this when one application creates several clients for the same
+    /// environment, so that a release verified by one is not fetched and
+    /// verified again by the next.
+    pub fn new_with_release_verifier(
+        base_url: impl Into<String>,
+        release_verifier: crate::ReleaseVerifier,
+    ) -> Result<Self> {
+        let pcr0_trust_policy = Pcr0TrustPolicy::official_for(release_verifier.environment());
+        let transport_v2 = TransportV2Client::with_release_verifier(
+            base_url.into(),
+            pcr0_trust_policy,
+            Some(release_verifier),
+        )
+        .map_err(transport_error)?;
+        Self::with_transport(SessionManager::new(), transport_v2)
     }
 
     /// Construct an API-key client using the official production PCR0 trust roots.
@@ -843,8 +855,15 @@ impl OpenSecretClient {
     ) -> Result<Self> {
         let transport_v2 =
             TransportV2Client::new(base_url.into(), pcr0_trust_policy).map_err(transport_error)?;
+        Self::with_transport(SessionManager::new_with_api_key(api_key), transport_v2)
+    }
+
+    fn with_transport(
+        session_manager: SessionManager,
+        transport_v2: TransportV2Client,
+    ) -> Result<Self> {
         Ok(Self {
-            session_manager: SessionManager::new_with_api_key(api_key),
+            session_manager,
             refresh_lock: Mutex::new(()),
             session_gate: Mutex::new(()),
             transport_session: Arc::new(RwLock::new(None)),
@@ -889,6 +908,12 @@ impl OpenSecretClient {
     #[must_use]
     pub fn last_release_verification(&self) -> Option<crate::ReleaseVerificationResult> {
         self.transport_v2.last_release_verification()
+    }
+
+    /// Return the release verifier this client observes sessions with, or
+    /// `None` for a custom allowlist, which has no official release to check.
+    pub fn release_verifier(&self) -> Option<&crate::ReleaseVerifier> {
+        self.transport_v2.release_verifier()
     }
 
     pub fn set_api_key(&self, api_key: String) -> Result<()> {
@@ -3598,6 +3623,37 @@ mod tests {
     fn release_verification_reader_starts_empty() {
         let client = OpenSecretClient::new("http://127.0.0.1:1").unwrap();
         assert!(client.last_release_verification().is_none());
+    }
+
+    #[test]
+    fn clients_given_one_release_verifier_share_it() {
+        let verifier = crate::ReleaseVerifier::new(Pcr0Environment::Development).unwrap();
+        let first =
+            OpenSecretClient::new_with_release_verifier("http://127.0.0.1:1", verifier.clone())
+                .unwrap();
+        let second =
+            OpenSecretClient::new_with_release_verifier("http://127.0.0.1:1", verifier.clone())
+                .unwrap();
+        assert!(first
+            .release_verifier()
+            .unwrap()
+            .shares_state_with(&verifier));
+        assert!(second
+            .release_verifier()
+            .unwrap()
+            .shares_state_with(&verifier));
+
+        let independent = OpenSecretClient::new_with_pcr0_environment(
+            "http://127.0.0.1:1",
+            Pcr0Environment::Development,
+        )
+        .unwrap();
+        let independent_verifier = independent.release_verifier().unwrap();
+        assert_eq!(
+            independent_verifier.environment(),
+            Pcr0Environment::Development
+        );
+        assert!(!independent_verifier.shares_state_with(&verifier));
     }
 
     #[tokio::test]

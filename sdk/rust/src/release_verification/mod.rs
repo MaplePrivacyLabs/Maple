@@ -5,21 +5,23 @@ mod trust;
 pub(crate) use trust::tuf_http_client;
 
 use crate::attestation::AttestationDocument;
+use crate::error::Error;
 use crate::pcr::Pcr0Environment;
 use bundle::{
     verify_release_bundle, MeasurementTuple, ReleasePolicy, ReleaseVerificationEvidence,
     VerificationFailure, MAX_BUNDLE_BYTES,
 };
-use futures::StreamExt;
+use futures::future::{BoxFuture, Shared, WeakShared};
+use futures::{FutureExt, StreamExt};
 use reqwest::{Client, StatusCode, Url};
 use sigstore_trust_root::TrustedRoot;
 use sigstore_types::DerPublicKey;
 use sigstore_verify::Verifier;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -27,6 +29,9 @@ const DEFAULT_BUNDLE_FETCH_TIMEOUT: Duration = Duration::from_secs(3);
 pub(super) const DEFAULT_ROOT_REFRESH_TIMEOUT: Duration = Duration::from_secs(4);
 pub(super) const DEFAULT_ROOT_REFRESH_COOLDOWN: Duration = Duration::from_secs(15 * 60);
 const DEFAULT_OBSERVATION_TIMEOUT: Duration = Duration::from_secs(8);
+/// A client meets one release per environment between updates, plus the
+/// occasional rollback. This matches the TypeScript SDK's cache size.
+const MAX_VERIFIED_CACHE_ENTRIES: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReleaseVerificationOutcome {
@@ -134,9 +139,10 @@ struct RootRefreshState {
     last_attempt: Option<Instant>,
 }
 
-/// Dropping the observation future prevents queued cryptographic work from
-/// starting. Work that already started may finish; its result is discarded
-/// with the cancelled future rather than becoming a later observation result.
+/// Dropping an observation flight, which happens once its last waiter is
+/// gone, prevents queued cryptographic work from starting. Work that already
+/// started may finish; its result is discarded with the cancelled flight
+/// rather than becoming a later observation result.
 struct CancelObservation(Arc<AtomicBool>);
 
 impl Drop for CancelObservation {
@@ -145,7 +151,273 @@ impl Drop for CancelObservation {
     }
 }
 
-pub(crate) struct ReleaseVerifier {
+type ObservationFuture = BoxFuture<'static, ReleaseVerificationResult>;
+
+/// Observations currently running, one per measurement tuple. Entries hold
+/// weak handles so that the flight is dropped, and its queued work cancelled,
+/// once its last waiter goes away.
+#[derive(Default)]
+struct InFlightObservations {
+    next_id: u64,
+    flights: HashMap<MeasurementTuple, InFlightEntry>,
+}
+
+struct InFlightEntry {
+    id: u64,
+    flight: WeakShared<ObservationFuture>,
+}
+
+/// Removes a flight's entry when the flight completes or is dropped. The id
+/// keeps a cancelled flight from removing a newer one for the same tuple.
+struct FlightRegistration {
+    state: Arc<ReleaseVerifierState>,
+    measurements: MeasurementTuple,
+    id: u64,
+}
+
+impl Drop for FlightRegistration {
+    fn drop(&mut self) {
+        let mut in_flight = self
+            .state
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let is_this_flight = in_flight
+            .flights
+            .get(&self.measurements)
+            .is_some_and(|entry| entry.id == self.id);
+        if is_this_flight {
+            in_flight.flights.remove(&self.measurements);
+        }
+    }
+}
+
+/// Checks the signed Maple release statement for each attested enclave and
+/// keeps verified passes for reuse.
+///
+/// Clones share one verified-pass cache, one Sigstore trusted root and its
+/// refresh cooldown, one HTTP connection pool, and one in-flight observation
+/// per measurement tuple. Construct one per environment and pass a clone to
+/// every [`crate::OpenSecretClient`] that talks to that environment.
+#[derive(Clone)]
+pub struct ReleaseVerifier {
+    state: Arc<ReleaseVerifierState>,
+}
+
+impl std::fmt::Debug for ReleaseVerifier {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ReleaseVerifier")
+            .field("environment", &self.state.environment)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ReleaseVerifier {
+    /// Construct a verifier for one official OpenSecret environment.
+    pub fn new(environment: Pcr0Environment) -> crate::Result<Self> {
+        let state = ReleaseVerifierState::new(environment).map_err(Error::Configuration)?;
+        Ok(Self {
+            state: Arc::new(state),
+        })
+    }
+
+    /// Return the environment whose release statements this verifier checks.
+    pub fn environment(&self) -> Pcr0Environment {
+        self.state.environment
+    }
+
+    /// Return whether `other` is a clone of this verifier, sharing its cache
+    /// and trusted root.
+    pub fn shares_state_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+
+    pub(crate) async fn observe(
+        &self,
+        document: &AttestationDocument,
+    ) -> ReleaseVerificationResult {
+        let Some(measurements) = measurement_tuple(document) else {
+            return ReleaseVerificationResult::rejected(
+                "statement-measurement-mismatch",
+                ReleaseBundleSource::Unavailable,
+            );
+        };
+        let (flight, joined_running_flight) = self.join_or_start_flight(measurements);
+        // Each waiter keeps its own deadline. Timing out drops only this
+        // waiter's handle; the flight continues while another waiter remains.
+        let result = match tokio::time::timeout(self.state.timeouts.overall, flight).await {
+            Ok(result) => result,
+            Err(_) => {
+                return ReleaseVerificationResult::rejected(
+                    "observation-timeout",
+                    ReleaseBundleSource::Unavailable,
+                )
+            }
+        };
+        // A waiter that joined another caller's flight did not load the
+        // bundle itself, just as if it had found the pass in the cache.
+        let is_verified = result.outcome == ReleaseVerificationOutcome::Verified;
+        if joined_running_flight && is_verified {
+            return result.clone_for_cache();
+        }
+        result
+    }
+
+    /// Return the running flight for `measurements`, or start one. The flag is
+    /// `true` when the caller joined a flight another caller started.
+    fn join_or_start_flight(
+        &self,
+        measurements: MeasurementTuple,
+    ) -> (Shared<ObservationFuture>, bool) {
+        let mut in_flight = self
+            .state
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let running = in_flight
+            .flights
+            .get(&measurements)
+            .and_then(|entry| entry.flight.upgrade());
+        if let Some(flight) = running {
+            return (flight, true);
+        }
+
+        let id = in_flight.next_id;
+        in_flight.next_id = id.wrapping_add(1);
+        let registration = FlightRegistration {
+            state: Arc::clone(&self.state),
+            measurements,
+            id,
+        };
+        let state = Arc::clone(&self.state);
+        let flight = async move {
+            let _registration = registration;
+            state.observe_measurements(measurements).await
+        }
+        .boxed()
+        .shared();
+        if let Some(weak_flight) = flight.downgrade() {
+            let entry = InFlightEntry {
+                id,
+                flight: weak_flight,
+            };
+            in_flight.flights.insert(measurements, entry);
+        }
+        (flight, false)
+    }
+
+    #[cfg(test)]
+    fn state_mut(&mut self) -> &mut ReleaseVerifierState {
+        Arc::get_mut(&mut self.state).expect("test verifiers are configured before sharing")
+    }
+
+    #[cfg(test)]
+    fn for_test(
+        environment: Pcr0Environment,
+        approval_key: DerPublicKey,
+        bundle_host: Url,
+        trusted_root: TrustedRoot,
+        root_refresher: Box<dyn trust::RootRefresher>,
+    ) -> Self {
+        let mut verifier =
+            Self::new(Pcr0Environment::Development).expect("embedded test dependencies are valid");
+        let state = verifier.state_mut();
+        state.environment = environment;
+        state.approval_key = approval_key;
+        state.bundle_host = bundle_host;
+        state.trusted_root = RwLock::new(trusted_root);
+        state.root_refresher = root_refresher;
+        verifier
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fetching_for_test(bundle_host: Url) -> Self {
+        let mut verifier =
+            Self::new(Pcr0Environment::Development).expect("embedded test dependencies are valid");
+        let state = verifier.state_mut();
+        state.bundle_host = bundle_host;
+        state.use_embedded_bundle = false;
+        verifier
+    }
+
+    #[cfg(test)]
+    fn with_timeouts(mut self, timeouts: ObservationTimeouts) -> Self {
+        self.state_mut().timeouts = timeouts;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_root_refresh_clock(
+        mut self,
+        clock: impl Fn() -> Instant + Send + Sync + 'static,
+    ) -> Self {
+        self.state_mut().root_refresh_clock = Arc::new(clock);
+        self
+    }
+
+    #[cfg(test)]
+    fn without_embedded_bundle(mut self) -> Self {
+        self.state_mut().use_embedded_bundle = false;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_worker_start_counter(mut self, counter: Arc<AtomicUsize>) -> Self {
+        self.state_mut().worker_start_counter = Some(counter);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_refresh_wait_counter(mut self, counter: Arc<AtomicUsize>) -> Self {
+        self.state_mut().refresh_wait_counter = Some(counter);
+        self
+    }
+
+    #[cfg(test)]
+    fn cache_len(&self) -> usize {
+        self.state
+            .verified_cache
+            .lock()
+            .map_or(0, |cache| cache.len())
+    }
+
+    /// Return how many observations are waiting on the running flight for
+    /// `document`, or zero when none is running.
+    #[cfg(test)]
+    pub(crate) fn flight_waiters(&self, document: &AttestationDocument) -> usize {
+        let Some(measurements) = measurement_tuple(document) else {
+            return 0;
+        };
+        let running = {
+            let in_flight = self
+                .state
+                .in_flight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let entry = in_flight.flights.get(&measurements);
+            entry.and_then(|entry| entry.flight.upgrade())
+        };
+        // Release the lock first: if this were the last strong handle, its
+        // drop would run FlightRegistration::drop, which takes the lock.
+        // The upgraded handle counts itself.
+        running
+            .and_then(|flight| flight.strong_count())
+            .map_or(0, |count| count - 1)
+    }
+
+    #[cfg(test)]
+    fn has_flight_entries(&self) -> bool {
+        let in_flight = self
+            .state
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        !in_flight.flights.is_empty()
+    }
+}
+
+struct ReleaseVerifierState {
     environment: Pcr0Environment,
     approval_key: DerPublicKey,
     bundle_host: Url,
@@ -155,7 +427,9 @@ pub(crate) struct ReleaseVerifier {
     root_refresher: Box<dyn trust::RootRefresher>,
     refresh_lock: AsyncMutex<RootRefreshState>,
     root_refresh_clock: Arc<dyn Fn() -> Instant + Send + Sync>,
-    verified_cache: Mutex<HashMap<MeasurementTuple, ReleaseVerificationResult>>,
+    /// Verified passes, oldest first.
+    verified_cache: Mutex<VecDeque<(MeasurementTuple, ReleaseVerificationResult)>>,
+    in_flight: Mutex<InFlightObservations>,
     timeouts: ObservationTimeouts,
     #[cfg(test)]
     use_embedded_bundle: bool,
@@ -165,8 +439,8 @@ pub(crate) struct ReleaseVerifier {
     refresh_wait_counter: Option<Arc<AtomicUsize>>,
 }
 
-impl ReleaseVerifier {
-    pub(crate) fn new(environment: Pcr0Environment) -> Result<Self, String> {
+impl ReleaseVerifierState {
+    fn new(environment: Pcr0Environment) -> Result<Self, String> {
         let http = Client::builder()
             .use_preconfigured_tls(crate::tls::http2_client_config())
             .redirect(reqwest::redirect::Policy::none())
@@ -182,7 +456,8 @@ impl ReleaseVerifier {
             root_refresher: Box::new(trust::SigstoreTufRefresher),
             refresh_lock: AsyncMutex::new(RootRefreshState::default()),
             root_refresh_clock: Arc::new(Instant::now),
-            verified_cache: Mutex::new(HashMap::new()),
+            verified_cache: Mutex::new(VecDeque::new()),
+            in_flight: Mutex::new(InFlightObservations::default()),
             timeouts: ObservationTimeouts::default(),
             #[cfg(test)]
             use_embedded_bundle: true,
@@ -193,38 +468,13 @@ impl ReleaseVerifier {
         })
     }
 
-    pub(crate) async fn observe(
+    async fn observe_measurements(
         &self,
-        document: &AttestationDocument,
+        measurements: MeasurementTuple,
     ) -> ReleaseVerificationResult {
         let cancelled = Arc::new(AtomicBool::new(false));
         let _cancel_on_drop = CancelObservation(Arc::clone(&cancelled));
-        match tokio::time::timeout(
-            self.timeouts.overall,
-            self.observe_inner(document, cancelled),
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => ReleaseVerificationResult::rejected(
-                "observation-timeout",
-                ReleaseBundleSource::Unavailable,
-            ),
-        }
-    }
-
-    async fn observe_inner(
-        &self,
-        document: &AttestationDocument,
-        cancelled: Arc<AtomicBool>,
-    ) -> ReleaseVerificationResult {
         let approval_key = self.approval_key.clone();
-        let Some(measurements) = measurement_tuple(document) else {
-            return ReleaseVerificationResult::rejected(
-                "statement-measurement-mismatch",
-                ReleaseBundleSource::Unavailable,
-            );
-        };
         let cached_result = self.cached_result(&measurements);
         if let Some(result) = cached_result {
             return result.clone_for_cache();
@@ -247,8 +497,8 @@ impl ReleaseVerifier {
 
     fn cached_result(&self, measurements: &MeasurementTuple) -> Option<ReleaseVerificationResult> {
         let cache = self.verified_cache.lock().ok()?;
-        let result = cache.get(measurements);
-        result.cloned()
+        let entry = cache.iter().find(|(cached, _)| cached == measurements);
+        entry.map(|(_, result)| result.clone())
     }
 
     fn cache_verified(&self, measurements: MeasurementTuple, result: ReleaseVerificationResult) {
@@ -256,9 +506,14 @@ impl ReleaseVerifier {
         if !has_verified_tlog {
             return;
         }
-        if let Ok(mut cache) = self.verified_cache.lock() {
-            cache.insert(measurements, result);
+        let Ok(mut cache) = self.verified_cache.lock() else {
+            return;
+        };
+        let is_full = cache.len() >= MAX_VERIFIED_CACHE_ENTRIES;
+        if is_full {
+            cache.pop_front();
         }
+        cache.push_back((measurements, result));
     }
 
     fn embedded_bundle(&self, measurements: &MeasurementTuple) -> Option<&'static [u8]> {
@@ -475,71 +730,6 @@ impl ReleaseVerifier {
         })
         .await
         .map_err(|_| VerificationFailure::policy("verifier-failed"))?
-    }
-
-    #[cfg(test)]
-    fn for_test(
-        environment: Pcr0Environment,
-        approval_key: DerPublicKey,
-        bundle_host: Url,
-        trusted_root: TrustedRoot,
-        root_refresher: Box<dyn trust::RootRefresher>,
-    ) -> Self {
-        let mut verifier =
-            Self::new(Pcr0Environment::Development).expect("embedded test dependencies are valid");
-        verifier.environment = environment;
-        verifier.approval_key = approval_key;
-        verifier.bundle_host = bundle_host;
-        verifier.trusted_root = RwLock::new(trusted_root);
-        verifier.root_refresher = root_refresher;
-        verifier
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fetching_for_test(bundle_host: Url) -> Self {
-        let mut verifier =
-            Self::new(Pcr0Environment::Development).expect("embedded test dependencies are valid");
-        verifier.bundle_host = bundle_host;
-        verifier.use_embedded_bundle = false;
-        verifier
-    }
-
-    #[cfg(test)]
-    fn with_timeouts(mut self, timeouts: ObservationTimeouts) -> Self {
-        self.timeouts = timeouts;
-        self
-    }
-
-    #[cfg(test)]
-    fn with_root_refresh_clock(
-        mut self,
-        clock: impl Fn() -> Instant + Send + Sync + 'static,
-    ) -> Self {
-        self.root_refresh_clock = Arc::new(clock);
-        self
-    }
-
-    #[cfg(test)]
-    fn without_embedded_bundle(mut self) -> Self {
-        self.use_embedded_bundle = false;
-        self
-    }
-
-    #[cfg(test)]
-    fn with_worker_start_counter(mut self, counter: Arc<AtomicUsize>) -> Self {
-        self.worker_start_counter = Some(counter);
-        self
-    }
-
-    #[cfg(test)]
-    fn with_refresh_wait_counter(mut self, counter: Arc<AtomicUsize>) -> Self {
-        self.refresh_wait_counter = Some(counter);
-        self
-    }
-
-    #[cfg(test)]
-    fn cache_len(&self) -> usize {
-        self.verified_cache.lock().map_or(0, |cache| cache.len())
     }
 }
 
