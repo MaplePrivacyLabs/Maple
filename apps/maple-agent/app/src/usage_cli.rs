@@ -282,6 +282,11 @@ fn display_percent(used_pct: f64) -> u8 {
 fn progress_bar(percent: u8) -> String {
     let clamped = percent.min(100) as usize;
     let filled = (clamped * PROGRESS_BAR_WIDTH + 50) / 100;
+    let filled = if clamped < 100 {
+        filled.min(PROGRESS_BAR_WIDTH - 1)
+    } else {
+        filled
+    };
     let empty = PROGRESS_BAR_WIDTH - filled;
     format!("{}{}", "█".repeat(filled), "░".repeat(empty))
 }
@@ -444,6 +449,12 @@ mod tests {
         let human = format_human(&output, now_local());
         assert!(human.contains("99% used (99,999 / 100,000 credits)"));
         assert!(!human.contains("Extra credits:"));
+    }
+
+    #[test]
+    fn progress_bar_keeps_one_segment_empty_near_exhaustion() {
+        assert_eq!(progress_bar(98), "███████████████████░");
+        assert_eq!(progress_bar(99), "███████████████████░");
     }
 
     #[test]
