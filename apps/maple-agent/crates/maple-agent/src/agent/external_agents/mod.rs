@@ -243,7 +243,7 @@ fn question_guidance(holding: bool) -> String {
 
 fn background_guidance() -> String {
     format!(
-        "The agent works in the background. Maple will deliver its result when it finishes; continue with other work and do not poll {AGENT_STATUS_TOOL}. Use {AGENT_STATUS_TOOL} only when the user asks how it is going."
+        "The agent works in the background. Maple will deliver its result in a follow-up turn after you finish this turn; continue with other work or end your turn now — do not sleep or wait, and do not poll {AGENT_STATUS_TOOL}. Use {AGENT_STATUS_TOOL} only when the user asks how it is going."
     )
 }
 

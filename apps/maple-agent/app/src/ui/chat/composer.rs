@@ -1131,12 +1131,6 @@ impl ChatScreen {
             return None;
         }
         let expanded = self.subagents_card_expanded();
-        let all_maple = self.subagents.iter().all(|subagent| {
-            subagent
-                .external
-                .as_ref()
-                .is_some_and(|external| external.provider == "maple")
-        });
         let now = std::time::Instant::now();
         let header = div()
             .id("subagents-card-header")
@@ -1168,11 +1162,7 @@ impl ChatScreen {
                     .text_sm()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(gpui::rgb(theme::text_primary()))
-                    .child(tr(if all_maple {
-                        "chat-maple-subagents"
-                    } else {
-                        "chat-external-agents"
-                    })),
+                    .child(tr("chat-subagents")),
             )
             .child(
                 div()

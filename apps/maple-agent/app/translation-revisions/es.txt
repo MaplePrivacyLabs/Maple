@@ -67,7 +67,6 @@ chat-empty-private e70b48b25f2756b6
 chat-empty-title d2c40e03ea3a1c8d
 chat-enable-composer-vim 2cd611f2434af345
 chat-expand-composer 85128c433683b0e8
-chat-external-agents b4cb3ba6059f9354
 chat-external-declined 299e4aa0a7bbe4d2
 chat-external-declined-with-note 0468fd215b80db72
 chat-external-mode-change-refused 46bbb64a8dcb81cc
@@ -150,7 +149,6 @@ chat-loading-archived 538197aecb4268fa
 chat-loading-projects 0a264f531e7b8f70
 chat-loading-tasks 9b2f3155761a5782
 chat-manage-integrations 837d63140c402220
-chat-maple-subagents 4f9f370f021e2bd2
 chat-message-date e34e4dbfa4854478
 chat-mode 6867d6de72f3b6dc
 chat-mode-auto 93b16e9ddfd98563
@@ -387,6 +385,7 @@ chat-stop-recording 9b266308b8bc857c
 chat-stop-run 7233bc9296bca9c5
 chat-store-updating 0c13492a648abdc6
 chat-subagent-permission-label 9c6fa9d25cbfddd6
+chat-subagents 62ebad32868dd541
 chat-subscribe-history-failed efcbfea0fd223b98
 chat-task 18e7eadd2d1ee4dd
 chat-task-cancelled 3b640b3cda8db4fe
