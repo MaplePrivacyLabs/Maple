@@ -8,6 +8,10 @@ use x509_parser::prelude::*;
 // AWS Nitro Root Certificate (production)
 const AWS_NITRO_ROOT_CERT: &[u8] = include_bytes!("../assets/aws_nitro_root.der");
 
+// AWS Nitro uses ECDSA P-384 with SHA-384 across its entire attestation PKI.
+const ECDSA_WITH_SHA384_OID: &str = "1.2.840.10045.4.3.3";
+const P384_UNCOMPRESSED_POINT_LEN: usize = 97;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AttestationDocument {
     pub module_id: String,
@@ -369,14 +373,20 @@ impl AttestationVerifier {
             ))
         })?;
 
-        // Step 3: Verify the certificate chain signatures
+        // Step 3: Verify CA constraints and leaf constraints
         // AWS Nitro chain: root -> regional -> zonal -> instance -> leaf
+        for (i, cert) in certs.iter().enumerate() {
+            let subordinate_ca_count = certs.len() - 1 - i;
+            verify_ca_constraints(cert, i, subordinate_ca_count)?;
+        }
+        verify_leaf_constraints(&leaf_cert)?;
+
+        // Step 4: Verify the certificate chain signatures
         // Each cert must be signed by the PREVIOUS cert in the hierarchical chain
 
         // Verify each cert (except root) is signed by the previous cert
         for i in 1..certs.len() {
             let cert = &certs[i];
-            let cert_der = &doc.cabundle[i];
             let issuer = &certs[i - 1]; // The issuer should be the previous cert in the chain
 
             // Verify the issuer/subject relationship
@@ -389,33 +399,34 @@ impl AttestationVerifier {
             }
 
             // Verify the signature
-            if !self.verify_cert_signature(cert_der, issuer)? {
-                return Err(Error::AttestationVerificationFailed(format!(
-                    "Certificate {} signature verification failed (not signed by certificate {})",
+            self.verify_cert_signature(cert, issuer).map_err(|e| {
+                Error::AttestationVerificationFailed(format!(
+                    "Certificate {} signature verification failed (not signed by certificate {}): {}",
                     i,
-                    i - 1
-                )));
-            }
+                    i - 1,
+                    e
+                ))
+            })?;
         }
 
         // Verify the leaf certificate is signed by the last cert in the chain
-        if !certs.is_empty() {
-            let last_cert = &certs[certs.len() - 1];
+        let last_cert = &certs[certs.len() - 1];
 
-            // Verify the issuer/subject relationship
-            if leaf_cert.issuer() != last_cert.subject() {
-                return Err(Error::AttestationVerificationFailed(
-                    "Leaf certificate issuer doesn't match last certificate in chain".to_string(),
-                ));
-            }
-
-            // Verify the signature
-            if !self.verify_cert_signature(&doc.certificate, last_cert)? {
-                return Err(Error::AttestationVerificationFailed(
-                    "Leaf certificate signature verification failed".to_string(),
-                ));
-            }
+        // Verify the issuer/subject relationship
+        if leaf_cert.issuer() != last_cert.subject() {
+            return Err(Error::AttestationVerificationFailed(
+                "Leaf certificate issuer doesn't match last certificate in chain".to_string(),
+            ));
         }
+
+        // Verify the signature
+        self.verify_cert_signature(&leaf_cert, last_cert)
+            .map_err(|e| {
+                Error::AttestationVerificationFailed(format!(
+                    "Leaf certificate signature verification failed: {}",
+                    e
+                ))
+            })?;
 
         Ok(())
     }
@@ -470,65 +481,36 @@ impl AttestationVerifier {
         Ok(())
     }
 
-    fn verify_cert_signature(&self, cert_der: &[u8], issuer: &X509Certificate) -> Result<bool> {
-        // Parse the certificate to get its TBS (to-be-signed) portion and signature
-        let (_, cert) = X509Certificate::from_der(cert_der).map_err(|e| {
-            Error::AttestationVerificationFailed(format!(
-                "Failed to parse certificate for signature verification: {:?}",
-                e
-            ))
-        })?;
+    fn verify_cert_signature(
+        &self,
+        cert: &X509Certificate,
+        issuer: &X509Certificate,
+    ) -> Result<()> {
+        let sig_oid = cert.signature_algorithm.algorithm.to_id_string();
+        let tbs_sig_oid = cert.tbs_certificate.signature.algorithm.to_id_string();
 
-        // The signature algorithm should match what AWS Nitro uses
-        let sig_algo = &cert.signature_algorithm;
-        let sig_oid = sig_algo.algorithm.to_id_string();
-
-        // AWS Nitro uses ECDSA with P-384 and SHA-384 (OID: 1.2.840.10045.4.3.3)
-        if sig_oid != "1.2.840.10045.4.3.3" {
-            // Also support P-256 with SHA-256 (OID: 1.2.840.10045.4.3.2) for compatibility
-            if sig_oid != "1.2.840.10045.4.3.2" {
-                return Ok(false); // Unsupported algorithm
-            }
+        // AWS Nitro only uses ECDSA P-384 with SHA-384. Reject P-256 and any
+        // other signature algorithm to prevent downgrade to 256-bit ECC.
+        if sig_oid != ECDSA_WITH_SHA384_OID || tbs_sig_oid != ECDSA_WITH_SHA384_OID {
+            return Err(Error::AttestationVerificationFailed(format!(
+                "Unsupported certificate signature algorithm: {sig_oid} (expected ECDSA P-384/SHA-384)"
+            )));
         }
 
-        // Extract the issuer's public key
         let issuer_pubkey = issuer.public_key();
+        let ec_point = extract_ec_point(issuer_pubkey.raw, P384_UNCOMPRESSED_POINT_LEN)?;
 
-        // The public key is in SubjectPublicKeyInfo format
-        // For EC keys, we need to extract the actual EC point
-        let pubkey_bytes = issuer_pubkey.raw;
-
-        // Find the EC point in the public key data
-        // EC points start with 0x04 (uncompressed) and are 97 bytes for P-384, 65 for P-256
-        let ec_point = if sig_oid == "1.2.840.10045.4.3.3" {
-            // P-384: 97 bytes (0x04 + 48 bytes X + 48 bytes Y)
-            extract_ec_point(pubkey_bytes, 97)
-        } else {
-            // P-256: 65 bytes (0x04 + 32 bytes X + 32 bytes Y)
-            extract_ec_point(pubkey_bytes, 65)
-        }?;
-
-        // Get the TBS certificate data and signature
         let tbs_cert = cert.tbs_certificate.as_ref();
         let signature = cert.signature_value.as_ref();
 
-        // Verify the signature using aws-lc-rs
-        let verification_alg = if sig_oid == "1.2.840.10045.4.3.3" {
-            &signature::ECDSA_P384_SHA384_ASN1
-        } else {
-            &signature::ECDSA_P256_SHA256_ASN1
-        };
+        let public_key =
+            signature::UnparsedPublicKey::new(&signature::ECDSA_P384_SHA384_ASN1, ec_point);
 
-        let public_key = signature::UnparsedPublicKey::new(verification_alg, ec_point);
-
-        public_key
-            .verify(tbs_cert, signature)
-            .map(|_| true)
-            .map_err(|_| {
-                Error::AttestationVerificationFailed(
-                    "Certificate signature verification failed".to_string(),
-                )
-            })
+        public_key.verify(tbs_cert, signature).map_err(|_| {
+            Error::AttestationVerificationFailed(
+                "Certificate signature verification failed".to_string(),
+            )
+        })
     }
 
     fn verify_signature(
@@ -550,8 +532,7 @@ impl AttestationVerifier {
         let public_key_info = cert.public_key();
 
         // AWS Nitro uses P-384, extract the EC point properly
-        // P-384: 97 bytes (0x04 + 48 bytes X + 48 bytes Y)
-        let public_key_bytes = extract_ec_point(public_key_info.raw, 97)?;
+        let public_key_bytes = extract_ec_point(public_key_info.raw, P384_UNCOMPRESSED_POINT_LEN)?;
 
         // Create the COSE_Sign1 signature structure
         // This follows the COSE specification for the data to be signed
@@ -601,6 +582,88 @@ impl AttestationVerifier {
     }
 }
 
+fn verify_ca_constraints(
+    cert: &X509Certificate,
+    index: usize,
+    subordinate_ca_count: usize,
+) -> Result<()> {
+    let basic_constraints = cert
+        .basic_constraints()
+        .map_err(|e| {
+            Error::AttestationVerificationFailed(format!(
+                "Invalid BasicConstraints extension on CA certificate {index}: {e:?}"
+            ))
+        })?
+        .ok_or_else(|| {
+            Error::AttestationVerificationFailed(format!(
+                "CA certificate {index} is missing BasicConstraints extension"
+            ))
+        })?;
+
+    if !basic_constraints.value.ca {
+        return Err(Error::AttestationVerificationFailed(format!(
+            "Certificate {index} in CA bundle is not marked as a CA"
+        )));
+    }
+
+    if let Some(max_subordinate_cas) = basic_constraints.value.path_len_constraint {
+        if subordinate_ca_count > max_subordinate_cas as usize {
+            return Err(Error::AttestationVerificationFailed(format!(
+                "CA certificate {index} pathLenConstraint ({max_subordinate_cas}) exceeded by {subordinate_ca_count} subordinate CAs"
+            )));
+        }
+    }
+
+    let key_usage = cert
+        .key_usage()
+        .map_err(|e| {
+            Error::AttestationVerificationFailed(format!(
+                "Invalid KeyUsage extension on CA certificate {index}: {e:?}"
+            ))
+        })?
+        .ok_or_else(|| {
+            Error::AttestationVerificationFailed(format!(
+                "CA certificate {index} is missing KeyUsage extension"
+            ))
+        })?;
+
+    if !key_usage.value.key_cert_sign() {
+        return Err(Error::AttestationVerificationFailed(format!(
+            "CA certificate {index} does not allow keyCertSign"
+        )));
+    }
+
+    Ok(())
+}
+
+fn verify_leaf_constraints(leaf_cert: &X509Certificate) -> Result<()> {
+    if let Some(basic_constraints) = leaf_cert.basic_constraints().map_err(|e| {
+        Error::AttestationVerificationFailed(format!(
+            "Invalid BasicConstraints extension on leaf certificate: {e:?}"
+        ))
+    })? {
+        if basic_constraints.value.ca {
+            return Err(Error::AttestationVerificationFailed(
+                "Leaf attestation certificate must not be a CA".to_string(),
+            ));
+        }
+    }
+
+    if let Some(key_usage) = leaf_cert.key_usage().map_err(|e| {
+        Error::AttestationVerificationFailed(format!(
+            "Invalid KeyUsage extension on leaf certificate: {e:?}"
+        ))
+    })? {
+        if !key_usage.value.digital_signature() {
+            return Err(Error::AttestationVerificationFailed(
+                "Leaf attestation certificate does not allow digitalSignature".to_string(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 fn extract_ec_point(pubkey_bytes: &[u8], expected_size: usize) -> Result<&[u8]> {
     // The public key is in SubjectPublicKeyInfo format (ASN.1 DER encoded)
     // We need to extract the actual EC point from the BIT STRING
@@ -621,7 +684,7 @@ fn extract_ec_point(pubkey_bytes: &[u8], expected_size: usize) -> Result<&[u8]> 
         if pubkey_bytes[i] == 0x03 {
             // BIT STRING tag
             if i + 2 < pubkey_bytes.len() {
-                // Next byte is length (for EC keys, usually 0x42 for P-256 or 0x62 for P-384)
+                // Next byte is length (0x62 for P-384 uncompressed point)
                 // Then 0x00 for no unused bits
                 // Then 0x04 for uncompressed point
                 if i + 3 < pubkey_bytes.len()
@@ -989,5 +1052,162 @@ mod clock_policy_tests {
             error.to_string().contains("Signature verification failed"),
             "{error}"
         );
+    }
+}
+
+#[cfg(test)]
+mod chain_hardening_tests {
+    use super::*;
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair};
+    use yasna::models::ObjectIdentifier;
+
+    const FIXTURE: &str = include_str!("test_fixtures/nitro_attestation_document_2024-10-28.b64");
+    const SIGNED_AT_MS: u64 = 1_730_141_656_206;
+
+    fn build_self_signed_ec_cert(
+        signing_alg: &'static signature::EcdsaSigningAlgorithm,
+        sig_oid: &[u64],
+        curve_oid: &[u64],
+    ) -> Vec<u8> {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(signing_alg, &rng).unwrap();
+        let key_pair = EcdsaKeyPair::from_pkcs8(signing_alg, pkcs8.as_ref()).unwrap();
+        let pubkey_bytes = key_pair.public_key().as_ref();
+
+        let ec_public_key_oid = ObjectIdentifier::from_slice(&[1, 2, 840, 10045, 2, 1]);
+        let curve = ObjectIdentifier::from_slice(curve_oid);
+        let sig_algo = ObjectIdentifier::from_slice(sig_oid);
+        let cn_oid = ObjectIdentifier::from_slice(&[2, 5, 4, 3]);
+
+        let tbs_der = yasna::construct_der(|writer| {
+            writer.write_sequence(|writer| {
+                // version [0] EXPLICIT v3 (2)
+                writer.next().write_tagged(yasna::Tag::context(0), |w| {
+                    w.write_u8(2);
+                });
+                // serialNumber
+                writer.next().write_u8(1);
+                // signature AlgorithmIdentifier
+                writer.next().write_sequence(|w| {
+                    w.next().write_oid(&sig_algo);
+                });
+                // issuer (CN=test)
+                writer.next().write_sequence(|w| {
+                    w.next().write_set(|w| {
+                        w.next().write_sequence(|w| {
+                            w.next().write_oid(&cn_oid);
+                            w.next().write_utf8_string("test");
+                        });
+                    });
+                });
+                // validity
+                writer.next().write_sequence(|w| {
+                    w.next().write_der(&[
+                        0x17, 0x0d, b'2', b'4', b'0', b'1', b'0', b'1', b'0', b'0', b'0', b'0',
+                        b'0', b'0', b'Z',
+                    ]);
+                    w.next().write_der(&[
+                        0x17, 0x0d, b'3', b'4', b'0', b'1', b'0', b'1', b'0', b'0', b'0', b'0',
+                        b'0', b'0', b'Z',
+                    ]);
+                });
+                // subject (CN=test)
+                writer.next().write_sequence(|w| {
+                    w.next().write_set(|w| {
+                        w.next().write_sequence(|w| {
+                            w.next().write_oid(&cn_oid);
+                            w.next().write_utf8_string("test");
+                        });
+                    });
+                });
+                // subjectPublicKeyInfo
+                writer.next().write_sequence(|w| {
+                    w.next().write_sequence(|w| {
+                        w.next().write_oid(&ec_public_key_oid);
+                        w.next().write_oid(&curve);
+                    });
+                    w.next()
+                        .write_bitvec_bytes(pubkey_bytes, pubkey_bytes.len() * 8);
+                });
+            });
+        });
+
+        let sig = key_pair.sign(&rng, &tbs_der).unwrap();
+
+        yasna::construct_der(|writer| {
+            writer.write_sequence(|writer| {
+                writer.next().write_der(&tbs_der);
+                writer.next().write_sequence(|w| {
+                    w.next().write_oid(&sig_algo);
+                });
+                writer
+                    .next()
+                    .write_bitvec_bytes(sig.as_ref(), sig.as_ref().len() * 8);
+            });
+        })
+    }
+
+    #[test]
+    fn p256_certificate_signature_is_rejected() {
+        let cert_der = build_self_signed_ec_cert(
+            &signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+            &[1, 2, 840, 10045, 4, 3, 2], // ecdsa-with-SHA256
+            &[1, 2, 840, 10045, 3, 1, 7], // prime256v1 (P-256)
+        );
+        let (_, cert) = X509Certificate::from_der(&cert_der).unwrap();
+
+        let err = AttestationVerifier::new()
+            .verify_cert_signature(&cert, &cert)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Unsupported certificate signature algorithm"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn p384_certificate_signature_is_accepted() {
+        let cert_der = build_self_signed_ec_cert(
+            &signature::ECDSA_P384_SHA384_ASN1_SIGNING,
+            &[1, 2, 840, 10045, 4, 3, 3], // ecdsa-with-SHA384
+            &[1, 3, 132, 0, 34],          // secp384r1 (P-384)
+        );
+        let (_, cert) = X509Certificate::from_der(&cert_der).unwrap();
+
+        AttestationVerifier::new()
+            .verify_cert_signature(&cert, &cert)
+            .unwrap();
+    }
+
+    #[test]
+    fn ca_and_leaf_constraints_reject_misused_certificates() {
+        let doc = AttestationVerifier::new()
+            .verify_attestation_document_at(FIXTURE.trim(), |_| Ok(()), SIGNED_AT_MS)
+            .unwrap();
+
+        let (_, leaf) = X509Certificate::from_der(&doc.certificate).unwrap();
+        let (_, instance_ca) = X509Certificate::from_der(doc.cabundle.last().unwrap()).unwrap();
+
+        // Leaf cert (CA:FALSE) must be rejected as a CA.
+        let err = verify_ca_constraints(&leaf, 4, 0).unwrap_err();
+        assert!(err.to_string().contains("not marked as a CA"), "{err}");
+
+        // Instance CA (pathlen:0) must be rejected if another CA appears below it.
+        let err = verify_ca_constraints(&instance_ca, 3, 1).unwrap_err();
+        assert!(err.to_string().contains("pathLenConstraint"), "{err}");
+
+        // CA cert (CA:TRUE) must be rejected as a leaf attestation cert.
+        let err = verify_leaf_constraints(&instance_ca).unwrap_err();
+        assert!(err.to_string().contains("must not be a CA"), "{err}");
+
+        // Extending cabundle with the leaf cert fails chain verification.
+        let mut tampered = doc.clone();
+        tampered.cabundle.push(doc.certificate.clone());
+        let err = AttestationVerifier::new()
+            .verify_certificate_chain(&tampered)
+            .unwrap_err();
+        assert!(err.to_string().contains("pathLenConstraint"), "{err}");
     }
 }
