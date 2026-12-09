@@ -626,7 +626,11 @@ jobs:
         run: python3 scripts/ci/plan.py run os-sdk-e2e
 
   # OpenSecret's parent-side helper images (they run beside the enclave, not in
-  # the EIF): built for ARM64 and tested offline, never published, then scanned.
+  # the EIF): built for ARM64 and tested offline, never published. The image scan
+  # runs nightly and on dispatch only: its result changes when a distribution
+  # publishes a fix, not when a pull request does, so on pull requests it failed
+  # changes that never touched the images. The workflow that builds an image for
+  # deployment runs the same scan.
   os-helpers:
     name: os-helpers (${{ matrix.helper }})
     needs: plan
@@ -646,6 +650,7 @@ jobs:
       - name: Build the Linux ARM64 image and run its tests offline
         run: python3 scripts/ci/plan.py run os-helpers
       - name: Scan finished image for fixable high and critical vulnerabilities
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: v0.75.0

@@ -203,7 +203,9 @@ installed upgrade, visible GUI or paired remote upgrade.
 ## OpenSecret checks
 
 `ci.yml` runs `os-rust`, `os-flake-check` (the component flake's checks),
-`os-helpers` (the parent helper images), `deps-opensecret` (when its
+`os-helpers` (the parent helper images; their vulnerability scan runs only
+nightly and on dispatch, `gh workflow run ci.yml --ref <branch> -f lanes=os-helpers`,
+and again when an image is built for deployment), `deps-opensecret` (when its
 manifest, lockfile or `deny.toml` changes), `os-pcr` (the root
 `pcr-compatibility` check for PCR tooling and approval edits) and
 `os-sdk-e2e`, which tests both SDKs against `services/opensecret/` from the
