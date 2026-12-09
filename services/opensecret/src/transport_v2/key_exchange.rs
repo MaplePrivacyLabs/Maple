@@ -550,6 +550,26 @@ mod tests {
     }
 
     #[test]
+    fn server_respond_rejects_a_low_order_x25519_public_key() {
+        // A point of order 8, from libsodium's small-order blocklist
+        // (`has_small_order` in crypto_scalarmult/curve25519/ref10/x25519_ref10.c).
+        // Clamped X25519 scalars are multiples of 8, so the shared secret is zero.
+        const ORDER_8_POINT: [u8; X25519_PUBLIC_KEY_BYTES] = [
+            0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f,
+            0xc4, 0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16,
+            0x5f, 0x49, 0xb8, 0x00,
+        ];
+        let (client_share, _state) = X25519MlKem768::client_start().expect("client start");
+        let mut share = client_share;
+        let split = share.len() - X25519_PUBLIC_KEY_BYTES;
+        share[split..].copy_from_slice(&ORDER_8_POINT);
+        assert_eq!(
+            X25519MlKem768::server_respond(&share).unwrap_err(),
+            KeyExchangeError::NonContributoryKey
+        );
+    }
+
+    #[test]
     fn client_finish_rejects_shares_of_the_wrong_length() {
         for length in [
             X25519MlKem768::SERVER_SHARE_BYTES - 1,
