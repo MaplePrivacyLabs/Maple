@@ -25,7 +25,7 @@ Auth's built `dist` with its own preview command and record its origin.
 ### Focused frontend test
 
 ```bash
-nix develop --no-update-lock-file .#ci -c bash -lc \
+nix develop --no-update-lock-file .#ci -c bash -c \
   'cd apps/maple-research/frontend && bun --no-env-file test ./src/path/to/changed.test.ts'
 ```
 
@@ -53,7 +53,7 @@ with the checked-in preview command, then open that preview rather than the
 development server:
 
 ```bash
-nix develop --no-update-lock-file .#ci -c bash -lc \
+nix develop --no-update-lock-file .#ci -c bash -c \
   'cd apps/maple-research/frontend && bun --no-env-file run preview'
 ```
 
@@ -82,7 +82,7 @@ unrelated patches to satisfy it. Neither command launches Maple.
 Run the proxy's CI-equivalent component checks through its pinned shell:
 
 ```bash
-nix develop --no-update-lock-file ./proxy -c bash -lc '
+nix develop --no-update-lock-file ./proxy -c bash -c '
   set -euo pipefail
   cd proxy
   cargo fmt --all -- --check

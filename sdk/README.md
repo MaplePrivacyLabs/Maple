@@ -360,7 +360,7 @@ client examples and transport details.
 Run the Rust validation from the `sdk/` directory:
 
 ```sh
-nix develop --no-update-lock-file -c bash -lc '
+nix develop --no-update-lock-file -c bash -c '
   set -euo pipefail
   cd rust
   cargo fmt --all -- --check
