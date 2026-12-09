@@ -147,6 +147,7 @@ impl FakeServer {
 
     /// Offer `meet`, which answers with its `text` argument only once a
     /// second call to it is in flight, so two callers' calls overlap.
+    #[cfg(unix)]
     pub(crate) fn add_meeting_tool(&self) {
         self.state
             .tools
@@ -156,6 +157,7 @@ impl FakeServer {
     }
 
     /// Offer `crash`, which fails its own call and every request after it.
+    #[cfg(unix)]
     pub(crate) fn add_crash_tool(&self) {
         self.state
             .tools

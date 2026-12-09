@@ -374,7 +374,7 @@ impl McpServer {
         &self.config.name
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn queued_calls(&self) -> u64 {
         self.queued_calls.load(Ordering::SeqCst)
     }

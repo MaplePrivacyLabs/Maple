@@ -43,6 +43,7 @@ impl ScriptedClassifier {
         self.requests.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    #[cfg(unix)]
     pub(super) fn states(&self) -> Vec<serde_json::Value> {
         self.states.lock().unwrap().clone()
     }

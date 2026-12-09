@@ -152,7 +152,7 @@ impl ActiveToolsLock {
         self.lock.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn waited(&self) -> u64 {
         self.waited.load(std::sync::atomic::Ordering::SeqCst)
     }

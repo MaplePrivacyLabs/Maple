@@ -529,7 +529,7 @@ impl Store {
 
     /// Run `sql` on the writer's connection, for tests that make saving fail
     /// with a temporary trigger and then let it succeed.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn execute_batch_for_test(&self, sql: &str) -> StoreResult<()> {
         self.write(Durability::Durable, |tx| Ok(tx.execute_batch(sql)?))
     }

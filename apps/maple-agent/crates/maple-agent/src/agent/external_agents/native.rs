@@ -543,13 +543,13 @@ impl NativeAgent {
     }
 
     /// The tools its session declares now.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn active_tools(&self) -> Vec<String> {
         self.child.active_tools()
     }
 
     /// Its session, and the lock taken around changes to its tools.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn session_tools(&self) -> (AgentSession, ActiveToolsLock) {
         (self.child.clone(), self.active_tools.clone())
     }
