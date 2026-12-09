@@ -124,6 +124,10 @@ pub(super) struct AcpSessionOperation {
     pub(super) gate: Arc<Mutex<()>>,
     /// Live observers wait for initial history replay, never for a whole turn.
     pub(super) replay_gate: Arc<Mutex<()>>,
+    /// Held while the session's model and options are read or changed, so a
+    /// refresh reads the levels of the model it shows, and the observer sees
+    /// a model picked here only once its request has recorded it.
+    pub(super) options: Mutex<()>,
     pub(super) observer: ObserverMailbox,
     pub(super) replaying: AtomicBool,
     /// Replacement events can wait in the connection's broadcast receiver
@@ -137,6 +141,7 @@ impl AcpSessionOperation {
         Arc::new(Self {
             gate: Arc::new(Mutex::new(())),
             replay_gate: Arc::new(Mutex::new(())),
+            options: Mutex::new(()),
             observer: ObserverMailbox::new(),
             replaying: AtomicBool::new(true),
             history_epoch,

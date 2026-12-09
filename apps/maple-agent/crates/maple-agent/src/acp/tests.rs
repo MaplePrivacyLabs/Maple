@@ -1311,15 +1311,146 @@ async fn a_model_picked_elsewhere_keeps_the_thinking_option() {
     finish(serving).await;
 }
 
-/// A model the task cannot take mid-turn leaves the session on its own:
-/// the next turn still runs on it.
+/// A level picked elsewhere for a started task's next model leaves the
+/// session on its own model's levels.
 #[tokio::test]
-async fn a_model_refused_mid_turn_leaves_the_session_on_its_model() {
+async fn a_level_picked_for_the_next_model_keeps_the_models_own_levels() {
     let harness = Harness::new().await;
     harness
         .serve_catalog(json!({
             "object": "list",
-            "data": [{"id": "glm-5-3"}, {"id": "kimi-k3"}],
+            "data": [
+                {"id": "reasoner", "reasoning": {"supported_efforts": ["low", "high", "max"], "default_effort": "high"}},
+                {"id": "always-on", "reasoning": {"supported_efforts": ["low", "high"], "mandatory": true, "default_effort": "low"}},
+            ],
+            "aliases": [],
+        }))
+        .await;
+    let (mut client, serving) = connect(&harness.handle, no_answers());
+    client.initialize(json!({})).await;
+    let session_id = client.new_session(harness.project.path()).await;
+    harness.faux.push_text("Done.");
+    client.prompt(&session_id, "Start").await;
+    client.take("config_option_update");
+
+    harness
+        .handle
+        .set_thinking_level(
+            Some(&session_id),
+            "always-on",
+            crate::agent::ThinkingLevel::High,
+        )
+        .await
+        .unwrap();
+    client
+        .wait_for_updates("the level picked elsewhere", |updates| {
+            updates
+                .iter()
+                .any(|update| update["update"]["sessionUpdate"] == "config_option_update")
+        })
+        .await;
+    let updates = client.take("config_option_update");
+    let options = updates[0]["update"]["configOptions"].as_array().unwrap();
+    let option = |id: &str| {
+        options
+            .iter()
+            .find(|option| option["id"] == id)
+            .unwrap_or_else(|| panic!("the update keeps the {id} option: {options:?}"))
+    };
+    assert_eq!(option("model")["currentValue"], "reasoner");
+    assert_eq!(
+        option("thought_level")["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|option| option["value"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["off", "low", "high", "max"]
+    );
+
+    client.shutdown().await;
+    finish(serving).await;
+}
+
+/// Models picked here and elsewhere at once never pair one model with
+/// another's thinking levels, in a response or in an update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_model_picks_keep_each_models_own_levels() {
+    let harness = Harness::new().await;
+    harness
+        .serve_catalog(json!({
+            "object": "list",
+            "data": [
+                {"id": "reasoner", "reasoning": {"supported_efforts": ["low", "high", "max"], "default_effort": "high"}},
+                {"id": "always-on", "reasoning": {"supported_efforts": ["low", "high"], "mandatory": true, "default_effort": "low"}},
+            ],
+            "aliases": [],
+        }))
+        .await;
+    let levels_of = |model: &str| match model {
+        "reasoner" => vec!["off", "low", "high", "max"],
+        "always-on" => vec!["low", "high"],
+        other => panic!("unexpected model {other}"),
+    };
+    let (mut client, serving) = connect(&harness.handle, no_answers());
+    client.initialize(json!({})).await;
+    let session_id = client.new_session(harness.project.path()).await;
+
+    let mut lists = Vec::new();
+    for round in 0..60 {
+        let (here, elsewhere) = if round % 2 == 0 {
+            ("always-on", "reasoner")
+        } else {
+            ("reasoner", "always-on")
+        };
+        let (picked, set) = tokio::join!(
+            client.call(
+                "session/set_config_option",
+                json!({"sessionId": session_id, "configId": "model", "value": here}),
+            ),
+            harness.handle.set_task_model(&session_id, elsewhere),
+        );
+        set.unwrap();
+        lists.push(picked["configOptions"].clone());
+    }
+    client.call("session/list", json!({})).await;
+    lists.extend(
+        client
+            .take("config_option_update")
+            .into_iter()
+            .map(|update| update["update"]["configOptions"].clone()),
+    );
+    for list in &lists {
+        let options = list.as_array().unwrap();
+        let option = |id: &str| {
+            options
+                .iter()
+                .find(|option| option["id"] == id)
+                .unwrap_or_else(|| panic!("the list has the {id} option: {list}"))
+        };
+        let model = option("model")["currentValue"].as_str().unwrap();
+        let levels: Vec<&str> = option("thought_level")["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|level| level["value"].as_str().unwrap())
+            .collect();
+        assert_eq!(levels, levels_of(model), "{list}");
+    }
+
+    client.shutdown().await;
+    finish(serving).await;
+}
+
+/// Models the task cannot take mid-turn leave the session on its own, even
+/// when the refused picks overlap: the next turn still runs on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn models_refused_mid_turn_leave_the_session_on_its_model() {
+    let harness = Harness::new().await;
+    harness
+        .serve_catalog(json!({
+            "object": "list",
+            "data": [{"id": "glm-5-3"}, {"id": "kimi-k3"}, {"id": "qwen-4"}],
             "aliases": [],
         }))
         .await;
@@ -1335,14 +1466,32 @@ async fn a_model_refused_mid_turn_leaves_the_session_on_its_model() {
         .await;
     eventually(|| !harness.faux.requests().is_empty()).await;
 
-    let picked = client
-        .request(
-            "session/set_config_option",
-            json!({"sessionId": session_id, "configId": "model", "value": "kimi-k3"}),
-        )
-        .await;
-    let refused = client.response(picked).await;
-    assert!(refused.get("error").is_some(), "{refused}");
+    let mut picks = Vec::new();
+    for model in ["kimi-k3", "qwen-4"].repeat(8) {
+        picks.push(
+            client
+                .request(
+                    "session/set_config_option",
+                    json!({"sessionId": session_id, "configId": "model", "value": model}),
+                )
+                .await,
+        );
+    }
+    // The picks may be answered in either order.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !picks.is_empty() {
+            let message = client.receive().await;
+            let Some(id) = message.get("id").and_then(Value::as_u64) else {
+                continue;
+            };
+            if message.get("method").is_none() && picks.contains(&id) {
+                assert!(message.get("error").is_some(), "{message}");
+                picks.retain(|pick| *pick != id);
+            }
+        }
+    })
+    .await
+    .expect("both picks should be answered within 30s");
     client
         .notification("session/cancel", json!({"sessionId": session_id}))
         .await;

@@ -421,6 +421,35 @@ impl AcpConnectionContext {
         self.outbound.enqueue(cx, notification, reservation)
     }
 
+    /// Send the session's options after a change made elsewhere. The update
+    /// replaces the client's whole list, so build it as a response does. The
+    /// caller holds the options gate until it is sent, so no later response
+    /// overtakes it.
+    async fn publish_config_options(
+        &self,
+        cx: &ConnectionTo<Client>,
+        session_id: &str,
+        operation: &AcpSessionOperation,
+        options_held: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<(), AcpOutboundSendError> {
+        let options = match self.refresh_config_options(session_id, options_held).await {
+            Ok(options) => options,
+            Err(error) => {
+                log::warn!("Failed to refresh Maple ACP options: {error:?}");
+                return Ok(());
+            }
+        };
+        self.send_session_update(
+            cx,
+            SessionNotification::new(
+                session_id.to_owned(),
+                SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(options)),
+            ),
+            &operation.cancellation,
+        )
+        .await
+    }
+
     async fn observe_session_event(
         &self,
         cx: &ConnectionTo<Client>,
@@ -444,56 +473,30 @@ impl AcpConnectionContext {
             } => Some(session),
             _ => None,
         };
-        // Follow a model the task switched to elsewhere. The update replaces
-        // the client's options, so build them as a response does, with the
-        // new model's thinking levels.
-        let switched = match summary.and_then(|summary| summary.model.as_ref()) {
-            Some(model) => self
+        // Follow a model the task switched to elsewhere.
+        if let Some(model) = summary.and_then(|summary| summary.model.as_ref()) {
+            let options_held = operation.options.lock().await;
+            let switched = self
                 .sessions
                 .lock()
                 .await
                 .get(session_id)
-                .is_some_and(|session| session.model != *model),
-            None => false,
-        };
-        if switched {
-            match self.refresh_config_options(session_id).await {
-                Ok(options) => {
-                    self.send_session_update(
-                        cx,
-                        SessionNotification::new(
-                            session_id.to_owned(),
-                            SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(options)),
-                        ),
-                        &operation.cancellation,
-                    )
+                .is_some_and(|session| session.model != *model);
+            if switched {
+                self.publish_config_options(cx, session_id, operation, &options_held)
                     .await?;
-                }
-                Err(error) => {
-                    log::warn!(
-                        "Failed to refresh Maple ACP options after a model switch: {error:?}"
-                    );
-                }
             }
         }
         let item = match observed.event {
-            Event::ThinkingChanged { state, .. } => {
-                let update = {
-                    let mut sessions = self.sessions.lock().await;
-                    let Some(session) = sessions.get_mut(session_id) else {
-                        return Ok(());
-                    };
-                    session.thinking = Some(state);
-                    SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(
-                        session.config_options(),
-                    ))
-                };
+            Event::ThinkingChanged { .. } => {
+                // The event's levels may be another model's: the task's next
+                // one. Show those of the model the session is on.
+                let options_held = operation.options.lock().await;
+                if !self.sessions.lock().await.contains_key(session_id) {
+                    return Ok(());
+                }
                 return self
-                    .send_session_update(
-                        cx,
-                        SessionNotification::new(session_id.to_owned(), update),
-                        &operation.cancellation,
-                    )
+                    .publish_config_options(cx, session_id, operation, &options_held)
                     .await;
             }
             Event::Run { event, .. } => {

@@ -313,7 +313,10 @@ impl AcpConnectionContext {
         drop(operation_guard);
         self.send_available_commands(cx, &session_id, &project_root)
             .await;
-        let options = self.refresh_config_options(&session_id).await?;
+        let options_held = operation.options.lock().await;
+        let options = self
+            .refresh_config_options(&session_id, &options_held)
+            .await?;
         Ok(NewSessionResponse::new(session_id).config_options(options))
     }
 
@@ -722,8 +725,11 @@ impl AcpConnectionContext {
         }
         self.send_available_commands(cx, &session_id, &project_root)
             .await;
-        Ok(LoadSessionResponse::new()
-            .config_options(self.refresh_config_options(&session_id).await?))
+        let options_held = operation.options.lock().await;
+        Ok(LoadSessionResponse::new().config_options(
+            self.refresh_config_options(&session_id, &options_held)
+                .await?,
+        ))
     }
 
     /// `session/new` or `session/load` as raw JSON: the typed response with
@@ -1040,9 +1046,14 @@ impl AcpConnectionContext {
         Ok(response)
     }
 
+    /// Record the task's model and that model's thinking levels, and return
+    /// the session's options. The caller holds the session's options gate
+    /// (`AcpSessionOperation::options`): no other refresh can move the model
+    /// while its levels are read.
     async fn refresh_config_options(
         &self,
         session_id: &str,
+        _options: &tokio::sync::MutexGuard<'_, ()>,
     ) -> Result<
         Vec<agent_client_protocol::v1::schema::SessionConfigOption>,
         agent_client_protocol::Error,
@@ -1086,11 +1097,20 @@ impl AcpConnectionContext {
         if self.closed.load(Ordering::SeqCst) {
             return Err(resource_not_found(Some(session_id.clone())).data("ACP session is closing"));
         }
-        let mut sessions = self.sessions.lock().await;
-        let session = sessions.get_mut(&session_id).ok_or_else(|| {
+        let not_owned = || {
             resource_not_found(Some(session_id.clone()))
                 .data("ACP session is not owned by this connection")
-        })?;
+        };
+        let operation = self
+            .session_operations
+            .lock()
+            .await
+            .get(&session_id)
+            .cloned()
+            .ok_or_else(not_owned)?;
+        let options_held = operation.options.lock().await;
+        let mut sessions = self.sessions.lock().await;
+        let session = sessions.get_mut(&session_id).ok_or_else(not_owned)?;
         let selected_value = request.value.as_value_id().ok_or_else(|| {
             agent_client_protocol::Error::invalid_params()
                 .data("Maple ACP configuration options require a select value")
@@ -1107,25 +1127,18 @@ impl AcpConnectionContext {
                         agent_client_protocol::Error::invalid_params().data("Unknown Maple model")
                     );
                 }
-                // A started task switches with its next prompt. The response
-                // tells this client the new options, so take the model before
-                // the task's update goes out: the observer then has nothing
-                // to tell it twice.
+                // A started task switches with its next prompt. The options
+                // gate stays held until the response records the model, so
+                // the observer finds nothing new to tell this client.
                 let model = model.to_string();
-                let previous = std::mem::replace(&mut session.model, model.clone());
-                session.catalog = None;
                 drop(sessions);
-                if let Err(error) = self.agent.set_task_model(&session_id, &model).await {
-                    // Nothing changed. Keep a model another update set meanwhile.
-                    if let Some(session) = self.sessions.lock().await.get_mut(&session_id)
-                        && session.model == model
-                    {
-                        session.model = previous;
-                    }
-                    return Err(internal_acp_error(error));
-                }
+                self.agent
+                    .set_task_model(&session_id, &model)
+                    .await
+                    .map_err(internal_acp_error)?;
                 return Ok(SetSessionConfigOptionResponse::new(
-                    self.refresh_config_options(&session_id).await?,
+                    self.refresh_config_options(&session_id, &options_held)
+                        .await?,
                 ));
             }
             "thought_level" => {
@@ -1150,7 +1163,8 @@ impl AcpConnectionContext {
                     .await
                     .map_err(internal_acp_error)?;
                 return Ok(SetSessionConfigOptionResponse::new(
-                    self.refresh_config_options(&session_id).await?,
+                    self.refresh_config_options(&session_id, &options_held)
+                        .await?,
                 ));
             }
             _ => Err(agent_client_protocol::Error::invalid_params()
