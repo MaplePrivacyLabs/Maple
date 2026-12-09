@@ -463,6 +463,11 @@ LANES: Tuple[Lane, ...] = (
     Lane("os-helpers", ("scripts/ci/opensecret-helpers.sh",), opensecret="helpers", job="os-helpers",
          runner=Runner("ubuntu-24.04-arm"),
          run="./scripts/ci/opensecret-helpers.sh", timeout=30),
+    # The vulnerability scan of the images os-helpers builds, a step of the same job. Its
+    # result changes when a distribution publishes a fix, not when a pull request does, so
+    # no path selects it: it runs nightly and with ci:scan, and ci:full leaves it out.
+    Lane("os-helpers-scan", (), labels=("ci:scan",), gate=False, events=PR_AND_NIGHTLY, job="os-helpers",
+         runner=Runner("ubuntu-24.04-arm"), timeout=30),
     # A cold run builds the pinned Git dependency before checking PCR compatibility.
     Lane("os-pcr", (), opensecret="pcr", runner=GITHUB, timeout=30,
          run='nix build --no-update-lock-file --no-link'

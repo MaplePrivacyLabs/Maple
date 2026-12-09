@@ -192,9 +192,24 @@ class LaneTableTests(unittest.TestCase):
                 with self.subTest(path=path, event=event):
                     self.assertIn("agent-windows", selected([path], event))
         self.assertIn("agent-windows", selected(["docs/x.md"], labels=["ci:windows"]))
-        # Every PR lane but the EIF candidate, which only its own inputs select.
-        self.assertEqual(selected(["docs/x.md"], labels=["ci:full"]), active(PR) - {"os-eif"})
+        # Every PR lane but the EIF candidate, which only its own inputs select, and the
+        # helper image scan, whose result no pull request decides.
+        self.assertEqual(selected(["docs/x.md"], labels=["ci:full"]), active(PR) - {"os-eif", "os-helpers-scan"})
         self.assertEqual(selected(["docs/x.md"], labels=["unrelated"]), set())
+
+    def test_helper_image_scan_runs_by_label_and_nightly_never_by_path(self):
+        dockerfile = "services/opensecret/nitro-toolkit/logging/Dockerfile"
+        for event in (PR, QUEUE, PUSH):
+            with self.subTest(event=event):
+                chosen = selected([dockerfile, "services/opensecret/Cargo.lock", ".github/workflows/ci.yml"], event)
+                self.assertIn("os-helpers", chosen)
+                self.assertNotIn("os-helpers-scan", chosen)
+        self.assertEqual(selected(["docs/x.md"], labels=["ci:scan"]), {"os-helpers-scan"})
+        self.assertIn("os-helpers-scan", active(NIGHTLY))
+        self.assertNotIn("os-helpers-scan", active(PUSH))
+        # The scan is a step of the job that builds the images.
+        jobs = {lane.id: lane.job for lane in plan.LANES}
+        self.assertEqual(jobs["os-helpers-scan"], jobs["os-helpers"])
 
     def test_windows_updater_tests_run_for_updater_paths_by_label_and_nightly(self):
         for path in ("apps/maple-agent/crates/maple-agent-updater/src/installer.rs",

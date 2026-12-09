@@ -131,7 +131,8 @@ fields in `lanes.py` are authoritative.
 | `ci:ios`, `ci:android` | The Research iOS simulator or Android build | Research changes reach native mobile code or mobile-only plugins that their paths do not select |
 | `ci:research-dev-macos` | The unsigned Research Dev app | Research Dev OAuth profile work |
 | `ci:eif` | Dev and prod OpenSecret EIF candidates (`os-eif`) | The selector misses a measured input. Works only on a same-repository PR to `master` that edits no PCR approval |
-| `ci:full` | Every PR lane except `os-eif`, the full Agent suites included | Toolchain, lockfile-wide or risky cross-cutting changes before merge |
+| `ci:scan` | The vulnerability scan of the OpenSecret parent helper images (`os-helpers-scan`), which otherwise runs only nightly | A change to a helper image's Dockerfile or requirements |
+| `ci:full` | Every PR lane except `os-eif` and `os-helpers-scan`, the full Agent suites included | Toolchain, lockfile-wide or risky cross-cutting changes before merge |
 
 - Adding a label starts nothing: `plan` reads labels when it runs. Push, or
   use **Re-run all jobs**, which GitHub offers only on a finished run: cancel
