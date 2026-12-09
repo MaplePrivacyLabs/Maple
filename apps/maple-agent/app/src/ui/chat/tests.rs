@@ -5396,6 +5396,33 @@ mod state_tests {
         });
     }
 
+    /// Screen readers hear the empty screen's title as its level 1 heading,
+    /// named by the words on screen in the chosen language.
+    #[test]
+    fn test_the_empty_title_is_a_level_one_heading_named_by_its_text() {
+        use crate::ui::i18n::{TestLocalizationGuard, apply_preference};
+        use gpui::Element;
+        let _locale = TestLocalizationGuard::enable();
+        let mut names = Vec::new();
+        for locale in ["en", "de"] {
+            apply_preference(Some(locale));
+            let text = tr("chat-empty-title");
+            let title = empty_title(text.clone());
+            // GPUI leaves an element without an id out of the tree.
+            assert_eq!(
+                Element::id(&title),
+                Some(gpui::ElementId::from("empty-title"))
+            );
+            assert_eq!(title.a11y_role(), Some(gpui::Role::Heading), "{locale}");
+            let mut node = gpui::accesskit::Node::new(gpui::Role::Heading);
+            title.write_a11y_info(&mut node);
+            assert_eq!(node.level(), Some(1), "{locale}");
+            assert_eq!(node.label(), Some(text.as_ref()), "{locale}");
+            names.push(text);
+        }
+        assert_ne!(names[0], names[1], "the heading's name follows the locale");
+    }
+
     /// Commands that act on a task, and `/btw`, create the task first on
     /// the empty screen; commands that do not need one run at once.
     #[gpui::test]

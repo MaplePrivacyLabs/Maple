@@ -8230,6 +8230,26 @@ fn embed_cached_view<V: Render>(
         view.cached(style).into_any_element()
     }
 }
+
+/// The empty state's title. It is the pane's one heading, so screen readers
+/// hear it as a level 1 heading. GPUI leaves plain text out of the
+/// accessibility tree, so the label carries the same words.
+fn empty_title(text: SharedString) -> gpui::Stateful<Div> {
+    div()
+        .id("empty-title")
+        .role(gpui::Role::Heading)
+        .aria_level(1)
+        .aria_label(text.clone())
+        .debug_selector(|| "empty-title".to_string())
+        // Its own space and the gap to the composer.
+        .mb_12()
+        .font_family(crate::assets::FONT_DISPLAY)
+        .text_size(px(36.))
+        .line_height(px(48.))
+        .text_color(gpui::rgb(theme::display_text()))
+        .child(text)
+}
+
 fn update_mark(failed: bool) -> Div {
     div()
         .flex_none()
@@ -8940,17 +8960,12 @@ impl ChatScreen {
             };
         let title = (hero > 0.).then(|| {
             fold(
-                div().w_full().flex().flex_col().items_center().child(
-                    div()
-                        .debug_selector(|| "empty-title".to_string())
-                        // Its own space and the gap to the composer.
-                        .mb_12()
-                        .font_family(crate::assets::FONT_DISPLAY)
-                        .text_size(px(36.))
-                        .line_height(px(48.))
-                        .text_color(gpui::rgb(theme::display_text()))
-                        .child(tr("chat-empty-title")),
-                ),
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(empty_title(tr("chat-empty-title"))),
                 measured.title,
                 true,
                 |frame, bounds, _| frame.title = Some(bounds.size.height),
