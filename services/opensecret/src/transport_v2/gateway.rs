@@ -2458,6 +2458,19 @@ mod tests {
     async fn v3_session_rejects_a_bad_client_hello_like_a_malformed_v2_session() {
         let encoded_challenge = STANDARD.encode(V3_TEST_CHALLENGE);
         let valid_hello = ClientHello::new(V3_TEST_CHALLENGE);
+        let hello: serde_json::Value = serde_json::from_slice(&valid_hello.request_body).unwrap();
+        let valid_share = STANDARD
+            .decode(hello["key_shares"][0]["key_share"].as_str().unwrap())
+            .unwrap();
+        let hello_with_share = |share: &[u8]| {
+            serde_json::json!({
+                "version": 3,
+                "challenge": encoded_challenge,
+                "key_shares": [{ "key_exchange": "X25519MLKEM768", "key_share": STANDARD.encode(share) }],
+            })
+            .to_string()
+        };
+
         let wrong_version = String::from_utf8(valid_hello.request_body)
             .unwrap()
             .replacen(r#""version":3"#, r#""version":2"#, 1);
@@ -2467,12 +2480,13 @@ mod tests {
             "key_shares": [{ "key_exchange": "X25519", "key_share": encoded_challenge }],
         })
         .to_string();
-        let short_key_share = serde_json::json!({
-            "version": 3,
-            "challenge": encoded_challenge,
-            "key_shares": [{ "key_exchange": "X25519MLKEM768", "key_share": encoded_challenge }],
-        })
-        .to_string();
+        let one_byte_short = hello_with_share(&valid_share[1..]);
+        let one_byte_long = hello_with_share(&[valid_share.as_slice(), &[0]].concat());
+        let mut unreduced_ml_kem = valid_share.clone();
+        unreduced_ml_kem[..3].fill(0xff);
+        let mut zero_x25519 = valid_share.clone();
+        let x25519_start = zero_x25519.len() - X25519_PUBLIC_KEY_BYTES;
+        zero_x25519[x25519_start..].fill(0);
 
         let malformed_v2_session = OuterError::BadRequest.into_response();
         let expected_status = malformed_v2_session.status();
@@ -2485,7 +2499,10 @@ mod tests {
             "not json".to_string(),
             wrong_version,
             unknown_key_exchange,
-            short_key_share,
+            one_byte_short,
+            one_byte_long,
+            hello_with_share(&unreduced_ml_kem),
+            hello_with_share(&zero_x25519),
         ] {
             let response = v3_rejection(v3_session_request(&V3_TEST_CHALLENGE, body)).await;
             assert_eq!(response.status(), expected_status);
