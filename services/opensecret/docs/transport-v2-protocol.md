@@ -214,9 +214,11 @@ The request and `server_hello` may each carry one `extensions` member, which
 must be a JSON object; its members are ignored for now. Every other field
 of the request, of each `key_shares` entry, and of `server_hello` is
 strict: an unknown or repeated field is rejected. The enclave leaves
-`extensions` out of the `server_hello` it writes. Every rejection on this
-route is the same plain `400` that `/v2/session` returns, with no code
-saying why.
+`extensions` out of the `server_hello` it writes. A rejected client hello
+gets the same plain `400` as a malformed `/v2/session` request, with no
+reason given, and failures of the outer checks (content type, forbidden
+headers, query string, routing key, and body size) get the corresponding
+`/v2/session` responses.
 
 Each `X25519MLKEM768` share is two values joined end to end with no
 separator, in the layout [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.txt)
