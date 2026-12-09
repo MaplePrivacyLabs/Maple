@@ -36,7 +36,7 @@ infrastructure unless the user authorizes that action.
 Run the credential-free proxy checks through its pinned shell:
 
 ```sh
-nix develop --no-update-lock-file ./proxy -c bash -lc '
+nix develop --no-update-lock-file ./proxy -c bash -c '
   set -euo pipefail
   cd proxy
   cargo fmt --all -- --check

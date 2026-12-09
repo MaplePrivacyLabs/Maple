@@ -65,7 +65,7 @@ local-stack setup.
 For Rust work:
 
 ```sh
-nix develop --no-update-lock-file -c bash -lc '
+nix develop --no-update-lock-file -c bash -c '
   set -euo pipefail
   cd rust
   cargo fmt --all -- --check

@@ -44,7 +44,7 @@ finish() {
 trap finish EXIT
 
 # Migrate the disposable database and build OpenSecret
-nix develop --no-update-lock-file './services/opensecret?submodules=1#ci' -c bash -lc '
+nix develop --no-update-lock-file './services/opensecret?submodules=1#ci' -c bash -c '
   set -euo pipefail
   cd services/opensecret
   diesel migration run
@@ -55,7 +55,7 @@ nix develop --no-update-lock-file './services/opensecret?submodules=1#ci' -c \
   -f sdk/test/integration/bootstrap.sql
 
 # Verify OAuth persistence and encrypted callback flows
-nix develop --no-update-lock-file './services/opensecret?submodules=1#ci' -c bash -lc '
+nix develop --no-update-lock-file './services/opensecret?submodules=1#ci' -c bash -c '
   set -euo pipefail
   cd services/opensecret
   bash ../../.agents/skills/validate-opensecret/scripts/disposable_db_tests.sh
@@ -88,7 +88,7 @@ nix develop --no-update-lock-file './services/opensecret?submodules=1#ci' -c bas
 )
 
 # Run TypeScript SDK integration tests
-nix develop --no-update-lock-file ./sdk -c bash -lc '
+nix develop --no-update-lock-file ./sdk -c bash -c '
   set -euo pipefail
   cd sdk
   bun install --frozen-lockfile --ignore-scripts
@@ -102,7 +102,7 @@ nix develop --no-update-lock-file ./sdk -c bash -lc '
 '
 
 # Run Rust SDK integration tests
-nix develop --no-update-lock-file ./sdk -c bash -lc '
+nix develop --no-update-lock-file ./sdk -c bash -c '
   set -euo pipefail
   cd sdk/rust
   cargo test --locked --all-features --tests
