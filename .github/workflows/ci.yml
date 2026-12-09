@@ -627,14 +627,14 @@ jobs:
 
   # OpenSecret's parent-side helper images (they run beside the enclave, not in
   # the EIF): built for ARM64 and tested offline, never published. The image scan
-  # runs nightly and on dispatch only: its result changes when a distribution
-  # publishes a fix, not when a pull request does, so on pull requests it failed
-  # changes that never touched the images. The workflow that builds an image for
+  # is its own lane, os-helpers-scan, which no path selects: its result changes
+  # when a distribution publishes a fix, not when a pull request does. It runs
+  # nightly and with the ci:scan label. The workflow that builds an image for
   # deployment runs the same scan.
   os-helpers:
     name: os-helpers (${{ matrix.helper }})
     needs: plan
-    if: fromJSON(needs.plan.outputs.lanes)['os-helpers']
+    if: fromJSON(needs.plan.outputs.lanes)['os-helpers'] || fromJSON(needs.plan.outputs.lanes)['os-helpers-scan']
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     strategy:
@@ -650,7 +650,7 @@ jobs:
       - name: Build the Linux ARM64 image and run its tests offline
         run: python3 scripts/ci/plan.py run os-helpers
       - name: Scan finished image for fixable high and critical vulnerabilities
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        if: fromJSON(needs.plan.outputs.lanes)['os-helpers-scan']
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: v0.75.0

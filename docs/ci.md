@@ -88,11 +88,12 @@ later push runs the labelled lanes again until the label is removed.
 
 | Label | Adds |
 | --- | --- |
-| `ci:full` | Every lane except the OpenSecret EIF candidate |
+| `ci:full` | Every lane except the OpenSecret EIF candidate and the helper image scan |
 | `ci:package` | Unsigned Agent and Research desktop packages on every OS, the native Windows ARM64 Agent installer included, and the unsigned Research Dev app |
 | `ci:windows` | The Agent's Windows Clippy, native updater tests and full Windows suite |
 | `ci:ios`, `ci:android` | The Research iOS simulator or Android build |
 | `ci:research-dev-macos` | The unsigned Research Dev app |
+| `ci:scan` | The vulnerability scan of the OpenSecret parent helper images, which otherwise runs only nightly |
 | `ci:eif` | The OpenSecret EIF candidate (same-repository PRs to `master` that edit no PCR approval) |
 
 ## Run a lane locally
