@@ -19,7 +19,7 @@ use super::{
     key_exchange::{KeyExchange, SharedSecret, X25519MlKem768},
 };
 
-const VERSION: u8 = 3;
+pub(crate) const VERSION: u8 = 3;
 
 const MIN_KEY_SHARES: usize = 1;
 const MAX_KEY_SHARES: usize = 4;
@@ -218,6 +218,83 @@ fn decode_canonical_base64(encoded: &str, expected_len: usize) -> Result<Vec<u8>
         return Err(HandshakeError);
     }
     Ok(decoded)
+}
+
+/// The client half of the V3 handshake, for the backend's own tests and its
+/// recovery smoke client. The SDKs carry the client half real clients use.
+#[cfg(test)]
+pub(crate) mod test_client {
+    use super::*;
+
+    use crate::transport_v2::key_exchange::X25519MlKem768ClientState;
+
+    /// A client hello offering one `X25519MLKEM768` share, with the private
+    /// state needed to finish the handshake.
+    pub(crate) struct ClientHello {
+        pub(crate) challenge: [u8; HANDSHAKE_CHALLENGE_BYTES],
+        pub(crate) request_body: Vec<u8>,
+        state: X25519MlKem768ClientState,
+    }
+
+    /// What the client derives from the enclave's `server_hello`.
+    pub(crate) struct ClientSession {
+        pub(crate) secrets: SessionSecrets,
+        pub(crate) attestation_user_data: Vec<u8>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ServerHelloFields {
+        key_exchange: String,
+        key_share: String,
+    }
+
+    impl ClientHello {
+        pub(crate) fn new(challenge: [u8; HANDSHAKE_CHALLENGE_BYTES]) -> Self {
+            let (share, state) = X25519MlKem768::client_start().expect("client key shares");
+            let request_body = serde_json::json!({
+                "version": VERSION,
+                "challenge": STANDARD.encode(challenge),
+                "key_shares": [{
+                    "key_exchange": X25519MlKem768::NAME,
+                    "key_share": STANDARD.encode(share),
+                }],
+            })
+            .to_string()
+            .into_bytes();
+            Self {
+                challenge,
+                request_body,
+                state,
+            }
+        }
+
+        /// Derives the session from `server_hello` as the enclave wrote it,
+        /// before Base64.
+        pub(crate) fn finish(self, server_hello: &[u8]) -> ClientSession {
+            let fields: ServerHelloFields =
+                serde_json::from_slice(server_hello).expect("server_hello is strict JSON");
+            assert_eq!(
+                fields.key_exchange,
+                X25519MlKem768::NAME,
+                "the enclave answered with the offered key exchange"
+            );
+            let server_share = STANDARD
+                .decode(fields.key_share)
+                .expect("server key share is Base64");
+            let shared_secret = X25519MlKem768::client_finish(self.state, &server_share)
+                .expect("client finishes the key exchange");
+
+            let transcript_hash = v3_transcript_hash(&self.request_body, server_hello);
+            let secrets =
+                derive_v3_session(&self.challenge, shared_secret.as_bytes(), &transcript_hash)
+                    .expect("client derives the session");
+            ClientSession {
+                secrets,
+                attestation_user_data: v3_attestation_user_data(&transcript_hash),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
