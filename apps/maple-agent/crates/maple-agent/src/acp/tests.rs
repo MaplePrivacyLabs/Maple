@@ -1009,6 +1009,8 @@ async fn a_started_task_switches_to_the_model_picked() {
     assert_eq!(selector["options"].as_array().unwrap().len(), 2);
     let second = client.prompt(&session_id, "Two").await;
     assert_eq!(second["stopReason"], "end_turn");
+    // The response told the client its new options; no update repeats them.
+    assert!(client.take("config_option_update").is_empty());
 
     let models: Vec<String> = harness
         .faux
@@ -1248,6 +1250,118 @@ async fn session_setup_reports_every_models_reasoning_levels() {
     let always_on = meta_of(&loaded["models"], "always-on");
     assert_eq!(levels_of(&always_on), ["low", "high"]);
     assert_eq!(always_on["reasoningEffort"], "low");
+
+    client.shutdown().await;
+    finish(serving).await;
+}
+
+/// A model picked elsewhere reaches the client with every option, the new
+/// model's thinking levels included: the update replaces the client's list.
+#[tokio::test]
+async fn a_model_picked_elsewhere_keeps_the_thinking_option() {
+    let harness = Harness::new().await;
+    harness
+        .serve_catalog(json!({
+            "object": "list",
+            "data": [
+                {"id": "reasoner", "reasoning": {"supported_efforts": ["low", "high", "max"], "default_effort": "high"}},
+                {"id": "always-on", "reasoning": {"supported_efforts": ["low", "high"], "mandatory": true, "default_effort": "low"}},
+            ],
+            "aliases": [],
+        }))
+        .await;
+    let (mut client, serving) = connect(&harness.handle, no_answers());
+    client.initialize(json!({})).await;
+    let session_id = client.new_session(harness.project.path()).await;
+
+    harness
+        .handle
+        .set_task_model(&session_id, "always-on")
+        .await
+        .unwrap();
+    client
+        .wait_for_updates("the model picked elsewhere", |updates| {
+            updates
+                .iter()
+                .any(|update| update["update"]["sessionUpdate"] == "config_option_update")
+        })
+        .await;
+    let updates = client.take("config_option_update");
+    let options = updates[0]["update"]["configOptions"].as_array().unwrap();
+    let option = |id: &str| {
+        options
+            .iter()
+            .find(|option| option["id"] == id)
+            .unwrap_or_else(|| panic!("the update keeps the {id} option: {options:?}"))
+    };
+    assert_eq!(option("model")["currentValue"], "always-on");
+    let thinking = option("thought_level");
+    assert_eq!(thinking["currentValue"], "low");
+    assert_eq!(
+        thinking["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|option| option["value"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["low", "high"]
+    );
+
+    client.shutdown().await;
+    finish(serving).await;
+}
+
+/// A model the task cannot take mid-turn leaves the session on its own:
+/// the next turn still runs on it.
+#[tokio::test]
+async fn a_model_refused_mid_turn_leaves_the_session_on_its_model() {
+    let harness = Harness::new().await;
+    harness
+        .serve_catalog(json!({
+            "object": "list",
+            "data": [{"id": "glm-5-3"}, {"id": "kimi-k3"}],
+            "aliases": [],
+        }))
+        .await;
+    harness.faux.push_hang();
+    let (mut client, serving) = connect(&harness.handle, no_answers());
+    client.initialize(json!({})).await;
+    let session_id = client.new_session(harness.project.path()).await;
+    let prompt = client
+        .request(
+            "session/prompt",
+            json!({"sessionId": session_id, "prompt": [{"type": "text", "text": "Wait"}]}),
+        )
+        .await;
+    eventually(|| !harness.faux.requests().is_empty()).await;
+
+    let picked = client
+        .request(
+            "session/set_config_option",
+            json!({"sessionId": session_id, "configId": "model", "value": "kimi-k3"}),
+        )
+        .await;
+    let refused = client.response(picked).await;
+    assert!(refused.get("error").is_some(), "{refused}");
+    client
+        .notification("session/cancel", json!({"sessionId": session_id}))
+        .await;
+    let cancelled = client.response(prompt).await;
+    assert_eq!(
+        cancelled["result"]["stopReason"], "cancelled",
+        "{cancelled}"
+    );
+
+    harness.faux.push_text("Still here.");
+    let result = client.prompt(&session_id, "Again").await;
+    assert_eq!(result["stopReason"], "end_turn", "{result}");
+    let models: Vec<String> = harness
+        .faux
+        .requests()
+        .iter()
+        .map(|request| request.model.id.clone())
+        .collect();
+    assert_eq!(models, ["glm-5-3", "glm-5-3"]);
 
     client.shutdown().await;
     finish(serving).await;

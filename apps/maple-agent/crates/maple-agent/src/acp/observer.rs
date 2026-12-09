@@ -444,31 +444,36 @@ impl AcpConnectionContext {
             } => Some(session),
             _ => None,
         };
-        if let Some(summary) = summary {
-            let changed = {
-                let mut sessions = self.sessions.lock().await;
-                sessions.get_mut(session_id).and_then(|session| {
-                    // Follow a model the task switched to elsewhere.
-                    let model = summary
-                        .model
-                        .as_ref()
-                        .filter(|model| **model != session.model)?;
-                    session.model = model.clone();
-                    session.catalog = None;
-                    session.thinking = None;
-                    Some(session.config_options())
-                })
-            };
-            if let Some(options) = changed {
-                self.send_session_update(
-                    cx,
-                    SessionNotification::new(
-                        session_id.to_owned(),
-                        SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(options)),
-                    ),
-                    &operation.cancellation,
-                )
-                .await?;
+        // Follow a model the task switched to elsewhere. The update replaces
+        // the client's options, so build them as a response does, with the
+        // new model's thinking levels.
+        let switched = match summary.and_then(|summary| summary.model.as_ref()) {
+            Some(model) => self
+                .sessions
+                .lock()
+                .await
+                .get(session_id)
+                .is_some_and(|session| session.model != *model),
+            None => false,
+        };
+        if switched {
+            match self.refresh_config_options(session_id).await {
+                Ok(options) => {
+                    self.send_session_update(
+                        cx,
+                        SessionNotification::new(
+                            session_id.to_owned(),
+                            SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(options)),
+                        ),
+                        &operation.cancellation,
+                    )
+                    .await?;
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Failed to refresh Maple ACP options after a model switch: {error:?}"
+                    );
+                }
             }
         }
         let item = match observed.event {

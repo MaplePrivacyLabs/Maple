@@ -1107,13 +1107,23 @@ impl AcpConnectionContext {
                         agent_client_protocol::Error::invalid_params().data("Unknown Maple model")
                     );
                 }
-                // A started task switches with its next prompt.
+                // A started task switches with its next prompt. The response
+                // tells this client the new options, so take the model before
+                // the task's update goes out: the observer then has nothing
+                // to tell it twice.
                 let model = model.to_string();
+                let previous = std::mem::replace(&mut session.model, model.clone());
+                session.catalog = None;
                 drop(sessions);
-                self.agent
-                    .set_task_model(&session_id, &model)
-                    .await
-                    .map_err(internal_acp_error)?;
+                if let Err(error) = self.agent.set_task_model(&session_id, &model).await {
+                    // Nothing changed. Keep a model another update set meanwhile.
+                    if let Some(session) = self.sessions.lock().await.get_mut(&session_id)
+                        && session.model == model
+                    {
+                        session.model = previous;
+                    }
+                    return Err(internal_acp_error(error));
+                }
                 return Ok(SetSessionConfigOptionResponse::new(
                     self.refresh_config_options(&session_id).await?,
                 ));
