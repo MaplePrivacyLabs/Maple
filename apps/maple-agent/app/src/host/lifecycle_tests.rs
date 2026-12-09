@@ -340,6 +340,45 @@ async fn count_only_host_status_is_available_without_opening_nonopen_stores() {
 }
 
 #[tokio::test]
+async fn setup_needed_host_exits_after_status_client_detaches() {
+    let root = directory();
+    let store =
+        Arc::new(Store::unavailable(StorePaths::new(root.path()), StoreState::NeedsSetup).unwrap());
+    let backend = Arc::new(
+        LocalBackend::new_with_store("http://127.0.0.1:1".into(), String::new(), store.clone())
+            .unwrap(),
+    );
+    let receipts = Arc::new(receipts::Receipts::new(store));
+    let endpoint = ipc::Endpoint::for_test(root.path().to_path_buf());
+    let listener = endpoint.bind().unwrap();
+    let probe = async {
+        let (connection, welcome) = connect(&endpoint, ConnectionMode::Client, false)
+            .await
+            .unwrap();
+        let client = RemoteClient::attach(endpoint.clone(), connection, welcome);
+        let status = client.call::<Value>("store_status", ()).await.unwrap();
+        assert_eq!(
+            status["state"],
+            serde_json::to_value(StoreState::NeedsSetup).unwrap()
+        );
+        client.call::<()>("detach", ()).await.unwrap();
+    };
+    let serve = serve_runtime(
+        endpoint.clone(),
+        backend,
+        receipts,
+        listener,
+        tokio::task::JoinSet::new(),
+    );
+    let (_, result) = tokio::time::timeout(IDLE_GRACE + Duration::from_secs(3), async {
+        tokio::join!(probe, serve)
+    })
+    .await
+    .expect("idle host should shut down after the status client detaches");
+    result.unwrap();
+}
+
+#[tokio::test]
 async fn confirmed_reset_reports_owned_spill_cleanup_failure_before_replacing_store() {
     let root = directory();
     let backend = Arc::new(LocalBackend::isolated_for_test(root.path()));
