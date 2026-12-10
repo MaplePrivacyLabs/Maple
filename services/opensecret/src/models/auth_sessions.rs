@@ -87,7 +87,7 @@ fn map_insert_error(err: diesel::result::Error) -> DBError {
     }
 }
 
-fn prune_and_check_capacity(
+fn prune_and_enforce_capacity(
     conn: &mut PgConnection,
     user_id: Uuid,
     category: SessionCategory,
@@ -114,7 +114,36 @@ fn prune_and_check_capacity(
         .count()
         .get_result::<i64>(conn)?;
     if active_count >= MAX_ACTIVE_SESSIONS_PER_CATEGORY {
-        return Err(DBError::AuthSessionCapacity);
+        match category {
+            SessionCategory::User => {
+                // Ordinary user sessions have no list/revoke management UI and
+                // OAuth-only users cannot password-reset, so LRU-evict the
+                // oldest active user rows rather than locking the account out.
+                let to_evict = active_count - (MAX_ACTIVE_SESSIONS_PER_CATEGORY - 1);
+                let victim_ids: Vec<Uuid> = auth_sessions::table
+                    .filter(auth_sessions::user_id.eq(user_id))
+                    .filter(auth_sessions::category.eq(SessionCategory::User.as_str()))
+                    .filter(auth_sessions::revoked_at.is_null())
+                    .filter(auth_sessions::expires_at.gt(now))
+                    .order((
+                        auth_sessions::updated_at.asc(),
+                        auth_sessions::created_at.asc(),
+                        auth_sessions::session_id.asc(),
+                    ))
+                    .limit(to_evict)
+                    .select(auth_sessions::session_id)
+                    .load::<Uuid>(conn)?;
+                if !victim_ids.is_empty() {
+                    diesel::delete(
+                        auth_sessions::table.filter(auth_sessions::session_id.eq_any(victim_ids)),
+                    )
+                    .execute(conn)?;
+                }
+            }
+            SessionCategory::ManagedWorkHost => {
+                return Err(DBError::AuthSessionCapacity);
+            }
+        }
     }
     Ok(())
 }
@@ -227,7 +256,7 @@ impl AuthSessionRow {
                 .select(users::id)
                 .for_update()
                 .first::<i32>(conn)?;
-            prune_and_check_capacity(conn, row.user_id, SessionCategory::User, now)?;
+            prune_and_enforce_capacity(conn, row.user_id, SessionCategory::User, now)?;
             diesel::insert_into(auth_sessions::table)
                 .values(row)
                 .get_result(conn)
@@ -287,7 +316,7 @@ impl AuthSessionRow {
                 return Err(DBError::InvalidSessionState);
             }
 
-            prune_and_check_capacity(conn, user_id, SessionCategory::ManagedWorkHost, now)?;
+            prune_and_enforce_capacity(conn, user_id, SessionCategory::ManagedWorkHost, now)?;
             diesel::insert_into(auth_sessions::table)
                 .values(new_row)
                 .get_result(conn)

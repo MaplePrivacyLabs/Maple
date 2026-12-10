@@ -1254,7 +1254,7 @@ fn oauth_callback_response(
     )
     .map_err(|e| {
         error!("Failed to generate OAuth session tokens: {:?}", e);
-        ApiError::InternalServerError
+        e
     })?;
 
     Ok(OAuthCallbackResponse {

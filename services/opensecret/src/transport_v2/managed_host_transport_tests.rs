@@ -66,13 +66,17 @@ async fn gateway_json_request(
 async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
     use crate::{
         auth_sessions::{
-            managed_host_redeem_pop_message, managed_host_refresh_pop_message, SessionBinding,
-            SessionCategory,
+            managed_host_redeem_pop_message, managed_host_refresh_pop_message,
+            new_managed_host_session_record, SessionBinding, SessionCategory,
+            MAX_ACTIVE_SESSIONS_PER_CATEGORY,
         },
         db::setup_test_db,
-        jwt::{NewToken, TokenType},
+        jwt::{issue_durable_user_tokens, NewToken, TokenType},
         login_routes::RegisterCredentials,
-        models::{org_projects::NewOrgProject, orgs::NewOrg, schema::auth_sessions},
+        models::{
+            auth_sessions::NewAuthSessionRow, org_projects::NewOrgProject, orgs::NewOrg,
+            schema::auth_sessions,
+        },
         web::remote::{relay, types::*},
         AppMode, AppStateBuilder,
     };
@@ -339,6 +343,17 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
     )
     .await;
     assert_eq!(status, 401);
+    let (status, _) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "POST",
+        "/logout",
+        Some(&serde_json::json!({ "refresh_token": legacy_refresh })),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
     let (status, upgraded) = gateway_json_request(
         &gateway,
         &user_sess,
@@ -970,9 +985,182 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
         "GET",
         "/v1/managed-hosts",
         None,
-        Some(Credential::new(CredentialKind::Bearer, fresh_user_access).unwrap()),
+        Some(Credential::new(CredentialKind::Bearer, fresh_user_access.clone()).unwrap()),
     )
     .await;
     assert_eq!(status, 200);
     assert_eq!(listed["hosts"].as_array().unwrap().len(), 0);
+
+    // 8. Capacity behavior at MAX_ACTIVE_SESSIONS_PER_CATEGORY (64):
+    //    - 65th SessionCategory::User login LRU-evicts the oldest active user
+    //      session (its unexpired access JWT immediately 401s) without locking
+    //      the user out.
+    //    - 65th SessionCategory::ManagedWorkHost redemption still returns 429.
+    {
+        let older_ts = chrono::Utc::now() - chrono::Duration::seconds(60);
+        let conn = &mut app_state.db.get_pool().get().unwrap();
+        diesel::update(
+            auth_sessions::table
+                .filter(auth_sessions::user_id.eq(alice_id))
+                .filter(auth_sessions::category.eq(SessionCategory::User.as_str())),
+        )
+        .set((
+            auth_sessions::created_at.eq(older_ts),
+            auth_sessions::updated_at.eq(older_ts),
+        ))
+        .execute(conn)
+        .unwrap();
+    }
+    let fresh_auth = app_state
+        .authenticate_user(Some(alice_email.clone()), None, new_password.into(), project.id)
+        .await
+        .unwrap()
+        .unwrap();
+    for _ in 1..MAX_ACTIVE_SESSIONS_PER_CATEGORY {
+        issue_durable_user_tokens(&fresh_auth.user, &fresh_auth.auth_context, &app_state).unwrap();
+    }
+    // At exactly 64 active user sessions, the oldest session is still valid.
+    let (status, _) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "GET",
+        "/protected/user",
+        None,
+        Some(Credential::new(CredentialKind::Bearer, fresh_user_access.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    // 65th user login succeeds via gateway and LRU-evicts the oldest user session.
+    let (status, login_65) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "POST",
+        "/login",
+        Some(&serde_json::json!({
+            "email": alice_email,
+            "password": new_password,
+            "client_id": project.client_id,
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let user_access_65 = login_65["access_token"].as_str().unwrap().to_string();
+
+    // Active user session count remains capped at 64.
+    let active_user_count = {
+        let conn = &mut app_state.db.get_pool().get().unwrap();
+        auth_sessions::table
+            .filter(auth_sessions::user_id.eq(alice_id))
+            .filter(auth_sessions::category.eq(SessionCategory::User.as_str()))
+            .filter(auth_sessions::revoked_at.is_null())
+            .count()
+            .get_result::<i64>(conn)
+            .unwrap()
+    };
+    assert_eq!(active_user_count, MAX_ACTIVE_SESSIONS_PER_CATEGORY);
+
+    // Evicted oldest user session's unexpired access token immediately returns 401.
+    let (status, _) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "GET",
+        "/protected/user",
+        None,
+        Some(Credential::new(CredentialKind::Bearer, fresh_user_access).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 401);
+
+    // 65th user session is active and works.
+    let (status, _) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "GET",
+        "/protected/user",
+        None,
+        Some(Credential::new(CredentialKind::Bearer, user_access_65.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    // Managed-host grants strictly enforce the 64-session cap with 429 TooManyRequests.
+    let (issuing_sid, issuing_access, _) =
+        issue_durable_user_tokens(&fresh_auth.user, &fresh_auth.auth_context, &app_state).unwrap();
+    let now_ts = chrono::Utc::now().timestamp();
+    let deployment = app_state.app_mode.to_string();
+    for i in 0..MAX_ACTIVE_SESSIONS_PER_CATEGORY {
+        let rec = new_managed_host_session_record(
+            Uuid::new_v4(),
+            alice_id,
+            project.id,
+            deployment.clone(),
+            host_pubkey.clone(),
+            Uuid::new_v4(),
+            Some(format!("Sandbox {i}")),
+            now_ts,
+        );
+        let binding = SessionBinding {
+            session_id: rec.session_id,
+            user_id: rec.user_id,
+            project_id: rec.project_id,
+            deployment: &deployment,
+            category: SessionCategory::ManagedWorkHost,
+        };
+        let ct = binding.seal(&app_state.enclave_key, &rec).unwrap();
+        let row = NewAuthSessionRow::from_sealed(&rec, ct).unwrap();
+        app_state
+            .db
+            .redeem_managed_host_auth_session(
+                issuing_sid,
+                alice_id,
+                project.id,
+                &deployment,
+                &app_state.enclave_key,
+                &row,
+                now_ts,
+            )
+            .unwrap();
+    }
+    let cap_rid = next_rid();
+    let (status, cap_grant_resp) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "POST",
+        "/auth/managed-host/grant",
+        Some(&serde_json::json!({
+            "target_session_id": guest_sess.server.id().to_string(),
+            "target_request_id": cap_rid.to_string(),
+            "host_public_key": host_pubkey,
+            "device_name": "Sandbox 65",
+        })),
+        Some(Credential::new(CredentialKind::Bearer, issuing_access.token).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let cap_grant = cap_grant_resp["grant"].as_str().unwrap().to_string();
+    let cap_msg = managed_host_redeem_pop_message(
+        &cap_grant,
+        guest_sess.server.id(),
+        cap_rid,
+        &host_pubkey,
+    );
+    let cap_sig = hex::encode(host_signing.sign(&cap_msg).to_bytes());
+    let (status, _) = gateway_json_request(
+        &gateway,
+        &guest_sess,
+        cap_rid,
+        "POST",
+        "/auth/managed-host/redeem",
+        Some(&serde_json::json!({ "grant": cap_grant, "signature": cap_sig })),
+        None,
+    )
+    .await;
+    assert_eq!(status, 429);
 }
