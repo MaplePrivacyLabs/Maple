@@ -4,7 +4,7 @@ members = ["crates/maple-agent", "crates/maple-agent-kdf", "crates/maple-billing
 
 [workspace.package]
 edition = "2024"
-version = "0.0.28"
+version = "0.0.29"
 license = "MIT"
 
 # Apply the warning gate to each member without changing dependency-wide flags.
