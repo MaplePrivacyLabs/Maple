@@ -717,6 +717,22 @@ impl AgentMachine {
         };
         self.messages.clear();
         self.activity.begin_turn();
+        if let Some(model) = spec
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+        {
+            self.activity.model = Some(model.to_string());
+        }
+        if let Some(effort) = spec
+            .effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|effort| !effort.is_empty())
+        {
+            self.activity.effort = Some(effort.to_string());
+        }
         let number = self.activity.turns;
         let row_id = spec
             .row_id
@@ -1114,6 +1130,24 @@ impl AgentMachine {
                 // An agent that names its session only once its turn runs,
                 // as Claude Code does, is recorded once it has.
                 if first {
+                    self.record();
+                }
+            }
+            AgentEvent::ConfigSelected { model, effort } => {
+                let mut changed = false;
+                if let Some(model) = model
+                    && self.activity.model.as_deref() != Some(model.as_str())
+                {
+                    self.activity.model = Some(model);
+                    changed = true;
+                }
+                if let Some(effort) = effort
+                    && self.activity.effort.as_deref() != Some(effort.as_str())
+                {
+                    self.activity.effort = Some(effort);
+                    changed = true;
+                }
+                if changed {
                     self.record();
                 }
             }

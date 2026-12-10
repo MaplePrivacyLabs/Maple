@@ -25,7 +25,8 @@ use super::driver::{
     AgentEvent, AgentItem, AgentReply, AgentRequest, DriverMessage, FileChangeEntry, OpenedThread,
     TurnOutcome, TurnRequest, command_line, parse_todo,
 };
-use super::lock;
+use super::models::{ProviderModel, ProviderModels};
+use super::{LIST_AGENT_MODELS_TOOL, lock};
 
 /// The protocol version Maple speaks.
 const PROTOCOL_VERSION: u64 = 1;
@@ -35,6 +36,9 @@ const MESSAGE_CAPACITY: usize = 256;
 const METHOD_NOT_FOUND: i64 = -32601;
 /// ACP's code for a session that needs sign-in.
 const AUTH_REQUIRED: i64 = -32000;
+/// Cap on per-model `set_config_option` calls during discovery so huge
+/// multi-provider catalogs do not trigger hundreds of round trips.
+const MAX_EFFORT_PROBE_MODELS: usize = 24;
 
 /// One ACP agent process.
 pub(super) struct Client {
@@ -51,6 +55,9 @@ struct Session {
     id: Option<String>,
     can_resume: bool,
     can_load: bool,
+    can_close: bool,
+    can_delete: bool,
+    can_options: bool,
     options: Vec<ConfigOption>,
     /// Set while a reopened session replays its history, whose updates
     /// belong to turns that are over.
@@ -66,13 +73,38 @@ struct Session {
     waiting: HashMap<String, Waiting>,
 }
 
+/// One choice within a [`ConfigOption`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConfigChoice {
+    value: String,
+    name: Option<String>,
+    description: Option<String>,
+}
+
 /// One of the session's settings, as `configOptions` lists it.
 #[derive(Debug, Clone, PartialEq)]
 struct ConfigOption {
     id: String,
     category: Option<String>,
     current: Option<String>,
-    values: Vec<String>,
+    choices: Vec<ConfigChoice>,
+}
+
+impl ConfigOption {
+    fn has_value(&self, wanted: &str) -> bool {
+        self.choices.iter().any(|choice| choice.value == wanted)
+    }
+
+    fn format_choices(&self) -> String {
+        self.choices
+            .iter()
+            .map(|choice| match &choice.name {
+                Some(name) if name != &choice.value => format!("{} ({name})", choice.value),
+                _ => choice.value.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 /// A tool call, merged from every update about it.
@@ -172,7 +204,136 @@ impl Client {
             || flag(&capabilities, "load_session")
             || session_capability(&capabilities, "load");
         state.can_resume = session_capability(&capabilities, "resume");
+        state.can_close = session_capability(&capabilities, "close");
+        state.can_delete = session_capability(&capabilities, "delete");
+        state.can_options = session_capability(&capabilities, "options");
         Ok(())
+    }
+
+    /// Discover the models and per-model effort levels this ACP agent offers,
+    /// without starting any prompt. Uses `session/options` when advertised,
+    /// otherwise opens a disposable session and closes/deletes it afterwards.
+    pub(super) async fn probe_models(&self, cwd: &Path) -> Result<ProviderModels, String> {
+        let (can_options, can_close, can_delete) = {
+            let state = lock(&self.state);
+            (state.can_options, state.can_close, state.can_delete)
+        };
+        if can_options
+            && let Ok(result) = self
+                .rpc
+                .call("session/options", json!({ "cwd": cwd.to_string_lossy() }))
+                .await
+        {
+            let catalog = models_from_session_result(&result);
+            if !catalog.models.is_empty() {
+                return Ok(catalog);
+            }
+        }
+
+        let result = self
+            .rpc
+            .call(
+                "session/new",
+                json!({ "cwd": cwd.to_string_lossy(), "mcpServers": [] }),
+            )
+            .await
+            .map_err(|failure| self.failure("session/new", &failure))?;
+        let session_id = result
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+
+        let catalog = match config_options(&result) {
+            Some(mut current_options) => {
+                if let Some(model_opt) = find_option(&current_options, "model").cloned() {
+                    let original_model = model_opt.current.clone();
+                    let mut active_model = original_model.clone();
+                    let probe_efforts =
+                        session_id.is_some() && model_opt.choices.len() <= MAX_EFFORT_PROBE_MODELS;
+                    let mut models = Vec::with_capacity(model_opt.choices.len());
+                    for choice in &model_opt.choices {
+                        if probe_efforts
+                            && active_model.as_deref() != Some(choice.value.as_str())
+                            && let Some(sid) = session_id.as_deref()
+                            && let Ok(reply) = self
+                                .rpc
+                                .call(
+                                    "session/set_config_option",
+                                    json!({
+                                        "sessionId": sid,
+                                        "configId": model_opt.id,
+                                        "value": choice.value,
+                                    }),
+                                )
+                                .await
+                        {
+                            active_model = Some(choice.value.clone());
+                            if let Some(updated) = config_options(&reply) {
+                                current_options = updated;
+                            }
+                        }
+                        let (efforts, default_effort) = if probe_efforts
+                            || original_model.as_deref() == Some(choice.value.as_str())
+                        {
+                            thought_level_options(&current_options)
+                        } else {
+                            (Vec::new(), None)
+                        };
+                        models.push(ProviderModel {
+                            id: choice.value.clone(),
+                            name: choice.name.clone().filter(|name| name != &choice.value),
+                            resolved_id: None,
+                            description: choice.description.clone(),
+                            is_default: original_model.as_deref() == Some(choice.value.as_str()),
+                            efforts,
+                            default_effort,
+                        });
+                    }
+                    // Restore the opening model so probing never changes a
+                    // harness's persisted default model.
+                    if probe_efforts
+                        && active_model != original_model
+                        && let (Some(sid), Some(original)) =
+                            (session_id.as_deref(), original_model.as_deref())
+                    {
+                        let _ = self
+                            .rpc
+                            .call(
+                                "session/set_config_option",
+                                json!({
+                                    "sessionId": sid,
+                                    "configId": model_opt.id,
+                                    "value": original,
+                                }),
+                            )
+                            .await;
+                    }
+                    let (_, default_effort) = thought_level_options(&current_options);
+                    ProviderModels {
+                        models,
+                        default_effort,
+                    }
+                } else {
+                    models_from_session_result(&result)
+                }
+            }
+            None => models_from_session_result(&result),
+        };
+
+        if let Some(sid) = session_id {
+            if can_delete {
+                let _ = self
+                    .rpc
+                    .call("session/delete", json!({ "sessionId": sid }))
+                    .await;
+            } else if can_close {
+                let _ = self
+                    .rpc
+                    .call("session/close", json!({ "sessionId": sid }))
+                    .await;
+            }
+        }
+        Ok(catalog)
     }
 
     /// Reopen `existing`, by resuming it where the agent can and loading it
@@ -251,9 +412,82 @@ impl Client {
             .mode(request.mode)
             .and_then(|mode| mode.option.as_deref());
         self.choose("mode", "permission mode", mode).await?;
-        self.choose("model", "model", request.model).await?;
-        self.choose("thought_level", "effort level", request.effort)
-            .await
+
+        let wanted_model = request
+            .model
+            .map(str::trim)
+            .filter(|wanted| !wanted.is_empty());
+        let wanted_effort = request
+            .effort
+            .map(str::trim)
+            .filter(|wanted| !wanted.is_empty());
+
+        if let (Some(model), None) = (wanted_model, wanted_effort)
+            && let Some((base_model, inferred_effort)) = self.split_combined_model_effort(model)
+        {
+            let original_model = self.current_option("model");
+            self.choose("model", "model", Some(&base_model)).await?;
+            if self.option_has_value("thought_level", &inferred_effort) {
+                self.choose("thought_level", "effort level", Some(&inferred_effort))
+                    .await?;
+            } else {
+                if let Some(original) = original_model.as_deref() {
+                    let _ = self.choose("model", "model", Some(original)).await;
+                }
+                return Err(self.unknown_option_error("model", "model", model));
+            }
+        } else {
+            self.choose("model", "model", wanted_model).await?;
+            self.choose("thought_level", "effort level", wanted_effort)
+                .await?;
+        }
+        Ok(())
+    }
+
+    fn current_option(&self, category: &str) -> Option<String> {
+        let state = lock(&self.state);
+        find_option(&state.options, category).and_then(|option| option.current.clone())
+    }
+
+    fn option_has_value(&self, category: &str, wanted: &str) -> bool {
+        let state = lock(&self.state);
+        find_option(&state.options, category).is_some_and(|option| option.has_value(wanted))
+    }
+
+    /// When a caller passes a combined `<model>-<effort>` string (such as a
+    /// CLI's displayed `gemini-4-neon-high`) without an explicit `effort`,
+    /// find the unique live model prefix it splits from. Exact model matches
+    /// are never split.
+    fn split_combined_model_effort(&self, wanted: &str) -> Option<(String, String)> {
+        let state = lock(&self.state);
+        let option = find_option(&state.options, "model")?;
+        if option.has_value(wanted) {
+            return None;
+        }
+        let mut matches = wanted.match_indices('-').filter_map(|(idx, _)| {
+            let base = &wanted[..idx];
+            let suffix = &wanted[idx + 1..];
+            (!suffix.is_empty() && option.has_value(base))
+                .then(|| (base.to_string(), suffix.to_string()))
+        });
+        let first = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        Some(first)
+    }
+
+    fn unknown_option_error(&self, category: &str, label: &str, wanted: &str) -> String {
+        let state = lock(&self.state);
+        match find_option(&state.options, category) {
+            Some(option) => format!(
+                "{} has no {label} '{wanted}'. It offers: {}. Call {LIST_AGENT_MODELS_TOOL}(provider=\"{}\") to inspect models and effort levels.",
+                self.entry.name,
+                option.format_choices(),
+                self.entry.id,
+            ),
+            None => format!("{} offers no {label} choice.", self.entry.name),
+        }
     }
 
     /// Send the turn's prompt, once [`Self::configure`] has applied its
@@ -262,7 +496,7 @@ impl Client {
     /// the agent sends later. The prompt is written before this returns, so a
     /// cancel cannot reach the agent ahead of it.
     pub(super) async fn prompt(&self, request: &TurnRequest<'_>) -> Result<(), String> {
-        let (session, prompt) = {
+        let (session, prompt, selected_model, selected_effort) = {
             let mut state = lock(&self.state);
             state.prompt += 1;
             state.segment = 0;
@@ -273,9 +507,27 @@ impl Client {
             // after Maple's prompt is already on its way is not told apart.
             // Setting options first, as a turn usually does, makes that rare.
             state.replaying = false;
-            (state.id.clone(), state.prompt)
+            let selected_model =
+                find_option(&state.options, "model").and_then(|option| option.current.clone());
+            let selected_effort = find_option(&state.options, "thought_level")
+                .and_then(|option| option.current.clone());
+            (
+                state.id.clone(),
+                state.prompt,
+                selected_model,
+                selected_effort,
+            )
         };
         let session = session.ok_or("The agent has no open session.")?;
+        if selected_model.is_some() || selected_effort.is_some() {
+            let _ = self
+                .events
+                .send(DriverMessage::Event(AgentEvent::ConfigSelected {
+                    model: selected_model,
+                    effort: selected_effort,
+                }))
+                .await;
+        }
         let _ = self
             .events
             .send(DriverMessage::Event(AgentEvent::TurnStarted {
@@ -324,13 +576,7 @@ impl Client {
         };
         let (session, option) = {
             let state = lock(&self.state);
-            let option = state
-                .options
-                .iter()
-                .find(|option| {
-                    option.category.as_deref() == Some(category) || option.id == category
-                })
-                .cloned();
+            let option = find_option(&state.options, category).cloned();
             (state.id.clone(), option)
         };
         let Some(option) = option else {
@@ -342,12 +588,8 @@ impl Client {
         if option.current.as_deref() == Some(wanted) && category != "mode" {
             return Ok(());
         }
-        if !option.values.iter().any(|value| value == wanted) {
-            return Err(format!(
-                "{} has no {label} '{wanted}'. It offers: {}.",
-                self.entry.name,
-                option.values.join(", ")
-            ));
+        if !option.has_value(wanted) {
+            return Err(self.unknown_option_error(category, label, wanted));
         }
         let result = self
             .rpc
@@ -487,6 +729,166 @@ fn turn_end(
     }
 }
 
+/// Find the option matching `category`, preferring an exact id+category match
+/// (needed when a harness exposes multiple options with the same category).
+fn find_option<'a>(options: &'a [ConfigOption], category: &str) -> Option<&'a ConfigOption> {
+    options
+        .iter()
+        .find(|option| option.category.as_deref() == Some(category) && option.id == category)
+        .or_else(|| {
+            options.iter().find(|option| {
+                option.category.as_deref() == Some(category) || option.id == category
+            })
+        })
+}
+
+fn thought_level_options(options: &[ConfigOption]) -> (Vec<String>, Option<String>) {
+    let Some(option) = find_option(options, "thought_level") else {
+        return (Vec::new(), None);
+    };
+    (
+        option
+            .choices
+            .iter()
+            .map(|choice| choice.value.clone())
+            .collect(),
+        option.current.clone(),
+    )
+}
+
+/// Extract models from a `session/new` or `session/options` result, preferring
+/// modern `configOptions` and falling back to legacy `models.availableModels`.
+fn models_from_session_result(result: &Value) -> ProviderModels {
+    if let Some(options) = config_options(result)
+        && let Some(model_opt) = find_option(&options, "model")
+    {
+        let (efforts, default_effort) = thought_level_options(&options);
+        let models = model_opt
+            .choices
+            .iter()
+            .map(|choice| {
+                let is_default = model_opt.current.as_deref() == Some(choice.value.as_str());
+                ProviderModel {
+                    id: choice.value.clone(),
+                    name: choice.name.clone().filter(|name| name != &choice.value),
+                    resolved_id: None,
+                    description: choice.description.clone(),
+                    is_default,
+                    efforts: if is_default {
+                        efforts.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    default_effort: if is_default {
+                        default_effort.clone()
+                    } else {
+                        None
+                    },
+                }
+            })
+            .collect();
+        return ProviderModels {
+            models,
+            default_effort,
+        };
+    }
+
+    let Some(legacy) = result.get("models") else {
+        return ProviderModels::default();
+    };
+    let current = legacy
+        .get("currentModelId")
+        .and_then(Value::as_str)
+        .map(str::trim);
+    let Some(available) = legacy.get("availableModels").and_then(Value::as_array) else {
+        return ProviderModels::default();
+    };
+    let models = available
+        .iter()
+        .filter_map(|item| {
+            let id = item
+                .get("modelId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())?;
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty() && *value != id)
+                .map(str::to_string);
+            let description = item
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            let meta = item.get("_meta");
+            let efforts: Vec<String> = meta
+                .and_then(|meta| meta.get("reasoningEfforts"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|effort| {
+                    effort
+                        .get("value")
+                        .or_else(|| effort.get("id"))
+                        .and_then(Value::as_str)
+                        .or_else(|| effort.as_str())
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string)
+                })
+                .collect();
+            let default_effort = meta
+                .and_then(|meta| meta.get("reasoningEffort"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            Some(ProviderModel {
+                id: id.to_string(),
+                name,
+                resolved_id: None,
+                description,
+                is_default: current == Some(id),
+                efforts,
+                default_effort,
+            })
+        })
+        .collect();
+    ProviderModels {
+        models,
+        default_effort: None,
+    }
+}
+
+fn parse_choice(choice: &Value) -> Option<ConfigChoice> {
+    let value = choice
+        .get("value")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?
+        .to_string();
+    let name = choice
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string);
+    let description = choice
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|description| !description.is_empty())
+        .map(str::to_string);
+    Some(ConfigChoice {
+        value,
+        name,
+        description,
+    })
+}
+
 /// The session's settings from a reply that lists them.
 fn config_options(result: &Value) -> Option<Vec<ConfigOption>> {
     let options = result.get("configOptions")?.as_array()?;
@@ -494,22 +896,12 @@ fn config_options(result: &Value) -> Option<Vec<ConfigOption>> {
         options
             .iter()
             .filter_map(|option| {
-                let mut values = Vec::new();
+                let mut choices = Vec::new();
                 for choice in option.get("options")?.as_array()? {
                     match choice.get("options").and_then(Value::as_array) {
                         // A group of choices.
-                        Some(group) => values.extend(
-                            group
-                                .iter()
-                                .filter_map(|choice| choice.get("value")?.as_str())
-                                .map(str::to_string),
-                        ),
-                        None => values.extend(
-                            choice
-                                .get("value")
-                                .and_then(Value::as_str)
-                                .map(str::to_string),
-                        ),
+                        Some(group) => choices.extend(group.iter().filter_map(parse_choice)),
+                        None => choices.extend(parse_choice(choice)),
                     }
                 }
                 Some(ConfigOption {
@@ -522,7 +914,7 @@ fn config_options(result: &Value) -> Option<Vec<ConfigOption>> {
                         .get("currentValue")
                         .and_then(Value::as_str)
                         .map(str::to_string),
-                    values,
+                    choices,
                 })
             })
             .collect(),

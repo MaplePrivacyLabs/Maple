@@ -18,6 +18,11 @@ pub(super) enum AgentEvent {
     ThreadStarted {
         thread_id: String,
     },
+    /// The model and/or effort the agent is actually running with.
+    ConfigSelected {
+        model: Option<String>,
+        effort: Option<String>,
+    },
     TurnStarted {
         turn_id: Option<String>,
     },

@@ -1876,6 +1876,7 @@ runtime-timeline-agent-send = Agente externo: continuar
 runtime-timeline-agent-status = Agente externo: estado
 runtime-timeline-agent-cancel = Agente externo: detener
 runtime-timeline-agent-providers = Agente externo: proveedores
+runtime-timeline-agent-models = Agente externo: modelos
 
 # External-agent identifiers and provider names remain unchanged.
 runtime-timeline-external-undelivered = No se pudo reanudar la tarea. Envía un mensaje para leer el resultado del agente.

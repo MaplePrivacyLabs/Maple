@@ -363,6 +363,68 @@ fn fake_codex_app_server() {
             .map(str::to_string);
         match (id, method.as_deref()) {
             (Some(id), Some("initialize")) => send(json!({ "id": id, "result": {} })),
+            (Some(id), Some("model/list")) => {
+                let cursor = message["params"]["cursor"].as_str();
+                if cursor.is_none() {
+                    send(json!({
+                        "id": id,
+                        "result": {
+                            "data": [
+                                {
+                                    "id": "gpt-6.2-sol",
+                                    "model": "gpt-6.2-sol",
+                                    "displayName": "GPT-6.2-Sol",
+                                    "hidden": false,
+                                    "isDefault": true,
+                                    "supportedReasoningEfforts": [
+                                        {"reasoningEffort": "low"},
+                                        {"reasoningEffort": "medium"},
+                                        {"reasoningEffort": "high"}
+                                    ],
+                                    "defaultReasoningEffort": "low"
+                                },
+                                {
+                                    "id": "hidden-model",
+                                    "model": "hidden-model",
+                                    "hidden": true
+                                }
+                            ],
+                            "nextCursor": "page-2"
+                        }
+                    }));
+                } else {
+                    send(json!({
+                        "id": id,
+                        "result": {
+                            "data": [
+                                {
+                                    "id": "gpt-6.1-sol",
+                                    "model": "gpt-6.1-sol",
+                                    "displayName": "GPT-6.1-Sol",
+                                    "hidden": false,
+                                    "isDefault": false,
+                                    "supportedReasoningEfforts": [
+                                        {"reasoningEffort": "low"},
+                                        {"reasoningEffort": "medium"},
+                                        {"reasoningEffort": "high"}
+                                    ],
+                                    "defaultReasoningEffort": "low"
+                                }
+                            ],
+                            "nextCursor": null
+                        }
+                    }));
+                }
+            }
+            (Some(id), Some("config/read")) => send(json!({
+                "id": id,
+                "result": {
+                    "config": {
+                        "model": "gpt-6.1-sol",
+                        "model_reasoning_effort": "medium"
+                    }
+                }
+            })),
             (Some(id), Some("thread/start")) => {
                 send(json!({ "id": id, "result": { "thread": { "id": "thread-1" } } }));
                 send(
@@ -1292,4 +1354,121 @@ async fn claude_native_failures_are_not_success_or_unsanitized_output() {
         wait_for(|| (!process_alive(pid)).then_some(())).await;
         harness.registry.shutdown_all(Duration::from_secs(5)).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_models_discovers_and_caches_codex_models() {
+    let harness = Harness::new("normal");
+    let first = harness
+        .registry
+        .list_models(
+            &harness.call("codex-models", "r1"),
+            AgentModelsParams {
+                provider: "codex".into(),
+                refresh: false,
+            },
+        )
+        .await
+        .unwrap();
+    let text = content_text(&first.content);
+    assert!(text.contains("Models offered by Codex (codex):"), "{text}");
+    assert!(
+        text.contains("- gpt-6.2-sol (GPT-6.2-Sol) — effort: low (default), medium, high"),
+        "{text}"
+    );
+    assert!(
+        text.contains("- gpt-6.1-sol (GPT-6.1-Sol, default) — effort: low, medium (default), high"),
+        "{text}"
+    );
+    assert!(!text.contains("hidden-model"), "{text}");
+    let spawns_after_first = harness.log().matches("\"method\":\"model/list\"").count();
+    assert_eq!(spawns_after_first, 2);
+
+    // Second call hits the cache without spawning again.
+    let cached = harness
+        .registry
+        .list_models(
+            &harness.call("codex-models", "r2"),
+            AgentModelsParams {
+                provider: "codex".into(),
+                refresh: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(content_text(&cached.content), text);
+    assert_eq!(
+        harness.log().matches("\"method\":\"model/list\"").count(),
+        2
+    );
+
+    // Explicit refresh re-queries the provider.
+    let refreshed = harness
+        .registry
+        .list_models(
+            &harness.call("codex-models", "r3"),
+            AgentModelsParams {
+                provider: "codex".into(),
+                refresh: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(content_text(&refreshed.content), text);
+    assert_eq!(
+        harness.log().matches("\"method\":\"model/list\"").count(),
+        4
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_models_discovers_and_caches_claude_models_without_persisting_session() {
+    let harness = Harness::new("normal");
+    let first = harness
+        .registry
+        .list_models(
+            &harness.call("claude-models", "r1"),
+            AgentModelsParams {
+                provider: "claude".into(),
+                refresh: false,
+            },
+        )
+        .await
+        .unwrap();
+    let text = content_text(&first.content);
+    assert!(
+        text.contains("Models offered by Claude Code (claude):"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "- opus (Opus -> claude-opus-5-5, default) — effort: low, medium, high, xhigh, max"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("- sonnet (Sonnet -> claude-sonnet-5-5) — effort: low, medium, high"),
+        "{text}"
+    );
+    assert!(harness.log().contains("--no-session-persistence"));
+    let init_count = harness.log().matches("\"subtype\":\"initialize\"").count();
+    assert_eq!(init_count, 1);
+
+    // Cached second call does not spawn Claude again.
+    let second = harness
+        .registry
+        .list_models(
+            &harness.call("claude-models", "r2"),
+            AgentModelsParams {
+                provider: "claude".into(),
+                refresh: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(content_text(&second.content), text);
+    assert_eq!(
+        harness.log().matches("\"subtype\":\"initialize\"").count(),
+        1
+    );
 }

@@ -16,6 +16,7 @@ use super::driver::{
     AgentEvent, AgentItem, AgentReply, AgentRequest, DriverMessage, FileChangeEntry, OpenedThread,
     TurnOutcome, card_answers, command_line, parse_todo,
 };
+use super::models::{ProviderModel, ProviderModels};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -82,6 +83,113 @@ pub(super) fn command_args(
         args.extend(["--effort".into(), effort.into()]);
     }
     args
+}
+
+/// Arguments for a short-lived model discovery probe that persists no session.
+pub(super) fn probe_args(session: &str) -> Vec<String> {
+    let mut args = command_args(session, false, None, None);
+    args.push("--no-session-persistence".into());
+    args
+}
+
+/// Parse the `models` array from Claude Code's `initialize` control response.
+pub(super) fn parse_models(init_response: &Value) -> ProviderModels {
+    let Some(entries) = init_response.get("models").and_then(Value::as_array) else {
+        return ProviderModels::default();
+    };
+    let default_entry = entries
+        .iter()
+        .find(|item| item.get("value").and_then(Value::as_str) == Some("default"));
+    let default_resolved = default_entry
+        .and_then(|item| item.get("resolvedModel"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    let parse_item = |item: &Value, id: &str, is_default: bool| -> ProviderModel {
+        let resolved_id = item
+            .get("resolvedModel")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && *value != id)
+            .map(str::to_string);
+        let name = item
+            .get("displayName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && *value != id)
+            .map(str::to_string);
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let supports_effort = item
+            .get("supportsEffort")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let efforts = if supports_effort {
+            item.get("supportedEffortLevels")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        ProviderModel {
+            id: id.to_string(),
+            name,
+            resolved_id,
+            description,
+            is_default,
+            efforts,
+            default_effort: None,
+        }
+    };
+
+    let mut models = Vec::new();
+    let mut matched_default = false;
+    for item in entries {
+        let Some(value) = item
+            .get("value")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        if value == "default" {
+            continue;
+        }
+        let resolved = item
+            .get("resolvedModel")
+            .and_then(Value::as_str)
+            .map(str::trim);
+        let is_default = default_resolved.is_some()
+            && (resolved == default_resolved || Some(value) == default_resolved);
+        if is_default {
+            matched_default = true;
+        }
+        models.push(parse_item(item, value, is_default));
+    }
+
+    // If the CLI only listed a synthetic "default" entry (or its resolvedModel
+    // matched none of the named entries), surface its concrete model ID.
+    if !matched_default && let Some(item) = default_entry {
+        let id = default_resolved.unwrap_or("default");
+        models.insert(0, parse_item(item, id, true));
+    }
+
+    ProviderModels {
+        models,
+        default_effort: None,
+    }
 }
 
 // Adapted from Goose's control protocol types for Claude's SDK wire format.
@@ -247,8 +355,12 @@ impl Client {
     }
 
     pub(super) async fn initialize(&self) -> Result<(), String> {
+        self.initialize_info().await.map(drop)
+    }
+
+    pub(super) async fn initialize_info(&self) -> Result<Value, String> {
         self.usable()?;
-        self.control(ControlRequestBody::Initialize).await.map(drop)
+        self.control(ControlRequestBody::Initialize).await
     }
 
     /// The session given on the command line. Claude confirms it once it
@@ -454,6 +566,17 @@ impl Client {
                             thread_id: self.session.clone(),
                         })
                         .await;
+                        if let Some(model) = message["model"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|model| !model.is_empty())
+                        {
+                            self.emit(AgentEvent::ConfigSelected {
+                                model: Some(model.to_string()),
+                                effort: None,
+                            })
+                            .await;
+                        }
                     }
                     for mut event in activity.events(&message) {
                         if matches!(event, AgentEvent::TurnCompleted { .. }) {
@@ -637,5 +760,63 @@ impl Activity {
             _ => {}
         }
         events
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_initialize_models_and_resolves_default() {
+        let init = json!({
+            "models": [
+                {
+                    "value": "default",
+                    "resolvedModel": "claude-opus-5-5",
+                    "displayName": "Default (recommended)",
+                    "supportsEffort": true,
+                    "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]
+                },
+                {
+                    "value": "opus",
+                    "resolvedModel": "claude-opus-5-5",
+                    "displayName": "Opus",
+                    "supportsEffort": true,
+                    "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]
+                },
+                {
+                    "value": "claude-fable-5-2[1m]",
+                    "resolvedModel": "claude-fable-5-2",
+                    "displayName": "Fable",
+                    "supportsEffort": true,
+                    "supportedEffortLevels": ["low", "medium", "high"]
+                },
+                {
+                    "value": "haiku",
+                    "resolvedModel": "claude-haiku-5-5",
+                    "displayName": "Haiku",
+                    "supportsEffort": false,
+                    "supportedEffortLevels": ["low"]
+                }
+            ]
+        });
+        let catalog = parse_models(&init);
+        assert_eq!(catalog.models.len(), 3);
+        assert_eq!(catalog.models[0].id, "opus");
+        assert_eq!(catalog.models[0].name.as_deref(), Some("Opus"));
+        assert_eq!(
+            catalog.models[0].resolved_id.as_deref(),
+            Some("claude-opus-5-5")
+        );
+        assert!(catalog.models[0].is_default);
+        assert_eq!(
+            catalog.models[0].efforts,
+            ["low", "medium", "high", "xhigh", "max"]
+        );
+        assert_eq!(catalog.models[1].id, "claude-fable-5-2[1m]");
+        assert!(!catalog.models[1].is_default);
+        assert_eq!(catalog.models[2].id, "haiku");
+        assert!(catalog.models[2].efforts.is_empty());
     }
 }

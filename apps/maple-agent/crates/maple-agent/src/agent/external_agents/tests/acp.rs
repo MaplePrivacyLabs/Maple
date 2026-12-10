@@ -138,7 +138,7 @@ async fn an_acp_agent_works_a_turn_with_the_chosen_model_and_effort() {
         .await;
     assert_eq!(
         result_text(&refused),
-        "Grok Build has no model 'fixture-huge'. It offers: fixture-default, fixture-fast."
+        "Grok Build has no model 'fixture-huge'. It offers: fixture-default (Fixture Default), fixture-fast (Fixture Fast). Call list_agent_models(provider=\"grok\") to inspect models and effort levels."
     );
     assert_eq!(sent(&harness.log(), "session/prompt").len(), 1);
     // No turn started: the agent's last turn stands as it was.
@@ -330,7 +330,7 @@ async fn a_refused_model_starts_no_turn_and_leaves_nothing_behind() {
         .await;
     assert_eq!(
         result_text(&refused),
-        "Grok Build has no model 'fixture-huge'. It offers: fixture-default, fixture-fast."
+        "Grok Build has no model 'fixture-huge'. It offers: fixture-default (Fixture Default), fixture-fast (Fixture Fast). Call list_agent_models(provider=\"grok\") to inspect models and effort levels."
     );
     // The agent keeps no place in the task, and its process is gone.
     let pid = harness.fixture_pid().await;
@@ -766,5 +766,114 @@ async fn a_cancelled_acp_turn_resumes_its_session_in_a_new_process() {
         sent(&harness.log(), "session/resume")[0]["params"]["sessionId"],
         "fixture-session"
     );
+    harness.registry.shutdown_all(Duration::from_secs(5)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_models_probes_per_model_acp_efforts_restores_default_and_closes_session() {
+    let harness = Harness::new("acp-per-model-efforts");
+    harness.install_fixture("agy", "acp-per-model-efforts");
+    let result = harness
+        .registry
+        .list_models(
+            &harness.call("acp-models", "row-1"),
+            AgentModelsParams {
+                provider: "antigravity".into(),
+                refresh: false,
+            },
+        )
+        .await
+        .unwrap();
+    let text = content_text(&result.content);
+    assert!(
+        text.contains("Models offered by Antigravity (antigravity):"),
+        "{text}"
+    );
+    assert!(
+        text.contains("- fixture-default (Fixture Default, default) — effort: low, high (default)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("- fixture-fast (Fixture Fast) — effort: low (default)"),
+        "{text}"
+    );
+    // Switched to fixture-fast to read its efforts, restored fixture-default, then closed.
+    let set_calls = sent(&harness.log(), "session/set_config_option");
+    assert_eq!(set_calls.len(), 2);
+    assert_eq!(set_calls[0]["params"]["value"], "fixture-fast");
+    assert_eq!(set_calls[1]["params"]["value"], "fixture-default");
+    assert_eq!(sent(&harness.log(), "session/close").len(), 1);
+    let pid = harness.fixture_pid().await;
+    wait_for(|| (!process_alive(pid)).then_some(())).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_models_prefers_acp_session_options_when_advertised() {
+    let harness = Harness::new("acp-session-options");
+    harness.install_fixture("grok", "acp-session-options");
+    let result = harness
+        .registry
+        .list_models(
+            &harness.call("acp-options", "row-1"),
+            AgentModelsParams {
+                provider: "grok".into(),
+                refresh: false,
+            },
+        )
+        .await
+        .unwrap();
+    let text = content_text(&result.content);
+    assert!(
+        text.contains("- fixture-default (Fixture Default, default)"),
+        "{text}"
+    );
+    assert_eq!(sent(&harness.log(), "session/options").len(), 1);
+    assert!(sent(&harness.log(), "session/new").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_splits_combined_model_effort_alias_dynamically_and_reports_selected_model() {
+    let harness = Harness::new("acp");
+    harness.install_fixture("agy", "acp");
+    let result = harness
+        .registry
+        .start(
+            harness.call("acp-split", "row-1"),
+            AgentStartParams {
+                provider: "antigravity".into(),
+                prompt: "Say hello".into(),
+                background: false,
+                model: Some("fixture-default-low".into()),
+                effort: None,
+                cwd: None,
+            },
+        )
+        .await;
+    let text = result_text(&result);
+    assert!(text.starts_with("Status: completed"), "{text}");
+    assert!(text.contains("Model: fixture-default\n"), "{text}");
+    assert!(text.contains("Effort: low\n"), "{text}");
+
+    // An unknown model lists both exact IDs and human names plus list_agent_models.
+    let bad = harness
+        .registry
+        .start(
+            harness.call("acp-split", "row-2"),
+            AgentStartParams {
+                provider: "antigravity".into(),
+                prompt: "Say hello".into(),
+                background: false,
+                model: Some("neon".into()),
+                effort: None,
+                cwd: None,
+            },
+        )
+        .await;
+    let error = bad.unwrap_err();
+    assert!(
+        error.contains("fixture-default (Fixture Default)"),
+        "{error}"
+    );
+    assert!(error.contains("list_agent_models"), "{error}");
     harness.registry.shutdown_all(Duration::from_secs(5)).await;
 }
