@@ -43,7 +43,7 @@ verify_sha256() {
   fi
 }
 
-# Internal bash operations (curl, unzip, sha256sum, file checks) work fine with
+# Internal bash operations (curl, archive extraction, sha256sum, file checks) work fine with
 # MSYS2-style /d/a/... paths. But ORT_LIB_LOCATION and ORT_DYLIB_PATH are
 # consumed by the native Windows Rust toolchain (ort crate build script) in a
 # later step, which interprets a leading /d/... as drive-relative and fails to
