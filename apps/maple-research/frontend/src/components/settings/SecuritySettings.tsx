@@ -6,17 +6,21 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useSettingsNavigationLock } from "@/contexts/SettingsNavigationLockContext";
+import { useSettingsSignOut } from "@/contexts/SettingsSignOutContext";
 import { SettingsPage, SettingsSection } from "./SettingsPage";
 import { RecoverySettings } from "./RecoverySettings";
+import { SessionsSettings } from "./SessionsSettings";
 
 export function SecuritySettings() {
   const os = useOpenSecret();
+  const settingsSignOut = useSettingsSignOut();
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState(false);
+  const [sessionsRevision, setSessionsRevision] = useState(0);
   const [recoveryLocked, setRecoveryLocked] = useState(false);
   const navigationLocked = isLoading || recoveryLocked;
 
@@ -47,6 +51,7 @@ export function SecuritySettings() {
     try {
       await os.changePassword(currentPassword, newPassword);
       setSuccess(true);
+      setSessionsRevision((revision) => revision + 1);
       setCurrentPassword("");
       setNewPassword("");
       setConfirmPassword("");
@@ -59,7 +64,10 @@ export function SecuritySettings() {
   };
 
   return (
-    <SettingsPage title="Security" description="Manage how you sign in to your Maple account.">
+    <SettingsPage
+      title="Security"
+      description="Manage active sessions, password, and recovery for your Maple account."
+    >
       <SettingsSection
         title="Change password"
         description="Use at least eight characters for your new password."
@@ -145,6 +153,15 @@ export function SecuritySettings() {
           </div>
         )}
       </SettingsSection>
+      {os.auth.user?.user.id && (
+        <SessionsSettings
+          key={`${os.auth.user.user.id}:${sessionsRevision}`}
+          api={os}
+          disabled={isLoading || recoveryLocked}
+          onSignOut={settingsSignOut?.signOut}
+          isSigningOut={settingsSignOut?.isSigningOut}
+        />
+      )}
       {loginMethod === "email" && os.auth.user?.user.id && (
         <RecoverySettings
           key={os.auth.user.user.id}

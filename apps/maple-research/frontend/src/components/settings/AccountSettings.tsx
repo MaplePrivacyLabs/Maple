@@ -62,7 +62,6 @@ export function AccountSettings() {
   );
 
   const user = os.auth.user?.user;
-  const isEmailUser = user?.login_method === "email";
   const isGuestUser = user?.login_method?.toLowerCase() === "guest";
 
   const handleResendVerification = async () => {
@@ -185,14 +184,12 @@ export function AccountSettings() {
             description="Set the default system prompt used for your conversations."
             icon={MessageSquareText}
           />
-          {(isEmailUser || isGuestUser) && (
-            <SettingsLinkRow
-              to="/settings/security"
-              title="Change password"
-              description="Update the password used to sign in to this account."
-              icon={ShieldCheck}
-            />
-          )}
+          <SettingsLinkRow
+            to="/settings/security"
+            title="Security & sessions"
+            description="Manage active sessions, remote computers, and sign-in security."
+            icon={ShieldCheck}
+          />
           <SettingsLinkRow
             to="/settings/delete-account"
             title="Delete account"
