@@ -26,21 +26,13 @@ pub(crate) const ML_KEM_768_SECRET_KEY_BYTES: usize = 2400;
 pub(crate) const SHARED_SECRET_BYTES: usize = 64;
 
 const ML_KEM_SHARED_SECRET_BYTES: usize = 32;
-/// The ML-KEM modulus q (FIPS 203 §2.4).
-const ML_KEM_Q: u16 = 3329;
-/// The encapsulation key is `ByteEncode_12(t)` followed by the 32-byte seed rho.
-const ML_KEM_768_ENCODED_T_BYTES: usize = ML_KEM_768_PUBLIC_KEY_BYTES - 32;
 
-/// `MlKem` is a failure inside the enclave; every other variant rejects the
-/// peer's share.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub(crate) enum KeyExchangeError {
     #[error("key exchange share has the wrong length")]
     ShareLength,
     #[error("ML-KEM encapsulation key rejected")]
     EncapsulationKey,
-    #[error("ML-KEM key exchange failed")]
-    MlKem,
     #[error("non-contributory X25519 shared secret")]
     NonContributoryKey,
 }
@@ -125,17 +117,17 @@ impl KeyExchange for X25519MlKem768 {
             return Err(KeyExchangeError::NonContributoryKey);
         }
 
-        // aws-lc-rs checks the modulus only inside `encapsulate`, where a
-        // failure could also be internal. Checking first keeps a bad key
-        // distinguishable from an enclave fault.
-        if !ml_kem_768_coefficients_are_reduced(ml_kem_public_key) {
-            return Err(KeyExchangeError::EncapsulationKey);
-        }
+        // `encapsulate` runs the FIPS 203 §7.2 modulus check, so its errors
+        // mean a bad client key. aws-lc aborts the process if its RNG fails
+        // (`mlk_randombytes` in aws-lc-sys 0.45.0
+        // `crypto/fipsmodule/ml_kem/mlkem_native_config.h`), which leaves a C
+        // allocation failure as the only other cause; that is answered as a
+        // rejection too.
         let encapsulation_key = kem::EncapsulationKey::new(&kem::ML_KEM_768, ml_kem_public_key)
-            .map_err(|_| KeyExchangeError::MlKem)?;
+            .map_err(|_| KeyExchangeError::EncapsulationKey)?;
         let (ciphertext, ml_kem_shared) = encapsulation_key
             .encapsulate()
-            .map_err(|_| KeyExchangeError::MlKem)?;
+            .map_err(|_| KeyExchangeError::EncapsulationKey)?;
 
         let mut share = Vec::with_capacity(Self::SERVER_SHARE_BYTES);
         share.extend_from_slice(ciphertext.as_ref());
@@ -149,18 +141,19 @@ impl KeyExchange for X25519MlKem768 {
 }
 
 /// The client half, for the backend's own tests and recovery smoke client.
+/// ML-KEM library failures panic; only a bad server share is an error.
 #[cfg(test)]
 impl X25519MlKem768 {
-    pub(crate) fn client_start() -> Result<(Vec<u8>, X25519MlKem768ClientState), KeyExchangeError> {
-        let decapsulation_key = kem::DecapsulationKey::generate(&kem::ML_KEM_768)
-            .map_err(|_| KeyExchangeError::MlKem)?;
+    pub(crate) fn client_start() -> (Vec<u8>, X25519MlKem768ClientState) {
+        let decapsulation_key =
+            kem::DecapsulationKey::generate(&kem::ML_KEM_768).expect("ML-KEM key generation");
         let encapsulation_key_bytes = decapsulation_key
             .encapsulation_key()
             .and_then(|key| key.key_bytes())
-            .map_err(|_| KeyExchangeError::MlKem)?;
+            .expect("ML-KEM encapsulation key export");
         let secret_key_bytes = decapsulation_key
             .key_bytes()
-            .map_err(|_| KeyExchangeError::MlKem)?;
+            .expect("ML-KEM decapsulation key export");
 
         let mut x25519_secret = Zeroizing::new([0; X25519_PUBLIC_KEY_BYTES]);
         getrandom::getrandom(&mut x25519_secret[..]).expect("system random number generator");
@@ -175,7 +168,7 @@ impl X25519MlKem768 {
             ml_kem_secret_key: Zeroizing::new(secret_key_bytes.as_ref().to_vec()),
             x25519_secret,
         };
-        Ok((share, state))
+        (share, state)
     }
 
     pub(crate) fn client_finish(
@@ -193,10 +186,12 @@ impl X25519MlKem768 {
 
         let decapsulation_key =
             kem::DecapsulationKey::new(&kem::ML_KEM_768, &state.ml_kem_secret_key)
-                .map_err(|_| KeyExchangeError::MlKem)?;
+                .expect("ML-KEM decapsulation key import");
+        // Implicit rejection: a ciphertext of the right length always
+        // decapsulates, to a different secret if it was modified.
         let ml_kem_shared = decapsulation_key
             .decapsulate(kem::Ciphertext::from(ciphertext_bytes))
-            .map_err(|_| KeyExchangeError::MlKem)?;
+            .expect("ML-KEM decapsulation");
 
         let x25519_shared = Zeroizing::new(x25519_dalek::x25519(
             *state.x25519_secret,
@@ -208,18 +203,6 @@ impl X25519MlKem768 {
 
         Ok(combine_secrets(ml_kem_shared.as_ref(), &x25519_shared))
     }
-}
-
-/// FIPS 203 §7.2 modulus check: decoding and re-encoding `t` must give back
-/// the same bytes, which holds exactly when every 12-bit coefficient is below q.
-fn ml_kem_768_coefficients_are_reduced(encapsulation_key: &[u8]) -> bool {
-    encapsulation_key[..ML_KEM_768_ENCODED_T_BYTES]
-        .chunks_exact(3)
-        .all(|bytes| {
-            let low = u16::from(bytes[0]) | (u16::from(bytes[1] & 0x0f) << 8);
-            let high = u16::from(bytes[1] >> 4) | (u16::from(bytes[2]) << 4);
-            low < ML_KEM_Q && high < ML_KEM_Q
-        })
 }
 
 fn combine_secrets(
@@ -376,7 +359,7 @@ mod tests {
 
     #[test]
     fn client_and_server_reach_the_same_secret() {
-        let (client_share, state) = X25519MlKem768::client_start().expect("client start");
+        let (client_share, state) = X25519MlKem768::client_start();
         assert_eq!(client_share.len(), X25519MlKem768::CLIENT_SHARE_BYTES);
 
         let (server_share, server_secret) =
@@ -546,7 +529,7 @@ mod tests {
 
     #[test]
     fn server_respond_rejects_unreduced_ml_kem_coefficients() {
-        let (client_share, _state) = X25519MlKem768::client_start().expect("client start");
+        let (client_share, _state) = X25519MlKem768::client_start();
         let mut share = client_share;
         share[..3].fill(0xff);
         assert_eq!(
@@ -554,6 +537,11 @@ mod tests {
             KeyExchangeError::EncapsulationKey
         );
     }
+
+    /// The ML-KEM modulus q (FIPS 203 §2.4).
+    const ML_KEM_Q: u16 = 3329;
+    /// The encapsulation key is `ByteEncode_12(t)` followed by the 32-byte seed rho.
+    const ML_KEM_768_ENCODED_T_BYTES: usize = ML_KEM_768_PUBLIC_KEY_BYTES - 32;
 
     /// Sets coefficient `index` of the encoded vector `t` at the start of an
     /// encapsulation key (FIPS 203 `ByteEncode_12`: two coefficients per three
@@ -579,7 +567,7 @@ mod tests {
     fn server_respond_checks_the_modulus_at_the_first_and_last_coefficient() {
         const LAST_COEFFICIENT: usize = ML_KEM_768_ENCODED_T_BYTES / 3 * 2 - 1;
         for index in [0, LAST_COEFFICIENT] {
-            let (mut share, _state) = X25519MlKem768::client_start().expect("client start");
+            let (mut share, _state) = X25519MlKem768::client_start();
 
             set_t_coefficient(&mut share, index, ML_KEM_Q - 1);
             assert!(
@@ -604,7 +592,7 @@ mod tests {
 
     #[test]
     fn a_flipped_ciphertext_bit_gives_the_client_a_different_secret_without_an_error() {
-        let (client_share, state) = X25519MlKem768::client_start().expect("client start");
+        let (client_share, state) = X25519MlKem768::client_start();
         let (mut server_share, server_secret) =
             X25519MlKem768::server_respond(&client_share).expect("server respond");
         server_share[ML_KEM_768_CIPHERTEXT_BYTES / 2] ^= 0x01;
@@ -636,7 +624,7 @@ mod tests {
 
     #[test]
     fn server_respond_rejects_a_zero_x25519_public_key() {
-        let (client_share, _state) = X25519MlKem768::client_start().expect("client start");
+        let (client_share, _state) = X25519MlKem768::client_start();
         let mut share = client_share;
         let split = share.len() - X25519_PUBLIC_KEY_BYTES;
         share[split..].fill(0);
@@ -656,7 +644,7 @@ mod tests {
             0xc4, 0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16,
             0x5f, 0x49, 0xb8, 0x00,
         ];
-        let (client_share, _state) = X25519MlKem768::client_start().expect("client start");
+        let (client_share, _state) = X25519MlKem768::client_start();
         let mut share = client_share;
         let split = share.len() - X25519_PUBLIC_KEY_BYTES;
         share[split..].copy_from_slice(&ORDER_8_POINT);
@@ -672,7 +660,7 @@ mod tests {
             X25519MlKem768::SERVER_SHARE_BYTES - 1,
             X25519MlKem768::SERVER_SHARE_BYTES + 1,
         ] {
-            let (_, state) = X25519MlKem768::client_start().expect("client start");
+            let (_, state) = X25519MlKem768::client_start();
             let share = vec![0x11; length];
             assert_eq!(
                 X25519MlKem768::client_finish(state, &share).unwrap_err(),
@@ -683,7 +671,7 @@ mod tests {
 
     #[test]
     fn client_finish_rejects_a_zero_x25519_public_key() {
-        let (_, state) = X25519MlKem768::client_start().expect("client start");
+        let (_, state) = X25519MlKem768::client_start();
         let mut share = vec![0x11; X25519MlKem768::SERVER_SHARE_BYTES];
         share[ML_KEM_768_CIPHERTEXT_BYTES..].fill(0);
         assert_eq!(
@@ -807,13 +795,6 @@ mod tests {
                     valid,
                     "aws-lc-rs, tcId {tc_id}"
                 );
-                if ek.len() == ML_KEM_768_PUBLIC_KEY_BYTES {
-                    assert_eq!(
-                        ml_kem_768_coefficients_are_reduced(&ek),
-                        valid,
-                        "modulus check, tcId {tc_id}"
-                    );
-                }
                 let outcome = X25519MlKem768::server_respond(&client_share_with(&ek));
                 assert_eq!(outcome.is_ok(), valid, "server_respond, tcId {tc_id}");
             }
@@ -871,10 +852,11 @@ mod tests {
                             test.test_passed,
                             "aws-lc-rs, tcId {tc_id}"
                         );
+                        let outcome = X25519MlKem768::server_respond(&client_share_with(&ek));
                         assert_eq!(
-                            ml_kem_768_coefficients_are_reduced(&ek),
+                            outcome.is_ok(),
                             test.test_passed,
-                            "modulus check, tcId {tc_id}"
+                            "server_respond, tcId {tc_id}"
                         );
                     }
                     other => panic!("unexpected ACVP function {other:?}"),

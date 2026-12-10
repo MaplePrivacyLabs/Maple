@@ -218,9 +218,10 @@ strict: an unknown or repeated field is rejected. The enclave leaves
 gets the same plain `400` as a malformed `/v2/session` request, with no
 reason given, and failures of the outer checks (content type, forbidden
 headers, query string, routing key, and body size) get the corresponding
-`/v2/session` responses. A failure inside the enclave, such as an ML-KEM
-library or key derivation error, an attestation failure or a full session
-store, gets the same plain `503` as it would from `/v2/session`.
+`/v2/session` responses. A failure inside the enclave, such as a key
+derivation error, an attestation failure or a full session store, gets the
+same plain `503` as it would from `/v2/session`. Any ML-KEM encapsulation
+failure is answered as a rejected client hello.
 
 Each `X25519MLKEM768` share is two values joined end to end with no
 separator, in the layout [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.txt)
