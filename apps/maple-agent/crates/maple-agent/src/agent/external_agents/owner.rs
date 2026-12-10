@@ -92,6 +92,25 @@ impl Admission {
         }
     }
 
+    /// Reserve one active concurrency slot for `session_id` if fewer than
+    /// `max_concurrent` agents are currently working in it.
+    pub(super) fn try_enter(
+        self: &Arc<Self>,
+        session_id: &str,
+        max_concurrent: usize,
+    ) -> Option<Working> {
+        let mut working = lock(&self.working);
+        let count = working.entry(session_id.to_string()).or_default();
+        if *count >= max_concurrent {
+            return None;
+        }
+        *count += 1;
+        Some(Working {
+            admission: Arc::clone(self),
+            session_id: session_id.to_string(),
+        })
+    }
+
     /// Run `action` while no agent of the task, or of any task with `None`,
     /// works, and none can start.
     pub(super) fn while_idle<T>(
@@ -155,6 +174,7 @@ struct StartCommand {
     spec: StartSpec,
     gate: PermissionGate,
     login_path: Option<String>,
+    working: Working,
     reply: oneshot::Sender<Result<TurnReply, String>>,
 }
 
@@ -420,6 +440,10 @@ impl ExternalAgent {
         answered_prompt(&view.activity.questions, &prompt, answers)
     }
 
+    pub(super) fn is_working(&self) -> bool {
+        self.view.borrow().turn.is_some()
+    }
+
     /// Run one turn: the owner starts the process if needed, applies the
     /// turn's options and sends the prompt; then wait for the end, or, in
     /// the background, return at once.
@@ -427,6 +451,7 @@ impl ExternalAgent {
         &self,
         call: &ExternalAgentCall,
         input: TurnInput,
+        working: Working,
     ) -> Result<AgentToolResult, String> {
         if let Some(runtime) = self.host.runtime.upgrade() {
             runtime.host.cancel_integrity_check();
@@ -450,6 +475,7 @@ impl ExternalAgent {
                 spec,
                 gate: call.permissions.clone(),
                 login_path: call.login_path.clone(),
+                working,
                 reply,
             })))
             .map_err(|_| SHUT_DOWN.to_string())?;
@@ -1188,8 +1214,12 @@ impl Owner {
                     spec,
                     gate,
                     login_path,
+                    working,
                     reply,
                 } = *start;
+                if self.working.is_none() {
+                    self.working = Some(working);
+                }
                 if !spec.background {
                     self.register_wait(call);
                 }

@@ -44,11 +44,11 @@ pub(crate) use tools::{
     ExternalAgentToolsFor, TaskProviders, external_agent_tools, sync_external_agent_tools,
 };
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -107,7 +107,10 @@ const INTERRUPTED_MESSAGE: &str = "maple.external-agents-interrupted";
 const NOTICE_ROW_KEY: &str = "rowId";
 const NOTICE_RESULT_KEY: &str = "resultText";
 
-const MAX_AGENTS_PER_SESSION: usize = 4;
+/// Default cap on simultaneously active agent turns per task, shared across
+/// Maple subagents and external CLI agents.
+const DEFAULT_MAX_CONCURRENT_AGENTS: usize = 8;
+const MAX_CONCURRENT_AGENTS_ENV: &str = "MAPLE_MAX_CONCURRENT_SUBAGENTS";
 /// What the model reads back: the agent's last message, cut like Paseo cuts it.
 const MAX_RESULT_TEXT_CHARS: usize = 4_000;
 /// The part of a background result the model gets.
@@ -342,26 +345,22 @@ struct SessionAgents {
     native: HashMap<String, Arc<native::NativeAgent>>,
 }
 
-impl SessionAgents {
-    /// Whether the task has all the agents it may: CLI agents and Maple
-    /// subagents share one cap.
-    fn full(&self, recorded: &HashSet<String>) -> bool {
-        let unrecorded = self
-            .agents
-            .keys()
-            .chain(self.native.keys())
-            .filter(|id| !recorded.contains(*id))
-            .count();
-        recorded.len() + unrecorded >= MAX_AGENTS_PER_SESSION
-    }
+fn max_concurrent_agents_from_env() -> usize {
+    std::env::var(MAX_CONCURRENT_AGENTS_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_MAX_CONCURRENT_AGENTS)
 }
 
 /// The external agents of every task of the running runtime.
 pub(crate) struct ExternalAgentRegistry {
     host: ExternalAgentHost,
     sessions: Mutex<HashMap<String, SessionAgents>>,
-    /// Which tasks' agents are working, for maintenance to wait out.
+    /// Which tasks' agents are working, for maintenance to wait out and for
+    /// enforcing the per-task active concurrency limit.
     admission: Arc<Admission>,
+    max_concurrent_agents: AtomicUsize,
     next_agent: AtomicU64,
     /// Where a test's fake agents are, in place of the login PATH.
     #[cfg(test)]
@@ -374,10 +373,21 @@ impl ExternalAgentRegistry {
             host,
             sessions: Mutex::new(HashMap::new()),
             admission: Arc::default(),
+            max_concurrent_agents: AtomicUsize::new(max_concurrent_agents_from_env()),
             next_agent: AtomicU64::new(1),
             #[cfg(test)]
             test_search_path: std::sync::Mutex::new(None),
         }
+    }
+
+    pub(super) fn max_concurrent_agents(&self) -> usize {
+        self.max_concurrent_agents.load(Ordering::Relaxed)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn set_max_concurrent_agents(&self, limit: usize) {
+        self.max_concurrent_agents
+            .store(limit.max(1), Ordering::Relaxed);
     }
 
     /// Run a bounded maintenance mutation while no agent of the task is
@@ -796,22 +806,17 @@ impl ExternalAgentRegistry {
             self.next_agent
                 .fetch_max(highest.saturating_add(1), Ordering::Relaxed);
         }
-        let resumable = recorded
-            .into_iter()
-            .filter(|record| record.activity.thread_id.is_some())
-            .map(|record| record.activity.agent_id)
-            .collect();
         if entry.transport == Transport::Native {
-            return self
-                .start_native(call, params, entry, prompt, cwd, &resumable)
-                .await;
+            return self.start_native(call, params, entry, prompt, cwd).await;
         }
+        let limit = self.max_concurrent_agents();
+        let working = self
+            .admission
+            .try_enter(&call.session_id, limit)
+            .ok_or_else(|| too_many_agents(limit))?;
         let agent = {
             let mut sessions = self.sessions.lock().await;
             let session = sessions.entry(call.session_id.clone()).or_default();
-            if session.full(&resumable) {
-                return Err(too_many_agents());
-            }
             let agent_id = format!(
                 "{}-{}",
                 entry.id,
@@ -838,6 +843,7 @@ impl ExternalAgentRegistry {
                     model: params.model,
                     effort: params.effort,
                 },
+                working,
             )
             .await;
         // An agent that never got to work, as when its command is missing or
@@ -879,7 +885,15 @@ impl ExternalAgentRegistry {
             }
             return Ok(agent.wait_for_turn(&call, wait).await);
         }
+        if agent.is_working() {
+            return Err(machine::busy_message(&agent.agent_id));
+        }
         let prompt = agent.next_prompt(prompt, &params.answers)?;
+        let limit = self.max_concurrent_agents();
+        let working = self
+            .admission
+            .try_enter(&call.session_id, limit)
+            .ok_or_else(|| too_many_agents(limit))?;
         agent
             .run_turn(
                 &call,
@@ -889,6 +903,7 @@ impl ExternalAgentRegistry {
                     model: params.model,
                     effort: params.effort,
                 },
+                working,
             )
             .await
     }
@@ -1169,9 +1184,9 @@ async fn end_agents(sessions: impl IntoIterator<Item = SessionAgents>, timeout: 
     }
 }
 
-fn too_many_agents() -> String {
+fn too_many_agents(limit: usize) -> String {
     format!(
-        "This task already has {MAX_AGENTS_PER_SESSION} agents (the per-task limit). {AGENT_CANCEL_TOOL} stops a running turn but does not delete an agent or free a slot. Reuse an existing agent with {AGENT_SEND_TOOL} (for Maple subagents, you can pass a different `model`)."
+        "This task already has {limit} agents running (the active concurrency limit). Wait for a running agent to finish, or stop one with {AGENT_CANCEL_TOOL} to free a slot."
     )
 }
 

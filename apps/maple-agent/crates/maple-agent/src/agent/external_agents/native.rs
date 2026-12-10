@@ -7,7 +7,7 @@
 //! feed the activity that callers, the row and `agent_status` read without
 //! waiting on the owner. Its session is saved as a hidden child of its task.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -29,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::driver::TurnOutcome;
 use super::machine::{SHUT_DOWN, busy_message};
-use super::owner::{Admission, AgentInfo, Working, leave_turn_end};
+use super::owner::{AgentInfo, Working, leave_turn_end};
 use super::records::{AGENT_RECORD_ENTRY, AgentRecord};
 use super::{
     ACTIVITY_KEY, AGENT_START_TOOL, AgentSendParams, AgentStartParams, BACKGROUND_RESULT_MESSAGE,
@@ -59,9 +59,9 @@ const NO_OPEN_QUESTION: &str =
     "This agent has no open question. Send instructions in prompt instead of answers.";
 
 impl ExternalAgentRegistry {
-    /// Start a Maple subagent and run its first turn. The task's cap is
-    /// checked before the child session is built, so a refused start costs
-    /// nothing, and again when the agent takes its place.
+    /// Start a Maple subagent and run its first turn. An active concurrency
+    /// slot is reserved before the child session is built, so a refused start
+    /// costs nothing and parallel starts cannot race past the cap.
     pub(super) async fn start_native(
         &self,
         call: ExternalAgentCall,
@@ -69,28 +69,21 @@ impl ExternalAgentRegistry {
         entry: &'static CatalogEntry,
         prompt: String,
         cwd: PathBuf,
-        recorded: &HashSet<String>,
     ) -> Result<AgentToolResult, String> {
         let runtime = self.host.runtime.upgrade().ok_or("Agent runtime stopped")?;
+        let limit = self.max_concurrent_agents();
+        let working = self
+            .admission
+            .try_enter(&call.session_id, limit)
+            .ok_or_else(|| too_many_agents(limit))?;
         // Reserve the agent ID in call order before `prepare` hits blocking
         // storage and session setup, so parallel starts stay numbered as the
         // model issued them.
-        let agent_id = {
-            let sessions = self.sessions.lock().await;
-            if sessions
-                .get(&call.session_id)
-                .map_or(recorded.len() >= super::MAX_AGENTS_PER_SESSION, |session| {
-                    session.full(recorded)
-                })
-            {
-                return Err(too_many_agents());
-            }
-            format!(
-                "{}-{}",
-                entry.id,
-                self.next_agent.fetch_add(1, Ordering::Relaxed)
-            )
-        };
+        let agent_id = format!(
+            "{}-{}",
+            entry.id,
+            self.next_agent.fetch_add(1, Ordering::Relaxed)
+        );
         let parent = runtime
             .subagent_parent(&call.session_id)
             .await
@@ -112,9 +105,6 @@ impl ExternalAgentRegistry {
                 return Err(START_CANCELLED.into());
             }
             let session = sessions.entry(call.session_id.clone()).or_default();
-            if session.full(recorded) {
-                return Err(too_many_agents());
-            }
             let info = AgentInfo {
                 entry,
                 agent_id: agent_id.clone(),
@@ -137,7 +127,6 @@ impl ExternalAgentRegistry {
             let agent = Arc::new(NativeAgent::spawn(
                 shared,
                 child,
-                Arc::clone(&self.admission),
                 Some(pending),
                 permissions,
             ));
@@ -149,7 +138,7 @@ impl ExternalAgentRegistry {
             background: params.background,
             options: TurnOptions::default(),
         };
-        agent.run_turn(&call, turn).await
+        agent.run_turn(&call, turn, working).await
     }
 
     /// Give a Maple subagent its next turn in the same session.
@@ -171,6 +160,11 @@ impl ExternalAgentRegistry {
         if agent.is_working() {
             return Err(busy_message(&agent.info().agent_id));
         }
+        let limit = self.max_concurrent_agents();
+        let working = self
+            .admission
+            .try_enter(&call.session_id, limit)
+            .ok_or_else(|| too_many_agents(limit))?;
         let runtime = self.host.runtime.upgrade().ok_or("Agent runtime stopped")?;
         let model = params.model.as_deref();
         let effort = params.effort.as_deref();
@@ -184,7 +178,7 @@ impl ExternalAgentRegistry {
             background: params.background,
             options,
         };
-        agent.run_turn(&call, turn).await
+        agent.run_turn(&call, turn, working).await
     }
 
     /// Reopen a child whose last owner ended with the task or runtime.
@@ -271,13 +265,7 @@ impl ExternalAgentRegistry {
                 host: self.host.clone(),
             };
             let shared = Shared::new(info, activity, child_id);
-            Arc::new(NativeAgent::spawn(
-                shared,
-                child,
-                Arc::clone(&self.admission),
-                None,
-                permissions,
-            ))
+            Arc::new(NativeAgent::spawn(shared, child, None, permissions))
         });
         Ok(Arc::clone(agent))
     }
@@ -457,6 +445,7 @@ enum Command {
         /// The calling tool's cancellation: a turn a stopped caller asked
         /// for never starts.
         caller: CancellationToken,
+        working: Working,
         reply: oneshot::Sender<Result<Started, String>>,
     },
     /// Stop the turn in progress, or only turn `turn`, and answer with the
@@ -495,7 +484,6 @@ impl NativeAgent {
     fn spawn(
         shared: Shared,
         child: SubagentSession,
-        admission: Arc<Admission>,
         pending: Option<PendingChild>,
         permissions: SubagentApprovalTarget,
     ) -> Self {
@@ -517,7 +505,6 @@ impl NativeAgent {
             shell,
             active_tools: active_tools.clone(),
             inbox: commands,
-            admission,
             pending,
             turn: None,
             reports: JoinSet::new(),
@@ -602,6 +589,7 @@ impl NativeAgent {
         &self,
         call: &ExternalAgentCall,
         turn: NativeTurn,
+        working: Working,
     ) -> Result<AgentToolResult, String> {
         if let Some(runtime) = self.info().host.runtime.upgrade() {
             runtime.host.cancel_integrity_check();
@@ -612,6 +600,7 @@ impl NativeAgent {
                 turn: Box::new(turn),
                 row_id: call.row_id.clone(),
                 caller: call.cancel_token.clone(),
+                working,
                 reply,
             })
             .map_err(|_| SHUT_DOWN.to_string())?;
@@ -1027,7 +1016,6 @@ struct Owner {
     shell: &'static str,
     active_tools: ActiveToolsLock,
     inbox: mpsc::UnboundedReceiver<Command>,
-    admission: Arc<Admission>,
     pending: Option<PendingChild>,
     turn: Option<Turn>,
     /// Reports of turns nobody waited on, on their way to the model. Each
@@ -1111,9 +1099,10 @@ impl Owner {
                 turn,
                 row_id,
                 caller,
+                working,
                 reply,
             } => {
-                let started = self.begin_turn(*turn, row_id, &caller).await;
+                let started = self.begin_turn(*turn, row_id, &caller, working).await;
                 if started.is_err() && self.pending.is_some() {
                     // The owner retires an unaccepted child even when the
                     // tool future that started it has already gone away.
@@ -1139,6 +1128,7 @@ impl Owner {
         turn: NativeTurn,
         row_id: Option<String>,
         caller: &CancellationToken,
+        working: Working,
     ) -> Result<Started, String> {
         let info = Arc::clone(&self.shared.info);
         // As a CLI agent does: one turn at a time, and a send during one is
@@ -1167,7 +1157,6 @@ impl Owner {
             (Some(model), None) => Some(model.id),
             (None, _) => None,
         };
-        let working = self.admission.enter(&info.session_id);
         // Recorded before the turn shows or its caller hears it started, so a
         // restart from here on finds it working. Setting the turn up can wait
         // on the task's lock: a turn whose caller stopped meanwhile, or whose

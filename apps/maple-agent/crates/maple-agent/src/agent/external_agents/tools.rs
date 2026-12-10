@@ -317,7 +317,7 @@ When the agent asked a question, this answers it: the prompt answers a single qu
             Tool::new(
                 AGENT_CANCEL_TOOL,
                 format!(
-                    "Interrupt what an external agent is doing now, declining any question it waits on. The agent keeps its thread and still counts toward the task's agent limit (cancelling does not free a slot), so {AGENT_SEND_TOOL} can continue or reuse it later."
+                    "Interrupt what an external agent is doing now, declining any question it waits on. Stopping a turn frees its active concurrency slot while keeping the thread so {AGENT_SEND_TOOL} can continue it later."
                 ),
                 reference(),
             ),

@@ -167,7 +167,6 @@ struct Harness {
     fixtures: Fixtures,
     project: PathBuf,
     sink: Arc<RecordingSink>,
-    host: ExternalAgentHost,
     registry: Arc<ExternalAgentRegistry>,
     /// The task's gate, in full access unless a test sets another mode.
     gate: PermissionGate,
@@ -185,13 +184,12 @@ impl Harness {
             runtime: Weak::new(),
             lifetime: CancellationToken::new(),
         };
-        let registry = Arc::new(ExternalAgentRegistry::new(host.clone()));
+        let registry = Arc::new(ExternalAgentRegistry::new(host));
         let gate = task_gate(AgentPermissionMode::FullAccess, events.clone());
         Self {
             fixtures,
             project,
             sink,
-            host,
             registry,
             gate,
         }
@@ -722,31 +720,30 @@ async fn registry_rejects_unknown_providers_bad_cwd_and_too_many_agents() {
             .is_none_or(|session| session.agents.is_empty())
     );
 
-    {
-        let mut sessions = harness.registry.sessions.lock().await;
-        let session = sessions.entry("session-5".to_string()).or_default();
-        for index in 0..MAX_AGENTS_PER_SESSION {
-            let agent_id = format!("codex-{index}");
-            session.agents.insert(
-                agent_id.clone(),
-                Arc::new(ExternalAgent::new(
-                    catalog::entry("codex").unwrap(),
-                    agent_id,
-                    "session-5".into(),
-                    "idle".into(),
-                    harness.project.clone(),
-                    harness.host.clone(),
-                    Arc::clone(&harness.registry.admission),
-                )),
-            );
-        }
+    assert_eq!(
+        harness.registry.max_concurrent_agents(),
+        DEFAULT_MAX_CONCURRENT_AGENTS
+    );
+    let mut active = Vec::new();
+    for _ in 0..DEFAULT_MAX_CONCURRENT_AGENTS {
+        active.push(harness.registry.admission.enter("session-5"));
     }
     let full = harness
         .registry
         .start(harness.call("session-5", "r"), codex_start("x", false))
         .await;
-    assert!(result_text(&full).contains("already has 4 agents"));
-    assert!(result_text(&full).contains("does not delete an agent or free a slot"));
+    assert!(result_text(&full).contains("already has 8 agents running"));
+    assert!(result_text(&full).contains("free a slot"));
+    active.pop();
+    assert!(
+        harness
+            .registry
+            .admission
+            .try_enter("session-5", DEFAULT_MAX_CONCURRENT_AGENTS)
+            .is_some(),
+        "dropping a completed turn must free its active concurrency slot"
+    );
+    drop(active);
     let missing = harness
         .registry
         .status(
