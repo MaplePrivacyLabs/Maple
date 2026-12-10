@@ -258,7 +258,7 @@ curl http://localhost:8080/v1/embeddings \
   -H "Authorization: Bearer YOUR_MAPLE_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "nomic-embed-text",
+    "model": "qwen-embed-text",
     "input": "Generate an embedding for this text"
   }'
 ```
@@ -418,7 +418,7 @@ curl http://localhost:8080/v1/embeddings \
   -H "Authorization: Bearer YOUR_MAPLE_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "nomic-embed-text",
+    "model": "qwen-embed-text",
     "input": "Generate an embedding for this text"
   }'
 ```
@@ -672,7 +672,7 @@ cargo test --locked
 
 Maple Proxy supports all models available in the Maple/OpenSecret platform, including:
 - `llama3-3-70b` - Llama 3.3 70B parameter model
-- `nomic-embed-text` - Embedding model for `/v1/embeddings`
+- `qwen-embed-text` - Embedding model for `/v1/embeddings` (`nomic-embed-text` is served until December 15, 2026; its vectors are not comparable with Qwen's, so re-embed stored data when switching)
 - And many others - check `/v1/models` endpoint for current list
 
 ## 🔍 Troubleshooting
