@@ -34,14 +34,14 @@ const INITIAL_ATTACHMENT_ROWS: usize = 20;
 const SUMMARY_SLOTS: usize = 3;
 
 /// The text of a thinking block, which its summary describes.
-fn thinking_text(item: &AgentTimelineItem) -> Option<String> {
-    item.text.clone().filter(|text| !text.trim().is_empty())
+fn thinking_text(item: &AgentTimelineItem) -> Option<&str> {
+    item.text.as_deref().filter(|text| !text.trim().is_empty())
 }
 
-fn thinking_char_count(item: &AgentTimelineItem) -> usize {
+fn thinking_has_chars(item: &AgentTimelineItem, count: usize) -> bool {
     item.text
         .as_deref()
-        .map_or(0, |text| text.trim().chars().count())
+        .is_some_and(|text| text.trim().chars().take(count).count() == count)
 }
 
 /// What one summary request asks the summary model about.
@@ -59,7 +59,7 @@ pub(super) enum SummaryAsk {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ThinkingSummaryInflight {
     pub(super) provisional: bool,
-    pub(super) source_text: String,
+    pub(super) source_text: Option<String>,
 }
 
 /// Test seam: summary model requests and stores are recorded instead of
@@ -73,6 +73,19 @@ pub(super) struct SummaryProbe {
 }
 
 impl ChatScreen {
+    /// Merge host-persisted labels. Their authoritative final state clears
+    /// any memory-only early label and pending save for the same durable row.
+    pub(super) fn merge_stored_summaries(
+        &mut self,
+        summaries: impl IntoIterator<Item = (String, SharedString)>,
+    ) {
+        for (item_id, summary) in summaries {
+            self.tool_summaries.insert(item_id.clone(), summary);
+            self.provisional_summaries.remove(&item_id);
+            self.unsaved_summaries.remove(&item_id);
+        }
+    }
+
     /// Ask the summary model for a one-line summary of the tool call at
     /// `index` as soon as its row carries the model's full input; the
     /// summary describes the call, so it does not wait for the output. A
@@ -136,7 +149,7 @@ impl ChatScreen {
             if self.streaming_thinking_requests.contains(&item.id)
                 || self.tool_summaries.contains_key(&item.id)
                 || self.summary_requests.contains(&item.id)
-                || thinking_char_count(item) < THINKING_SUMMARY_STREAMING_MIN_CHARS
+                || !thinking_has_chars(item, THINKING_SUMMARY_STREAMING_MIN_CHARS)
             {
                 return;
             }
@@ -145,7 +158,7 @@ impl ChatScreen {
             if self.summary_requests.contains(&item.id)
                 || (self.tool_summaries.contains_key(&item.id)
                     && !self.provisional_summaries.contains(&item.id))
-                || thinking_char_count(item) < THINKING_SUMMARY_FINAL_MIN_CHARS
+                || !thinking_has_chars(item, THINKING_SUMMARY_FINAL_MIN_CHARS)
             {
                 return;
             }
@@ -188,9 +201,9 @@ impl ChatScreen {
                 let provisional = index + 1 == self.timeline.len() && self.is_run_active();
                 thinking_request = Some(ThinkingSummaryInflight {
                     provisional,
-                    source_text: text.clone(),
+                    source_text: provisional.then(|| text.to_owned()),
                 });
-                SummaryAsk::Thinking(maple_agent::agent::thinking_summary_input(&text))
+                SummaryAsk::Thinking(maple_agent::agent::thinking_summary_input(text))
             })
         } else if item.input.is_none() {
             None
@@ -283,7 +296,7 @@ impl ChatScreen {
                         index.is_some_and(|index| {
                             !self.thinking_is_streaming(index)
                                 && self.timeline[index].text.as_deref()
-                                    == Some(request.source_text.as_str())
+                                    == request.source_text.as_deref()
                         })
                     });
                 let provisional = provisional_reply && !promote;

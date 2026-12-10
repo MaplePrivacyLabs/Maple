@@ -3580,7 +3580,7 @@ impl ChatScreen {
                         this.set_queue(detail.queue.items);
                     }
                     LoadMode::Reload | LoadMode::Recover => {
-                        this.tool_summaries.extend(summaries);
+                        this.merge_stored_summaries(summaries);
                         this.replace_timeline(detail.timeline);
                         this.warm_markdown(cx);
                         this.load_attachment_images(cx);
@@ -4035,7 +4035,7 @@ impl ChatScreen {
             self.abandon_queue_edit(cx);
             self.reset_transcript_view(cx);
         }
-        self.tool_summaries.extend(stored_summaries);
+        self.merge_stored_summaries(stored_summaries);
         let project_root = session.project_root.clone();
         // Opening the task is what reads how its last run ended, so the
         // unread or failed marker goes. Only an explicit settle ever moves
@@ -7090,7 +7090,7 @@ impl ChatScreen {
                         if this.selection_generation == selection
                             && let Some((_, _, _, summaries, _)) = &selected_page
                         {
-                            this.tool_summaries.extend(
+                            this.merge_stored_summaries(
                                 summaries
                                     .iter()
                                     .map(|(key, value)| (key.clone(), value.clone().into())),

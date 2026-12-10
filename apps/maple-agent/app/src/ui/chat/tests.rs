@@ -3977,7 +3977,10 @@ mod state_tests {
             assert!(this.is_run_active());
             assert_eq!(this.timeline.len(), 1);
             assert_eq!(
-                this.thinking_inflight[&token].source_text.chars().count(),
+                this.thinking_inflight[&token]
+                .source_text
+                .as_deref()
+                .map_or(0, |text| text.chars().count()),
                 300
             );
             assert_eq!(
@@ -4029,6 +4032,71 @@ mod state_tests {
             assert_eq!(probe(this).requests.len(), 1);
             assert!(!this.provisional_summaries.contains(DURABLE_THINKING_ID));
             assert_saved_once(this, 5, "Completed thought");
+        });
+    }
+
+    #[gpui::test]
+    fn test_stored_final_summary_replaces_early_without_another_request(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            probe_summaries(this);
+            this.active_runs
+                .insert("s1".to_string(), "run-1".to_string());
+            this.apply_incoming_item("s1", durable_thinking("th-1", &"p".repeat(300)), cx);
+            let token = probe(this).requests[0].0;
+            answer(this, token, "Early plan", cx);
+            assert!(this.provisional_summaries.contains(DURABLE_THINKING_ID));
+            this.active_runs.clear();
+
+            let stored = HashMap::from([(
+                DURABLE_THINKING_ID.to_string(),
+                SharedString::from("Stored final"),
+            )]);
+            this.set_active_session(
+                summary("s1", "A"),
+                vec![durable_thinking("th-1", &"p".repeat(300))],
+                stored,
+                cx,
+            );
+
+            assert!(!this.provisional_summaries.contains(DURABLE_THINKING_ID));
+            assert_eq!(
+                this.tool_summaries
+                    .get(DURABLE_THINKING_ID)
+                    .map(|text| text.as_ref()),
+                Some("Stored final")
+            );
+            assert_eq!(probe(this).requests.len(), 1);
+            assert!(probe(this).saves.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn test_queued_early_thinking_becomes_final_when_it_starts(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            probe_summaries(this);
+            this.active_runs
+                .insert("s1".to_string(), "run-1".to_string());
+            for n in 1..=3 {
+                this.apply_incoming_item("s1", live_tool(n, "running"), cx);
+            }
+            this.apply_incoming_item("s1", durable_thinking("th-1", &"p".repeat(300)), cx);
+            assert_eq!(this.summary_inflight.len(), 3);
+            assert_eq!(this.summary_queue.len(), 1);
+            assert_eq!(probe(this).requests.len(), 3);
+
+            this.active_runs.clear();
+            answer(this, 0, "First tool", cx);
+            assert_eq!(probe(this).requests.len(), 4);
+            let queued_token = probe(this).requests[3].0;
+            assert_eq!(queued_token, 3);
+            assert!(!this.thinking_inflight[&queued_token].provisional);
+            assert!(
+                matches!(&probe(this).requests[3].2, summaries::SummaryAsk::Thinking(text) if text.chars().count() == 300)
+            );
         });
     }
 

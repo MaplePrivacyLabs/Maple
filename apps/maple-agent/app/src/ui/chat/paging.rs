@@ -308,7 +308,7 @@ impl ChatScreen {
         for row in page.rows {
             let key = format!("stored:{}:{}:{}", target, row.rows_epoch, row.row_seq);
             if let Some(summary) = row.summary.clone() {
-                self.tool_summaries.insert(key, summary.into());
+                self.merge_stored_summaries(std::iter::once((key, summary.into())));
             }
             items.push(normalize(crate::backend::persisted_item(target, row)));
         }
