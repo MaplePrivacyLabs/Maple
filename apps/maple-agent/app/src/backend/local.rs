@@ -56,7 +56,8 @@ pub struct PendingQuestion {
 // Re-exported for the settings screens; a headless build has no reader.
 #[cfg_attr(not(feature = "desktop"), allow(unused_imports))]
 pub use maple_agent::maple_api::{
-    MapleAccount, MapleAccountError, MapleApiKey, MapleApiKeyCreated, MapleLoginMethod,
+    MapleAccount, MapleAccountError, MapleAccountSession, MapleApiKey, MapleApiKeyCreated,
+    MapleLoginMethod, MapleRevokedOtherSessions, MapleRevokedSession,
 };
 
 /// The signed-in account identity.
@@ -2398,6 +2399,51 @@ impl LocalBackend {
         })
     }
 
+    /// Durable user and managed-host sessions on the account (`GET /v1/sessions`).
+    pub async fn list_account_sessions_presented(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<MapleAccountSession>, HostFailure> {
+        let session = self.session_for(user_id).await?;
+        session.list_sessions().await.map_err(|error| {
+            session_error_message(error, "Could not load sessions", "sessions-load")
+        })
+    }
+
+    /// Revoke one user or managed-host session by ID (`POST /v1/sessions/:id/revoke`).
+    pub async fn revoke_account_session_presented(
+        &self,
+        user_id: &str,
+        session_id: &str,
+    ) -> Result<MapleRevokedSession, HostFailure> {
+        let parsed = uuid::Uuid::parse_str(session_id.trim())
+            .map_err(|_| HostFailure::new("session-id-invalid", "Invalid session identifier"))?;
+        let session = self.session_for(user_id).await?;
+        session.revoke_session(parsed).await.map_err(|error| {
+            session_error_message(error, "Could not revoke the session", "session-revoke")
+        })
+    }
+
+    /// Revoke all other active user sessions (and optionally managed hosts)
+    /// while preserving the current session (`POST /v1/sessions/revoke-others`).
+    pub async fn revoke_other_account_sessions_presented(
+        &self,
+        user_id: &str,
+        include_managed_hosts: bool,
+    ) -> Result<MapleRevokedOtherSessions, HostFailure> {
+        let session = self.session_for(user_id).await?;
+        session
+            .revoke_other_sessions(include_managed_hosts)
+            .await
+            .map_err(|error| {
+                session_error_message(
+                    error,
+                    "Could not sign out other devices",
+                    "sessions-revoke-others",
+                )
+            })
+    }
+
     /// Plan usage for the sidebar card from the Maple billing API. Returns
     /// `None` when the subscription has no token meter.
     pub async fn plan_usage_presented(
@@ -2644,6 +2690,35 @@ impl LocalBackend {
     }
     pub async fn delete_api_key(&self, user_id: &str, name: &str) -> Result<(), String> {
         self.delete_api_key_presented(user_id, name)
+            .await
+            .map_err(|failure| failure.message)
+    }
+
+    pub async fn list_account_sessions(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<MapleAccountSession>, String> {
+        self.list_account_sessions_presented(user_id)
+            .await
+            .map_err(|failure| failure.message)
+    }
+
+    pub async fn revoke_account_session(
+        &self,
+        user_id: &str,
+        session_id: &str,
+    ) -> Result<MapleRevokedSession, String> {
+        self.revoke_account_session_presented(user_id, session_id)
+            .await
+            .map_err(|failure| failure.message)
+    }
+
+    pub async fn revoke_other_account_sessions(
+        &self,
+        user_id: &str,
+        include_managed_hosts: bool,
+    ) -> Result<MapleRevokedOtherSessions, String> {
+        self.revoke_other_account_sessions_presented(user_id, include_managed_hosts)
             .await
             .map_err(|failure| failure.message)
     }
@@ -3830,6 +3905,16 @@ pub fn validate_api_key_name_presented(name: &str) -> Result<String, HostFailure
         return Err(failure);
     }
     Ok(name.to_string())
+}
+
+/// Session management errors by status.
+fn session_error_message(error: MapleAccountError, fallback: &str, code: &str) -> HostFailure {
+    match error {
+        MapleAccountError::Status(404) => {
+            HostFailure::new("session-missing", "That session no longer exists")
+        }
+        other => account_error_message(other, fallback, code),
+    }
 }
 
 /// API key errors by status, matching the web app's wording.
@@ -5317,5 +5402,29 @@ mod oauth_presentation_tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), exercise)
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn session_error_message_maps_not_found_and_unauthorized_cleanly() {
+        let missing = session_error_message(
+            MapleAccountError::Status(404),
+            "Could not revoke the session",
+            "session-revoke",
+        );
+        assert_eq!(missing.code, "session-missing");
+
+        let rejected = session_error_message(
+            MapleAccountError::Unauthorized,
+            "Could not load sessions",
+            "sessions-load",
+        );
+        assert_eq!(rejected.code, "account-auth-rejected");
+
+        let server = session_error_message(
+            MapleAccountError::Status(500),
+            "Could not load sessions",
+            "sessions-load",
+        );
+        assert_eq!(server.code, "sessions-load-status");
     }
 }

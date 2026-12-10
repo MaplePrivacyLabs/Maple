@@ -33,6 +33,7 @@ import {
   useSettingsNavigationLock,
   useSettingsNavigationLockState
 } from "@/contexts/SettingsNavigationLockContext";
+import { SettingsSignOutContext } from "@/contexts/SettingsSignOutContext";
 import { resetWorkspaceModePreference } from "@/services/workspaceModePreference";
 import { beginAllChatRuntimeDeletionFence } from "@/services/chatRuntimeDeletionFence";
 import { assertChatAccountCredential } from "@/services/chatAccountCredential";
@@ -484,7 +485,9 @@ function SettingsLayoutContent() {
             <p className="text-sm font-semibold">Settings</p>
           </div>
         )}
-        <Outlet />
+        <SettingsSignOutContext.Provider value={{ signOut, isSigningOut }}>
+          <Outlet />
+        </SettingsSignOutContext.Provider>
       </main>
     </div>
   );

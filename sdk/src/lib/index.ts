@@ -79,11 +79,21 @@ export type {
   AgentDeletedObjectResponse,
   AgentMessageEvent,
   AgentDoneEvent,
-  AgentErrorEvent
+  AgentErrorEvent,
+  SessionCategory,
+  RevocationReason,
+  SessionSummary,
+  SessionListResponse,
+  RevokeSessionResponse,
+  RevokeOtherSessionsRequest,
+  RevokeOtherSessionsResponse
 } from "./api";
 
 // Export API key management functions
 export { createApiKey, listApiKeys, deleteApiKey } from "./api";
+
+// Export session management functions
+export { fetchSessions, revokeSession, revokeOtherSessions } from "./api";
 
 export { mintNativeHandoffGrant } from "./api";
 

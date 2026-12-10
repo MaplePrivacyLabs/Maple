@@ -3631,3 +3631,106 @@ export async function getSubagentItem(id: string, itemId: string): Promise<Conve
     "Failed to get subagent item"
   );
 }
+
+// ============================================================================
+// Sessions Management API Types & Functions
+// ============================================================================
+
+export type SessionCategory = "user" | "managed_work_host";
+
+export type RevocationReason =
+  | "logout"
+  | "user_revoked_session"
+  | "user_revoked_host"
+  | "password_changed"
+  | "refresh_reuse_detected"
+  | "account_deleted";
+
+export type SessionSummary = {
+  session_id: string;
+  category: SessionCategory;
+  is_current: boolean;
+  client_app: string | null;
+  device_name: string | null;
+  host_public_key: string | null;
+  approved_at: number;
+  last_refreshed_at: number;
+  inactivity_expires_at: number;
+  absolute_expires_at: number | null;
+  revoked_at: number | null;
+  revocation_reason: RevocationReason | null;
+};
+
+export type SessionListResponse = {
+  sessions: SessionSummary[];
+};
+
+export type RevokeSessionResponse = {
+  session_id: string;
+  category: SessionCategory;
+  revoked_at: number;
+};
+
+export type RevokeOtherSessionsRequest = {
+  include_managed_hosts?: boolean;
+};
+
+export type RevokeOtherSessionsResponse = {
+  revoked_count: number;
+  revoked_user_count: number;
+  revoked_managed_host_count: number;
+  revoked_at: number;
+};
+
+/**
+ * Lists durable user and managed-host sessions for the signed-in account
+ * (`GET /v1/sessions`).
+ */
+export async function fetchSessions(expectedUserId?: string): Promise<SessionListResponse> {
+  return authenticatedApiCall<void, SessionListResponse>(
+    `${apiUrl}/v1/sessions`,
+    "GET",
+    undefined,
+    "Failed to fetch sessions",
+    expectedUserId
+  );
+}
+
+/**
+ * Revokes a single user or managed-host session by ID
+ * (`POST /v1/sessions/:session_id/revoke`).
+ */
+export async function revokeSession(
+  sessionId: string,
+  expectedUserId?: string
+): Promise<RevokeSessionResponse> {
+  const trimmedSessionId = sessionId.trim();
+  if (!trimmedSessionId) {
+    throw new Error("Session ID is required");
+  }
+  return authenticatedApiCall<void, RevokeSessionResponse>(
+    `${apiUrl}/v1/sessions/${encodeURIComponent(trimmedSessionId)}/revoke`,
+    "POST",
+    undefined,
+    "Failed to revoke session",
+    expectedUserId
+  );
+}
+
+/**
+ * Revokes all other active user sessions (preserving the caller's current
+ * session), and optionally active managed-host sessions as well
+ * (`POST /v1/sessions/revoke-others`).
+ */
+export async function revokeOtherSessions(
+  request?: RevokeOtherSessionsRequest,
+  expectedUserId?: string
+): Promise<RevokeOtherSessionsResponse> {
+  return authenticatedApiCall<{ include_managed_hosts: boolean }, RevokeOtherSessionsResponse>(
+    `${apiUrl}/v1/sessions/revoke-others`,
+    "POST",
+    { include_managed_hosts: request?.include_managed_hosts ?? false },
+    "Failed to revoke other sessions",
+    expectedUserId
+  );
+}

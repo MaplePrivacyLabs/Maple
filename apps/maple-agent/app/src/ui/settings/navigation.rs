@@ -1492,6 +1492,114 @@ mod tests {
     }
 
     #[gpui::test]
+    fn account_sessions_section_renders_active_controls_and_auth_expired_banner(
+        cx: &mut TestAppContext,
+    ) {
+        let (settings, cx) = dropdown_window(cx, false);
+        settings.update(cx, |this, cx| {
+            this.select_section(Section::Account, cx);
+            this.account.info = Some(crate::backend::MapleAccount {
+                user_id: "user-1".into(),
+                email: Some("user@example.com".into()),
+                name: None,
+                email_verified: true,
+                login_method: crate::backend::MapleLoginMethod::Email,
+                created_at: "2025-01-01T00:00:00Z".into(),
+            });
+            let now = chrono::Utc::now().timestamp();
+            this.sessions.set_sessions(
+                vec![
+                    crate::backend::MapleAccountSession {
+                        session_id: "current-work".into(),
+                        category: "user".into(),
+                        is_current: true,
+                        client_app: Some("work".into()),
+                        device_name: None,
+                        host_public_key: None,
+                        approved_at: now - 3600,
+                        last_refreshed_at: now - 60,
+                        inactivity_expires_at: now + 86_400,
+                        absolute_expires_at: None,
+                        revoked_at: None,
+                        revocation_reason: None,
+                    },
+                    crate::backend::MapleAccountSession {
+                        session_id: "other-chat".into(),
+                        category: "user".into(),
+                        is_current: false,
+                        client_app: Some("chat".into()),
+                        device_name: None,
+                        host_public_key: None,
+                        approved_at: now - 7200,
+                        last_refreshed_at: now - 120,
+                        inactivity_expires_at: now + 86_400,
+                        absolute_expires_at: None,
+                        revoked_at: None,
+                        revocation_reason: None,
+                    },
+                    crate::backend::MapleAccountSession {
+                        session_id: "host-1".into(),
+                        category: "managed_work_host".into(),
+                        is_current: false,
+                        client_app: Some("managed_work_host".into()),
+                        device_name: Some("Sandbox VM".into()),
+                        host_public_key: Some("a".repeat(64)),
+                        approved_at: now - 7200,
+                        last_refreshed_at: now - 180,
+                        inactivity_expires_at: now + 86_400,
+                        absolute_expires_at: Some(now + 172_800),
+                        revoked_at: None,
+                        revocation_reason: None,
+                    },
+                    crate::backend::MapleAccountSession {
+                        session_id: "ended-1".into(),
+                        category: "user".into(),
+                        is_current: false,
+                        client_app: Some("proxy".into()),
+                        device_name: None,
+                        host_public_key: None,
+                        approved_at: now - 9000,
+                        last_refreshed_at: now - 8000,
+                        inactivity_expires_at: now + 86_400,
+                        absolute_expires_at: None,
+                        revoked_at: Some(now - 500),
+                        revocation_reason: Some("logout".into()),
+                    },
+                ],
+                &this.messages,
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("account-sessions-refresh").is_some());
+        assert!(
+            cx.debug_bounds("account-session-revoke-other-chat")
+                .is_some()
+        );
+        assert!(cx.debug_bounds("account-session-revoke-host-1").is_some());
+        assert!(
+            cx.debug_bounds("account-session-revoke-current-work")
+                .is_none(),
+            "current session must not expose a self-revoke button"
+        );
+        assert!(
+            cx.debug_bounds("account-sessions-include-managed-hosts")
+                .is_some()
+        );
+        assert!(cx.debug_bounds("account-sessions-revoke-others").is_some());
+        assert!(cx.debug_bounds("account-sessions-ended-toggle").is_some());
+
+        // Simulating a remote 401 revocation shows the re-sign-in prompt without crashing.
+        settings.update(cx, |this, cx| {
+            this.sessions.auth_rejected = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("account-sessions-sign-in-again").is_some());
+    }
+
+    #[gpui::test]
     fn spanish_general_preserves_controls_and_saved_values(cx: &mut TestAppContext) {
         let _settings = crate::settings::SETTINGS_IO_LOCK.lock();
         let _localization = crate::ui::i18n::TestLocalizationGuard::enable();

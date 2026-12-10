@@ -268,6 +268,9 @@ operations! {
     [dispatch_only] list_api_keys(user_id: (&str)) -> Vec<MapleApiKey>;
     [dispatch_only] create_api_key(user_id: (&str), name: (String)) -> MapleApiKeyCreated;
     [dispatch_only] delete_api_key(user_id: (&str), name: (&str)) -> ();
+    [dispatch_only] list_account_sessions(user_id: (&str)) -> Vec<MapleAccountSession>;
+    [dispatch_only] revoke_account_session(user_id: (&str), session_id: (&str)) -> MapleRevokedSession;
+    [dispatch_only] revoke_other_account_sessions(user_id: (&str), include_managed_hosts: (bool)) -> MapleRevokedOtherSessions;
     plan_usage(user_id: (&str)) -> Option<crate::billing::PlanUsage>;
     billing_status(user_id: (&str)) -> crate::billing::BillingStatus;
     [dispatch_only] billing_products() -> Vec<crate::billing::Product>;
@@ -953,6 +956,42 @@ async fn dispatch_inner_presented(
                 .map_err(|_| {
                     HostFailure::new("response-encoding", "Could not encode host response")
                 });
+        }
+        "list_account_sessions" => {
+            let (user_id,): (String,) = serde_json::from_value(request.params).map_err(|_| {
+                HostFailure::new("request-parameters", "Invalid host request parameters")
+            })?;
+            backend.authorize_account_presented(&user_id)?;
+            return serde_json::to_value(backend.list_account_sessions_presented(&user_id).await?)
+                .map_err(|_| {
+                    HostFailure::new("response-encoding", "Could not encode host response")
+                });
+        }
+        "revoke_account_session" => {
+            let (user_id, session_id): (String, String) = serde_json::from_value(request.params)
+                .map_err(|_| {
+                    HostFailure::new("request-parameters", "Invalid host request parameters")
+                })?;
+            backend.authorize_account_presented(&user_id)?;
+            return serde_json::to_value(
+                backend
+                    .revoke_account_session_presented(&user_id, &session_id)
+                    .await?,
+            )
+            .map_err(|_| HostFailure::new("response-encoding", "Could not encode host response"));
+        }
+        "revoke_other_account_sessions" => {
+            let (user_id, include_managed_hosts): (String, bool) =
+                serde_json::from_value(request.params).map_err(|_| {
+                    HostFailure::new("request-parameters", "Invalid host request parameters")
+                })?;
+            backend.authorize_account_presented(&user_id)?;
+            return serde_json::to_value(
+                backend
+                    .revoke_other_account_sessions_presented(&user_id, include_managed_hosts)
+                    .await?,
+            )
+            .map_err(|_| HostFailure::new("response-encoding", "Could not encode host response"));
         }
         "plan_usage" => {
             let (user_id,): (String,) = serde_json::from_value(request.params).map_err(|_| {
