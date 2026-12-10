@@ -15,9 +15,6 @@ import {
 } from "./protocol";
 
 const HANDSHAKE_DOMAIN = utf8("opensecret/transport-v2/session/v1");
-export const ATTESTATION_USER_DATA_DOMAIN = utf8(
-  "opensecret/transport-v2/session/v1/client-public-key"
-);
 const V3_HANDSHAKE_DOMAIN = utf8("opensecret/transport-v3/session/v1");
 const V3_ATTESTATION_USER_DATA_DOMAIN = utf8("opensecret/transport-v3/session/v1/transcript");
 const TRANSCRIPT_HASH_BYTES = 32;
@@ -111,7 +108,8 @@ async function hkdfExpandPrk(
   }
 }
 
-export async function deriveTransportV2SessionKeys(
+/** @internal Preserves the backend's original V2 key and record vectors. */
+export async function deriveTransportV2SessionKeysForTesting(
   sharedSecret: Uint8Array,
   transcript: TransportV2Transcript,
   subtle: SubtleCrypto = globalThis.crypto.subtle
@@ -179,42 +177,29 @@ async function deriveSessionKeys(
   const requestInfo = concatBytes(REQUEST_KEY_INFO, ZERO, transcriptHash);
   const responseInfo = concatBytes(RESPONSE_KEY_INFO, ZERO, transcriptHash);
   const sessionInfo = concatBytes(SESSION_ID_INFO, ZERO, transcriptHash);
-  const requestKey = await hkdf(sharedSecret, challenge, requestInfo, TRAFFIC_KEY_BYTES, subtle);
+  let requestKey: Uint8Array | undefined;
+  let responseKey: Uint8Array | undefined;
+  let sessionIdBytes: Uint8Array | undefined;
   try {
-    const responseKey = await hkdf(
-      sharedSecret,
-      challenge,
-      responseInfo,
-      TRAFFIC_KEY_BYTES,
-      subtle
-    );
-    try {
-      const sessionIdBytes = await hkdf(
-        sharedSecret,
-        challenge,
-        sessionInfo,
-        SESSION_ID_BYTES,
-        subtle
-      );
-      return {
-        sessionId: bytesToHex(sessionIdBytes),
-        sessionIdBytes,
-        requestKey,
-        responseKey
-      };
-    } catch (error) {
-      responseKey.fill(0);
-      throw error;
-    }
+    requestKey = await hkdf(sharedSecret, challenge, requestInfo, TRAFFIC_KEY_BYTES, subtle);
+    responseKey = await hkdf(sharedSecret, challenge, responseInfo, TRAFFIC_KEY_BYTES, subtle);
+    sessionIdBytes = await hkdf(sharedSecret, challenge, sessionInfo, SESSION_ID_BYTES, subtle);
+    return {
+      sessionId: bytesToHex(sessionIdBytes),
+      sessionIdBytes,
+      requestKey,
+      responseKey
+    };
   } catch (error) {
-    requestKey.fill(0);
+    requestKey?.fill(0);
+    responseKey?.fill(0);
+    sessionIdBytes?.fill(0);
     throw error;
+  } finally {
+    requestInfo.fill(0);
+    responseInfo.fill(0);
+    sessionInfo.fill(0);
   }
-}
-
-export function attestationUserData(clientPublicKey: Uint8Array): Uint8Array {
-  requireLength(clientPublicKey, 32, "Transport v2 client public key");
-  return concatBytes(ATTESTATION_USER_DATA_DOMAIN, ZERO, clientPublicKey);
 }
 
 function requestAad(sessionId: Uint8Array, requestId: Uint8Array): Uint8Array {

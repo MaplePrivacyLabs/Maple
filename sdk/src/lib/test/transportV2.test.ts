@@ -1,16 +1,16 @@
 import { describe, expect, mock, test } from "bun:test";
-import nacl from "tweetnacl";
-import type { AttestationDocument } from "../attestation";
+import { mockV3Session } from "../../../test/fixtures/mockV3Session";
+import { isLocalDevelopmentApiUrl, type AttestationDocument } from "../attestation";
+import { x25519MlKem768 } from "../transportV2/keyExchange";
 import { snapshotPcrConfig, type PcrConfig } from "../pcr";
 import {
   TransportV2Client,
-  verifyTransportV2AttestationDocumentWithDependencies,
-  type TransportV2AttestationVerificationDependencies,
+  authenticateTransportV3AttestationDocumentWithDependencies,
+  type TransportV3AttestationVerificationDependencies,
   type TransportV2ClientDependencies
 } from "../transportV2/client";
 import {
-  attestationUserData,
-  deriveTransportV2SessionKeys,
+  deriveTransportV2SessionKeysForTesting,
   encryptTransportV2Request,
   encryptTransportV2ResponseForTesting,
   type TransportV2SessionKeys
@@ -19,6 +19,8 @@ import {
   TransportV2ProtocolError,
   concatBytes,
   decodeResponseRecord,
+  decodeUtf8,
+  parseV3SessionResponse,
   encodeCanonicalBase64,
   encodeRequestEnvelope,
   uint32,
@@ -40,25 +42,7 @@ function hex(bytes: Uint8Array): string {
 }
 
 async function vectorKeys(): Promise<TransportV2SessionKeys> {
-  return deriveTransportV2SessionKeys(new Uint8Array(32).fill(0x44), vectorTranscript);
-}
-
-function attestationDocument(
-  challenge: Uint8Array,
-  clientPublicKey: Uint8Array,
-  serverPublicKey: Uint8Array
-): AttestationDocument {
-  return {
-    module_id: "transport-v2-test",
-    digest: "SHA384",
-    timestamp: Date.now(),
-    pcrs: new Map([[0, new Uint8Array(48).fill(0x41)]]),
-    certificate: new Uint8Array([1]),
-    cabundle: [new Uint8Array([2])],
-    public_key: new Uint8Array(serverPublicKey),
-    user_data: attestationUserData(clientPublicKey),
-    nonce: new Uint8Array(challenge)
-  };
+  return deriveTransportV2SessionKeysForTesting(new Uint8Array(32).fill(0x44), vectorTranscript);
 }
 
 function responsePlaintext(
@@ -125,6 +109,63 @@ function deferred<T>() {
       resolve = fulfill;
     }),
     resolve
+  };
+}
+
+const API_URL = "https://enclave.example.test";
+const PCR_TRUST = { hash: "41".repeat(48), validation: { isMatch: true, text: "test trust root" } };
+
+function sessionFixture(
+  options: Parameters<typeof mockV3Session>[1] = {},
+  changeReply?: (reply: Awaited<ReturnType<typeof mockV3Session>>) => void
+) {
+  let document: AttestationDocument;
+  const challenge = new Uint8Array(32).fill(0x81);
+  const authenticatedNonces: Uint8Array[] = [];
+  const exchange = x25519MlKem768.clientStart();
+  const observe = mock(async () => {});
+  const attestation = {
+    isLocalDevelopmentApiUrl,
+    parseLocalDocument: mock(async () => document),
+    authenticateDocument: mock(async (_encoded: string, _root: Uint8Array, nonce: Uint8Array) => {
+      authenticatedNonces.push(new Uint8Array(nonce));
+      return document;
+    }),
+    requireTrustedPcr0: mock(
+      async (_pcrs: AttestationDocument["pcrs"], _policy: PcrConfig) => PCR_TRUST
+    ),
+    observeReleaseEvidence: observe
+  } satisfies TransportV3AttestationVerificationDependencies;
+  const dependencies = {
+    randomBytes: () => challenge,
+    startKeyExchange: () => exchange,
+    finishKeyExchange: mock(x25519MlKem768.clientFinish),
+    authenticateDocument: (encoded: string, nonce: Uint8Array, url: string, policy: PcrConfig) =>
+      authenticateTransportV3AttestationDocumentWithDependencies(
+        encoded,
+        nonce,
+        url,
+        policy,
+        attestation
+      )
+  } satisfies TransportV2ClientDependencies;
+  const fetchImpl = mock(async (_url: string | URL | Request, init?: RequestInit) => {
+    const reply = await mockV3Session(init?.body as Uint8Array, options);
+    changeReply?.(reply);
+    document = reply.document;
+    return Response.json(reply.response);
+  });
+  const establish = (apiUrl = API_URL) =>
+    TransportV2Client.establish({ apiUrl, fetch: fetchImpl as typeof fetch }, dependencies);
+  return {
+    establish,
+    attestation,
+    authenticatedNonces,
+    dependencies,
+    fetchImpl,
+    exchange,
+    challenge,
+    observe
   };
 }
 
@@ -390,86 +431,48 @@ describe("Transport V2 protocol engine", () => {
     await expect(session.openResponse(reordered, requestId)).rejects.toThrow(/authentication/i);
   });
 
-  test("establishes only after attestation verification and sends no outer credentials", async () => {
-    const challenge = new Uint8Array(32).fill(0x81);
-    const clientSecret = new Uint8Array(32).fill(0x22);
-    const clientKeyPair = nacl.box.keyPair.fromSecretKey(clientSecret);
-    const serverSecret = new Uint8Array(32).fill(0x33);
-    const serverPublicKey = nacl.scalarMult.base(serverSecret);
+  test("sends one credential-free V3 offer and verifies the snapshotted PCR policy", async () => {
     const pcrConfig: PcrConfig = {
       environment: "development",
       remoteAttestation: false,
       pcr0DevValues: ["11".repeat(48)]
     };
-    let verified = false;
-    let observedInit: RequestInit | undefined;
-
-    const dependencies: TransportV2ClientDependencies = {
-      randomBytes: () => new Uint8Array(challenge),
-      generateKeyPair: () => ({
-        publicKey: new Uint8Array(clientKeyPair.publicKey),
-        secretKey: new Uint8Array(clientSecret)
-      }),
-      verifyDocument: mock(
-        async (_document, actualChallenge, actualClientKey, actualApiUrl, actualPcrConfig) => {
-          expect(actualChallenge).toEqual(challenge);
-          expect(actualClientKey).toEqual(clientKeyPair.publicKey);
-          expect(actualApiUrl).toBe("https://enclave.example.test");
-          expect(actualPcrConfig).toMatchObject({
-            environment: "development",
-            remoteAttestation: false,
-            pcr0DevValues: ["11".repeat(48)]
-          });
-          verified = true;
-          return new Uint8Array(serverPublicKey);
-        }
-      )
-    };
-    const fetchMock = mock(async (_input: string | URL | Request, init?: RequestInit) => {
-      observedInit = init;
-      const body = JSON.parse(init?.body as string) as {
-        challenge: string;
-        client_public_key: string;
-      };
-      expect(body.challenge).toBe(encodeCanonicalBase64(challenge));
-      expect(body.client_public_key).toBe(encodeCanonicalBase64(clientKeyPair.publicKey));
+    const expectedPolicy = snapshotPcrConfig(pcrConfig);
+    const fixture = sessionFixture({}, () => {
       pcrConfig.environment = "production";
       pcrConfig.remoteAttestation = true;
       pcrConfig.pcr0DevValues![0] = "22".repeat(48);
-      const sharedSecret = nacl.scalarMult(serverSecret, clientKeyPair.publicKey);
-      const keys = await deriveTransportV2SessionKeys(sharedSecret, {
-        challenge,
-        clientPublicKey: clientKeyPair.publicKey,
-        serverPublicKey
-      });
-      return Response.json({
-        version: 2,
-        session_id: keys.sessionId,
-        attestation_document: "verified-by-test-boundary",
-        expires_in_seconds: SESSION_LIFETIME_SECONDS
-      });
     });
-
+    const expectedChallenge = new Uint8Array(fixture.challenge);
+    const challenge = encodeCanonicalBase64(fixture.challenge);
+    const clientShare = encodeCanonicalBase64(fixture.exchange.clientShare);
     const client = await TransportV2Client.establish(
-      {
-        apiUrl: "https://enclave.example.test",
-        pcrConfig,
-        fetch: fetchMock as typeof fetch
+      { apiUrl: API_URL, pcrConfig, fetch: fixture.fetchImpl as typeof fetch },
+      fixture.dependencies
+    );
+
+    expect(fixture.fetchImpl).toHaveBeenCalledTimes(1);
+    const [url, init] = fixture.fetchImpl.mock.calls[0];
+    expect(url).toBe(`${API_URL}/v3/session`);
+    expect(init).toMatchObject({
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-opensecret-routing-key": challenge
       },
-      dependencies
-    );
-    expect(verified).toBe(true);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(Object.keys(observedInit?.headers as Record<string, string>)).toEqual([
-      "content-type",
-      "x-opensecret-routing-key"
-    ]);
-    expect((observedInit?.headers as Record<string, string>)["x-opensecret-routing-key"]).toBe(
-      encodeCanonicalBase64(challenge)
-    );
-    expect((observedInit?.headers as Record<string, string>).authorization).toBeUndefined();
-    expect(observedInit?.credentials).toBe("omit");
-    expect(observedInit?.redirect).toBe("error");
+      credentials: "omit",
+      redirect: "error"
+    });
+    expect(Object.keys(init?.headers as Record<string, string>)).toHaveLength(2);
+    expect(init?.body).toBeInstanceOf(Uint8Array);
+    expect(JSON.parse(decodeUtf8(init?.body as Uint8Array))).toEqual({
+      version: 3,
+      challenge,
+      key_shares: [{ key_exchange: x25519MlKem768.NAME, key_share: clientShare }]
+    });
+    expect(fixture.authenticatedNonces).toEqual([expectedChallenge]);
+    expect(fixture.attestation.requireTrustedPcr0.mock.calls[0][1]).toEqual(expectedPolicy);
+    expect(client.isUsable()).toBe(true);
     client.dispose();
   });
 
@@ -479,14 +482,13 @@ describe("Transport V2 protocol engine", () => {
     ["establish", "injected"],
     ["restore", "injected"]
   ] as const)("preserves the fetch receiver for %s with %s fetch", async (mode, fetchSource) => {
-    const challenge = new Uint8Array(32).fill(0x81);
-    const clientKeyPair = nacl.box.keyPair.fromSecretKey(new Uint8Array(32).fill(0x22));
-    const serverSecret = new Uint8Array(32).fill(0x33);
-    const serverPublicKey = nacl.scalarMult.base(serverSecret);
-    const keys = await deriveTransportV2SessionKeys(
-      nacl.scalarMult(serverSecret, clientKeyPair.publicKey),
-      { challenge, clientPublicKey: clientKeyPair.publicKey, serverPublicKey }
-    );
+    let keys = await vectorKeys();
+    const fixture =
+      mode === "establish"
+        ? sessionFixture({}, (reply) => {
+            keys = reply.keys;
+          })
+        : undefined;
     const originalFetch = globalThis.fetch;
     const injectedReceiver = {};
     const controller = new AbortController();
@@ -506,14 +508,9 @@ describe("Transport V2 protocol engine", () => {
       requests.push(url);
       expect(init?.credentials).toBe("omit");
       expect(init?.redirect).toBe("error");
-      if (url.endsWith("/v2/session")) {
+      if (fixture && url === `${API_URL}/v3/session`) {
         expect(init?.signal).toBeInstanceOf(AbortSignal);
-        return Response.json({
-          version: 2,
-          session_id: keys.sessionId,
-          attestation_document: "verified-by-test-boundary",
-          expires_in_seconds: SESSION_LIFETIME_SECONDS
-        });
+        return fixture.fetchImpl(input, init);
       }
       expect(url).toBe("https://enclave.example.test/v2/request");
       expect(init?.signal).toBe(controller.signal);
@@ -538,24 +535,16 @@ describe("Transport V2 protocol engine", () => {
           ? { fetch: fetchImplementation.bind(injectedReceiver) as typeof fetch }
           : {})
       };
-      client =
-        mode === "establish"
-          ? await TransportV2Client.establish(options, {
-              randomBytes: () => new Uint8Array(challenge),
-              generateKeyPair: () => ({
-                publicKey: new Uint8Array(clientKeyPair.publicKey),
-                secretKey: new Uint8Array(clientKeyPair.secretKey)
-              }),
-              verifyDocument: async () => new Uint8Array(serverPublicKey)
-            })
-          : TransportV2Client.restore(options, {
-              version: 2,
-              session_id: keys.sessionId,
-              routing_key: encodeCanonicalBase64(challenge),
-              request_key: encodeCanonicalBase64(keys.requestKey),
-              response_key: encodeCanonicalBase64(keys.responseKey),
-              expires_at_ms: Date.now() + 60_000
-            });
+      client = fixture
+        ? await TransportV2Client.establish(options, fixture.dependencies)
+        : TransportV2Client.restore(options, {
+            version: 2,
+            session_id: keys.sessionId,
+            routing_key: ROUTING_KEY,
+            request_key: encodeCanonicalBase64(keys.requestKey),
+            response_key: encodeCanonicalBase64(keys.responseKey),
+            expires_at_ms: Date.now() + 60_000
+          });
 
       const response = await client.request(
         { method: "GET", target: "/protected/user" },
@@ -563,7 +552,7 @@ describe("Transport V2 protocol engine", () => {
       );
       expect(await consume(response.body)).toBe("receiver preserved");
       expect(requests).toEqual(
-        (mode === "establish" ? ["/v2/session", "/v2/request"] : ["/v2/request"]).map(
+        (mode === "establish" ? ["/v3/session", "/v2/request"] : ["/v2/request"]).map(
           (path) => `https://enclave.example.test${path}`
         )
       );
@@ -573,142 +562,188 @@ describe("Transport V2 protocol engine", () => {
     }
   });
 
-  test("runs Nitro authentication and the configured PCR gate before returning a server key", async () => {
-    const challenge = new Uint8Array(32).fill(0x82);
-    const clientPublicKey = new Uint8Array(32).fill(0x83);
-    const serverPublicKey = new Uint8Array(32).fill(0x84);
-    const document = attestationDocument(challenge, clientPublicKey, serverPublicKey);
-    const order: string[] = [];
-    const policy = { environment: "development" as const, remoteAttestation: false };
-    const dependencies: TransportV2AttestationVerificationDependencies = {
-      isLocalDevelopmentApiUrl: () => false,
-      authenticateDocument: mock(async (_encoded, _root, actualChallenge) => {
-        expect(actualChallenge).toEqual(challenge);
-        order.push("nitro");
-        return document;
-      }),
-      parseLocalDocument: async () => {
-        throw new Error("remote verification must not use the local parser");
-      },
-      requireTrustedPcr0: mock(async (pcrs, actualPolicy) => {
-        expect(order).toEqual(["nitro"]);
-        expect(pcrs).toBe(document.pcrs);
-        expect(actualPolicy).toEqual(snapshotPcrConfig(policy));
-        order.push("pcr");
-        return {
-          hash: "41".repeat(48),
-          validation: { isMatch: true, text: "test trust root" }
-        };
-      })
-    };
-
-    const returned = await verifyTransportV2AttestationDocumentWithDependencies(
-      "signed-document",
-      challenge,
-      clientPublicKey,
-      "https://enclave.example.test",
-      policy,
-      dependencies
-    );
-    expect(returned).toEqual(serverPublicKey);
-    expect(returned).not.toBe(serverPublicKey);
-    expect(order).toEqual(["nitro", "pcr"]);
-
-    dependencies.requireTrustedPcr0 = mock(async () => {
-      throw new Error("untrusted PCR0");
-    });
-    await expect(
-      verifyTransportV2AttestationDocumentWithDependencies(
-        "signed-document",
-        challenge,
-        clientPublicKey,
-        "https://enclave.example.test",
-        policy,
-        dependencies
-      )
-    ).rejects.toThrow("untrusted PCR0");
-  });
-
-  test("bypasses PCR policy only for exact HTTP loopback development", async () => {
-    const challenge = new Uint8Array(32).fill(0x85);
-    const clientPublicKey = new Uint8Array(32).fill(0x86);
-    const serverPublicKey = new Uint8Array(32).fill(0x87);
-    const document = attestationDocument(challenge, clientPublicKey, serverPublicKey);
-    const authenticateDocument = mock(async () => document);
-    const parseLocalDocument = mock(async () => document);
-    const requirePcr = mock(async () => ({
-      hash: "41".repeat(48),
-      validation: { isMatch: true, text: "test trust root" }
-    }));
-    const dependencies: TransportV2AttestationVerificationDependencies = {
-      isLocalDevelopmentApiUrl: (url) => url.startsWith("http://localhost:"),
-      authenticateDocument,
-      parseLocalDocument,
-      requireTrustedPcr0: requirePcr
-    };
-
-    await verifyTransportV2AttestationDocumentWithDependencies(
-      "local-document",
-      challenge,
-      clientPublicKey,
-      "http://localhost:3000",
-      { environment: "development" },
-      dependencies
-    );
-    expect(parseLocalDocument).toHaveBeenCalledTimes(1);
-    expect(requirePcr).toHaveBeenCalledTimes(0);
-
-    await verifyTransportV2AttestationDocumentWithDependencies(
-      "signed-document",
-      challenge,
-      clientPublicKey,
-      "https://localhost:3000",
-      { environment: "development" },
-      dependencies
-    );
-    expect(authenticateDocument).toHaveBeenCalledTimes(1);
-    expect(requirePcr).toHaveBeenCalledTimes(1);
-  });
-
-  test("does not derive or return a session when attestation verification fails", async () => {
-    const keyPair = nacl.box.keyPair();
-    const dependencies: TransportV2ClientDependencies = {
-      randomBytes: () => new Uint8Array(32).fill(0x91),
-      generateKeyPair: () => ({
-        publicKey: new Uint8Array(keyPair.publicKey),
-        secretKey: new Uint8Array(keyPair.secretKey)
-      }),
-      verifyDocument: async () => {
-        throw new Error("untrusted PCR0");
+  test.each(["Nitro signature", "PCR0"] as const)(
+    "rejects a failed %s check before decoding malformed server hello Base64",
+    async (gate) => {
+      const fixture = sessionFixture({}, ({ response }) => {
+        response.server_hello = "invalid!";
+      });
+      const failure = new Error(`rejected ${gate}`);
+      if (gate === "Nitro signature") {
+        fixture.attestation.authenticateDocument.mockRejectedValueOnce(failure);
+      } else {
+        fixture.attestation.requireTrustedPcr0.mockRejectedValueOnce(failure);
       }
-    };
-    const fetchMock = mock(async () =>
-      Response.json({
-        version: 2,
-        session_id: "00000000000000000000000000000000",
-        attestation_document: "untrusted",
-        expires_in_seconds: SESSION_LIFETIME_SECONDS
-      })
+
+      await expect(fixture.establish()).rejects.toThrow(failure.message);
+      expect(fixture.attestation.authenticateDocument).toHaveBeenCalledTimes(1);
+      expect(fixture.attestation.requireTrustedPcr0).toHaveBeenCalledTimes(gate === "PCR0" ? 1 : 0);
+      expect(fixture.dependencies.finishKeyExchange).not.toHaveBeenCalled();
+      expect(fixture.observe).not.toHaveBeenCalled();
+      expect(fixture.challenge).toEqual(new Uint8Array(32));
+      expect(fixture.exchange.clientShare).toEqual(
+        new Uint8Array(x25519MlKem768.CLIENT_SHARE_BYTES)
+      );
+      expect(fixture.exchange.state.mlKemSecretKey.every((byte) => byte === 0)).toBe(true);
+      expect(fixture.exchange.state.x25519SecretKey.every((byte) => byte === 0)).toBe(true);
+    }
+  );
+
+  test.each(["http://localhost:3000", "https://localhost:3000"])(
+    "uses mock attestation only on exact HTTP loopback (%s)",
+    async (apiUrl) => {
+      const fixture = sessionFixture();
+      const client = await fixture.establish(apiUrl);
+      const local = apiUrl.startsWith("http:");
+      expect(fixture.attestation.parseLocalDocument).toHaveBeenCalledTimes(local ? 1 : 0);
+      expect(fixture.attestation.authenticateDocument).toHaveBeenCalledTimes(local ? 0 : 1);
+      expect(fixture.attestation.requireTrustedPcr0).toHaveBeenCalledTimes(local ? 0 : 1);
+      expect(fixture.observe).toHaveBeenCalledTimes(local ? 0 : 1);
+      client.dispose();
+    }
+  );
+
+  test("rejects unauthenticated hello bytes before parsing their invalid JSON", async () => {
+    const fixture = sessionFixture({}, ({ response }) => {
+      response.server_hello = encodeCanonicalBase64(utf8("{"));
+    });
+    await expect(fixture.establish()).rejects.toThrow(/transcript binding/i);
+    expect(fixture.attestation.requireTrustedPcr0).toHaveBeenCalledTimes(1);
+    expect(fixture.dependencies.finishKeyExchange).not.toHaveBeenCalled();
+    expect(fixture.observe).not.toHaveBeenCalled();
+  });
+
+  test("rejects non-canonical server hello Base64 after the PCR gate", async () => {
+    const fixture = sessionFixture({}, ({ response }) => {
+      response.server_hello += "=";
+    });
+    await expect(fixture.establish()).rejects.toThrow(/canonical base64/i);
+    expect(fixture.attestation.requireTrustedPcr0).toHaveBeenCalledTimes(1);
+    expect(fixture.dependencies.finishKeyExchange).not.toHaveBeenCalled();
+    expect(fixture.observe).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    ["a wrong nonce", { nonce: new Uint8Array(32) }, /challenge does not match/i],
+    ["wrong user data", { user_data: new Uint8Array(78) }, /transcript binding/i],
+    ["a non-null public key", { public_key: new Uint8Array(32) }, /public key must be null/i]
+  ] as const)("rejects %s before finishing key exchange", async (_name, fields, error) => {
+    const fixture = sessionFixture({}, ({ document }) => {
+      expect(document.user_data).toHaveLength(78);
+      Object.assign(document, fields);
+    });
+    await expect(fixture.establish()).rejects.toThrow(error);
+    expect(fixture.dependencies.finishKeyExchange).not.toHaveBeenCalled();
+    expect(fixture.observe).not.toHaveBeenCalled();
+  });
+
+  test("checks the transcript against the exact request bytes sent", async () => {
+    const fixture = sessionFixture({
+      attestedRequestBody: (body) => concatBytes(body, utf8("\n"))
+    });
+    await expect(fixture.establish()).rejects.toThrow(/transcript binding/i);
+    expect(fixture.dependencies.finishKeyExchange).not.toHaveBeenCalled();
+    expect(fixture.observe).not.toHaveBeenCalled();
+  });
+
+  test("accepts an extensions object and binds the server hello's exact bytes", async () => {
+    const fixture = sessionFixture({
+      encodeServerHello: (serverShare) =>
+        utf8(`{
+        "extensions": { "foo": 1 },
+        "key_share": "${encodeCanonicalBase64(serverShare)}",
+        "key_exchange": "${x25519MlKem768.NAME}"
+      }`)
+    });
+    const client = await fixture.establish();
+    expect(fixture.dependencies.finishKeyExchange).toHaveBeenCalledTimes(1);
+    expect(fixture.observe).toHaveBeenCalledTimes(1);
+    client.dispose();
+  });
+
+  test.each([
+    ["null extensions", ',"extensions":null', /extensions must be an object/],
+    ["array extensions", ',"extensions":[]', /extensions must be an object/],
+    ["string extensions", ',"extensions":"x"', /extensions must be an object/],
+    ["unknown field", ',"other":true', /unexpected shape/],
+    ["duplicate field", ',"key_\\u0073hare":"unused"', /duplicate fields/]
+  ] as const)("rejects authenticated hello JSON with %s", async (_name, extra, error) => {
+    const fixture = sessionFixture({
+      encodeServerHello: (serverShare) =>
+        utf8(
+          `{"key_exchange":"${x25519MlKem768.NAME}","key_share":"${encodeCanonicalBase64(serverShare)}"${extra}}`
+        )
+    });
+    await expect(fixture.establish()).rejects.toThrow(error);
+    expect(fixture.dependencies.finishKeyExchange).not.toHaveBeenCalled();
+    expect(fixture.observe).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    ["non-canonical Base64", { key_share: "bad!" }, /canonical base64/],
+    ["wrong key share length", { key_share: "AAAA" }, /canonical base64/],
+    ["an unoffered key exchange", { key_exchange: "X25519" }, /unsupported key exchange/]
+  ] as const)("rejects authenticated hello with %s", async (_name, fields, error) => {
+    const fixture = sessionFixture({
+      encodeServerHello: (serverShare) =>
+        utf8(
+          JSON.stringify({
+            key_exchange: x25519MlKem768.NAME,
+            key_share: encodeCanonicalBase64(serverShare),
+            ...fields
+          })
+        )
+    });
+    await expect(fixture.establish()).rejects.toThrow(error);
+    expect(fixture.dependencies.finishKeyExchange).not.toHaveBeenCalled();
+    expect(fixture.observe).not.toHaveBeenCalled();
+  });
+
+  test("confirms the derived session ID before observing release evidence", async () => {
+    const fixture = sessionFixture({}, ({ response }) => {
+      response.session_id = "00".repeat(16);
+    });
+    await expect(fixture.establish()).rejects.toThrow(/derived session ID does not match/i);
+    expect(fixture.dependencies.finishKeyExchange).toHaveBeenCalledTimes(1);
+    expect(fixture.observe).not.toHaveBeenCalled();
+  });
+
+  test("detects ML-KEM implicit rejection through session ID confirmation", async () => {
+    // Attest the flipped ciphertext but keep the server's original KEM secret.
+    const fixture = sessionFixture({
+      encodeServerHello: (serverShare) => {
+        serverShare[0] ^= 1;
+        return utf8(
+          JSON.stringify({
+            key_exchange: x25519MlKem768.NAME,
+            key_share: encodeCanonicalBase64(serverShare)
+          })
+        );
+      }
+    });
+    await expect(fixture.establish()).rejects.toThrow(/derived session ID does not match/i);
+    const finish = fixture.dependencies.finishKeyExchange;
+    expect(finish).toHaveBeenCalledTimes(1);
+    expect(finish.mock.results[0].type).toBe("return");
+    expect(finish.mock.results[0].value).toEqual(new Uint8Array(64));
+    expect(finish.mock.calls[0][1]).toEqual(new Uint8Array(x25519MlKem768.SERVER_SHARE_BYTES));
+    expect(fixture.observe).not.toHaveBeenCalled();
+  });
+
+  test("rejects duplicate and extra session response fields", () => {
+    const valid =
+      '{"version":3,"session_id":"' +
+      "ab".repeat(16) +
+      '","expires_in_seconds":3600,"attestation_document":"mock","server_hello":"mock"';
+    expect(() => parseV3SessionResponse(utf8(valid + ',"version":3}'))).toThrow(/duplicate fields/);
+    expect(() => parseV3SessionResponse(utf8(valid + ',"extra":true}'))).toThrow(
+      /unexpected shape/
     );
-    await expect(
-      TransportV2Client.establish(
-        { apiUrl: "https://enclave.example.test", fetch: fetchMock as typeof fetch },
-        dependencies
-      )
-    ).rejects.toThrow("untrusted PCR0");
   });
 
   test("bounds session establishment with an independent timeout", async () => {
-    const keyPair = nacl.box.keyPair();
-    const dependencies: TransportV2ClientDependencies = {
-      randomBytes: () => new Uint8Array(32).fill(0x93),
-      generateKeyPair: () => ({
-        publicKey: new Uint8Array(keyPair.publicKey),
-        secretKey: new Uint8Array(keyPair.secretKey)
-      }),
-      verifyDocument: async () => new Uint8Array(32).fill(1),
-      establishmentTimeoutMs: 5
-    };
+    const fixture = sessionFixture();
+    const dependencies = { ...fixture.dependencies, establishmentTimeoutMs: 5 };
     const fetchMock = mock(
       async (_input: string | URL | Request, init?: RequestInit): Promise<Response> =>
         new Promise((_resolve, reject) => {
@@ -730,33 +765,11 @@ describe("Transport V2 protocol engine", () => {
   });
 
   test("rejects an untrusted lifetime and expires conservatively from handshake start", async () => {
-    const keyPair = nacl.box.keyPair();
-    const verifyDocument = mock(async () => new Uint8Array(32).fill(1));
-    const dependencies: TransportV2ClientDependencies = {
-      randomBytes: () => new Uint8Array(32).fill(0x92),
-      generateKeyPair: () => ({
-        publicKey: new Uint8Array(keyPair.publicKey),
-        secretKey: new Uint8Array(keyPair.secretKey)
-      }),
-      verifyDocument
-    };
-    await expect(
-      TransportV2Client.establish(
-        {
-          apiUrl: "https://enclave.example.test",
-          fetch: mock(async () =>
-            Response.json({
-              version: 2,
-              session_id: "00000000000000000000000000000000",
-              attestation_document: "not-yet-verified",
-              expires_in_seconds: SESSION_LIFETIME_SECONDS + 1
-            })
-          ) as typeof fetch
-        },
-        dependencies
-      )
-    ).rejects.toThrow(/session response is invalid/i);
-    expect(verifyDocument).not.toHaveBeenCalled();
+    const fixture = sessionFixture({}, ({ response }) => {
+      response.expires_in_seconds = SESSION_LIFETIME_SECONDS + 1;
+    });
+    await expect(fixture.establish()).rejects.toThrow(/session response is invalid/i);
+    expect(fixture.attestation.authenticateDocument).not.toHaveBeenCalled();
 
     const keys = await vectorKeys();
     expect(
@@ -784,12 +797,12 @@ describe("Transport V2 protocol engine", () => {
     ).rejects.toBeInstanceOf(TransportV2ProtocolError);
   });
 
-  test("an old server gets one credential-free V2 attempt and no downgrade", async () => {
+  test.each([400, 404])("HTTP %i gets one credential-free V3 attempt", async (status) => {
     const requests: Array<{ url: string; init?: RequestInit }> = [];
     const fetchMock = mock(async (input: string | URL | Request, init?: RequestInit) => {
       requests.push({ url: input.toString(), init });
-      return new Response("not found", {
-        status: 404,
+      return new Response("rejected", {
+        status,
         headers: { "content-type": "text/plain" }
       });
     });
@@ -801,7 +814,7 @@ describe("Transport V2 protocol engine", () => {
       })
     ).rejects.toThrow(/unauthenticated outer response/i);
     expect(requests).toHaveLength(1);
-    expect(requests[0].url).toBe("https://old-server.example.test/v2/session");
+    expect(requests[0].url).toBe("https://old-server.example.test/v3/session");
     expect(requests[0].init?.method).toBe("POST");
     expect(requests[0].init?.credentials).toBe("omit");
     expect(Object.keys(requests[0].init?.headers as Record<string, string>)).toEqual([

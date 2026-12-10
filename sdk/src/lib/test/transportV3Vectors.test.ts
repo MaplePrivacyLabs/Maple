@@ -93,6 +93,8 @@ describe("Transport V3 backend vectors", () => {
   });
 
   test("reproduces the attestation binding and derives keys for V2 records", async () => {
+    const mlKem = ml_kem768.keygen(fromHex(sessionVector.ml_kem_seed));
+    expect(bytesToHex(mlKem.secretKey)).toBe(sessionVector.ml_kem_secret_key);
     const challenge = fromHex(sessionVector.challenge);
     const requestBody = utf8(sessionVector.request_body);
     const serverHello = utf8(sessionVector.server_hello);

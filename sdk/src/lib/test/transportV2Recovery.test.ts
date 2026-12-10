@@ -8,7 +8,7 @@ import {
 } from "../ai";
 import { TransportV2Client, type TransportV2ClientOptions } from "../transportV2/client";
 import {
-  deriveTransportV2SessionKeys,
+  deriveTransportV2SessionKeysForTesting,
   encryptTransportV2Request,
   encryptTransportV2ResponseForTesting,
   type TransportV2SessionKeys
@@ -106,7 +106,7 @@ async function harness(
 ) {
   const keys = await Promise.all(
     [1, 2, 3].map((value) =>
-      deriveTransportV2SessionKeys(new Uint8Array(32).fill(0x40 + value), {
+      deriveTransportV2SessionKeysForTesting(new Uint8Array(32).fill(0x40 + value), {
         challenge: new Uint8Array(32).fill(0x11),
         clientPublicKey: new Uint8Array(32).fill(0x22),
         serverPublicKey: new Uint8Array(32).fill(0x33)
