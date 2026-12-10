@@ -40,7 +40,7 @@ crypto-bigint = { version = "0.7.6", default-features = false }
 rand_core = { version = "0.6.4", features = ["getrandom"] }
 sha2 = "0.10"
 base64 = "0.22"
-aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }  # For certificate and PCR history signature validation
+aws-lc-rs = { version = "1", default-features = false, features = ["alloc", "aws-lc-sys", "prebuilt-nasm"] }  # For certificate and PCR history signature validation
 hex = "0.4"  # For debug output
 subtle = "2.6"
 zeroize = { version = "1.8", features = ["derive"] }

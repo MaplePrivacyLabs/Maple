@@ -21,6 +21,8 @@ pub(super) const MIN_REQUEST_RECORD_BYTES: usize = 16 + RECORD_TAG_BYTES;
 const RECORD_NONCE_BYTES: usize = 12;
 const HANDSHAKE_DOMAIN: &[u8] = b"opensecret/transport-v2/session/v1";
 const ATTESTATION_USER_DATA_DOMAIN: &[u8] = b"opensecret/transport-v2/session/v1/client-public-key";
+const V3_HANDSHAKE_DOMAIN: &[u8] = b"opensecret/transport-v3/session/v1";
+const V3_ATTESTATION_USER_DATA_DOMAIN: &[u8] = b"opensecret/transport-v3/session/v1/transcript";
 const REQUEST_KEY_INFO: &[u8] = b"opensecret/transport-v2/request-key/v1";
 const RESPONSE_KEY_INFO: &[u8] = b"opensecret/transport-v2/response-key/v1";
 const SESSION_ID_INFO: &[u8] = b"opensecret/transport-v2/session-id/v1";
@@ -117,6 +119,44 @@ pub(super) fn attestation_user_data(client_public_key: &[u8; X25519_PUBLIC_KEY_B
     bytes.extend_from_slice(ATTESTATION_USER_DATA_DOMAIN);
     bytes.push(0);
     bytes.extend_from_slice(client_public_key);
+    bytes
+}
+
+/// Hashes the exact V3 handshake messages, each prefixed with its length as a
+/// big-endian u32.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by /v3/session in a later change")
+)]
+pub(super) fn v3_transcript_hash(request_body: &[u8], server_hello: &[u8]) -> Result<[u8; 32]> {
+    // Only a hostile server can push a message past 4 GiB; the request body is ours.
+    let request_body_len =
+        u32::try_from(request_body.len()).map_err(|_| TransportV2Error::InvalidSessionResponse)?;
+    let server_hello_len =
+        u32::try_from(server_hello.len()).map_err(|_| TransportV2Error::InvalidSessionResponse)?;
+
+    let mut hasher = Sha256::new();
+    hasher.update(V3_HANDSHAKE_DOMAIN);
+    hasher.update([0]);
+    hasher.update(request_body_len.to_be_bytes());
+    hasher.update(request_body);
+    hasher.update(server_hello_len.to_be_bytes());
+    hasher.update(server_hello);
+    Ok(hasher.finalize().into())
+}
+
+/// The exact user-data bytes a V3 attestation document must carry. The
+/// document's nonce carries the challenge.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by /v3/session in a later change")
+)]
+pub(super) fn v3_attestation_user_data(transcript_hash: &[u8; 32]) -> Vec<u8> {
+    let mut bytes =
+        Vec::with_capacity(V3_ATTESTATION_USER_DATA_DOMAIN.len() + 1 + transcript_hash.len());
+    bytes.extend_from_slice(V3_ATTESTATION_USER_DATA_DOMAIN);
+    bytes.push(0);
+    bytes.extend_from_slice(transcript_hash);
     bytes
 }
 
@@ -244,23 +284,48 @@ fn derive_session_secrets(
         return Err(TransportV2Error::NonContributoryKey);
     }
 
-    let transcript_digest = transcript.digest();
-    let hkdf = Hkdf::<Sha256>::new(Some(transcript.challenge()), shared_secret);
+    derive_session_keys(transcript.challenge(), shared_secret, &transcript.digest())
+}
+
+/// Derives the Transport V2 session keys from a V3 handshake. The key exchange
+/// validates its own secret, so this rejects only an empty one.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by /v3/session in a later change")
+)]
+pub(super) fn derive_v3_session(
+    challenge: &[u8; HANDSHAKE_CHALLENGE_BYTES],
+    shared_secret: &[u8],
+    transcript_hash: &[u8; 32],
+) -> Result<SessionSecrets> {
+    if shared_secret.is_empty() {
+        return Err(TransportV2Error::KeyDerivation);
+    }
+
+    derive_session_keys(challenge, shared_secret, transcript_hash)
+}
+
+fn derive_session_keys(
+    challenge: &[u8; HANDSHAKE_CHALLENGE_BYTES],
+    shared_secret: &[u8],
+    transcript_digest: &[u8; 32],
+) -> Result<SessionSecrets> {
+    let hkdf = Hkdf::<Sha256>::new(Some(challenge), shared_secret);
     let mut request_key = [0; 32];
     let mut response_key = [0; 32];
     let mut session_id = [0; SESSION_ID_BYTES];
     hkdf.expand(
-        &key_info(REQUEST_KEY_INFO, &transcript_digest),
+        &key_info(REQUEST_KEY_INFO, transcript_digest),
         &mut request_key,
     )
     .map_err(|_| TransportV2Error::KeyDerivation)?;
     hkdf.expand(
-        &key_info(RESPONSE_KEY_INFO, &transcript_digest),
+        &key_info(RESPONSE_KEY_INFO, transcript_digest),
         &mut response_key,
     )
     .map_err(|_| TransportV2Error::KeyDerivation)?;
     hkdf.expand(
-        &key_info(SESSION_ID_INFO, &transcript_digest),
+        &key_info(SESSION_ID_INFO, transcript_digest),
         &mut session_id,
     )
     .map_err(|_| TransportV2Error::KeyDerivation)?;
@@ -364,6 +429,17 @@ pub(super) fn session_from_shared_for_test(
     transcript: HandshakeTranscript,
 ) -> SessionSecrets {
     derive_session_secrets(&shared_secret, &transcript).expect("valid test session")
+}
+
+#[cfg(test)]
+impl SessionSecrets {
+    pub(super) fn request_key_bytes(&self) -> &[u8; 32] {
+        &self.request_key.0
+    }
+
+    pub(super) fn response_key_bytes(&self) -> &[u8; 32] {
+        &self.response_key.0
+    }
 }
 
 #[cfg(test)]
@@ -491,5 +567,165 @@ mod tests {
             session_id
         );
         assert!(SessionId::from_str("ABABABABABABABABABABABABABABABAB").is_err());
+    }
+
+    mod v3 {
+        use super::*;
+
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use hex::FromHex;
+        use serde::Deserialize;
+
+        use crate::transport_v2::key_exchange::{
+            KeyExchange, X25519MlKem768, X25519MlKem768ClientState,
+        };
+
+        const FIXTURE_JSON: &str =
+            include_str!("../../tests/fixtures/transport-v3/v3_session.json");
+        /// Pins the copy against `services/opensecret/src/transport_v2/testdata/`.
+        const FIXTURE_SHA256: &str =
+            "5edc6c57f0a53be66336f50571118f64cc11f0af063f6478eff3be6b4dd75362";
+        const V3_USER_DATA_BYTES: usize = 78;
+
+        #[derive(Deserialize)]
+        struct SessionFixture {
+            challenge: String,
+            client_x25519_secret: String,
+            ml_kem_secret_key: String,
+            request_body: String,
+            server_hello: String,
+            transcript_hash: String,
+            user_data: String,
+            shared_secret: String,
+            session_id: String,
+            request_key: String,
+            response_key: String,
+        }
+
+        #[derive(Deserialize)]
+        struct ServerHello {
+            key_share: String,
+        }
+
+        impl SessionFixture {
+            fn load() -> Self {
+                serde_json::from_str(FIXTURE_JSON).expect("fixture parses")
+            }
+
+            fn challenge(&self) -> [u8; HANDSHAKE_CHALLENGE_BYTES] {
+                <[u8; HANDSHAKE_CHALLENGE_BYTES]>::from_hex(&self.challenge)
+                    .expect("fixture challenge")
+            }
+
+            fn transcript_hash(&self) -> [u8; 32] {
+                <[u8; 32]>::from_hex(&self.transcript_hash).expect("fixture transcript hash")
+            }
+
+            fn client_state(&self) -> X25519MlKem768ClientState {
+                let ml_kem_secret_key = hex::decode(&self.ml_kem_secret_key).expect("fixture hex");
+                let x25519_secret =
+                    <[u8; X25519_PUBLIC_KEY_BYTES]>::from_hex(&self.client_x25519_secret)
+                        .expect("fixture X25519 secret");
+                X25519MlKem768ClientState::from_raw_keys(&ml_kem_secret_key, x25519_secret)
+            }
+
+            fn server_share(&self) -> Vec<u8> {
+                let server_hello: ServerHello =
+                    serde_json::from_str(&self.server_hello).expect("fixture server_hello parses");
+                STANDARD
+                    .decode(server_hello.key_share)
+                    .expect("fixture key_share decodes")
+            }
+
+            fn session(&self) -> SessionSecrets {
+                let shared_secret = hex::decode(&self.shared_secret).expect("fixture hex");
+                derive_v3_session(&self.challenge(), &shared_secret, &self.transcript_hash())
+                    .expect("fixture session derives")
+            }
+        }
+
+        #[test]
+        fn fixture_matches_the_backend_copy() {
+            let digest = Sha256::digest(FIXTURE_JSON.as_bytes());
+            assert_eq!(hex::encode(digest), FIXTURE_SHA256);
+        }
+
+        #[test]
+        fn transcript_hash_matches_the_fixture() {
+            let fixture = SessionFixture::load();
+            let transcript_hash = v3_transcript_hash(
+                fixture.request_body.as_bytes(),
+                fixture.server_hello.as_bytes(),
+            )
+            .unwrap();
+            assert_eq!(hex::encode(transcript_hash), fixture.transcript_hash);
+        }
+
+        #[test]
+        fn attestation_user_data_matches_the_fixture() {
+            let fixture = SessionFixture::load();
+            let user_data = v3_attestation_user_data(&fixture.transcript_hash());
+            assert_eq!(user_data.len(), V3_USER_DATA_BYTES);
+            assert!(user_data.starts_with(b"opensecret/transport-v3/session/v1/transcript\0"));
+            assert_eq!(hex::encode(user_data), fixture.user_data);
+        }
+
+        #[test]
+        fn client_finish_recovers_the_fixture_secret() {
+            let fixture = SessionFixture::load();
+            let secret =
+                X25519MlKem768::client_finish(fixture.client_state(), &fixture.server_share())
+                    .expect("client finish");
+            assert_eq!(hex::encode(secret.as_bytes()), fixture.shared_secret);
+        }
+
+        #[test]
+        fn session_keys_match_the_fixture() {
+            let fixture = SessionFixture::load();
+            let session = fixture.session();
+            assert_eq!(session.session_id().to_string(), fixture.session_id);
+            assert_eq!(
+                hex::encode(session.request_key_bytes()),
+                fixture.request_key
+            );
+            assert_eq!(
+                hex::encode(session.response_key_bytes()),
+                fixture.response_key
+            );
+        }
+
+        #[test]
+        fn fixture_session_encrypts_and_opens_v2_records() {
+            let session = SessionFixture::load().session();
+            let request_id = RequestId::from_bytes([9; 16]);
+
+            let request = session.encrypt_request(request_id, b"request").unwrap();
+            assert_eq!(
+                open_request_for_test(&session, &request),
+                (request_id, b"request".to_vec())
+            );
+
+            let response = seal_response_for_test(&session, request_id, 0, b"response");
+            let mut opener = session.response_opener(request_id).unwrap();
+            assert_eq!(opener.open_next(&response).unwrap(), b"response");
+        }
+
+        #[test]
+        fn transcript_binds_the_message_boundary() {
+            assert_ne!(
+                v3_transcript_hash(b"abc", b"def").unwrap(),
+                v3_transcript_hash(b"ab", b"cdef").unwrap()
+            );
+        }
+
+        #[test]
+        fn session_rejects_an_empty_secret() {
+            let challenge = [0x11; HANDSHAKE_CHALLENGE_BYTES];
+            let transcript_hash = [0x22; 32];
+            assert!(matches!(
+                derive_v3_session(&challenge, &[], &transcript_hash),
+                Err(TransportV2Error::KeyDerivation)
+            ));
+        }
     }
 }
