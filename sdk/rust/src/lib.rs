@@ -26,7 +26,7 @@ pub use pcr::{Pcr0Environment, Pcr0TrustPolicy};
 pub use push::*;
 pub use release_verification::{
     ReleaseBundleSource, ReleaseVerificationIdentity, ReleaseVerificationOutcome,
-    ReleaseVerificationResult,
+    ReleaseVerificationResult, ReleaseVerifier,
 };
 pub use system_one::*;
 pub use types::*;

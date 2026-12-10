@@ -217,6 +217,7 @@ async fn verify_candidate_bytes(
 ) -> ReleaseVerificationResult {
     let cancelled = Arc::new(AtomicBool::new(false));
     verifier
+        .state
         .verify_candidate(
             bytes.to_vec(),
             ReleaseBundleSource::Embedded,
@@ -247,6 +248,23 @@ fn development_verifier(
 fn embedded_verifier() -> ReleaseVerifier {
     let (root_refresher, _) = StubRootRefresher::good_root();
     development_verifier(embedded_trusted_root().unwrap(), root_refresher)
+}
+
+/// Verify the Development bundle on its own task, bypassing observation
+/// coalescing so that concurrent verifications of one bundle really overlap.
+fn spawn_development_verification(
+    verifier: &ReleaseVerifier,
+) -> tokio::task::JoinHandle<ReleaseVerificationResult> {
+    let verifier = verifier.clone();
+    tokio::spawn(async move {
+        verify_candidate_bytes(
+            &verifier,
+            DEVELOPMENT_BUNDLE,
+            &development_key(),
+            measurements(),
+        )
+        .await
+    })
 }
 
 async fn wait_for_counter(counter: &AtomicUsize, expected: usize, event: &str) {
@@ -1479,7 +1497,7 @@ async fn invalid_fetched_root_is_not_installed_and_does_not_advance_generation()
     let installed_before = serde_json::to_value(&starting_root).unwrap();
     let (root_refresher, refresh_control) = StubRootRefresher::changing_result(Ok(invalid_root));
     let verifier = development_verifier(starting_root, root_refresher);
-    let generation_before = verifier.root_generation.load(Ordering::Acquire);
+    let generation_before = verifier.state.root_generation.load(Ordering::Acquire);
 
     let first = verify_candidate_bytes(
         &verifier,
@@ -1493,10 +1511,11 @@ async fn invalid_fetched_root_is_not_installed_and_does_not_advance_generation()
     assert_eq!(first.refresh_error, Some("trust-refresh-failed"));
     assert_eq!(refresh_control.calls(), 1);
     assert_eq!(
-        verifier.root_generation.load(Ordering::Acquire),
+        verifier.state.root_generation.load(Ordering::Acquire),
         generation_before
     );
-    let installed_after = serde_json::to_value(&*verifier.trusted_root.read().unwrap()).unwrap();
+    let installed_after =
+        serde_json::to_value(&*verifier.state.trusted_root.read().unwrap()).unwrap();
     assert_eq!(installed_after, installed_before);
 
     let second = verify_candidate_bytes(
@@ -1698,18 +1717,12 @@ async fn concurrent_waiters_respect_cooldown_after_a_failed_refresh() {
     let worker_starts = Arc::new(AtomicUsize::new(0));
     let refresh_waiters = Arc::new(AtomicUsize::new(0));
     let clock = TestClock::new();
-    let verifier = Arc::new(concurrent_development_verifier(
-        root_refresher,
-        &worker_starts,
-        &refresh_waiters,
-        &clock,
-    ));
+    let verifier =
+        concurrent_development_verifier(root_refresher, &worker_starts, &refresh_waiters, &clock);
 
-    let first_verifier = Arc::clone(&verifier);
-    let first = tokio::spawn(async move { first_verifier.observe(&document()).await });
+    let first = spawn_development_verification(&verifier);
     refresh_control.wait_until_started().await;
-    let second_verifier = Arc::clone(&verifier);
-    let second = tokio::spawn(async move { second_verifier.observe(&document()).await });
+    let second = spawn_development_verification(&verifier);
     wait_for_counter(&worker_starts, 2, "the second verification worker").await;
     wait_for_counter(&refresh_waiters, 2, "the second refresh-lock waiter").await;
     refresh_control.finish_refresh();
@@ -1722,7 +1735,6 @@ async fn concurrent_waiters_respect_cooldown_after_a_failed_refresh() {
     assert_eq!(second.category, "timestamp-untrusted-authority");
     assert_eq!(second.refresh_error, None);
     assert_eq!(refresh_control.calls(), 1);
-    assert_eq!(verifier.cache_len(), 0);
 }
 
 #[tokio::test]
@@ -1749,18 +1761,12 @@ async fn concurrent_verifiers_share_one_successful_refresh_and_both_retry() {
     let worker_starts = Arc::new(AtomicUsize::new(0));
     let refresh_waiters = Arc::new(AtomicUsize::new(0));
     let clock = TestClock::new();
-    let verifier = Arc::new(concurrent_development_verifier(
-        root_refresher,
-        &worker_starts,
-        &refresh_waiters,
-        &clock,
-    ));
+    let verifier =
+        concurrent_development_verifier(root_refresher, &worker_starts, &refresh_waiters, &clock);
 
-    let first_verifier = Arc::clone(&verifier);
-    let first = tokio::spawn(async move { first_verifier.observe(&document()).await });
+    let first = spawn_development_verification(&verifier);
     refresh_control.wait_until_started().await;
-    let second_verifier = Arc::clone(&verifier);
-    let second = tokio::spawn(async move { second_verifier.observe(&document()).await });
+    let second = spawn_development_verification(&verifier);
     wait_for_counter(&worker_starts, 2, "the second verification worker").await;
     wait_for_counter(&refresh_waiters, 2, "the second refresh-lock waiter").await;
     refresh_control.finish_refresh();
@@ -1772,7 +1778,6 @@ async fn concurrent_verifiers_share_one_successful_refresh_and_both_retry() {
     assert_eq!(second.outcome, ReleaseVerificationOutcome::Verified);
     assert_eq!(second.refresh_error, None);
     assert_eq!(refresh_control.calls(), 1);
-    assert_eq!(verifier.cache_len(), 1);
 }
 
 #[tokio::test]
@@ -1780,17 +1785,13 @@ async fn dropped_refresh_waiter_does_not_consume_an_attempt() {
     let (root_refresher, refresh_control) = StubRootRefresher::pausable(Err(()));
     let refresh_waiters = Arc::new(AtomicUsize::new(0));
     let clock = TestClock::new();
-    let verifier = Arc::new(
-        development_verifier(staging_tsa_root(), root_refresher)
-            .with_refresh_wait_counter(Arc::clone(&refresh_waiters))
-            .with_root_refresh_clock(clock.source()),
-    );
+    let verifier = development_verifier(staging_tsa_root(), root_refresher)
+        .with_refresh_wait_counter(Arc::clone(&refresh_waiters))
+        .with_root_refresh_clock(clock.source());
 
-    let first_verifier = Arc::clone(&verifier);
-    let first = tokio::spawn(async move { first_verifier.observe(&document()).await });
+    let first = spawn_development_verification(&verifier);
     refresh_control.wait_until_started().await;
-    let second_verifier = Arc::clone(&verifier);
-    let second = tokio::spawn(async move { second_verifier.observe(&document()).await });
+    let second = spawn_development_verification(&verifier);
     wait_for_counter(&refresh_waiters, 2, "the second refresh-lock waiter").await;
 
     // The first task still owns the refresh lock, so the second task has not
@@ -1823,12 +1824,10 @@ async fn dropped_refresh_waiter_does_not_consume_an_attempt() {
 async fn dropped_observation_throttles_its_in_flight_refresh() {
     let (root_refresher, refresh_control) = StubRootRefresher::pausable(Err(()));
     let clock = TestClock::new();
-    let verifier = Arc::new(
-        development_verifier(staging_tsa_root(), root_refresher)
-            .with_root_refresh_clock(clock.source()),
-    );
+    let verifier = development_verifier(staging_tsa_root(), root_refresher)
+        .with_root_refresh_clock(clock.source());
 
-    let first_verifier = Arc::clone(&verifier);
+    let first_verifier = verifier.clone();
     let observation = tokio::spawn(async move { first_verifier.observe(&document()).await });
     refresh_control.wait_until_started().await;
     observation.abort();
@@ -1884,6 +1883,160 @@ fn cancelled_observation_never_starts_queued_verification() {
         assert_eq!(completed.outcome, ReleaseVerificationOutcome::Verified);
         assert_eq!(worker_starts.load(Ordering::SeqCst), 1);
     });
+}
+
+#[test]
+fn dropping_every_waiter_cancels_the_shared_observation() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            ready_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        ready_rx
+            .recv_timeout(TEST_WAIT_TIMEOUT)
+            .expect("the sole blocking worker is occupied");
+
+        let worker_starts = Arc::new(AtomicUsize::new(0));
+        let verifier = embedded_verifier().with_worker_start_counter(Arc::clone(&worker_starts));
+        let other_client_verifier = verifier.clone();
+        let document = document();
+        let mut first = Box::pin(verifier.observe(&document));
+        let mut second = Box::pin(other_client_verifier.observe(&document));
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        assert_eq!(verifier.flight_waiters(&document), 2);
+
+        drop(first);
+        assert_eq!(verifier.flight_waiters(&document), 1);
+        drop(second);
+        assert!(!verifier.has_flight_entries());
+
+        release_tx.send(()).unwrap();
+        blocker.await.unwrap();
+        // The single blocking worker runs queued work in order, so once this
+        // runs, the cancelled verification has had its chance to start.
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        assert_eq!(worker_starts.load(Ordering::SeqCst), 0);
+
+        let completed = verifier.observe(&document).await;
+        assert_eq!(completed.outcome, ReleaseVerificationOutcome::Verified);
+        assert_eq!(worker_starts.load(Ordering::SeqCst), 1);
+    });
+}
+
+#[tokio::test]
+async fn failed_observation_is_not_shared_with_a_later_flight() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let (root_refresher, _) = StubRootRefresher::good_root();
+    let verifier = remote_verifier(
+        Pcr0Environment::Development,
+        Url::parse(&server.uri()).unwrap(),
+        root_refresher,
+    );
+    let other_client_verifier = verifier.clone();
+
+    let first = verifier.observe(&document()).await;
+    assert_eq!(first.category, "bundle-not-found");
+    assert!(!verifier.has_flight_entries());
+    let second = other_client_verifier.observe(&document()).await;
+    assert_eq!(second.category, "bundle-not-found");
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn clones_share_a_refreshed_trusted_root() {
+    let (root_refresher, refresh_calls) = StubRootRefresher::good_root();
+    let verifier = development_verifier(staging_tsa_root(), root_refresher);
+    let other_client_verifier = verifier.clone();
+
+    let refreshed = verifier.observe(&document()).await;
+    assert_eq!(refreshed.outcome, ReleaseVerificationOutcome::Verified);
+    assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+
+    // Verify the bundle directly, past the cache, to show the other clone
+    // already trusts the refreshed root.
+    let reverified = verify_candidate_bytes(
+        &other_client_verifier,
+        DEVELOPMENT_BUNDLE,
+        &development_key(),
+        measurements(),
+    )
+    .await;
+    assert_eq!(reverified.outcome, ReleaseVerificationOutcome::Verified);
+    assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn clones_share_the_refresh_cooldown() {
+    let (root_refresher, refresh_calls) = StubRootRefresher::with_result(Err(()));
+    let clock = TestClock::new();
+    let verifier = development_verifier(staging_tsa_root(), root_refresher)
+        .with_root_refresh_clock(clock.source());
+    let other_client_verifier = verifier.clone();
+
+    let failed = verifier.observe(&document()).await;
+    assert_eq!(failed.refresh_error, Some("trust-refresh-failed"));
+    assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+
+    let throttled = other_client_verifier.observe(&document()).await;
+    assert_eq!(throttled.outcome, ReleaseVerificationOutcome::Rejected);
+    assert_eq!(throttled.refresh_error, None);
+    assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+}
+
+/// The Development measurements with PCR2 replaced, so each `index` names a
+/// distinct release.
+fn distinct_measurements(index: u8) -> MeasurementTuple {
+    let mut measurements = measurements();
+    measurements.pcr2 = [index; 48];
+    measurements
+}
+
+#[tokio::test]
+async fn verified_cache_keeps_the_newest_32_passes() {
+    let verifier = embedded_verifier();
+    let pass = verifier.observe(&document()).await;
+    assert_eq!(pass.outcome, ReleaseVerificationOutcome::Verified);
+    let cache_before_filling = verifier.cache_len();
+    assert_eq!(cache_before_filling, 1);
+
+    for index in 0..32 {
+        verifier
+            .state
+            .cache_verified(distinct_measurements(index), pass.clone());
+    }
+    assert_eq!(verifier.cache_len(), 32);
+    // The original Development tuple was the oldest entry and is gone.
+    assert!(verifier.state.cached_result(&measurements()).is_none());
+    assert!(verifier
+        .state
+        .cached_result(&distinct_measurements(0))
+        .is_some());
+    assert!(verifier
+        .state
+        .cached_result(&distinct_measurements(31))
+        .is_some());
+}
+
+#[test]
+fn verifier_debug_names_only_its_environment() {
+    let verifier = ReleaseVerifier::new(Pcr0Environment::Development).unwrap();
+    assert_eq!(
+        format!("{verifier:?}"),
+        "ReleaseVerifier { environment: Development, .. }"
+    );
 }
 
 #[test]
