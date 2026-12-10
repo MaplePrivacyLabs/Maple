@@ -4073,6 +4073,39 @@ mod state_tests {
     }
 
     #[gpui::test]
+    fn test_early_response_cannot_replace_a_stored_final_summary(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            probe_summaries(this);
+            this.active_runs
+                .insert("s1".to_string(), "run-1".to_string());
+            this.apply_incoming_item("s1", durable_thinking("th-1", &"p".repeat(300)), cx);
+            let token = probe(this).requests[0].0;
+
+            // Another surface persists its final answer while our early one
+            // is still in flight. The late early response must be ignored.
+            this.merge_stored_summaries(std::iter::once((
+                DURABLE_THINKING_ID.to_string(),
+                SharedString::from("Stored final"),
+            )));
+            this.active_runs.clear();
+            answer(this, token, "Stale early", cx);
+
+            assert_eq!(
+                this.tool_summaries
+                    .get(DURABLE_THINKING_ID)
+                    .map(|text| text.as_ref()),
+                Some("Stored final")
+            );
+            assert!(!this.provisional_summaries.contains(DURABLE_THINKING_ID));
+            assert!(!this.summary_requests.contains(DURABLE_THINKING_ID));
+            assert_eq!(probe(this).requests.len(), 1);
+            assert!(probe(this).saves.is_empty());
+        });
+    }
+
+    #[gpui::test]
     fn test_queued_early_thinking_becomes_final_when_it_starts(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let screen = screen(cx);

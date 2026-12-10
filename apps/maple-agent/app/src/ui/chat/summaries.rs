@@ -286,6 +286,17 @@ impl ChatScreen {
         let thinking = self.thinking_inflight.remove(&token);
         let provisional_reply = thinking.as_ref().is_some_and(|request| request.provisional);
         let index = self.timeline_index.get(&item_id).map(|(index, _)| *index);
+        // Another surface may have persisted the final label while this
+        // early request was in flight. That authoritative snapshot wins;
+        // never replace it with our stale provisional answer or ask again.
+        if provisional_reply
+            && self.tool_summaries.contains_key(&item_id)
+            && !self.provisional_summaries.contains(&item_id)
+        {
+            self.summary_requests.remove(&item_id);
+            self.drain_summary_queue(cx);
+            return;
+        }
         match result {
             Ok(ToolStartSummary::Label(Some(summary))) => {
                 // If no more text arrived while the early request ran and
