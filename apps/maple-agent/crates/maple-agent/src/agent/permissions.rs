@@ -512,6 +512,7 @@ const NOBODY_TO_ASK: &str = "This tool call needs the user's approval and no con
 const STOPPED: &str = "The run was stopped before this tool call was approved.";
 
 /// Where the approval belongs in the transcript.
+#[derive(Clone, Copy)]
 enum PermissionSource<'a> {
     Call(&'a str),
     Subagent(&'a SubagentApprovalTarget),
@@ -765,6 +766,16 @@ impl PermissionGate {
             return Err(Refusal::Stopped);
         }
         let question = card_question(tool, input, source, reason)?;
+        let _waiting = match (
+            source,
+            question
+                .permission
+                .as_ref()
+                .map(|prompt| prompt.action.as_str()),
+        ) {
+            (PermissionSource::Subagent(native), Some(action)) => native.wait_for_approval(action),
+            _ => None,
+        };
         let answer = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(Refusal::Stopped),

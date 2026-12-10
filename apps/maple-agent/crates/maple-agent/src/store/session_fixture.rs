@@ -128,6 +128,7 @@ pub(in crate::store) fn seed_batch(
                 tx,
                 adapter.task,
                 value.seq,
+                adapter.parent.is_none(),
                 AppendInput {
                     entry: &value.entry,
                     images: &value.images,

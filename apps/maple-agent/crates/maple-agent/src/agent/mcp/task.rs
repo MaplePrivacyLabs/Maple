@@ -1048,7 +1048,12 @@ impl AgentRuntimeHandle {
         // Held until the change is saved and applied, so a run starting
         // meanwhile reads the new choice rather than applying the old one.
         let choice = runtime.hold_mcp_choice(&session_id).await;
-        if runtime.runs.is_running(&session_id) {
+        if runtime.runs.is_running(&session_id)
+            || runtime
+                .external_agents
+                .while_session_idle(&session_id, || Ok(()))
+                .is_err()
+        {
             return Err("Stop the running agent before changing MCP servers".to_string());
         }
         let store = self.store()?;

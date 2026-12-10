@@ -6290,7 +6290,8 @@ impl ChatScreen {
                 |_this, _result, _cx| {},
             );
         }
-        if let Some(run_id) = self.active_runs.get(&question.session_id).cloned() {
+        let is_subagent = is_subagent_permission(&question);
+        if !is_subagent && let Some(run_id) = self.active_runs.get(&question.session_id).cloned() {
             self.call_semantic(
                 async move {
                     backend
@@ -7517,13 +7518,18 @@ impl ChatScreen {
         }
     }
 
-    /// Drop every queued question of a session whose run ended.
+    /// Drop every queued question of a session whose run ended, keeping
+    /// approval cards raised by background subagents that outlive the turn.
     fn clear_session_questions(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        let showing_removed = self.current_question().is_some_and(|current| {
+            current.session_id == session_id && !is_subagent_permission(current)
+        });
         let before = self.pending_questions.len();
-        self.pending_questions
-            .retain(|question| question.session_id != session_id);
+        self.pending_questions.retain(|question| {
+            question.session_id != session_id || is_subagent_permission(question)
+        });
         if self.pending_questions.len() != before {
-            if self.is_selected(session_id) {
+            if self.is_selected(session_id) && showing_removed {
                 self.reset_question_card(cx);
             }
             self.sync_sidebar_activity(cx);
@@ -9310,6 +9316,15 @@ fn head_change_event(event: &notify::Event) -> bool {
         .paths
         .iter()
         .any(|path| path.file_name().is_some_and(|name| name == "HEAD"))
+}
+
+/// Whether a pending question is an approval card raised by a subagent.
+fn is_subagent_permission(question: &PendingQuestion) -> bool {
+    question
+        .questions
+        .first()
+        .and_then(|item| item.permission.as_ref())
+        .is_some_and(|permission| permission.subagent.is_some())
 }
 
 /// Section heading in the sidebar.

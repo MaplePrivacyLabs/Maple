@@ -493,3 +493,24 @@ fn child_source_reopens_and_is_collected_in_plain_and_keyed_stores() {
         assert!(store.deleted_tasks(10).unwrap().is_empty());
     }
 }
+
+#[test]
+fn hidden_child_tasks_do_not_write_unused_timeline_rows() {
+    let f = Fixture::new();
+    let count: i64 = f
+        .store
+        .read(|tx| {
+            let child_id: i64 = tx.query_row(
+                "SELECT id FROM tasks WHERE account_id=?1 AND uuid=?2",
+                params![f.account.0, CHILD],
+                |row| row.get(0),
+            )?;
+            Ok(tx.query_row(
+                "SELECT COUNT(*) FROM timeline_rows WHERE task_id=?1",
+                [child_id],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(count, 0);
+}

@@ -471,9 +471,21 @@ async fn child_permission_card_belongs_to_parent_and_denial_prevents_execution()
     let live = runtime.external_agents.live_rows(&task).await;
     assert_eq!(live[0].live.as_ref(), Some(&target.row));
     assert_eq!(live[0].persisted, target.persisted);
+    let waiting = harness.handle.session_subagents(&task).await;
+    assert_eq!(
+        waiting[0].activity.as_deref(),
+        Some("Waiting for you to approve touch denied.txt")
+    );
 
     deny_the_childs_first_card(&harness, &task).await;
     assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    assert!(
+        activity_rows(&harness)
+            .last()
+            .unwrap()
+            .pending_permission
+            .is_none()
+    );
     assert!(!harness.project.path().join("denied.txt").exists());
     assert!(tool_results(&harness.faux.requests()[2])[0].contains("declined this tool call"));
 }
@@ -2336,10 +2348,17 @@ async fn stopping_a_background_maple_subagent_does_not_wake_an_idle_parent() {
         .cancel_external_agent(&task, &agent_id)
         .await
         .unwrap();
-    // Wait for the cancellation report to settle; the idle parent must not start a run.
+    // Wait for the cancellation report to settle; the idle parent must not start a run
+    // or emit a misleading undelivered-result failure notice.
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(harness.faux.requests().len(), 3);
     assert!(harness.handle.session_subagents(&task).await.is_empty());
+    let detail = harness.handle.load_session(task.clone()).await.unwrap();
+    assert!(!detail.timeline.iter().any(|item| {
+        item.label
+            .as_ref()
+            .is_some_and(|label| label.kind == "external-undelivered")
+    }));
 
     // The cancellation notice is delivered on the user's next prompt.
     harness.faux.push_text("Noted.");
