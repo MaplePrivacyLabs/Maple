@@ -1,4 +1,9 @@
-use crate::jwt::{validate_access_token_for_auth, AuthContext, TRANSPORT_V2_USER_ACCESS};
+use crate::auth_sessions::ManagedHostCapability;
+use crate::jwt::{
+    authenticate_managed_host_access_token, peek_signed_token_audience,
+    validate_access_token_for_auth, verify_durable_user_session, AuthContext,
+    TRANSPORT_V2_MANAGED_HOST_ACCESS, TRANSPORT_V2_USER_ACCESS,
+};
 use crate::transport_v2::envelope::{Credential, CredentialKind};
 use crate::web::encryption_middleware::TransportSession;
 use crate::ApiError;
@@ -17,6 +22,7 @@ use uuid::Uuid;
 pub enum AuthMethod {
     Jwt,
     ApiKey,
+    ManagedWorkHost,
 }
 
 #[derive(Clone, Copy)]
@@ -73,6 +79,27 @@ pub async fn validate_openai_auth(
         PresentedCredential::Bearer(token) => token,
     };
 
+    if peek_signed_token_audience(token, &data)
+        .is_ok_and(|aud| aud == TRANSPORT_V2_MANAGED_HOST_ACCESS)
+    {
+        let required_capability =
+            if req.uri().path() == "/v1/models" || req.uri().path() == "/v1/models/catalog" {
+                ManagedHostCapability::ModelsAndCatalog
+            } else {
+                ManagedHostCapability::Inference
+            };
+        return match authenticate_managed_host_access_token(&data, token, required_capability).await
+        {
+            Ok((user, managed_host)) => {
+                req.extensions_mut().insert(managed_host);
+                req.extensions_mut().insert(user);
+                req.extensions_mut().insert(AuthMethod::ManagedWorkHost);
+                next.run(req).await
+            }
+            Err(err) => err.into_response(),
+        };
+    }
+
     let (claims, access_token_expired) =
         match validate_access_token_for_auth(token, &data, TRANSPORT_V2_USER_ACCESS) {
             Ok(validation) => validation,
@@ -113,13 +140,38 @@ pub async fn validate_openai_auth(
         return ApiError::InvalidJwt.into_response();
     }
 
+    let durable_session = match verify_durable_user_session(&data, &user, &claims) {
+        Ok(durable_session) => durable_session,
+        Err(err) => return err.into_response(),
+    };
+
     if access_token_expired {
         return ApiError::AccessTokenExpired.into_response();
     }
 
+    if let Some(durable_session) = durable_session {
+        req.extensions_mut().insert(durable_session);
+    }
     req.extensions_mut().insert(auth_context);
     req.extensions_mut().insert(user);
     req.extensions_mut().insert(AuthMethod::Jwt);
+    next.run(req).await
+}
+
+/// Strictly rejects `managed_work_host` tokens on routes that accept only
+/// ordinary user JWTs or user API keys (for example `POST /v1/systemone`).
+pub async fn reject_managed_work_host(req: Request<Body>, next: Next) -> Response {
+    if req
+        .extensions()
+        .get::<AuthMethod>()
+        .is_some_and(|method| *method == AuthMethod::ManagedWorkHost)
+        || req
+            .extensions()
+            .get::<crate::auth_sessions::ManagedHostContext>()
+            .is_some()
+    {
+        return ApiError::InvalidJwt.into_response();
+    }
     next.run(req).await
 }
 

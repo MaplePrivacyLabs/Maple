@@ -1,5 +1,11 @@
+use crate::auth_sessions::{
+    new_user_session_record, parse_host_public_key, validate_device_name, DurableUserSession,
+    ManagedHostCapability, ManagedHostContext, ManagedHostPolicy, SessionBinding, SessionCategory,
+    MANAGED_HOST_ACCESS_MAX_SECS,
+};
 use crate::aws_credentials::AwsCredentialManager;
 use crate::encrypt::generate_random_bytes_from_enclave;
+use crate::models::auth_sessions::NewAuthSessionRow;
 use crate::Error;
 use std::sync::Arc;
 
@@ -49,6 +55,12 @@ pub const TRANSPORT_V2_PLATFORM_REFRESH: &str =
     "urn:opensecret:internal:transport-v2:platform:refresh-token";
 pub const TRANSPORT_V2_NATIVE_HANDOFF: &str =
     "urn:opensecret:internal:transport-v2:user:native-handoff";
+pub const TRANSPORT_V2_MANAGED_HOST_ACCESS: &str =
+    "urn:opensecret:internal:transport-v2:managed-host:access-token";
+pub const TRANSPORT_V2_MANAGED_HOST_REFRESH: &str =
+    "urn:opensecret:internal:transport-v2:managed-host:refresh-token";
+pub const TRANSPORT_V2_MANAGED_HOST_HANDOFF: &str =
+    "urn:opensecret:internal:transport-v2:managed-host:handoff-grant";
 const TRANSPORT_V2_ISSUER: &str = "urn:opensecret:transport-v2";
 const TRANSPORT_V2_VERSION: u8 = 2;
 const TRANSPORT_V2_NATIVE_HANDOFF_TTL: Duration = Duration::minutes(5);
@@ -103,6 +115,49 @@ pub(crate) struct IssuedNativeHandoffGrant {
     pub(crate) expires_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ManagedHostHandoffClaims {
+    sub: String,
+    iss: String,
+    aud: String,
+    version: u8,
+    kind: String,
+    #[serde(rename = "jti")]
+    grant_id: String,
+    #[serde(rename = "usid")]
+    issuing_user_sid: String,
+    #[serde(rename = "pid")]
+    project_id: i32,
+    #[serde(rename = "dep")]
+    deployment: String,
+    #[serde(rename = "tsid")]
+    target_session_id: String,
+    #[serde(rename = "trid")]
+    target_request_id: String,
+    #[serde(rename = "hpk")]
+    host_public_key: String,
+    #[serde(rename = "cat")]
+    category: String,
+    #[serde(rename = "name", skip_serializing_if = "Option::is_none")]
+    device_name: Option<String>,
+}
+
+pub(crate) struct IssuedManagedHostHandoffGrant {
+    pub(crate) grant: String,
+    pub(crate) session_id: Uuid,
+    pub(crate) expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ValidatedManagedHostHandoff {
+    pub(crate) grant_id: Uuid,
+    pub(crate) issuing_user_sid: Uuid,
+    pub(crate) user_id: Uuid,
+    pub(crate) project_id: i32,
+    pub(crate) host_public_key: String,
+    pub(crate) device_name: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct JwtKeys {
     signing_key: SecretKey, // For ES256K
@@ -155,6 +210,14 @@ pub struct CustomClaims {
     pub project_id: Option<i32>,
     #[serde(rename = "ab", skip_serializing_if = "Option::is_none")]
     pub auth_binding: Option<String>,
+    #[serde(rename = "sid", skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(rename = "jti", skip_serializing_if = "Option::is_none")]
+    pub token_id: Option<String>,
+    #[serde(rename = "cat", skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(rename = "hpk", skip_serializing_if = "Option::is_none")]
+    pub host_public_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,12 +302,15 @@ impl AuthContext {
 impl TokenType {
     pub fn validate_third_party_audience(aud: &str) -> Result<(), ApiError> {
         // Validate third party audience can't use our internal audience types
-        const RESERVED_AUDIENCES: [&str; 5] = [
+        const RESERVED_AUDIENCES: [&str; 8] = [
             TRANSPORT_V2_USER_ACCESS,
             TRANSPORT_V2_USER_REFRESH,
             TRANSPORT_V2_PLATFORM_ACCESS,
             TRANSPORT_V2_PLATFORM_REFRESH,
             TRANSPORT_V2_NATIVE_HANDOFF,
+            TRANSPORT_V2_MANAGED_HOST_ACCESS,
+            TRANSPORT_V2_MANAGED_HOST_REFRESH,
+            TRANSPORT_V2_MANAGED_HOST_HANDOFF,
         ];
 
         // 1. Check for reserved audiences
@@ -451,6 +517,10 @@ impl NewToken {
             auth_method: None,
             project_id: None,
             auth_binding: None,
+            session_id: None,
+            token_id: None,
+            category: None,
+            host_public_key: None,
         };
 
         // Account for clock drift by setting issued_at 1 minute in the past
@@ -489,11 +559,30 @@ impl NewToken {
         })
     }
 
+    #[cfg(test)]
     pub fn new_with_auth_context(
         user: &User,
         token_type: TokenType,
         app_state: &AppState,
         auth_context: &AuthContext,
+    ) -> Result<Self, ApiError> {
+        Self::new_with_auth_context_and_session(
+            user,
+            token_type,
+            app_state,
+            auth_context,
+            None,
+            None,
+        )
+    }
+
+    pub fn new_with_auth_context_and_session(
+        user: &User,
+        token_type: TokenType,
+        app_state: &AppState,
+        auth_context: &AuthContext,
+        session_id: Option<Uuid>,
+        token_id: Option<Uuid>,
     ) -> Result<Self, ApiError> {
         if user.project_id != auth_context.project_id {
             tracing::error!("User token auth context project does not match user project");
@@ -523,6 +612,10 @@ impl NewToken {
             auth_method: None,
             project_id: None,
             auth_binding: None,
+            session_id: session_id.map(|id| id.to_string()),
+            token_id: token_id.map(|id| id.to_string()),
+            category: None,
+            host_public_key: None,
         };
         auth_context.apply_to_claims(&mut custom_claims);
 
@@ -548,6 +641,60 @@ impl NewToken {
             .token(&header, &claims, &app_state.config.jwt_keys.signing_key)
             .map_err(|e| {
                 tracing::error!("Error creating v2 user token: {:?}", e);
+                ApiError::InternalServerError
+            })?;
+
+        Ok(Self {
+            token: token_string,
+        })
+    }
+
+    pub fn new_for_managed_host(
+        user: &User,
+        audience: &str,
+        session_id: Uuid,
+        token_id: Uuid,
+        host_public_key: &str,
+        expires_at: DateTime<Utc>,
+        app_state: &AppState,
+    ) -> Result<Self, ApiError> {
+        if audience != TRANSPORT_V2_MANAGED_HOST_ACCESS
+            && audience != TRANSPORT_V2_MANAGED_HOST_REFRESH
+        {
+            return Err(ApiError::BadRequest);
+        }
+        parse_host_public_key(host_public_key).map_err(|_| ApiError::BadRequest)?;
+
+        // Managed-host tokens intentionally omit AuthContext (tf/am/ab = None)
+        // so they can never unwrap user master seeds.
+        let custom_claims = CustomClaims {
+            sub: user.get_id().to_string(),
+            aud: Some(audience.to_owned()),
+            azp: None,
+            role: None,
+            token_format: None,
+            auth_method: None,
+            project_id: Some(user.project_id),
+            auth_binding: None,
+            session_id: Some(session_id.to_string()),
+            token_id: Some(token_id.to_string()),
+            category: Some(SessionCategory::ManagedWorkHost.as_str().to_owned()),
+            host_public_key: Some(host_public_key.to_owned()),
+        };
+
+        let now = Utc::now();
+        let iat = now - Duration::minutes(1);
+        let mut claims = Claims::new(custom_claims);
+        claims.issued_at = Some(iat);
+        claims.expiration = Some(expires_at);
+        claims.not_before = Some(iat);
+
+        let header = Header::empty().with_token_type("JWT");
+        let es256k = Es256k::<Sha256>::new(app_state.config.jwt_keys.secp.clone());
+        let token_string = es256k
+            .token(&header, &claims, &app_state.config.jwt_keys.signing_key)
+            .map_err(|e| {
+                tracing::error!("Error creating managed-host token: {:?}", e);
                 ApiError::InternalServerError
             })?;
 
@@ -587,6 +734,10 @@ impl NewToken {
             auth_method: None,
             project_id: None,
             auth_binding: None,
+            session_id: None,
+            token_id: None,
+            category: None,
+            host_public_key: None,
         };
 
         // Account for clock drift by setting issued_at 1 minute in the past
@@ -741,8 +892,270 @@ fn validate_native_handoff_grant_with_keys(
         auth_method: Some(claims.custom.auth_method.clone()),
         project_id: Some(claims.custom.project_id),
         auth_binding: Some(claims.custom.auth_binding.clone()),
+        session_id: None,
+        token_id: None,
+        category: None,
+        host_public_key: None,
     })?;
     Ok((user_id, auth_context))
+}
+
+pub(crate) fn issue_durable_user_tokens(
+    user: &User,
+    auth_context: &AuthContext,
+    app_state: &AppState,
+) -> Result<(Uuid, NewToken, NewToken), ApiError> {
+    if user.project_id != auth_context.project_id {
+        return Err(ApiError::BadRequest);
+    }
+    let session_id = Uuid::new_v4();
+    let access_jti = Uuid::new_v4();
+    let refresh_jti = Uuid::new_v4();
+    let deployment = app_state.app_mode.to_string();
+    let refresh_ttl_secs = app_state
+        .config
+        .refresh_token_maxage
+        .saturating_mul(24 * 60 * 60);
+    let record = new_user_session_record(
+        session_id,
+        user.uuid,
+        user.project_id,
+        deployment.clone(),
+        refresh_jti,
+        refresh_ttl_secs,
+    );
+    let binding = SessionBinding {
+        session_id,
+        user_id: user.uuid,
+        project_id: user.project_id,
+        deployment: &deployment,
+        category: SessionCategory::User,
+    };
+    let ciphertext = binding
+        .seal(&app_state.enclave_key, &record)
+        .map_err(|_| ApiError::InternalServerError)?;
+    let row = NewAuthSessionRow::from_sealed(&record, ciphertext)
+        .map_err(|_| ApiError::InternalServerError)?;
+    app_state
+        .db
+        .insert_user_auth_session(&row, record.approved_at)
+        .map_err(|err| match err {
+            DBError::AuthSessionCapacity => ApiError::TooManyRequests,
+            _ => ApiError::InternalServerError,
+        })?;
+
+    let access_token = NewToken::new_with_auth_context_and_session(
+        user,
+        TokenType::TransportV2Access,
+        app_state,
+        auth_context,
+        Some(session_id),
+        Some(access_jti),
+    )?;
+    let refresh_token = NewToken::new_with_auth_context_and_session(
+        user,
+        TokenType::TransportV2Refresh,
+        app_state,
+        auth_context,
+        Some(session_id),
+        Some(refresh_jti),
+    )?;
+    Ok((session_id, access_token, refresh_token))
+}
+
+pub(crate) fn issue_managed_host_tokens(
+    user: &User,
+    session_id: Uuid,
+    host_public_key: &str,
+    refresh_jti: Uuid,
+    effective_expiry: i64,
+    app_state: &AppState,
+) -> Result<(NewToken, NewToken), ApiError> {
+    let now = Utc::now().timestamp();
+    let access_exp_ts = now
+        .saturating_add(MANAGED_HOST_ACCESS_MAX_SECS)
+        .min(effective_expiry);
+    let access_exp =
+        DateTime::<Utc>::from_timestamp(access_exp_ts, 0).ok_or(ApiError::InternalServerError)?;
+    let refresh_exp = DateTime::<Utc>::from_timestamp(effective_expiry, 0)
+        .ok_or(ApiError::InternalServerError)?;
+
+    let access_token = NewToken::new_for_managed_host(
+        user,
+        TRANSPORT_V2_MANAGED_HOST_ACCESS,
+        session_id,
+        Uuid::new_v4(),
+        host_public_key,
+        access_exp,
+        app_state,
+    )?;
+    let refresh_token = NewToken::new_for_managed_host(
+        user,
+        TRANSPORT_V2_MANAGED_HOST_REFRESH,
+        session_id,
+        refresh_jti,
+        host_public_key,
+        refresh_exp,
+        app_state,
+    )?;
+    Ok((access_token, refresh_token))
+}
+
+pub(crate) fn issue_managed_host_handoff_grant(
+    user: &User,
+    issuing_user_sid: Uuid,
+    target_session_id: SessionId,
+    target_request_id: RequestId,
+    host_public_key: &str,
+    device_name: Option<&str>,
+    app_state: &AppState,
+) -> Result<IssuedManagedHostHandoffGrant, ApiError> {
+    parse_host_public_key(host_public_key)?;
+    let device_name = validate_device_name(device_name)?;
+    issue_managed_host_handoff_grant_with_keys(
+        user.uuid,
+        user.project_id,
+        &app_state.app_mode.to_string(),
+        issuing_user_sid,
+        target_session_id,
+        target_request_id,
+        host_public_key,
+        device_name,
+        &app_state.config.jwt_keys,
+        Utc::now(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn issue_managed_host_handoff_grant_with_keys(
+    user_id: Uuid,
+    project_id: i32,
+    deployment: &str,
+    issuing_user_sid: Uuid,
+    target_session_id: SessionId,
+    target_request_id: RequestId,
+    host_public_key: &str,
+    device_name: Option<String>,
+    jwt_keys: &JwtKeys,
+    issued_at: DateTime<Utc>,
+) -> Result<IssuedManagedHostHandoffGrant, ApiError> {
+    let grant_id = Uuid::new_v4();
+    let expiration = issued_at + TRANSPORT_V2_NATIVE_HANDOFF_TTL;
+    let custom_claims = ManagedHostHandoffClaims {
+        sub: user_id.to_string(),
+        iss: TRANSPORT_V2_ISSUER.to_owned(),
+        aud: TRANSPORT_V2_MANAGED_HOST_HANDOFF.to_owned(),
+        version: TRANSPORT_V2_VERSION,
+        kind: "managed_host_handoff".to_owned(),
+        grant_id: grant_id.to_string(),
+        issuing_user_sid: issuing_user_sid.to_string(),
+        project_id,
+        deployment: deployment.to_owned(),
+        target_session_id: target_session_id.to_string(),
+        target_request_id: target_request_id.to_string(),
+        host_public_key: host_public_key.to_owned(),
+        category: SessionCategory::ManagedWorkHost.as_str().to_owned(),
+        device_name,
+    };
+    let mut claims = Claims::new(custom_claims);
+    claims.issued_at = Some(issued_at);
+    claims.not_before = Some(issued_at);
+    claims.expiration = Some(expiration);
+
+    let grant = Es256k::<Sha256>::new(jwt_keys.secp.clone())
+        .token(
+            &Header::empty().with_token_type("JWT"),
+            &claims,
+            &jwt_keys.signing_key,
+        )
+        .map_err(|error| {
+            tracing::error!(?error, "failed to create managed-host handoff grant");
+            ApiError::InternalServerError
+        })?;
+    if !is_canonical_compact_jwt(&grant) {
+        tracing::error!("issued managed-host handoff grant exceeded its wire contract");
+        return Err(ApiError::InternalServerError);
+    }
+
+    Ok(IssuedManagedHostHandoffGrant {
+        grant,
+        session_id: grant_id,
+        expires_at: expiration,
+    })
+}
+
+pub(crate) fn validate_managed_host_handoff_grant(
+    grant: &str,
+    expected_session_id: SessionId,
+    expected_request_id: RequestId,
+    app_state: &AppState,
+) -> Result<ValidatedManagedHostHandoff, ApiError> {
+    validate_managed_host_handoff_grant_with_keys(
+        grant,
+        &app_state.app_mode.to_string(),
+        expected_session_id,
+        expected_request_id,
+        &app_state.config.jwt_keys,
+        Utc::now(),
+    )
+}
+
+fn validate_managed_host_handoff_grant_with_keys(
+    grant: &str,
+    expected_deployment: &str,
+    expected_session_id: SessionId,
+    expected_request_id: RequestId,
+    jwt_keys: &JwtKeys,
+    now: DateTime<Utc>,
+) -> Result<ValidatedManagedHostHandoff, ApiError> {
+    if !is_canonical_compact_jwt(grant) {
+        return Err(ApiError::InvalidJwt);
+    }
+    let untrusted = UntrustedToken::new(grant).map_err(|_| ApiError::InvalidJwt)?;
+    let public_key = jwt_keys.public_key();
+    let token: Token<ManagedHostHandoffClaims> = Es256k::<Sha256>::new(jwt_keys.secp.clone())
+        .validator(&public_key)
+        .validate(&untrusted)
+        .map_err(|_| ApiError::InvalidJwt)?;
+    let claims = token.claims();
+    if claims.custom.iss != TRANSPORT_V2_ISSUER
+        || claims.custom.aud != TRANSPORT_V2_MANAGED_HOST_HANDOFF
+        || claims.custom.version != TRANSPORT_V2_VERSION
+        || claims.custom.kind != "managed_host_handoff"
+        || claims.custom.deployment != expected_deployment
+        || claims.custom.target_session_id != expected_session_id.to_string()
+        || claims.custom.target_request_id != expected_request_id.to_string()
+        || claims.custom.category != SessionCategory::ManagedWorkHost.as_str()
+    {
+        return Err(ApiError::InvalidJwt);
+    }
+    validate_native_handoff_times(claims, now)?;
+
+    let user_id = Uuid::parse_str(&claims.custom.sub).map_err(|_| ApiError::InvalidJwt)?;
+    let grant_id = Uuid::parse_str(&claims.custom.grant_id).map_err(|_| ApiError::InvalidJwt)?;
+    let issuing_user_sid =
+        Uuid::parse_str(&claims.custom.issuing_user_sid).map_err(|_| ApiError::InvalidJwt)?;
+    if user_id.is_nil()
+        || grant_id.is_nil()
+        || issuing_user_sid.is_nil()
+        || user_id.to_string() != claims.custom.sub
+        || grant_id.to_string() != claims.custom.grant_id
+        || issuing_user_sid.to_string() != claims.custom.issuing_user_sid
+    {
+        return Err(ApiError::InvalidJwt);
+    }
+    parse_host_public_key(&claims.custom.host_public_key).map_err(|_| ApiError::InvalidJwt)?;
+    let device_name = validate_device_name(claims.custom.device_name.as_deref())
+        .map_err(|_| ApiError::InvalidJwt)?;
+
+    Ok(ValidatedManagedHostHandoff {
+        grant_id,
+        issuing_user_sid,
+        user_id,
+        project_id: claims.custom.project_id,
+        host_public_key: claims.custom.host_public_key.clone(),
+        device_name,
+    })
 }
 
 fn validate_native_handoff_times<T>(
@@ -830,6 +1243,201 @@ fn bearer_credential(req: &Request<Body>) -> Option<&str> {
         .map(Credential::value)
 }
 
+pub(crate) fn verify_durable_user_session(
+    data: &AppState,
+    user: &User,
+    claims: &CustomClaims,
+) -> Result<Option<DurableUserSession>, ApiError> {
+    let Some(ref sid_str) = claims.session_id else {
+        if data.config.allow_legacy_stateless_user_tokens {
+            return Ok(None);
+        }
+        return Err(ApiError::InvalidJwt);
+    };
+    let session_id = Uuid::parse_str(sid_str).map_err(|_| ApiError::InvalidJwt)?;
+    if session_id.is_nil() || session_id.to_string() != *sid_str {
+        return Err(ApiError::InvalidJwt);
+    }
+    let Some(row) = data
+        .db
+        .get_auth_session(session_id)
+        .map_err(|_| ApiError::InternalServerError)?
+    else {
+        return Err(ApiError::InvalidJwt);
+    };
+    if row.user_id != user.uuid
+        || row.project_id != user.project_id
+        || row.category != SessionCategory::User.as_str()
+    {
+        return Err(ApiError::InvalidJwt);
+    }
+    let deployment = data.app_mode.to_string();
+    let binding = SessionBinding {
+        session_id,
+        user_id: user.uuid,
+        project_id: user.project_id,
+        deployment: &deployment,
+        category: SessionCategory::User,
+    };
+    let record = binding
+        .open(&data.enclave_key, &row.ciphertext)
+        .map_err(|_| ApiError::InvalidJwt)?;
+    if !record.is_active(Utc::now().timestamp()) {
+        return Err(ApiError::InvalidJwt);
+    }
+    Ok(Some(DurableUserSession { session_id }))
+}
+
+pub(crate) async fn authenticate_user_access_token(
+    data: &AppState,
+    token: &str,
+) -> Result<(User, AuthContext, Option<DurableUserSession>), ApiError> {
+    let (claims, access_token_expired) =
+        validate_access_token_for_auth(token, data, TRANSPORT_V2_USER_ACCESS)?;
+    let auth_context = AuthContext::from_claims(&claims)?;
+    let user_uuid = Uuid::parse_str(&claims.sub).map_err(|_| ApiError::InvalidJwt)?;
+    let user = data
+        .get_user(user_uuid)
+        .await
+        .map_err(|_| ApiError::InternalServerError)?;
+    if user.project_id != auth_context.project_id {
+        tracing::error!("JWT auth context project does not match user project");
+        return Err(ApiError::InvalidJwt);
+    }
+    if let Err(e) = data.verify_seed_wrap_for_auth_context(&user, &auth_context) {
+        tracing::error!(
+            "JWT auth context no longer unwraps an active seed wrap: {:?}",
+            e
+        );
+        return Err(ApiError::InvalidJwt);
+    }
+    let durable_session = verify_durable_user_session(data, &user, &claims)?;
+    if access_token_expired {
+        return Err(ApiError::AccessTokenExpired);
+    }
+    Ok((user, auth_context, durable_session))
+}
+
+pub(crate) async fn authenticate_managed_host_access_token(
+    data: &AppState,
+    token: &str,
+    required_capability: ManagedHostCapability,
+) -> Result<(User, ManagedHostContext), ApiError> {
+    let (claims, access_token_expired) =
+        validate_access_token_for_auth(token, data, TRANSPORT_V2_MANAGED_HOST_ACCESS)?;
+
+    // Defense-in-depth: managed-host tokens must never carry user AuthContext claims.
+    if claims.token_format.is_some()
+        || claims.auth_method.is_some()
+        || claims.auth_binding.is_some()
+    {
+        return Err(ApiError::InvalidJwt);
+    }
+
+    let category = claims
+        .category
+        .as_deref()
+        .and_then(SessionCategory::from_str_strict)
+        .filter(|cat| *cat == SessionCategory::ManagedWorkHost)
+        .ok_or(ApiError::InvalidJwt)?;
+
+    if !ManagedHostPolicy::allows(category, required_capability) {
+        return Err(ApiError::InvalidJwt);
+    }
+
+    let user_uuid = Uuid::parse_str(&claims.sub).map_err(|_| ApiError::InvalidJwt)?;
+    let project_id = claims.project_id.ok_or(ApiError::InvalidJwt)?;
+    let sid_str = claims.session_id.as_deref().ok_or(ApiError::InvalidJwt)?;
+    let session_id = Uuid::parse_str(sid_str).map_err(|_| ApiError::InvalidJwt)?;
+    let jti_str = claims.token_id.as_deref().ok_or(ApiError::InvalidJwt)?;
+    let token_id = Uuid::parse_str(jti_str).map_err(|_| ApiError::InvalidJwt)?;
+    if user_uuid.is_nil()
+        || session_id.is_nil()
+        || token_id.is_nil()
+        || session_id.to_string() != sid_str
+        || token_id.to_string() != jti_str
+    {
+        return Err(ApiError::InvalidJwt);
+    }
+    let host_public_key = claims
+        .host_public_key
+        .as_deref()
+        .ok_or(ApiError::InvalidJwt)?;
+    parse_host_public_key(host_public_key).map_err(|_| ApiError::InvalidJwt)?;
+
+    let user = data
+        .get_user(user_uuid)
+        .await
+        .map_err(|_| ApiError::InternalServerError)?;
+    if user.project_id != project_id {
+        return Err(ApiError::InvalidJwt);
+    }
+
+    let Some(row) = data
+        .db
+        .get_auth_session(session_id)
+        .map_err(|_| ApiError::InternalServerError)?
+    else {
+        return Err(ApiError::InvalidJwt);
+    };
+    if row.user_id != user.uuid
+        || row.project_id != user.project_id
+        || row.category != SessionCategory::ManagedWorkHost.as_str()
+    {
+        return Err(ApiError::InvalidJwt);
+    }
+    let deployment = data.app_mode.to_string();
+    let binding = SessionBinding {
+        session_id,
+        user_id: user.uuid,
+        project_id: user.project_id,
+        deployment: &deployment,
+        category: SessionCategory::ManagedWorkHost,
+    };
+    let record = binding
+        .open(&data.enclave_key, &row.ciphertext)
+        .map_err(|_| ApiError::InvalidJwt)?;
+    // Enforce grant revocation and 30d/90d deadlines BEFORE 1h JWT expiry so a
+    // revoked or expired grant never returns AccessTokenExpired.
+    if record.host_public_key.as_deref() != Some(host_public_key)
+        || !record.is_active(Utc::now().timestamp())
+    {
+        return Err(ApiError::InvalidJwt);
+    }
+
+    if access_token_expired {
+        return Err(ApiError::AccessTokenExpired);
+    }
+
+    Ok((
+        user,
+        ManagedHostContext {
+            session_id,
+            category,
+            host_public_key: host_public_key.to_owned(),
+        },
+    ))
+}
+
+pub(crate) fn peek_signed_token_audience(
+    original_token: &str,
+    data: &AppState,
+) -> Result<String, ApiError> {
+    let es256k = Es256k::<Sha256>::new(data.config.jwt_keys.secp.clone());
+    let public_key = data.config.jwt_keys.public_key();
+    let parsed_token = UntrustedToken::new(original_token).map_err(|_| ApiError::InvalidJwt)?;
+    let token: Token<CustomClaims> = es256k
+        .validator(&public_key)
+        .validate(&parsed_token)
+        .map_err(|_| ApiError::InvalidJwt)?;
+    token
+        .claims()
+        .custom
+        .aud
+        .clone()
+        .ok_or(ApiError::InvalidJwt)
+}
+
 pub async fn validate_jwt(
     State(data): State<Arc<AppState>>,
     mut req: Request<Body>,
@@ -879,12 +1487,64 @@ pub async fn validate_jwt(
         return ApiError::InvalidJwt.into_response();
     }
 
+    let durable_session = match verify_durable_user_session(&data, &user, &claims) {
+        Ok(durable_session) => durable_session,
+        Err(err) => return err.into_response(),
+    };
+
     if access_token_expired {
         return ApiError::AccessTokenExpired.into_response();
     }
 
+    if let Some(durable_session) = durable_session {
+        req.extensions_mut().insert(durable_session);
+    }
     req.extensions_mut().insert(auth_context);
     req.extensions_mut().insert(user);
+    next.run(req).await
+}
+
+/// Accepts either an ordinary user access JWT or a `managed_work_host` access
+/// JWT authorized for `required_capability`. Managed-host callers never receive
+/// `AuthContext`.
+pub async fn validate_user_or_managed_host_jwt_for(
+    data: Arc<AppState>,
+    required_capability: ManagedHostCapability,
+    mut req: Request<Body>,
+    next: Next,
+) -> impl IntoResponse {
+    let Some(token) = bearer_credential(&req) else {
+        return ApiError::InvalidJwt.into_response();
+    };
+
+    let audience = match peek_signed_token_audience(token, &data) {
+        Ok(aud) => aud,
+        Err(err) => return err.into_response(),
+    };
+
+    match audience.as_str() {
+        TRANSPORT_V2_USER_ACCESS => match authenticate_user_access_token(&data, token).await {
+            Ok((user, auth_context, durable_session)) => {
+                if let Some(durable_session) = durable_session {
+                    req.extensions_mut().insert(durable_session);
+                }
+                req.extensions_mut().insert(auth_context);
+                req.extensions_mut().insert(user);
+            }
+            Err(err) => return err.into_response(),
+        },
+        TRANSPORT_V2_MANAGED_HOST_ACCESS => {
+            match authenticate_managed_host_access_token(&data, token, required_capability).await {
+                Ok((user, managed_host)) => {
+                    req.extensions_mut().insert(managed_host);
+                    req.extensions_mut().insert(user);
+                }
+                Err(err) => return err.into_response(),
+            }
+        }
+        _ => return ApiError::InvalidJwt.into_response(),
+    }
+
     next.run(req).await
 }
 
@@ -963,7 +1623,7 @@ fn validate_token_with_keys(
 fn is_access_token_audience(audience: &str) -> bool {
     matches!(
         audience,
-        TRANSPORT_V2_USER_ACCESS | TRANSPORT_V2_PLATFORM_ACCESS
+        TRANSPORT_V2_USER_ACCESS | TRANSPORT_V2_PLATFORM_ACCESS | TRANSPORT_V2_MANAGED_HOST_ACCESS
     )
 }
 
@@ -1072,6 +1732,10 @@ mod tests {
             auth_method: Some(AuthMethod::Password.as_str().to_string()),
             project_id: Some(1),
             auth_binding,
+            session_id: None,
+            token_id: None,
+            category: None,
+            host_public_key: None,
         });
         claims.issued_at = Some(now - Duration::minutes(2));
         claims.not_before = Some(now - Duration::minutes(2));
@@ -1348,6 +2012,10 @@ mod tests {
                 auth_method: None,
                 project_id: None,
                 auth_binding: None,
+                session_id: None,
+                token_id: None,
+                category: None,
+                host_public_key: None,
             });
             claims.issued_at = Some(now);
             claims.not_before = Some(now);
@@ -1387,6 +2055,10 @@ mod tests {
             auth_method: None,
             project_id: None,
             auth_binding: None,
+            session_id: None,
+            token_id: None,
+            category: None,
+            host_public_key: None,
         };
 
         auth_context.apply_to_claims(&mut claims);
@@ -1402,7 +2074,12 @@ mod tests {
 
     #[test]
     fn auth_context_rejects_user_claims_without_an_auth_context() {
-        for audience in [TRANSPORT_V2_USER_ACCESS, TRANSPORT_V2_USER_REFRESH] {
+        for audience in [
+            TRANSPORT_V2_USER_ACCESS,
+            TRANSPORT_V2_USER_REFRESH,
+            TRANSPORT_V2_MANAGED_HOST_ACCESS,
+            TRANSPORT_V2_MANAGED_HOST_REFRESH,
+        ] {
             let claims = CustomClaims {
                 sub: Uuid::nil().to_string(),
                 aud: Some(audience.to_string()),
@@ -1412,6 +2089,10 @@ mod tests {
                 auth_method: None,
                 project_id: None,
                 auth_binding: None,
+                session_id: None,
+                token_id: None,
+                category: None,
+                host_public_key: None,
             };
 
             assert!(
@@ -1432,6 +2113,10 @@ mod tests {
             auth_method: None,
             project_id: None,
             auth_binding: None,
+            session_id: None,
+            token_id: None,
+            category: None,
+            host_public_key: None,
         };
         AuthContext::new(AuthMethod::OAuth, 7, [4u8; 32]).apply_to_claims(&mut claims);
         claims.auth_method = Some("api_key".to_string());
@@ -1450,10 +2135,120 @@ mod tests {
             auth_method: None,
             project_id: None,
             auth_binding: None,
+            session_id: None,
+            token_id: None,
+            category: None,
+            host_public_key: None,
         };
         AuthContext::new(AuthMethod::Password, 7, [5u8; 32]).apply_to_claims(&mut claims);
         claims.auth_binding = Some(URL_SAFE_NO_PAD.encode([5u8; 31]));
 
         assert!(AuthContext::from_claims(&claims).is_err());
+    }
+
+    #[test]
+    fn managed_host_audiences_are_reserved_and_isolated() {
+        let keys = test_keys(11);
+        for aud in [
+            TRANSPORT_V2_MANAGED_HOST_ACCESS,
+            TRANSPORT_V2_MANAGED_HOST_REFRESH,
+            TRANSPORT_V2_MANAGED_HOST_HANDOFF,
+        ] {
+            assert!(aud.len() > 50);
+            assert!(TokenType::validate_third_party_audience(aud).is_err());
+        }
+        assert!(is_access_token_audience(TRANSPORT_V2_MANAGED_HOST_ACCESS));
+        assert!(!is_access_token_audience(TRANSPORT_V2_MANAGED_HOST_REFRESH));
+        assert!(!is_access_token_audience(TRANSPORT_V2_MANAGED_HOST_HANDOFF));
+
+        let host_access = signed_test_token(
+            &keys,
+            TRANSPORT_V2_MANAGED_HOST_ACCESS,
+            Some(Utc::now() + Duration::minutes(5)),
+        );
+        assert!(matches!(
+            validate_token_with_keys(&host_access, &keys, TRANSPORT_V2_USER_ACCESS),
+            Err(ApiError::InvalidJwt)
+        ));
+    }
+
+    #[test]
+    fn managed_host_handoff_grant_round_trips_and_enforces_bindings() {
+        let keys = test_keys(12);
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let host_key = hex::encode(signing.verifying_key().as_bytes());
+        let user_id = Uuid::from_u128(101);
+        let issuing_sid = Uuid::from_u128(102);
+        let session_id = SessionId::from_bytes([0xaa; 16]);
+        let request_id = RequestId::from_bytes([0xbb; 16]);
+        let now = Utc::now();
+
+        let issued = issue_managed_host_handoff_grant_with_keys(
+            user_id,
+            7,
+            "local",
+            issuing_sid,
+            session_id,
+            request_id,
+            &host_key,
+            Some("Dev Sandbox".into()),
+            &keys,
+            now,
+        )
+        .unwrap();
+
+        let validated = validate_managed_host_handoff_grant_with_keys(
+            &issued.grant,
+            "local",
+            session_id,
+            request_id,
+            &keys,
+            now,
+        )
+        .unwrap();
+        assert_eq!(validated.grant_id, issued.session_id);
+        assert_eq!(validated.issuing_user_sid, issuing_sid);
+        assert_eq!(validated.user_id, user_id);
+        assert_eq!(validated.project_id, 7);
+        assert_eq!(validated.host_public_key, host_key);
+        assert_eq!(validated.device_name.as_deref(), Some("Dev Sandbox"));
+
+        // Wrong deployment, session, request, or expired timestamp must fail.
+        assert!(validate_managed_host_handoff_grant_with_keys(
+            &issued.grant,
+            "prod",
+            session_id,
+            request_id,
+            &keys,
+            now,
+        )
+        .is_err());
+        assert!(validate_managed_host_handoff_grant_with_keys(
+            &issued.grant,
+            "local",
+            SessionId::from_bytes([0xac; 16]),
+            request_id,
+            &keys,
+            now,
+        )
+        .is_err());
+        assert!(validate_managed_host_handoff_grant_with_keys(
+            &issued.grant,
+            "local",
+            session_id,
+            RequestId::from_bytes([0xbc; 16]),
+            &keys,
+            now,
+        )
+        .is_err());
+        assert!(validate_managed_host_handoff_grant_with_keys(
+            &issued.grant,
+            "local",
+            session_id,
+            request_id,
+            &keys,
+            now + Duration::minutes(6),
+        )
+        .is_err());
     }
 }

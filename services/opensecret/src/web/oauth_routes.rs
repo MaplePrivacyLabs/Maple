@@ -16,7 +16,7 @@ use crate::GoogleProvider;
 use crate::{decrypt_with_key, private_key::generate_twelve_word_seed};
 use crate::{encrypt, DBError};
 use crate::{
-    jwt::{AuthContext, NewToken, TokenType},
+    jwt::{issue_durable_user_tokens, AuthContext},
     models::{
         project_settings::OAuthProviderSettings,
         users::{NewUser, User},
@@ -1247,24 +1247,13 @@ fn oauth_callback_response(
     app_state: &AppState,
     authenticated_user: &AuthenticatedOAuthUser,
 ) -> Result<OAuthCallbackResponse, ApiError> {
-    let access_token = NewToken::new_with_auth_context(
+    let (_sid, access_token, refresh_token) = issue_durable_user_tokens(
         &authenticated_user.user,
-        TokenType::TransportV2Access,
-        app_state,
         &authenticated_user.auth_context,
+        app_state,
     )
     .map_err(|e| {
-        error!("Failed to generate access token: {:?}", e);
-        ApiError::InternalServerError
-    })?;
-    let refresh_token = NewToken::new_with_auth_context(
-        &authenticated_user.user,
-        TokenType::TransportV2Refresh,
-        app_state,
-        &authenticated_user.auth_context,
-    )
-    .map_err(|e| {
-        error!("Failed to generate refresh token: {:?}", e);
+        error!("Failed to generate OAuth session tokens: {:?}", e);
         ApiError::InternalServerError
     })?;
 

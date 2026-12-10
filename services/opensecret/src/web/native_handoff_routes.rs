@@ -10,8 +10,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 use crate::{
     db::DBError,
     jwt::{
-        issue_native_handoff_grant, validate_jwt, validate_native_handoff_grant, AuthContext,
-        NewToken, TokenType,
+        issue_durable_user_tokens, issue_native_handoff_grant, validate_jwt,
+        validate_native_handoff_grant, AuthContext,
     },
     models::users::User,
     provider_cache::CacheNamespaceRoot,
@@ -126,18 +126,8 @@ async fn redeem_native_handoff(
         return Err(ApiError::InvalidJwt);
     }
 
-    let access_token = NewToken::new_with_auth_context(
-        &user,
-        TokenType::TransportV2Access,
-        &app_state,
-        &auth_context,
-    )?;
-    let refresh_token = NewToken::new_with_auth_context(
-        &user,
-        TokenType::TransportV2Refresh,
-        &app_state,
-        &auth_context,
-    )?;
+    let (_sid, access_token, refresh_token) =
+        issue_durable_user_tokens(&user, &auth_context, &app_state)?;
     encrypt_response(
         &app_state,
         &session,

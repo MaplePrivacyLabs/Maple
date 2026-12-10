@@ -4,6 +4,7 @@ pub mod client;
 mod client_app;
 pub mod crypto;
 pub mod error;
+pub mod managed_host;
 pub mod pcr;
 pub mod push;
 mod release_verification;
@@ -17,11 +18,12 @@ mod transport_v2;
 
 pub use client::{
     InferenceRequest, InferenceResponse, InferenceSendBudget, NativeOAuthHandoffGrant,
-    OpenSecretClient, OpenSecretResponseBody, PreparedNativeOAuthHandoff,
-    TransportV2CacheNamespaceRoot,
+    OpenSecretClient, OpenSecretResponseBody, PreparedManagedHostHandoff,
+    PreparedNativeOAuthHandoff, TransportV2CacheNamespaceRoot,
 };
 pub use client_app::ClientApp;
 pub use error::{Error, Result};
+pub use managed_host::*;
 pub use pcr::{Pcr0Environment, Pcr0TrustPolicy};
 pub use push::*;
 pub use release_verification::{

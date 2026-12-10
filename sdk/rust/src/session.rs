@@ -1,15 +1,37 @@
 use crate::error::{Error, Result};
+use crate::managed_host::ManagedHostPoPSigner;
 use crate::types::TokenPair;
+use std::fmt;
 use std::sync::{Arc, RwLock};
 use zeroize::Zeroizing;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct CredentialSnapshot {
     pub(crate) tokens: Option<TokenPair>,
     pub(crate) api_key: Option<String>,
+    pub(crate) managed_host_signer: Option<Arc<dyn ManagedHostPoPSigner>>,
     pub(crate) generation: u64,
     pub(crate) token_generation: u64,
     pub(crate) api_key_generation: u64,
+}
+
+impl fmt::Debug for CredentialSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CredentialSnapshot")
+            .field("has_tokens", &self.tokens.is_some())
+            .field("has_api_key", &self.api_key.is_some())
+            .field(
+                "managed_host_public_key",
+                &self
+                    .managed_host_signer
+                    .as_ref()
+                    .map(|signer| signer.host_public_key_hex()),
+            )
+            .field("generation", &self.generation)
+            .field("token_generation", &self.token_generation)
+            .field("api_key_generation", &self.api_key_generation)
+            .finish()
+    }
 }
 
 /// A caller-selected credential that must still be the exact credential held
@@ -19,19 +41,55 @@ pub(crate) struct CredentialSnapshot {
 /// copy. The comparison is made while holding the credential read lock, and
 /// the admission closure runs under that same lock.
 pub(crate) enum CredentialFence<'a> {
-    Generation { generation: u64 },
-    AccessToken { generation: u64, value: &'a str },
-    ApiKey { generation: u64, value: &'a str },
-    RefreshToken { generation: u64, value: &'a str },
+    Generation {
+        generation: u64,
+    },
+    AccessToken {
+        generation: u64,
+        value: &'a str,
+    },
+    ApiKey {
+        generation: u64,
+        value: &'a str,
+    },
+    RefreshToken {
+        generation: u64,
+        value: &'a str,
+    },
+    ManagedHostRefreshToken {
+        generation: u64,
+        value: &'a str,
+        host_public_key: &'a str,
+    },
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct CredentialState {
     tokens: Option<TokenPair>,
     api_key: Option<String>,
+    managed_host_signer: Option<Arc<dyn ManagedHostPoPSigner>>,
     generation: u64,
     token_generation: u64,
     api_key_generation: u64,
+}
+
+impl fmt::Debug for CredentialState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CredentialState")
+            .field("has_tokens", &self.tokens.is_some())
+            .field("has_api_key", &self.api_key.is_some())
+            .field(
+                "managed_host_public_key",
+                &self
+                    .managed_host_signer
+                    .as_ref()
+                    .map(|signer| signer.host_public_key_hex()),
+            )
+            .field("generation", &self.generation)
+            .field("token_generation", &self.token_generation)
+            .field("api_key_generation", &self.api_key_generation)
+            .finish()
+    }
 }
 
 pub struct SessionManager {
@@ -95,10 +153,49 @@ impl SessionManager {
             access_token,
             refresh_token,
         });
+        credentials.managed_host_signer = None;
         credentials.generation = credentials.generation.wrapping_add(1);
         credentials.token_generation = credentials.token_generation.wrapping_add(1);
 
         Ok(())
+    }
+
+    pub fn set_managed_host_tokens(
+        &self,
+        access_token: String,
+        refresh_token: Option<String>,
+        signer: Arc<dyn ManagedHostPoPSigner>,
+    ) -> Result<()> {
+        let mut credentials = self.credentials.write().map_err(|e| {
+            Error::Authentication(format!("Failed to acquire credentials write lock: {}", e))
+        })?;
+
+        credentials.tokens = Some(TokenPair {
+            access_token,
+            refresh_token,
+        });
+        credentials.managed_host_signer = Some(signer);
+        credentials.generation = credentials.generation.wrapping_add(1);
+        credentials.token_generation = credentials.token_generation.wrapping_add(1);
+
+        Ok(())
+    }
+
+    pub fn is_managed_host_session(&self) -> Result<bool> {
+        let credentials = self.credentials.read().map_err(|e| {
+            Error::Authentication(format!("Failed to acquire credentials read lock: {}", e))
+        })?;
+        Ok(credentials.managed_host_signer.is_some() && credentials.tokens.is_some())
+    }
+
+    pub fn managed_host_public_key(&self) -> Result<Option<String>> {
+        let credentials = self.credentials.read().map_err(|e| {
+            Error::Authentication(format!("Failed to acquire credentials read lock: {}", e))
+        })?;
+        Ok(credentials
+            .managed_host_signer
+            .as_ref()
+            .map(|signer| signer.host_public_key_hex()))
     }
 
     pub(crate) fn set_tokens_if_generation(
@@ -137,6 +234,7 @@ impl SessionManager {
         }
 
         credentials.tokens = None;
+        credentials.managed_host_signer = None;
         credentials.generation = credentials.generation.wrapping_add(1);
         credentials.token_generation = credentials.token_generation.wrapping_add(1);
         Ok(true)
@@ -150,6 +248,7 @@ impl SessionManager {
         Ok(CredentialSnapshot {
             tokens: credentials.tokens.clone(),
             api_key: credentials.api_key.clone(),
+            managed_host_signer: credentials.managed_host_signer.clone(),
             generation: credentials.generation,
             token_generation: credentials.token_generation,
             api_key_generation: credentials.api_key_generation,
@@ -164,13 +263,18 @@ impl SessionManager {
     }
 
     pub(crate) fn anonymous_generation(&self) -> Result<u64> {
+        self.anonymous_generation_with_error("Native OAuth handoff requires an anonymous client")
+    }
+
+    pub(crate) fn anonymous_generation_with_error(&self, message: &str) -> Result<u64> {
         let credentials = self.credentials.read().map_err(|e| {
             Error::Authentication(format!("Failed to acquire credentials read lock: {}", e))
         })?;
-        if credentials.tokens.is_some() || credentials.api_key.is_some() {
-            return Err(Error::Authentication(
-                "Native OAuth handoff requires an anonymous client".to_string(),
-            ));
+        if credentials.tokens.is_some()
+            || credentials.api_key.is_some()
+            || credentials.managed_host_signer.is_some()
+        {
+            return Err(Error::Authentication(message.to_string()));
         }
         Ok(credentials.generation)
     }
@@ -214,6 +318,22 @@ impl SessionManager {
                         .and_then(|tokens| tokens.refresh_token.as_deref())
                         == Some(value)
             }
+            CredentialFence::ManagedHostRefreshToken {
+                generation,
+                value,
+                host_public_key,
+            } => {
+                credentials.token_generation == generation
+                    && credentials
+                        .tokens
+                        .as_ref()
+                        .and_then(|tokens| tokens.refresh_token.as_deref())
+                        == Some(value)
+                    && credentials
+                        .managed_host_signer
+                        .as_ref()
+                        .is_some_and(|signer| signer.host_public_key_hex() == host_public_key)
+            }
         };
         if !is_current {
             return Err(Error::Authentication(
@@ -233,16 +353,28 @@ impl SessionManager {
         expected_generation: u64,
         admit: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
+        self.admit_if_anonymous_generation_is_current_with_error(
+            expected_generation,
+            "Authentication changed during native OAuth handoff",
+            admit,
+        )
+    }
+
+    pub(crate) fn admit_if_anonymous_generation_is_current_with_error<T>(
+        &self,
+        expected_generation: u64,
+        message: &str,
+        admit: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         let credentials = self.credentials.read().map_err(|e| {
             Error::Authentication(format!("Failed to acquire credentials read lock: {}", e))
         })?;
         if credentials.generation != expected_generation
             || credentials.tokens.is_some()
             || credentials.api_key.is_some()
+            || credentials.managed_host_signer.is_some()
         {
-            return Err(Error::Authentication(
-                "Authentication changed during native OAuth handoff".to_string(),
-            ));
+            return Err(Error::Authentication(message.to_string()));
         }
         admit()
     }
@@ -261,6 +393,7 @@ impl SessionManager {
         if credentials.generation != expected_generation
             || credentials.tokens.is_some()
             || credentials.api_key.is_some()
+            || credentials.managed_host_signer.is_some()
         {
             return Ok(false);
         }
@@ -268,6 +401,36 @@ impl SessionManager {
             access_token: std::mem::take(&mut *access_token),
             refresh_token: Some(std::mem::take(&mut *refresh_token)),
         });
+        credentials.managed_host_signer = None;
+        credentials.generation = credentials.generation.wrapping_add(1);
+        credentials.token_generation = credentials.token_generation.wrapping_add(1);
+        Ok(true)
+    }
+
+    pub(crate) fn set_managed_host_tokens_if_anonymous_generation(
+        &self,
+        expected_generation: u64,
+        access_token: String,
+        refresh_token: String,
+        signer: Arc<dyn ManagedHostPoPSigner>,
+    ) -> Result<bool> {
+        let mut access_token = Zeroizing::new(access_token);
+        let mut refresh_token = Zeroizing::new(refresh_token);
+        let mut credentials = self.credentials.write().map_err(|e| {
+            Error::Authentication(format!("Failed to acquire credentials write lock: {}", e))
+        })?;
+        if credentials.generation != expected_generation
+            || credentials.tokens.is_some()
+            || credentials.api_key.is_some()
+            || credentials.managed_host_signer.is_some()
+        {
+            return Ok(false);
+        }
+        credentials.tokens = Some(TokenPair {
+            access_token: std::mem::take(&mut *access_token),
+            refresh_token: Some(std::mem::take(&mut *refresh_token)),
+        });
+        credentials.managed_host_signer = Some(signer);
         credentials.generation = credentials.generation.wrapping_add(1);
         credentials.token_generation = credentials.token_generation.wrapping_add(1);
         Ok(true)
@@ -325,6 +488,7 @@ impl SessionManager {
         })?;
 
         credentials.tokens = None;
+        credentials.managed_host_signer = None;
         credentials.generation = credentials.generation.wrapping_add(1);
         credentials.token_generation = credentials.token_generation.wrapping_add(1);
         Ok(())
@@ -336,6 +500,7 @@ impl SessionManager {
         })?;
         credentials.tokens = None;
         credentials.api_key = None;
+        credentials.managed_host_signer = None;
         credentials.generation = credentials.generation.wrapping_add(1);
         credentials.token_generation = credentials.token_generation.wrapping_add(1);
         credentials.api_key_generation = credentials.api_key_generation.wrapping_add(1);
@@ -353,6 +518,7 @@ impl SessionManager {
 
         credentials.tokens = None;
         credentials.api_key = None;
+        credentials.managed_host_signer = None;
         credentials.generation = credentials.generation.wrapping_add(1);
         credentials.token_generation = credentials.token_generation.wrapping_add(1);
         credentials.api_key_generation = credentials.api_key_generation.wrapping_add(1);
@@ -493,5 +659,92 @@ mod tests {
             manager.get_api_key().unwrap().as_deref(),
             Some("new-api-key")
         );
+    }
+
+    #[test]
+    fn managed_host_session_transitions_preserve_and_clear_signer_correctly() {
+        use crate::managed_host::Ed25519ManagedHostKey;
+
+        let manager = SessionManager::new();
+        let signer: Arc<dyn ManagedHostPoPSigner> =
+            Arc::new(Ed25519ManagedHostKey::from_seed([0x42; 32]).unwrap());
+        let expected_pubkey = signer.host_public_key_hex();
+
+        assert!(!manager.is_managed_host_session().unwrap());
+        assert_eq!(manager.managed_host_public_key().unwrap(), None);
+
+        // Install via anonymous handoff generation fence.
+        let anon_gen = manager.anonymous_generation().unwrap();
+        assert!(manager
+            .set_managed_host_tokens_if_anonymous_generation(
+                anon_gen,
+                "mh-access-1".to_string(),
+                "mh-refresh-1".to_string(),
+                Arc::clone(&signer),
+            )
+            .unwrap());
+        assert!(manager.is_managed_host_session().unwrap());
+        assert_eq!(
+            manager.managed_host_public_key().unwrap().as_deref(),
+            Some(expected_pubkey.as_str())
+        );
+
+        // Rotating tokens via set_tokens_if_generation keeps managed-host signer intact.
+        let token_gen = manager.get_credential_snapshot().unwrap().token_generation;
+        assert!(manager
+            .set_tokens_if_generation(
+                token_gen,
+                "mh-access-2".to_string(),
+                Some("mh-refresh-2".to_string()),
+            )
+            .unwrap());
+        assert!(manager.is_managed_host_session().unwrap());
+        assert_eq!(
+            manager.managed_host_public_key().unwrap().as_deref(),
+            Some(expected_pubkey.as_str())
+        );
+
+        // ManagedHostRefreshToken fence enforces exact token generation, value, and host pubkey.
+        let next_gen = manager.get_credential_snapshot().unwrap().token_generation;
+        assert!(manager
+            .admit_if_credential_is_current(
+                Some(CredentialFence::ManagedHostRefreshToken {
+                    generation: next_gen,
+                    value: "mh-refresh-2",
+                    host_public_key: &expected_pubkey,
+                }),
+                || Ok(()),
+            )
+            .is_ok());
+        assert!(manager
+            .admit_if_credential_is_current(
+                Some(CredentialFence::ManagedHostRefreshToken {
+                    generation: next_gen,
+                    value: "mh-refresh-2",
+                    host_public_key: &"00".repeat(32),
+                }),
+                || Ok(()),
+            )
+            .is_err());
+
+        // Switching to ordinary user tokens clears managed-host mode.
+        manager
+            .set_tokens("user-access".to_string(), Some("user-refresh".to_string()))
+            .unwrap();
+        assert!(!manager.is_managed_host_session().unwrap());
+        assert_eq!(manager.managed_host_public_key().unwrap(), None);
+
+        // Re-installing managed-host tokens directly works and clear_tokens clears signer.
+        manager
+            .set_managed_host_tokens(
+                "mh-access-3".to_string(),
+                Some("mh-refresh-3".to_string()),
+                Arc::clone(&signer),
+            )
+            .unwrap();
+        assert!(manager.is_managed_host_session().unwrap());
+        manager.clear_tokens().unwrap();
+        assert!(!manager.is_managed_host_session().unwrap());
+        assert_eq!(manager.managed_host_public_key().unwrap(), None);
     }
 }

@@ -19,6 +19,7 @@ use std::{net::SocketAddr, sync::Arc};
 use uuid::Uuid;
 
 use crate::{
+    auth_sessions::{ManagedHostCapability, ManagedHostContext},
     db::DBError,
     models::{remote_enrollment::Record, users::User},
     remote_enrollment::Binding,
@@ -32,7 +33,9 @@ const ADMISSION_LEASE: i64 = 120;
 // enforce their original deadline and one attempt after service cleanup.
 const WINDOW_RETENTION: i64 = 24 * 60 * 60;
 
-pub(crate) fn router(state: Arc<AppState>) -> Router<()> {
+/// Host-safe remote routes: list peer names/addresses, register own endpoint,
+/// and check admissions targeting own endpoint.
+pub(crate) fn host_safe_router(state: Arc<AppState>) -> Router<()> {
     Router::new()
         .route(
             "/v1/remote/devices",
@@ -44,17 +47,24 @@ pub(crate) fn router(state: Arc<AppState>) -> Router<()> {
                 ))),
         )
         .route(
-            "/v1/remote/admissions",
-            post(admit).layer(from_fn_with_state(
-                state.clone(),
-                decrypt_request::<RemoteAdmissionRequest>,
-            )),
-        )
-        .route(
             "/v1/remote/admissions/check",
             post(check).layer(from_fn_with_state(
                 state.clone(),
                 decrypt_request::<CheckRemoteAdmission>,
+            )),
+        )
+        .with_state(state)
+}
+
+/// User-only remote routes: initiating pairing admissions requires a user JWT
+/// (managed hosts may never mint pairing admissions).
+pub(crate) fn user_only_router(state: Arc<AppState>) -> Router<()> {
+    Router::new()
+        .route(
+            "/v1/remote/admissions",
+            post(admit).layer(from_fn_with_state(
+                state.clone(),
+                decrypt_request::<RemoteAdmissionRequest>,
             )),
         )
         .with_state(state)
@@ -284,8 +294,16 @@ async fn register(
     State(state): State<Arc<AppState>>,
     Extension(session): Extension<TransportSession>,
     Extension(user): Extension<User>,
+    managed_host: Option<Extension<ManagedHostContext>>,
     Decrypted(request): Decrypted<RegisterRemoteDevice>,
 ) -> Result<Response, ApiError> {
+    if let Some(Extension(host)) = managed_host {
+        if !host.allows(ManagedHostCapability::RemoteDeviceRegisterOwn)
+            || request.registration.endpoint != host.host_public_key
+        {
+            return Err(ApiError::InvalidJwt);
+        }
+    }
     let worker = state.clone();
     let value = tokio::task::spawn_blocking(move || register_inner(&worker, &user, request))
         .await
@@ -297,7 +315,13 @@ async fn list(
     State(state): State<Arc<AppState>>,
     Extension(session): Extension<TransportSession>,
     Extension(user): Extension<User>,
+    managed_host: Option<Extension<ManagedHostContext>>,
 ) -> Result<Response, ApiError> {
+    if let Some(Extension(host)) = managed_host {
+        if !host.allows(ManagedHostCapability::RemoteDeviceList) {
+            return Err(ApiError::InvalidJwt);
+        }
+    }
     let worker = state.clone();
     let devices = tokio::task::spawn_blocking(move || {
         let now = Utc::now().timestamp();
@@ -330,11 +354,11 @@ async fn list(
 }
 
 #[derive(Serialize, Deserialize)]
-struct AdmissionRecord {
-    controller: String,
-    execution: String,
-    window: Uuid,
-    expires_at: i64,
+pub(crate) struct AdmissionRecord {
+    pub(crate) controller: String,
+    pub(crate) execution: String,
+    pub(crate) window: Uuid,
+    pub(crate) expires_at: i64,
 }
 
 fn admission_id(handle: &str) -> Result<String, ApiError> {
@@ -409,8 +433,16 @@ async fn check(
     State(state): State<Arc<AppState>>,
     Extension(session): Extension<TransportSession>,
     Extension(user): Extension<User>,
+    managed_host: Option<Extension<ManagedHostContext>>,
     Decrypted(request): Decrypted<CheckRemoteAdmission>,
 ) -> Result<Response, ApiError> {
+    if let Some(Extension(host)) = managed_host {
+        if !host.allows(ManagedHostCapability::RemoteAdmissionCheckOwn)
+            || request.execution != host.host_public_key
+        {
+            return Err(ApiError::InvalidJwt);
+        }
+    }
     let worker = state.clone();
     let valid = tokio::task::spawn_blocking(move || {
         let id = admission_id(&request.handle)?;

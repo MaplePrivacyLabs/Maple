@@ -38,6 +38,12 @@ const REDACTED_DEBUG_TYPES: &[&str] = &[
     "EnrollRecoveryRequest",
     "GenKeyResult",
     "JwtKeys",
+    "LogoutRequest",
+    "ManagedHostAuthResponse",
+    "ManagedHostGrantResponse",
+    "ManagedHostRedeemRequest",
+    "ManagedHostRefreshRequest",
+    "ManagedHostRefreshResponse",
     "NewToken",
     "OAuthState",
     "PasswordResetConfirmPayload",
@@ -125,6 +131,7 @@ const DESTRUCTIVE_RESET_CASCADE_ENCRYPTED_TABLES: &[(&str, &str)] = &[
 const DESTRUCTIVE_RESET_UPDATED_ENCRYPTED_TABLES: &[&str] = &["users"];
 
 const ENCRYPTED_TABLES_NOT_USER_PRIVATE_STORAGE: &[&str] = &[
+    "auth_sessions",
     "remote_enrollment_records",
     "account_deletion_requests",
     "org_project_secrets",
@@ -418,11 +425,19 @@ fn web_routes_remain_jwt_authenticated_behind_the_transport_boundary() {
     let web_source = fs::read_to_string(manifest_dir.join("src/web/web_routes.rs"))
         .expect("web route source should be readable");
 
+    let app_routes = extract_function_body(&main_source, "fn application_routes");
+    let web_pos = app_routes
+        .find("web_routes(app_state.clone())")
+        .expect("web_routes must be mounted");
+    let conv_pos = app_routes
+        .find("conversations_routes(")
+        .expect("conversations_routes must follow web_routes");
+    let web_block = &app_routes[web_pos..conv_pos];
     assert!(
-        main_source.contains(
-            "web_routes(app_state.clone())\n                .route_layer(from_fn_with_state(app_state.clone(), require_internal))\n                .route_layer(from_fn_with_state(app_state.clone(), validate_jwt))"
-        ),
-        "provider-neutral web routes must remain behind user JWT validation"
+        web_block.contains("require_internal")
+            && web_block.contains("validate_user_or_managed_host_jwt_for")
+            && web_block.contains("ManagedHostCapability::WebTools"),
+        "provider-neutral web routes must remain behind require_internal and user/managed-host JWT validation"
     );
 
     let router_body = extract_function_body(&web_source, "pub fn router");
@@ -588,7 +603,8 @@ fn legacy_token_constructor_is_only_used_for_third_party_tokens() {
 fn user_token_constructor_binds_signed_auth_context_to_user_project_without_logging_binding() {
     let jwt_source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/jwt.rs");
     let contents = fs::read_to_string(&jwt_source).expect("JWT source should be readable");
-    let constructor_body = extract_function_body(&contents, "pub fn new_with_auth_context");
+    let constructor_body =
+        extract_function_body(&contents, "pub fn new_with_auth_context_and_session");
 
     for required_pattern in [
         "if user.project_id != auth_context.project_id",
@@ -892,9 +908,7 @@ fn password_credential_lifecycle_rewraps_seed_and_reissues_tokens() {
         ".authenticate_user(",
         ".update_user_password_and_seed_wrap(",
         "&auth_context",
-        "NewToken::new_with_auth_context(",
-        "TokenType::TransportV2Access",
-        "TokenType::TransportV2Refresh",
+        "issue_durable_user_tokens(",
         "&new_auth_context",
     ] {
         assert!(
@@ -1089,14 +1103,28 @@ fn password_registration_and_login_issue_tokens_only_after_seed_wrap_verificatio
     let login_internal_body = extract_function_body(&login_contents, "async fn login_internal");
     for required_pattern in [
         ".authenticate_user(",
-        "NewToken::new_with_auth_context(",
-        "TokenType::TransportV2Access",
-        "TokenType::TransportV2Refresh",
+        "issue_durable_user_tokens(",
         "&authenticated_user.auth_context",
     ] {
         assert!(
             login_internal_body.contains(required_pattern),
             "password login must contain `{required_pattern}`"
+        );
+    }
+
+    let jwt_contents = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/jwt.rs"))
+        .expect("JWT source should be readable");
+    let durable_issuer =
+        extract_function_body(&jwt_contents, "pub(crate) fn issue_durable_user_tokens");
+    for required_pattern in [
+        "insert_user_auth_session(",
+        "NewToken::new_with_auth_context_and_session(",
+        "TokenType::TransportV2Access",
+        "TokenType::TransportV2Refresh",
+    ] {
+        assert!(
+            durable_issuer.contains(required_pattern),
+            "durable user token issuer must contain `{required_pattern}`"
         );
     }
 }
@@ -2178,8 +2206,8 @@ fn password_reset_v2_complete_requires_guarded_completion() {
         "both completion modes must run after the shared proof verification"
     );
     let tokens_index = handler_body
-        .find("NewToken::new_with_auth_context")
-        .expect("the completion handler must issue tokens after completion");
+        .find("issue_durable_user_tokens(")
+        .expect("the completion handler must issue durable tokens after completion");
     assert!(
         destructive_index < tokens_index && preserving_index < tokens_index,
         "tokens must be issued only after a completion mode succeeds"
@@ -2369,4 +2397,118 @@ fn legacy_password_reset_confirm_rejects_recovery_code_before_any_lookup() {
         handler_body.contains("data.confirm_password_reset("),
         "the legacy confirm handler must keep routing through the unchanged destructive completion"
     );
+}
+
+#[test]
+fn managed_host_audiences_are_reserved_and_isolated_from_auth_context() {
+    let jwt_source = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/jwt.rs"))
+        .expect("JWT source should be readable");
+
+    for aud in [
+        crate::jwt::TRANSPORT_V2_MANAGED_HOST_ACCESS,
+        crate::jwt::TRANSPORT_V2_MANAGED_HOST_REFRESH,
+        crate::jwt::TRANSPORT_V2_MANAGED_HOST_HANDOFF,
+    ] {
+        assert!(
+            aud.len() > 50,
+            "managed-host audience `{aud}` must exceed the 50-byte third-party audience cap"
+        );
+        assert!(
+            crate::jwt::TokenType::validate_third_party_audience(aud).is_err(),
+            "managed-host audience `{aud}` must be rejected as a third-party audience"
+        );
+    }
+
+    let host_auth_body = extract_function_body(
+        &jwt_source,
+        "pub(crate) async fn authenticate_managed_host_access_token",
+    );
+    assert!(
+        host_auth_body.contains("claims.token_format.is_some()")
+            && host_auth_body.contains("claims.auth_method.is_some()")
+            && host_auth_body.contains("claims.auth_binding.is_some()"),
+        "managed-host access authentication must reject any token carrying user AuthContext fields"
+    );
+    assert!(
+        !host_auth_body.contains("AuthContext::")
+            && !host_auth_body.contains("insert(auth_context)"),
+        "managed-host access authentication must never construct or return AuthContext"
+    );
+
+    let dual_mw_body = extract_function_body(
+        &jwt_source,
+        "pub async fn validate_user_or_managed_host_jwt_for",
+    );
+    let managed_arm_start = dual_mw_body
+        .find("TRANSPORT_V2_MANAGED_HOST_ACCESS =>")
+        .expect("dual middleware must handle TRANSPORT_V2_MANAGED_HOST_ACCESS");
+    let managed_arm = &dual_mw_body[managed_arm_start..];
+    assert!(
+        !managed_arm.contains("insert(auth_context)"),
+        "managed-host middleware branch must never insert AuthContext"
+    );
+}
+
+#[test]
+fn managed_host_route_denials_and_password_revocation_invariants() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let main_contents =
+        fs::read_to_string(manifest_dir.join("src/main.rs")).expect("main should be readable");
+    let app_routes = extract_function_body(&main_contents, "fn application_routes");
+
+    // POST /v1/systemone must explicitly reject ManagedWorkHost.
+    let system_one_pos = app_routes
+        .find("system_one_routes(")
+        .expect("system_one_routes must be mounted");
+    let responses_pos = app_routes
+        .find("responses_routes(")
+        .expect("responses_routes must follow system_one_routes");
+    let system_one_block = &app_routes[system_one_pos..responses_pos];
+    assert!(
+        system_one_block.contains("reject_managed_work_host"),
+        "POST /v1/systemone must strictly reject ManagedWorkHost via reject_managed_work_host"
+    );
+
+    // POST /v1/remote/admissions must remain behind user-only validate_jwt + require_internal.
+    let remote_user_pos = app_routes
+        .find("web::remote::user_only_router(")
+        .expect("user-only remote router must be mounted");
+    let host_safe_protected_pos = app_routes
+        .find("protected_host_safe_routes(")
+        .expect("host-safe protected router must be mounted");
+    let user_only_block = &app_routes[..host_safe_protected_pos];
+    assert!(
+        remote_user_pos < host_safe_protected_pos
+            && user_only_block.contains("validate_jwt")
+            && user_only_block.contains("require_internal"),
+        "POST /v1/remote/admissions must remain behind user-only validate_jwt and require_internal"
+    );
+
+    // Host-safe GET /protected/user must not be gated behind require_internal.
+    let remote_host_pos = app_routes
+        .find("web::remote::host_safe_router(")
+        .expect("host-safe remote router must be mounted");
+    let protected_host_block = &app_routes[host_safe_protected_pos..remote_host_pos];
+    assert!(
+        !protected_host_block.contains("require_internal"),
+        "GET /protected/user must not add require_internal"
+    );
+
+    // All three password-mutation transactions must revoke durable sessions atomically.
+    let db_contents =
+        fs::read_to_string(manifest_dir.join("src/db.rs")).expect("db.rs should be readable");
+    for fn_sig in [
+        "fn update_user_password_and_seed_wrap(",
+        "fn complete_destructive_password_reset(",
+        "fn complete_preserving_password_reset(",
+    ] {
+        let start = db_contents
+            .rfind(fn_sig)
+            .unwrap_or_else(|| panic!("expected implementation of `{fn_sig}`"));
+        let body = extract_function_body(&db_contents[start..], fn_sig);
+        assert!(
+            body.contains("AuthSessionRow::revoke_all_for_user_in_tx("),
+            "`{fn_sig}` must atomically revoke durable auth_sessions inside its transaction"
+        );
+    }
 }

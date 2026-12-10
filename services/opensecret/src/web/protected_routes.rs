@@ -1,6 +1,6 @@
 use crate::email::{notify_recovery_code_changed, RecoveryCodeEvent};
 use crate::encrypt;
-use crate::jwt::{validate_jwt, AuthContext, NewToken, TokenType};
+use crate::jwt::{issue_durable_user_tokens, validate_jwt, AuthContext, NewToken, TokenType};
 use crate::message_signing::SigningAlgorithm;
 use crate::private_key::{
     derive_bip85_mnemonic_from_root, plaintext_user_seed_to_mnemonic, VALID_BIP39_WORD_COUNTS,
@@ -535,12 +535,19 @@ pub struct ListApiKeysResponse {
     pub keys: Vec<ApiKeyInfo>,
 }
 
-pub fn router(app_state: Arc<AppState>) -> Router<()> {
+/// Host-safe protected read routes (accessible to both ordinary users and
+/// `managed_work_host` sessions without `require_internal` or `AuthContext`).
+pub fn host_safe_router(app_state: Arc<AppState>) -> Router<()> {
     Router::new()
         .route(
             "/protected/user",
             get(user_protected).layer(from_fn_with_state(app_state.clone(), decrypt_request::<()>)),
         )
+        .with_state(app_state)
+}
+
+pub fn router(app_state: Arc<AppState>) -> Router<()> {
+    Router::new()
         .route(
             "/protected/request_verification",
             post(request_new_verification_code)
@@ -799,18 +806,8 @@ pub async fn change_password(
                 .await
             {
                 Ok(new_auth_context) => {
-                    let access_token = NewToken::new_with_auth_context(
-                        &user,
-                        TokenType::TransportV2Access,
-                        &data,
-                        &new_auth_context,
-                    )?;
-                    let refresh_token = NewToken::new_with_auth_context(
-                        &user,
-                        TokenType::TransportV2Refresh,
-                        &data,
-                        &new_auth_context,
-                    )?;
+                    let (_sid, access_token, refresh_token) =
+                        issue_durable_user_tokens(&user, &new_auth_context, &data)?;
                     let response = json!({
                         "message": "Password changed successfully",
                         "access_token": access_token.token,
