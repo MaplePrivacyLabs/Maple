@@ -12,18 +12,27 @@
 use std::fmt;
 
 use aws_lc_rs::kem;
-use subtle::ConstantTimeEq;
-use zeroize::{ZeroizeOnDrop, Zeroizing};
+use x25519_dalek::{EphemeralSecret, PublicKey};
+use zeroize::ZeroizeOnDrop;
+#[cfg(test)]
+use {subtle::ConstantTimeEq, zeroize::Zeroizing};
 
 use super::crypto::X25519_PUBLIC_KEY_BYTES;
 
 pub(crate) const ML_KEM_768_PUBLIC_KEY_BYTES: usize = 1184;
 pub(crate) const ML_KEM_768_CIPHERTEXT_BYTES: usize = 1088;
+#[cfg(test)]
 pub(crate) const ML_KEM_768_SECRET_KEY_BYTES: usize = 2400;
 pub(crate) const SHARED_SECRET_BYTES: usize = 64;
 
 const ML_KEM_SHARED_SECRET_BYTES: usize = 32;
+/// The ML-KEM modulus q (FIPS 203 §2.4).
+const ML_KEM_Q: u16 = 3329;
+/// The encapsulation key is `ByteEncode_12(t)` followed by the 32-byte seed rho.
+const ML_KEM_768_ENCODED_T_BYTES: usize = ML_KEM_768_PUBLIC_KEY_BYTES - 32;
 
+/// `MlKem` is a failure inside the enclave; every other variant rejects the
+/// peer's share.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub(crate) enum KeyExchangeError {
     #[error("key exchange share has the wrong length")]
@@ -34,23 +43,16 @@ pub(crate) enum KeyExchangeError {
     MlKem,
     #[error("non-contributory X25519 shared secret")]
     NonContributoryKey,
-    #[error("system random number generator failed")]
-    Randomness,
 }
 
+/// The server half of a key exchange. The client half lives in the SDKs; the
+/// backend's own test client is `X25519MlKem768::client_start`/`client_finish`.
 pub(crate) trait KeyExchange {
     const NAME: &'static str;
     const CLIENT_SHARE_BYTES: usize;
     const SERVER_SHARE_BYTES: usize;
 
-    type ClientState;
-
-    fn client_start() -> Result<(Vec<u8>, Self::ClientState), KeyExchangeError>;
     fn server_respond(client_share: &[u8]) -> Result<(Vec<u8>, SharedSecret), KeyExchangeError>;
-    fn client_finish(
-        state: Self::ClientState,
-        server_share: &[u8],
-    ) -> Result<SharedSecret, KeyExchangeError>;
 }
 
 /// The combined key exchange secret. Wiped on drop; never printed.
@@ -72,13 +74,14 @@ impl fmt::Debug for SharedSecret {
 /// Client-side state between sending the client share and processing the
 /// server share. Holds the ML-KEM decapsulation key and the X25519 secret,
 /// both wiped on drop.
+#[cfg(test)]
 pub(crate) struct X25519MlKem768ClientState {
     ml_kem_secret_key: Zeroizing<Vec<u8>>,
     x25519_secret: Zeroizing<[u8; X25519_PUBLIC_KEY_BYTES]>,
 }
 
+#[cfg(test)]
 impl X25519MlKem768ClientState {
-    #[cfg(test)]
     pub(super) fn from_raw_keys(
         ml_kem_secret_key: Vec<u8>,
         x25519_secret: [u8; X25519_PUBLIC_KEY_BYTES],
@@ -90,6 +93,7 @@ impl X25519MlKem768ClientState {
     }
 }
 
+#[cfg(test)]
 impl fmt::Debug for X25519MlKem768ClientState {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("X25519MlKem768ClientState(..)")
@@ -103,9 +107,51 @@ impl KeyExchange for X25519MlKem768 {
     const CLIENT_SHARE_BYTES: usize = ML_KEM_768_PUBLIC_KEY_BYTES + X25519_PUBLIC_KEY_BYTES;
     const SERVER_SHARE_BYTES: usize = ML_KEM_768_CIPHERTEXT_BYTES + X25519_PUBLIC_KEY_BYTES;
 
-    type ClientState = X25519MlKem768ClientState;
+    fn server_respond(client_share: &[u8]) -> Result<(Vec<u8>, SharedSecret), KeyExchangeError> {
+        if client_share.len() != Self::CLIENT_SHARE_BYTES {
+            return Err(KeyExchangeError::ShareLength);
+        }
+        let (ml_kem_public_key, client_x25519_public) =
+            client_share.split_at(ML_KEM_768_PUBLIC_KEY_BYTES);
 
-    fn client_start() -> Result<(Vec<u8>, Self::ClientState), KeyExchangeError> {
+        let server_x25519_secret = EphemeralSecret::random();
+        let server_x25519_public = PublicKey::from(&server_x25519_secret);
+        let client_x25519_public: [u8; X25519_PUBLIC_KEY_BYTES] = client_x25519_public
+            .try_into()
+            .expect("client share length was checked");
+        let x25519_shared =
+            server_x25519_secret.diffie_hellman(&PublicKey::from(client_x25519_public));
+        if !x25519_shared.was_contributory() {
+            return Err(KeyExchangeError::NonContributoryKey);
+        }
+
+        // aws-lc-rs checks the modulus only inside `encapsulate`, where a
+        // failure could also be internal. Checking first keeps a bad key
+        // distinguishable from an enclave fault.
+        if !ml_kem_768_coefficients_are_reduced(ml_kem_public_key) {
+            return Err(KeyExchangeError::EncapsulationKey);
+        }
+        let encapsulation_key = kem::EncapsulationKey::new(&kem::ML_KEM_768, ml_kem_public_key)
+            .map_err(|_| KeyExchangeError::MlKem)?;
+        let (ciphertext, ml_kem_shared) = encapsulation_key
+            .encapsulate()
+            .map_err(|_| KeyExchangeError::MlKem)?;
+
+        let mut share = Vec::with_capacity(Self::SERVER_SHARE_BYTES);
+        share.extend_from_slice(ciphertext.as_ref());
+        share.extend_from_slice(server_x25519_public.as_bytes());
+
+        Ok((
+            share,
+            combine_secrets(ml_kem_shared.as_ref(), x25519_shared.as_bytes()),
+        ))
+    }
+}
+
+/// The client half, for the backend's own tests and recovery smoke client.
+#[cfg(test)]
+impl X25519MlKem768 {
+    pub(crate) fn client_start() -> Result<(Vec<u8>, X25519MlKem768ClientState), KeyExchangeError> {
         let decapsulation_key = kem::DecapsulationKey::generate(&kem::ML_KEM_768)
             .map_err(|_| KeyExchangeError::MlKem)?;
         let encapsulation_key_bytes = decapsulation_key
@@ -116,7 +162,8 @@ impl KeyExchange for X25519MlKem768 {
             .key_bytes()
             .map_err(|_| KeyExchangeError::MlKem)?;
 
-        let x25519_secret = random_x25519_secret()?;
+        let mut x25519_secret = Zeroizing::new([0; X25519_PUBLIC_KEY_BYTES]);
+        getrandom::getrandom(&mut x25519_secret[..]).expect("system random number generator");
         let x25519_public =
             x25519_dalek::x25519(*x25519_secret, x25519_dalek::X25519_BASEPOINT_BYTES);
 
@@ -131,40 +178,8 @@ impl KeyExchange for X25519MlKem768 {
         Ok((share, state))
     }
 
-    fn server_respond(client_share: &[u8]) -> Result<(Vec<u8>, SharedSecret), KeyExchangeError> {
-        if client_share.len() != Self::CLIENT_SHARE_BYTES {
-            return Err(KeyExchangeError::ShareLength);
-        }
-        let (ml_kem_public_key, client_x25519_public) =
-            client_share.split_at(ML_KEM_768_PUBLIC_KEY_BYTES);
-
-        let x25519_secret = random_x25519_secret()?;
-        let server_x25519_public =
-            x25519_dalek::x25519(*x25519_secret, x25519_dalek::X25519_BASEPOINT_BYTES);
-        let client_x25519_public: &[u8; X25519_PUBLIC_KEY_BYTES] = client_x25519_public
-            .try_into()
-            .expect("client share length was checked");
-        let x25519_shared = x25519_dalek::x25519(*x25519_secret, *client_x25519_public);
-        reject_all_zero(&x25519_shared)?;
-
-        let encapsulation_key = kem::EncapsulationKey::new(&kem::ML_KEM_768, ml_kem_public_key)
-            .map_err(|_| KeyExchangeError::EncapsulationKey)?;
-        let (ciphertext, ml_kem_shared) = encapsulation_key
-            .encapsulate()
-            .map_err(|_| KeyExchangeError::EncapsulationKey)?;
-
-        let mut share = Vec::with_capacity(Self::SERVER_SHARE_BYTES);
-        share.extend_from_slice(ciphertext.as_ref());
-        share.extend_from_slice(&server_x25519_public);
-
-        Ok((
-            share,
-            combine_secrets(ml_kem_shared.as_ref(), &x25519_shared),
-        ))
-    }
-
-    fn client_finish(
-        state: Self::ClientState,
+    pub(crate) fn client_finish(
+        state: X25519MlKem768ClientState,
         server_share: &[u8],
     ) -> Result<SharedSecret, KeyExchangeError> {
         if server_share.len() != Self::SERVER_SHARE_BYTES {
@@ -183,37 +198,38 @@ impl KeyExchange for X25519MlKem768 {
             .decapsulate(kem::Ciphertext::from(ciphertext_bytes))
             .map_err(|_| KeyExchangeError::MlKem)?;
 
-        let x25519_shared = x25519_dalek::x25519(*state.x25519_secret, *server_x25519_public);
-        reject_all_zero(&x25519_shared)?;
+        let x25519_shared = Zeroizing::new(x25519_dalek::x25519(
+            *state.x25519_secret,
+            *server_x25519_public,
+        ));
+        if bool::from(x25519_shared.ct_eq(&[0; X25519_PUBLIC_KEY_BYTES])) {
+            return Err(KeyExchangeError::NonContributoryKey);
+        }
 
         Ok(combine_secrets(ml_kem_shared.as_ref(), &x25519_shared))
     }
 }
 
-fn random_x25519_secret() -> Result<Zeroizing<[u8; X25519_PUBLIC_KEY_BYTES]>, KeyExchangeError> {
-    let mut secret = Zeroizing::new([0; X25519_PUBLIC_KEY_BYTES]);
-    getrandom::getrandom(&mut secret[..]).map_err(|_| KeyExchangeError::Randomness)?;
-    Ok(secret)
-}
-
-fn reject_all_zero(shared: &[u8; X25519_PUBLIC_KEY_BYTES]) -> Result<(), KeyExchangeError> {
-    if bool::from(shared.ct_eq(&[0; X25519_PUBLIC_KEY_BYTES])) {
-        return Err(KeyExchangeError::NonContributoryKey);
-    }
-    Ok(())
+/// FIPS 203 §7.2 modulus check: decoding and re-encoding `t` must give back
+/// the same bytes, which holds exactly when every 12-bit coefficient is below q.
+fn ml_kem_768_coefficients_are_reduced(encapsulation_key: &[u8]) -> bool {
+    encapsulation_key[..ML_KEM_768_ENCODED_T_BYTES]
+        .chunks_exact(3)
+        .all(|bytes| {
+            let low = u16::from(bytes[0]) | (u16::from(bytes[1] & 0x0f) << 8);
+            let high = u16::from(bytes[1] >> 4) | (u16::from(bytes[2]) << 4);
+            low < ML_KEM_Q && high < ML_KEM_Q
+        })
 }
 
 fn combine_secrets(
     ml_kem_shared: &[u8],
     x25519_shared: &[u8; X25519_PUBLIC_KEY_BYTES],
 ) -> SharedSecret {
-    let ml_kem_shared: &[u8; ML_KEM_SHARED_SECRET_BYTES] = ml_kem_shared
-        .try_into()
-        .expect("ML-KEM-768 shared secret is 32 bytes");
-    let mut combined = [0; SHARED_SECRET_BYTES];
-    combined[..ML_KEM_SHARED_SECRET_BYTES].copy_from_slice(ml_kem_shared);
-    combined[ML_KEM_SHARED_SECRET_BYTES..].copy_from_slice(x25519_shared);
-    SharedSecret(combined)
+    let mut combined = SharedSecret([0; SHARED_SECRET_BYTES]);
+    combined.0[..ML_KEM_SHARED_SECRET_BYTES].copy_from_slice(ml_kem_shared);
+    combined.0[ML_KEM_SHARED_SECRET_BYTES..].copy_from_slice(x25519_shared);
+    combined
 }
 
 /// Every intermediate value of one X25519MLKEM768 exchange, computed from
