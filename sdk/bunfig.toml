@@ -5,7 +5,8 @@ ignoreScripts = true
 auto = "disable"
 minimumReleaseAge = 604800
 # Reviewed security fix for GHSA-w74x-v6f9-j3xg and related URI normalization advisories.
-minimumReleaseAgeExcludes = ["fast-uri"]
+# V3 pre-design scan (D-001) reviewed the Noble releases before the seven-day window.
+minimumReleaseAgeExcludes = ["fast-uri", "@noble/post-quantum", "@noble/hashes", "@noble/curves"]
 
 [test]
 preload = [

@@ -1,5 +1,6 @@
 import { ChaCha20Poly1305 } from "@stablelib/chacha20poly1305";
 import {
+  CHALLENGE_BYTES,
   RECORD_NONCE_BYTES,
   RECORD_TAG_BYTES,
   REQUEST_ID_BYTES,
@@ -8,6 +9,7 @@ import {
   TransportV2ProtocolError,
   bytesToHex,
   concatBytes,
+  uint32,
   uint64,
   utf8
 } from "./protocol";
@@ -16,6 +18,10 @@ const HANDSHAKE_DOMAIN = utf8("opensecret/transport-v2/session/v1");
 export const ATTESTATION_USER_DATA_DOMAIN = utf8(
   "opensecret/transport-v2/session/v1/client-public-key"
 );
+const V3_HANDSHAKE_DOMAIN = utf8("opensecret/transport-v3/session/v1");
+const V3_ATTESTATION_USER_DATA_DOMAIN = utf8("opensecret/transport-v3/session/v1/transcript");
+const TRANSCRIPT_HASH_BYTES = 32;
+const MAX_U32 = 0xffff_ffff;
 const REQUEST_KEY_INFO = utf8("opensecret/transport-v2/request-key/v1");
 const RESPONSE_KEY_INFO = utf8("opensecret/transport-v2/response-key/v1");
 const SESSION_ID_INFO = utf8("opensecret/transport-v2/session-id/v1");
@@ -116,48 +122,93 @@ export async function deriveTransportV2SessionKeys(
   }
   const digest = await digestTranscript(transcript, subtle);
   try {
-    const requestInfo = concatBytes(REQUEST_KEY_INFO, ZERO, digest);
-    const responseInfo = concatBytes(RESPONSE_KEY_INFO, ZERO, digest);
-    const sessionInfo = concatBytes(SESSION_ID_INFO, ZERO, digest);
-    const requestKey = await hkdf(
+    return await deriveSessionKeys(sharedSecret, transcript.challenge, digest, subtle);
+  } finally {
+    digest.fill(0);
+  }
+}
+
+export async function v3TranscriptHash(
+  requestBody: Uint8Array,
+  serverHello: Uint8Array,
+  subtle: SubtleCrypto = globalThis.crypto.subtle
+): Promise<Uint8Array> {
+  if (requestBody.byteLength > MAX_U32 || serverHello.byteLength > MAX_U32) {
+    throw new TransportV2ProtocolError("Transport v3 handshake message length exceeds u32.");
+  }
+  const transcript = concatBytes(
+    V3_HANDSHAKE_DOMAIN,
+    ZERO,
+    uint32(requestBody.byteLength),
+    requestBody,
+    uint32(serverHello.byteLength),
+    serverHello
+  );
+  try {
+    return new Uint8Array(await subtle.digest("SHA-256", transcript));
+  } finally {
+    transcript.fill(0);
+  }
+}
+
+export function v3AttestationUserData(transcriptHash: Uint8Array): Uint8Array {
+  requireLength(transcriptHash, TRANSCRIPT_HASH_BYTES, "Transport v3 transcript hash");
+  return concatBytes(V3_ATTESTATION_USER_DATA_DOMAIN, ZERO, transcriptHash);
+}
+
+export async function deriveTransportV3SessionKeys(
+  sharedSecret: Uint8Array,
+  challenge: Uint8Array,
+  transcriptHash: Uint8Array,
+  subtle: SubtleCrypto = globalThis.crypto.subtle
+): Promise<TransportV2SessionKeys> {
+  if (sharedSecret.byteLength === 0) {
+    throw new TransportV2ProtocolError("Transport v3 shared secret is empty.");
+  }
+  requireLength(challenge, CHALLENGE_BYTES, "Transport v3 challenge");
+  requireLength(transcriptHash, TRANSCRIPT_HASH_BYTES, "Transport v3 transcript hash");
+  return deriveSessionKeys(sharedSecret, challenge, transcriptHash, subtle);
+}
+
+async function deriveSessionKeys(
+  sharedSecret: Uint8Array,
+  challenge: Uint8Array,
+  transcriptHash: Uint8Array,
+  subtle: SubtleCrypto
+): Promise<TransportV2SessionKeys> {
+  const requestInfo = concatBytes(REQUEST_KEY_INFO, ZERO, transcriptHash);
+  const responseInfo = concatBytes(RESPONSE_KEY_INFO, ZERO, transcriptHash);
+  const sessionInfo = concatBytes(SESSION_ID_INFO, ZERO, transcriptHash);
+  const requestKey = await hkdf(sharedSecret, challenge, requestInfo, TRAFFIC_KEY_BYTES, subtle);
+  try {
+    const responseKey = await hkdf(
       sharedSecret,
-      transcript.challenge,
-      requestInfo,
+      challenge,
+      responseInfo,
       TRAFFIC_KEY_BYTES,
       subtle
     );
     try {
-      const responseKey = await hkdf(
+      const sessionIdBytes = await hkdf(
         sharedSecret,
-        transcript.challenge,
-        responseInfo,
-        TRAFFIC_KEY_BYTES,
+        challenge,
+        sessionInfo,
+        SESSION_ID_BYTES,
         subtle
       );
-      try {
-        const sessionIdBytes = await hkdf(
-          sharedSecret,
-          transcript.challenge,
-          sessionInfo,
-          SESSION_ID_BYTES,
-          subtle
-        );
-        return {
-          sessionId: bytesToHex(sessionIdBytes),
-          sessionIdBytes,
-          requestKey,
-          responseKey
-        };
-      } catch (error) {
-        responseKey.fill(0);
-        throw error;
-      }
+      return {
+        sessionId: bytesToHex(sessionIdBytes),
+        sessionIdBytes,
+        requestKey,
+        responseKey
+      };
     } catch (error) {
-      requestKey.fill(0);
+      responseKey.fill(0);
       throw error;
     }
-  } finally {
-    digest.fill(0);
+  } catch (error) {
+    requestKey.fill(0);
+    throw error;
   }
 }
 
