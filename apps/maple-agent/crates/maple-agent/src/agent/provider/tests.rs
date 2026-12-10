@@ -1379,11 +1379,11 @@ impl MapleInferenceTransport for BlockingTransport {
 }
 
 #[tokio::test]
-async fn maple_transport_caps_concurrent_completions_and_serializes_classifiers() {
+async fn maple_transport_does_not_throttle_concurrent_requests_without_429() {
     let blocking = BlockingTransport::new();
     let http = Arc::new(MapleTransport::new(blocking.clone()));
 
-    // Start 4 concurrent chat completions; only 3 may be in flight at once.
+    // Start 4 concurrent chat completions; all 4 proceed concurrently.
     let mut completions = Vec::new();
     for _ in 0..4 {
         let http = Arc::clone(&http);
@@ -1402,19 +1402,17 @@ async fn maple_transport_caps_concurrent_completions_and_serializes_classifiers(
             while response.body.next().await.is_some() {}
         }));
     }
-    while blocking.current() < 3 {
+    while blocking.current() < 4 {
         blocking.started.notified().await;
     }
-    tokio::time::sleep(Duration::from_millis(25)).await;
-    assert_eq!(blocking.peak(), 3);
+    assert_eq!(blocking.peak(), 4);
     blocking.release.notify_waiters();
     for task in completions {
         blocking.release.notify_waiters();
         task.await.unwrap();
     }
-    assert_eq!(blocking.peak(), 3);
 
-    // Start 2 concurrent System One requests; they serialize to 1 at a time.
+    // Start 2 concurrent System One requests; both proceed concurrently.
     let blocking_so = BlockingTransport::new();
     let http_so = Arc::new(MapleTransport::new(blocking_so.clone()));
     let mut classifiers = Vec::new();
@@ -1435,17 +1433,15 @@ async fn maple_transport_caps_concurrent_completions_and_serializes_classifiers(
             while response.body.next().await.is_some() {}
         }));
     }
-    while blocking_so.current() < 1 {
+    while blocking_so.current() < 2 {
         blocking_so.started.notified().await;
     }
-    tokio::time::sleep(Duration::from_millis(25)).await;
-    assert_eq!(blocking_so.peak(), 1);
+    assert_eq!(blocking_so.peak(), 2);
     blocking_so.release.notify_waiters();
     for task in classifiers {
         blocking_so.release.notify_waiters();
         task.await.unwrap();
     }
-    assert_eq!(blocking_so.peak(), 1);
 }
 
 #[tokio::test]
@@ -1453,7 +1449,10 @@ async fn rate_limit_on_one_request_cools_down_sibling_requests() {
     let transport = FakeTransport::new(vec![
         json_reply(
             429,
-            vec![("retry-after-ms", "80")],
+            vec![
+                (ERROR_CODE_HEADER, "rate_limit_exceeded"),
+                ("retry-after-ms", "80"),
+            ],
             r#"{"error":{"message":"slow down"}}"#,
         ),
         json_reply(200, Vec::new(), SYSTEM_ONE_REPLY),
@@ -1465,7 +1464,7 @@ async fn rate_limit_on_one_request_cools_down_sibling_requests() {
             HttpRequest {
                 url: CHAT_COMPLETIONS_PATH.to_string(),
                 headers: Vec::new(),
-                body: b"{}".to_vec(),
+                body: b"{\"model\":\"kimi-k3\"}".to_vec(),
             },
             CancellationToken::new(),
         )
@@ -1479,7 +1478,7 @@ async fn rate_limit_on_one_request_cools_down_sibling_requests() {
             HttpRequest {
                 url: SYSTEM_ONE_PATH.to_string(),
                 headers: Vec::new(),
-                body: b"{}".to_vec(),
+                body: b"{\"model\":\"decision-small\"}".to_vec(),
             },
             CancellationToken::new(),
         )
@@ -1489,6 +1488,171 @@ async fn rate_limit_on_one_request_cools_down_sibling_requests() {
     assert!(
         before.elapsed() >= Duration::from_millis(60),
         "sibling request did not wait for shared cooldown: {:?}",
+        before.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn inference_capacity_429_does_not_block_system_one_or_other_models() {
+    let transport = FakeTransport::new(vec![
+        json_reply(
+            429,
+            vec![
+                (ERROR_CODE_HEADER, INFERENCE_CAPACITY_ERROR_CODE),
+                ("retry-after-ms", "120"),
+            ],
+            r#"{"error":{"code":"inference_capacity","message":"busy"}}"#,
+        ),
+        json_reply(200, Vec::new(), SYSTEM_ONE_REPLY),
+        json_reply(200, Vec::new(), SYSTEM_ONE_REPLY),
+        json_reply(200, Vec::new(), SYSTEM_ONE_REPLY),
+    ]);
+    let http = MapleTransport::new(transport.clone());
+
+    let first = http
+        .post(
+            HttpRequest {
+                url: CHAT_COMPLETIONS_PATH.to_string(),
+                headers: Vec::new(),
+                body: br#"{"model":"kimi-k3"}"#.to_vec(),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.status, 429);
+
+    // System One and other models proceed immediately without waiting.
+    let before = Instant::now();
+    let classifier = http
+        .post(
+            HttpRequest {
+                url: SYSTEM_ONE_PATH.to_string(),
+                headers: Vec::new(),
+                body: br#"{"model":"decision-small"}"#.to_vec(),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(classifier.status, 200);
+    let other_model = http
+        .post(
+            HttpRequest {
+                url: CHAT_COMPLETIONS_PATH.to_string(),
+                headers: Vec::new(),
+                body: br#"{"model":"glm-5-3-flash"}"#.to_vec(),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(other_model.status, 200);
+    assert!(
+        before.elapsed() < Duration::from_millis(80),
+        "inference_capacity on kimi-k3 blocked sibling traffic: {:?}",
+        before.elapsed()
+    );
+
+    // Retrying the same capacity-limited model honors its Retry-After.
+    let same_model = http
+        .post(
+            HttpRequest {
+                url: CHAT_COMPLETIONS_PATH.to_string(),
+                headers: Vec::new(),
+                body: br#"{"model":"kimi-k3"}"#.to_vec(),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(same_model.status, 200);
+    assert!(
+        before.elapsed() >= Duration::from_millis(100),
+        "same model did not wait for inference_capacity cooldown: {:?}",
+        before.elapsed()
+    );
+}
+
+#[test]
+fn parse_rate_limit_delay_handles_floats_integers_and_http_date() {
+    let ms_float = parse_rate_limit_delay(&[("retry-after-ms".into(), "125.5".into())]).unwrap();
+    assert_eq!(ms_float, Duration::from_micros(125_500));
+
+    let secs_float = parse_rate_limit_delay(&[("retry-after".into(), "1.5".into())]).unwrap();
+    assert_eq!(secs_float, Duration::from_millis(1_500));
+
+    let secs_int = parse_rate_limit_delay(&[("retry-after".into(), "60".into())]).unwrap();
+    assert_eq!(secs_int, Duration::from_secs(60));
+
+    let future = httpdate::fmt_http_date(SystemTime::now() + Duration::from_secs(30));
+    let from_date = parse_rate_limit_delay(&[("retry-after".into(), future)]).unwrap();
+    assert!(
+        from_date >= Duration::from_secs(20) && from_date <= Duration::from_secs(31),
+        "unexpected http-date delay: {from_date:?}"
+    );
+
+    assert_eq!(
+        parse_rate_limit_delay(&[("retry-after".into(), "-5".into())]),
+        None
+    );
+    assert_eq!(
+        parse_rate_limit_delay(&[("retry-after".into(), "NaN".into())]),
+        None
+    );
+}
+
+#[tokio::test]
+async fn system_one_attempt_timeout_does_not_fire_during_reactive_cooldown() {
+    let transport = FakeTransport::new(vec![
+        json_reply(
+            429,
+            vec![
+                (ERROR_CODE_HEADER, "rate_limit_exceeded"),
+                ("retry-after-ms", "120"),
+            ],
+            r#"{"error":{"message":"slow down"}}"#,
+        ),
+        json_reply(200, Vec::new(), SYSTEM_ONE_REPLY),
+    ]);
+    let model = maple_model("kimi-k3", None, None);
+    let registry = maple_model_registry(transport.clone(), [model.clone()]);
+
+    // Trigger a 120 ms account cooldown via a chat completion 429.
+    let stream_result = registry
+        .stream_fn()
+        .stream(&model, context("hi"), StreamOptions::default())
+        .result()
+        .await;
+    assert_eq!(stream_result.stop_reason, pi_ai::StopReason::Error);
+
+    // Now classify with an 80 ms per-attempt timeout (shorter than the 120 ms
+    // cooldown). Because MapleSystemOne waits out the cooldown before entering
+    // SystemOne's attempt timeout, the request succeeds instead of timing out.
+    let classifier = registry
+        .find_classifier(MAPLE_PROVIDER, "decision-small")
+        .unwrap();
+    let before = Instant::now();
+    let result = registry
+        .classify(
+            &classifier,
+            urgent_ticket(),
+            ClassifierOptions {
+                timeout_ms: Some(80),
+                max_retries: Some(0),
+                ..ClassifierOptions::default()
+            },
+        )
+        .await;
+    assert_eq!(
+        result.stop_reason,
+        ClassifierStopReason::Stop,
+        "classifier failed: {:?}",
+        result.error_message
+    );
+    assert!(
+        before.elapsed() >= Duration::from_millis(100),
+        "classifier did not wait for reactive cooldown: {:?}",
         before.elapsed()
     );
 }
