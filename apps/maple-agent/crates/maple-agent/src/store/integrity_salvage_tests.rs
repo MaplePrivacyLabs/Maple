@@ -38,9 +38,15 @@ fn task(store: &Store, account: AccountId, number: u64) -> TaskRecord {
             },
         )
         .unwrap();
+    write_session(store, task.key.0, &task.uuid);
+    task
+}
+
+/// Give task `id` a one-entry session and a derived timeline row.
+fn write_session(store: &Store, id: i64, uuid: &str) {
     let header = SessionHeader {
         version: 1,
-        id: task.uuid.clone(),
+        id: uuid.to_owned(),
         timestamp: 1,
         cwd: if cfg!(windows) {
             "C:/salvage-fixture"
@@ -60,12 +66,54 @@ fn task(store: &Store, account: AccountId, number: u64) -> TaskRecord {
     };
     let payload = serde_json::to_vec(&entry).unwrap();
     store.write(Durability::Durable,|transaction| {
-        transaction.execute("UPDATE tasks SET pi_header=?1,last_seq=1,timeline_format=1,rows_epoch=7,last_row_seq=1 WHERE id=?2",params![serde_json::to_string(&header).unwrap(),task.key.0])?;
-        transaction.execute("INSERT INTO entries(task_id,seq,entry_id,kind,created_ms,flags,codec,bytes,payload) VALUES (?1,1,?2,'session_info',2,0,0,?3,?4)",params![task.key.0,entry.id,payload.len() as i64,payload])?;
-        transaction.execute("INSERT INTO timeline_rows(task_id,epoch,row_seq,row_key,entry_seq,item_index,update_seq,codec,bytes,item) VALUES (?1,7,1,'derived',1,0,1,0,2,x'7b7d')",[task.key.0])?;
+        transaction.execute("UPDATE tasks SET pi_header=?1,last_seq=1,timeline_format=1,rows_epoch=7,last_row_seq=1 WHERE id=?2",params![serde_json::to_string(&header).unwrap(),id])?;
+        transaction.execute("INSERT INTO entries(task_id,seq,entry_id,kind,created_ms,flags,codec,bytes,payload) VALUES (?1,1,?2,'session_info',2,0,0,?3,?4)",params![id,entry.id,payload.len() as i64,payload])?;
+        transaction.execute("INSERT INTO timeline_rows(task_id,epoch,row_seq,row_key,entry_seq,item_index,update_seq,codec,bytes,item) VALUES (?1,7,1,'derived',1,0,1,0,2,x'7b7d')",[id])?;
         Ok(())
     }).unwrap();
-    task
+}
+
+/// A Maple subagent's hidden task under `parent`, with a readable session.
+fn child(store: &Store, account: AccountId, parent: &TaskRecord, number: u64) -> i64 {
+    let uuid = format!("00000000-0000-7000-8000-{number:012x}");
+    store
+        .create_child_task(account, &parent.uuid, &uuid, "model", 2)
+        .unwrap();
+    let id = store
+        .read(|tx| {
+            Ok(
+                tx.query_row("SELECT id FROM tasks WHERE uuid=?1", [&uuid], |row| {
+                    row.get(0)
+                })?,
+            )
+        })
+        .unwrap();
+    write_session(store, id, &uuid);
+    id
+}
+
+fn dropped_tasks(scan: &Scan) -> Vec<i64> {
+    scan.preview
+        .report
+        .dropped_rows
+        .iter()
+        .filter(|row| row.table == SalvageTable::Tasks)
+        .map(|row| match row.key {
+            SalvageRowKey::Integer { id } => id,
+            ref key => panic!("unexpected task key {key:?}"),
+        })
+        .collect()
+}
+
+fn task_ids(destination: &Connection) -> Vec<i64> {
+    let mut statement = destination
+        .prepare("SELECT id FROM tasks ORDER BY id")
+        .unwrap();
+    statement
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
 }
 
 fn damage(store: &Store) {
@@ -964,4 +1012,113 @@ fn keyed_salvage_copies_retained_files_to_the_replacement_generation() {
         b"\x89PNG\r\n\x1a\nSALVAGE_IMAGE_BYTES"
     );
     assert!(!store.paths().root().join("attachments").join(old).exists());
+}
+
+#[test]
+fn a_subagents_hidden_task_goes_with_an_unreadable_parent_and_is_not_counted() {
+    let (_directory, store, account) = fixture();
+    let unreadable = task(&store, account, 1);
+    let lost = child(&store, account, &unreadable, 2);
+    let readable = task(&store, account, 3);
+    let kept = child(&store, account, &readable, 4);
+    store
+        .write(Durability::Durable, |tx| {
+            tx.execute(
+                "UPDATE entries SET payload=x'7b7d',bytes=2 WHERE task_id=?1",
+                [unreadable.key.0],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let source = super::super::open_readonly(store.paths(), None).unwrap();
+    // The copy enforces foreign keys, so a child of a dropped parent would
+    // abort it.
+    let (scan, destination) = candidate(&source);
+    assert_eq!(dropped_tasks(&scan), [unreadable.key.0, lost]);
+    assert_eq!(scan.preview.report.dropped_tasks, 2);
+    assert_eq!(scan.preview.report.retained_tasks, 1);
+    assert_eq!(scan.preview.report.tasks_to_rebuild, 1);
+    assert_eq!(task_ids(&destination), [readable.key.0, kept]);
+}
+
+#[test]
+fn nested_children_salvage_while_over_depth_cycles_and_foreign_parents_drop() {
+    let (_directory, store, account) = fixture();
+    let other_account = store.upsert_account("other-salvage-owner", 1).unwrap();
+    let parent = task(&store, account, 1);
+    let depth_1 = child(&store, account, &parent, 2);
+    let depth_2 = child(&store, account, &parent, 3);
+    let depth_3 = child(&store, account, &parent, 4);
+    let too_deep = child(&store, account, &parent, 5);
+    let foreign = child(&store, account, &parent, 6);
+    let foreign_parent = task(&store, other_account, 7);
+    let unreadable = task(&store, account, 8);
+    let lost_depth_1 = child(&store, account, &unreadable, 9);
+    let lost_depth_2 = child(&store, account, &unreadable, 10);
+
+    let source = Connection::open(store.paths().database()).unwrap();
+    source.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    // Build depth 1 -> 2 -> 3 -> 4 (too_deep exceeds MAX_SUBAGENT_TREE_DEPTH = 3).
+    source
+        .execute(
+            "UPDATE tasks SET parent_task_id=?1 WHERE id=?2",
+            [depth_1, depth_2],
+        )
+        .unwrap();
+    source
+        .execute(
+            "UPDATE tasks SET parent_task_id=?1 WHERE id=?2",
+            [depth_2, depth_3],
+        )
+        .unwrap();
+    source
+        .execute(
+            "UPDATE tasks SET parent_task_id=?1 WHERE id=?2",
+            [depth_3, too_deep],
+        )
+        .unwrap();
+    source
+        .execute(
+            "UPDATE tasks SET parent_task_id=?1 WHERE id=?2",
+            [foreign_parent.key.0, foreign],
+        )
+        .unwrap();
+    source
+        .execute(
+            "UPDATE tasks SET parent_task_id=?1 WHERE id=?2",
+            [lost_depth_1, lost_depth_2],
+        )
+        .unwrap();
+    // Corrupt the unreadable root's entry so both depth-1 and depth-2 children must drop.
+    source
+        .execute(
+            "UPDATE entries SET payload=x'7b7d',bytes=2 WHERE task_id=?1",
+            [unreadable.key.0],
+        )
+        .unwrap();
+    drop(source);
+
+    let source = super::super::open_readonly(store.paths(), None).unwrap();
+    let (scan, destination) = candidate(&source);
+    assert_eq!(
+        dropped_tasks(&scan),
+        [
+            too_deep,
+            foreign,
+            unreadable.key.0,
+            lost_depth_1,
+            lost_depth_2
+        ]
+    );
+    assert_eq!(scan.preview.report.retained_tasks, 2);
+    assert_eq!(
+        task_ids(&destination),
+        [
+            parent.key.0,
+            depth_1,
+            depth_2,
+            depth_3,
+            foreign_parent.key.0
+        ]
+    );
 }

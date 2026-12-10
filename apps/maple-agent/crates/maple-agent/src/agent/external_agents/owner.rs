@@ -61,15 +61,24 @@ pub(super) struct AgentInfo {
     /// Its provider's id, as tools and results name it.
     pub(super) provider: String,
     pub(super) agent_id: String,
+    /// Immediate parent session UUID (the desktop task for depth 1, or the
+    /// parent subagent's hidden child task UUID for depth 2+).
     pub(super) session_id: String,
+    /// Top-level desktop task UUID that owns this agent's concurrency cap,
+    /// permission gate, MCP servers, and UI.
+    pub(super) root_task_id: String,
+    /// Nesting depth of this agent (1 for direct children of a desktop task).
+    pub(super) depth: u8,
+    /// Agent IDs from depth 1 down to this agent (e.g. `["maple-1", "maple-2"]`).
+    pub(super) lineage: Vec<String>,
     /// The first line of its first prompt.
     pub(super) task: String,
     pub(super) cwd: PathBuf,
-    started: Instant,
+    pub(super) started: Instant,
     /// Ends the agent. Derived from the runtime's lifetime, so logout and
     /// runtime stop end it too.
     pub(super) cancel: CancellationToken,
-    host: ExternalAgentHost,
+    pub(super) host: ExternalAgentHost,
 }
 
 /// The tasks whose agents are working: starting a turn, in one, or
@@ -82,7 +91,7 @@ pub(super) struct Admission {
 
 impl Admission {
     /// Count one agent of the task as working until the guard goes.
-    fn enter(self: &Arc<Self>, session_id: &str) -> Working {
+    pub(super) fn enter(self: &Arc<Self>, session_id: &str) -> Working {
         *lock(&self.working)
             .entry(session_id.to_string())
             .or_default() += 1;
@@ -90,6 +99,25 @@ impl Admission {
             admission: Arc::clone(self),
             session_id: session_id.to_string(),
         }
+    }
+
+    /// Reserve one active concurrency slot for `session_id` if fewer than
+    /// `max_concurrent` agents are currently working in it.
+    pub(super) fn try_enter(
+        self: &Arc<Self>,
+        session_id: &str,
+        max_concurrent: usize,
+    ) -> Option<Working> {
+        let mut working = lock(&self.working);
+        let count = working.entry(session_id.to_string()).or_default();
+        if *count >= max_concurrent {
+            return None;
+        }
+        *count += 1;
+        Some(Working {
+            admission: Arc::clone(self),
+            session_id: session_id.to_string(),
+        })
     }
 
     /// Run `action` while no agent of the task, or of any task with `None`,
@@ -112,7 +140,7 @@ impl Admission {
 }
 
 /// One agent counted as working.
-struct Working {
+pub(super) struct Working {
     admission: Arc<Admission>,
     session_id: String,
 }
@@ -155,6 +183,7 @@ struct StartCommand {
     spec: StartSpec,
     gate: PermissionGate,
     login_path: Option<String>,
+    working: Working,
     reply: oneshot::Sender<Result<TurnReply, String>>,
 }
 
@@ -282,8 +311,11 @@ impl ExternalAgent {
         let info = Arc::new(AgentInfo {
             entry,
             provider: entry.id.clone(),
-            agent_id,
-            session_id,
+            agent_id: agent_id.clone(),
+            session_id: session_id.clone(),
+            root_task_id: session_id,
+            depth: 1,
+            lineage: vec![agent_id],
             task,
             cwd,
             started,
@@ -381,6 +413,7 @@ impl ExternalAgent {
             external: Some(ExternalAgentRef {
                 provider: self.provider.clone(),
                 agent_id: self.agent_id.clone(),
+                model: None,
             }),
         })
     }
@@ -419,6 +452,10 @@ impl ExternalAgent {
         answered_prompt(&view.activity.questions, &prompt, answers)
     }
 
+    pub(super) fn is_working(&self) -> bool {
+        self.view.borrow().turn.is_some()
+    }
+
     /// Run one turn: the owner starts the process if needed, applies the
     /// turn's options and sends the prompt; then wait for the end, or, in
     /// the background, return at once.
@@ -426,6 +463,7 @@ impl ExternalAgent {
         &self,
         call: &ExternalAgentCall,
         input: TurnInput,
+        working: Working,
     ) -> Result<AgentToolResult, String> {
         if let Some(runtime) = self.host.runtime.upgrade() {
             runtime.host.cancel_integrity_check();
@@ -449,6 +487,7 @@ impl ExternalAgent {
                 spec,
                 gate: call.permissions.clone(),
                 login_path: call.login_path.clone(),
+                working,
                 reply,
             })))
             .map_err(|_| SHUT_DOWN.to_string())?;
@@ -580,7 +619,26 @@ impl ExternalAgent {
 }
 
 impl AgentInfo {
-    fn emit_subagent_started(&self, background: bool) {
+    /// Whether this agent is a direct child of the user's desktop task (depth 1).
+    /// Deeper nested subagents stay inside their parent subagent's hidden session
+    /// rather than emitting top-level desktop rows or composer cards.
+    pub(super) fn is_top_level_child(&self) -> bool {
+        self.depth <= 1
+    }
+
+    /// Breadcrumb chain of agent IDs for approval cards (e.g. `maple-1 › maple-2`).
+    pub(super) fn lineage_path(&self) -> String {
+        if self.lineage.is_empty() {
+            self.agent_id.clone()
+        } else {
+            self.lineage.join(" › ")
+        }
+    }
+
+    pub(super) fn emit_subagent_started(&self, background: bool, model: Option<String>) {
+        if !self.is_top_level_child() {
+            return;
+        }
         self.emit_run_event(AgentRunEvent::SubagentStarted {
             id: subagent_row_id(&self.agent_id),
             task: self.task.clone(),
@@ -588,18 +646,25 @@ impl AgentInfo {
             external: Some(ExternalAgentRef {
                 provider: self.provider.clone(),
                 agent_id: self.agent_id.clone(),
+                model,
             }),
         });
     }
 
-    fn emit_subagent_activity(&self, tool: String) {
+    pub(super) fn emit_subagent_activity(&self, tool: String) {
+        if !self.is_top_level_child() {
+            return;
+        }
         self.emit_run_event(AgentRunEvent::SubagentActivity {
             id: subagent_row_id(&self.agent_id),
             tool,
         });
     }
 
-    fn emit_subagent_finished(&self) {
+    pub(super) fn emit_subagent_finished(&self) {
+        if !self.is_top_level_child() {
+            return;
+        }
         self.emit_run_event(AgentRunEvent::SubagentFinished {
             id: subagent_row_id(&self.agent_id),
         });
@@ -616,7 +681,10 @@ impl AgentInfo {
         );
     }
 
-    fn emit_item(&self, mut item: AgentTimelineItem) {
+    pub(super) fn emit_item(&self, mut item: AgentTimelineItem) {
+        if !self.is_top_level_child() {
+            return;
+        }
         if item.revision == 0 {
             item.revision = super::super::runs::next_timeline_revision();
         }
@@ -631,29 +699,31 @@ impl AgentInfo {
         );
     }
 
-    fn decorate_live_item(&self, item: &mut AgentTimelineItem) {
-        if item.live.is_none() {
-            return;
+    pub(super) fn decorate_live_item(&self, item: &mut AgentTimelineItem) {
+        if item.live.is_some()
+            && let Some(persisted) = self.persisted_row(&item.id)
+        {
+            item.persisted = Some(persisted);
         }
-        let Some(runtime) = self.host.runtime.upgrade() else {
-            return;
-        };
+    }
+
+    pub(super) fn persisted_row(&self, row_id: &str) -> Option<AgentPersistedRowIdentity> {
+        let runtime = self.host.runtime.upgrade()?;
         match runtime.store.store().external_repaint_target(
             runtime.store.account(),
             &self.session_id,
-            &item.id,
+            row_id,
         ) {
-            Ok(Some(row)) => {
-                item.persisted = Some(AgentPersistedRowIdentity {
-                    task_id: self.session_id.clone(),
-                    rows_epoch: row.epoch,
-                    row_seq: row.row_seq,
-                    update_seq: row.update_seq,
-                })
-            }
-            Ok(None) => {}
+            Ok(Some(row)) => Some(AgentPersistedRowIdentity {
+                task_id: self.session_id.clone(),
+                rows_epoch: row.epoch,
+                row_seq: row.row_seq,
+                update_seq: row.update_seq,
+            }),
+            Ok(None) => None,
             Err(error) => {
-                log::warn!("Could not resolve the external agent's committed row: {error}")
+                log::warn!("Could not resolve the external agent's committed row: {error}");
+                None
             }
         }
     }
@@ -666,6 +736,9 @@ impl AgentInfo {
         text: &str,
         label: AgentTimelineLabel,
     ) {
+        if !self.is_top_level_child() {
+            return;
+        }
         let id = format!("external-{}-{kind}-{}", self.agent_id, unix_ms());
         context.append_entry(
             MAPLE_NOTICE_ENTRY,
@@ -696,6 +769,17 @@ impl AgentInfo {
             "External agent {} could not reach its task: {error}",
             self.agent_id
         );
+        self.leave_for_next_prompt(context, custom_type, for_model);
+    }
+
+    /// Append a hidden message to the task's session for the model to read
+    /// with the next prompt, without emitting an undelivered-result notice.
+    pub(super) fn append_hidden_message(
+        &self,
+        context: &ExtensionContext,
+        custom_type: &'static str,
+        for_model: String,
+    ) {
         context.send_message(
             CustomMessageDraft {
                 custom_type: custom_type.to_string(),
@@ -705,6 +789,17 @@ impl AgentInfo {
             },
             Delivery::Append,
         );
+    }
+
+    /// Leave a message the task could not take now for its next prompt, and
+    /// tell the user to send one.
+    pub(super) fn leave_for_next_prompt(
+        &self,
+        context: &ExtensionContext,
+        custom_type: &'static str,
+        for_model: String,
+    ) {
+        self.append_hidden_message(context, custom_type, for_model);
         self.notice(
             context,
             "undelivered",
@@ -730,17 +825,6 @@ async fn report_turn_end(
     let Some(runtime) = info.host.runtime.upgrade() else {
         return;
     };
-    let result_text = render_activity(&activity, &completion_guidance(&activity));
-    let for_model = background_result_message(
-        "A background agent has finished. Its result is included below; continue the task using this result without fetching it again.",
-        &format!("external agent {} ({})", info.agent_id, info.provider),
-        outcome.status(),
-        &result_text,
-        &format!(
-            "Use {AGENT_STATUS_TOOL}(provider: \"{}\", agent_id: \"{}\") only if you need to inspect its current state again.",
-            info.provider, info.agent_id
-        ),
-    );
     // The task's session takes the notices; a task closed meanwhile is
     // opened again, one deleted is gone with its agents.
     let session = match runtime.side_question_session(&info.session_id).await {
@@ -753,8 +837,34 @@ async fn report_turn_end(
             return;
         }
     };
-    // The notices first, so a run the result starts follows them.
     let context = session.extension_context();
+    let for_model = leave_turn_end(&info, &context, activity, row_id, outcome);
+    info.deliver(&runtime, &context, BACKGROUND_RESULT_MESSAGE, for_model)
+        .await;
+}
+
+/// Leave a background turn's end in its task: the entry the transcript
+/// projects onto the turn's row, and the notice. Returns the result the
+/// model is to be handed, which follows them.
+pub(super) fn leave_turn_end(
+    info: &AgentInfo,
+    context: &ExtensionContext,
+    activity: ExternalAgentActivity,
+    row_id: String,
+    outcome: TurnOutcome,
+) -> String {
+    let result_text = render_activity(&activity, &completion_guidance(&activity));
+    let for_model = background_result_message(
+        "A background agent has finished. Its result is included below; continue the task using this result without fetching it again.",
+        &format!("external agent {} ({})", info.agent_id, info.provider),
+        outcome.status(),
+        &result_text,
+        &format!(
+            "Use {AGENT_STATUS_TOOL}(provider: \"{}\", agent_id: \"{}\") only if you need to inspect its current state again.",
+            info.provider, info.agent_id
+        ),
+    );
+    // The notices first, so a run the result starts follows them.
     context.append_entry(
         TURN_END_ENTRY,
         Some(json!({
@@ -773,24 +883,42 @@ async fn report_turn_end(
         "structuredContent": { ACTIVITY_KEY: activity },
         "content": [],
     }));
+    let (notice_text, notice_label) = if info.entry.is_built_in() {
+        let detail = activity
+            .model
+            .as_deref()
+            .unwrap_or(info.entry.name.as_str())
+            .to_string();
+        (
+            format!(
+                "Maple subagent {} ({detail}) {}.",
+                info.agent_id,
+                outcome.verb()
+            ),
+            AgentTimelineLabel {
+                kind: format!("subagent-{}", outcome.status()),
+                name: Some(info.agent_id.clone()),
+                detail: Some(detail),
+            },
+        )
+    } else {
+        (
+            format!(
+                "External agent {} ({}) {}.",
+                info.agent_id,
+                info.entry.name,
+                outcome.verb()
+            ),
+            AgentTimelineLabel {
+                kind: format!("external-{}", outcome.status()),
+                name: Some(info.agent_id.clone()),
+                detail: Some(info.entry.name.clone()),
+            },
+        )
+    };
     info.emit_item(row);
-    info.notice(
-        &context,
-        "end",
-        &format!(
-            "External agent {} ({}) {}.",
-            info.agent_id,
-            info.entry.name,
-            outcome.verb()
-        ),
-        AgentTimelineLabel {
-            kind: format!("external-{}", outcome.status()),
-            name: Some(info.agent_id.clone()),
-            detail: Some(info.entry.name.clone()),
-        },
-    );
-    info.deliver(&runtime, &context, BACKGROUND_RESULT_MESSAGE, for_model)
-        .await;
+    info.notice(context, "end", &notice_text, notice_label);
+    for_model
 }
 
 /// A background agent asked a question: hand it to the model that called
@@ -1129,8 +1257,12 @@ impl Owner {
                     spec,
                     gate,
                     login_path,
+                    working,
                     reply,
                 } = *start;
+                if self.working.is_none() {
+                    self.working = Some(working);
+                }
                 if !spec.background {
                     self.register_wait(call);
                 }
@@ -1497,7 +1629,9 @@ impl Owner {
                 }
             }
             Effect::Row(item) => self.info.emit_item(item),
-            Effect::SubagentStarted { background } => self.info.emit_subagent_started(background),
+            Effect::SubagentStarted { background } => {
+                self.info.emit_subagent_started(background, None)
+            }
             Effect::SubagentActivity(label) => self.info.emit_subagent_activity(label),
             Effect::SubagentFinished => self.info.emit_subagent_finished(),
             Effect::Record(activity) => {
@@ -1607,9 +1741,13 @@ async fn launch(
             old.child.kill_and_wait().await;
         }
         let entry = info.entry;
-        let executable =
-            super::super::integrations::find_executable(&entry.executable, login_path.as_deref())
-                .ok_or_else(|| entry.text.launch_missing.clone())?;
+        let executable = entry
+            .executable
+            .as_deref()
+            .and_then(|name| {
+                super::super::integrations::find_executable(name, login_path.as_deref())
+            })
+            .ok_or_else(|| entry.text.launch_missing.clone())?;
         let launch = entry.launch(
             thread_id.as_deref(),
             model.as_deref(),

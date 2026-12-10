@@ -88,6 +88,21 @@ pub(crate) fn body(item: &AgentTimelineItem, cache: &MessageCache) -> Option<Sha
                 ],
             )
         }
+        "subagent-completed" | "subagent-failed" | "subagent-cancelled" => {
+            let label = item.label.as_ref()?;
+            let key = match label.kind.as_str() {
+                "subagent-completed" => "runtime-timeline-subagent-completed",
+                "subagent-failed" => "runtime-timeline-subagent-failed",
+                _ => "runtime-timeline-subagent-cancelled",
+            };
+            cache.get(
+                key,
+                [
+                    ("name", label.name.clone()?.into()),
+                    ("model", label.detail.clone()?.into()),
+                ],
+            )
+        }
         "error-usage" => tr("runtime-timeline-error-usage-body"),
         "stopped" => tr("runtime-timeline-stopped"),
         "model-switched" => cache.get(
@@ -99,18 +114,54 @@ pub(crate) fn body(item: &AgentTimelineItem, cache: &MessageCache) -> Option<Sha
     })
 }
 
+fn is_maple_subagent_tool(item: &AgentTimelineItem) -> bool {
+    let input_provider = item
+        .input
+        .as_ref()
+        .and_then(|input| input.get("provider"))
+        .and_then(|provider| provider.as_str())
+        .map(str::trim);
+    if let Some(provider) = input_provider {
+        return provider == "maple";
+    }
+    item.output
+        .as_ref()
+        .and_then(|output| output.get("structuredContent"))
+        .and_then(|content| content.get(maple_agent::agent::EXTERNAL_AGENT_ACTIVITY_KEY))
+        .and_then(|activity| activity.get("provider"))
+        .and_then(|provider| provider.as_str())
+        .is_some_and(|provider| provider.trim() == "maple")
+}
+
 /// The name of a tool the app knows, without what the call acts on.
 pub(crate) fn tool_name(item: &AgentTimelineItem, cache: &MessageCache) -> Option<SharedString> {
     tool_label(item, cache).or_else(|| {
         let label = item.label.as_ref().filter(|label| label.kind == "tool")?;
+        let maple = is_maple_subagent_tool(item);
         Some(match label.name.as_deref()? {
             "read" => tr("runtime-timeline-builtin-read"),
             "edit" => tr("runtime-timeline-builtin-edit"),
             "write" => tr("runtime-timeline-builtin-write"),
-            "agent_start" => tr("runtime-timeline-agent-start"),
-            "agent_send" => tr("runtime-timeline-agent-send"),
-            "agent_status" => tr("runtime-timeline-agent-status"),
-            "agent_cancel" => tr("runtime-timeline-agent-cancel"),
+            "agent_start" => tr(if maple {
+                "runtime-timeline-subagent-start"
+            } else {
+                "runtime-timeline-agent-start"
+            }),
+            "agent_send" => tr(if maple {
+                "runtime-timeline-subagent-send"
+            } else {
+                "runtime-timeline-agent-send"
+            }),
+            "agent_status" => tr(if maple {
+                "runtime-timeline-subagent-status"
+            } else {
+                "runtime-timeline-agent-status"
+            }),
+            "agent_cancel" => tr(if maple {
+                "runtime-timeline-subagent-cancel"
+            } else {
+                "runtime-timeline-agent-cancel"
+            }),
             "list_agent_providers" => tr("runtime-timeline-agent-providers"),
             _ => return None,
         })
@@ -136,4 +187,104 @@ pub(crate) fn tool_label(item: &AgentTimelineItem, _cache: &MessageCache) -> Opt
         "grep" => tr("runtime-timeline-search"),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maple_agent::agent::AgentTimelineLabel;
+
+    fn notice(kind: &str, name: &str, detail: &str) -> AgentTimelineItem {
+        AgentTimelineItem {
+            id: "n1".into(),
+            item_type: "notice".into(),
+            role: None,
+            call_id: None,
+            title: None,
+            text: None,
+            status: None,
+            input: None,
+            output: None,
+            created_ms: 0,
+            merge: "replace".into(),
+            revision: 0,
+            truncated: None,
+            live: None,
+            persisted: None,
+            label: Some(AgentTimelineLabel {
+                kind: kind.into(),
+                name: Some(name.into()),
+                detail: Some(detail.into()),
+            }),
+        }
+    }
+
+    #[test]
+    fn subagent_and_external_notices_use_distinct_wording() {
+        let cache = MessageCache::default();
+        assert_eq!(
+            body(
+                &notice("subagent-completed", "maple-2", "DeepSeek Uncensored"),
+                &cache
+            )
+            .as_deref(),
+            Some("Maple subagent maple-2 (DeepSeek Uncensored) finished.")
+        );
+        assert_eq!(
+            body(&notice("subagent-failed", "maple-2", "GLM Flash"), &cache).as_deref(),
+            Some("Maple subagent maple-2 (GLM Flash) failed.")
+        );
+        assert_eq!(
+            body(
+                &notice("subagent-cancelled", "maple-2", "Inkling Uncensored"),
+                &cache
+            )
+            .as_deref(),
+            Some("Maple subagent maple-2 (Inkling Uncensored) was interrupted.")
+        );
+        assert_eq!(
+            body(&notice("external-completed", "codex-1", "Codex"), &cache).as_deref(),
+            Some("External agent codex-1 (Codex) finished.")
+        );
+    }
+
+    #[test]
+    fn maple_subagent_tool_rows_use_maple_subagent_titles() {
+        let cache = MessageCache::default();
+        let tool = |name: &str, provider: &str| {
+            let mut item = notice("tool", name, "");
+            item.item_type = "tool".into();
+            item.label = Some(AgentTimelineLabel {
+                kind: "tool".into(),
+                name: Some(name.into()),
+                detail: None,
+            });
+            item.input = Some(serde_json::json!({ "provider": provider }));
+            item
+        };
+        assert_eq!(
+            tool_name(&tool("agent_start", "maple"), &cache).as_deref(),
+            Some("Maple subagent: start")
+        );
+        assert_eq!(
+            tool_name(&tool("agent_send", "maple"), &cache).as_deref(),
+            Some("Maple subagent: continue")
+        );
+        assert_eq!(
+            tool_name(&tool("agent_status", "maple"), &cache).as_deref(),
+            Some("Maple subagent: status")
+        );
+        assert_eq!(
+            tool_name(&tool("agent_cancel", "maple"), &cache).as_deref(),
+            Some("Maple subagent: stop")
+        );
+        assert_eq!(
+            tool_name(&tool("agent_start", "codex"), &cache).as_deref(),
+            Some("External agent: start")
+        );
+        assert_eq!(
+            tool_name(&tool("agent_cancel", "codex"), &cache).as_deref(),
+            Some("External agent: stop")
+        );
+    }
 }

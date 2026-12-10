@@ -48,7 +48,7 @@ pub(super) fn choose_for_task(runtime: &AgentRuntime, task: &str, providers: &[&
 }
 
 /// The external agent tools a run of the task would declare to the model.
-async fn declared_agent_tools(runtime: &AgentRuntime, task: &str) -> Vec<String> {
+pub(super) async fn declared_agent_tools(runtime: &AgentRuntime, task: &str) -> Vec<String> {
     let row = runtime.store.get(task).unwrap().unwrap();
     let model = runtime.pi_model(&runtime.model, None, Some(false)).await;
     runtime
@@ -405,6 +405,7 @@ async fn a_working_agent_shows_until_it_stops_and_goes_with_its_task() {
             AgentPermissionMode::FullAccess,
             AgentEventDispatcher::new(Arc::new(RecordingSink::default())),
         ),
+        subagent: SubagentContext::root(&task, DEFAULT_MAX_SUBAGENT_DEPTH),
     };
     let started = runtime
         .external_agents

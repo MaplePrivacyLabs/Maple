@@ -3,14 +3,17 @@
 //! for every task, while an external agent is switched on in Settings.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use pi_coding_agent::resources::parse_frontmatter;
 
 use crate::agent::AgentPathLayout;
 use crate::agent::config::account_generated_resource_dir;
 
-/// Frontmatter line that marks a skill file as Maple's, so switching the
-/// agents off removes only what switching them on wrote.
-const MARKER: &str = "maple: external-agents";
+/// The `metadata.maple` frontmatter value that marks a skill file as
+/// Maple's, so switching the agents off removes only what switching them on
+/// wrote.
+const MARKER: &str = "external-agents";
 /// Where a skill names the agents Maple can start.
 const AGENTS: &str = "{agents}";
 
@@ -45,7 +48,7 @@ pub(in crate::agent) fn sync(
 ) -> Result<(), String> {
     let root = skills_dir(paths, user_id)?;
     for (name, content) in SKILLS {
-        debug_assert!(content.contains(MARKER));
+        debug_assert!(is_maples(content));
         let content = content.replace(AGENTS, &super::catalog::example_names());
         let dir = root.join(name);
         let file = dir.join("SKILL.md");
@@ -89,25 +92,17 @@ pub(in crate::agent) fn sync(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.to_string()),
         }
+        let installed = installed_copy(&file);
         if enabled {
-            let current = fs::read_to_string(&file).ok();
-            if current.as_deref() == Some(content.as_str()) {
-                continue;
-            }
-            if current.is_some_and(|current| !current.contains(MARKER)) {
-                log::warn!(
-                    "Leaving the user's own skill in place at {}",
-                    file.display()
-                );
+            let up_to_date =
+                matches!(&installed, Installed::Maples(current) if *current == content);
+            if up_to_date || installed == Installed::NotMaples {
                 continue;
             }
             crate::private_file::write_private_file(&file, content.as_bytes())
                 .map_err(|error| format!("Failed to install the {name} skill: {error}"))?;
         } else {
-            let Ok(current) = fs::read_to_string(&file) else {
-                continue;
-            };
-            if !current.contains(MARKER) {
+            if !matches!(installed, Installed::Maples(_)) {
                 continue;
             }
             fs::remove_file(&file)
@@ -117,6 +112,48 @@ pub(in crate::agent) fn sync(
         }
     }
     Ok(())
+}
+
+/// What is at a skill's path now.
+#[derive(Debug, PartialEq, Eq)]
+enum Installed {
+    Missing,
+    /// A copy Maple wrote, with its content.
+    Maples(String),
+    /// The user's own skill, or a file Maple cannot read: never changed.
+    NotMaples,
+}
+
+fn installed_copy(file: &Path) -> Installed {
+    match fs::read_to_string(file) {
+        Ok(current) if is_maples(&current) => Installed::Maples(current),
+        Ok(_) => {
+            log::warn!(
+                "Leaving the user's own skill in place at {}",
+                file.display()
+            );
+            Installed::NotMaples
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Installed::Missing,
+        Err(error) => {
+            log::warn!(
+                "Leaving an unreadable skill in place at {}: {error}",
+                file.display()
+            );
+            Installed::NotMaples
+        }
+    }
+}
+
+/// Whether a skill's frontmatter, read as Pi's skill loader reads it, sets
+/// `metadata.maple` to Maple's marker. The same words in the body, inside
+/// another field's text, or in frontmatter that does not parse do not make
+/// it Maple's.
+fn is_maples(content: &str) -> bool {
+    let Ok((frontmatter, _)) = parse_frontmatter(content) else {
+        return false;
+    };
+    frontmatter["metadata"]["maple"].as_str() == Some(MARKER)
 }
 
 #[cfg(test)]
@@ -149,10 +186,14 @@ mod tests {
 
         sync(&paths, "user", true).unwrap();
         let handoff = fs::read_to_string(root.join("handoff").join("SKILL.md")).unwrap();
-        assert!(handoff.contains(MARKER));
-        // The skills name the agents of the catalog.
+        assert!(is_maples(&handoff));
+        // The skills name the agents of the catalog, Maple's own included.
         assert!(!handoff.contains(AGENTS));
-        assert!(handoff.contains("Grok Build or Antigravity"), "{handoff}");
+        assert!(
+            handoff.contains("Grok Build, Antigravity or Maple"),
+            "{handoff}"
+        );
+        assert!(handoff.contains("A Maple subagent (`maple`)"), "{handoff}");
         assert!(root.join("committee").join("SKILL.md").is_file());
         assert_eq!(
             fs::read_to_string(&own).unwrap(),
@@ -165,5 +206,97 @@ mod tests {
         assert!(!root.join("handoff").exists());
         assert!(!root.join("committee").exists());
         assert!(own.is_file());
+    }
+
+    /// Write `bytes` as the account's `name` skill, as a user would.
+    fn plant(paths: &AgentPathLayout, name: &str, bytes: &[u8]) -> PathBuf {
+        let scope = crate::maple_api::account_scope("user").unwrap();
+        let dir = paths
+            .store()
+            .unwrap()
+            .paths()
+            .prepare_resource_directory(&["accounts", &scope, "skills", name])
+            .unwrap();
+        let file = dir.join("SKILL.md");
+        fs::write(&file, bytes).unwrap();
+        file
+    }
+
+    /// Switch the skills on, then off, and check each file still holds its
+    /// bytes after both.
+    fn assert_untouched_by_both_switches(paths: &AgentPathLayout, files: &[(&Path, &[u8])]) {
+        sync(paths, "user", true).unwrap();
+        for (file, bytes) in files {
+            assert_eq!(
+                fs::read(file).unwrap(),
+                *bytes,
+                "{file:?} after switching on"
+            );
+        }
+        sync(paths, "user", false).unwrap();
+        for (file, bytes) in files {
+            assert_eq!(
+                fs::read(file).unwrap(),
+                *bytes,
+                "{file:?} after switching off"
+            );
+        }
+    }
+
+    #[test]
+    fn a_skill_that_is_not_utf8_is_left_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = layout(temp.path());
+        // Marked like Maple's copy, but in Latin-1, so it cannot be read.
+        let latin1 = b"---\nname: handoff\nmetadata:\n  maple: external-agents\n---\nCaf\xe9\n";
+        let file = plant(&paths, "handoff", latin1);
+        assert_untouched_by_both_switches(&paths, &[(&file, latin1)]);
+    }
+
+    #[test]
+    fn the_marker_outside_frontmatter_does_not_make_a_skill_maples() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = layout(temp.path());
+        let in_body = b"---\nname: committee\n---\nmaple: external-agents\n";
+        let committee = plant(&paths, "committee", in_body);
+        let unclosed = b"---\nname: advisor\nmaple: external-agents\n";
+        let advisor = plant(&paths, "advisor", unclosed);
+        assert_untouched_by_both_switches(&paths, &[(&committee, in_body), (&advisor, unclosed)]);
+    }
+
+    #[test]
+    fn the_marker_inside_another_field_does_not_make_a_skill_maples() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = layout(temp.path());
+        // Valid YAML whose description quotes the marker line, with no
+        // `metadata.maple` of its own.
+        let quoted = b"---\nname: committee\ndescription: |\n  Maple marks its copies with\n  maple: external-agents\n---\nmine\n";
+        let committee = plant(&paths, "committee", quoted);
+        // Tabs cannot indent YAML, so this frontmatter does not parse.
+        let tabbed = b"---\nname: advisor\nmetadata:\n\tmaple: external-agents\n---\nmine\n";
+        let advisor = plant(&paths, "advisor", tabbed);
+        assert_untouched_by_both_switches(&paths, &[(&committee, quoted), (&advisor, tabbed)]);
+    }
+
+    /// An installed copy from an older build, which named only the CLI
+    /// agents, is rewritten the next time the runtime starts.
+    #[test]
+    fn an_outdated_copy_is_rewritten_with_the_current_agents() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = layout(temp.path());
+        sync(&paths, "user", true).unwrap();
+        let file = skills_dir(&paths, "user")
+            .unwrap()
+            .join("committee")
+            .join("SKILL.md");
+        let outdated = fs::read_to_string(&file)
+            .unwrap()
+            .replace(", Antigravity or Maple", " or Antigravity");
+        crate::private_file::write_private_file(&file, outdated.as_bytes()).unwrap();
+
+        sync(&paths, "user", true).unwrap();
+        let committee = fs::read_to_string(&file).unwrap();
+        assert!(committee.contains("Antigravity or Maple"), "{committee}");
+        assert!(committee.contains("with only `maple`"), "{committee}");
     }
 }

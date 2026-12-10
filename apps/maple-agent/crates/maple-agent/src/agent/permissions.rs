@@ -18,6 +18,7 @@
 //! `docs/permissions.md` covers the wording and thresholds, and
 //! `just permission-eval` measures them against live models.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -31,11 +32,13 @@ use pi_coding_agent::extensions::{Extension, ExtensionContext, ToolCall, extensi
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
-use super::provider::{MAPLE_PROVIDER, SYSTEM_ONE_MODEL_ID};
+use super::external_agents::SubagentApprovalTarget;
+use super::mcp::TaskMcp;
+use super::provider::{MAPLE_PROVIDER, RATE_LIMIT_MESSAGE, SYSTEM_ONE_MODEL_ID};
 use super::questions::QuestionBroker;
 use super::{
-    AgentPermissionMode, AgentPermissionPrompt, AgentPermissionReason, AgentQuestion,
-    AgentQuestionOption,
+    ActivityRefusal, ActivityRefusalKind, AgentPermissionMode, AgentPermissionPrompt,
+    AgentPermissionReason, AgentQuestion, AgentQuestionOption,
 };
 
 /// The classifier that answers first.
@@ -43,6 +46,7 @@ pub(super) const CLASSIFIER_MODEL: &str = "decision-small";
 /// The classifier that answers when [`CLASSIFIER_MODEL`] fails.
 pub(super) const FALLBACK_CLASSIFIER_MODEL: &str = SYSTEM_ONE_MODEL_ID;
 const CLASSIFIER_TIMEOUT_MS: u64 = 4_000;
+const CLASSIFIER_RATE_LIMIT_RETRIES: usize = 2;
 const FALLBACK_CLASSIFIER_TIMEOUT_MS: u64 = 10_000;
 /// How long the classifier has to name the reason for a card Maple shows
 /// whatever it says, as for what an agent's own auto review passed on.
@@ -443,23 +447,64 @@ pub(super) async fn classify(
             log::warn!("Permission classifier {id} is not registered");
             continue;
         };
-        let options = ClassifierOptions {
-            timeout_ms: Some(timeout_ms),
-            max_retries: Some(0),
-            cancel: cancel.clone(),
-            ..ClassifierOptions::default()
-        };
-        let result = models.classify(&model, context.clone(), options).await;
-        match result.stop_reason {
-            ClassifierStopReason::Aborted if cancel.is_cancelled() => return None,
-            ClassifierStopReason::Stop => {
-                if let Some(verdict) = decide(mode, &result) {
-                    return Some(verdict);
+        let mut rate_limit_retries = 0;
+        loop {
+            let attempt_cancel = cancel.child_token();
+            let options = ClassifierOptions {
+                timeout_ms: Some(timeout_ms),
+                max_retries: Some(0),
+                cancel: attempt_cancel.clone(),
+                ..ClassifierOptions::default()
+            };
+            let result = if reason_only {
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(timeout_ms),
+                    models.classify(&model, context.clone(), options),
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => {
+                        attempt_cancel.cancel();
+                        log::warn!("Permission classifier {id} timed out while naming a reason");
+                        return None;
+                    }
                 }
-                log::warn!("Permission classifier {id} returned unusable answers");
+            } else {
+                models.classify(&model, context.clone(), options).await
+            };
+            match result.stop_reason {
+                ClassifierStopReason::Aborted if cancel.is_cancelled() => return None,
+                ClassifierStopReason::Stop => {
+                    if let Some(verdict) = decide(mode, &result) {
+                        return Some(verdict);
+                    }
+                    log::warn!("Permission classifier {id} returned unusable answers");
+                    break;
+                }
+                _ => {
+                    let rate_limited = result
+                        .error_message
+                        .as_deref()
+                        .is_some_and(|message| message.contains(RATE_LIMIT_MESSAGE));
+                    if rate_limited {
+                        if !reason_only && rate_limit_retries < CLASSIFIER_RATE_LIMIT_RETRIES {
+                            rate_limit_retries += 1;
+                            log::warn!(
+                                "Permission classifier {id} hit rate limit; retrying ({rate_limit_retries}/{CLASSIFIER_RATE_LIMIT_RETRIES})"
+                            );
+                            continue;
+                        }
+                        // Both classifiers share the account's rate limit, so
+                        // piling onto the fallback during a 429 only worsens it.
+                        log::warn!("Permission classifier {id} remained rate limited");
+                        return None;
+                    }
+                    // Its error text can repeat a response body, so it is not logged.
+                    log::warn!("Permission classifier {id} failed");
+                    break;
+                }
             }
-            // Its error text can repeat a response body, so it is not logged.
-            _ => log::warn!("Permission classifier {id} failed"),
         }
     }
     None
@@ -475,17 +520,32 @@ const DENIED: &str = "The user declined this tool call. Do not try to get around
 const NOBODY_TO_ASK: &str = "This tool call needs the user's approval and no connected interface can show the request. Take another approach, or explain what needs approval.";
 const STOPPED: &str = "The run was stopped before this tool call was approved.";
 
-/// The card's question for a call. Its text is for interfaces that do not
-/// know `permission`; Maple's own cards word it from the fields there.
-/// `call_id` is the model's id for the call, when the call is the model's.
+/// Where the approval belongs in the transcript.
+#[derive(Clone, Copy)]
+enum PermissionSource<'a> {
+    Call(&'a str),
+    Subagent(&'a SubagentApprovalTarget),
+    External,
+}
+
+/// The question's plain text is a fallback for interfaces that do not read
+/// the structured permission prompt.
 fn card_question(
     tool: &str,
     input: &Value,
-    call_id: Option<&str>,
+    source: PermissionSource<'_>,
     reason: AgentPermissionReason,
-) -> AgentQuestion {
+) -> Result<AgentQuestion, Refusal> {
     let action = card_action(tool, input);
-    AgentQuestion {
+    let (call_id, subagent) = match source {
+        PermissionSource::Call(id) => (Some(id.to_owned()), None),
+        PermissionSource::Subagent(native) => {
+            // A child without a running turn can no longer act on an approval.
+            (None, Some(native.target().ok_or(Refusal::Stopped)?))
+        }
+        PermissionSource::External => (None, None),
+    };
+    Ok(AgentQuestion {
         multi_select: false,
         id: CARD_QUESTION_ID.to_string(),
         header: "Allow this action?".to_string(),
@@ -500,9 +560,10 @@ fn card_question(
             reason,
             tool: tool.to_string(),
             action,
-            call_id: call_id.map(str::to_string),
+            call_id,
+            subagent,
         }),
-    }
+    })
 }
 
 /// What the card shows of a call: its command or path where it has one.
@@ -589,6 +650,15 @@ pub(super) enum Refusal {
 }
 
 impl Refusal {
+    pub(super) fn for_activity(&self, action: String) -> Option<ActivityRefusal> {
+        let (kind, note) = match self {
+            Self::Declined(note) => (ActivityRefusalKind::Declined, note.clone()),
+            Self::NobodyToAsk => (ActivityRefusalKind::NoInterface, None),
+            Self::Stopped => return None,
+        };
+        Some(ActivityRefusal { action, kind, note })
+    }
+
     /// What the model that made the call is told.
     pub(super) fn for_model(&self) -> String {
         match self {
@@ -611,34 +681,36 @@ pub(super) struct PermissionGate {
 }
 
 impl PermissionGate {
-    /// Gate one of the task's own calls: nothing to let it run, or a
-    /// decision blocking it.
-    pub(super) async fn check(
+    /// Gate a model's call under the task's current permission mode.
+    async fn check(
         &self,
         call: &ToolCall,
         description: Option<&str>,
         cwd: &str,
         cancel: &CancellationToken,
-    ) -> Option<BeforeToolCallResult> {
+        native: Option<&SubagentApprovalTarget>,
+    ) -> Result<(), Refusal> {
         let mode = self.mode.get();
         if mode == AgentPermissionMode::FullAccess
             || USER_FACING_TOOLS.contains(&call.tool_name.as_str())
         {
-            return None;
+            return Ok(());
         }
+        let source = match native {
+            Some(native) => PermissionSource::Subagent(native),
+            None => PermissionSource::Call(&call.tool_call_id),
+        };
         self.judge(
             mode,
             &call.tool_name,
             description,
             &call.input,
-            Some(&call.tool_call_id),
+            source,
             cwd,
             false,
             cancel,
         )
         .await
-        .err()
-        .map(|refusal| BeforeToolCallResult::block(refusal.for_model()))
     }
 
     /// Gate what an external agent asks to do. The agent runs in its own
@@ -660,8 +732,17 @@ impl PermissionGate {
             return Ok(());
         }
         let reviewed = mode == AgentPermissionMode::Auto;
-        self.judge(mode, tool, description, input, None, cwd, reviewed, cancel)
-            .await
+        self.judge(
+            mode,
+            tool,
+            description,
+            input,
+            PermissionSource::External,
+            cwd,
+            reviewed,
+            cancel,
+        )
+        .await
     }
 
     /// Run a call the classifier clears, unless `reviewed` says another
@@ -673,7 +754,7 @@ impl PermissionGate {
         tool: &str,
         description: Option<&str>,
         input: &Value,
-        call_id: Option<&str>,
+        source: PermissionSource<'_>,
         cwd: &str,
         reviewed: bool,
         cancel: &CancellationToken,
@@ -693,7 +774,17 @@ impl PermissionGate {
         if cancel.is_cancelled() {
             return Err(Refusal::Stopped);
         }
-        let question = card_question(tool, input, call_id, reason);
+        let question = card_question(tool, input, source, reason)?;
+        let _waiting = match (
+            source,
+            question
+                .permission
+                .as_ref()
+                .map(|prompt| prompt.action.as_str()),
+        ) {
+            (PermissionSource::Subagent(native), Some(action)) => native.wait_for_approval(action),
+            _ => None,
+        };
         let answer = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(Refusal::Stopped),
@@ -709,25 +800,60 @@ impl PermissionGate {
     }
 }
 
-pub(super) fn permission_extension(gate: PermissionGate) -> Arc<dyn Extension> {
+/// What a Maple subagent's calls are judged with besides its task's gate.
+#[derive(Clone)]
+pub(super) struct SubagentCalls {
+    /// Where its approval cards go.
+    pub(super) target: SubagentApprovalTarget,
+    /// The task's MCP servers, which it shares. They run in the task's
+    /// folder, which may not be the one the subagent works in.
+    pub(super) mcp: Arc<TaskMcp>,
+}
+
+pub(super) fn permission_extension(
+    gate: PermissionGate,
+    subagent: Option<SubagentCalls>,
+) -> Arc<dyn Extension> {
     extension("maple-permissions", move |api| {
         let gate = gate.clone();
+        let subagent = subagent.clone();
         api.on(move |call: ToolCall, context: ExtensionContext| {
             let gate = gate.clone();
+            let subagent = subagent.clone();
             async move {
                 let description = context
                     .all_tools()
                     .into_iter()
                     .find(|tool| tool.name == call.tool_name)
                     .map(|tool| tool.description);
-                let cwd = context
-                    .cwd()
+                // A relative path in an MCP call means what it means to the
+                // server, so the call is judged in the server's folder.
+                let mcp_dir = subagent
+                    .as_ref()
+                    .and_then(|subagent| subagent.mcp.call_dir(&call.tool_name))
+                    .map(Path::to_path_buf);
+                let cwd = mcp_dir
+                    .or_else(|| context.cwd())
                     .map(|cwd| cwd.display().to_string())
                     .unwrap_or_default();
+                let native = subagent.map(|subagent| subagent.target);
                 let cancel = context.signal().unwrap_or_default();
-                Ok(gate
-                    .check(&call, description.as_deref(), &cwd, &cancel)
-                    .await)
+                let result = gate
+                    .check(
+                        &call,
+                        description.as_deref(),
+                        &cwd,
+                        &cancel,
+                        native.as_ref(),
+                    )
+                    .await;
+                if let Err(refusal) = result {
+                    if let Some(native) = native {
+                        native.record_refusal(&call, &refusal);
+                    }
+                    return Ok(Some(BeforeToolCallResult::block(refusal.for_model())));
+                }
+                Ok(None)
             }
         });
     })

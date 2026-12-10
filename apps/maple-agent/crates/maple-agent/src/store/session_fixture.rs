@@ -52,6 +52,7 @@ pub(in crate::store) fn seed_batch(
         let adapter = working
             .entry(input.writer)
             .or_insert_with(|| SqliteSessionStore {
+                parent: None,
                 store: Arc::clone(&source.adapter.store),
                 account: source.adapter.account,
                 uuid: source.adapter.uuid.clone(),
@@ -127,6 +128,7 @@ pub(in crate::store) fn seed_batch(
                 tx,
                 adapter.task,
                 value.seq,
+                adapter.parent.is_none(),
                 AppendInput {
                     entry: &value.entry,
                     images: &value.images,

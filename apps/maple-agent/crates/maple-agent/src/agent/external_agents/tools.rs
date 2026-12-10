@@ -17,7 +17,7 @@ use super::super::permissions::PermissionGate;
 use super::{
     AGENT_CANCEL_TOOL, AGENT_SEND_TOOL, AGENT_START_TOOL, AGENT_STATUS_TOOL, AgentRefParams,
     AgentSendParams, AgentStartParams, EXTERNAL_AGENT_TOOLS, ExternalAgentCall,
-    ExternalAgentRegistry, LIST_AGENT_PROVIDERS_TOOL,
+    ExternalAgentRegistry, LIST_AGENT_PROVIDERS_TOOL, SubagentContext,
 };
 
 /// The providers a task may use now: switched on in Settings and for the
@@ -51,6 +51,8 @@ pub(crate) struct ExternalAgentToolsFor {
     pub(crate) providers: TaskProviders,
     /// The task's permission gate, which judges what its agents ask to do.
     pub(in crate::agent) permissions: PermissionGate,
+    /// Recursion context (depth 0 for desktop tasks, depth 1+ for nested subagents).
+    pub(crate) subagent: SubagentContext,
 }
 
 #[derive(Clone, Copy)]
@@ -171,6 +173,10 @@ impl ExternalAgentTool {
     }
 
     fn call(&self, invocation: &ToolInvocation, row_id: Option<String>) -> ExternalAgentCall {
+        let mut subagent = self.task.subagent.clone();
+        if subagent.depth == 0 {
+            subagent.max_depth = self.task.registry.max_subagent_depth();
+        }
         ExternalAgentCall {
             session_id: self.task.session_id.clone(),
             working_dir: self.task.working_dir.clone(),
@@ -181,6 +187,7 @@ impl ExternalAgentTool {
                 .search_path(self.task.login_path.as_deref()),
             cancel_token: invocation.cancel.clone(),
             permissions: self.task.permissions.clone(),
+            subagent,
         }
     }
 
@@ -214,6 +221,8 @@ fn enabled(providers: &[String], provider: &str) -> Result<(), String> {
 fn declarations() -> [(Action, Tool, String); 5] {
     let names = super::catalog::example_names();
     let ids = super::catalog::example_ids();
+    let cli_names = super::catalog::cli_names();
+    let built_in = super::catalog::built_in_summaries();
     let reference = || {
         json!({
             "type": "object",
@@ -230,19 +239,19 @@ fn declarations() -> [(Action, Tool, String); 5] {
             Tool::new(
                 AGENT_START_TOOL,
                 format!(
-                    "Hand a self-contained piece of work to an external coding agent (an installed harness such as {names}) that runs in the project with its own context and its own account. \
+                    "Hand a self-contained piece of work to a coding agent with its own context. Installed harnesses such as {cli_names} use their own accounts. {built_in} \
 The new agent knows nothing about this conversation: write a complete briefing with the task, relevant files, current state, what was tried, decisions made, acceptance criteria, and constraints. \
 Some agents run under their own sandbox and approval settings, and Maple accepts their approval requests; others follow this task's permission mode, so the user or Maple may refuse what they ask, and the result lists what was not allowed. {LIST_AGENT_PROVIDERS_TOOL} says which. \
 Blocking by default: the call returns the agent's result. With background=true the call returns at once and Maple tells you when the agent finishes; do not poll. \
-When the agent asks a question, the call returns with status waiting and the question; answer it with {AGENT_SEND_TOOL}, deciding yourself when you can and asking the user only when the answer is theirs to give. \
-Call {LIST_AGENT_PROVIDERS_TOOL} first when unsure what is installed."
+When a CLI agent asks a question, the call returns with status waiting and the question; answer it with {AGENT_SEND_TOOL}, deciding yourself when you can and asking the user only when the answer is theirs to give. \
+Call {LIST_AGENT_PROVIDERS_TOOL} to see which providers this task may use and what they support."
                 ),
                 json!({
                     "type": "object",
                     "properties": {
                         "provider": {
                             "type": "string",
-                            "description": format!("Which external agent to use, from list_agent_providers (for example {ids})")
+                            "description": format!("Which agent to use, from list_agent_providers (for example {ids})")
                         },
                         "prompt": {
                             "type": "string",
@@ -254,7 +263,7 @@ Call {LIST_AGENT_PROVIDERS_TOOL} first when unsure what is installed."
                         },
                         "model": {
                             "type": "string",
-                            "description": "Optional model override for the provider; omit to use its own default"
+                            "description": "Optional model override for the provider. Call list_agent_providers to see available Maple models and each provider's defaults."
                         },
                         "effort": {
                             "type": "string",
@@ -268,9 +277,7 @@ Call {LIST_AGENT_PROVIDERS_TOOL} first when unsure what is installed."
                     "required": ["provider", "prompt"]
                 }),
             ),
-            format!(
-                "Hand a self-contained piece of work to an external coding agent such as {names}"
-            ),
+            format!("Hand a self-contained piece of work to another coding agent such as {names}"),
         ),
         (
             Action::Send,
@@ -317,7 +324,7 @@ When the agent asked a question, this answers it: the prompt answers a single qu
             Tool::new(
                 AGENT_CANCEL_TOOL,
                 format!(
-                    "Interrupt what an external agent is doing now, declining any question it waits on. The agent keeps its thread, so {AGENT_SEND_TOOL} can continue it later."
+                    "Interrupt what an external agent is doing now, declining any question it waits on. Stopping a turn frees its active concurrency slot while keeping the thread so {AGENT_SEND_TOOL} can continue it later."
                 ),
                 reference(),
             ),
@@ -327,7 +334,7 @@ When the agent asked a question, this answers it: the prompt answers a single qu
             Action::ListProviders,
             Tool::new(
                 LIST_AGENT_PROVIDERS_TOOL,
-                "List the external coding agents installed on this computer that a task may delegate to, with their version and sign-in state.",
+                "List the coding agents this task may delegate to, including available Maple models and CLI provider status.",
                 json!({
                     "type": "object",
                     "properties": {}

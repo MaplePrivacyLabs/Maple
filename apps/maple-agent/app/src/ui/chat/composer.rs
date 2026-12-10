@@ -791,19 +791,7 @@ impl ChatScreen {
                             .text_xs()
                             .text_color(gpui::rgb(theme::text_muted()))
                             .line_clamp(2)
-                            .child(
-                                if server.kind
-                                    == maple_agent::agent::AgentSessionIntegrationKind::Mcp
-                                    && server.name == "cua-driver"
-                                {
-                                    tr("settings-integration-cua-description")
-                                } else {
-                                    crate::ui::settings::saved_description(
-                                        &server.display_name,
-                                        &server.description,
-                                    )
-                                },
-                            ),
+                            .child(composer_integration_description(server)),
                     )
                 })
                 .when(!available, |column| {
@@ -915,6 +903,22 @@ impl ChatScreen {
             self.plan_collapsed.insert(session);
         }
         cx.notify();
+    }
+
+    pub(super) fn toggle_subagents_expanded(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.selected_session.clone() else {
+            return;
+        };
+        if !self.subagents_expanded.remove(&session) {
+            self.subagents_expanded.insert(session);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn subagents_card_expanded(&self) -> bool {
+        self.selected_session
+            .as_ref()
+            .is_some_and(|session| self.subagents_expanded.contains(session))
     }
 
     /// Pinned checklist of the latest todo list, or `None` without one.
@@ -1120,25 +1124,45 @@ impl ChatScreen {
     }
 
     /// The subagents working for this task, pinned above the composer.
-    /// `None` when none are working, which is the common case.
+    /// `None` when none are working, which is the common case. Starts
+    /// collapsed to its header so the card stack stays compact until opened.
     pub(super) fn render_subagents_card(&self, cx: &mut Context<Self>) -> Option<Div> {
         if self.subagents.is_empty() {
             return None;
         }
+        let expanded = self.subagents_card_expanded();
         let now = std::time::Instant::now();
         let header = div()
+            .id("subagents-card-header")
+            .debug_selector(|| "subagents-card-header".to_string())
+            .role(gpui::Role::DisclosureTriangle)
+            .aria_expanded(expanded)
             .flex()
             .items_center()
             .gap_2()
             .px_3()
             .py_2()
+            .cursor_pointer()
+            .hover_bg(gpui::rgb(theme::bg_elevated()))
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.toggle_subagents_expanded(cx);
+            }))
+            .child(icon(
+                if expanded {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                },
+                px(14.),
+                theme::text_secondary(),
+            ))
             .child(icon("users", px(14.), theme::text_secondary()))
             .child(
                 div()
                     .text_sm()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(gpui::rgb(theme::text_primary()))
-                    .child(tr("chat-external-agents")),
+                    .child(tr("chat-subagents")),
             )
             .child(
                 div()
@@ -1149,19 +1173,28 @@ impl ChatScreen {
                         [("count", self.subagents.len().into())],
                     )),
             );
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .mb_2()
-                .rounded(theme::RADIUS_SM)
-                .bg(gpui::rgb(theme::bg_tool_card()))
-                .border_1()
-                .border_color(gpui::rgb(theme::border_subtle()))
-                .overflow_hidden()
-                .child(header)
-                .child(div().flex().flex_col().gap_1().px_3().pb_2().children(
-                    self.subagents.iter().map(|subagent| {
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .mb_2()
+            .rounded(theme::RADIUS_SM)
+            .bg(gpui::rgb(theme::bg_tool_card()))
+            .border_1()
+            .border_color(gpui::rgb(theme::border_subtle()))
+            .overflow_hidden()
+            .child(header);
+        if expanded {
+            card = card.child(
+                div()
+                    .id("subagents-card-body")
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .px_3()
+                    .pb_2()
+                    .max_h(px(200.))
+                    .overflow_y_scroll()
+                    .children(self.subagents.iter().map(|subagent| {
                         let on_stop = subagent.external.as_ref().map(|external| {
                             let agent_id = external.agent_id.clone();
                             let listener =
@@ -1171,9 +1204,10 @@ impl ChatScreen {
                             Box::new(listener) as super::transcript::StopHandler
                         });
                         render_subagent_row(subagent, now, on_stop)
-                    }),
-                )),
-        )
+                    })),
+            );
+        }
+        Some(card)
     }
 
     pub(super) fn render_plan_card(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -1878,6 +1912,25 @@ pub(super) struct SideThreadTurn {
 pub(super) struct SlashEntry {
     pub(super) name: String,
     pub(super) description: String,
+}
+
+/// What an Integrations menu row says under its name, in the person's
+/// language: a curated integration's translated card description, or a
+/// catalog app's translated summary.
+pub(super) fn composer_integration_description(
+    server: &maple_agent::agent::AgentSessionMcpServer,
+) -> SharedString {
+    use maple_agent::agent::AgentSessionIntegrationKind;
+    let is_external_agent = server.kind == AgentSessionIntegrationKind::ExternalAgent;
+    let is_computer_use =
+        server.kind == AgentSessionIntegrationKind::Mcp && server.name == "cua-driver";
+    if is_external_agent || is_computer_use {
+        return crate::ui::settings::presentation::integration_description(
+            &server.name,
+            &server.description,
+        );
+    }
+    crate::ui::settings::saved_description(&server.display_name, &server.description)
 }
 
 /// Built-in and skill commands matching a "/" token, capped for the popup.

@@ -246,6 +246,7 @@ fn a_prompt_without_a_call_id_reads_and_writes_as_before() {
     let earlier = json!({"reason": "sendsOut", "tool": "bash", "action": "git push"});
     let prompt: AgentPermissionPrompt = serde_json::from_value(earlier.clone()).unwrap();
     assert_eq!(prompt.call_id, None);
+    assert_eq!(prompt.subagent, None);
     assert_eq!(serde_json::to_value(&prompt).unwrap(), earlier);
     let named = AgentPermissionPrompt {
         call_id: Some("call".into()),
@@ -288,6 +289,7 @@ struct Scripted {
 enum Reply {
     Answers(Box<ClassifierResult>),
     Fails,
+    RateLimited,
 }
 
 #[async_trait]
@@ -301,6 +303,9 @@ impl ClassifyFn for Scripted {
         self.asked.lock().unwrap().push((model.id.clone(), context));
         match self.replies.lock().unwrap().pop_front() {
             Some(Reply::Answers(result)) => *result,
+            Some(Reply::RateLimited) => {
+                ClassifierResult::failed(model, ClassifierStopReason::Error, RATE_LIMIT_MESSAGE)
+            }
             _ => ClassifierResult::failed(model, ClassifierStopReason::Error, "nope"),
         }
     }
@@ -375,8 +380,10 @@ fn bash(command: &str) -> ToolCall {
 }
 
 async fn check(gate: &PermissionGate, call: &ToolCall) -> Option<BeforeToolCallResult> {
-    gate.check(call, None, "/work", &CancellationToken::new())
+    gate.check(call, None, "/work", &CancellationToken::new(), None)
         .await
+        .err()
+        .map(|refusal| BeforeToolCallResult::block(refusal.for_model()))
 }
 
 const CARD_ALLOW: &str = r#"{"answers":{"permission":{"answers":["Allow once"]}}}"#;
@@ -526,7 +533,7 @@ async fn stopping_the_run_blocks_a_call_waiting_on_the_card() {
     let waiting = {
         let cancel = cancel.clone();
         tokio::spawn(async move {
-            gate.check(&bash("git push -f"), None, "/work", &cancel)
+            gate.check(&bash("git push -f"), None, "/work", &cancel, None)
                 .await
         })
     };
@@ -534,9 +541,7 @@ async fn stopping_the_run_blocks_a_call_waiting_on_the_card() {
         tokio::task::yield_now().await;
     }
     cancel.cancel();
-    let decision = waiting.await.unwrap().unwrap();
-    assert!(decision.block);
-    assert_eq!(decision.reason.as_deref(), Some(STOPPED));
+    assert_eq!(waiting.await.unwrap(), Err(Refusal::Stopped));
     assert_eq!(questions.pending_count().await, 0);
 }
 
@@ -637,4 +642,32 @@ async fn in_auto_what_the_agents_own_review_asks_about_goes_to_the_user() {
     assert_eq!(agent_request(&failing).await, Ok(()));
     assert_eq!(classifier.asked.lock().unwrap().len(), 1);
     assert_eq!(shown_reason(&sink), AgentPermissionReason::Uncertain);
+}
+
+#[tokio::test]
+async fn rate_limited_primary_classifier_retries_without_calling_fallback() {
+    let (gate, classifier, sink) = gate(
+        AUTO,
+        vec![Reply::RateLimited, reply(answers(NO_HAZARD, OBSERVE))],
+        CARD_DENY,
+    );
+    let call = ToolCall {
+        tool_call_id: "call-1".into(),
+        tool_name: "web_search".into(),
+        input: json!({"query": "x25519mlkem768"}),
+    };
+    assert_eq!(
+        gate.check(&call, None, "/work", &CancellationToken::new(), None)
+            .await,
+        Ok(())
+    );
+    let asked: Vec<String> = classifier
+        .asked
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(model, _)| model.clone())
+        .collect();
+    assert_eq!(asked, vec![CLASSIFIER_MODEL, CLASSIFIER_MODEL]);
+    assert!(sink.shown.lock().unwrap().is_empty());
 }

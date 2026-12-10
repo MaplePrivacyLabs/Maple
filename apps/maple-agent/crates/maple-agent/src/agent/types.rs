@@ -408,6 +408,21 @@ pub struct AgentPermissionPrompt {
     /// none, and the request then marks no row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call_id: Option<String>,
+    /// The parent transcript row and the name of the child asking about its own call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<AgentSubagentPermission>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSubagentPermission {
+    /// The live transcript row for the subagent's current turn.
+    pub row: AgentLiveRowIdentity,
+    /// The stored tool row for the parent call, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persisted: Option<AgentPersistedRowIdentity>,
+    /// Display name with its agent ID, such as "Maple (maple-1)".
+    pub name: String,
 }
 
 /// Why a tool call needs the user. The interface words it in its language.
@@ -897,6 +912,9 @@ pub struct AgentSubagent {
 pub struct ExternalAgentRef {
     pub provider: String,
     pub agent_id: String,
+    /// The model name shown for a Maple subagent, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// Where a tool result carries an external agent's activity.
@@ -909,6 +927,9 @@ pub const EXTERNAL_AGENT_ACTIVITY_KEY: &str = "mapleExternalAgent";
 pub struct ExternalAgentActivity {
     pub provider: String,
     pub agent_id: String,
+    /// The model label used for the turn, when the provider runs a named model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
     /// `running`, `waiting` (on its caller's answer), `completed`,
@@ -934,9 +955,40 @@ pub struct ExternalAgentActivity {
     /// Questions the agent asked that wait for its caller's answer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub questions: Vec<ActivityQuestion>,
-    /// What the agent asked to do this turn and was not allowed, and why.
+    /// Model-facing refusals in this turn, also kept for older viewers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub declined: Vec<String>,
+    /// Refusals in this turn for the viewer to format in its language.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(deserialize_with = "ExternalAgentActivity::deserialize_refusals")]
+    pub refusals: Vec<ActivityRefusal>,
+}
+
+impl ExternalAgentActivity {
+    fn deserialize_refusals<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<ActivityRefusal>, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        Ok(serde_json::from_value(value).unwrap_or_default())
+    }
+}
+
+/// An action the external agent was not allowed to take.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityRefusal {
+    pub action: String,
+    pub kind: ActivityRefusalKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ActivityRefusalKind {
+    Declined,
+    NoInterface,
+    ModeChange,
 }
 
 /// A question an agent asked, as its caller answers it.

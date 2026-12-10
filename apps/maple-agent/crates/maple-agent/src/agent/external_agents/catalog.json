@@ -128,5 +128,14 @@
       "versionFailed": "Maple could not run `agy --version`: {error}",
       "signInHint": "Antigravity is not signed in. Sign in to Antigravity on this computer, then try again."
     }
+  },
+  {
+    "id": "maple",
+    "name": "Maple",
+    "description": "Let a task hand work to another Maple model with its own context. Nothing to install or sign in to.",
+    "summary": "Runs another Maple model in this task with its own context, under this task's permission mode. It can read and search files, run commands, edit and write files, and use the web, as far as this task's tool settings allow, and use the MCP servers enabled for this task. It has no Python, computer use or subagents of its own, and asks any questions in its reply.",
+    "icon": "icons/maple-square-mark.svg",
+    "transport": "native",
+    "approvals": "task"
   }
 ]

@@ -790,6 +790,8 @@ settings-integration-cua-name = Uso de la computadora
 settings-integration-cua-description = Permite que Maple vea tu pantalla y use las aplicaciones de esta computadora por ti: hacer clic, escribir y desplazarse.
 settings-integration-codex-description = Permite que una tarea delegue trabajo a la CLI de Codex instalada en esta computadora, con su propia cuenta.
 settings-integration-claude-description = Permite que una tarea delegue trabajo a la CLI de Claude Code instalada en esta computadora, con su propia cuenta.
+settings-integration-maple-description = Permite que una tarea delegue trabajo a otro modelo de Maple con su propio contexto. No necesitas instalar nada ni iniciar sesión.
+settings-integration-built-in = Integrado
 settings-billing-renews = Se renueva el { $date }
 settings-billing-expires = Vence el { $date }
 settings-billing-month = mes
@@ -1409,7 +1411,7 @@ chat-setup-integrations = Configura en Configuración → Integraciones
 chat-manage-integrations = Administrar integraciones…
 chat-side-thread-hint = Hilo secundario; los mensajes permanecen aquí hasta que presiones Esc
 chat-thinking = Pensando…
-chat-external-agents = Agentes externos
+chat-subagents = Subagentes
 chat-plan = Plan
 chat-starting = Iniciando Maple…
 chat-opening-task = Abriendo tarea…
@@ -1475,6 +1477,7 @@ chat-usage-limit-title = Uso agotado
 chat-usage-limit-body = Consulta tus opciones en Facturación para seguir trabajando.
 chat-question-label = Pregunta de Maple
 chat-permission-label = ¿Permitir esta acción?
+chat-subagent-permission-label = ¿Permitir que { $agent } haga esto?
 chat-permission-allow = Permitir una vez
 chat-permission-deny = Rechazar
 chat-permission-note-placeholder = O dile a Maple qué hacer en su lugar…
@@ -1782,6 +1785,11 @@ chat-month-10 = oct
 chat-month-11 = nov
 chat-month-12 = dic
 chat-external-permission = esperando a que realices esta acción: { $action }
+chat-external-not-approved = Sin aprobación
+chat-external-declined = { $action } — Rechazaste esta acción.
+chat-external-declined-with-note = { $action } — Rechazaste esta acción: { $note }
+chat-external-no-approval-interface = { $action } — Ninguna aplicación conectada pudo pedirte permiso.
+chat-external-mode-change-refused = Maple mantuvo al agente en el modo de permisos de la tarea.
 chat-command-exit = { " " }(salida { $code })
 chat-message-date = { $day } { $month }, { $time }
 
@@ -1876,12 +1884,19 @@ runtime-timeline-agent-send = Agente externo: continuar
 runtime-timeline-agent-status = Agente externo: estado
 runtime-timeline-agent-cancel = Agente externo: detener
 runtime-timeline-agent-providers = Agente externo: proveedores
+runtime-timeline-subagent-start = Subagente de Maple: iniciar
+runtime-timeline-subagent-send = Subagente de Maple: continuar
+runtime-timeline-subagent-status = Subagente de Maple: estado
+runtime-timeline-subagent-cancel = Subagente de Maple: detener
 
 # External-agent identifiers and provider names remain unchanged.
 runtime-timeline-external-undelivered = No se pudo reanudar la tarea. Envía un mensaje para leer el resultado del agente.
 runtime-timeline-external-completed = El agente externo { $name } ({ $provider }) terminó.
 runtime-timeline-external-failed = El agente externo { $name } ({ $provider }) falló.
 runtime-timeline-external-cancelled = Se interrumpió al agente externo { $name } ({ $provider }).
+runtime-timeline-subagent-completed = El subagente de Maple { $name } ({ $model }) terminó.
+runtime-timeline-subagent-failed = El subagente de Maple { $name } ({ $model }) falló.
+runtime-timeline-subagent-cancelled = Se interrumpió al subagente de Maple { $name } ({ $model }).
 
 runtime-error-host-disconnected-current = Se desconectó el host de Maple
 

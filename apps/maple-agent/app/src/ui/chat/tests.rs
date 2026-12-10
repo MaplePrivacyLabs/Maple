@@ -1711,6 +1711,105 @@ mod state_tests {
         });
     }
 
+    #[gpui::test]
+    fn subagents_card_starts_collapsed_and_toggles_per_session(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        use maple_agent::agent::AgentSubagent;
+
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            this.set_subagents(
+                vec![AgentSubagent {
+                    id: "maple-1".to_string(),
+                    task: "Research protocols".to_string(),
+                    background: true,
+                    elapsed_ms: 1_000,
+                    activity: Some("Searching".to_string()),
+                    external: None,
+                }],
+                cx,
+            );
+            assert!(this.render_subagents_card(cx).is_some());
+            assert!(!this.subagents_card_expanded());
+
+            this.toggle_subagents_expanded(cx);
+            assert!(this.subagents_card_expanded());
+
+            // Another task starts collapsed independently.
+            this.selected_session = Some("s2".to_string());
+            assert!(!this.subagents_card_expanded());
+
+            // Switching back keeps the first task expanded until collapsed again.
+            this.selected_session = Some("s1".to_string());
+            assert!(this.subagents_card_expanded());
+            this.toggle_subagents_expanded(cx);
+            assert!(!this.subagents_card_expanded());
+        });
+    }
+
+    #[gpui::test]
+    fn parent_finish_keeps_background_subagent_approval_cards(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        use maple_agent::agent::{
+            AgentLiveRowIdentity, AgentPermissionPrompt, AgentPermissionReason, AgentQuestion,
+            AgentRunEvent, AgentRunTerminal, AgentSubagentPermission,
+        };
+
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            this.active_runs.insert("s1".into(), "r1".into());
+            this.pending_questions
+                .push(crate::backend::PendingQuestion {
+                    session_id: "s1".into(),
+                    request_id: "q-parent".into(),
+                    questions: vec![AgentQuestion {
+                        id: "q".into(),
+                        header: "Question".into(),
+                        question: "Which file?".into(),
+                        options: Vec::new(),
+                        multi_select: false,
+                        permission: None,
+                    }],
+                });
+            this.pending_questions
+                .push(crate::backend::PendingQuestion {
+                    session_id: "s1".into(),
+                    request_id: "q-subagent".into(),
+                    questions: vec![AgentQuestion {
+                        id: "permission".into(),
+                        header: "Allow this action?".into(),
+                        question: "Allow?".into(),
+                        options: Vec::new(),
+                        multi_select: false,
+                        permission: Some(AgentPermissionPrompt {
+                            reason: AgentPermissionReason::Uncertain,
+                            tool: "bash".into(),
+                            action: "touch file".into(),
+                            call_id: None,
+                            subagent: Some(AgentSubagentPermission {
+                                row: AgentLiveRowIdentity {
+                                    run_id: "external-maple-1".into(),
+                                    occurrence: 1,
+                                },
+                                persisted: None,
+                                name: "Ergo (maple-1)".into(),
+                            }),
+                        }),
+                    }],
+                });
+
+            this.handle_run_event(
+                "s1",
+                "r1",
+                AgentRunEvent::Finished(AgentRunTerminal::Completed),
+                cx,
+            );
+
+            assert_eq!(this.pending_questions.len(), 1);
+            assert_eq!(this.pending_questions[0].request_id, "q-subagent");
+        });
+    }
+
     /// A snapshot describes the moment it was asked for. A row that an
     /// event added while the snapshot was in flight must survive it;
     /// nothing re-creates a wiped row until the task is reopened.
@@ -2324,6 +2423,7 @@ mod state_tests {
                     .to_vec(),
                 permission: Some(maple_agent::agent::AgentPermissionPrompt {
                     call_id: call.map(str::to_owned),
+                    subagent: None,
                     reason: maple_agent::agent::AgentPermissionReason::SendsOut,
                     tool: "bash".to_string(),
                     action: "git push".to_string(),
@@ -2637,6 +2737,97 @@ mod state_tests {
             this.handle_service_event(permission_event("p4", None), cx);
             assert_eq!(this.waiting_step(), None);
             assert_eq!(this.permission_answer_intent("Allow once"), None);
+        });
+    }
+
+    #[gpui::test]
+    fn repeated_child_approvals_mark_the_same_row_without_settling_it(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            this.selected_session = Some("s1".into());
+            let identity = maple_agent::agent::AgentLiveRowIdentity {
+                run_id: "external-maple-1".into(),
+                occurrence: 2,
+            };
+            let stored = maple_agent::agent::AgentPersistedRowIdentity {
+                task_id: "s1".into(),
+                rows_epoch: 1,
+                row_seq: 2,
+                update_seq: 3,
+            };
+            let row = AgentTimelineItem {
+                status: Some("running".into()),
+                live: Some(identity.clone()),
+                ..item("child-turn", "tool", None)
+            };
+            this.replace_timeline(vec![user_item("u1", "Delegate"), row.clone()]);
+            assert!(!this.is_run_active());
+
+            let child_permission = |request_id| {
+                let mut event = permission_event(request_id, None);
+                let AgentServiceEvent::Question { questions, .. } = &mut event else {
+                    unreachable!()
+                };
+                questions[0].permission.as_mut().unwrap().subagent =
+                    Some(maple_agent::agent::AgentSubagentPermission {
+                        row: identity.clone(),
+                        persisted: Some(stored.clone()),
+                        name: "Maple (maple-1)".into(),
+                    });
+                event
+            };
+            this.handle_service_event(child_permission("first"), cx);
+            assert_eq!(this.waiting_step(), Some(1));
+            assert_eq!(
+                this.step_asked(1, this.waiting_step()),
+                Some(step::Asked::Waiting)
+            );
+            let prompt = this.current_permission().unwrap();
+            assert!(
+                transcript::permission_card_label(prompt, &this.messages)
+                    .contains("Maple (maple-1)")
+            );
+            let decision = this.permission_answer_intent("Deny");
+            assert_eq!(decision, None);
+            this.finish_question_answer("first".into(), decision, Ok(true), cx);
+            assert_eq!(this.step_asked(1, this.waiting_step()), None);
+
+            this.apply_incoming_item(
+                "s1",
+                AgentTimelineItem {
+                    persisted: Some(stored.clone()),
+                    ..row
+                },
+                cx,
+            );
+            assert_eq!(this.timeline[1].id, "stored:s1:1:2");
+            // The background launcher's completion also updates the stored
+            // row, using its own live identity and a newer update sequence.
+            this.apply_incoming_item(
+                "s1",
+                AgentTimelineItem {
+                    status: Some("completed".into()),
+                    live: Some(maple_agent::agent::AgentLiveRowIdentity {
+                        run_id: "parent-run".into(),
+                        occurrence: 5,
+                    }),
+                    persisted: Some(maple_agent::agent::AgentPersistedRowIdentity {
+                        update_seq: 4,
+                        ..stored.clone()
+                    }),
+                    ..item("child-turn", "tool", None)
+                },
+                cx,
+            );
+            this.handle_service_event(child_permission("second"), cx);
+            assert_eq!(
+                this.step_asked(1, this.waiting_step()),
+                Some(step::Asked::Waiting)
+            );
+            let decision = this.permission_answer_intent("Allow once");
+            this.finish_question_answer("second".into(), decision, Ok(true), cx);
+            assert!(this.step_permissions.is_empty());
         });
     }
 
@@ -5939,6 +6130,34 @@ mod state_tests {
         let rows = draft_mcp_rows(vec![mcp_server("docs", false)], &[]);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "docs");
+    }
+
+    /// Maple switched on in Settings is on for a new task's draft, with
+    /// nothing to set up, and its row reads in the person's language; off
+    /// in Settings, the draft has no Maple row.
+    #[test]
+    fn test_draft_rows_offer_maple_only_while_settings_enable_it() {
+        use maple_agent::agent::AgentIntegrationAvailability;
+        let _locale = crate::ui::i18n::TestLocalizationGuard::enable();
+        let mut maple =
+            integration_card("maple", AgentIntegrationAvailability::Available, None, true);
+        maple.name = "Maple".to_string();
+        let rows = draft_mcp_rows(Vec::new(), std::slice::from_ref(&maple));
+        let [row] = &rows[..] else {
+            panic!("one Maple row: {rows:?}");
+        };
+        assert_eq!(row.name, "maple");
+        assert_eq!(row.display_name, "Maple");
+        assert_eq!(row.kind, AgentSessionIntegrationKind::ExternalAgent);
+        assert!(row.enabled && row.available);
+        crate::ui::i18n::apply_preference(Some("de"));
+        assert!(
+            crate::ui::chat::composer::composer_integration_description(row)
+                .starts_with("Erlaube einer Aufgabe, Arbeit an ein anderes Maple-Modell")
+        );
+
+        maple.enabled_for_new_tasks = false;
+        assert!(draft_mcp_rows(Vec::new(), &[maple]).is_empty());
     }
 
     /// The integrations chip on the draft goes through the same handler

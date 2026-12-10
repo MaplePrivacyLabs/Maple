@@ -835,6 +835,9 @@ settings-integration-cua-name = Computer use
 settings-integration-cua-description = Let Maple see your screen and use apps on this computer for you: clicking, typing and scrolling.
 settings-integration-codex-description = Let a task hand work to the Codex CLI installed on this computer, with its own account.
 settings-integration-claude-description = Let a task hand work to the Claude Code CLI installed on this computer, with its own account.
+settings-integration-maple-description = Let a task hand work to another Maple model with its own context. Nothing to install or sign in to.
+# The status badge of an integration that comes with Maple, so there is nothing to install or detect.
+settings-integration-built-in = Built in
 # $date is a formatted date.
 settings-billing-renews = Renews { $date }
 # $date is a formatted date.
@@ -1516,7 +1519,7 @@ chat-setup-integrations = Set up in Settings → Integrations
 chat-manage-integrations = Manage integrations…
 chat-side-thread-hint = Side thread; messages stay here until Esc
 chat-thinking = Thinking…
-chat-external-agents = External agents
+chat-subagents = Subagents
 chat-plan = Plan
 chat-starting = Starting Maple…
 chat-opening-task = Opening task…
@@ -1590,6 +1593,8 @@ chat-usage-limit-title = Out of usage
 chat-usage-limit-body = See your options in Billing so you can keep working.
 chat-question-label = Question from Maple
 chat-permission-label = Allow this action?
+# $agent is the provider name and subagent ID, such as Maple (maple-1).
+chat-subagent-permission-label = Allow { $agent } to do this?
 chat-permission-allow = Allow once
 chat-permission-deny = Deny
 chat-permission-note-placeholder = Or tell Maple what to do instead…
@@ -1933,6 +1938,14 @@ chat-month-11 = Nov
 chat-month-12 = Dec
 # $action is unmodified provider text describing the request.
 chat-external-permission = waiting for you to { $action }
+chat-external-not-approved = Not approved
+# $action is the unmodified command, path, or other action the agent requested.
+chat-external-declined = { $action } — You declined this.
+# $action is the requested action. $note is the user’s unmodified explanation.
+chat-external-declined-with-note = { $action } — You declined this: { $note }
+# $action is the unmodified action that needed approval.
+chat-external-no-approval-interface = { $action } — No connected app could ask for approval.
+chat-external-mode-change-refused = Maple kept the agent in the task’s permission mode.
 # $code is a process exit code. Keep the leading space.
 chat-command-exit = { " " }(exit { $code })
 # $month is a translated month name; $day is a number; $time is the time as HH:MM.
@@ -2041,6 +2054,10 @@ runtime-timeline-agent-send = External agent: continue
 runtime-timeline-agent-status = External agent: status
 runtime-timeline-agent-cancel = External agent: stop
 runtime-timeline-agent-providers = External agent: providers
+runtime-timeline-subagent-start = Maple subagent: start
+runtime-timeline-subagent-send = Maple subagent: continue
+runtime-timeline-subagent-status = Maple subagent: status
+runtime-timeline-subagent-cancel = Maple subagent: stop
 
 # External-agent identifiers and provider names remain unchanged.
 runtime-timeline-external-undelivered = The task could not be resumed. Send a message to read the agent's result.
@@ -2050,6 +2067,12 @@ runtime-timeline-external-completed = External agent { $name } ({ $provider }) f
 runtime-timeline-external-failed = External agent { $name } ({ $provider }) failed.
 # $name is the external agent name and $provider is its provider. Neither is translated.
 runtime-timeline-external-cancelled = External agent { $name } ({ $provider }) was interrupted.
+# $name is the Maple subagent ID and $model is its model name. Neither is translated.
+runtime-timeline-subagent-completed = Maple subagent { $name } ({ $model }) finished.
+# $name is the Maple subagent ID and $model is its model name. Neither is translated.
+runtime-timeline-subagent-failed = Maple subagent { $name } ({ $model }) failed.
+# $name is the Maple subagent ID and $model is its model name. Neither is translated.
+runtime-timeline-subagent-cancelled = Maple subagent { $name } ({ $model }) was interrupted.
 
 runtime-error-host-disconnected-current = The Maple host disconnected
 
