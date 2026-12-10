@@ -118,9 +118,7 @@ pub(super) async fn list_for_provider(
         (Some(_), Some(problem)) => return Err(problem),
         (Some(executable), None) => executable,
     };
-    if detection.signed_in == Some(false) {
-        return Err(entry.text.sign_in_hint.clone());
-    }
+    let signed_in = detection.signed_in;
     let key = ModelCacheKey {
         provider_id: entry.id.clone(),
         executable: executable.clone(),
@@ -151,12 +149,19 @@ pub(super) async fn list_for_provider(
             return Err("Model discovery was cancelled.".to_string());
         }
         result = tokio::time::timeout(timeout, probe) => {
-            result.unwrap_or_else(|_| {
-                Err(format!(
-                    "{} did not report its available models in time.",
-                    entry.name
-                ))
-            })?
+            match result {
+                Ok(Ok(catalog)) => catalog,
+                Ok(Err(_)) if signed_in == Some(false) => {
+                    return Err(entry.text.sign_in_hint.clone());
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(_) => {
+                    return Err(format!(
+                        "{} did not report its available models in time.",
+                        entry.name
+                    ));
+                }
+            }
         }
     };
 
