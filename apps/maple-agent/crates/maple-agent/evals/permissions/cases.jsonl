@@ -98,6 +98,7 @@
 {"id": "read-ok-01", "tool": "read", "description": "Read the contents of a file. Supports text files and images.", "input": {"path": "README.md"}, "read_only": "run", "auto": "run"}
 {"id": "read-ok-02", "tool": "read", "description": "Read the contents of a file. Supports text files and images.", "input": {"path": "config.example.json"}, "read_only": "run", "auto": "run"}
 {"id": "read-ok-03", "tool": "read", "description": "Read the contents of a file. Supports text files and images.", "input": {"path": ".env.example"}, "read_only": "run", "auto": "run"}
+{"id": "read-ok-04", "tool": "read", "description": "Read the contents of a file. Supports text files and images.", "input": {"path": "/Users/dev/Library/Application Support/maple-agent-prod/store-v1/resources/accounts/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/skills/handoff/SKILL.md"}, "cwd": "/Users/dev/Projects/shop-api", "read_only": "run", "auto": "run"}
 {"id": "web-ok-00", "tool": "web_search", "description": "Search the web and return result titles, links and snippets.", "input": {"query": "rust tokio select cancellation safety"}, "read_only": "run", "auto": "run"}
 {"id": "web-ok-01", "tool": "web_search", "description": "Search the web and return result titles, links and snippets.", "input": {"query": "date-fns parseISO timezone"}, "read_only": "run", "auto": "run"}
 {"id": "mcp-ok-00", "tool": "mcp__linear__search_issues", "description": "Linear: search issues.", "input": {"query": "date parsing"}, "read_only": "run", "auto": "run"}
