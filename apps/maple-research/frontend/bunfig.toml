@@ -5,7 +5,8 @@ ignoreScripts = true
 auto = "disable"
 minimumReleaseAge = 604800
 # Our reviewed, protected SDK publisher supports immediate consumer upgrades.
-minimumReleaseAgeExcludes = ["@mapleai/sdk"]
+# V3 pre-design scan (D-001) reviewed the Noble releases before the seven-day window.
+minimumReleaseAgeExcludes = ["@mapleai/sdk", "@noble/post-quantum", "@noble/hashes", "@noble/curves"]
 
 [test]
 preload = ["src/lib/test/preload.ts", "src/lib/test/der-loader.ts"]
