@@ -2986,11 +2986,10 @@ mod tests {
         Box::pin(stream::iter(events))
     }
 
-    async fn mount_delayed_session_with_no_request(server: &MockServer, server_secret: [u8; 32]) {
+    async fn mount_delayed_session_with_no_request(server: &MockServer) {
         Mock::given(method("POST"))
-            .and(path("/v2/session"))
+            .and(path("/v3/session"))
             .respond_with(SessionResponder {
-                server_secret,
                 state: None,
                 delay: Some(std::time::Duration::from_millis(500)),
             })
@@ -3011,7 +3010,7 @@ mod tests {
                 if server.received_requests().await.is_some_and(|requests| {
                     requests
                         .iter()
-                        .any(|request| request.url.path() == "/v2/session")
+                        .any(|request| request.url.path() == "/v3/session")
                 }) {
                     return;
                 }
@@ -3072,9 +3071,8 @@ mod tests {
     async fn prepared_handoff_filters_mismatched_untrusted_grant_targets_locally() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path("/v2/session"))
+            .and(path("/v3/session"))
             .respond_with(SessionResponder {
-                server_secret: [0x89; 32],
                 state: None,
                 delay: None,
             })
@@ -3118,9 +3116,8 @@ mod tests {
             }),
         );
         Mock::given(method("POST"))
-            .and(path("/v2/session"))
+            .and(path("/v3/session"))
             .respond_with(SessionResponder {
-                server_secret: [0x8a; 32],
                 state: Some(state.clone()),
                 delay: None,
             })
@@ -3197,9 +3194,8 @@ mod tests {
     async fn native_handoff_rejects_stale_anonymous_generation_before_network_use() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path("/v2/session"))
+            .and(path("/v3/session"))
             .respond_with(SessionResponder {
-                server_secret: [0x8b; 32],
                 state: None,
                 delay: None,
             })
@@ -3235,9 +3231,8 @@ mod tests {
     async fn native_handoff_rejects_a_replaced_transport_session_before_network_use() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path("/v2/session"))
+            .and(path("/v3/session"))
             .respond_with(SessionResponder {
-                server_secret: [0x8c; 32],
                 state: None,
                 delay: None,
             })
@@ -3282,9 +3277,8 @@ mod tests {
             std::time::Duration::from_millis(500),
         );
         Mock::given(method("POST"))
-            .and(path("/v2/session"))
+            .and(path("/v3/session"))
             .respond_with(SessionResponder {
-                server_secret: [0x8d; 32],
                 state: Some(state.clone()),
                 delay: None,
             })
@@ -3354,9 +3348,8 @@ mod tests {
             std::time::Duration::from_millis(500),
         );
         Mock::given(method("POST"))
-            .and(path("/v2/session"))
+            .and(path("/v3/session"))
             .respond_with(SessionResponder {
-                server_secret: [0x9a; 32],
                 state: Some(state.clone()),
                 delay: None,
             })
@@ -3444,9 +3437,8 @@ mod tests {
     async fn failed_native_handoff_is_not_retried_and_retires_ambiguous_session() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path("/v2/session"))
+            .and(path("/v3/session"))
             .respond_with(SessionResponder {
-                server_secret: [0x8e; 32],
                 state: None,
                 delay: None,
             })
@@ -3472,7 +3464,7 @@ mod tests {
         assert!(client.current_transport_session().unwrap().is_none());
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].url.path(), "/v2/session");
+        assert_eq!(requests[0].url.path(), "/v3/session");
         assert_eq!(requests[1].url.path(), "/v2/request");
     }
 
@@ -3753,9 +3745,8 @@ mod tests {
         );
         state.queue_json_response(200, serde_json::json!({ "object": "list", "data": [] }));
         Mock::given(method("POST"))
-            .and(path("/v2/session"))
+            .and(path("/v3/session"))
             .respond_with(SessionResponder {
-                server_secret: [0x75; 32],
                 state: Some(state.clone()),
                 delay: None,
             })
@@ -3801,9 +3792,8 @@ mod tests {
     async fn inference_transport_does_not_follow_redirects_outside_the_send_budget() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path("/v2/session"))
+            .and(path("/v3/session"))
             .respond_with(SessionResponder {
-                server_secret: [0x76; 32],
                 state: None,
                 delay: None,
             })
@@ -3840,9 +3830,8 @@ mod tests {
     async fn explicit_inference_api_key_is_never_installed_as_client_state() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path("/v2/session"))
+            .and(path("/v3/session"))
             .respond_with(SessionResponder {
-                server_secret: [0x77; 32],
                 state: None,
                 delay: None,
             })
@@ -3865,7 +3854,7 @@ mod tests {
         assert!(client.session_manager.get_api_key().unwrap().is_none());
         let received = server.received_requests().await.unwrap();
         assert_eq!(received.len(), 2);
-        assert_eq!(received[0].url.path(), "/v2/session");
+        assert_eq!(received[0].url.path(), "/v3/session");
         assert_eq!(received[1].url.path(), "/v2/request");
         assert!(!received[1].headers.contains_key(header::AUTHORIZATION));
         assert!(!received[1].headers.contains_key(header::COOKIE));
@@ -3879,7 +3868,7 @@ mod tests {
     #[tokio::test]
     async fn superseded_bearer_during_session_establishment_is_never_sent() {
         let server = MockServer::start().await;
-        mount_delayed_session_with_no_request(&server, [0x81; 32]).await;
+        mount_delayed_session_with_no_request(&server).await;
         let client = Arc::new(OpenSecretClient::new(server.uri()).unwrap());
         client
             .set_tokens("old-access".to_string(), Some("old-refresh".to_string()))
@@ -3901,13 +3890,13 @@ mod tests {
         ));
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].url.path(), "/v2/session");
+        assert_eq!(requests[0].url.path(), "/v3/session");
     }
 
     #[tokio::test]
     async fn superseded_stored_api_key_during_session_establishment_is_never_sent() {
         let server = MockServer::start().await;
-        mount_delayed_session_with_no_request(&server, [0x82; 32]).await;
+        mount_delayed_session_with_no_request(&server).await;
         let client = Arc::new(
             OpenSecretClient::new_with_api_key(server.uri(), "old-api-key".to_string()).unwrap(),
         );
@@ -3926,13 +3915,13 @@ mod tests {
         ));
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].url.path(), "/v2/session");
+        assert_eq!(requests[0].url.path(), "/v3/session");
     }
 
     #[tokio::test]
     async fn cleared_resumption_during_session_establishment_is_never_sent() {
         let server = MockServer::start().await;
-        mount_delayed_session_with_no_request(&server, [0x83; 32]).await;
+        mount_delayed_session_with_no_request(&server).await;
         let client = Arc::new(OpenSecretClient::new(server.uri()).unwrap());
         client
             .set_tokens("old-access".to_string(), Some("old-refresh".to_string()))
@@ -3952,7 +3941,7 @@ mod tests {
         ));
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].url.path(), "/v2/session");
+        assert_eq!(requests[0].url.path(), "/v3/session");
     }
 
     #[tokio::test]
@@ -3976,9 +3965,8 @@ mod tests {
             );
         }
         Mock::given(method("POST"))
-            .and(path("/v2/session"))
+            .and(path("/v3/session"))
             .respond_with(SessionResponder {
-                server_secret: [0x78; 32],
                 state: Some(state.clone()),
                 delay: None,
             })
@@ -4027,9 +4015,8 @@ mod tests {
         let state = TestV2ServerState::new();
         state.queue_json_response(401, serde_json::json!({ "error": "rejected" }));
         Mock::given(method("POST"))
-            .and(path("/v2/session"))
+            .and(path("/v3/session"))
             .respond_with(SessionResponder {
-                server_secret: [0x79; 32],
                 state: Some(state.clone()),
                 delay: None,
             })
@@ -4052,7 +4039,7 @@ mod tests {
         assert_eq!(state.captured_requests().len(), 1);
         let outer = server.received_requests().await.unwrap();
         assert_eq!(outer.len(), 2);
-        assert_eq!(outer[0].url.path(), "/v2/session");
+        assert_eq!(outer[0].url.path(), "/v3/session");
         assert_eq!(outer[1].url.path(), "/v2/request");
     }
 

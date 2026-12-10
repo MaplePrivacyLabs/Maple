@@ -6,8 +6,6 @@ use chacha20poly1305::{
 };
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
-use x25519_dalek::{EphemeralSecret, PublicKey};
 use zeroize::ZeroizeOnDrop;
 
 use super::{envelope::RequestId, Result, TransportV2Error};
@@ -19,8 +17,8 @@ pub(super) const RECORD_TAG_BYTES: usize = 16;
 pub(super) const MIN_REQUEST_RECORD_BYTES: usize = 16 + RECORD_TAG_BYTES;
 
 const RECORD_NONCE_BYTES: usize = 12;
+#[cfg(test)]
 const HANDSHAKE_DOMAIN: &[u8] = b"opensecret/transport-v2/session/v1";
-const ATTESTATION_USER_DATA_DOMAIN: &[u8] = b"opensecret/transport-v2/session/v1/client-public-key";
 const V3_HANDSHAKE_DOMAIN: &[u8] = b"opensecret/transport-v3/session/v1";
 const V3_ATTESTATION_USER_DATA_DOMAIN: &[u8] = b"opensecret/transport-v3/session/v1/transcript";
 const REQUEST_KEY_INFO: &[u8] = b"opensecret/transport-v2/request-key/v1";
@@ -79,6 +77,8 @@ impl FromStr for SessionId {
     }
 }
 
+/// The original V2 handshake transcript used by the fixed record vectors.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct HandshakeTranscript {
     challenge: [u8; HANDSHAKE_CHALLENGE_BYTES],
@@ -86,6 +86,7 @@ pub(super) struct HandshakeTranscript {
     server_public_key: [u8; X25519_PUBLIC_KEY_BYTES],
 }
 
+#[cfg(test)]
 impl HandshakeTranscript {
     pub(super) const fn new(
         challenge: [u8; HANDSHAKE_CHALLENGE_BYTES],
@@ -99,10 +100,6 @@ impl HandshakeTranscript {
         }
     }
 
-    pub(super) const fn challenge(&self) -> &[u8; HANDSHAKE_CHALLENGE_BYTES] {
-        &self.challenge
-    }
-
     fn digest(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(HANDSHAKE_DOMAIN);
@@ -114,20 +111,8 @@ impl HandshakeTranscript {
     }
 }
 
-pub(super) fn attestation_user_data(client_public_key: &[u8; X25519_PUBLIC_KEY_BYTES]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(ATTESTATION_USER_DATA_DOMAIN.len() + 1 + 32);
-    bytes.extend_from_slice(ATTESTATION_USER_DATA_DOMAIN);
-    bytes.push(0);
-    bytes.extend_from_slice(client_public_key);
-    bytes
-}
-
 /// Hashes the exact V3 handshake messages, each prefixed with its length as a
 /// big-endian u32.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by /v3/session in a later change")
-)]
 pub(super) fn v3_transcript_hash(request_body: &[u8], server_hello: &[u8]) -> Result<[u8; 32]> {
     // Only a hostile server can push a message past 4 GiB; the request body is ours.
     let request_body_len =
@@ -147,10 +132,6 @@ pub(super) fn v3_transcript_hash(request_body: &[u8], server_hello: &[u8]) -> Re
 
 /// The exact user-data bytes a V3 attestation document must carry. The
 /// document's nonce carries the challenge.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by /v3/session in a later change")
-)]
 pub(super) fn v3_attestation_user_data(transcript_hash: &[u8; 32]) -> Vec<u8> {
     let mut bytes =
         Vec::with_capacity(V3_ATTESTATION_USER_DATA_DOMAIN.len() + 1 + transcript_hash.len());
@@ -265,34 +246,8 @@ impl SessionSecrets {
     }
 }
 
-pub(super) fn derive_client_session(
-    client_secret: EphemeralSecret,
-    transcript: &HandshakeTranscript,
-) -> Result<SessionSecrets> {
-    let server_public_key = PublicKey::from(transcript.server_public_key);
-    derive_session_secrets(
-        client_secret.diffie_hellman(&server_public_key).as_bytes(),
-        transcript,
-    )
-}
-
-fn derive_session_secrets(
-    shared_secret: &[u8; 32],
-    transcript: &HandshakeTranscript,
-) -> Result<SessionSecrets> {
-    if bool::from(shared_secret.ct_eq(&[0; 32])) {
-        return Err(TransportV2Error::NonContributoryKey);
-    }
-
-    derive_session_keys(transcript.challenge(), shared_secret, &transcript.digest())
-}
-
 /// Derives the Transport V2 session keys from a V3 handshake. The key exchange
 /// validates its own secret, so this rejects only an empty one.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by /v3/session in a later change")
-)]
 pub(super) fn derive_v3_session(
     challenge: &[u8; HANDSHAKE_CHALLENGE_BYTES],
     shared_secret: &[u8],
@@ -428,7 +383,8 @@ pub(super) fn session_from_shared_for_test(
     shared_secret: [u8; 32],
     transcript: HandshakeTranscript,
 ) -> SessionSecrets {
-    derive_session_secrets(&shared_secret, &transcript).expect("valid test session")
+    derive_session_keys(&transcript.challenge, &shared_secret, &transcript.digest())
+        .expect("valid test session")
 }
 
 #[cfg(test)]
