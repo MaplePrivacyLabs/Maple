@@ -1184,19 +1184,28 @@ impl ChatScreen {
             .overflow_hidden()
             .child(header);
         if expanded {
-            card = card.child(div().flex().flex_col().gap_1().px_3().pb_2().children(
-                self.subagents.iter().map(|subagent| {
-                    let on_stop = subagent.external.as_ref().map(|external| {
-                        let agent_id = external.agent_id.clone();
-                        let listener =
-                            cx.listener(move |this: &mut ChatScreen, _event, _window, cx| {
-                                this.stop_external_agent(&agent_id, cx);
-                            });
-                        Box::new(listener) as super::transcript::StopHandler
-                    });
-                    render_subagent_row(subagent, now, on_stop)
-                }),
-            ));
+            card = card.child(
+                div()
+                    .id("subagents-card-body")
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .px_3()
+                    .pb_2()
+                    .max_h(px(200.))
+                    .overflow_y_scroll()
+                    .children(self.subagents.iter().map(|subagent| {
+                        let on_stop = subagent.external.as_ref().map(|external| {
+                            let agent_id = external.agent_id.clone();
+                            let listener =
+                                cx.listener(move |this: &mut ChatScreen, _event, _window, cx| {
+                                    this.stop_external_agent(&agent_id, cx);
+                                });
+                            Box::new(listener) as super::transcript::StopHandler
+                        });
+                        render_subagent_row(subagent, now, on_stop)
+                    })),
+            );
         }
         Some(card)
     }

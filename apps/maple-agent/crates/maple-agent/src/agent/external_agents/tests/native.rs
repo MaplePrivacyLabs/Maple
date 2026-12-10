@@ -1200,16 +1200,20 @@ async fn agent_cancel_withdraws_a_background_subagents_card() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_fifth_agent_of_any_provider_is_refused_before_a_child_starts() {
+async fn active_concurrency_cap_is_shared_and_frees_slots_when_turns_end() {
     let fixtures = Fixtures::new("approve");
-    let mut harness = Harness::new().await;
+    let harness = Harness::new().await;
     let task = maple_task(&harness).await;
     load(&harness, &task).await;
     let runtime = harness.runtime().await;
     let registry = &runtime.external_agents;
+    assert_eq!(registry.max_concurrent_agents(), 8);
+    registry.set_max_concurrent_agents(3);
+
+    // Sequential runs beyond the concurrency cap all succeed because finished
+    // turns immediately free their slots.
     let mut call = direct_call(&harness, &task, "row-codex").await;
     call.login_path = Some(fixtures.search_path());
-
     let codex = registry.start(call, codex_start("Fix it", false)).await;
     assert!(result_text(&codex).starts_with("Status: completed"));
     for job in 1..=3 {
@@ -1222,13 +1226,33 @@ async fn a_fifth_agent_of_any_provider_is_refused_before_a_child_starts() {
             .await;
         assert!(result_text(&started).starts_with("Status: completed"));
     }
+
+    // Start 3 concurrent background Maple subagents to fill the active cap.
+    let mut running_ids = Vec::new();
+    for job in 4..=6 {
+        harness.faux.push_hang();
+        let started = registry
+            .start(
+                direct_call(&harness, &task, &format!("row-{job}")).await,
+                maple_start(&format!("Hold {job}"), true),
+            )
+            .await
+            .unwrap();
+        let text = result_text(&Ok(started));
+        assert!(text.starts_with("Status: running"), "{text}");
+        let id = text
+            .lines()
+            .find_map(|line| line.strip_prefix("Agent ID: "))
+            .unwrap()
+            .to_string();
+        running_ids.push(id);
+    }
     let requests = harness.faux.requests().len();
 
-    // A fifth is refused before its model is even looked up: an unknown
-    // one would otherwise be the error.
+    // A 4th concurrent Maple start is refused before model lookup.
     let refused = registry
         .start(
-            direct_call(&harness, &task, "row-5").await,
+            direct_call(&harness, &task, "row-over-maple").await,
             AgentStartParams {
                 model: Some("not-in-the-catalog".into()),
                 ..maple_start("One too many", false)
@@ -1236,45 +1260,48 @@ async fn a_fifth_agent_of_any_provider_is_refused_before_a_child_starts() {
         )
         .await
         .unwrap_err();
-    assert_eq!(refused, too_many_agents());
-    let mut call = direct_call(&harness, &task, "row-6").await;
+    assert_eq!(refused, too_many_agents(3));
+
+    // A 4th concurrent Codex start shares the same active cap.
+    let mut call = direct_call(&harness, &task, "row-over-codex").await;
     call.login_path = Some(fixtures.search_path());
     let refused = registry
         .start(call, codex_start("One too many", false))
         .await
         .unwrap_err();
-    assert_eq!(refused, too_many_agents());
-    assert_eq!(harness.faux.requests().len(), requests);
-    let ids = activity_rows(&harness)
-        .into_iter()
-        .map(|activity| activity.agent_id)
-        .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(ids.len(), 4, "{ids:?}");
-    drop(runtime);
+    assert_eq!(refused, too_many_agents(3));
 
-    harness.restart().await;
-    harness.start().await;
-    load(&harness, &task).await;
-    let runtime = harness.runtime().await;
-    let registry = &runtime.external_agents;
+    // Resuming an idle subagent with agent_send also respects the active cap.
     let refused = registry
-        .start(
-            direct_call(&harness, &task, "row-restart").await,
-            maple_start("Still over the cap", false),
+        .send(
+            direct_call(&harness, &task, "row-over-send").await,
+            AgentSendParams {
+                agent_id: "maple-2".into(),
+                ..maple_send("Resume idle maple-2", false)
+            },
         )
         .await
         .unwrap_err();
-    assert_eq!(refused, too_many_agents());
-    let status = registry
-        .status(
-            &direct_call(&harness, &task, "row-status").await,
-            AgentRefParams {
-                provider: "maple".into(),
-                agent_id: "maple-2".into(),
-            },
+    assert_eq!(refused, too_many_agents(3));
+    assert_eq!(harness.faux.requests().len(), requests);
+
+    // Stopping one running subagent frees a slot so a new start succeeds.
+    registry.cancel(&task, &running_ids[0]).await.unwrap();
+    eventually(|| registry.admission.try_enter(&task, 3).is_some()).await;
+    harness.faux.push_text("Ran after cancel.");
+    let after_cancel = registry
+        .start(
+            direct_call(&harness, &task, "row-after-cancel").await,
+            maple_start("After cancel", false),
         )
         .await;
-    assert!(result_text(&status).starts_with("Status: completed"));
+    assert!(result_text(&after_cancel).starts_with("Status: completed"));
+
+    // Clean up remaining hanging subagents.
+    for id in &running_ids[1..] {
+        registry.cancel(&task, id).await.unwrap();
+    }
+    eventually(|| registry.while_session_idle(&task, || Ok(())).is_ok()).await;
 }
 
 /// A loaded task whose Maple subagent works in the background, waiting on
