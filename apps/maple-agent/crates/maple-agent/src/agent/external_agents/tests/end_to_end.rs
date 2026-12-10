@@ -464,3 +464,69 @@ async fn a_working_agent_shows_until_it_stops_and_goes_with_its_task() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(harness.faux.requests().len(), 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_external_agent_output_spills_to_disk_and_stays_full_in_transcript() {
+    let fixtures = Fixtures::new("big-output");
+    let harness = Harness::new().await;
+    let runtime = harness.runtime().await;
+    runtime
+        .external_agents
+        .set_test_search_path(fixtures.search_path());
+    switch_on_in_settings(&harness, &["codex"]);
+    let task = harness.create_task().await;
+    choose_for_task(&runtime, &task, &["codex"]);
+
+    harness.faux.push_message(vec![faux_tool_call(
+        AGENT_START_TOOL,
+        json!({"provider": "codex", "prompt": "Write a long report", "background": false}),
+    )]);
+    harness.faux.push_text("Got the spilled report.");
+    let mut run = harness.send(&task, "Run codex for a big report").await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+
+    let requests = harness.faux.requests();
+    assert_eq!(requests.len(), 2);
+    let tool_result = requests[1]
+        .context
+        .messages
+        .iter()
+        .find_map(|msg| match msg {
+            pi_ai::Message::ToolResult(tr) if tr.tool_name == AGENT_START_TOOL => Some(tr),
+            _ => None,
+        })
+        .expect("agent_start tool result sent to model");
+    let model_text = content_text(&tool_result.content);
+    assert!(model_text.contains("HEAD_MARKER_ALPHA"), "{model_text}");
+    assert!(model_text.contains("TAIL_MARKER_OMEGA"), "{model_text}");
+    assert!(
+        !model_text.contains("MIDDLE_NEEDLE_4242"),
+        "middle should be omitted from inline preview"
+    );
+    assert!(
+        model_text.contains("[Full output: "),
+        "model must receive spill file pointer: {model_text}"
+    );
+    let details = tool_result
+        .details
+        .as_ref()
+        .expect("tool result details preserved");
+    let spill_path = PathBuf::from(
+        details["fullOutputPath"]
+            .as_str()
+            .expect("fullOutputPath recorded in details"),
+    );
+    let spilled_full = fs::read_to_string(&spill_path).expect("spill file readable");
+    assert!(spilled_full.contains("HEAD_MARKER_ALPHA"));
+    assert!(spilled_full.contains("MIDDLE_NEEDLE_4242"));
+    assert!(spilled_full.contains("TAIL_MARKER_OMEGA"));
+    // The UI's structured external-agent activity still carries the full text.
+    let ui_text = details[ACTIVITY_KEY]["text"]
+        .as_str()
+        .expect("mapleExternalAgent details preserved");
+    assert!(ui_text.contains("HEAD_MARKER_ALPHA"));
+    assert!(ui_text.contains("MIDDLE_NEEDLE_4242"));
+    assert!(ui_text.contains("TAIL_MARKER_OMEGA"));
+
+    runtime.external_agents.shutdown_all(WAIT).await;
+}

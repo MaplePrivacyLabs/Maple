@@ -920,7 +920,7 @@ pub struct ExternalAgentActivity {
     /// `running`, `waiting` (on its caller's answer), `completed`,
     /// `failed`, `cancelled`, or `idle`.
     pub status: String,
-    /// The agent's messages in the current turn, tail-kept.
+    /// The agent's messages in the current turn.
     pub text: String,
     #[serde(default)]
     pub commands: Vec<ActivityCommand>,
@@ -928,6 +928,10 @@ pub struct ExternalAgentActivity {
     pub file_changes: Vec<ActivityFileChange>,
     #[serde(default)]
     pub todos: Vec<ActivityTodo>,
+    /// Counts of non-command inspection tools used (e.g. `read`, `search`,
+    /// `fetch`), so callers can see work that didn't invoke a shell command.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub tool_counts: std::collections::BTreeMap<String, u32>,
     #[serde(default)]
     pub turns: u32,
     #[serde(default)]

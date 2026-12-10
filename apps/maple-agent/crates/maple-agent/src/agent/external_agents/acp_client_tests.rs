@@ -659,3 +659,44 @@ fn combined_model_effort_prefers_longest_prefix_and_never_splits_exact_match() {
         Some(("grok-4.7-build-fast".into(), "xhigh".into()))
     );
 }
+
+#[test]
+fn completed_read_search_and_fetch_tool_calls_emit_other_items() {
+    let mut state = Session::default();
+    let mut all = Vec::new();
+    for (id, kind, status) in [
+        ("r1", "read", "in_progress"),
+        ("r1", "read", "completed"),
+        ("s1", "search", "completed"),
+        ("f1", "fetch", "completed"),
+        ("r2", "read", "failed"),
+    ] {
+        let events = session_update(
+            &mut state,
+            &json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": id,
+                "kind": kind,
+                "status": status,
+            }),
+        );
+        all.extend(events);
+    }
+    assert_eq!(
+        all,
+        vec![
+            AgentEvent::ItemCompleted(AgentItem::Other {
+                id: "r1".into(),
+                kind: "read".into(),
+            }),
+            AgentEvent::ItemCompleted(AgentItem::Other {
+                id: "s1".into(),
+                kind: "search".into(),
+            }),
+            AgentEvent::ItemCompleted(AgentItem::Other {
+                id: "f1".into(),
+                kind: "fetch".into(),
+            }),
+        ]
+    );
+}

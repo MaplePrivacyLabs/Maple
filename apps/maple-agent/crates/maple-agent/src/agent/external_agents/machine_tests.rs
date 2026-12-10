@@ -1276,3 +1276,38 @@ fn a_wake_carries_the_notice_for_when_nobody_hears_it() {
             if matches!(**report, Effect::ReportEnd { .. })
     )));
 }
+
+#[test]
+fn long_agent_messages_are_retained_full_and_other_tools_are_counted() {
+    let mut machine = machine();
+    running(&mut machine, false);
+    let long = format!(
+        "INTRO_SECTION\n{}\nCONCLUSION_SECTION",
+        "body ".repeat(3_000)
+    );
+    step(
+        &mut machine,
+        Input::Event(AgentEvent::ItemCompleted(AgentItem::Other {
+            id: "r1".into(),
+            kind: "read".into(),
+        })),
+    );
+    step(
+        &mut machine,
+        Input::Event(AgentEvent::ItemCompleted(AgentItem::Other {
+            id: "s1".into(),
+            kind: "search".into(),
+        })),
+    );
+    step(
+        &mut machine,
+        Input::Event(AgentEvent::AgentMessageDelta {
+            item_id: "m1".into(),
+            delta: long.clone(),
+        }),
+    );
+    let activity = machine.view().activity;
+    assert_eq!(activity.text, long);
+    assert_eq!(activity.tool_counts.get("read"), Some(&1));
+    assert_eq!(activity.tool_counts.get("search"), Some(&1));
+}

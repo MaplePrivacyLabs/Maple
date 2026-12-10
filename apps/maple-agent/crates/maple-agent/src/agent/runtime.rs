@@ -749,6 +749,12 @@ impl AgentRuntime {
     /// The task's Pi session, built on first use, on `model`. Its skills
     /// and instruction files are read again each time, so a change shows
     /// from the next run.
+    pub(super) fn spill_output_dir(&self, session_id: &str) -> Result<PathBuf, String> {
+        crate::store::spill::SpillRoot::new(self.store.store().paths())
+            .and_then(|spills| spills.output_dir(session_id))
+            .map_err(|error| error.to_string())
+    }
+
     pub(super) async fn task_session(
         &self,
         row: &TaskRow,
@@ -836,9 +842,7 @@ impl AgentRuntime {
         options.settings = self.settings();
         options.resources = resources.unwrap_or_default();
 
-        let output_dir = crate::store::spill::SpillRoot::new(self.store.store().paths())
-            .and_then(|spills| spills.output_dir(&row.id))
-            .map_err(|error| error.to_string())?;
+        let output_dir = self.spill_output_dir(&row.id)?;
         // Read under the sessions' lock, under which a changed switch reaches
         // the loaded sessions, so a session built during a change has it.
         let switches = tool_switches(&self.host.paths, &self.user_id);
@@ -899,7 +903,7 @@ impl AgentRuntime {
         let mcp = TaskMcp::new_with_output_dir(
             Path::new(&row.project_root),
             search_path,
-            Some(output_dir),
+            Some(output_dir.clone()),
         );
         mcp.set_oauth_context(super::mcp::oauth::OAuthAccountContext::new(
             self.store.clone(),
@@ -912,6 +916,11 @@ impl AgentRuntime {
         options
             .extensions
             .push(switch_compaction_extension(self.offered_model()));
+        // Last, so every tool result (including extension rewrites) passes
+        // through the unconditional text bound and disk spiller.
+        options
+            .extensions
+            .push(tools::output_spill_extension(output_dir));
         let session = AgentSession::new(options)
             .await
             .map_err(|error| format!("Failed to start the Agent task: {error}"))?;

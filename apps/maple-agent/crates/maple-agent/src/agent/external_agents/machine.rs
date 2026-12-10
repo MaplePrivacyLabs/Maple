@@ -27,9 +27,9 @@ use super::driver::{self, AgentEvent, AgentItem, AgentReply, AgentRequest, TurnO
 use super::{
     AGENT_STATUS_TOOL, ActivityCommand, ActivityFileChange, ActivityQuestion, ActivityTodo,
     ExternalAgentActivity, FileChangeEntry, LIVE_ROW_INTERVAL, MAX_ACTIVITY_COMMAND_CHARS,
-    MAX_ACTIVITY_COMMANDS, MAX_ACTIVITY_FILE_CHANGES, MAX_ACTIVITY_TODOS, MAX_RESULT_TEXT_CHARS,
-    TodoEntry, activity_row_item, bounded_timeline_text, caller_answers, external_run_id,
-    latest_activity_label, question_text, tail_bounded,
+    MAX_ACTIVITY_COMMANDS, MAX_ACTIVITY_FILE_CHANGES, MAX_ACTIVITY_TEXT_BYTES, MAX_ACTIVITY_TODOS,
+    MAX_ACTIVITY_TOOL_KINDS, TodoEntry, activity_row_item, bounded_timeline_text, caller_answers,
+    external_run_id, latest_activity_label, question_text,
 };
 
 /// One of the agent's processes. A new process gets a new number, so news
@@ -1239,7 +1239,10 @@ impl AgentMachine {
                             .collect();
                         Some("Asked a question".to_string())
                     }
-                    AgentItem::Other { .. } => None,
+                    AgentItem::Other { kind, .. } => {
+                        self.activity.record_other_tool(&kind);
+                        None
+                    }
                 };
                 if let Some(label) = label {
                     self.push(Effect::SubagentActivity(label));
@@ -1583,7 +1586,11 @@ impl AgentMachine {
             .filter(|text| !text.trim().is_empty())
             .collect::<Vec<_>>()
             .join("\n\n");
-        self.activity.text = tail_bounded(&joined, MAX_RESULT_TEXT_CHARS);
+        self.activity.text = if joined.len() > MAX_ACTIVITY_TEXT_BYTES {
+            pi_coding_agent::tools::truncate_middle(&joined, MAX_ACTIVITY_TEXT_BYTES).content
+        } else {
+            joined
+        };
     }
 
     /// Repaint the turn's row with the activity so far. Streamed text is
@@ -1721,6 +1728,20 @@ impl ExternalAgentActivity {
                 completed: item.completed,
             })
             .collect();
+    }
+
+    pub(super) fn record_other_tool(&mut self, kind: &str) {
+        let normalized = match kind.to_ascii_lowercase().as_str() {
+            "read" => "read",
+            "search" | "filesearch" | "file_search" => "search",
+            "fetch" | "websearch" | "web_search" => "fetch",
+            _ => return,
+        };
+        if let Some(count) = self.tool_counts.get_mut(normalized) {
+            *count = count.saturating_add(1);
+        } else if self.tool_counts.len() < MAX_ACTIVITY_TOOL_KINDS {
+            self.tool_counts.insert(normalized.to_string(), 1);
+        }
     }
 
     fn begin_turn(&mut self) {

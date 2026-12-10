@@ -41,9 +41,12 @@ All tools except `list_agent_providers` take `provider` (`"codex"`,
 `model`, `effort`, and `cwd`. `cwd` must be inside the project root.
 
 A result has Paseo's shape: a status line, the agent ID and thread ID (plus
-the active model and effort when reported), the files changed and commands
-run, the agent's last message inside an `<agent-response>` block cut at
-4,000 characters, and one line of guidance.
+the active model and effort when reported), the files changed, commands run
+and non-shell inspection tools used (`read`, `search`, `fetch`), the agent's
+message inside an `<agent-response>` block, and one line of guidance.
+Oversized tool results and background completion notices (over 52 KiB or
+2,050 lines) are middle-truncated and spilled to a file in the task's private
+spill directory so the model can inspect the full text with `read` or `grep`.
 
 Starting an agent is an ordinary tool call, judged by the task's
 [permission mode](permissions.md). Codex and Claude Code keep their own
@@ -185,7 +188,8 @@ the entry's sign-in hint.
   reason fails.
 - Session updates are read leniently and merged per tool call: `execute`
   calls are commands, finished `edit`, `delete` and `move` calls are file
-  changes, and `plan` entries are the to-do list.
+  changes, finished `read`, `search` and `fetch` calls are counted as
+  inspection tools, and `plan` entries are the to-do list.
 - A permission request is judged by the task's gate (see
   [Approvals](#approvals)): allowed with its `allow_once` option, refused
   with `reject_once`. Options that outlive the turn are never chosen; with

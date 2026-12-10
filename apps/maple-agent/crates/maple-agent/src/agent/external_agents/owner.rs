@@ -731,6 +731,8 @@ async fn report_turn_end(
         return;
     };
     let result_text = render_activity(&activity, &completion_guidance(&activity));
+    let output_dir = runtime.spill_output_dir(&info.session_id).ok();
+    let spill_prefix = super::super::tools::output_spill::spill_file_prefix(&info.agent_id);
     let for_model = background_result_message(
         "A background agent has finished. Its result is included below; continue the task using this result without fetching it again.",
         &format!("external agent {} ({})", info.agent_id, info.provider),
@@ -740,6 +742,8 @@ async fn report_turn_end(
             "Use {AGENT_STATUS_TOOL}(provider: \"{}\", agent_id: \"{}\") only if you need to inspect its current state again.",
             info.provider, info.agent_id
         ),
+        &spill_prefix,
+        output_dir.as_deref(),
     );
     // The task's session takes the notices; a task closed meanwhile is
     // opened again, one deleted is gone with its agents.
@@ -802,6 +806,8 @@ async fn report_question(info: Arc<AgentInfo>, activity: ExternalAgentActivity) 
     let Some(runtime) = info.host.runtime.upgrade() else {
         return;
     };
+    let output_dir = runtime.spill_output_dir(&info.session_id).ok();
+    let spill_prefix = super::super::tools::output_spill::spill_file_prefix(&info.agent_id);
     let for_model = background_result_message(
         "A background agent asked a question and is waiting for your answer. Its questions are included below.",
         &format!("external agent {} ({})", info.agent_id, info.provider),
@@ -811,6 +817,8 @@ async fn report_question(info: Arc<AgentInfo>, activity: ExternalAgentActivity) 
             "Answer with {AGENT_SEND_TOOL}(provider: \"{}\", agent_id: \"{}\").",
             info.provider, info.agent_id
         ),
+        &spill_prefix,
+        output_dir.as_deref(),
     );
     let session = match runtime.side_question_session(&info.session_id).await {
         Ok(session) => session,
