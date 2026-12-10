@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use maple_sdk::{
     managed_host::{Ed25519ManagedHostKey, ManagedHostGrantRequest},
-    Error, Result,
+    ClientApp, Error, Result,
 };
 use uuid::Uuid;
 
@@ -25,17 +25,30 @@ async fn live_managed_host_handoff_pop_refresh_revocation_and_logout() -> Result
         .and_then(|id| Uuid::parse_str(&id).ok())
         .expect("VITE_TEST_CLIENT_ID must be set");
 
-    let controller = common::new_test_client(base_url.clone())?;
+    let controller = common::new_test_client(base_url.clone())?.with_client_app(ClientApp::Work);
     controller.perform_attestation_handshake().await?;
 
     let marker = Uuid::new_v4();
     let email = format!("m1-live-{marker}@opensecret.cloud");
     let password = format!("m1-live-password-{marker}");
     let registered = controller
-        .register(email, password, client_id, Some("M1 Live Test".to_string()))
+        .register(
+            email.clone(),
+            password.clone(),
+            client_id,
+            Some("M1 Live Test".to_string()),
+        )
         .await?;
     assert!(!registered.access_token.is_empty());
     assert!(!registered.refresh_token.is_empty());
+
+    // Second ordinary user session (chat client_app) to exercise /v1/sessions audit & revoke.
+    let chat_controller =
+        common::new_test_client(base_url.clone())?.with_client_app(ClientApp::Chat);
+    chat_controller.perform_attestation_handshake().await?;
+    chat_controller
+        .login(email.clone(), password.clone(), client_id)
+        .await?;
 
     // Guest prepares a Transport V2 session + Ed25519 host key.
     let guest = common::new_test_client(base_url.clone())?;
@@ -83,6 +96,15 @@ async fn live_managed_host_handoff_pop_refresh_revocation_and_logout() -> Result
         "POST /protected/third_party_token",
     );
     assert_unauthorized(guest.list_managed_hosts().await, "GET /v1/managed-hosts");
+    assert_unauthorized(guest.list_sessions().await, "GET /v1/sessions");
+    assert_unauthorized(
+        guest.revoke_session(host_session_id).await,
+        "POST /v1/sessions/:id/revoke",
+    );
+    assert_unauthorized(
+        guest.revoke_other_sessions(false).await,
+        "POST /v1/sessions/revoke-others",
+    );
 
     // Live Ed25519 PoP refresh + rotation succeeds.
     let refreshed = guest.refresh_managed_host_token().await?;
@@ -92,12 +114,73 @@ async fn live_managed_host_handoff_pop_refresh_revocation_and_logout() -> Result
     let host_user_after_refresh = guest.get_user().await?;
     assert_eq!(host_user_after_refresh.user.id, registered.id);
 
-    // Controller lists & revokes managed host -> unexpired host access token is rejected immediately.
+    // Controller audits sessions via GET /v1/sessions (sees work, chat, and managed host),
+    // revokes the chat user session individually, and tests revoke-others with and without hosts.
+    let all_sessions = controller.list_sessions().await?;
+    let current_work = all_sessions
+        .sessions
+        .iter()
+        .find(|s| s.is_current)
+        .expect("controller session must be marked is_current");
+    assert_eq!(current_work.category, "user");
+    assert_eq!(current_work.client_app.as_deref(), Some("work"));
+    let chat_session = all_sessions
+        .sessions
+        .iter()
+        .find(|s| s.client_app.as_deref() == Some("chat"))
+        .expect("chat session must be visible in GET /v1/sessions");
+    assert_eq!(chat_session.category, "user");
+    assert!(!chat_session.is_current);
+    let host_summary = all_sessions
+        .sessions
+        .iter()
+        .find(|s| s.session_id == host_session_id)
+        .expect("managed host must be visible in GET /v1/sessions");
+    assert_eq!(host_summary.category, "managed_work_host");
+    assert_eq!(
+        host_summary.client_app.as_deref(),
+        Some("managed_work_host")
+    );
+    assert_eq!(
+        host_summary.host_public_key.as_deref(),
+        Some(host_pubkey_hex.as_str())
+    );
+
+    let revoked_chat = controller.revoke_session(chat_session.session_id).await?;
+    assert_eq!(revoked_chat.session_id, chat_session.session_id);
+    assert_eq!(revoked_chat.category, "user");
+    assert_unauthorized(
+        chat_controller.get_user().await,
+        "unexpired chat user token after POST /v1/sessions/:id/revoke",
+    );
+
+    // Log in a third user session, then revoke other user sessions while keeping managed host alive.
+    let extra_controller = common::new_test_client(base_url.clone())?;
+    extra_controller.perform_attestation_handshake().await?;
+    extra_controller.login(email, password, client_id).await?;
+    let rev_others_users = controller.revoke_other_sessions(false).await?;
+    assert_eq!(rev_others_users.revoked_user_count, 1);
+    assert_eq!(rev_others_users.revoked_managed_host_count, 0);
+    assert_eq!(rev_others_users.revoked_count, 1);
+    assert_unauthorized(
+        extra_controller.get_user().await,
+        "extra user session after POST /v1/sessions/revoke-others (include_managed_hosts=false)",
+    );
+    // Current controller and managed host both stay active.
+    assert_eq!(controller.get_user().await?.user.id, registered.id);
+    assert_eq!(guest.get_user().await?.user.id, registered.id);
+
+    // Controller lists managed hosts & revokes remaining managed host via revoke_other_sessions(true).
     let listed = controller.list_managed_hosts().await?;
     assert!(listed
         .hosts
         .iter()
         .any(|h| h.session_id == host_session_id && h.host_public_key == host_pubkey_hex));
+    let rev_others_all = controller.revoke_other_sessions(true).await?;
+    assert_eq!(rev_others_all.revoked_user_count, 0);
+    assert_eq!(rev_others_all.revoked_managed_host_count, 1);
+    assert_eq!(rev_others_all.revoked_count, 1);
+    // Idempotent managed-host revoke still returns 200 OK.
     let revoked = controller.revoke_managed_host(host_session_id).await?;
     assert_eq!(revoked.session_id, host_session_id);
 

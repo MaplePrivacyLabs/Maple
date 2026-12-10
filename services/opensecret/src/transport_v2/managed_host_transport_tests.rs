@@ -10,13 +10,40 @@ async fn gateway_json_request(
     payload: Option<&serde_json::Value>,
     credential: Option<Credential>,
 ) -> (u16, serde_json::Value) {
-    let headers = if payload.is_some() {
+    gateway_json_request_with_headers(
+        gateway,
+        session,
+        request_id,
+        method,
+        target,
+        payload,
+        credential,
+        &[],
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn gateway_json_request_with_headers(
+    gateway: &Router<()>,
+    session: &TestSession,
+    request_id: RequestId,
+    method: &str,
+    target: &str,
+    payload: Option<&serde_json::Value>,
+    credential: Option<Credential>,
+    extra_headers: &[(&str, &str)],
+) -> (u16, serde_json::Value) {
+    let mut headers = if payload.is_some() {
         vec![
             LogicalHeader::new("content-type".to_string(), "application/json".to_string()).unwrap(),
         ]
     } else {
         Vec::new()
     };
+    for (name, value) in extra_headers {
+        headers.push(LogicalHeader::new((*name).to_string(), (*value).to_string()).unwrap());
+    }
     let envelope = RequestEnvelope::new(
         request_id,
         credential,
@@ -616,6 +643,13 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
             &format!("/v1/managed-hosts/{grant_sid}/revoke"),
             None,
         ),
+        ("GET", "/v1/sessions", None),
+        ("POST", &format!("/v1/sessions/{grant_sid}/revoke"), None),
+        (
+            "POST",
+            "/v1/sessions/revoke-others",
+            Some(serde_json::json!({ "include_managed_hosts": false })),
+        ),
         (
             "POST",
             "/v1/systemone",
@@ -1017,7 +1051,13 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
         .unwrap()
         .unwrap();
     for _ in 1..MAX_ACTIVE_SESSIONS_PER_CATEGORY {
-        issue_durable_user_tokens(&fresh_auth.user, &fresh_auth.auth_context, &app_state).unwrap();
+        issue_durable_user_tokens(
+            &fresh_auth.user,
+            &fresh_auth.auth_context,
+            &app_state,
+            Some("chat".into()),
+        )
+        .unwrap();
     }
     // At exactly 64 active user sessions, the oldest session is still valid.
     let (status, _) = gateway_json_request(
@@ -1090,8 +1130,13 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
     assert_eq!(status, 200);
 
     // Managed-host grants strictly enforce the 64-session cap with 429 TooManyRequests.
-    let (issuing_sid, issuing_access, _) =
-        issue_durable_user_tokens(&fresh_auth.user, &fresh_auth.auth_context, &app_state).unwrap();
+    let (issuing_sid, issuing_access, _) = issue_durable_user_tokens(
+        &fresh_auth.user,
+        &fresh_auth.auth_context,
+        &app_state,
+        Some("work".into()),
+    )
+    .unwrap();
     let now_ts = chrono::Utc::now().timestamp();
     let deployment = app_state.app_mode.to_string();
     for i in 0..MAX_ACTIVE_SESSIONS_PER_CATEGORY {
@@ -1163,4 +1208,543 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
     )
     .await;
     assert_eq!(status, 429);
+}
+
+#[tokio::test]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_sessions_audit_and_revocation_end_to_end() {
+    use crate::{
+        auth_sessions::managed_host_redeem_pop_message,
+        db::setup_test_db,
+        jwt::{NewToken, TokenType},
+        login_routes::RegisterCredentials,
+        models::{org_projects::NewOrgProject, orgs::NewOrg},
+        web::remote::{relay, types::*},
+        AppMode, AppStateBuilder,
+    };
+    use ed25519_dalek::{Signer, SigningKey};
+    use uuid::Uuid;
+
+    let database_url = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL")
+        .expect("this test requires disposable migrated local Postgres");
+    let database_host = url::Url::parse(&database_url).expect("database URL must parse");
+    assert!(matches!(
+        database_host.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]")
+    ));
+
+    let app_state = Arc::new(
+        AppStateBuilder::default()
+            .app_mode(AppMode::Local)
+            .db(setup_test_db(database_url))
+            .enclave_key([42u8; 32].to_vec())
+            .aws_credential_manager(Arc::new(tokio::sync::RwLock::new(None)))
+            .openai_api_base("http://127.0.0.1:9".to_string())
+            .tinfoil_api_base("http://127.0.0.1:9".to_string())
+            .jwt_secret([24u8; 32].to_vec())
+            .build()
+            .await
+            .unwrap(),
+    );
+
+    let marker = Uuid::new_v4();
+    let org = app_state
+        .db
+        .create_org(NewOrg::new(format!("sessions-m1-{marker}")))
+        .unwrap();
+    let project = app_state
+        .db
+        .create_org_project(NewOrgProject::new(org.id, "sessions-m1".to_string()))
+        .unwrap();
+    let alice_email = format!("m1-sessions-{marker}@opensecret.cloud");
+    let password = "sessions-m1-password-1";
+    app_state
+        .register_user(RegisterCredentials {
+            name: Some("Alice Sessions".into()),
+            email: Some(alice_email.clone()),
+            password: password.into(),
+            client_id: project.client_id,
+        })
+        .await
+        .unwrap();
+
+    let application = crate::transport_v2_application(app_state.clone());
+    let user_sess = test_session(0xE1);
+    let guest_sess = test_session(0xE2);
+    let sessions = Arc::new(SessionStore::new(NonZeroUsize::new(4).unwrap()));
+    sessions.insert(Arc::clone(&user_sess.server)).unwrap();
+    sessions.insert(Arc::clone(&guest_sess.server)).unwrap();
+    let gateway = request_router(application, sessions);
+    let mut seq = 0u32;
+    let mut next_rid = || {
+        seq += 1;
+        let mut bytes = [0u8; 16];
+        bytes[12..16].copy_from_slice(&seq.to_be_bytes());
+        RequestId::from_bytes(bytes)
+    };
+
+    // 1. Login from "work", "chat", and an unlabeled client.
+    let (status, login_work) = gateway_json_request_with_headers(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "POST",
+        "/login",
+        Some(&serde_json::json!({
+            "email": alice_email,
+            "password": password,
+            "client_id": project.client_id,
+        })),
+        None,
+        &[("x-maple-client-app", "work")],
+    )
+    .await;
+    assert_eq!(status, 200);
+    let alice_id = Uuid::parse_str(login_work["id"].as_str().unwrap()).unwrap();
+    let work_access = login_work["access_token"].as_str().unwrap().to_string();
+
+    let (status, login_chat) = gateway_json_request_with_headers(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "POST",
+        "/login",
+        Some(&serde_json::json!({
+            "email": alice_email,
+            "password": password,
+            "client_id": project.client_id,
+        })),
+        None,
+        &[("x-maple-client-app", "chat")],
+    )
+    .await;
+    assert_eq!(status, 200);
+    let chat_access = login_chat["access_token"].as_str().unwrap().to_string();
+
+    let (status, login_plain) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "POST",
+        "/login",
+        Some(&serde_json::json!({
+            "email": alice_email,
+            "password": password,
+            "client_id": project.client_id,
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let plain_access = login_plain["access_token"].as_str().unwrap().to_string();
+
+    // Helper to mint + redeem a managed host and register its relay device.
+    let make_reg = |key: &SigningKey| {
+        let reg = RemoteRegistration {
+            account: alice_id,
+            project: project.client_id,
+            deployment: "local".into(),
+            channel: "unpackaged".into(),
+            endpoint: hex::encode(key.verifying_key().to_bytes()),
+            name: "Session Sandbox".into(),
+            addresses: RemoteAddresses::default(),
+            accepting_connections: true,
+            window: None,
+        };
+        let sig = hex::encode(key.sign(&reg.proof_message().unwrap()).to_bytes());
+        serde_json::to_value(RegisterRemoteDevice {
+            registration: reg,
+            signature: sig,
+        })
+        .unwrap()
+    };
+
+    let host1_signing = SigningKey::from_bytes(&[0x61; 32]);
+    let host1_pubkey = hex::encode(host1_signing.verifying_key().to_bytes());
+    let host1_rid = next_rid();
+    let (status, host1_grant_resp) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "POST",
+        "/auth/managed-host/grant",
+        Some(&serde_json::json!({
+            "target_session_id": guest_sess.server.id().to_string(),
+            "target_request_id": host1_rid.to_string(),
+            "host_public_key": host1_pubkey,
+            "device_name": "Audit Sandbox 1",
+        })),
+        Some(Credential::new(CredentialKind::Bearer, work_access.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let host1_sid = Uuid::parse_str(host1_grant_resp["session_id"].as_str().unwrap()).unwrap();
+    let host1_grant = host1_grant_resp["grant"].as_str().unwrap().to_string();
+    let host1_msg =
+        managed_host_redeem_pop_message(&host1_grant, guest_sess.server.id(), host1_rid, &host1_pubkey);
+    let host1_sig = hex::encode(host1_signing.sign(&host1_msg).to_bytes());
+    let (status, host1_auth) = gateway_json_request(
+        &gateway,
+        &guest_sess,
+        host1_rid,
+        "POST",
+        "/auth/managed-host/redeem",
+        Some(&serde_json::json!({ "grant": host1_grant, "signature": host1_sig })),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let host1_access = host1_auth["access_token"].as_str().unwrap().to_string();
+    let (status, _) = gateway_json_request(
+        &gateway,
+        &guest_sess,
+        next_rid(),
+        "POST",
+        "/v1/remote/devices",
+        Some(&make_reg(&host1_signing)),
+        Some(Credential::new(CredentialKind::Bearer, host1_access.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(relay::registered(&app_state, &host1_pubkey));
+
+    // 2. ManagedWorkHost gets 401 on all 3 /v1/sessions* routes.
+    for (method, path, body) in [
+        ("GET", "/v1/sessions", None),
+        ("POST", &format!("/v1/sessions/{host1_sid}/revoke"), None),
+        (
+            "POST",
+            "/v1/sessions/revoke-others",
+            Some(serde_json::json!({ "include_managed_hosts": false })),
+        ),
+    ] {
+        let (status, _) = gateway_json_request(
+            &gateway,
+            &guest_sess,
+            next_rid(),
+            method,
+            path,
+            body.as_ref(),
+            Some(Credential::new(CredentialKind::Bearer, host1_access.clone()).unwrap()),
+        )
+        .await;
+        assert_eq!(status, 401, "managed host must be denied on {method} {path}");
+    }
+
+    // 3. GET /v1/sessions as work session returns all 4 sessions with client_app and is_current.
+    let (status, listed) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "GET",
+        "/v1/sessions",
+        None,
+        Some(Credential::new(CredentialKind::Bearer, work_access.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let items = listed["sessions"].as_array().unwrap();
+    assert_eq!(items.len(), 4);
+    assert_eq!(
+        items.iter().filter(|s| s["is_current"] == true).count(),
+        1
+    );
+    let work_item = items
+        .iter()
+        .find(|s| s["is_current"] == true)
+        .expect("work session should be marked current");
+    assert_eq!(work_item["category"], "user");
+    assert_eq!(work_item["client_app"], "work");
+    let chat_item = items
+        .iter()
+        .find(|s| s["client_app"] == "chat")
+        .expect("chat session should record client_app=chat");
+    let chat_sid = Uuid::parse_str(chat_item["session_id"].as_str().unwrap()).unwrap();
+    assert!(items
+        .iter()
+        .any(|s| s["category"] == "user" && s["client_app"].is_null()));
+    let host1_item = items
+        .iter()
+        .find(|s| s["session_id"] == host1_sid.to_string())
+        .expect("managed host must appear in GET /v1/sessions");
+    assert_eq!(host1_item["category"], "managed_work_host");
+    assert_eq!(host1_item["client_app"], "managed_work_host");
+    assert_eq!(host1_item["device_name"], "Audit Sandbox 1");
+    assert_eq!(host1_item["host_public_key"], host1_pubkey);
+
+    // 4. Legacy stateless token (sid: None) succeeds on GET /v1/sessions with is_current=false.
+    let auth = app_state
+        .authenticate_user(Some(alice_email.clone()), None, password.into(), project.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let legacy_access = NewToken::new_with_auth_context(
+        &auth.user,
+        TokenType::TransportV2Access,
+        &app_state,
+        &auth.auth_context,
+    )
+    .unwrap()
+    .token;
+    let (status, legacy_listed) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "GET",
+        "/v1/sessions",
+        None,
+        Some(Credential::new(CredentialKind::Bearer, legacy_access).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(legacy_listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|s| s["is_current"] == false));
+
+    // 5. POST /v1/sessions/:id/revoke revokes another user session (idempotent + 404 on unknown).
+    let (status, _) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "POST",
+        &format!("/v1/sessions/{}/revoke", Uuid::new_v4()),
+        None,
+        Some(Credential::new(CredentialKind::Bearer, work_access.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    let (status, rev_chat_1) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "POST",
+        &format!("/v1/sessions/{chat_sid}/revoke"),
+        None,
+        Some(Credential::new(CredentialKind::Bearer, work_access.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(rev_chat_1["category"], "user");
+    let (status, rev_chat_2) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "POST",
+        &format!("/v1/sessions/{chat_sid}/revoke"),
+        None,
+        Some(Credential::new(CredentialKind::Bearer, work_access.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(rev_chat_1["revoked_at"], rev_chat_2["revoked_at"]);
+
+    let (status, _) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "GET",
+        "/protected/user",
+        None,
+        Some(Credential::new(CredentialKind::Bearer, chat_access).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 401);
+
+    // 6. POST /v1/sessions/:id/revoke also revokes a managed host and clears its relay lease.
+    let (status, rev_host1) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "POST",
+        &format!("/v1/sessions/{host1_sid}/revoke"),
+        None,
+        Some(Credential::new(CredentialKind::Bearer, work_access.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(rev_host1["category"], "managed_work_host");
+    assert!(!relay::registered(&app_state, &host1_pubkey));
+    let (status, _) = gateway_json_request(
+        &gateway,
+        &guest_sess,
+        next_rid(),
+        "GET",
+        "/protected/user",
+        None,
+        Some(Credential::new(CredentialKind::Bearer, host1_access).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 401);
+
+    // Recently revoked sessions stay visible in GET /v1/sessions with revocation_reason, ordered after active.
+    let (status, listed_after_revokes) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "GET",
+        "/v1/sessions",
+        None,
+        Some(Credential::new(CredentialKind::Bearer, work_access.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let after_items = listed_after_revokes["sessions"].as_array().unwrap();
+    assert_eq!(after_items.len(), 4);
+    assert!(after_items[0]["revoked_at"].is_null());
+    assert!(after_items[1]["revoked_at"].is_null());
+    assert!(after_items[2]["revoked_at"].is_number());
+    assert!(after_items[3]["revoked_at"].is_number());
+    let chat_hist = after_items
+        .iter()
+        .find(|s| s["session_id"] == chat_sid.to_string())
+        .unwrap();
+    assert_eq!(chat_hist["revocation_reason"], "user_revoked_session");
+    let host1_hist = after_items
+        .iter()
+        .find(|s| s["session_id"] == host1_sid.to_string())
+        .unwrap();
+    assert_eq!(host1_hist["revocation_reason"], "user_revoked_host");
+
+    // 7. POST /v1/sessions/revoke-others with include_managed_hosts=false keeps caller + host2, revokes plain user session.
+    let host2_signing = SigningKey::from_bytes(&[0x62; 32]);
+    let host2_pubkey = hex::encode(host2_signing.verifying_key().to_bytes());
+    let host2_rid = next_rid();
+    let (status, host2_grant_resp) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "POST",
+        "/auth/managed-host/grant",
+        Some(&serde_json::json!({
+            "target_session_id": guest_sess.server.id().to_string(),
+            "target_request_id": host2_rid.to_string(),
+            "host_public_key": host2_pubkey,
+            "device_name": "Audit Sandbox 2",
+        })),
+        Some(Credential::new(CredentialKind::Bearer, work_access.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let host2_grant = host2_grant_resp["grant"].as_str().unwrap().to_string();
+    let host2_msg =
+        managed_host_redeem_pop_message(&host2_grant, guest_sess.server.id(), host2_rid, &host2_pubkey);
+    let host2_sig = hex::encode(host2_signing.sign(&host2_msg).to_bytes());
+    let (status, host2_auth) = gateway_json_request(
+        &gateway,
+        &guest_sess,
+        host2_rid,
+        "POST",
+        "/auth/managed-host/redeem",
+        Some(&serde_json::json!({ "grant": host2_grant, "signature": host2_sig })),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let host2_access = host2_auth["access_token"].as_str().unwrap().to_string();
+    let (status, _) = gateway_json_request(
+        &gateway,
+        &guest_sess,
+        next_rid(),
+        "POST",
+        "/v1/remote/devices",
+        Some(&make_reg(&host2_signing)),
+        Some(Credential::new(CredentialKind::Bearer, host2_access.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(relay::registered(&app_state, &host2_pubkey));
+
+    let (status, rev_others_users) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "POST",
+        "/v1/sessions/revoke-others",
+        Some(&serde_json::json!({ "include_managed_hosts": false })),
+        Some(Credential::new(CredentialKind::Bearer, work_access.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(rev_others_users["revoked_count"], 1);
+    assert_eq!(rev_others_users["revoked_user_count"], 1);
+    assert_eq!(rev_others_users["revoked_managed_host_count"], 0);
+
+    // Caller (work) still works; plain user session is 401; host2 + relay lease still active.
+    let (status, _) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "GET",
+        "/protected/user",
+        None,
+        Some(Credential::new(CredentialKind::Bearer, work_access.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, _) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "GET",
+        "/protected/user",
+        None,
+        Some(Credential::new(CredentialKind::Bearer, plain_access).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 401);
+    let (status, _) = gateway_json_request(
+        &gateway,
+        &guest_sess,
+        next_rid(),
+        "GET",
+        "/protected/user",
+        None,
+        Some(Credential::new(CredentialKind::Bearer, host2_access.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(relay::registered(&app_state, &host2_pubkey));
+
+    // 8. POST /v1/sessions/revoke-others with include_managed_hosts=true revokes host2 + relay lease while preserving caller.
+    let (status, rev_others_all) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "POST",
+        "/v1/sessions/revoke-others",
+        Some(&serde_json::json!({ "include_managed_hosts": true })),
+        Some(Credential::new(CredentialKind::Bearer, work_access.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(rev_others_all["revoked_count"], 1);
+    assert_eq!(rev_others_all["revoked_user_count"], 0);
+    assert_eq!(rev_others_all["revoked_managed_host_count"], 1);
+    assert!(!relay::registered(&app_state, &host2_pubkey));
+
+    let (status, _) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "GET",
+        "/protected/user",
+        None,
+        Some(Credential::new(CredentialKind::Bearer, work_access).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, _) = gateway_json_request(
+        &gateway,
+        &guest_sess,
+        next_rid(),
+        "GET",
+        "/protected/user",
+        None,
+        Some(Credential::new(CredentialKind::Bearer, host2_access).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 401);
 }

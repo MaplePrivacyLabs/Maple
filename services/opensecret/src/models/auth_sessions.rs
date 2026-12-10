@@ -66,7 +66,7 @@ impl NewAuthSessionRow {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManagedHostRefreshOutcome {
-    Rotated(AuthSessionRecord),
+    Rotated(Box<AuthSessionRecord>),
     ReuseDetectedRevoked,
 }
 
@@ -75,6 +75,27 @@ pub enum RevokeSessionOutcome {
     Revoked(i64),
     AlreadyRevoked(i64),
     NotFound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevokeAnySessionOutcome {
+    Revoked {
+        category: SessionCategory,
+        revoked_at: i64,
+    },
+    AlreadyRevoked {
+        category: SessionCategory,
+        revoked_at: i64,
+    },
+    NotFound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevokeOtherSessionsOutcome {
+    pub revoked_count: u64,
+    pub revoked_user_count: u64,
+    pub revoked_managed_host_count: u64,
+    pub revoked_at: i64,
 }
 
 fn map_insert_error(err: diesel::result::Error) -> DBError {
@@ -241,6 +262,18 @@ impl AuthSessionRow {
             .filter(auth_sessions::category.eq(category.as_str()))
             .order(auth_sessions::created_at.desc())
             .limit(128)
+            .load(conn)
+            .map_err(Into::into)
+    }
+
+    pub fn list_all_for_user(conn: &mut PgConnection, user_id: Uuid) -> Result<Vec<Self>, DBError> {
+        auth_sessions::table
+            .filter(auth_sessions::user_id.eq(user_id))
+            .order((
+                auth_sessions::updated_at.desc(),
+                auth_sessions::created_at.desc(),
+            ))
+            .limit(256)
             .load(conn)
             .map_err(Into::into)
     }
@@ -506,7 +539,7 @@ impl AuthSessionRow {
                 ))
                 .execute(conn)?;
 
-            Ok(ManagedHostRefreshOutcome::Rotated(record))
+            Ok(ManagedHostRefreshOutcome::Rotated(Box::new(record)))
         })
     }
 
@@ -598,6 +631,230 @@ impl AuthSessionRow {
             }
 
             Ok(RevokeSessionOutcome::Revoked(now))
+        })
+    }
+
+    /// Revokes one session owned by `(user_id, project_id)` across either
+    /// `user` or `managed_work_host` category. Idempotent when already revoked.
+    #[allow(clippy::too_many_arguments)]
+    pub fn revoke_any_category_atomic(
+        conn: &mut PgConnection,
+        session_id: Uuid,
+        user_id: Uuid,
+        project_id: i32,
+        deployment: &str,
+        enclave_key: &[u8],
+        now: i64,
+    ) -> Result<RevokeAnySessionOutcome, DBError> {
+        conn.transaction(|conn| {
+            users::table
+                .filter(users::uuid.eq(user_id))
+                .select(users::id)
+                .for_update()
+                .first::<i32>(conn)?;
+
+            let Some(row) = auth_sessions::table
+                .find(session_id)
+                .for_update()
+                .first::<Self>(conn)
+                .optional()?
+            else {
+                return Ok(RevokeAnySessionOutcome::NotFound);
+            };
+            if row.user_id != user_id || row.project_id != project_id {
+                return Ok(RevokeAnySessionOutcome::NotFound);
+            }
+            let Some(category) = SessionCategory::from_str_strict(&row.category) else {
+                return Ok(RevokeAnySessionOutcome::NotFound);
+            };
+
+            let binding = SessionBinding {
+                session_id,
+                user_id,
+                project_id,
+                deployment,
+                category,
+            };
+            let mut record = binding
+                .open(enclave_key, &row.ciphertext)
+                .map_err(|_| DBError::InvalidSessionState)?;
+            if let Some(existing_revoked_at) = record.revoked_at {
+                return Ok(RevokeAnySessionOutcome::AlreadyRevoked {
+                    category,
+                    revoked_at: existing_revoked_at,
+                });
+            }
+
+            let reason = match category {
+                SessionCategory::User => RevocationReason::UserRevokedSession,
+                SessionCategory::ManagedWorkHost => RevocationReason::UserRevokedHost,
+            };
+            record.revoked_at = Some(now);
+            record.revocation_reason = Some(reason);
+            record.revision = record
+                .revision
+                .checked_add(1)
+                .ok_or(DBError::InvalidSessionState)?;
+            let new_revision =
+                i64::try_from(record.revision).map_err(|_| DBError::InvalidSessionState)?;
+            let ciphertext = binding
+                .seal(enclave_key, &record)
+                .map_err(DBError::EncryptionError)?;
+
+            diesel::update(auth_sessions::table.find(session_id))
+                .set((
+                    auth_sessions::revision.eq(new_revision),
+                    auth_sessions::revoked_at.eq(Some(now)),
+                    auth_sessions::ciphertext.eq(ciphertext),
+                    auth_sessions::updated_at.eq(diesel::dsl::now),
+                ))
+                .execute(conn)?;
+
+            if category == SessionCategory::ManagedWorkHost {
+                if let Some(ref host_public_key) = record.host_public_key {
+                    delete_host_relay_leases_if_no_other_active_grant(
+                        conn,
+                        user_id,
+                        project_id,
+                        deployment,
+                        enclave_key,
+                        session_id,
+                        host_public_key,
+                        now,
+                    )?;
+                }
+            }
+
+            Ok(RevokeAnySessionOutcome::Revoked {
+                category,
+                revoked_at: now,
+            })
+        })
+    }
+
+    /// Atomically revokes all active `user` sessions except `preserve_session_id`,
+    /// and when `include_managed_hosts` is `true`, also revokes all active
+    /// `managed_work_host` sessions and removes their relay leases.
+    #[allow(clippy::too_many_arguments)]
+    pub fn revoke_other_sessions_atomic(
+        conn: &mut PgConnection,
+        user_id: Uuid,
+        project_id: i32,
+        deployment: &str,
+        enclave_key: &[u8],
+        preserve_session_id: Option<Uuid>,
+        include_managed_hosts: bool,
+        now: i64,
+    ) -> Result<RevokeOtherSessionsOutcome, DBError> {
+        conn.transaction(|conn| {
+            users::table
+                .filter(users::uuid.eq(user_id))
+                .select(users::id)
+                .for_update()
+                .first::<i32>(conn)?;
+
+            let rows: Vec<Self> = if include_managed_hosts {
+                auth_sessions::table
+                    .filter(auth_sessions::user_id.eq(user_id))
+                    .filter(auth_sessions::revoked_at.is_null())
+                    .for_update()
+                    .load::<Self>(conn)?
+            } else {
+                auth_sessions::table
+                    .filter(auth_sessions::user_id.eq(user_id))
+                    .filter(auth_sessions::category.eq(SessionCategory::User.as_str()))
+                    .filter(auth_sessions::revoked_at.is_null())
+                    .for_update()
+                    .load::<Self>(conn)?
+            };
+
+            let mut revoked_user_count = 0u64;
+            let mut revoked_managed_host_count = 0u64;
+            let mut revoked_hosts: Vec<(Uuid, String)> = Vec::new();
+            let mut seen_host_keys = std::collections::HashSet::new();
+
+            for row in rows {
+                if preserve_session_id == Some(row.session_id) || row.project_id != project_id {
+                    continue;
+                }
+                let Some(category) = SessionCategory::from_str_strict(&row.category) else {
+                    continue;
+                };
+                if category == SessionCategory::ManagedWorkHost && !include_managed_hosts {
+                    continue;
+                }
+
+                let binding = SessionBinding {
+                    session_id: row.session_id,
+                    user_id,
+                    project_id,
+                    deployment,
+                    category,
+                };
+                let Ok(mut record) = binding.open(enclave_key, &row.ciphertext) else {
+                    continue;
+                };
+                if !record.is_active(now) {
+                    continue;
+                }
+
+                let reason = match category {
+                    SessionCategory::User => RevocationReason::UserRevokedSession,
+                    SessionCategory::ManagedWorkHost => RevocationReason::UserRevokedHost,
+                };
+                record.revoked_at = Some(now);
+                record.revocation_reason = Some(reason);
+                record.revision = record
+                    .revision
+                    .checked_add(1)
+                    .ok_or(DBError::InvalidSessionState)?;
+                let new_revision =
+                    i64::try_from(record.revision).map_err(|_| DBError::InvalidSessionState)?;
+                let ciphertext = binding
+                    .seal(enclave_key, &record)
+                    .map_err(DBError::EncryptionError)?;
+
+                diesel::update(auth_sessions::table.find(row.session_id))
+                    .set((
+                        auth_sessions::revision.eq(new_revision),
+                        auth_sessions::revoked_at.eq(Some(now)),
+                        auth_sessions::ciphertext.eq(ciphertext),
+                        auth_sessions::updated_at.eq(diesel::dsl::now),
+                    ))
+                    .execute(conn)?;
+
+                match category {
+                    SessionCategory::User => revoked_user_count += 1,
+                    SessionCategory::ManagedWorkHost => {
+                        revoked_managed_host_count += 1;
+                        if let Some(host_public_key) = record.host_public_key {
+                            if seen_host_keys.insert(host_public_key.clone()) {
+                                revoked_hosts.push((row.session_id, host_public_key));
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (revoked_sid, host_public_key) in revoked_hosts {
+                delete_host_relay_leases_if_no_other_active_grant(
+                    conn,
+                    user_id,
+                    project_id,
+                    deployment,
+                    enclave_key,
+                    revoked_sid,
+                    &host_public_key,
+                    now,
+                )?;
+            }
+
+            Ok(RevokeOtherSessionsOutcome {
+                revoked_count: revoked_user_count + revoked_managed_host_count,
+                revoked_user_count,
+                revoked_managed_host_count,
+                revoked_at: now,
+            })
         })
     }
 

@@ -6,7 +6,8 @@ use crate::models::app_data_migrations::{
     AppDataMigration, AppDataMigrationError, NewAppDataMigration,
 };
 use crate::models::auth_sessions::{
-    AuthSessionRow, ManagedHostRefreshOutcome, NewAuthSessionRow, RevokeSessionOutcome,
+    AuthSessionRow, ManagedHostRefreshOutcome, NewAuthSessionRow, RevokeAnySessionOutcome,
+    RevokeOtherSessionsOutcome, RevokeSessionOutcome,
 };
 use crate::models::enclave_secrets::{EnclaveSecret, EnclaveSecretError, NewEnclaveSecret};
 use crate::models::invite_codes::{InviteCode, InviteCodeError, NewInviteCode};
@@ -171,6 +172,10 @@ pub trait DBConnection {
         user_id: Uuid,
         category: SessionCategory,
     ) -> Result<Vec<AuthSessionRow>, DBError>;
+    fn list_all_auth_sessions_for_user(
+        &self,
+        user_id: Uuid,
+    ) -> Result<Vec<AuthSessionRow>, DBError>;
     fn insert_user_auth_session(
         &self,
         row: &NewAuthSessionRow,
@@ -224,6 +229,27 @@ pub trait DBConnection {
         reason: RevocationReason,
         now: i64,
     ) -> Result<RevokeSessionOutcome, DBError>;
+    #[allow(clippy::too_many_arguments)]
+    fn revoke_any_auth_session(
+        &self,
+        session_id: Uuid,
+        user_id: Uuid,
+        project_id: i32,
+        deployment: &str,
+        enclave_key: &[u8],
+        now: i64,
+    ) -> Result<RevokeAnySessionOutcome, DBError>;
+    #[allow(clippy::too_many_arguments)]
+    fn revoke_other_auth_sessions(
+        &self,
+        user_id: Uuid,
+        project_id: i32,
+        deployment: &str,
+        enclave_key: &[u8],
+        preserve_session_id: Option<Uuid>,
+        include_managed_hosts: bool,
+        now: i64,
+    ) -> Result<RevokeOtherSessionsOutcome, DBError>;
     fn remote_relay_candidates(
         &self,
         endpoint: &str,
@@ -959,6 +985,14 @@ impl DBConnection for PostgresConnection {
         AuthSessionRow::list_for_user_and_category(conn, user_id, category)
     }
 
+    fn list_all_auth_sessions_for_user(
+        &self,
+        user_id: Uuid,
+    ) -> Result<Vec<AuthSessionRow>, DBError> {
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        AuthSessionRow::list_all_for_user(conn, user_id)
+    }
+
     fn insert_user_auth_session(
         &self,
         row: &NewAuthSessionRow,
@@ -1064,6 +1098,50 @@ impl DBConnection for PostgresConnection {
             enclave_key,
             expected_category,
             reason,
+            now,
+        )
+    }
+
+    fn revoke_any_auth_session(
+        &self,
+        session_id: Uuid,
+        user_id: Uuid,
+        project_id: i32,
+        deployment: &str,
+        enclave_key: &[u8],
+        now: i64,
+    ) -> Result<RevokeAnySessionOutcome, DBError> {
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        AuthSessionRow::revoke_any_category_atomic(
+            conn,
+            session_id,
+            user_id,
+            project_id,
+            deployment,
+            enclave_key,
+            now,
+        )
+    }
+
+    fn revoke_other_auth_sessions(
+        &self,
+        user_id: Uuid,
+        project_id: i32,
+        deployment: &str,
+        enclave_key: &[u8],
+        preserve_session_id: Option<Uuid>,
+        include_managed_hosts: bool,
+        now: i64,
+    ) -> Result<RevokeOtherSessionsOutcome, DBError> {
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        AuthSessionRow::revoke_other_sessions_atomic(
+            conn,
+            user_id,
+            project_id,
+            deployment,
+            enclave_key,
+            preserve_session_id,
+            include_managed_hosts,
             now,
         )
     }

@@ -5,7 +5,8 @@ use crate::{
         validate_ed25519_point_strict, ManagedHostAuthResponse, ManagedHostGrantRequest,
         ManagedHostGrantResponse, ManagedHostHandoffGrant, ManagedHostListResponse,
         ManagedHostPoPSigner, ManagedHostRedeemRequest, ManagedHostRefreshRequest,
-        ManagedHostRefreshResponse, RevokeManagedHostResponse,
+        ManagedHostRefreshResponse, RevokeManagedHostResponse, RevokeOtherSessionsRequest,
+        RevokeOtherSessionsResponse, RevokeSessionResponse, SessionListResponse,
     },
     pcr::{Pcr0Environment, Pcr0TrustPolicy},
     session::{CredentialFence, SessionManager},
@@ -2404,6 +2405,41 @@ impl OpenSecretClient {
             &format!("/v1/managed-hosts/{}/revoke", session_id),
             "POST",
             None::<()>,
+        )
+        .await
+    }
+
+    /// List all durable user and managed-host sessions for the authenticated user
+    /// (`GET /v1/sessions`, controller user session only).
+    pub async fn list_sessions(&self) -> Result<SessionListResponse> {
+        self.authenticated_api_call("/v1/sessions", "GET", None::<()>)
+            .await
+    }
+
+    /// Revoke a single user or managed-host session by ID
+    /// (`POST /v1/sessions/:session_id/revoke`, controller user session only).
+    pub async fn revoke_session(&self, session_id: Uuid) -> Result<RevokeSessionResponse> {
+        self.authenticated_api_call(
+            &format!("/v1/sessions/{}/revoke", session_id),
+            "POST",
+            None::<()>,
+        )
+        .await
+    }
+
+    /// Revoke all other active user sessions (preserving the caller's current
+    /// session), and optionally all active managed-host grants as well
+    /// (`POST /v1/sessions/revoke-others`, controller user session only).
+    pub async fn revoke_other_sessions(
+        &self,
+        include_managed_hosts: bool,
+    ) -> Result<RevokeOtherSessionsResponse> {
+        self.authenticated_api_call(
+            "/v1/sessions/revoke-others",
+            "POST",
+            Some(RevokeOtherSessionsRequest {
+                include_managed_hosts,
+            }),
         )
         .await
     }

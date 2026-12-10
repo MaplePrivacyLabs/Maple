@@ -1,13 +1,14 @@
 use std::{str::FromStr, sync::Arc};
 
 use axum::{
-    extract::State, middleware::from_fn_with_state, response::Response, routing::post, Extension,
-    Router,
+    extract::State, http::HeaderMap, middleware::from_fn_with_state, response::Response,
+    routing::post, Extension, Router,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::{
+    client_app::ClientApp,
     db::DBError,
     jwt::{
         issue_durable_user_tokens, issue_native_handoff_grant, validate_jwt,
@@ -98,6 +99,7 @@ async fn create_native_handoff_grant(
 
 async fn redeem_native_handoff(
     State(app_state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Extension(session): Extension<TransportSession>,
     Extension(request_id): Extension<RequestId>,
     credential: Option<Extension<Credential>>,
@@ -126,8 +128,9 @@ async fn redeem_native_handoff(
         return Err(ApiError::InvalidJwt);
     }
 
+    let client_app = ClientApp::from_headers(&headers).map(|app| app.as_str().to_owned());
     let (_sid, access_token, refresh_token) =
-        issue_durable_user_tokens(&user, &auth_context, &app_state)?;
+        issue_durable_user_tokens(&user, &auth_context, &app_state, client_app)?;
     encrypt_response(
         &app_state,
         &session,

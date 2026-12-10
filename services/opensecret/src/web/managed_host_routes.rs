@@ -17,7 +17,7 @@ use crate::{
         managed_host_redeem_pop_message, managed_host_refresh_pop_message,
         new_managed_host_session_record, parse_host_public_key, validate_device_name,
         verify_managed_host_pop, DurableUserSession, RevocationReason, SessionBinding,
-        SessionCategory,
+        SessionCategory, STALE_SESSION_RETENTION_SECS,
     },
     db::DBError,
     jwt::{
@@ -25,7 +25,10 @@ use crate::{
         validate_managed_host_handoff_grant, validate_token, TRANSPORT_V2_MANAGED_HOST_REFRESH,
     },
     models::{
-        auth_sessions::{ManagedHostRefreshOutcome, NewAuthSessionRow, RevokeSessionOutcome},
+        auth_sessions::{
+            ManagedHostRefreshOutcome, NewAuthSessionRow, RevokeAnySessionOutcome,
+            RevokeSessionOutcome,
+        },
         users::User,
     },
     provider_cache::CacheNamespaceRoot,
@@ -163,6 +166,49 @@ pub struct RevokeManagedHostResponse {
     pub revoked_at: i64,
 }
 
+#[derive(Debug, Serialize)]
+pub struct SessionSummary {
+    pub session_id: Uuid,
+    pub category: &'static str,
+    pub is_current: bool,
+    pub client_app: Option<String>,
+    pub device_name: Option<String>,
+    pub host_public_key: Option<String>,
+    pub approved_at: i64,
+    pub last_refreshed_at: i64,
+    pub inactivity_expires_at: i64,
+    pub absolute_expires_at: Option<i64>,
+    pub revoked_at: Option<i64>,
+    pub revocation_reason: Option<RevocationReason>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SessionListResponse {
+    pub sessions: Vec<SessionSummary>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RevokeSessionResponse {
+    pub session_id: Uuid,
+    pub category: &'static str,
+    pub revoked_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeOtherSessionsRequest {
+    #[serde(default)]
+    pub include_managed_hosts: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RevokeOtherSessionsResponse {
+    pub revoked_count: u64,
+    pub revoked_user_count: u64,
+    pub revoked_managed_host_count: u64,
+    pub revoked_at: i64,
+}
+
 pub(crate) fn router(app_state: Arc<AppState>) -> Router<()> {
     let user_only = Router::new()
         .route(
@@ -180,6 +226,22 @@ pub(crate) fn router(app_state: Arc<AppState>) -> Router<()> {
         .route(
             "/v1/managed-hosts/:session_id/revoke",
             post(revoke_managed_host)
+                .layer(from_fn_with_state(app_state.clone(), decrypt_request::<()>)),
+        )
+        .route(
+            "/v1/sessions",
+            get(list_sessions).layer(from_fn_with_state(app_state.clone(), decrypt_request::<()>)),
+        )
+        .route(
+            "/v1/sessions/revoke-others",
+            post(revoke_other_sessions).layer(from_fn_with_state(
+                app_state.clone(),
+                decrypt_request::<RevokeOtherSessionsRequest>,
+            )),
+        )
+        .route(
+            "/v1/sessions/:session_id/revoke",
+            post(revoke_session)
                 .layer(from_fn_with_state(app_state.clone(), decrypt_request::<()>)),
         )
         .route_layer(from_fn_with_state(app_state.clone(), validate_jwt));
@@ -549,6 +611,165 @@ async fn revoke_managed_host(
         &RevokeManagedHostResponse {
             session_id: target_session_id,
             revoked_at,
+        },
+    )
+    .await
+}
+
+async fn list_sessions(
+    State(app_state): State<Arc<AppState>>,
+    Extension(session): Extension<TransportSession>,
+    Extension(user): Extension<User>,
+    durable_session: Option<Extension<DurableUserSession>>,
+) -> Result<Response, ApiError> {
+    let caller_sid = durable_session.map(|Extension(s)| s.session_id);
+    let now = Utc::now().timestamp();
+    let retention_cutoff = now.saturating_sub(STALE_SESSION_RETENTION_SECS);
+    let worker = app_state.clone();
+    let sessions = tokio::task::spawn_blocking(move || -> Result<Vec<SessionSummary>, ApiError> {
+        let deployment = worker.app_mode.to_string();
+        let rows = worker
+            .db
+            .list_all_auth_sessions_for_user(user.uuid)
+            .map_err(|_| ApiError::InternalServerError)?;
+        let mut entries: Vec<(bool, SessionSummary)> = Vec::new();
+        for row in rows {
+            let Some(category) = SessionCategory::from_str_strict(&row.category) else {
+                continue;
+            };
+            let binding = SessionBinding {
+                session_id: row.session_id,
+                user_id: user.uuid,
+                project_id: user.project_id,
+                deployment: &deployment,
+                category,
+            };
+            let Ok(record) = binding.open(&worker.enclave_key, &row.ciphertext) else {
+                continue;
+            };
+            if record.effective_expiry() <= retention_cutoff
+                || record.revoked_at.is_some_and(|ts| ts <= retention_cutoff)
+            {
+                continue;
+            }
+            let is_active = record.is_active(now);
+            entries.push((
+                is_active,
+                SessionSummary {
+                    session_id: record.session_id,
+                    category: category.as_str(),
+                    is_current: caller_sid == Some(record.session_id),
+                    client_app: record.client_app,
+                    device_name: record.device_name,
+                    host_public_key: record.host_public_key,
+                    approved_at: record.approved_at,
+                    last_refreshed_at: record.last_refreshed_at,
+                    inactivity_expires_at: record.inactivity_expires_at,
+                    absolute_expires_at: record.absolute_expires_at,
+                    revoked_at: record.revoked_at,
+                    revocation_reason: record.revocation_reason,
+                },
+            ));
+        }
+        entries.sort_by(|(a_active, a), (b_active, b)| {
+            b_active
+                .cmp(a_active)
+                .then_with(|| b.last_refreshed_at.cmp(&a.last_refreshed_at))
+                .then_with(|| b.approved_at.cmp(&a.approved_at))
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        Ok(entries.into_iter().map(|(_, summary)| summary).collect())
+    })
+    .await
+    .map_err(|_| ApiError::InternalServerError)??;
+
+    encrypt_response(&app_state, &session, &SessionListResponse { sessions }).await
+}
+
+async fn revoke_session(
+    State(app_state): State<Arc<AppState>>,
+    Extension(session): Extension<TransportSession>,
+    Extension(user): Extension<User>,
+    Path(target_session_id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    let now = Utc::now().timestamp();
+    let deployment = app_state.app_mode.to_string();
+    let worker = app_state.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        worker.db.revoke_any_auth_session(
+            target_session_id,
+            user.uuid,
+            user.project_id,
+            &deployment,
+            &worker.enclave_key,
+            now,
+        )
+    })
+    .await
+    .map_err(|_| ApiError::InternalServerError)?
+    .map_err(|err| match err {
+        DBError::InvalidSessionState => ApiError::NotFound,
+        _ => ApiError::InternalServerError,
+    })?;
+
+    let (category, revoked_at) = match outcome {
+        RevokeAnySessionOutcome::Revoked {
+            category,
+            revoked_at,
+        }
+        | RevokeAnySessionOutcome::AlreadyRevoked {
+            category,
+            revoked_at,
+        } => (category.as_str(), revoked_at),
+        RevokeAnySessionOutcome::NotFound => return Err(ApiError::NotFound),
+    };
+
+    encrypt_response(
+        &app_state,
+        &session,
+        &RevokeSessionResponse {
+            session_id: target_session_id,
+            category,
+            revoked_at,
+        },
+    )
+    .await
+}
+
+async fn revoke_other_sessions(
+    State(app_state): State<Arc<AppState>>,
+    Extension(session): Extension<TransportSession>,
+    Extension(user): Extension<User>,
+    durable_session: Option<Extension<DurableUserSession>>,
+    Decrypted(request): Decrypted<RevokeOtherSessionsRequest>,
+) -> Result<Response, ApiError> {
+    let caller_sid = durable_session.map(|Extension(s)| s.session_id);
+    let now = Utc::now().timestamp();
+    let deployment = app_state.app_mode.to_string();
+    let worker = app_state.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        worker.db.revoke_other_auth_sessions(
+            user.uuid,
+            user.project_id,
+            &deployment,
+            &worker.enclave_key,
+            caller_sid,
+            request.include_managed_hosts,
+            now,
+        )
+    })
+    .await
+    .map_err(|_| ApiError::InternalServerError)?
+    .map_err(|_| ApiError::InternalServerError)?;
+
+    encrypt_response(
+        &app_state,
+        &session,
+        &RevokeOtherSessionsResponse {
+            revoked_count: outcome.revoked_count,
+            revoked_user_count: outcome.revoked_user_count,
+            revoked_managed_host_count: outcome.revoked_managed_host_count,
+            revoked_at: outcome.revoked_at,
         },
     )
     .await

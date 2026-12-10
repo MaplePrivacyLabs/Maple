@@ -28,6 +28,7 @@ pub(crate) const MANAGED_HOST_INACTIVITY_SECS: i64 = 30 * 24 * 60 * 60;
 pub(crate) const MANAGED_HOST_ABSOLUTE_SECS: i64 = 90 * 24 * 60 * 60;
 pub(crate) const MANAGED_HOST_ACCESS_MAX_SECS: i64 = 60 * 60;
 pub(crate) const MAX_DEVICE_NAME_BYTES: usize = 128;
+pub(crate) const MAX_CLIENT_APP_BYTES: usize = 64;
 
 const REDEEM_POP_DOMAIN: &[u8] = b"maple.managed-host.redeem.v1\0";
 const REFRESH_POP_DOMAIN: &[u8] = b"maple.managed-host.refresh.v1\0";
@@ -60,6 +61,7 @@ impl SessionCategory {
 #[serde(rename_all = "snake_case")]
 pub enum RevocationReason {
     Logout,
+    UserRevokedSession,
     UserRevokedHost,
     PasswordChanged,
     RefreshReuseDetected,
@@ -85,6 +87,8 @@ pub struct AuthSessionRecord {
     pub revoked_at: Option<i64>,
     pub revocation_reason: Option<RevocationReason>,
     pub device_name: Option<String>,
+    #[serde(default)]
+    pub client_app: Option<String>,
 }
 
 impl AuthSessionRecord {
@@ -240,6 +244,18 @@ pub fn parse_ed25519_signature(text: &str) -> Result<Signature, ApiError> {
     Signature::from_slice(&bytes).map_err(|_| ApiError::BadRequest)
 }
 
+pub fn sanitize_client_app(value: Option<&str>) -> Option<String> {
+    let trimmed = value?.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_CLIENT_APP_BYTES
+        || !trimmed.is_ascii()
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 pub fn validate_device_name(name: Option<&str>) -> Result<Option<String>, ApiError> {
     match name {
         None => Ok(None),
@@ -339,6 +355,7 @@ pub fn new_user_session_record(
     deployment: String,
     refresh_jti: Uuid,
     refresh_ttl_secs: i64,
+    client_app: Option<String>,
 ) -> AuthSessionRecord {
     let now = Utc::now().timestamp();
     AuthSessionRecord {
@@ -358,6 +375,7 @@ pub fn new_user_session_record(
         revoked_at: None,
         revocation_reason: None,
         device_name: None,
+        client_app: sanitize_client_app(client_app.as_deref()),
     }
 }
 
@@ -389,6 +407,7 @@ pub fn new_managed_host_session_record(
         revoked_at: None,
         revocation_reason: None,
         device_name,
+        client_app: Some(SessionCategory::ManagedWorkHost.as_str().to_owned()),
     }
 }
 
@@ -492,5 +511,42 @@ mod tests {
             now + MANAGED_HOST_ABSOLUTE_SECS
         );
         assert!(!refreshed.is_active(now + MANAGED_HOST_ABSOLUTE_SECS));
+    }
+
+    #[test]
+    fn aead_session_record_defaults_missing_client_app_for_pre_existing_rows() {
+        let root = [0x42u8; 32];
+        let sid = Uuid::from_u128(11);
+        let user_id = Uuid::from_u128(22);
+        let legacy_json = serde_json::json!({
+            "version": AUTH_SESSION_RECORD_VERSION,
+            "session_id": sid,
+            "user_id": user_id,
+            "project_id": 7,
+            "deployment": "local",
+            "category": "user",
+            "host_public_key": null,
+            "revision": 0,
+            "active_refresh_jti": Uuid::from_u128(33),
+            "approved_at": 1_700_000_000,
+            "last_refreshed_at": 1_700_000_000,
+            "inactivity_expires_at": 1_702_592_000,
+            "absolute_expires_at": null,
+            "revoked_at": null,
+            "revocation_reason": null,
+            "device_name": null
+        });
+        let binding = SessionBinding {
+            session_id: sid,
+            user_id,
+            project_id: 7,
+            deployment: "local",
+            category: SessionCategory::User,
+        };
+        let key = Zeroizing::new(derive_key(&root, KEY_DOMAIN).unwrap());
+        let body = Zeroizing::new(serde_json::to_vec(&legacy_json).unwrap());
+        let ciphertext = encrypt_aead_v1(&key, &body, &binding.aad()).unwrap();
+        let opened = binding.open(&root, &ciphertext).unwrap();
+        assert_eq!(opened.client_app, None);
     }
 }

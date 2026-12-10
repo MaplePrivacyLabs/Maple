@@ -904,6 +904,7 @@ pub(crate) fn issue_durable_user_tokens(
     user: &User,
     auth_context: &AuthContext,
     app_state: &AppState,
+    client_app: Option<String>,
 ) -> Result<(Uuid, NewToken, NewToken), ApiError> {
     if user.project_id != auth_context.project_id {
         return Err(ApiError::BadRequest);
@@ -923,6 +924,7 @@ pub(crate) fn issue_durable_user_tokens(
         deployment.clone(),
         refresh_jti,
         refresh_ttl_secs,
+        client_app,
     );
     let binding = SessionBinding {
         session_id,

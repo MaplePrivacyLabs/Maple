@@ -1,3 +1,4 @@
+use crate::client_app::ClientApp;
 use crate::email::{notify_recovery_code_changed, RecoveryCodeEvent};
 use crate::encrypt;
 use crate::jwt::{issue_durable_user_tokens, validate_jwt, AuthContext, NewToken, TokenType};
@@ -24,6 +25,7 @@ use axum::middleware::from_fn_with_state;
 use axum::Extension;
 use axum::{
     extract::{Path, Query, State},
+    http::HeaderMap,
     response::Response,
     routing::{delete, get, post},
     Router,
@@ -770,6 +772,7 @@ pub async fn change_password(
     State(data): State<Arc<AppState>>,
     Extension(user): Extension<User>,
     Extension(auth_context): Extension<AuthContext>,
+    headers: HeaderMap,
     Decrypted(change_request): Decrypted<ChangePasswordRequest>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
@@ -806,8 +809,10 @@ pub async fn change_password(
                 .await
             {
                 Ok(new_auth_context) => {
+                    let client_app =
+                        ClientApp::from_headers(&headers).map(|app| app.as_str().to_owned());
                     let (_sid, access_token, refresh_token) =
-                        issue_durable_user_tokens(&user, &new_auth_context, &data)?;
+                        issue_durable_user_tokens(&user, &new_auth_context, &data, client_app)?;
                     let response = json!({
                         "message": "Password changed successfully",
                         "access_token": access_token.token,

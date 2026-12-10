@@ -622,3 +622,124 @@ fn logout_request_redacts_refresh_token_in_debug() {
     assert!(!dbg.contains("secret-logout-refresh-token"));
     assert!(dbg.contains("[REDACTED]"));
 }
+
+#[tokio::test]
+async fn controller_list_revoke_and_revoke_other_sessions_round_trip() {
+    let server = MockServer::start().await;
+    let state = TestV2ServerState::new();
+    let current_sid = Uuid::new_v4();
+    let other_sid = Uuid::new_v4();
+
+    state.queue_json_response(
+        200,
+        serde_json::json!({
+            "sessions": [
+                {
+                    "session_id": current_sid,
+                    "category": "user",
+                    "is_current": true,
+                    "client_app": "work",
+                    "device_name": null,
+                    "host_public_key": null,
+                    "approved_at": 1_700_000_000i64,
+                    "last_refreshed_at": 1_700_000_100i64,
+                    "inactivity_expires_at": 1_702_592_100i64,
+                    "absolute_expires_at": null,
+                    "revoked_at": null,
+                    "revocation_reason": null,
+                },
+                {
+                    "session_id": other_sid,
+                    "category": "user",
+                    "is_current": false,
+                    "client_app": "chat",
+                    "device_name": null,
+                    "host_public_key": null,
+                    "approved_at": 1_699_999_000i64,
+                    "last_refreshed_at": 1_699_999_500i64,
+                    "inactivity_expires_at": 1_702_591_500i64,
+                    "absolute_expires_at": null,
+                    "revoked_at": null,
+                    "revocation_reason": null,
+                }
+            ]
+        }),
+    );
+    state.queue_json_response(
+        200,
+        serde_json::json!({
+            "session_id": other_sid,
+            "category": "user",
+            "revoked_at": 1_700_000_200i64,
+        }),
+    );
+    state.queue_json_response(
+        200,
+        serde_json::json!({
+            "revoked_count": 2u64,
+            "revoked_user_count": 1u64,
+            "revoked_managed_host_count": 1u64,
+            "revoked_at": 1_700_000_300i64,
+        }),
+    );
+
+    Mock::given(method("POST"))
+        .and(path("/v2/session"))
+        .respond_with(SessionResponder {
+            server_secret: [0x61; 32],
+            state: Some(state.clone()),
+            delay: None,
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v2/request"))
+        .respond_with(state.request_responder())
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let controller = OpenSecretClient::new(server.uri())
+        .unwrap()
+        .with_client_app(crate::ClientApp::Work);
+    let far_future_token = encoded_timing_token(4_102_444_800);
+    controller
+        .set_tokens(far_future_token, Some("user-refresh".to_string()))
+        .unwrap();
+
+    let listed = controller.list_sessions().await.unwrap();
+    assert_eq!(listed.sessions.len(), 2);
+    assert!(listed.sessions[0].is_current);
+    assert_eq!(listed.sessions[0].client_app.as_deref(), Some("work"));
+    assert_eq!(listed.sessions[1].client_app.as_deref(), Some("chat"));
+
+    let revoked = controller.revoke_session(other_sid).await.unwrap();
+    assert_eq!(revoked.session_id, other_sid);
+    assert_eq!(revoked.category, "user");
+    assert_eq!(revoked.revoked_at, 1_700_000_200);
+
+    let rev_others = controller.revoke_other_sessions(true).await.unwrap();
+    assert_eq!(rev_others.revoked_count, 2);
+    assert_eq!(rev_others.revoked_user_count, 1);
+    assert_eq!(rev_others.revoked_managed_host_count, 1);
+    assert_eq!(rev_others.revoked_at, 1_700_000_300);
+
+    let logical = state.captured_requests();
+    assert_eq!(logical.len(), 3);
+    assert_eq!(logical[0]["method"], "GET");
+    assert_eq!(logical[0]["target"], "/v1/sessions");
+    assert_eq!(logical[1]["method"], "POST");
+    assert_eq!(
+        logical[1]["target"],
+        format!("/v1/sessions/{other_sid}/revoke")
+    );
+    assert_eq!(logical[2]["method"], "POST");
+    assert_eq!(logical[2]["target"], "/v1/sessions/revoke-others");
+    let bodies = state.captured_request_bodies();
+    let rev_others_body: serde_json::Value = serde_json::from_slice(&bodies[2]).unwrap();
+    assert_eq!(
+        rev_others_body,
+        serde_json::json!({ "include_managed_hosts": true })
+    );
+}

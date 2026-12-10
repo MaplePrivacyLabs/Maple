@@ -1,4 +1,5 @@
 use crate::auth_sessions::{RevocationReason, SessionCategory};
+use crate::client_app::ClientApp;
 use crate::models::auth_sessions::RevokeSessionOutcome;
 use crate::transport_v2::envelope::{Credential, CredentialKind};
 use crate::web::encryption_middleware::TransportSession;
@@ -21,7 +22,7 @@ use crate::{ApiError, AppState};
 use axum::{
     body::{Body, HttpBody},
     extract::{Path, State},
-    http::Request,
+    http::{HeaderMap, Request},
     middleware::{from_fn, from_fn_with_state, Next},
     response::Response,
     routing::{get, post},
@@ -276,15 +277,21 @@ impl std::fmt::Debug for LogoutRequest {
 
 pub async fn login(
     State(data): State<Arc<AppState>>,
+    headers: HeaderMap,
     Decrypted(creds): Decrypted<Credentials>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
-    let auth_response = login_internal(data.clone(), creds).await?;
+    let client_app = ClientApp::from_headers(&headers).map(|app| app.as_str().to_owned());
+    let auth_response = login_internal(data.clone(), creds, client_app).await?;
     let result = encrypt_response(&data, &session_id, &auth_response).await;
     result
 }
 
-async fn login_internal(data: Arc<AppState>, creds: Credentials) -> Result<AuthResponse, ApiError> {
+async fn login_internal(
+    data: Arc<AppState>,
+    creds: Credentials,
+    client_app: Option<String>,
+) -> Result<AuthResponse, ApiError> {
     // First get the project by client_id and verify it's active
     let project = data
         .db
@@ -354,6 +361,7 @@ async fn login_internal(data: Arc<AppState>, creds: Credentials) -> Result<AuthR
                 &authenticated_user.user,
                 &authenticated_user.auth_context,
                 &data,
+                client_app,
             )?;
             let auth_response = AuthResponse {
                 id: authenticated_user.user.get_id(),
@@ -455,6 +463,7 @@ pub async fn logout(
 
 pub async fn register(
     State(data): State<Arc<AppState>>,
+    headers: HeaderMap,
     Decrypted(creds): Decrypted<RegisterCredentials>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
@@ -478,6 +487,7 @@ pub async fn register(
     handle_new_user_registration(&data, &user, true).await?;
 
     // After registration, proceed with login
+    let client_app = ClientApp::from_headers(&headers).map(|app| app.as_str().to_owned());
     let login_result = login_internal(
         data.clone(),
         Credentials {
@@ -486,6 +496,7 @@ pub async fn register(
             password: creds.password,
             client_id: creds.client_id,
         },
+        client_app,
     )
     .await?;
 
@@ -543,6 +554,7 @@ pub async fn handle_new_user_registration(
 
 pub async fn refresh_token(
     State(data): State<Arc<AppState>>,
+    headers: HeaderMap,
     Decrypted(refresh_request): Decrypted<RefreshRequest>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
@@ -624,7 +636,9 @@ pub async fn refresh_token(
     } else if data.config.allow_legacy_stateless_user_tokens {
         // Transparently upgrade a legacy stateless user refresh token into a
         // durable auth_sessions row.
-        let (_sid, access, refresh) = issue_durable_user_tokens(&user, &auth_context, &data)?;
+        let client_app = ClientApp::from_headers(&headers).map(|app| app.as_str().to_owned());
+        let (_sid, access, refresh) =
+            issue_durable_user_tokens(&user, &auth_context, &data, client_app)?;
         (access, refresh)
     } else {
         return Err(ApiError::InvalidJwt);
@@ -905,6 +919,7 @@ fn map_preserving_completion_error(e: Error) -> ApiError {
 /// access and refresh tokens bound to the new password credential.
 pub async fn password_reset_v2_complete(
     State(data): State<Arc<AppState>>,
+    headers: HeaderMap,
     Extension(transport_session): Extension<TransportSession>,
     Decrypted(request): Decrypted<CompletePasswordResetV2Request>,
 ) -> Result<Response, ApiError> {
@@ -972,8 +987,9 @@ pub async fn password_reset_v2_complete(
     };
 
     // Tokens are bound to the new password credential and a fresh durable session.
+    let client_app = ClientApp::from_headers(&headers).map(|app| app.as_str().to_owned());
     let (_sid, access_token, refresh_token) =
-        issue_durable_user_tokens(&user, &new_auth_context, &data)?;
+        issue_durable_user_tokens(&user, &new_auth_context, &data, client_app)?;
 
     let response = CompletePasswordResetV2Response {
         message: "Password reset successful.".to_string(),

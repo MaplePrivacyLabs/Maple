@@ -344,6 +344,61 @@ pub struct RevokeManagedHostResponse {
     pub revoked_at: i64,
 }
 
+/// Summary of one durable user or managed-host session returned by
+/// `GET /v1/sessions`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionSummary {
+    pub session_id: Uuid,
+    pub category: String,
+    pub is_current: bool,
+    #[serde(default)]
+    pub client_app: Option<String>,
+    #[serde(default)]
+    pub device_name: Option<String>,
+    #[serde(default)]
+    pub host_public_key: Option<String>,
+    pub approved_at: i64,
+    pub last_refreshed_at: i64,
+    pub inactivity_expires_at: i64,
+    #[serde(default)]
+    pub absolute_expires_at: Option<i64>,
+    #[serde(default)]
+    pub revoked_at: Option<i64>,
+    #[serde(default)]
+    pub revocation_reason: Option<String>,
+}
+
+/// Response from `GET /v1/sessions`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionListResponse {
+    pub sessions: Vec<SessionSummary>,
+}
+
+/// Response from `POST /v1/sessions/:session_id/revoke`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RevokeSessionResponse {
+    pub session_id: Uuid,
+    pub category: String,
+    pub revoked_at: i64,
+}
+
+/// Request body for `POST /v1/sessions/revoke-others`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeOtherSessionsRequest {
+    #[serde(default)]
+    pub include_managed_hosts: bool,
+}
+
+/// Response from `POST /v1/sessions/revoke-others`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RevokeOtherSessionsResponse {
+    pub revoked_count: u64,
+    pub revoked_user_count: u64,
+    pub revoked_managed_host_count: u64,
+    pub revoked_at: i64,
+}
+
 // ---------------------------------------------------------------------------
 // Proof-of-Possession Signer & Ed25519 Key
 // ---------------------------------------------------------------------------

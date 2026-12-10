@@ -2494,6 +2494,34 @@ fn managed_host_route_denials_and_password_revocation_invariants() {
         "GET /protected/user must not add require_internal"
     );
 
+    // All /v1/sessions* and /v1/managed-hosts* routes must stay behind user-only validate_jwt.
+    let managed_host_routes =
+        fs::read_to_string(manifest_dir.join("src/web/managed_host_routes.rs"))
+            .expect("managed_host_routes.rs should be readable");
+    let mh_router_body = extract_function_body(&managed_host_routes, "pub(crate) fn router");
+    let guest_auth_pos = mh_router_body
+        .find("let guest_auth =")
+        .expect("managed_host_routes::router must separate user_only and guest_auth");
+    let mh_user_only = &mh_router_body[..guest_auth_pos];
+    let mh_guest_auth = &mh_router_body[guest_auth_pos..];
+    assert!(
+        mh_user_only.contains("validate_jwt"),
+        "managed_host_routes user_only router must be gated behind user-only validate_jwt"
+    );
+    for user_only_route in [
+        "/auth/managed-host/grant",
+        "/v1/managed-hosts",
+        "/v1/managed-hosts/:session_id/revoke",
+        "/v1/sessions",
+        "/v1/sessions/:session_id/revoke",
+        "/v1/sessions/revoke-others",
+    ] {
+        assert!(
+            mh_user_only.contains(user_only_route) && !mh_guest_auth.contains(user_only_route),
+            "`{user_only_route}` must be mounted strictly inside user_only behind validate_jwt"
+        );
+    }
+
     // All three password-mutation transactions must revoke durable sessions atomically.
     let db_contents =
         fs::read_to_string(manifest_dir.join("src/db.rs")).expect("db.rs should be readable");
