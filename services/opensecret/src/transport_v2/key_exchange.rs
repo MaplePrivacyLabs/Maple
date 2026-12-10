@@ -304,6 +304,8 @@ pub(super) fn generate_deterministic_exchange(
 mod tests {
     use super::*;
 
+    use crate::transport_v2::crypto::{derive_v3_session, HANDSHAKE_CHALLENGE_BYTES};
+
     use ml_kem::{DecapsulationKey as MlKemDecapsulationKey, KeyExport, MlKem768, Seed};
     use serde::Deserialize;
 
@@ -553,6 +555,85 @@ mod tests {
         );
     }
 
+    /// Sets coefficient `index` of the encoded vector `t` at the start of an
+    /// encapsulation key (FIPS 203 `ByteEncode_12`: two coefficients per three
+    /// bytes, little-endian).
+    fn set_t_coefficient(encapsulation_key: &mut [u8], index: usize, value: u16) {
+        let start = index / 2 * 3;
+        let bytes = &mut encapsulation_key[start..start + 3];
+        if index.is_multiple_of(2) {
+            bytes[0] = value as u8;
+            bytes[1] = (bytes[1] & 0xf0) | (value >> 8) as u8;
+        } else {
+            bytes[1] = (bytes[1] & 0x0f) | ((value & 0x0f) << 4) as u8;
+            bytes[2] = (value >> 4) as u8;
+        }
+    }
+
+    fn aws_lc_rs_accepts_encapsulation_key(encapsulation_key: &[u8]) -> bool {
+        kem::EncapsulationKey::new(&kem::ML_KEM_768, encapsulation_key)
+            .is_ok_and(|key| key.encapsulate().is_ok())
+    }
+
+    #[test]
+    fn server_respond_checks_the_modulus_at_the_first_and_last_coefficient() {
+        const LAST_COEFFICIENT: usize = ML_KEM_768_ENCODED_T_BYTES / 3 * 2 - 1;
+        for index in [0, LAST_COEFFICIENT] {
+            let (mut share, _state) = X25519MlKem768::client_start().expect("client start");
+
+            set_t_coefficient(&mut share, index, ML_KEM_Q - 1);
+            assert!(
+                X25519MlKem768::server_respond(&share).is_ok(),
+                "coefficient {index} = q - 1 must be accepted"
+            );
+            assert!(aws_lc_rs_accepts_encapsulation_key(
+                &share[..ML_KEM_768_PUBLIC_KEY_BYTES]
+            ));
+
+            set_t_coefficient(&mut share, index, ML_KEM_Q);
+            assert_eq!(
+                X25519MlKem768::server_respond(&share).unwrap_err(),
+                KeyExchangeError::EncapsulationKey,
+                "coefficient {index} = q must be rejected"
+            );
+            assert!(!aws_lc_rs_accepts_encapsulation_key(
+                &share[..ML_KEM_768_PUBLIC_KEY_BYTES]
+            ));
+        }
+    }
+
+    #[test]
+    fn a_flipped_ciphertext_bit_gives_the_client_a_different_secret_without_an_error() {
+        let (client_share, state) = X25519MlKem768::client_start().expect("client start");
+        let (mut server_share, server_secret) =
+            X25519MlKem768::server_respond(&client_share).expect("server respond");
+        server_share[ML_KEM_768_CIPHERTEXT_BYTES / 2] ^= 0x01;
+
+        // FIPS 203 §6.3 implicit rejection: decapsulation still succeeds.
+        let client_secret = X25519MlKem768::client_finish(state, &server_share)
+            .expect("a modified ciphertext still decapsulates");
+        let (client_ml_kem, client_x25519) = client_secret
+            .as_bytes()
+            .split_at(ML_KEM_SHARED_SECRET_BYTES);
+        let (server_ml_kem, server_x25519) = server_secret
+            .as_bytes()
+            .split_at(ML_KEM_SHARED_SECRET_BYTES);
+        assert_ne!(client_ml_kem, server_ml_kem);
+        assert_eq!(client_x25519, server_x25519);
+
+        let challenge = [0x11; HANDSHAKE_CHALLENGE_BYTES];
+        let transcript_hash = [0x22; 32];
+        let client_session =
+            derive_v3_session(&challenge, client_secret.as_bytes(), &transcript_hash).unwrap();
+        let server_session =
+            derive_v3_session(&challenge, server_secret.as_bytes(), &transcript_hash).unwrap();
+        assert_ne!(client_session.session_id(), server_session.session_id());
+        assert_ne!(
+            client_session.request_key_bytes(),
+            server_session.request_key_bytes()
+        );
+    }
+
     #[test]
     fn server_respond_rejects_a_zero_x25519_public_key() {
         let (client_share, _state) = X25519MlKem768::client_start().expect("client start");
@@ -625,5 +706,180 @@ mod tests {
 
     fn hex_decode(encoded: &str) -> Vec<u8> {
         hex::decode(encoded).expect("fixture hex decodes")
+    }
+
+    /// Upstream ML-KEM-768 vectors, run as far as the aws-lc-rs API allows.
+    /// Provenance and the subsetting are in `testdata/README.md`.
+    mod upstream_vectors {
+        use super::*;
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct VectorFile<T> {
+            test_groups: Vec<VectorGroup<T>>,
+        }
+
+        #[derive(Deserialize)]
+        struct VectorGroup<T> {
+            #[serde(default)]
+            function: Option<String>,
+            tests: Vec<T>,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct WycheproofEncapsTest {
+            tc_id: u32,
+            ek: String,
+            result: String,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct WycheproofDecapsTest {
+            tc_id: u32,
+            dk: String,
+            c: String,
+            #[serde(rename = "K", default)]
+            k: Option<String>,
+            result: String,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct AcvpTest {
+            tc_id: u32,
+            test_passed: bool,
+            ek: Option<String>,
+            dk: Option<String>,
+            c: Option<String>,
+            k: Option<String>,
+        }
+
+        fn load<T: for<'de> Deserialize<'de>>(json: &str) -> Vec<(Option<String>, T)> {
+            let file: VectorFile<T> = serde_json::from_str(json).expect("vector file parses");
+            file.test_groups
+                .into_iter()
+                .flat_map(|group| {
+                    let function = group.function;
+                    group
+                        .tests
+                        .into_iter()
+                        .map(move |test| (function.clone(), test))
+                })
+                .collect()
+        }
+
+        fn is_valid(result: &str) -> bool {
+            match result {
+                "valid" => true,
+                "invalid" => false,
+                other => panic!("unexpected Wycheproof result {other}"),
+            }
+        }
+
+        /// Imports `dk` and decapsulates `ciphertext`; `None` if aws-lc-rs
+        /// refuses either.
+        fn aws_lc_rs_decapsulate(dk: &[u8], ciphertext: &[u8]) -> Option<Vec<u8>> {
+            let key = kem::DecapsulationKey::new(&kem::ML_KEM_768, dk).ok()?;
+            let shared = key.decapsulate(kem::Ciphertext::from(ciphertext)).ok()?;
+            Some(shared.as_ref().to_vec())
+        }
+
+        fn client_share_with(encapsulation_key: &[u8]) -> Vec<u8> {
+            let client_x25519_public =
+                x25519_dalek::x25519(CLIENT_X25519_SECRET, x25519_dalek::X25519_BASEPOINT_BYTES);
+            [encapsulation_key, &client_x25519_public].concat()
+        }
+
+        #[test]
+        fn wycheproof_encapsulation_key_validation() {
+            let tests = load::<WycheproofEncapsTest>(include_str!(
+                "testdata/wycheproof_mlkem_768_encaps_subset.json"
+            ));
+            assert_eq!(tests.len(), 165);
+            for (_, test) in tests {
+                let ek = hex_decode(&test.ek);
+                let valid = is_valid(&test.result);
+                let tc_id = test.tc_id;
+                assert_eq!(
+                    aws_lc_rs_accepts_encapsulation_key(&ek),
+                    valid,
+                    "aws-lc-rs, tcId {tc_id}"
+                );
+                if ek.len() == ML_KEM_768_PUBLIC_KEY_BYTES {
+                    assert_eq!(
+                        ml_kem_768_coefficients_are_reduced(&ek),
+                        valid,
+                        "modulus check, tcId {tc_id}"
+                    );
+                }
+                let outcome = X25519MlKem768::server_respond(&client_share_with(&ek));
+                assert_eq!(outcome.is_ok(), valid, "server_respond, tcId {tc_id}");
+            }
+        }
+
+        #[test]
+        fn wycheproof_decapsulation() {
+            let tests = load::<WycheproofDecapsTest>(include_str!(
+                "testdata/wycheproof_mlkem_768_semi_expanded_decaps_test.json"
+            ));
+            assert_eq!(tests.len(), 9);
+            for (_, test) in tests {
+                let shared = aws_lc_rs_decapsulate(&hex_decode(&test.dk), &hex_decode(&test.c));
+                let tc_id = test.tc_id;
+                if is_valid(&test.result) {
+                    let expected = hex_decode(test.k.as_deref().expect("valid tests carry K"));
+                    assert_eq!(shared, Some(expected), "tcId {tc_id}");
+                } else {
+                    assert_eq!(shared, None, "tcId {tc_id}");
+                }
+            }
+        }
+
+        #[test]
+        fn acvp_decapsulation_and_key_checks() {
+            let tests = load::<AcvpTest>(include_str!(
+                "testdata/acvp_mlkem_768_encap_decap_subset.json"
+            ));
+            assert_eq!(tests.len(), 30);
+            for (function, test) in tests {
+                let tc_id = test.tc_id;
+                let field = |value: &Option<String>| {
+                    hex_decode(value.as_deref().expect("vector carries the field"))
+                };
+                match function.as_deref() {
+                    // Modified ciphertexts (`testPassed: false`) still yield
+                    // the implicit-rejection key `k`.
+                    Some("decapsulation") => assert_eq!(
+                        aws_lc_rs_decapsulate(&field(&test.dk), &field(&test.c)),
+                        Some(field(&test.k)),
+                        "tcId {tc_id}"
+                    ),
+                    // aws-lc-rs has no standalone FIPS 203 §7.3 check; it runs
+                    // the hash check when it first decapsulates.
+                    Some("decapsulationKeyCheck") => assert_eq!(
+                        aws_lc_rs_decapsulate(&field(&test.dk), &[0; ML_KEM_768_CIPHERTEXT_BYTES])
+                            .is_some(),
+                        test.test_passed,
+                        "tcId {tc_id}"
+                    ),
+                    Some("encapsulationKeyCheck") => {
+                        let ek = field(&test.ek);
+                        assert_eq!(
+                            aws_lc_rs_accepts_encapsulation_key(&ek),
+                            test.test_passed,
+                            "aws-lc-rs, tcId {tc_id}"
+                        );
+                        assert_eq!(
+                            ml_kem_768_coefficients_are_reduced(&ek),
+                            test.test_passed,
+                            "modulus check, tcId {tc_id}"
+                        );
+                    }
+                    other => panic!("unexpected ACVP function {other:?}"),
+                }
+            }
+        }
     }
 }
