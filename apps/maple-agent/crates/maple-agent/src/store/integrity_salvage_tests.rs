@@ -1042,20 +1042,39 @@ fn a_subagents_hidden_task_goes_with_an_unreadable_parent_and_is_not_counted() {
 }
 
 #[test]
-fn a_hidden_task_under_another_child_or_account_is_dropped() {
+fn nested_children_salvage_while_over_depth_cycles_and_foreign_parents_drop() {
     let (_directory, store, account) = fixture();
     let other_account = store.upsert_account("other-salvage-owner", 1).unwrap();
     let parent = task(&store, account, 1);
-    let first = child(&store, account, &parent, 2);
-    let nested = child(&store, account, &parent, 3);
-    let foreign = child(&store, account, &parent, 4);
-    let foreign_parent = task(&store, other_account, 5);
+    let depth_1 = child(&store, account, &parent, 2);
+    let depth_2 = child(&store, account, &parent, 3);
+    let depth_3 = child(&store, account, &parent, 4);
+    let too_deep = child(&store, account, &parent, 5);
+    let foreign = child(&store, account, &parent, 6);
+    let foreign_parent = task(&store, other_account, 7);
+    let unreadable = task(&store, account, 8);
+    let lost_depth_1 = child(&store, account, &unreadable, 9);
+    let lost_depth_2 = child(&store, account, &unreadable, 10);
+
     let source = Connection::open(store.paths().database()).unwrap();
     source.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    // Build depth 1 -> 2 -> 3 -> 4 (too_deep exceeds MAX_SUBAGENT_TREE_DEPTH = 3).
     source
         .execute(
             "UPDATE tasks SET parent_task_id=?1 WHERE id=?2",
-            [first, nested],
+            [depth_1, depth_2],
+        )
+        .unwrap();
+    source
+        .execute(
+            "UPDATE tasks SET parent_task_id=?1 WHERE id=?2",
+            [depth_2, depth_3],
+        )
+        .unwrap();
+    source
+        .execute(
+            "UPDATE tasks SET parent_task_id=?1 WHERE id=?2",
+            [depth_3, too_deep],
         )
         .unwrap();
     source
@@ -1064,13 +1083,42 @@ fn a_hidden_task_under_another_child_or_account_is_dropped() {
             [foreign_parent.key.0, foreign],
         )
         .unwrap();
+    source
+        .execute(
+            "UPDATE tasks SET parent_task_id=?1 WHERE id=?2",
+            [lost_depth_1, lost_depth_2],
+        )
+        .unwrap();
+    // Corrupt the unreadable root's entry so both depth-1 and depth-2 children must drop.
+    source
+        .execute(
+            "UPDATE entries SET payload=x'7b7d',bytes=2 WHERE task_id=?1",
+            [unreadable.key.0],
+        )
+        .unwrap();
     drop(source);
+
     let source = super::super::open_readonly(store.paths(), None).unwrap();
     let (scan, destination) = candidate(&source);
-    assert_eq!(dropped_tasks(&scan), [nested, foreign]);
+    assert_eq!(
+        dropped_tasks(&scan),
+        [
+            too_deep,
+            foreign,
+            unreadable.key.0,
+            lost_depth_1,
+            lost_depth_2
+        ]
+    );
     assert_eq!(scan.preview.report.retained_tasks, 2);
     assert_eq!(
         task_ids(&destination),
-        [parent.key.0, first, foreign_parent.key.0]
+        [
+            parent.key.0,
+            depth_1,
+            depth_2,
+            depth_3,
+            foreign_parent.key.0
+        ]
     );
 }

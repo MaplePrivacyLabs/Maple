@@ -405,6 +405,7 @@ async fn a_working_agent_shows_until_it_stops_and_goes_with_its_task() {
             AgentPermissionMode::FullAccess,
             AgentEventDispatcher::new(Arc::new(RecordingSink::default())),
         ),
+        subagent: SubagentContext::root(&task, DEFAULT_MAX_SUBAGENT_DEPTH),
     };
     let started = runtime
         .external_agents
