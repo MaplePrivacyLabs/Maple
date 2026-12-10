@@ -322,6 +322,11 @@ impl ChatScreen {
                     self.provisional_summaries.remove(&item_id);
                 }
                 if let Some(index) = index {
+                    if let Some(lead) = self.refresh_chunk_summary(index)
+                        && lead != index
+                    {
+                        self.remeasure_item(lead);
+                    }
                     self.remeasure_item(index);
                     if !provisional {
                         // Provisional summaries are never persisted. A call

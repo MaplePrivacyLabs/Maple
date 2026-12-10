@@ -366,7 +366,6 @@ impl ChatScreen {
             .enumerate()
             .map(|(i, item)| (item.id.clone(), (i, 0)))
             .collect();
-        self.turns.rebuild(&self.timeline);
         self.toggled_chunks
             .retain(|id| self.timeline_index.contains_key(id));
         self.turn_worked
@@ -391,6 +390,7 @@ impl ChatScreen {
             .retain(|id| self.timeline_index.contains_key(id));
         self.provisional_summaries
             .retain(|id| self.timeline_index.contains_key(id));
+        self.rebuild_turns();
         self.pages
             .weights
             .retain(|id| self.timeline_index.contains_key(id));
@@ -549,7 +549,7 @@ impl ChatScreen {
                             this.pages.weights.set(&this.timeline[index]);
                             // Restoring a full todo status can promote or
                             // demote an entire activity step and its chunk.
-                            this.turns.rebuild(&this.timeline);
+                            this.rebuild_turns();
                             this.markdown_cache.clear();
                             this.derived.clear();
                             this.messages = Default::default();

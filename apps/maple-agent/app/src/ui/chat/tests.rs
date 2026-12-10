@@ -15620,6 +15620,112 @@ mod state_tests {
         );
     }
 
+    #[gpui::test]
+    fn test_collapsed_chunk_shows_a_summary_without_hiding_outcomes(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        struct ChatHost {
+            chat: Entity<ChatScreen>,
+        }
+        impl Render for ChatHost {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                // Match the production root's definite-size flex column.
+                div()
+                    .w(px(1200.))
+                    .h(px(800.))
+                    .flex()
+                    .flex_col()
+                    .child(self.chat.clone())
+            }
+        }
+        let chat = cx.new(|cx| {
+            let _guard = SETTINGS_LOCK.lock();
+            let backend = std::sync::Arc::new(
+                crate::backend::AgentBackend::for_test(
+                    "http://127.0.0.1:9".to_string(),
+                    String::new(),
+                )
+                .expect("backend"),
+            );
+            crate::desktop::register_key_bindings(cx);
+            let mut chat = ChatScreen::new_without_start(backend, "user".to_string(), cx);
+            chat.selected_session = Some("s1".to_string());
+            chat.booting = false;
+            chat.tool_details = false;
+            chat.active_runs
+                .insert("s1".to_string(), "run-1".to_string());
+            chat.replace_timeline(vec![
+                user_item("u1", "Inspect the headers"),
+                AgentTimelineItem {
+                    status: Some("running".to_string()),
+                    input: Some(serde_json::json!({"command": "cargo test"})),
+                    ..item("call", "tool", None)
+                },
+                item("thought", "thinking", Some("The next step is clear")),
+            ]);
+            chat.tool_summaries.insert(
+                "call".to_string(),
+                SharedString::from("Runs the complete test suite"),
+            );
+            chat.tool_summaries.insert(
+                "thought".to_string(),
+                SharedString::from(
+                    "Chooses the latest useful activity summary and truncates it neatly inside the folded header",
+                ),
+            );
+            chat.rebuild_turns();
+            chat
+        });
+        let (_host, cx) = cx.add_window_view(|_window, _cx| ChatHost { chat: chat.clone() });
+        cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+        cx.run_until_parked();
+
+        let toggle = cx
+            .debug_bounds("activity-chunk-call")
+            .expect("the collapsed disclosure renders");
+        let summary = cx
+            .debug_bounds("activity-summary-call")
+            .expect("the latest thinking summary replaces running");
+        assert!(cx.debug_bounds("activity-status-call").is_none());
+        assert!(cx.debug_bounds("tool-title").is_none());
+        assert!(summary.size.height < toggle.size.height);
+        assert!(summary.origin.x >= toggle.origin.x);
+        assert!(
+            summary.right() <= toggle.right(),
+            "summary {summary:?} exceeds disclosure {toggle:?}"
+        );
+
+        chat.update(cx, |chat, cx| {
+            chat.apply_incoming_item(
+                "s1",
+                AgentTimelineItem {
+                    status: Some("failed".to_string()),
+                    ..item("call", "tool", None)
+                },
+                cx,
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("activity-summary-call").is_some());
+        assert!(
+            cx.debug_bounds("activity-status-call").is_some(),
+            "a real failure is not hidden by the summary"
+        );
+
+        press(cx, "activity-chunk-call");
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("activity-summary-call").is_none(),
+            "expanded chunks keep their per-step headers"
+        );
+        assert!(cx.debug_bounds("tool-title").is_some());
+        assert!(cx.debug_bounds("thinking-title").is_some());
+    }
+
     /// A step says what it acted on beside its title, an edit also what it
     /// changed, and the steps' nodes sit under the mark on the turn's line.
     #[gpui::test]
