@@ -47,7 +47,7 @@ use super::{
     framing::{
         frame_ciphertext, FramingError, ResponseRecord, ResponseStart, MAX_RESPONSE_CHUNK_BYTES,
     },
-    handshake_v3::{self, answer_client_hello, HandshakeAnswer},
+    handshake_v3::{self, answer_client_hello, HandshakeAnswer, HandshakeError},
     session::{ReplayBudget, ReplayError, Session, SessionError, SessionStore, SessionStoreError},
 };
 
@@ -323,17 +323,13 @@ async fn create_session_v3(
     )))
 }
 
-/// The `/v3/session` steps before the attestation document: the outer checks,
-/// the handshake itself, and the routing key's match with the challenge.
+/// The `/v3/session` steps before the attestation document: the outer checks
+/// and the handshake itself, which matches the challenge to the routing key.
 async fn accept_v3_client_hello(request: Request<Body>) -> Result<HandshakeAnswer, OuterError> {
     let SessionRequest { routing_key, body } =
         read_session_request(request, MAX_V3_SESSION_REQUEST_BYTES).await?;
     // The handshake hashes `body` exactly as read; it must never be re-encoded.
-    let answer = answer_client_hello(&body).map_err(|_| OuterError::BadRequest)?;
-    if answer.challenge != routing_key {
-        return Err(OuterError::BadRequest);
-    }
-    Ok(answer)
+    answer_client_hello(&body, &routing_key).map_err(map_handshake_error)
 }
 
 /// A V3 attestation binds the handshake through `user_data` alone. The enclave
@@ -863,6 +859,15 @@ fn decode_canonical_fixed<const N: usize>(encoded: &str) -> Result<[u8; N], Oute
     Ok(bytes)
 }
 
+/// Bad client input gets the plain opaque `400`; a fault inside the enclave
+/// gets the same `503` as the other session-creation failures.
+fn map_handshake_error(error: HandshakeError) -> OuterError {
+    match error {
+        HandshakeError::Rejected => OuterError::BadRequest,
+        HandshakeError::Internal => OuterError::Unavailable,
+    }
+}
+
 fn map_session_insert_error(error: SessionStoreError) -> OuterError {
     match error {
         SessionStoreError::Collision
@@ -1046,6 +1051,7 @@ mod tests {
             map_admission_error(SessionError::Crypto(CryptoError::TruncatedRecord)),
             map_admission_error(SessionError::Crypto(CryptoError::Encryption)),
             map_admission_error(SessionError::Crypto(CryptoError::SequenceExhausted)),
+            map_handshake_error(HandshakeError::Rejected),
         ] {
             assert_outer_rejection(error.into_response(), StatusCode::BAD_REQUEST, None);
         }
@@ -1061,6 +1067,7 @@ mod tests {
             map_admission_error(SessionError::Replay(ReplayError::GlobalCapacity)),
             map_admission_error(SessionError::Replay(ReplayError::Unavailable)),
             map_admission_error(SessionError::InvalidLifetime),
+            map_handshake_error(HandshakeError::Internal),
         ] {
             assert_outer_rejection(error.into_response(), StatusCode::SERVICE_UNAVAILABLE, None);
         }

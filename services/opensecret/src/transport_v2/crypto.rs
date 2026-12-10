@@ -50,6 +50,8 @@ pub(crate) enum CryptoError {
     Authentication,
     #[error("transport-v2 response sequence is exhausted")]
     SequenceExhausted,
+    #[error("transport-v3 handshake message is too long to hash")]
+    TranscriptTooLong,
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
@@ -153,16 +155,25 @@ pub(crate) fn attestation_user_data(client_public_key: &[u8; X25519_PUBLIC_KEY_B
     bytes
 }
 
-/// Hash the exact V3 handshake messages. Each message length must fit in a u32.
-pub(crate) fn v3_transcript_hash(request_body: &[u8], server_hello: &[u8]) -> [u8; 32] {
+/// Hash the exact V3 handshake messages, each prefixed with its length as a
+/// big-endian u32.
+pub(crate) fn v3_transcript_hash(
+    request_body: &[u8],
+    server_hello: &[u8],
+) -> Result<[u8; 32], CryptoError> {
+    let request_body_len =
+        u32::try_from(request_body.len()).map_err(|_| CryptoError::TranscriptTooLong)?;
+    let server_hello_len =
+        u32::try_from(server_hello.len()).map_err(|_| CryptoError::TranscriptTooLong)?;
+
     let mut hasher = Sha256::new();
     hasher.update(V3_HANDSHAKE_DOMAIN);
     hasher.update([0]);
-    hasher.update((request_body.len() as u32).to_be_bytes());
+    hasher.update(request_body_len.to_be_bytes());
     hasher.update(request_body);
-    hasher.update((server_hello.len() as u32).to_be_bytes());
+    hasher.update(server_hello_len.to_be_bytes());
     hasher.update(server_hello);
-    hasher.finalize().into()
+    Ok(hasher.finalize().into())
 }
 
 /// Exact user-data bytes placed in the attestation document. The document's
@@ -616,7 +627,7 @@ mod tests {
         let challenge = [0x11; HANDSHAKE_CHALLENGE_BYTES];
         let shared_secret: [u8; 64] = std::array::from_fn(|index| index as u8);
 
-        let transcript_hash = v3_transcript_hash(request_body, server_hello);
+        let transcript_hash = v3_transcript_hash(request_body, server_hello).unwrap();
         assert_eq!(
             hex::encode(transcript_hash),
             "436e3b39eaa29760153046c5c1bb9d7c3cbefe0af05ec90c9f3facd69a964093"
@@ -651,8 +662,8 @@ mod tests {
     #[test]
     fn v3_transcript_binds_the_message_boundary() {
         assert_ne!(
-            v3_transcript_hash(b"abc", b"def"),
-            v3_transcript_hash(b"ab", b"cdef")
+            v3_transcript_hash(b"abc", b"def").unwrap(),
+            v3_transcript_hash(b"ab", b"cdef").unwrap()
         );
     }
 
@@ -671,7 +682,7 @@ mod tests {
             .finalize()
             .into();
         assert_ne!(
-            v3_transcript_hash(request_body, server_hello),
+            v3_transcript_hash(request_body, server_hello).unwrap(),
             v2_domain_hash
         );
     }
@@ -679,7 +690,7 @@ mod tests {
     #[test]
     fn v3_session_rejects_an_empty_secret() {
         let challenge = [0x11; HANDSHAKE_CHALLENGE_BYTES];
-        let transcript_hash = v3_transcript_hash(b"request body", b"server hello");
+        let transcript_hash = v3_transcript_hash(b"request body", b"server hello").unwrap();
         assert_eq!(
             derive_v3_session(&challenge, &[], &transcript_hash).unwrap_err(),
             CryptoError::KeyDerivation
@@ -689,7 +700,7 @@ mod tests {
     #[test]
     fn v3_session_uses_existing_request_and_response_records() {
         let challenge = [0x11; HANDSHAKE_CHALLENGE_BYTES];
-        let transcript_hash = v3_transcript_hash(b"request body", b"server hello");
+        let transcript_hash = v3_transcript_hash(b"request body", b"server hello").unwrap();
         // The schedule accepts the key exchange output without an all-zero check.
         let session = derive_v3_session(&challenge, &[0; 64], &transcript_hash).unwrap();
         let request_id = RequestId::from_bytes([9; REQUEST_ID_BYTES]);
