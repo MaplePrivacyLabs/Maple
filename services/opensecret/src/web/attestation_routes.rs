@@ -32,7 +32,7 @@ struct AttestationResponse {
 /// lets anyone fetch a fresh document for a nonce they chose and inspect the
 /// enclave's measurements, as the apps' verification page and deployment
 /// checks do. A Transport V2 session carries its own attestation, bound to
-/// its handshake, in the `POST /v2/session` response.
+/// its handshake, in the `POST /v2/session` or `POST /v3/session` response.
 pub fn router(app_state: Arc<AppState>) -> Router<()> {
     Router::new()
         .route("/attestation/:nonce", get(get_attestation))
