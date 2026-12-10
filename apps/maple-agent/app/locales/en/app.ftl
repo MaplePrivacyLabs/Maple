@@ -1504,6 +1504,16 @@ chat-mode-full-access-note = Everything runs without asking.
 chat-mode-read-only-chip = Permissions: Read only
 chat-mode-auto-chip = Permissions: Auto
 chat-mode-full-access-chip = Permissions: Full access
+# The mode chip's accessible name while a change to the mode is being saved.
+# $mode is the mode picked, such as Read only.
+chat-mode-changing-chip = Permissions: changing to { $mode }…
+# The mode chip's tooltip and accessible description while a change is being saved.
+# $mode is the mode the task keeps until then, such as Auto.
+chat-mode-changing-note = { $mode } still applies until the change is saved.
+# The mode chip's tooltip and accessible description while an earlier change is
+# still being saved before the one picked: the task may run in that one meanwhile.
+# $mode is the mode of the earlier change, such as Full access.
+chat-mode-changing-between-note = { $mode } may apply until the change is saved.
 chat-attach = Attach files or images
 chat-stop-recording = Stop recording
 chat-dictate = Dictate
@@ -1773,6 +1783,10 @@ chat-send-switched-restored = Message not sent: another task was opened first. I
 chat-commands-help = Type / to list commands. Built-ins: /btw, /compact, /new, /pin, /model, /help. Skills appear as /name.
 chat-skill-send-restored = Skill not sent while the previous send is settling. The command is restored; send it again when ready.
 chat-skill-send-retained = Skill not sent while the previous send is settling. The command is retained; press Up in an empty composer to recall it.
+chat-skill-mode-changed-restored = Skill not sent: the task's mode changed while it was getting ready. The command is restored; send it again when ready.
+chat-skill-mode-changed-retained = Skill not sent: the task's mode changed while it was getting ready. The command is retained; press Up in an empty composer to recall it.
+chat-skill-mode-unconfirmed-restored = Skill not sent: could not confirm the task's mode after reconnecting. The command is restored; send it again when ready.
+chat-skill-mode-unconfirmed-retained = Skill not sent: could not confirm the task's mode after reconnecting. The command is retained; press Up in an empty composer to recall it.
 chat-wait-upload = Wait for the current file upload or cancel it before sending more files. Text can still be queued or sent to the running task.
 chat-checking-send = Checking the previous send before another message can be sent.
 chat-send-interrupted-restored = The host restarted before recording this send’s result. It may have taken effect. Your draft is restored; check the task before sending again.
@@ -1792,6 +1806,7 @@ chat-answer-failed = Could not deliver the answer: { $message }
 chat-mode-failed = Could not change the mode: { $message }
 # $message is the underlying error, which may be untranslated.
 chat-mode-unconfirmed = Could not confirm the mode change: { $message }
+chat-mode-pick-dropped = Could not change the mode: the connection dropped before the change was sent. Pick it again.
 chat-copy-link = Copy Link
 chat-copy = Copy
 chat-select-all = Select all
@@ -2055,6 +2070,7 @@ runtime-error-host-updated = Maple has been updated. Quit and reopen Maple to co
 runtime-error-local-desktop = Store lifecycle commands require the local desktop
 runtime-error-remote-permissions-unsupported = Update Maple on the remote computer first.
 runtime-error-remote-permissions-unconfirmed = Could not check the remote computer. Try again, or update Maple there.
+runtime-error-permission-mode-changes-exhausted = This task's mode has changed too many times to change again.
 runtime-error-remote-tools-unsupported = Update Maple on the remote computer to choose its tools from here.
 runtime-error-remote-tools-unconfirmed = Could not check the remote computer's tools. Try again, or update Maple there.
 runtime-error-remote-task-files-unsupported = Update Maple on the remote computer to download files from it.
@@ -2391,6 +2407,8 @@ chat-sidebar-order-changed = The sidebar order changed; refresh this list
 chat-search-unavailable = Search is unavailable
 chat-sidebar-order-save-failed = Could not save sidebar order
 chat-upload-cancelled-unsent = Upload cancelled. No message was sent.
+chat-upload-mode-changed-unsent = The task's mode changed while its files uploaded. No message was sent.
+chat-upload-mode-unconfirmed-unsent = Could not confirm the task's mode after reconnecting. No message was sent.
 chat-upload-retained-unconfirmed = Could not confirm the retained file upload. Your draft is retained; try again when the connection recovers.
 chat-upload-receipt-cancelled = The file upload was cancelled. Your draft is retained.
 chat-upload-retained-pending = The retained file upload is still in progress. Your draft is retained; try again when it completes.

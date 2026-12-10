@@ -301,6 +301,15 @@ no step for a host that leaves it out. So is the mode the call was judged in
 (`mode`): a controller names no mode for a host that leaves it out, and reads
 one it does not know as none. A controller rechecks account and grant authority after this
 discovery, as it does for folders.
+The number of a task's latest mode change rides its summary
+(`permissionModeRevision`) and its task-list row (`permission_mode_revision`)
+as an optional field, as [below](#adding-task-features) describes, so it needs
+no capability: neither type has ever refused a field it does not know, so a
+released controller ignores it. Agent 0.0.27 and earlier never send it, and a
+controller then orders that host's mode changes as those versions did. A
+change refused because the task's numbers are used up carries the code
+`permission-mode-changes-exhausted`, which a controller words in its own
+language; one that does not know the code shows the host's English.
 Listing and switching tools in Settings → Tools requires `tool_switches_v1`.
 Agent 0.0.21 and earlier cannot decode either call, so a controller refuses
 both itself and the page asks for the remote computer to be updated; its tasks

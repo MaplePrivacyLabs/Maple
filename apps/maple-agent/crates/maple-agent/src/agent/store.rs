@@ -16,12 +16,39 @@ use serde_json::{Value, json};
 
 use super::types::{AgentPermissionMode, AgentSessionSummary, AgentTaskState, AgentTimelineItem};
 use crate::store::{
-    AccountId, NewTask, SourceReceipts, Store, StoreError, TaskPatch, TaskRecord,
-    WeakSourceReceipts,
+    AccountId, MAX_PERMISSION_MODE_REVISION, NewTask, SourceReceipts, Store, StoreError, TaskPatch,
+    TaskRecord, WeakSourceReceipts,
 };
 
 const PROVISIONAL: &str = "surfaceProvisional";
 pub(crate) const PERMISSION_MODE: &str = "permissionMode";
+/// How many times the task's mode has been changed; see
+/// [`TaskRow::change_permission_mode`].
+pub(crate) const PERMISSION_MODE_REVISION: &str = "permissionModeRevision";
+/// Why a task's mode cannot change: its changes' numbers are used up. The
+/// desktop names it by its code (`permission-mode-changes-exhausted`).
+pub const PERMISSION_MODE_CHANGES_EXHAUSTED: &str =
+    "This task's mode has changed too many times to change again";
+
+/// The mode saved in a task's settings. Anything but text is as unknown as
+/// an unknown mode, and none, from before modes existed, is Full access.
+pub(crate) fn saved_permission_mode(settings: &Value) -> AgentPermissionMode {
+    AgentPermissionMode::from_saved(
+        settings
+            .get(PERMISSION_MODE)
+            .map(|mode| mode.as_str().unwrap_or_default()),
+    )
+}
+
+/// The number of the change that saved it, 0 for anything but a whole
+/// number up to [`MAX_PERMISSION_MODE_REVISION`].
+pub(crate) fn saved_permission_mode_revision(settings: &Value) -> u64 {
+    settings
+        .get(PERMISSION_MODE_REVISION)
+        .and_then(Value::as_u64)
+        .filter(|revision| *revision <= MAX_PERMISSION_MODE_REVISION)
+        .unwrap_or(0)
+}
 const PAGE_SIZE: u16 = 200;
 
 /// Which surface created a task.
@@ -90,10 +117,7 @@ impl TaskRow {
 
     /// What the task may do without asking.
     pub(crate) fn permission_mode(&self) -> AgentPermissionMode {
-        AgentPermissionMode::from_saved(self.settings.get(PERMISSION_MODE).map(|mode| {
-            // Anything but text is as unknown as an unknown mode.
-            mode.as_str().unwrap_or_default()
-        }))
+        saved_permission_mode(&self.settings)
     }
 
     pub(crate) fn set_permission_mode(&mut self, mode: AgentPermissionMode) {
@@ -101,6 +125,40 @@ impl TaskRow {
             self.settings = Value::Object(Default::default());
         }
         self.settings[PERMISSION_MODE] = json!(mode.as_str());
+    }
+
+    /// The number of the task's latest mode change, 0 before any. It rises
+    /// with every change, so a viewer told about two changes keeps the one
+    /// with the higher number, whatever order they arrive in. Anything
+    /// saved there but a whole number up to
+    /// [`MAX_PERMISSION_MODE_REVISION`] reads as 0, as a task page reads it.
+    pub(crate) fn permission_mode_revision(&self) -> u64 {
+        saved_permission_mode_revision(&self.settings)
+    }
+
+    /// The number the task's next mode change takes; none once they are
+    /// used up, when the mode can no longer change.
+    pub(crate) fn next_permission_mode_revision(&self) -> Option<u64> {
+        Some(self.permission_mode_revision() + 1)
+            .filter(|revision| *revision <= MAX_PERMISSION_MODE_REVISION)
+    }
+
+    /// A change of the task's mode, numbered one past the last; the answer
+    /// is its number. It is saved in the same write as the mode, which
+    /// [`TaskStore::try_update`] makes only if nothing changed the row
+    /// meanwhile, so no two changes share a number. Saved, the number keeps
+    /// rising across restarts too. With the numbers used up the change is
+    /// refused and the row stays as it is.
+    pub(crate) fn change_permission_mode(
+        &mut self,
+        mode: AgentPermissionMode,
+    ) -> Result<u64, String> {
+        let revision = self
+            .next_permission_mode_revision()
+            .ok_or_else(|| PERMISSION_MODE_CHANGES_EXHAUSTED.to_string())?;
+        self.set_permission_mode(mode);
+        self.settings[PERMISSION_MODE_REVISION] = json!(revision);
+        Ok(revision)
     }
 
     pub(crate) fn summary(&self) -> AgentSessionSummary {
@@ -114,6 +172,7 @@ impl TaskRow {
             model: self.model.clone(),
             web_enabled: self.web_enabled,
             permission_mode: self.permission_mode(),
+            permission_mode_revision: Some(self.permission_mode_revision()),
             state: self.state,
             acp: self.kind == TaskKind::Acp,
             thinking_level: self.thinking_level,
@@ -160,6 +219,10 @@ pub(crate) struct TaskStore {
     store_generation: Option<String>,
     revoked: AtomicBool,
     sources: Mutex<HashMap<String, WeakSourceReceipts>>,
+    /// A test's fault: 1 arms it, and once a write commits (2), reading a
+    /// task's project fails, as it can after a change has saved.
+    #[cfg(test)]
+    post_commit_fault: std::sync::atomic::AtomicU8,
 }
 
 impl TaskStore {
@@ -172,7 +235,17 @@ impl TaskStore {
             store_generation,
             revoked: AtomicBool::new(false),
             sources: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            post_commit_fault: Default::default(),
         }
+    }
+
+    /// Make reading a task's project fail from the next write's commit on,
+    /// until the fault is cleared.
+    #[cfg(test)]
+    pub(crate) fn fail_project_reads_after_next_commit(&self, armed: bool) {
+        self.post_commit_fault
+            .store(u8::from(armed), Ordering::Release);
     }
 
     /// A numeric account id can be reused after collection, and the host keeps
@@ -307,6 +380,21 @@ impl TaskStore {
         id: &str,
         change: impl FnOnce(&mut TaskRow),
     ) -> Result<Option<TaskRow>, String> {
+        self.try_update(id, |row| {
+            change(row);
+            Ok(())
+        })
+    }
+
+    /// [`Self::update`] with a change that may refuse, judged on the row the
+    /// write compares against. The row it answers with is the one committed,
+    /// in the project read for that comparison unless the change moved the
+    /// task, so a change that committed is never answered as a failed read.
+    pub(crate) fn try_update(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut TaskRow) -> Result<(), String>,
+    ) -> Result<Option<TaskRow>, String> {
         self.ensure_current().map_err(|error| error.to_string())?;
         let Some(record) = self
             .store
@@ -317,7 +405,7 @@ impl TaskStore {
         };
         let before = self.row(record.clone())?;
         let mut after = before.clone();
-        change(&mut after);
+        change(&mut after)?;
         if before.id != after.id
             || before.kind != after.kind
             || before.created_ms != after.created_ms
@@ -344,11 +432,21 @@ impl TaskStore {
                 None
             },
         };
-        self.store
+        let Some(committed) = self
+            .store
             .update_task_if(self.account, id, &record, &patch)
             .map_err(|error| error.to_string())?
-            .map(|record| self.row(record))
-            .transpose()
+        else {
+            return Ok(None);
+        };
+        #[cfg(test)]
+        let _ = self
+            .post_commit_fault
+            .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire);
+        if committed.project == record.project {
+            return Ok(Some(task_row(committed, before.project_root)));
+        }
+        self.row(committed).map(Some)
     }
 
     /// Source appends update caches atomically. Facts computed from an older
@@ -537,6 +635,10 @@ impl TaskStore {
     }
 
     fn row(&self, record: TaskRecord) -> Result<TaskRow, String> {
+        #[cfg(test)]
+        if self.post_commit_fault.load(Ordering::Acquire) == 2 {
+            return Err("the task's project could not be read".to_string());
+        }
         let project = self
             .store
             .project_by_key(self.account, record.project)

@@ -973,6 +973,7 @@ mod tests {
             thinking_level: None,
             web_enabled: true,
             permission_mode: Default::default(),
+            permission_mode_revision: None,
             state: AgentTaskState::Active,
             acp: false,
         }

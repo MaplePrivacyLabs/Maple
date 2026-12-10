@@ -59,6 +59,7 @@ pub(crate) fn failure_text(failure: &HostFailure) -> UiText {
         "local-desktop-required" => "runtime-error-local-desktop",
         "remote-permissions-unsupported" => "runtime-error-remote-permissions-unsupported",
         "remote-permissions-unconfirmed" => "runtime-error-remote-permissions-unconfirmed",
+        "permission-mode-changes-exhausted" => "runtime-error-permission-mode-changes-exhausted",
         "remote-tools-unsupported" => "runtime-error-remote-tools-unsupported",
         "remote-tools-unconfirmed" => "runtime-error-remote-tools-unconfirmed",
         "remote-task-files-unsupported" => "runtime-error-remote-task-files-unsupported",
@@ -328,6 +329,11 @@ mod pricing_tests {
                 "remote-permissions-unconfirmed",
                 "Could not change the mode: Could not check the remote computer. Try again, or update Maple there.",
                 "No se pudo cambiar el modo: No se pudo comprobar la computadora remota. Inténtalo de nuevo o actualiza Maple ahí.",
+            ),
+            (
+                "permission-mode-changes-exhausted",
+                "Could not change the mode: This task's mode has changed too many times to change again.",
+                "No se pudo cambiar el modo: El modo de esta tarea ha cambiado demasiadas veces como para volver a cambiarlo.",
             ),
         ] {
             apply_preference(Some("en"));

@@ -99,6 +99,8 @@ struct PendingTaskAction {
     account: String,
     owner: gpui::EntityId,
     grant: Option<[u8; 16]>,
+    /// The owner's connection to its computer when the action went out.
+    epoch: u64,
     source: gpui::WeakEntity<ChatScreen>,
 }
 
@@ -1868,6 +1870,7 @@ impl MapleApp {
             account: account.clone(),
             owner: owner.entity_id(),
             grant,
+            epoch: owner.read(cx).host_epoch(),
             source: source.downgrade(),
         };
         let executor = backend.clone();
@@ -1916,6 +1919,7 @@ impl MapleApp {
                         &pending.request.target.id,
                         &pending.request.action,
                         session,
+                        pending.epoch,
                         cx,
                     );
                 });
@@ -6400,6 +6404,7 @@ mod tests {
                 vec![maple_agent::agent::AgentSessionSummary {
                     web_enabled: true,
                     permission_mode: Default::default(),
+                    permission_mode_revision: None,
                     state: maple_agent::agent::AgentTaskState::Active,
                     acp: false,
                     id: "s1".into(),
@@ -6804,6 +6809,7 @@ mod tests {
             thinking_level: None,
             web_enabled: true,
             permission_mode: Default::default(),
+            permission_mode_revision: None,
             state: maple_agent::agent::AgentTaskState::Active,
             acp: false,
         }
@@ -6825,6 +6831,8 @@ mod tests {
             account: "user".into(),
             owner: owner.entity_id(),
             grant,
+            // The fixture's computers have not reconnected.
+            epoch: 0,
             source: source.downgrade(),
         }
     }
@@ -6838,10 +6846,12 @@ mod tests {
             let (owner, _) = app.computer_owner(computer).unwrap();
             owner.update(cx, |chat, cx| {
                 chat.mark_navigation_ready_for_test();
+                let epoch = chat.host_epoch();
                 chat.apply_sidebar_task_action(
                     "same-task",
                     &TaskAction::Rename(title.into()),
                     Some(task_summary(title)),
+                    epoch,
                     cx,
                 );
             });
@@ -6909,6 +6919,8 @@ mod tests {
             account: "user".into(),
             owner: owner.entity_id(),
             grant,
+            // The fixture's computers have not reconnected.
+            epoch: 0,
         }
     }
 
@@ -6938,6 +6950,7 @@ mod tests {
                     "east-second",
                     &TaskAction::Rename(second.title.clone()),
                     Some(second),
+                    chat.host_epoch(),
                     cx,
                 );
             });
@@ -7010,6 +7023,48 @@ mod tests {
         });
     }
 
+    /// A bulk delete's reply follows a single delete's rule: one sent
+    /// before its computer reconnected removes nothing by itself, since the
+    /// computer may list the task again, as one restored from a backup
+    /// does; the window asks the computer instead. One sent on the
+    /// connection still open removes the task.
+    #[gpui::test]
+    fn a_bulk_delete_from_before_a_reconnect_removes_nothing_by_itself(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _pause = bulk_delete::pause_for_test();
+        let app = project_shell(cx);
+        app.update(cx, |app, cx| {
+            seed_task_owners(app, cx);
+            let (west, _) = app.computer_owner(Some("west")).unwrap();
+            let source = app.local_chat.as_ref().unwrap().clone();
+            let delete = |app: &mut MapleApp, cx: &mut Context<MapleApp>| {
+                let targets = vec![bulk_target(Some("west"), "same-task")];
+                app.bulk_task_delete(source.clone(), BulkTaskDeleteRequest { targets }, cx);
+                let mut sent = bulk_delete::take_pending_for_test();
+                assert_eq!(sent.len(), 1, "one delete goes out");
+                sent.remove(0)
+            };
+
+            // Sent on one connection and answered on the next.
+            west.update(cx, |chat, cx| chat.begin_host_epoch_for_test(cx));
+            let sent = delete(app, cx);
+            assert_eq!(sent.epoch, west.read(cx).host_epoch());
+            west.update(cx, |chat, cx| chat.begin_host_epoch_for_test(cx));
+            app.complete_bulk_delete_step(sent, Ok(()), cx);
+            assert!(app.bulk_delete.is_none(), "the batch still finishes");
+            assert!(
+                task_exists(app, Some("west"), "same-task", cx),
+                "a reply from before the reconnect removes nothing"
+            );
+
+            // Sent and answered on the same connection.
+            let sent = delete(app, cx);
+            app.complete_bulk_delete_step(sent, Ok(()), cx);
+            assert!(!task_exists(app, Some("west"), "same-task", cx));
+        });
+    }
+
     #[gpui::test]
     fn bulk_delete_finishes_each_hosts_open_task_last(cx: &mut gpui::TestAppContext) {
         let _pause = bulk_delete::pause_for_test();
@@ -7028,6 +7083,7 @@ mod tests {
                         other_id,
                         &TaskAction::Rename(other.title.clone()),
                         Some(other),
+                        chat.host_epoch(),
                         cx,
                     );
                     chat.select_session("same-task", cx);
@@ -7090,6 +7146,7 @@ mod tests {
                     "east-second",
                     &TaskAction::Rename(second.title.clone()),
                     Some(second),
+                    chat.host_epoch(),
                     cx,
                 );
             });
@@ -7148,6 +7205,7 @@ mod tests {
                     "east-second",
                     &TaskAction::Rename(second.title.clone()),
                     Some(second),
+                    chat.host_epoch(),
                     cx,
                 );
             });
@@ -7211,6 +7269,7 @@ mod tests {
                     "east-second",
                     &TaskAction::Rename(second.title.clone()),
                     Some(second),
+                    chat.host_epoch(),
                     cx,
                 );
             });

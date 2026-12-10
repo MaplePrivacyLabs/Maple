@@ -251,7 +251,7 @@ async fn history_replayed_after_a_load_reply_is_not_news() {
     );
     // Grok takes its mode at launch: a new mode reopens the session, here
     // with `session/load`.
-    harness.gate.mode.set(READ_ONLY);
+    harness.gate.mode.set(READ_ONLY, 0);
     // Maple sets the agent's options before it prompts; that round trip is
     // what puts late history ahead of the prompt.
     let second = harness
@@ -382,7 +382,7 @@ async fn a_shutdown_that_runs_out_of_time_still_kills_the_agent() {
 async fn a_command_that_was_not_allowed_does_not_stay_running() {
     let harness = Harness::new("acp-approve-command");
     harness.install_fixture("grok", "acp-approve-command");
-    harness.gate.mode.set(READ_ONLY);
+    harness.gate.mode.set(READ_ONLY, 0);
     answer_cards(
         &harness,
         r#"{"answers":{"permission":{"answers":["Deny"]}}}"#,
@@ -473,7 +473,7 @@ async fn acp_approvals_allow_once_and_never_for_longer() {
 async fn in_read_only_the_user_decides_what_an_acp_agent_asks_to_do() {
     let harness = Harness::new("acp-approve-ask");
     harness.install_fixture("grok", "acp-approve");
-    harness.gate.mode.set(READ_ONLY);
+    harness.gate.mode.set(READ_ONLY, 0);
     let cards = answer_cards(
         &harness,
         r#"{"answers":{"permission":{"answers":["Allow once"]}}}"#,
@@ -521,7 +521,7 @@ async fn in_read_only_the_user_decides_what_an_acp_agent_asks_to_do() {
 async fn a_request_offering_several_ways_to_allow_still_goes_to_the_gate() {
     let harness = Harness::new("acp-approve-repeated");
     harness.install_fixture("grok", "acp-approve-repeated");
-    harness.gate.mode.set(READ_ONLY);
+    harness.gate.mode.set(READ_ONLY, 0);
     let cards = answer_cards(
         &harness,
         r#"{"answers":{"permission":{"answers":["Allow once"]}}}"#,
@@ -564,7 +564,7 @@ async fn an_agent_asking_to_change_its_own_mode_is_refused() {
 async fn a_declined_request_is_refused_once_and_the_caller_hears_why() {
     let harness = Harness::new("acp-approve-deny");
     harness.install_fixture("grok", "acp-approve");
-    harness.gate.mode.set(AUTO);
+    harness.gate.mode.set(AUTO, 0);
     answer_cards(
         &harness,
         r#"{"answers":{"permission":{"answers":["Deny","Additional note: not now"]}}}"#,
@@ -586,7 +586,7 @@ async fn a_declined_request_is_refused_once_and_the_caller_hears_why() {
 async fn with_nobody_to_ask_an_acp_agents_request_is_refused() {
     let harness = Harness::new("acp-approve-nobody");
     harness.install_fixture("grok", "acp-approve");
-    harness.gate.mode.set(READ_ONLY);
+    harness.gate.mode.set(READ_ONLY, 0);
     harness.gate.questions.manage_availability();
     let result = harness
         .registry
@@ -607,13 +607,13 @@ async fn with_nobody_to_ask_an_acp_agents_request_is_refused() {
 async fn grok_starts_in_the_tasks_mode_and_restarts_when_it_changes() {
     let harness = Harness::new("acp-grok-modes");
     harness.install_fixture("grok", "acp");
-    harness.gate.mode.set(READ_ONLY);
+    harness.gate.mode.set(READ_ONLY, 0);
     let first = harness
         .registry
         .start(harness.call("acp-9", "row-1"), acp_start("grok", "One"))
         .await;
     assert!(result_text(&first).contains("Done: One"));
-    harness.gate.mode.set(AUTO);
+    harness.gate.mode.set(AUTO, 0);
     for (row, prompt) in [("row-2", "Two"), ("row-3", "Three")] {
         let next = harness
             .registry
@@ -655,7 +655,7 @@ async fn antigravity_sets_its_mode_option_from_the_tasks() {
         ("row-2", FULL_ACCESS),
         ("row-3", READ_ONLY),
     ] {
-        harness.gate.mode.set(mode);
+        harness.gate.mode.set(mode, 0);
         let result = if row == "row-1" {
             harness
                 .registry

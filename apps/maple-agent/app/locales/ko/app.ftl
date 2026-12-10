@@ -1451,6 +1451,16 @@ chat-mode-full-access-note = 모든 작업을 묻지 않고 실행해요.
 chat-mode-read-only-chip = 권한: 읽기 전용
 chat-mode-auto-chip = 권한: 자동
 chat-mode-full-access-chip = 권한: 전체 접근
+# The mode chip's accessible name while a change to the mode is being saved.
+# $mode is the mode picked, such as Read only.
+chat-mode-changing-chip = 권한: { $mode } 모드로 바꾸는 중…
+# The mode chip's tooltip and accessible description while a change is being saved.
+# $mode is the mode the task keeps until then, such as Auto.
+chat-mode-changing-note = 변경이 저장될 때까지 { $mode } 모드가 계속 적용돼요.
+# The mode chip's tooltip and accessible description while an earlier change is
+# still being saved before the one picked: the task may run in that one meanwhile.
+# $mode is the mode of the earlier change, such as Full access.
+chat-mode-changing-between-note = 변경이 저장될 때까지 { $mode } 모드가 적용될 수 있어요.
 chat-attach = 파일 또는 이미지 첨부
 chat-stop-recording = 녹음 중지
 chat-dictate = 받아쓰기
@@ -1684,6 +1694,10 @@ chat-send-switched-restored = 메시지를 보내지 못했어요. 다른 작업
 chat-commands-help = /를 입력하면 명령 목록이 표시돼요. 기본 제공: /btw, /compact, /new, /pin, /model, /help. 스킬은 /name 형식으로 표시돼요.
 chat-skill-send-restored = 이전 전송을 처리하는 동안에는 스킬을 보낼 수 없어요. 명령을 복원했으니 준비되면 다시 보내 주세요.
 chat-skill-send-retained = 이전 전송을 처리하는 동안에는 스킬을 보낼 수 없어요. 명령은 보존했어요. 빈 메시지 입력창에서 위쪽 화살표를 누르면 다시 불러와요.
+chat-skill-mode-changed-restored = 스킬을 준비하는 동안 작업의 모드가 바뀌어서 보내지 않았어요. 명령을 복원했으니 준비되면 다시 보내 주세요.
+chat-skill-mode-changed-retained = 스킬을 준비하는 동안 작업의 모드가 바뀌어서 보내지 않았어요. 명령은 보존했어요. 빈 메시지 입력창에서 위쪽 화살표를 누르면 다시 불러와요.
+chat-skill-mode-unconfirmed-restored = 다시 연결한 뒤 작업의 모드를 확인하지 못해서 스킬을 보내지 않았어요. 명령을 복원했으니 준비되면 다시 보내 주세요.
+chat-skill-mode-unconfirmed-retained = 다시 연결한 뒤 작업의 모드를 확인하지 못해서 스킬을 보내지 않았어요. 명령은 보존했어요. 빈 메시지 입력창에서 위쪽 화살표를 누르면 다시 불러와요.
 chat-wait-upload = 파일을 더 보내려면 현재 파일 업로드가 끝날 때까지 기다리거나 업로드를 취소하세요. 텍스트는 계속 대기열에 추가하거나 실행 중인 작업에 보낼 수 있어요.
 chat-checking-send = 다른 메시지를 보내기 전에 이전 전송을 확인하는 중이에요.
 chat-send-interrupted-restored = 이 전송의 결과를 기록하기 전에 호스트가 다시 시작됐어요. 전송이 반영됐을 수 있어요. 초안을 복원했으니 다시 보내기 전에 작업을 확인하세요.
@@ -1702,6 +1716,7 @@ chat-answer-failed = 답변을 전달하지 못했어요: { $message }
 # $message is the underlying error, which may be untranslated.
 chat-mode-failed = 모드를 변경하지 못했어요: { $message }
 chat-mode-unconfirmed = 모드 변경을 확인하지 못했어요: { $message }
+chat-mode-pick-dropped = 모드를 변경하지 못했어요: 변경을 보내기 전에 연결이 끊겼어요. 다시 선택해 주세요.
 chat-copy-link = 링크 복사
 chat-copy = 복사
 chat-select-all = 모두 선택
@@ -1962,6 +1977,7 @@ runtime-error-host-updated = Maple이 업데이트됐어요. 계속하려면 Map
 runtime-error-local-desktop = 저장소 수명 주기 명령은 로컬 데스크톱에서만 사용할 수 있어요
 runtime-error-remote-permissions-unsupported = 먼저 원격 컴퓨터의 Maple을 업데이트하세요.
 runtime-error-remote-permissions-unconfirmed = 원격 컴퓨터를 확인하지 못했어요. 다시 시도하거나 해당 컴퓨터의 Maple을 업데이트하세요.
+runtime-error-permission-mode-changes-exhausted = 이 작업의 모드는 너무 여러 번 바뀌어서 더 이상 바꿀 수 없어요.
 runtime-error-remote-tools-unsupported = 여기에서 원격 컴퓨터의 도구를 선택하려면 해당 컴퓨터의 Maple을 업데이트하세요.
 runtime-error-remote-tools-unconfirmed = 원격 컴퓨터의 도구를 확인하지 못했어요. 다시 시도하거나 해당 컴퓨터의 Maple을 업데이트하세요.
 runtime-error-remote-task-files-unsupported = 원격 컴퓨터에서 파일을 다운로드하려면 해당 컴퓨터의 Maple을 업데이트하세요.
@@ -2297,6 +2313,8 @@ chat-sidebar-order-changed = 사이드바 순서가 변경됐어요. 이 목록�
 chat-search-unavailable = 검색을 사용할 수 없어요
 chat-sidebar-order-save-failed = 사이드바 순서를 저장하지 못했어요
 chat-upload-cancelled-unsent = 업로드가 취소됐어요. 메시지는 전송되지 않았어요.
+chat-upload-mode-changed-unsent = 파일을 올리는 동안 작업의 모드가 바뀌었어요. 메시지는 전송되지 않았어요.
+chat-upload-mode-unconfirmed-unsent = 다시 연결한 뒤 작업의 모드를 확인하지 못했어요. 메시지는 전송되지 않았어요.
 chat-upload-retained-unconfirmed = 보관된 파일의 업로드를 확인하지 못했어요. 초안은 보관돼요. 연결이 복구되면 다시 시도하세요.
 chat-upload-receipt-cancelled = 파일 업로드가 취소됐어요. 초안은 보관돼요.
 chat-upload-retained-pending = 보관된 파일의 업로드가 아직 진행 중이에요. 초안은 보관돼요. 업로드가 끝나면 다시 시도하세요.

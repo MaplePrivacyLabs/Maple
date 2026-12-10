@@ -1908,6 +1908,542 @@ async fn a_tasks_mode_is_saved_and_applies_to_its_next_call() {
     );
 }
 
+/// Every mode change gets the next number, the same in its answer and its
+/// event, so a window can tell which of two it heard is the newer. A
+/// refused change takes none. Task lists and the opened task carry the
+/// number too, and it keeps rising after a restart.
+#[tokio::test]
+async fn each_mode_change_gets_the_next_number() {
+    let mut harness = Harness::new().await;
+    let task = harness.create_task().await;
+    let mode = |mode| AgentSetSessionPermissionModeRequest {
+        session_id: task.clone(),
+        mode,
+    };
+    let listed = |sessions: Vec<AgentSessionSummary>| {
+        sessions
+            .into_iter()
+            .find(|session| session.id == task)
+            .map(|session| (session.permission_mode, session.permission_mode_revision))
+    };
+    assert_eq!(
+        listed(harness.handle.list_sessions(None).await.unwrap()),
+        Some((AgentPermissionMode::Auto, Some(0))),
+        "a new task's mode has had no change"
+    );
+
+    let mut numbers = Vec::new();
+    for each in [
+        AgentPermissionMode::FullAccess,
+        AgentPermissionMode::ReadOnly,
+    ] {
+        let answer = harness
+            .handle
+            .set_session_permission_mode(mode(each))
+            .await
+            .unwrap();
+        numbers.push((answer.permission_mode, answer.permission_mode_revision));
+    }
+    assert_eq!(
+        numbers,
+        [
+            (AgentPermissionMode::FullAccess, Some(1)),
+            (AgentPermissionMode::ReadOnly, Some(2)),
+        ]
+    );
+    let reported = || -> Vec<_> {
+        harness
+            .recorder
+            .events()
+            .iter()
+            .filter_map(|event| match event {
+                AgentServiceEvent::SessionUpdated {
+                    session_id,
+                    session,
+                    ..
+                } if session_id == &task => {
+                    Some((session.permission_mode, session.permission_mode_revision))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(
+        reported(),
+        numbers,
+        "each event carries its answer's number"
+    );
+
+    // Refused while the host drains: the number stays where it was.
+    harness.service.begin_draining();
+    assert!(
+        harness
+            .handle
+            .set_session_permission_mode(mode(AgentPermissionMode::Auto))
+            .await
+            .is_err()
+    );
+    harness.service.resume_admission();
+    assert_eq!(reported().len(), 2, "a refused change reports nothing");
+    let auto = harness
+        .handle
+        .set_session_permission_mode(mode(AgentPermissionMode::Auto))
+        .await
+        .unwrap();
+    assert_eq!(auto.permission_mode_revision, Some(3));
+
+    let opened = harness.handle.load_session(task.clone()).await.unwrap();
+    assert_eq!(
+        (
+            opened.session.permission_mode,
+            opened.session.permission_mode_revision
+        ),
+        (AgentPermissionMode::Auto, Some(3)),
+        "the opened task carries it"
+    );
+    let page = harness.handle.task_summary(task.clone()).await.unwrap();
+    assert_eq!(
+        (
+            page.permission_mode.as_deref(),
+            page.permission_mode_revision
+        ),
+        (Some("auto"), Some(3)),
+        "so does a task list's row"
+    );
+    harness.restart().await;
+    harness.start().await;
+    assert_eq!(
+        listed(harness.handle.list_sessions(None).await.unwrap()),
+        Some((AgentPermissionMode::Auto, Some(3))),
+        "it survives a restart"
+    );
+    let after = harness
+        .handle
+        .set_session_permission_mode(mode(AgentPermissionMode::ReadOnly))
+        .await
+        .unwrap();
+    assert_eq!(after.permission_mode_revision, Some(4), "and keeps rising");
+}
+
+/// A session is built in the task's saved mode, whatever row its run read:
+/// a change made while the task was not loaded still holds once a run loads
+/// it from a row read before the change, after the task was unloaded again
+/// too, and a run starting from such a row on a loaded task leaves the
+/// newer mode in force.
+#[tokio::test]
+async fn a_mode_change_holds_against_a_row_read_before_it() {
+    let harness = Harness::new().await;
+    let runtime = harness.runtime().await;
+    let task = harness.create_task().await;
+    assert!(runtime.loaded_session(&task).await.is_none());
+    // A run read this before the change and loads the task after it.
+    let before = runtime.store.get(&task).unwrap().unwrap();
+    assert_eq!(before.permission_mode(), AgentPermissionMode::Auto);
+    harness
+        .handle
+        .set_session_permission_mode(AgentSetSessionPermissionModeRequest {
+            session_id: task.clone(),
+            mode: AgentPermissionMode::ReadOnly,
+        })
+        .await
+        .unwrap();
+    let model = || runtime.pi_model(&runtime.model, None, None);
+    runtime.task_session(&before, model().await).await.unwrap();
+    assert_eq!(
+        runtime.loaded_permission_mode(&task).await,
+        Some(AgentPermissionMode::ReadOnly),
+        "the session is built in the change's mode"
+    );
+    // The next run starts from the same old row.
+    runtime.task_session(&before, model().await).await.unwrap();
+    assert_eq!(
+        runtime.loaded_permission_mode(&task).await,
+        Some(AgentPermissionMode::ReadOnly),
+        "an older row leaves it"
+    );
+    // Unloaded, as an idle task is to make room, and built again from it.
+    runtime.unload_task(&task).await.unwrap();
+    assert!(runtime.loaded_session(&task).await.is_none());
+    runtime.task_session(&before, model().await).await.unwrap();
+    assert_eq!(
+        runtime.loaded_permission_mode(&task).await,
+        Some(AgentPermissionMode::ReadOnly),
+        "so does a build after the task was unloaded"
+    );
+}
+
+/// The host never reports a restriction before the task's gate enforces
+/// it. A change saves under the sessions' lock, so while a session's build
+/// holds it, the change waits unsaved: anyone reading the task meanwhile
+/// reads the mode the gate still enforces. Once it saves, both have it.
+#[tokio::test]
+async fn a_restriction_is_enforced_before_anyone_can_read_it() {
+    let harness = Harness::new().await;
+    let runtime = harness.runtime().await;
+    let task = harness.create_task().await;
+    let mode = |mode| AgentSetSessionPermissionModeRequest {
+        session_id: task.clone(),
+        mode,
+    };
+    harness
+        .handle
+        .set_session_permission_mode(mode(AgentPermissionMode::FullAccess))
+        .await
+        .unwrap();
+    let row = runtime.store.get(&task).unwrap().unwrap();
+    let model = runtime.pi_model(&runtime.model, None, None).await;
+    runtime.task_session(&row, model).await.unwrap();
+    let gate = runtime.loaded_gate(&task).await.unwrap();
+    assert_eq!(gate.get(), AgentPermissionMode::FullAccess);
+
+    let held = runtime.hold_loaded_sessions_for_test().await;
+    let change = harness
+        .handle
+        .set_session_permission_mode(mode(AgentPermissionMode::ReadOnly));
+    tokio::pin!(change);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut change)
+            .await
+            .is_err(),
+        "the change waits for the lock"
+    );
+    // Another reader, such as a rename publishing the task, meanwhile.
+    let read = harness.handle.list_sessions(None).await.unwrap();
+    let read = read.iter().find(|session| session.id == task).unwrap();
+    assert_eq!(
+        (read.permission_mode, gate.get()),
+        (
+            AgentPermissionMode::FullAccess,
+            AgentPermissionMode::FullAccess
+        ),
+        "what anyone reads is what the gate enforces"
+    );
+    drop(held);
+    let answer = change.await.unwrap();
+    assert_eq!(
+        (answer.permission_mode, answer.permission_mode_revision),
+        (AgentPermissionMode::ReadOnly, Some(2))
+    );
+    assert_eq!(gate.get(), AgentPermissionMode::ReadOnly);
+}
+
+/// A change made while the runtime is stopped never misses a runtime that
+/// starts meanwhile. A start holds the lifecycle lock until it has
+/// published its runtime, and the change holds it from choosing a runtime
+/// through its save, so the change waits for the start, then finds the new
+/// runtime and the gate a run built there in the old mode.
+#[tokio::test]
+async fn a_mode_change_while_the_runtime_starts_reaches_its_gate() {
+    let harness = Harness::new().await;
+    let task = harness.create_task().await;
+    let mode = |mode| AgentSetSessionPermissionModeRequest {
+        session_id: task.clone(),
+        mode,
+    };
+    harness
+        .handle
+        .set_session_permission_mode(mode(AgentPermissionMode::FullAccess))
+        .await
+        .unwrap();
+    harness.handle.stop().await.unwrap();
+
+    let starting = harness.service.state.lifecycle.lock().await;
+    let change = harness
+        .handle
+        .set_session_permission_mode(mode(AgentPermissionMode::ReadOnly));
+    tokio::pin!(change);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut change)
+            .await
+            .is_err(),
+        "the change waits for the start"
+    );
+    // The start publishes its runtime, and a run loads the task there
+    // before the change has saved.
+    harness
+        .handle
+        .start_locked(
+            test_maple_api_session(USER),
+            Some(AgentStartRequest {
+                project_root: Some(harness.project.path().to_string_lossy().into_owned()),
+                model: Some("glm-5-3".to_string()),
+            }),
+        )
+        .await
+        .unwrap();
+    let runtime = harness.runtime().await;
+    let row = runtime.store.get(&task).unwrap().unwrap();
+    assert_eq!(row.permission_mode(), AgentPermissionMode::FullAccess);
+    let model = runtime.pi_model(&runtime.model, None, None).await;
+    runtime.task_session(&row, model).await.unwrap();
+    drop(starting);
+
+    let answer = change.await.unwrap();
+    assert_eq!(answer.permission_mode, AgentPermissionMode::ReadOnly);
+    assert_eq!(
+        runtime.loaded_permission_mode(&task).await,
+        Some(AgentPermissionMode::ReadOnly),
+        "the new runtime's gate has the change"
+    );
+}
+
+/// A loaded task's gate through the save of its mode change: a restriction
+/// is enforced while the save runs, and so before anyone can read it; a
+/// widening only once saved; and a save that fails, or finds the task
+/// gone, leaves the gate as it was. Changes reaching the gate out of their
+/// order leave the newer in force.
+#[test]
+fn a_gate_follows_its_mode_change_through_the_save() {
+    use super::permissions::TaskPermissions;
+    use super::runtime::{SavedModeChange, gate_through_change};
+    use AgentPermissionMode::{Auto, FullAccess, ReadOnly};
+    let saved = |mode, revision| {
+        let mut row = store::TaskRow::new(
+            "task".into(),
+            "Task".into(),
+            "/work".into(),
+            store::TaskKind::Desktop,
+            None,
+            0,
+        );
+        for _ in 0..revision {
+            row.change_permission_mode(mode).unwrap();
+        }
+        Ok(Some(SavedModeChange {
+            mode,
+            revision,
+            row,
+        }))
+    };
+    for (from, to, during) in [
+        (FullAccess, ReadOnly, ReadOnly),
+        (FullAccess, Auto, Auto),
+        (Auto, ReadOnly, ReadOnly),
+        (ReadOnly, FullAccess, ReadOnly),
+        (Auto, FullAccess, Auto),
+        (Auto, Auto, Auto),
+    ] {
+        let gate = TaskPermissions::new(from, 1);
+        let answer = gate_through_change(Some(&gate), to, 2, || {
+            assert_eq!(gate.get(), during, "{from:?} to {to:?}, while saving");
+            saved(to, 2)
+        });
+        assert!(answer.unwrap().is_some());
+        assert_eq!(gate.get(), to, "{from:?} to {to:?}, saved");
+
+        for failed in [Err("disk full".to_string()), Ok(None)] {
+            let gate = TaskPermissions::new(from, 1);
+            let _ = gate_through_change(Some(&gate), to, 2, || failed);
+            assert_eq!(gate.get(), from, "{from:?} to {to:?}, not saved");
+            // The gate takes the next change as before.
+            gate.set(to, 2);
+            assert_eq!(gate.get(), to);
+        }
+    }
+    let gate = TaskPermissions::new(Auto, 1);
+    gate.set(FullAccess, 3);
+    gate.set(ReadOnly, 2);
+    assert_eq!(gate.get(), FullAccess, "an older change never wins");
+}
+
+/// A change that committed is answered as saved, with the mode and number
+/// it saved, even when the task's project can't be read once it has: the
+/// answer and the event come from the row the store committed, so no
+/// window puts its chip back on the mode before while the gate enforces
+/// the change. A widening and a restriction alike.
+#[tokio::test]
+async fn a_committed_change_is_answered_even_if_reading_it_back_fails() {
+    use AgentPermissionMode::{FullAccess, ReadOnly};
+    let harness = Harness::new().await;
+    let runtime = harness.runtime().await;
+    let task = harness.create_task().await;
+    let model = runtime.pi_model(&runtime.model, None, None).await;
+    let row = runtime.store.get(&task).unwrap().unwrap();
+    runtime.task_session(&row, model).await.unwrap();
+    let mut revision = row.permission_mode_revision();
+    for mode in [ReadOnly, FullAccess, ReadOnly] {
+        revision += 1;
+        runtime.store.fail_project_reads_after_next_commit(true);
+        let answer = harness
+            .handle
+            .set_session_permission_mode(AgentSetSessionPermissionModeRequest {
+                session_id: task.clone(),
+                mode,
+            })
+            .await;
+        runtime.store.fail_project_reads_after_next_commit(false);
+        let answer = answer.expect("a committed change is answered as saved");
+        assert_eq!(
+            (answer.permission_mode, answer.permission_mode_revision),
+            (mode, Some(revision)),
+            "{mode:?}"
+        );
+        assert!(
+            harness.recorder.events().iter().any(|event| matches!(
+                event,
+                AgentServiceEvent::SessionUpdated { session, .. }
+                    if session.id == task
+                        && session.permission_mode == mode
+                        && session.permission_mode_revision == Some(revision)
+            )),
+            "{mode:?}: every window hears of it"
+        );
+        assert_eq!(runtime.loaded_permission_mode(&task).await, Some(mode));
+        let saved = runtime.store.get(&task).unwrap().unwrap();
+        assert_eq!(
+            (saved.permission_mode(), saved.permission_mode_revision()),
+            (mode, revision)
+        );
+    }
+}
+
+/// A task's change numbers have a ceiling the store, the gate and task
+/// pages share. Past it a change is refused before anything changes, so no
+/// two changes ever share a number; a number saved outside it reads as 0.
+#[tokio::test]
+async fn a_used_up_mode_number_refuses_the_change() {
+    use crate::store::MAX_PERMISSION_MODE_REVISION;
+    let harness = Harness::new().await;
+    let runtime = harness.runtime().await;
+    let task = harness.create_task().await;
+    let saved = |revision: serde_json::Value| {
+        runtime
+            .store
+            .update(&task, |row| {
+                row.settings[store::PERMISSION_MODE_REVISION] = revision;
+            })
+            .unwrap()
+            .unwrap()
+            .permission_mode_revision()
+    };
+    for (revision, read) in [
+        (
+            json!(MAX_PERMISSION_MODE_REVISION - 1),
+            MAX_PERMISSION_MODE_REVISION - 1,
+        ),
+        (json!(MAX_PERMISSION_MODE_REVISION + 1), 0),
+        (json!(u64::MAX), 0),
+        (json!(-1), 0),
+        (json!(true), 0),
+        (
+            json!(MAX_PERMISSION_MODE_REVISION),
+            MAX_PERMISSION_MODE_REVISION,
+        ),
+    ] {
+        assert_eq!(saved(revision.clone()), read, "{revision}");
+    }
+    let refused = harness
+        .handle
+        .set_session_permission_mode(AgentSetSessionPermissionModeRequest {
+            session_id: task.clone(),
+            mode: AgentPermissionMode::ReadOnly,
+        })
+        .await;
+    assert_eq!(
+        refused.unwrap_err(),
+        store::PERMISSION_MODE_CHANGES_EXHAUSTED
+    );
+    let row = runtime.store.get(&task).unwrap().unwrap();
+    assert_eq!(
+        (row.permission_mode(), row.permission_mode_revision()),
+        (AgentPermissionMode::Auto, MAX_PERMISSION_MODE_REVISION),
+        "nothing changed"
+    );
+}
+
+/// A task page reads the saved mode as the task's gate reads it, whatever
+/// is saved there, so a page and an event of the same change, which carry
+/// the same number, never disagree on its mode.
+#[tokio::test]
+async fn a_task_page_reads_the_saved_mode_as_the_gate_does() {
+    let harness = Harness::new().await;
+    let runtime = harness.runtime().await;
+    let task = harness.create_task().await;
+    for saved in [
+        None,
+        Some(json!(null)),
+        Some(json!("readOnly")),
+        Some(json!("auto")),
+        Some(json!("fullAccess")),
+        Some(json!("a later mode")),
+        // Text that only starts as a mode, past a character SQLite's text
+        // functions stop at.
+        Some(json!("readOnly\u{0}unexpected")),
+        Some(json!("fullAccess\u{0}")),
+        Some(json!(7)),
+        Some(json!(true)),
+        Some(json!({"mode": "readOnly"})),
+        Some(json!(["readOnly"])),
+    ] {
+        let row = runtime
+            .store
+            .update(&task, |row| match &saved {
+                Some(value) => row.settings[store::PERMISSION_MODE] = value.clone(),
+                None => {
+                    row.settings
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(store::PERMISSION_MODE);
+                }
+            })
+            .unwrap()
+            .unwrap();
+        let page = harness.handle.task_summary(task.clone()).await.unwrap();
+        assert_eq!(
+            AgentPermissionMode::from_saved(page.permission_mode.as_deref()),
+            row.permission_mode(),
+            "{saved:?}"
+        );
+    }
+}
+
+/// Two changes race for a task's last number. The later one numbered its
+/// change from a read of the task before the other took that number; its
+/// write, which compares against the row the other left, refuses it, so it
+/// never answers as saved with the other's mode in place of its own.
+#[tokio::test]
+async fn a_change_that_loses_the_last_number_is_refused() {
+    use super::permissions::TaskPermissions;
+    use super::runtime::{commit_permission_mode, gate_through_change};
+    use crate::store::MAX_PERMISSION_MODE_REVISION as MAX;
+    use AgentPermissionMode::{Auto, FullAccess, ReadOnly};
+    let harness = Harness::new().await;
+    let runtime = harness.runtime().await;
+    let task = harness.create_task().await;
+    runtime
+        .store
+        .update(&task, |row| {
+            row.set_permission_mode(FullAccess);
+            row.settings[store::PERMISSION_MODE_REVISION] = json!(MAX - 1);
+        })
+        .unwrap();
+    // The later change reads the task and takes the last number for its own.
+    let before = runtime.store.get(&task).unwrap().unwrap();
+    let revision = before.next_permission_mode_revision().unwrap();
+    assert_eq!(revision, MAX);
+    // The other change takes it first; the task's gate follows.
+    let earlier = commit_permission_mode(&runtime.store, &task, Auto)
+        .unwrap()
+        .unwrap();
+    assert_eq!((earlier.mode, earlier.revision), (Auto, MAX));
+    let gate = TaskPermissions::new(Auto, MAX);
+
+    let later = gate_through_change(Some(&gate), ReadOnly, revision, || {
+        commit_permission_mode(&runtime.store, &task, ReadOnly)
+    });
+    assert_eq!(
+        later.unwrap_err(),
+        store::PERMISSION_MODE_CHANGES_EXHAUSTED,
+        "refused, not answered with the other change's mode"
+    );
+    let row = runtime.store.get(&task).unwrap().unwrap();
+    assert_eq!(
+        (row.permission_mode(), row.permission_mode_revision()),
+        (Auto, MAX)
+    );
+    assert_eq!(gate.get(), Auto);
+}
+
 async fn attachment_question_barrier(harness: &Harness, task: &str) -> (AgentRunHandle, String) {
     harness.faux.push_message(vec![faux_tool_call(
         "request_user_input",

@@ -33,7 +33,10 @@ use super::provider::{
 };
 use super::questions::QuestionBroker;
 use super::runs::{Failures, Runs};
-use super::store::{TaskKind, TaskRow, TaskStore};
+use super::store::{
+    PERMISSION_MODE_CHANGES_EXHAUSTED, TaskKind, TaskRow, TaskStore, saved_permission_mode,
+    saved_permission_mode_revision,
+};
 use super::surface::{AgentSurfaceAccess, SurfaceTask, with_surface_servers};
 use super::switch_compaction::{OfferedModel, switch_compaction_extension};
 use super::timeline::{MAPLE_NOTICE_ENTRY, notice_item};
@@ -105,6 +108,84 @@ impl Drop for UnloadingTask {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
+}
+
+/// Save `mode` as a task's next mode change, with `gate`, its loaded
+/// session's, following it as [`gate_through_change`] does. Refused
+/// before anything changes once the task's change numbers are used up.
+pub(super) fn save_permission_mode(
+    store: &TaskStore,
+    session_id: &str,
+    mode: AgentPermissionMode,
+    gate: Option<&TaskPermissions>,
+) -> Result<Option<TaskRow>, String> {
+    let Some(before) = store.get(session_id)? else {
+        return Ok(None);
+    };
+    // The number the change takes unless another takes it first, which
+    // the write then finds; the gate restricts ahead under it.
+    let revision = before
+        .next_permission_mode_revision()
+        .ok_or_else(|| PERMISSION_MODE_CHANGES_EXHAUSTED.to_string())?;
+    gate_through_change(gate, mode, revision, || {
+        commit_permission_mode(store, session_id, mode)
+    })
+}
+
+/// Write a task's change to `mode`. It is numbered, and refused once the
+/// numbers are used up, on the row the write compares against, so a change
+/// that took the last number since the caller read the task refuses this
+/// one rather than answer with the mode left as it was.
+pub(super) fn commit_permission_mode(
+    store: &TaskStore,
+    session_id: &str,
+    mode: AgentPermissionMode,
+) -> Result<Option<SavedModeChange>, String> {
+    let Some(row) =
+        store.try_update(session_id, |row| row.change_permission_mode(mode).map(drop))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(SavedModeChange {
+        mode: saved_permission_mode(&row.settings),
+        revision: saved_permission_mode_revision(&row.settings),
+        row,
+    }))
+}
+
+/// A task's mode change as the store committed it, with the task's row as
+/// committed, which the answer and the event are built from.
+pub(super) struct SavedModeChange {
+    pub(super) mode: AgentPermissionMode,
+    pub(super) revision: u64,
+    pub(super) row: TaskRow,
+}
+
+/// Carry a loaded task's gate through `save`, which saves its change to
+/// `mode`, numbered `revision`. A restriction takes effect first, so by
+/// the time anyone can read the change the gate enforces it; a widening
+/// only once saved, so the gate never allows more than the saved mode
+/// says. A save that fails, or finds the task gone, leaves the gate as it
+/// was; one that committed is answered with what it committed.
+pub(super) fn gate_through_change(
+    gate: Option<&TaskPermissions>,
+    mode: AgentPermissionMode,
+    revision: u64,
+    save: impl FnOnce() -> Result<Option<SavedModeChange>, String>,
+) -> Result<Option<TaskRow>, String> {
+    let ahead = gate.and_then(|gate| gate.restrict_ahead(mode, revision));
+    let saved = save();
+    if let Some(gate) = gate {
+        match &saved {
+            Ok(Some(saved)) => gate.set(saved.mode, saved.revision),
+            _ => {
+                if let Some(ahead) = ahead {
+                    gate.undo(ahead);
+                }
+            }
+        }
+    }
+    Ok(saved?.map(|saved| saved.row))
 }
 
 pub(super) struct AgentRuntime {
@@ -327,14 +408,54 @@ impl AgentRuntime {
         }
     }
 
-    /// A loaded session, if it is available and not being evicted.
-    /// Apply a task's new mode from its next tool call, if it is loaded.
-    pub(super) async fn set_permission_mode(&self, session_id: &str, mode: AgentPermissionMode) {
-        if let Some(task) = self.sessions.lock().await.get(session_id) {
-            task.permissions.set(mode);
-        }
+    /// Save a task's new mode, applied from its next tool call. All of it
+    /// happens under the sessions' lock, under which a session's build
+    /// reads the task's saved mode: no session is built from a mode while
+    /// it changes, and a loaded one's gate follows the change as it saves
+    /// (see [`save_permission_mode`]).
+    pub(super) async fn change_permission_mode(
+        &self,
+        store: &TaskStore,
+        session_id: &str,
+        mode: AgentPermissionMode,
+    ) -> Result<Option<TaskRow>, String> {
+        let sessions = self.sessions.lock().await;
+        let gate = sessions.get(session_id).map(|task| &task.permissions);
+        save_permission_mode(store, session_id, mode, gate)
     }
 
+    /// The mode a loaded task's gate judges its next call by.
+    #[cfg(test)]
+    pub(super) async fn loaded_permission_mode(
+        &self,
+        session_id: &str,
+    ) -> Option<AgentPermissionMode> {
+        let sessions = self.sessions.lock().await;
+        Some(sessions.get(session_id)?.permissions.get())
+    }
+
+    /// A loaded task's gate, which a test can read with the sessions'
+    /// lock held.
+    #[cfg(test)]
+    pub(super) async fn loaded_gate(&self, session_id: &str) -> Option<TaskPermissions> {
+        let sessions = self.sessions.lock().await;
+        Some(sessions.get(session_id)?.permissions.clone())
+    }
+
+    /// The mode a session built now starts in: the task's saved mode as it
+    /// is now, not as `row` had it, which may have been read before a
+    /// change. Changes save under the sessions' lock, which the build
+    /// holds, so this read has every one.
+    fn starting_permissions(&self, row: &TaskRow) -> Result<TaskPermissions, String> {
+        let saved = self.store.get(&row.id)?;
+        let row = saved.as_ref().unwrap_or(row);
+        Ok(TaskPermissions::new(
+            row.permission_mode(),
+            row.permission_mode_revision(),
+        ))
+    }
+
+    /// A loaded session, if it is available and not being evicted.
     pub(super) async fn loaded_session(&self, session_id: &str) -> Option<AgentSession> {
         let mut sessions = self.sessions.lock().await;
         let task = sessions.get_mut(session_id)?;
@@ -796,7 +917,7 @@ impl AgentRuntime {
             } else {
                 None
             };
-            permissions.set(row.permission_mode());
+            permissions.set(row.permission_mode(), row.permission_mode_revision());
             // The external agents may have changed since the last run; the
             // switches of Settings → Tools reach the session as they change.
             sync_external_agent_tools(session, agents, providers);
@@ -866,7 +987,7 @@ impl AgentRuntime {
         options.extensions.push(tools.extension);
         let agents = TaskProviders::default();
         // One gate judges the task's own calls and what its agents ask to do.
-        let permissions = TaskPermissions::new(row.permission_mode());
+        let permissions = self.starting_permissions(row)?;
         let gate = PermissionGate {
             session_id: row.id.clone(),
             mode: permissions.clone(),
