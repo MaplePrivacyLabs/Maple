@@ -6731,9 +6731,9 @@ impl ChatScreen {
                 let settled = self.turns.tail_reply().filter(|_| turn::starts_turn(&item));
                 self.turns.push(&item);
                 self.timeline.push(item);
-                if let Some(lead) = self.refresh_chunk_summary(index) {
-                    self.list_state.remeasure_items(lead..lead + 1);
-                }
+                // The splice measures a new lead. An existing chunk's lead
+                // is remeasured below, after the row count grows.
+                let _ = self.refresh_chunk_summary(index);
                 self.list_state.splice(index..index, 1);
                 if let Some(reply) = settled {
                     self.list_state.remeasure_items(reply..reply + 1);

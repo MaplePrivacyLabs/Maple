@@ -730,6 +730,7 @@ pub(super) fn render_chunk(
             };
             let id = SharedString::from(format!("activity-status-{lead}"));
             div()
+                .flex_none()
                 .id(id.clone())
                 .debug_selector(move || id.to_string())
                 .role(gpui::Role::Status)
@@ -758,14 +759,13 @@ pub(super) fn render_chunk(
                 .on_key_down(ChatScreen::sidebar_button_key_down)
                 .focus_visible(widgets::focus_ring)
                 .min_h(px(32.))
-                .flex_1()
                 .min_w_0()
                 .max_w_full()
                 .px_2()
                 .ml(px(-8.))
                 .rounded(theme::RADIUS_SM)
                 .flex()
-                .flex_wrap()
+                .when(summary.is_none(), |row| row.flex_wrap())
                 .items_center()
                 .gap_2p5()
                 .text_sm()
@@ -779,6 +779,7 @@ pub(super) fn render_chunk(
                 .child(
                     div()
                         .w(step::NODE)
+                        .flex_none()
                         .flex()
                         .justify_center()
                         .child(motion::chevron(

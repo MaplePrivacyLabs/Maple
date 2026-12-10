@@ -15634,7 +15634,7 @@ mod state_tests {
             ) -> impl IntoElement {
                 // Match the production root's definite-size flex column.
                 div()
-                    .w(px(1200.))
+                    .w_full()
                     .h(px(800.))
                     .flex()
                     .flex_col()
@@ -15716,6 +15716,17 @@ mod state_tests {
             "a real failure is not hidden by the summary"
         );
 
+        cx.simulate_resize(gpui::size(px(640.), px(800.)));
+        cx.run_until_parked();
+        let narrow_toggle = cx.debug_bounds("activity-chunk-call").unwrap();
+        let narrow_summary = cx.debug_bounds("activity-summary-call").unwrap();
+        let narrow_status = cx.debug_bounds("activity-status-call").unwrap();
+        assert_eq!(narrow_toggle.size.height, px(32.));
+        assert!(narrow_summary.size.width > px(0.));
+        assert!(narrow_summary.size.height < narrow_toggle.size.height);
+        assert!(narrow_summary.right() <= narrow_status.origin.x);
+        assert!(narrow_status.right() <= narrow_toggle.right());
+
         press(cx, "activity-chunk-call");
         cx.run_until_parked();
         assert!(
@@ -15724,6 +15735,23 @@ mod state_tests {
         );
         assert!(cx.debug_bounds("tool-title").is_some());
         assert!(cx.debug_bounds("thinking-title").is_some());
+    }
+
+    #[gpui::test]
+    fn test_new_activity_row_accepts_an_existing_summary(cx: &mut TestAppContext) {
+        let screen = screen(cx);
+        screen.update(cx, |this, _cx| {
+            this.summaries_enabled = false;
+            this.tool_summaries.insert(
+                "new-thought".to_string(),
+                SharedString::from("Already known"),
+            );
+            this.apply_timeline_item("s1", item("new-thought", "thinking", Some("Reasoning")));
+            assert_eq!(
+                this.turns.chunk(0).unwrap().latest_summary().as_deref(),
+                Some("Already known")
+            );
+        });
     }
 
     /// A step says what it acted on beside its title, an edit also what it
