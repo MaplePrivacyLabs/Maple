@@ -247,7 +247,12 @@ const TASK_COLUMNS: &str = "id, uuid, project_id, kind, state, provisional, titl
     last_seq, rows_epoch, timeline_format, last_row_seq";
 const PROJECT_COLUMNS: &str = "id, root, display_name, position, last_used_ms, removed_ms, trusted, mcp_defaults, name_revision";
 
+/// Maximum nested subagent depth supported structurally by the store.
+/// Runtime callers enforce their own (typically lower) `max_depth` cap.
+pub(crate) const MAX_SUBAGENT_TREE_DEPTH: u8 = 3;
+
 impl Store {
+    #[cfg(test)]
     pub(crate) fn create_child_task(
         &self,
         account: AccountId,
@@ -256,19 +261,53 @@ impl Store {
         model: &str,
         now_ms: i64,
     ) -> StoreResult<()> {
+        self.create_child_task_with_max_depth(account, parent, uuid, model, 1, now_ms)
+    }
+
+    pub(crate) fn create_child_task_with_max_depth(
+        &self,
+        account: AccountId,
+        parent: &str,
+        uuid: &str,
+        model: &str,
+        max_depth: u8,
+        now_ms: i64,
+    ) -> StoreResult<()> {
         validate_uuid(parent)?;
         validate_uuid(uuid)?;
         validate_text(model)?;
+        let max_depth = i64::from(max_depth.min(MAX_SUBAGENT_TREE_DEPTH));
+        if max_depth == 0 {
+            return Err(StoreError::NotFound);
+        }
         self.write(Durability::Durable, |tx| {
             writable_account(tx, account)?;
             let inserted = tx.execute(
-                "INSERT INTO tasks (uuid,account_id,project_id,kind,state,title,title_fold,
+                "WITH RECURSIVE ancestors(id, parent_task_id, kind, state, deleted_ms, depth) AS (
+                    SELECT id, parent_task_id, kind, state, deleted_ms, 0
+                    FROM tasks
+                    WHERE account_id=?1 AND uuid=?2 AND deleted_ms IS NULL AND state<>'archived'
+                    UNION ALL
+                    SELECT t.id, t.parent_task_id, t.kind, t.state, t.deleted_ms, a.depth + 1
+                    FROM tasks t
+                    JOIN ancestors a ON t.id = a.parent_task_id
+                    WHERE t.account_id=?1 AND t.deleted_ms IS NULL AND t.state<>'archived'
+                      AND a.depth < ?6
+                 )
+                 INSERT INTO tasks (uuid,account_id,project_id,kind,state,title,title_fold,
                     created_ms,updated_ms,model,parent_task_id)
-                 SELECT ?3,account_id,project_id,'desktop','active','Maple subagent','maple subagent',
-                    ?5,?5,?4,id FROM tasks
-                 WHERE account_id=?1 AND uuid=?2 AND parent_task_id IS NULL
-                    AND kind='desktop' AND deleted_ms IS NULL AND state<>'archived'",
-                params![account.0, parent, uuid, model, now_ms],
+                 SELECT ?3,p.account_id,p.project_id,'desktop','active','Maple subagent','maple subagent',
+                    ?5,?5,?4,p.id
+                 FROM tasks p
+                 WHERE p.account_id=?1 AND p.uuid=?2
+                    AND p.deleted_ms IS NULL AND p.state<>'archived'
+                    AND EXISTS (
+                        SELECT 1 FROM ancestors root
+                        WHERE root.parent_task_id IS NULL
+                          AND root.kind='desktop'
+                          AND root.depth < ?6
+                    )",
+                params![account.0, parent, uuid, model, now_ms, max_depth],
             )?;
             if inserted == 0 {
                 return Err(StoreError::NotFound);
@@ -290,8 +329,9 @@ impl Store {
         }
     }
 
-    /// Retire a child whose first turn was never accepted. The regular
-    /// collector owns physical cleanup, including after an interrupted quit.
+    /// Retire a child (and any nested descendants) whose first turn was never
+    /// accepted. The regular collector owns physical cleanup, including after
+    /// an interrupted quit.
     pub(crate) fn discard_child_task(
         &self,
         account: AccountId,
@@ -301,9 +341,16 @@ impl Store {
         self.write(Durability::Durable, |tx| {
             writable_account(tx, account)?;
             tx.execute(
-                "UPDATE tasks SET deleted_ms=?4 WHERE account_id=?1 AND uuid=?2
-                 AND deleted_ms IS NULL AND parent_task_id=(
-                    SELECT id FROM tasks WHERE account_id=?1 AND uuid=?3)",
+                "WITH RECURSIVE subtree(id) AS (
+                    SELECT child.id FROM tasks child
+                    JOIN tasks parent ON child.parent_task_id=parent.id
+                    WHERE child.account_id=?1 AND child.uuid=?2 AND child.deleted_ms IS NULL
+                      AND parent.account_id=?1 AND parent.uuid=?3
+                    UNION ALL
+                    SELECT t.id FROM tasks t JOIN subtree s ON t.parent_task_id=s.id
+                    WHERE t.account_id=?1 AND t.deleted_ms IS NULL
+                 )
+                 UPDATE tasks SET deleted_ms=?4 WHERE id IN (SELECT id FROM subtree)",
                 params![account.0, uuid, parent, pi_ai::now_ms()],
             )?;
             Ok(())
@@ -428,7 +475,13 @@ impl Store {
                         TaskState::Active
                     };
                     tx.execute(
-                        "UPDATE tasks SET state=?2 WHERE parent_task_id=?1 AND deleted_ms IS NULL",
+                        "WITH RECURSIVE subtree(id) AS (
+                            SELECT id FROM tasks WHERE parent_task_id=?1 AND deleted_ms IS NULL
+                            UNION ALL
+                            SELECT t.id FROM tasks t JOIN subtree s ON t.parent_task_id=s.id
+                            WHERE t.deleted_ms IS NULL
+                         )
+                         UPDATE tasks SET state=?2 WHERE id IN (SELECT id FROM subtree)",
                         params![row.key.0, child_state.as_str()],
                     )?;
                 }
@@ -557,8 +610,13 @@ impl Store {
                 return Ok((false, None));
             };
             tx.execute(
-                "UPDATE tasks SET deleted_ms=?2
-                 WHERE (id=?1 OR parent_task_id=?1) AND deleted_ms IS NULL",
+                "WITH RECURSIVE subtree(id) AS (
+                    SELECT id FROM tasks WHERE id=?1
+                    UNION ALL
+                    SELECT t.id FROM tasks t JOIN subtree s ON t.parent_task_id=s.id
+                 )
+                 UPDATE tasks SET deleted_ms=?2
+                 WHERE id IN (SELECT id FROM subtree) AND deleted_ms IS NULL",
                 params![parent.key.0, now_ms],
             )?;
             Ok((true, Some(task_change(account, uuid))))
@@ -1504,11 +1562,26 @@ pub(super) fn child_task_key_tx(
     uuid: &str,
 ) -> StoreResult<TaskKey> {
     tx.query_row(
-        "SELECT child.id FROM tasks child JOIN tasks parent ON child.parent_task_id=parent.id
+        "WITH RECURSIVE ancestors(id, parent_task_id, depth) AS (
+            SELECT id, parent_task_id, 0
+            FROM tasks
+            WHERE account_id=?1 AND uuid=?2 AND deleted_ms IS NULL
+            UNION ALL
+            SELECT t.id, t.parent_task_id, a.depth + 1
+            FROM tasks t
+            JOIN ancestors a ON t.id = a.parent_task_id
+            WHERE t.account_id=?1 AND t.deleted_ms IS NULL
+              AND a.depth < ?4
+         )
+         SELECT child.id FROM tasks child
+         JOIN tasks parent ON child.parent_task_id=parent.id
          WHERE child.account_id=?1 AND child.uuid=?3 AND child.deleted_ms IS NULL
            AND parent.account_id=?1 AND parent.uuid=?2 AND parent.deleted_ms IS NULL
-           AND parent.parent_task_id IS NULL",
-        params![account.0, parent, uuid],
+           AND EXISTS (
+               SELECT 1 FROM ancestors root
+               WHERE root.parent_task_id IS NULL AND root.depth < ?4
+           )",
+        params![account.0, parent, uuid, i64::from(MAX_SUBAGENT_TREE_DEPTH)],
         |row| row.get(0).map(TaskKey),
     )
     .optional()?

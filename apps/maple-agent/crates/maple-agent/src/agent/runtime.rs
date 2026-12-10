@@ -21,8 +21,8 @@ use super::AgentPermissionMode;
 use super::config::path_string;
 use super::cua::{self, TaskCua};
 use super::external_agents::{
-    ExternalAgentHost, ExternalAgentRegistry, ExternalAgentToolsFor, TaskProviders,
-    external_agent_tools, sync_external_agent_tools, task_providers,
+    ExternalAgentHost, ExternalAgentRegistry, ExternalAgentToolsFor, SubagentContext,
+    TaskProviders, external_agent_tools, sync_external_agent_tools, task_providers,
 };
 use super::integrations::{CUA_NAME, external_agents_on};
 use super::mcp::{
@@ -436,21 +436,28 @@ impl AgentRuntime {
         Some(sessions)
     }
 
-    /// Write into a loaded task's session under the lock an unload takes to
-    /// mark the task, so the write lands before the unload starts or not at
-    /// all. Writes nothing to a task that is not loaded or is unloading, or
-    /// when `write` declines.
-    pub(super) async fn write_loaded_session<T>(
+    /// Write into a loaded desktop task's or nested Maple subagent's session
+    /// under `sessions` so the write lands before the root task starts
+    /// unloading or not at all.
+    pub(super) async fn write_subagent_parent<T>(
         &self,
-        session_id: &str,
+        root_task_id: &str,
+        parent_session_id: &str,
         write: impl FnOnce(&AgentSession) -> Option<T>,
     ) -> Option<T> {
         let sessions = self.sessions.lock().await;
-        let task = sessions.get(session_id)?;
-        if task.unloading.load(Ordering::Acquire) {
+        let root = sessions.get(root_task_id)?;
+        if root.unloading.load(Ordering::Acquire) {
             return None;
         }
-        write(&task.session)
+        if root_task_id == parent_session_id {
+            return write(&root.session);
+        }
+        let parent = self
+            .external_agents
+            .native_session(parent_session_id)
+            .await?;
+        write(&parent)
     }
 
     /// Read only while run/external admission is held. A failed source append
@@ -1009,6 +1016,7 @@ impl AgentRuntime {
                 login_path: search_path.clone(),
                 providers: agents.clone(),
                 permissions: gate.clone(),
+                subagent: SubagentContext::root(&row.id, self.external_agents.max_subagent_depth()),
             }));
         if let Some(workers) = &self.python {
             let python = workers.task(
@@ -1121,11 +1129,15 @@ impl AgentRuntime {
     /// The task's current model and the Maple catalog models a subagent may
     /// pick, formatted for `list_agent_providers`.
     pub(super) async fn subagent_model_summary(&self, session_id: &str) -> SubagentModelSummary {
-        let current = self
-            .loaded_session(session_id)
-            .await
-            .and_then(|session| session.model())
-            .map(|model| model.id);
+        let current = match self.loaded_session(session_id).await {
+            Some(session) => session.model().map(|model| model.id),
+            None => self
+                .external_agents
+                .native_session(session_id)
+                .await
+                .and_then(|session| session.model())
+                .map(|model| model.id),
+        };
         let available = match self.thinking_catalog().await {
             Some(catalog) => format_selectable_models(&catalog, true),
             None => Vec::new(),
@@ -1165,6 +1177,7 @@ impl AgentRuntime {
     }
 
     /// Open a child's saved session with its current parent's resources and gate.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn subagent_session(
         &self,
         call: &super::external_agents::ExternalAgentCall,
@@ -1173,6 +1186,7 @@ impl AgentRuntime {
         cwd: &Path,
         initial: Option<(Model, ThinkingLevel)>,
         permissions: super::external_agents::SubagentApprovalTarget,
+        child_context: SubagentContext,
     ) -> Result<SubagentSession, String> {
         let store = Arc::clone(&self.store);
         let (parent_id, id, cwd_string) = (
@@ -1214,13 +1228,28 @@ impl AgentRuntime {
                 }),
             ),
             CoreSessionIds {
-                task: &call.session_id,
+                task: call.root_task_id(),
                 history: child_id,
             },
             call.login_path.clone(),
             tool_switches(&self.host.paths, &self.user_id),
             None,
         )?;
+        let can_delegate = child_context.depth < child_context.max_depth;
+        let child_providers = can_delegate.then(TaskProviders::default);
+        if let Some(providers) = &child_providers {
+            options
+                .tools
+                .extend(external_agent_tools(ExternalAgentToolsFor {
+                    registry: Arc::clone(&self.external_agents),
+                    session_id: child_id.to_owned(),
+                    working_dir: cwd.to_path_buf(),
+                    login_path: call.login_path.clone(),
+                    providers: providers.clone(),
+                    permissions: call.permissions.clone(),
+                    subagent: child_context,
+                }));
+        }
         // The subagent calls the task's running MCP servers on the task's
         // own connections, so a stateful server sees its calls interleaved
         // with the task's and other subagents'; see `child_extension`.
@@ -1234,6 +1263,9 @@ impl AgentRuntime {
         let session = AgentSession::new(options)
             .await
             .map_err(|error| format!("Failed to open the Maple subagent: {error}"))?;
+        if let Some(providers) = &child_providers {
+            sync_external_agent_tools(&session, providers, vec!["maple".to_string()]);
+        }
         if let Some((_, level)) = initial {
             session.set_thinking_level(level).await;
         }

@@ -7,7 +7,7 @@
 //! feed the activity that callers, the row and `agent_status` read without
 //! waiting on the owner. Its session is saved as a hidden child of its task.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -17,10 +17,10 @@ use std::time::Instant;
 
 use pi_agent_core::{AgentEvent, AgentToolResult};
 use pi_ai::{AssistantMessageEvent, Content, Message, Model, ThinkingLevel};
-use pi_coding_agent::extensions::ToolCall;
+use pi_coding_agent::extensions::{CustomMessageDraft, ToolCall};
 use pi_coding_agent::messages::SessionMessage;
 use pi_coding_agent::{
-    AgentSession, AgentSessionError, AgentSessionEvent, PromptOptions, PromptOutcome,
+    AgentSession, AgentSessionError, AgentSessionEvent, Delivery, PromptOptions, PromptOutcome,
 };
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -35,10 +35,10 @@ use super::{
     ACTIVITY_KEY, AGENT_START_TOOL, AgentSendParams, AgentStartParams, BACKGROUND_RESULT_MESSAGE,
     CatalogEntry, ExternalAgentActivity, ExternalAgentCall, ExternalAgentRegistry, FileChangeEntry,
     LIVE_ROW_INTERVAL, MAX_ACTIVITY_TODOS, MAX_RESULT_TEXT_CHARS, NOTICE_RESULT_KEY,
-    NOTICE_ROW_KEY, OTHER_PROVIDER, TURN_END_ENTRY, TodoEntry, activity_result, activity_row_item,
-    background_guidance, completion_guidance, external_run_id, first_line_label,
-    latest_activity_label, lock, render_activity, subagent_row_id, tail_bounded, too_many_agents,
-    unix_ms, unknown_agent,
+    NOTICE_ROW_KEY, OTHER_PROVIDER, SubagentContext, TURN_END_ENTRY, TodoEntry, activity_result,
+    activity_row_item, background_guidance, completion_guidance, external_run_id, first_line_label,
+    latest_activity_label, lock, max_depth_reached, render_activity, subagent_row_id, tail_bounded,
+    too_many_agents, unix_ms, unknown_agent,
 };
 use crate::agent::permissions::{Refusal, card_action};
 use crate::agent::runs::{next_timeline_revision, until_stopped};
@@ -59,6 +59,31 @@ const NO_OPEN_QUESTION: &str =
     "This agent has no open question. Send instructions in prompt instead of answers.";
 
 impl ExternalAgentRegistry {
+    /// Resolve the parent session and root task resources (`TaskMcp` + unload
+    /// token) for a depth-0 desktop task or depth-1+ Maple subagent caller.
+    async fn resolve_subagent_parent(
+        &self,
+        runtime: &AgentRuntime,
+        call: &ExternalAgentCall,
+    ) -> Result<SubagentParent, String> {
+        let root = runtime
+            .subagent_parent(call.root_task_id())
+            .await
+            .ok_or("Parent task is closed")?;
+        if call.subagent.depth == 0 {
+            return Ok(root);
+        }
+        let native_parent = self
+            .find_native_by_child_id(&call.session_id)
+            .await
+            .ok_or("Parent subagent is closed")?;
+        Ok(SubagentParent {
+            session: native_parent.session(),
+            mcp: root.mcp,
+            load: root.load,
+        })
+    }
+
     /// Start a Maple subagent and run its first turn. An active concurrency
     /// slot is reserved before the child session is built, so a refused start
     /// costs nothing and parallel starts cannot race past the cap.
@@ -70,11 +95,14 @@ impl ExternalAgentRegistry {
         prompt: String,
         cwd: PathBuf,
     ) -> Result<AgentToolResult, String> {
+        if call.subagent.depth >= call.subagent.max_depth {
+            return Err(max_depth_reached(call.subagent.max_depth));
+        }
         let runtime = self.host.runtime.upgrade().ok_or("Agent runtime stopped")?;
         let limit = self.max_concurrent_agents();
         let working = self
             .admission
-            .try_enter(&call.session_id, limit)
+            .try_enter(call.root_task_id(), limit)
             .ok_or_else(|| too_many_agents(limit))?;
         // Reserve the agent ID in call order before `prepare` hits blocking
         // storage and session setup, so parallel starts stay numbered as the
@@ -84,20 +112,28 @@ impl ExternalAgentRegistry {
             entry.id,
             self.next_agent.fetch_add(1, Ordering::Relaxed)
         );
-        let parent = runtime
-            .subagent_parent(&call.session_id)
-            .await
-            .ok_or("Parent task is closed")?;
-        let permissions = SubagentApprovalTarget::default();
+        let parent = self.resolve_subagent_parent(&runtime, &call).await?;
+        let permissions = SubagentApprovalTarget::for_depth(call.subagent.root_approval.clone());
+        let child_context = call.subagent.child(agent_id.clone(), permissions.clone());
+        let child_depth = child_context.depth;
+        let child_lineage = child_context.lineage.clone();
         let (child, pending) = tokio::select! {
             biased;
             () = call.cancel_token.cancelled() => return Err(START_CANCELLED.into()),
             () = self.host.lifetime.cancelled() => return Err("Agent runtime stopped".into()),
-            result = prepare(&runtime, &call, &params, &cwd, &parent, permissions.clone()) => result?,
+            result = prepare(
+                &runtime,
+                &call,
+                &params,
+                &cwd,
+                &parent,
+                permissions.clone(),
+                child_context,
+            ) => result?,
         };
         let agent = {
             let _parent = runtime
-                .lock_subagent_parent(&call.session_id, &parent.load)
+                .lock_subagent_parent(call.root_task_id(), &parent.load)
                 .await
                 .ok_or("Parent task is closed")?;
             let mut sessions = self.sessions.lock().await;
@@ -110,6 +146,9 @@ impl ExternalAgentRegistry {
                 agent_id: agent_id.clone(),
                 provider: entry.id.clone(),
                 session_id: call.session_id.clone(),
+                root_task_id: call.root_task_id().to_owned(),
+                depth: child_depth,
+                lineage: child_lineage,
                 task: first_line_label(&prompt),
                 cwd,
                 started: Instant::now(),
@@ -163,7 +202,7 @@ impl ExternalAgentRegistry {
         let limit = self.max_concurrent_agents();
         let working = self
             .admission
-            .try_enter(&call.session_id, limit)
+            .try_enter(call.root_task_id(), limit)
             .ok_or_else(|| too_many_agents(limit))?;
         let runtime = self.host.runtime.upgrade().ok_or("Agent runtime stopped")?;
         let model = params.model.as_deref();
@@ -209,10 +248,7 @@ impl ExternalAgentRegistry {
         agent_id: &str,
     ) -> Result<Arc<NativeAgent>, String> {
         let runtime = self.host.runtime.upgrade().ok_or("Agent runtime stopped")?;
-        let parent = runtime
-            .subagent_parent(&call.session_id)
-            .await
-            .ok_or("Parent task is closed")?;
+        let parent = self.resolve_subagent_parent(&runtime, call).await?;
         let record = parent
             .session
             .with_session(super::records::latest)
@@ -235,16 +271,29 @@ impl ExternalAgentRegistry {
             .to_str()
             .ok_or("Invalid Maple subagent working folder")?;
         let cwd = Self::resolve_cwd(call, Some(cwd))?;
-        let permissions = SubagentApprovalTarget::default();
+        let permissions = SubagentApprovalTarget::for_depth(call.subagent.root_approval.clone());
+        let child_context = call
+            .subagent
+            .child(agent_id.to_owned(), permissions.clone());
+        let child_depth = child_context.depth;
+        let child_lineage = child_context.lineage.clone();
         let child = tokio::select! {
-            result = runtime.subagent_session(call, &parent, &child_id, &cwd, None, permissions.clone()) => {
+            result = runtime.subagent_session(
+                call,
+                &parent,
+                &child_id,
+                &cwd,
+                None,
+                permissions.clone(),
+                child_context,
+            ) => {
                 result.map_err(|error| format!("{} ({error})", unavailable()))?
             },
             () = call.cancel_token.cancelled() => return Err(START_CANCELLED.into()),
             () = self.host.lifetime.cancelled() => return Err(SHUT_DOWN.into()),
         };
         let _parent = runtime
-            .lock_subagent_parent(&call.session_id, &parent.load)
+            .lock_subagent_parent(call.root_task_id(), &parent.load)
             .await
             .ok_or("Parent task is closed")?;
         let mut sessions = self.sessions.lock().await;
@@ -258,6 +307,9 @@ impl ExternalAgentRegistry {
                 agent_id: agent_id.to_owned(),
                 provider: entry.id.clone(),
                 session_id: call.session_id.clone(),
+                root_task_id: call.root_task_id().to_owned(),
+                depth: child_depth,
+                lineage: child_lineage,
                 task: record.task,
                 cwd,
                 started: Instant::now(),
@@ -329,6 +381,7 @@ impl Drop for PendingChild {
 }
 
 /// Build a new child on the parent's model and level unless the call names others.
+#[allow(clippy::too_many_arguments)]
 async fn prepare(
     runtime: &AgentRuntime,
     call: &ExternalAgentCall,
@@ -336,6 +389,7 @@ async fn prepare(
     cwd: &Path,
     parent: &SubagentParent,
     permissions: SubagentApprovalTarget,
+    child_context: SubagentContext,
 ) -> Result<(SubagentSession, PendingChild), String> {
     let options =
         TurnOptions::resolve(runtime, params.model.as_deref(), params.effort.as_deref()).await?;
@@ -344,12 +398,20 @@ async fn prepare(
     let store = Arc::clone(&runtime.store);
     let parent_id = call.session_id.clone();
     let model_id = model.id.clone();
+    let max_depth = call.subagent.max_depth;
     let pending = tokio::task::spawn_blocking(move || {
         store.ensure_current().map_err(|error| error.to_string())?;
         let id = uuid::Uuid::new_v4().to_string();
         store
             .store()
-            .create_child_task(store.account(), &parent_id, &id, &model_id, pi_ai::now_ms())
+            .create_child_task_with_max_depth(
+                store.account(),
+                &parent_id,
+                &id,
+                &model_id,
+                max_depth,
+                pi_ai::now_ms(),
+            )
             .map_err(|error| format!("Failed to create Maple subagent task: {error}"))?;
         Ok::<_, String>(PendingChild {
             store,
@@ -367,6 +429,7 @@ async fn prepare(
             cwd,
             Some((model, level)),
             permissions,
+            child_context,
         )
         .await?;
     Ok((child, pending))
@@ -454,6 +517,14 @@ enum Command {
         turn: Option<u32>,
         reply: oneshot::Sender<ExternalAgentActivity>,
     },
+    /// Deliver a finished nested background subagent's result to this parent
+    /// subagent (queued if mid-turn, or starting a background follow-up turn
+    /// immediately if idle).
+    DeliverBackgroundResult {
+        custom_type: &'static str,
+        text: String,
+        working: Working,
+    },
 }
 
 /// A turn that started: its number, its activity as it started, and for a
@@ -490,7 +561,7 @@ impl NativeAgent {
         let shared = Arc::new(shared);
         // Each child session gets a fresh target, bound only when its owner starts.
         permissions
-            .0
+            .owner
             .set(Arc::downgrade(&shared))
             .expect("a child has one owner");
         let (inbox, commands) = mpsc::unbounded_channel();
@@ -507,6 +578,7 @@ impl NativeAgent {
             inbox: commands,
             pending,
             turn: None,
+            pending_results: VecDeque::new(),
             reports: JoinSet::new(),
         };
         let drained = Arc::new(AtomicBool::new(false));
@@ -527,6 +599,29 @@ impl NativeAgent {
 
     pub(super) fn info(&self) -> &AgentInfo {
         &self.shared.info
+    }
+
+    pub(super) fn child_id(&self) -> &str {
+        &self.shared.child_id
+    }
+
+    pub(super) fn session(&self) -> AgentSession {
+        self.child.clone()
+    }
+
+    pub(super) fn deliver_background_result(
+        &self,
+        custom_type: &'static str,
+        text: String,
+        working: Working,
+    ) -> Result<(), String> {
+        self.inbox
+            .send(Command::DeliverBackgroundResult {
+                custom_type,
+                text,
+                working,
+            })
+            .map_err(|_| SHUT_DOWN.to_string())
     }
 
     /// The tools its session declares now.
@@ -656,88 +751,121 @@ impl NativeAgent {
 }
 
 /// The permission hook is installed before the child has an owner. Once the
-/// owner is attached, the hook reads the current turn's row from it.
+/// owner is attached, the hook reads the current turn's row from it. For
+/// depth >= 2 children, `root_row` points at the depth-1 ancestor so approval
+/// cards still anchor to a visible row in the desktop transcript.
 #[derive(Clone, Default)]
-pub(in crate::agent) struct SubagentApprovalTarget(Arc<OnceLock<Weak<Shared>>>);
+pub(in crate::agent) struct SubagentApprovalTarget {
+    owner: Arc<OnceLock<Weak<Shared>>>,
+    root_row: Option<Arc<OnceLock<Weak<Shared>>>>,
+}
 
-/// Clears a subagent's pending-permission indicator once the approval card is
-/// answered or cancelled.
+/// Clears a subagent's pending-permission indicator (and its visible depth-1
+/// anchor row for depth >= 2) once the approval card is answered or cancelled.
 pub(in crate::agent) struct PendingSubagentApproval {
-    shared: Weak<Shared>,
-    id: u64,
+    entries: Vec<(Weak<Shared>, u64)>,
 }
 
 impl Drop for PendingSubagentApproval {
     fn drop(&mut self) {
-        let Some(shared) = self.shared.upgrade() else {
-            return;
-        };
-        let changed = {
-            let mut view = lock(&shared.view);
-            let before = view.pending_permissions.len();
-            view.pending_permissions.retain(|(id, _)| *id != self.id);
-            if view.pending_permissions.len() == before {
-                false
-            } else {
-                view.activity.pending_permission = view
-                    .pending_permissions
-                    .last()
-                    .map(|(_, label)| label.clone());
-                view.running.is_some()
+        for (weak, entry_id) in &self.entries {
+            let Some(shared) = weak.upgrade() else {
+                continue;
+            };
+            let changed = {
+                let mut view = lock(&shared.view);
+                let before = view.pending_permissions.len();
+                view.pending_permissions.retain(|(id, _)| *id != *entry_id);
+                if view.pending_permissions.len() == before {
+                    false
+                } else {
+                    view.activity.pending_permission = view
+                        .pending_permissions
+                        .last()
+                        .map(|(_, label)| label.clone());
+                    view.running.is_some()
+                }
+            };
+            if changed {
+                shared.publish(None, false);
             }
-        };
-        if changed {
-            shared.publish(None, false);
         }
     }
 }
 
 impl SubagentApprovalTarget {
+    fn for_depth(root_approval: Option<SubagentApprovalTarget>) -> Self {
+        Self {
+            owner: Arc::new(OnceLock::new()),
+            root_row: root_approval.map(|root| root.root_row.unwrap_or(root.owner)),
+        }
+    }
+
     pub(in crate::agent) fn target(&self) -> Option<AgentSubagentPermission> {
-        let shared = self.0.get()?.upgrade()?;
-        let (row, row_id, model) = {
+        let shared = self.owner.get()?.upgrade()?;
+        let model = {
             let view = lock(&shared.view);
             view.running?;
+            view.activity.model.clone()
+        };
+        let anchor = match &self.root_row {
+            Some(root) => root.get()?.upgrade()?,
+            None => Arc::clone(&shared),
+        };
+        let (row, row_id) = {
+            let view = lock(&anchor.view);
+            view.running?;
             (
-                shared.live_identity(view.activity.turns),
+                anchor.live_identity(view.activity.turns),
                 view.row_id.clone(),
-                view.activity.model.clone(),
             )
         };
         let label = model.as_deref().unwrap_or(&shared.info.entry.name);
         Some(AgentSubagentPermission {
             row,
-            persisted: shared.info.persisted_row(&row_id),
-            name: format!("{label} ({})", shared.info.agent_id),
+            persisted: anchor.info.persisted_row(&row_id),
+            name: format!("{label} ({})", shared.info.lineage_path()),
         })
     }
 
-    /// Show on the subagent's live row and composer card that it is waiting
-    /// for the user to approve `action`, until the returned guard drops.
+    /// Show on the subagent's live row and composer card (and the depth-1
+    /// anchor row for depth >= 2) that it is waiting for the user to approve
+    /// `action`, until the returned guard drops.
     pub(in crate::agent) fn wait_for_approval(
         &self,
         action: &str,
     ) -> Option<PendingSubagentApproval> {
-        let shared = self.0.get()?.upgrade()?;
-        let id = {
-            let mut view = lock(&shared.view);
-            view.running?;
-            view.next_permission_id = view.next_permission_id.wrapping_add(1);
-            let id = view.next_permission_id;
-            let label = format!("approve {action}");
-            view.pending_permissions.push((id, label.clone()));
-            view.activity.pending_permission = Some(label);
-            id
+        let shared = self.owner.get()?.upgrade()?;
+        let label = format!("approve {action}");
+        let mut entries = Vec::with_capacity(2);
+        let push_pending = |target: &Arc<Shared>, label: &str| -> Option<(Weak<Shared>, u64)> {
+            let id = {
+                let mut view = lock(&target.view);
+                view.running?;
+                view.next_permission_id = view.next_permission_id.wrapping_add(1);
+                let id = view.next_permission_id;
+                view.pending_permissions.push((id, label.to_string()));
+                view.activity.pending_permission = Some(label.to_string());
+                id
+            };
+            target.publish(None, false);
+            Some((Arc::downgrade(target), id))
         };
-        shared.publish(None, false);
-        Some(PendingSubagentApproval {
-            shared: Arc::downgrade(&shared),
-            id,
-        })
+        entries.push(push_pending(&shared, &label)?);
+        if let Some(root) = self
+            .root_row
+            .as_ref()
+            .and_then(|root| root.get())
+            .and_then(Weak::upgrade)
+            && let Some(entry) = push_pending(&root, &label)
+        {
+            entries.push(entry);
+        }
+        Some(PendingSubagentApproval { entries })
     }
 
     pub(in crate::agent) fn record_refusal(&self, call: &ToolCall, refusal: &Refusal) {
-        let Some(shared) = self.0.get().and_then(Weak::upgrade) else {
+        let Some(shared) = self.owner.get().and_then(Weak::upgrade) else {
             return;
         };
         let action = card_action(&call.tool_name, &call.input);
@@ -1018,6 +1146,10 @@ struct Owner {
     inbox: mpsc::UnboundedReceiver<Command>,
     pending: Option<PendingChild>,
     turn: Option<Turn>,
+    /// Background results from nested children that arrived while this parent
+    /// subagent was mid-turn; drained as a background follow-up turn once the
+    /// active turn finishes.
+    pending_results: VecDeque<(&'static str, String)>,
     /// Reports of turns nobody waited on, on their way to the model. Each
     /// keeps its turn counted as working until it is delivered, and goes
     /// with the subagent.
@@ -1067,6 +1199,7 @@ impl Owner {
             let _ = turn.prompting.as_mut().await;
             self.end_turn(Ended::Stopped).await;
         }
+        self.flush_pending_results_as_hidden();
         while self.reports.join_next().await.is_some() {}
         self.child.unsubscribe(listener);
         self.child.shutdown().await;
@@ -1120,6 +1253,64 @@ impl Owner {
                     let _ = reply.send(self.shared.activity());
                 }
             },
+            Command::DeliverBackgroundResult {
+                custom_type,
+                text,
+                working,
+            } => {
+                if self.turn.is_some() {
+                    self.pending_results.push_back((custom_type, text));
+                } else {
+                    self.start_background_followup(vec![(custom_type, text)], working)
+                        .await;
+                }
+            }
+        }
+    }
+
+    /// Leave any queued nested-child results in this subagent's session without
+    /// waking it (used when stopping or shutting down).
+    fn flush_pending_results_as_hidden(&mut self) {
+        let context = self.child.extension_context();
+        while let Some((custom_type, text)) = self.pending_results.pop_front() {
+            context.send_message(
+                CustomMessageDraft {
+                    custom_type: custom_type.to_string(),
+                    content: vec![Content::text(text)],
+                    display: false,
+                    details: None,
+                },
+                Delivery::Append,
+            );
+        }
+    }
+
+    /// Wake an idle parent subagent in a background turn to process one or more
+    /// completed nested background subagent results.
+    async fn start_background_followup(
+        &mut self,
+        results: Vec<(&'static str, String)>,
+        working: Working,
+    ) {
+        if results.is_empty() || self.shared.info.cancel.is_cancelled() {
+            return;
+        }
+        let combined = results
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let caller = self.shared.info.cancel.child_token();
+        let turn = NativeTurn {
+            prompt: combined,
+            background: true,
+            options: TurnOptions::default(),
+        };
+        if self.begin_turn(turn, None, &caller, working).await.is_err() {
+            for item in results {
+                self.pending_results.push_back(item);
+            }
+            self.flush_pending_results_as_hidden();
         }
     }
 
@@ -1262,15 +1453,26 @@ impl Owner {
             let _ = stop.send(activity.clone());
         }
         let heard = caller.is_some_and(|caller| caller.send(activity.clone()).is_ok());
-        if heard || info.cancel.is_cancelled() {
+        if info.cancel.is_cancelled() {
+            self.flush_pending_results_as_hidden();
+            return;
+        }
+        if outcome == TurnOutcome::Completed && !self.pending_results.is_empty() {
+            let queued = self.pending_results.drain(..).collect::<Vec<_>>();
+            self.start_background_followup(queued, working).await;
+            return;
+        }
+        if outcome != TurnOutcome::Completed {
+            self.flush_pending_results_as_hidden();
+        }
+        if heard {
             return;
         }
         self.reports.spawn(async move {
-            let _working = working;
             tokio::select! {
                 biased;
                 () = info.cancel.cancelled() => {}
-                () = report(&info, activity, row_id, outcome) => {}
+                () = report(&info, activity, row_id, outcome, working) => {}
             }
         });
     }
@@ -1284,14 +1486,14 @@ async fn prompting(turn: &mut Option<Turn>) -> Ended {
     }
 }
 
-/// Write into the subagent's task while the subagent lives and the task is
-/// loaded, under the lock an unload takes to mark the task: a write lands
-/// before the task starts closing or not at all, and a subagent never opens
-/// its task again.
+/// Write into the subagent's parent task (or parent subagent session) while the
+/// subagent lives and the root task is loaded, under the lock an unload takes
+/// to mark the task: a write lands before the task starts closing or not at
+/// all, and a subagent never opens its task again.
 async fn write_parent<T>(info: &AgentInfo, write: impl FnOnce(&AgentSession) -> T) -> Option<T> {
     let runtime = info.host.runtime.upgrade()?;
     runtime
-        .write_loaded_session(&info.session_id, |parent| {
+        .write_subagent_parent(&info.root_task_id, &info.session_id, |parent| {
             (!info.cancel.is_cancelled()).then(|| write(parent))
         })
         .await
@@ -1376,6 +1578,7 @@ pub(super) async fn report(
     activity: ExternalAgentActivity,
     row_id: String,
     outcome: TurnOutcome,
+    working: Working,
 ) {
     let Some(runtime) = info.host.runtime.upgrade() else {
         return;
@@ -1396,6 +1599,36 @@ pub(super) async fn report(
     let Some(for_model) = left else {
         return;
     };
+    if !info.is_top_level_child() {
+        let delivered = match runtime
+            .external_agents
+            .find_native_by_child_id(&info.session_id)
+            .await
+        {
+            Some(parent) => parent.deliver_background_result(
+                BACKGROUND_RESULT_MESSAGE,
+                for_model.clone(),
+                working,
+            ),
+            None => Err("Parent subagent is not open".to_string()),
+        };
+        if let Err(error) = delivered {
+            log::warn!(
+                "Nested Maple subagent {} could not reach its parent subagent: {error}",
+                info.agent_id
+            );
+            write_parent(info, |parent| {
+                info.append_hidden_message(
+                    &parent.extension_context(),
+                    BACKGROUND_RESULT_MESSAGE,
+                    for_model,
+                );
+            })
+            .await;
+        }
+        return;
+    }
+    let _working = working;
     let delivered = runtime
         .deliver_hidden(
             &info.session_id,

@@ -40,6 +40,7 @@ mod session;
 mod space;
 pub mod spill;
 mod tasks;
+pub(crate) use tasks::MAX_SUBAGENT_TREE_DEPTH;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};

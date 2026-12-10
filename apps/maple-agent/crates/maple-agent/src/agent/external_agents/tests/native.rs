@@ -914,6 +914,7 @@ pub(super) async fn direct_call(harness: &Harness, task: &str, row: &str) -> Ext
         login_path: None,
         cancel_token: CancellationToken::new(),
         permissions: runtime.task_gate(task).await.unwrap(),
+        subagent: SubagentContext::root(task, runtime.external_agents.max_subagent_depth()),
     }
 }
 
@@ -1555,6 +1556,8 @@ async fn a_turn_stopped_before_its_prompt_begins_never_starts_it() {
             harness.project.path(),
             Some((model, parent.session.thinking_level())),
             SubagentApprovalTarget::default(),
+            SubagentContext::root(&task, 1)
+                .child("maple-1".into(), SubagentApprovalTarget::default()),
         )
         .await
         .unwrap();
@@ -1580,6 +1583,9 @@ async fn a_finished_turn_never_reopens_a_closed_task_to_report() {
         provider: "maple".into(),
         agent_id: "maple-1".into(),
         session_id: task.clone(),
+        root_task_id: task.clone(),
+        depth: 1,
+        lineage: vec!["maple-1".into()],
         task: "A long job".into(),
         cwd: harness.project.path().to_path_buf(),
         started: Instant::now(),
@@ -1594,7 +1600,15 @@ async fn a_finished_turn_never_reopens_a_closed_task_to_report() {
         ..Default::default()
     };
 
-    report(&info, activity, "row-1".into(), TurnOutcome::Completed).await;
+    let working = runtime.external_agents.admission.enter(&task);
+    report(
+        &info,
+        activity,
+        "row-1".into(),
+        TurnOutcome::Completed,
+        working,
+    )
+    .await;
     assert!(runtime.loaded_session(&task).await.is_none());
     assert!(!runtime.runs.is_running(&task));
     let detail = harness.handle.load_session(task.clone()).await.unwrap();
@@ -1810,6 +1824,9 @@ async fn an_unload_that_starts_during_a_report_takes_nothing_more_from_it() {
         provider: "maple".into(),
         agent_id: "maple-1".into(),
         session_id: task.clone(),
+        root_task_id: task.clone(),
+        depth: 1,
+        lineage: vec!["maple-1".into()],
         task: "A long job".into(),
         cwd: harness.project.path().to_path_buf(),
         started: Instant::now(),
@@ -1826,11 +1843,13 @@ async fn an_unload_that_starts_during_a_report_takes_nothing_more_from_it() {
 
     // The report waits for the task first, and the unload's mark second.
     let held = runtime.hold_loaded_sessions_for_test().await;
+    let working = runtime.external_agents.admission.enter(&task);
     let mut reporting = Box::pin(report(
         &info,
         activity,
         "row-1".into(),
         TurnOutcome::Completed,
+        working,
     ));
     assert!(pending(&mut reporting));
     let mut marking = Box::pin(runtime.mark_unloading(&task));
@@ -2568,4 +2587,305 @@ async fn parallel_starts_keep_call_order_ids_and_carry_catalog_model_labels() {
             .unwrap();
     }
     assert!(harness.handle.session_subagents(&task).await.is_empty());
+}
+
+#[tokio::test]
+async fn default_max_depth_1_keeps_subagents_from_spawning_children() {
+    let harness = Harness::new().await;
+    let task = maple_task(&harness).await;
+    let runtime = harness.runtime().await;
+    assert_eq!(runtime.external_agents.max_subagent_depth(), 1);
+    drop(runtime);
+
+    harness.faux.push_message(vec![start("Inspect at depth 1")]);
+    harness.faux.push_text("Inspected.");
+    harness.faux.push_text("Done.");
+    let mut run = harness.send(&task, "Delegate once").await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+
+    let requests = harness.faux.requests();
+    assert!(
+        offered_tools(&requests[0])
+            .iter()
+            .any(|tool| tool == AGENT_START_TOOL)
+    );
+    assert!(
+        !offered_tools(&requests[1])
+            .iter()
+            .any(|tool| tool == AGENT_START_TOOL),
+        "depth-1 subagent must not be offered agent_start when max_depth == 1"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recursive_subagents_run_foreground_and_background_up_to_max_depth() {
+    let harness = Harness::new().await;
+    let task = maple_task(&harness).await;
+    load(&harness, &task).await;
+    harness
+        .runtime()
+        .await
+        .external_agents
+        .set_max_subagent_depth(3);
+
+    // Foreground chain: depth 0 -> depth 1 (maple-1) -> depth 2 (maple-2) -> depth 3 (maple-3).
+    harness.faux.push_message(vec![start("Coordinate depth 1")]);
+    harness.faux.push_message(vec![start("Coordinate depth 2")]);
+    harness
+        .faux
+        .push_message(vec![start("Leaf work at depth 3")]);
+    harness.faux.push_text("Leaf result from depth 3.");
+    harness.faux.push_text("Depth 2 rolled up depth 3.");
+    harness.faux.push_text("Depth 1 rolled up depth 2.");
+    harness.faux.push_text("Root complete.");
+
+    let start_idx = harness.faux.requests().len();
+    let mut run = harness.send(&task, "Run 3 levels deep").await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+
+    let all_requests = harness.faux.requests();
+    let requests = &all_requests[start_idx..];
+    // Depth 1 (req 1) and depth 2 (req 2) receive agent_start; depth 3 (req 3) is at max_depth=3 so it does not.
+    assert!(
+        offered_tools(&requests[1])
+            .iter()
+            .any(|tool| tool == AGENT_START_TOOL)
+    );
+    assert!(
+        offered_tools(&requests[2])
+            .iter()
+            .any(|tool| tool == AGENT_START_TOOL)
+    );
+    assert!(
+        !offered_tools(&requests[3])
+            .iter()
+            .any(|tool| tool == AGENT_START_TOOL),
+        "depth-3 leaf must not receive agent_start when max_depth == 3"
+    );
+    // Depth 2 saw depth 3's result; depth 1 saw depth 2's; root saw depth 1's.
+    assert!(
+        tool_results(&requests[4])
+            .iter()
+            .any(|text| text.contains("Leaf result from depth 3.")),
+        "{:?}",
+        tool_results(&requests[4])
+    );
+    assert!(
+        tool_results(&requests[5])
+            .iter()
+            .any(|text| text.contains("Depth 2 rolled up depth 3.")),
+        "{:?}",
+        tool_results(&requests[5])
+    );
+    assert!(
+        tool_results(&requests[6])
+            .iter()
+            .any(|text| text.contains("Depth 1 rolled up depth 2.")),
+        "{:?}",
+        tool_results(&requests[6])
+    );
+
+    // Only depth-1 (maple-1) emitted top-level desktop SubagentStarted cards.
+    let started_ids: Vec<String> = harness
+        .recorder
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            AgentServiceEvent::Run {
+                event: AgentRunEvent::SubagentStarted { external, .. },
+                ..
+            } => external.map(|ext| ext.agent_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started_ids, vec!["maple-1"]);
+
+    // Background depth-2 child waking an idle depth-1 parent:
+    // Depth-0 starts depth-1 in background; depth-1 starts depth-2 in background and finishes;
+    // when depth-2 finishes, depth-1 wakes up automatically, synthesizes, and reports up to depth-0.
+    let hold = harness.project.path().join("hold-depth-2");
+    std::fs::write(&hold, b"wait").unwrap();
+    let hold_cmd = format!(
+        "while [ -e '{}' ]; do sleep 0.02; done; echo depth2-unblocked",
+        hold.display()
+    );
+    for _ in 0..9 {
+        let hold_cmd = hold_cmd.clone();
+        harness.faux.push_fn(move |request| {
+            let users = user_texts(request);
+            let results = tool_results(request);
+            if users
+                .iter()
+                .any(|text| text.contains("Depth-1 synthesized background depth-2 finding."))
+            {
+                return faux_message(vec![AssistantContent::text(
+                    "Root received final synthesis.",
+                )]);
+            }
+            if users
+                .iter()
+                .any(|text| text.contains("Background depth-2 finding."))
+            {
+                return faux_message(vec![AssistantContent::text(
+                    "Depth-1 synthesized background depth-2 finding.",
+                )]);
+            }
+            if users
+                .iter()
+                .any(|text| text.contains("Depth-1 waiting for bg depth-2."))
+            {
+                return faux_message(vec![AssistantContent::text(
+                    "Root noted depth-1 initial reply.",
+                )]);
+            }
+            if results.iter().any(|text| text.contains("depth2-unblocked")) {
+                return faux_message(vec![AssistantContent::text("Background depth-2 finding.")]);
+            }
+            if last_user_text(request) == "Bg depth-2 job" {
+                return faux_message(vec![faux_tool_call("bash", json!({"command": hold_cmd}))]);
+            }
+            if last_user_text(request) == "Start bg depth-1" {
+                if results
+                    .iter()
+                    .any(|text| text.starts_with("Status: running"))
+                {
+                    return faux_message(vec![AssistantContent::text(
+                        "Depth-1 waiting for bg depth-2.",
+                    )]);
+                }
+                return faux_message(vec![faux_tool_call(
+                    AGENT_START_TOOL,
+                    json!({"provider": "maple", "prompt": "Bg depth-2 job", "background": true}),
+                )]);
+            }
+            if last_user_text(request) == "Run bg recursive" {
+                if results
+                    .iter()
+                    .any(|text| text.starts_with("Status: running"))
+                {
+                    return faux_message(vec![AssistantContent::text("Root started bg depth-1.")]);
+                }
+                return faux_message(vec![faux_tool_call(
+                    AGENT_START_TOOL,
+                    json!({"provider": "maple", "prompt": "Start bg depth-1", "background": true}),
+                )]);
+            }
+            faux_message(vec![AssistantContent::text("Fallback.")])
+        });
+    }
+
+    let before = harness.faux.requests().len();
+    let mut run = harness.send(&task, "Run bg recursive").await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    // Wait until depth-2 has started its bash command and depth-1 has finished its initial turn.
+    eventually(|| {
+        let requests = harness.faux.requests();
+        requests
+            .iter()
+            .skip(before)
+            .any(|req| last_user_text(req) == "Bg depth-2 job")
+            && requests.iter().skip(before).any(|req| {
+                user_texts(req)
+                    .iter()
+                    .any(|text| text.contains("Depth-1 waiting for bg depth-2."))
+            })
+    })
+    .await;
+    std::fs::remove_file(&hold).unwrap();
+    eventually(|| {
+        harness.faux.requests().iter().skip(before).any(|req| {
+            user_texts(req)
+                .iter()
+                .any(|text| text.contains("Depth-1 synthesized background depth-2 finding."))
+        })
+    })
+    .await;
+    let runtime = harness.runtime().await;
+    eventually(|| {
+        !runtime.runs.is_running(&task)
+            && runtime
+                .external_agents
+                .while_session_idle(&task, || Ok(()))
+                .is_ok()
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn depth_2_approval_card_anchors_to_depth_1_row_with_breadcrumb_and_stop_cascades_bottom_up()
+{
+    let harness = Harness::new().await;
+    let task = maple_task(&harness).await;
+    harness
+        .handle
+        .set_session_permission_mode(AgentSetSessionPermissionModeRequest {
+            session_id: task.clone(),
+            mode: AgentPermissionMode::ReadOnly,
+        })
+        .await
+        .unwrap();
+    load(&harness, &task).await;
+    harness
+        .runtime()
+        .await
+        .external_agents
+        .set_max_subagent_depth(2);
+
+    // Depth-0 starts depth-1, depth-1 starts depth-2, depth-2 runs a command that asks for approval.
+    let classifier = harness.classifier.clone();
+    harness.faux.push_message(vec![start("Depth-1 manager")]);
+    harness.faux.push_message(vec![start("Depth-2 worker")]);
+    harness.faux.push_fn(move |_| {
+        classifier.set_hazard(Some("other_destructive"));
+        faux_message(vec![faux_tool_call(
+            "bash",
+            json!({"command": "touch nested-denied.txt"}),
+        )])
+    });
+    harness.faux.push_text("Should stop before this.");
+
+    let mut run = harness.send(&task, "Run nested approval").await;
+
+    let (request_id, prompt) = permission_card(&harness, &task, 0).await;
+    assert_eq!(prompt.tool, "bash");
+    assert_eq!(prompt.action, "touch nested-denied.txt");
+    let target = prompt
+        .subagent
+        .expect("nested approval must carry subagent target");
+    assert_eq!(target.name, "glm-5-3 (maple-1 › maple-2)");
+
+    // Anchored to the visible depth-1 row, and depth-1's live activity reflects the pending approval.
+    let runtime = harness.runtime().await;
+    let live = runtime.external_agents.live_rows(&task).await;
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].live.as_ref(), Some(&target.row));
+    let snapshot = runtime.external_agents.snapshot(&task).await;
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(
+        snapshot[0].activity.as_deref(),
+        Some("Waiting for you to approve touch nested-denied.txt")
+    );
+
+    // Stopping depth-1 stops depth-2 bottom-up, withdraws the approval card, and frees admission.
+    harness
+        .handle
+        .cancel_external_agent(&task, "maple-1")
+        .await
+        .unwrap();
+    assert!(
+        !harness
+            .service
+            .answer_question(&request_id, DENY.into())
+            .await,
+        "stopping maple-1 must withdraw maple-2's pending approval card"
+    );
+    harness.faux.push_text("Handled stop.");
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    eventually(|| {
+        runtime
+            .external_agents
+            .while_session_idle(&task, || Ok(()))
+            .is_ok()
+    })
+    .await;
 }

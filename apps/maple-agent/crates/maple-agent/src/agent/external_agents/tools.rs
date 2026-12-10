@@ -17,7 +17,7 @@ use super::super::permissions::PermissionGate;
 use super::{
     AGENT_CANCEL_TOOL, AGENT_SEND_TOOL, AGENT_START_TOOL, AGENT_STATUS_TOOL, AgentRefParams,
     AgentSendParams, AgentStartParams, EXTERNAL_AGENT_TOOLS, ExternalAgentCall,
-    ExternalAgentRegistry, LIST_AGENT_PROVIDERS_TOOL,
+    ExternalAgentRegistry, LIST_AGENT_PROVIDERS_TOOL, SubagentContext,
 };
 
 /// The providers a task may use now: switched on in Settings and for the
@@ -51,6 +51,8 @@ pub(crate) struct ExternalAgentToolsFor {
     pub(crate) providers: TaskProviders,
     /// The task's permission gate, which judges what its agents ask to do.
     pub(in crate::agent) permissions: PermissionGate,
+    /// Recursion context (depth 0 for desktop tasks, depth 1+ for nested subagents).
+    pub(crate) subagent: SubagentContext,
 }
 
 #[derive(Clone, Copy)]
@@ -171,6 +173,10 @@ impl ExternalAgentTool {
     }
 
     fn call(&self, invocation: &ToolInvocation, row_id: Option<String>) -> ExternalAgentCall {
+        let mut subagent = self.task.subagent.clone();
+        if subagent.depth == 0 {
+            subagent.max_depth = self.task.registry.max_subagent_depth();
+        }
         ExternalAgentCall {
             session_id: self.task.session_id.clone(),
             working_dir: self.task.working_dir.clone(),
@@ -181,6 +187,7 @@ impl ExternalAgentTool {
                 .search_path(self.task.login_path.as_deref()),
             cancel_token: invocation.cancel.clone(),
             permissions: self.task.permissions.clone(),
+            subagent,
         }
     }
 

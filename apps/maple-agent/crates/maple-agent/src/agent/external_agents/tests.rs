@@ -203,6 +203,7 @@ impl Harness {
             login_path: Some(self.fixtures.search_path()),
             cancel_token: CancellationToken::new(),
             permissions: self.gate.clone(),
+            subagent: SubagentContext::root(session_id, self.registry.max_subagent_depth()),
         }
     }
 

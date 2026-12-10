@@ -392,20 +392,27 @@ fn scan(source: &Connection) -> StoreResult<Scan> {
             Ok(())
         })?;
     }
-    // A subagent's hidden task goes with the task it belongs to. Children
-    // have no children of their own, so one pass finds them all.
-    let mut orphaned_children = Vec::new();
-    walk(source, SalvageTable::Tasks, |row, _| {
-        if row
-            .get::<_, Option<i64>>("parent_task_id")?
-            .is_some_and(|parent| bad_tasks.contains(&parent))
-        {
-            orphaned_children.push(row.get(0)?);
+    // A subagent's hidden task goes with any unreadable ancestor. Repeat until
+    // fixpoint so nested child subtrees drop cleanly with their ancestor.
+    loop {
+        let mut orphaned_children = Vec::new();
+        walk(source, SalvageTable::Tasks, |row, _| {
+            let id: i64 = row.get(0)?;
+            if !bad_tasks.contains(&id)
+                && row
+                    .get::<_, Option<i64>>("parent_task_id")?
+                    .is_some_and(|parent| bad_tasks.contains(&parent))
+            {
+                orphaned_children.push(id);
+            }
+            Ok(())
+        })?;
+        if orphaned_children.is_empty() {
+            break;
         }
-        Ok(())
-    })?;
-    for child in orphaned_children {
-        insert_bad(&mut bad_tasks, child)?;
+        for child in orphaned_children {
+            insert_bad(&mut bad_tasks, child)?;
+        }
     }
     let mut report = SalvageReport {
         source_generation: hex(&generation),
@@ -625,16 +632,31 @@ fn valid_task(source: &Connection, row: &Row<'_>) -> StoreResult<bool> {
     Ok(last == next - 1 && (last == 0 || header.is_some()))
 }
 
-/// A subagent's hidden task belongs to a top-level task of the same account.
+/// A subagent's hidden task belongs to a top-level task of the same account
+/// within `MAX_SUBAGENT_TREE_DEPTH` hops (cycle-safe).
 fn valid_parent(source: &Connection, row: &Row<'_>) -> StoreResult<bool> {
     let Some(parent) = row.get::<_, Option<i64>>("parent_task_id")? else {
         return Ok(true);
     };
+    let id: i64 = row.get(0)?;
     let account: i64 = row.get("account_id")?;
     Ok(source.query_row(
-        "SELECT EXISTS(SELECT 1 FROM tasks NOT INDEXED
-            WHERE id=?1 AND account_id=?2 AND parent_task_id IS NULL)",
-        params![parent, account],
+        "WITH RECURSIVE ancestors(id, parent_task_id, depth) AS (
+            SELECT id, parent_task_id, 1 FROM tasks NOT INDEXED
+            WHERE id=?1 AND account_id=?2 AND id<>?3
+            UNION ALL
+            SELECT t.id, t.parent_task_id, a.depth + 1
+            FROM tasks t NOT INDEXED
+            JOIN ancestors a ON t.id = a.parent_task_id
+            WHERE t.account_id=?2 AND t.id<>?3 AND a.depth < ?4
+         )
+         SELECT EXISTS(SELECT 1 FROM ancestors WHERE parent_task_id IS NULL)",
+        params![
+            parent,
+            account,
+            id,
+            i64::from(crate::store::MAX_SUBAGENT_TREE_DEPTH)
+        ],
         |row| row.get::<_, bool>(0),
     )?)
 }
@@ -751,28 +773,18 @@ fn copy_rows(source: &Connection, destination: &mut Connection, scan: &Scan) -> 
         [schema::NESTED_MAPLE_WORKSPACE_KEY],
     )?;
     for table in order {
+        if table == SalvageTable::Tasks {
+            copy_tasks_topologically(source, &transaction, &scan.bad_tasks)?;
+            continue;
+        }
         let mut insert = None;
         walk(source, table, |row, columns| {
             if drop_reason(table, row, &scan.bad_tasks)?.is_some() {
                 return Ok(());
             }
-            let mut values = (0..columns)
+            let values = (0..columns)
                 .map(|column| row.get::<_, Value>(column))
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            if table == SalvageTable::Tasks && row.get::<_, Option<i64>>("deleted_ms")?.is_none() {
-                // Canonical lazy rebuild resumes from the retained source tree.
-                for name in [
-                    "timeline_format",
-                    "rows_epoch",
-                    "last_row_seq",
-                    "rebuild_item_index",
-                ] {
-                    values[row.as_ref().column_index(name)?] = Value::Integer(0);
-                }
-                for name in ["rebuild_epoch", "rebuild_seq"] {
-                    values[row.as_ref().column_index(name)?] = Value::Null;
-                }
-            }
             let statement = insert.get_or_insert_with(|| {
                 format!(
                     "INSERT INTO {} VALUES ({})",
@@ -798,6 +810,71 @@ fn copy_rows(source: &Connection, destination: &mut Connection, scan: &Scan) -> 
         )?;
     }
     transaction.commit()?;
+    Ok(())
+}
+
+/// Insert retained `tasks` rows in parent-before-child topological order so
+/// foreign keys hold even when a nested child row has a smaller rowid than
+/// its parent.
+fn copy_tasks_topologically(
+    source: &Connection,
+    transaction: &rusqlite::Transaction<'_>,
+    bad_tasks: &BTreeSet<i64>,
+) -> StoreResult<()> {
+    let mut insert = None;
+    let mut pending: Vec<(i64, Option<i64>, Vec<Value>)> = Vec::new();
+    walk(source, SalvageTable::Tasks, |row, columns| {
+        if drop_reason(SalvageTable::Tasks, row, bad_tasks)?.is_some() {
+            return Ok(());
+        }
+        let id: i64 = row.get(0)?;
+        let parent: Option<i64> = row.get("parent_task_id")?;
+        let mut values = (0..columns)
+            .map(|column| row.get::<_, Value>(column))
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if row.get::<_, Option<i64>>("deleted_ms")?.is_none() {
+            // Canonical lazy rebuild resumes from the retained source tree.
+            for name in [
+                "timeline_format",
+                "rows_epoch",
+                "last_row_seq",
+                "rebuild_item_index",
+            ] {
+                values[row.as_ref().column_index(name)?] = Value::Integer(0);
+            }
+            for name in ["rebuild_epoch", "rebuild_seq"] {
+                values[row.as_ref().column_index(name)?] = Value::Null;
+            }
+        }
+        insert.get_or_insert_with(|| {
+            format!(
+                "INSERT INTO tasks VALUES ({})",
+                vec!["?"; columns].join(",")
+            )
+        });
+        pending.push((id, parent, values));
+        Ok(())
+    })?;
+    let Some(statement) = insert else {
+        return Ok(());
+    };
+    let mut inserted = BTreeSet::new();
+    while !pending.is_empty() {
+        let mut remaining = Vec::new();
+        let before = inserted.len();
+        for (id, parent, values) in pending {
+            if parent.is_none_or(|parent_id| inserted.contains(&parent_id)) {
+                transaction.execute(&statement, params_from_iter(values))?;
+                inserted.insert(id);
+            } else {
+                remaining.push((id, parent, values));
+            }
+        }
+        if inserted.len() == before {
+            return Err(StoreError::InvalidData);
+        }
+        pending = remaining;
+    }
     Ok(())
 }
 

@@ -61,7 +61,16 @@ pub(super) struct AgentInfo {
     /// Its provider's id, as tools and results name it.
     pub(super) provider: String,
     pub(super) agent_id: String,
+    /// Immediate parent session UUID (the desktop task for depth 1, or the
+    /// parent subagent's hidden child task UUID for depth 2+).
     pub(super) session_id: String,
+    /// Top-level desktop task UUID that owns this agent's concurrency cap,
+    /// permission gate, MCP servers, and UI.
+    pub(super) root_task_id: String,
+    /// Nesting depth of this agent (1 for direct children of a desktop task).
+    pub(super) depth: u8,
+    /// Agent IDs from depth 1 down to this agent (e.g. `["maple-1", "maple-2"]`).
+    pub(super) lineage: Vec<String>,
     /// The first line of its first prompt.
     pub(super) task: String,
     pub(super) cwd: PathBuf,
@@ -302,8 +311,11 @@ impl ExternalAgent {
         let info = Arc::new(AgentInfo {
             entry,
             provider: entry.id.clone(),
-            agent_id,
-            session_id,
+            agent_id: agent_id.clone(),
+            session_id: session_id.clone(),
+            root_task_id: session_id,
+            depth: 1,
+            lineage: vec![agent_id],
             task,
             cwd,
             started,
@@ -607,7 +619,26 @@ impl ExternalAgent {
 }
 
 impl AgentInfo {
+    /// Whether this agent is a direct child of the user's desktop task (depth 1).
+    /// Deeper nested subagents stay inside their parent subagent's hidden session
+    /// rather than emitting top-level desktop rows or composer cards.
+    pub(super) fn is_top_level_child(&self) -> bool {
+        self.depth <= 1
+    }
+
+    /// Breadcrumb chain of agent IDs for approval cards (e.g. `maple-1 › maple-2`).
+    pub(super) fn lineage_path(&self) -> String {
+        if self.lineage.is_empty() {
+            self.agent_id.clone()
+        } else {
+            self.lineage.join(" › ")
+        }
+    }
+
     pub(super) fn emit_subagent_started(&self, background: bool, model: Option<String>) {
+        if !self.is_top_level_child() {
+            return;
+        }
         self.emit_run_event(AgentRunEvent::SubagentStarted {
             id: subagent_row_id(&self.agent_id),
             task: self.task.clone(),
@@ -621,6 +652,9 @@ impl AgentInfo {
     }
 
     pub(super) fn emit_subagent_activity(&self, tool: String) {
+        if !self.is_top_level_child() {
+            return;
+        }
         self.emit_run_event(AgentRunEvent::SubagentActivity {
             id: subagent_row_id(&self.agent_id),
             tool,
@@ -628,6 +662,9 @@ impl AgentInfo {
     }
 
     pub(super) fn emit_subagent_finished(&self) {
+        if !self.is_top_level_child() {
+            return;
+        }
         self.emit_run_event(AgentRunEvent::SubagentFinished {
             id: subagent_row_id(&self.agent_id),
         });
@@ -645,6 +682,9 @@ impl AgentInfo {
     }
 
     pub(super) fn emit_item(&self, mut item: AgentTimelineItem) {
+        if !self.is_top_level_child() {
+            return;
+        }
         if item.revision == 0 {
             item.revision = super::super::runs::next_timeline_revision();
         }
@@ -696,6 +736,9 @@ impl AgentInfo {
         text: &str,
         label: AgentTimelineLabel,
     ) {
+        if !self.is_top_level_child() {
+            return;
+        }
         let id = format!("external-{}-{kind}-{}", self.agent_id, unix_ms());
         context.append_entry(
             MAPLE_NOTICE_ENTRY,

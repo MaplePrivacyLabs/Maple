@@ -514,3 +514,103 @@ fn hidden_child_tasks_do_not_write_unused_timeline_rows() {
         .unwrap();
     assert_eq!(count, 0);
 }
+
+#[test]
+fn nested_child_tasks_respect_max_depth_and_cascade_archive_restore_delete_and_gc() {
+    const DEPTH_2: &str = "00000000-0000-7000-8000-000000000022";
+    const DEPTH_3: &str = "00000000-0000-7000-8000-000000000033";
+    const DEPTH_4: &str = "00000000-0000-7000-8000-000000000044";
+
+    let f = Fixture::new();
+
+    // Default max_depth = 1 refuses depth-2.
+    assert_eq!(
+        f.store
+            .create_child_task_with_max_depth(f.account, CHILD, DEPTH_2, "model", 1, 10),
+        Err(StoreError::NotFound)
+    );
+    // max_depth = 2 allows depth-2 and refuses depth-3.
+    f.store
+        .create_child_task_with_max_depth(f.account, CHILD, DEPTH_2, "model", 2, 10)
+        .unwrap();
+    assert_eq!(
+        f.store
+            .create_child_task_with_max_depth(f.account, DEPTH_2, DEPTH_3, "model", 2, 11),
+        Err(StoreError::NotFound)
+    );
+    // max_depth = 3 allows depth-3 and refuses depth-4 (store structural cap is 3).
+    f.store
+        .create_child_task_with_max_depth(f.account, DEPTH_2, DEPTH_3, "model", 3, 12)
+        .unwrap();
+    assert_eq!(
+        f.store
+            .create_child_task_with_max_depth(f.account, DEPTH_3, DEPTH_4, "model", 4, 13),
+        Err(StoreError::NotFound)
+    );
+
+    // Depth-2 and depth-3 sessions open, append entries, and stay hidden from task lists.
+    for (parent, child, text) in [
+        (CHILD, DEPTH_2, "Depth 2 history"),
+        (DEPTH_2, DEPTH_3, "Depth 3 history"),
+    ] {
+        assert!(f.store.child_task_exists(f.account, parent, child).unwrap());
+        let mut session = f
+            .store
+            .load_child_session(f.account, parent, child, SessionLoad::Full)
+            .unwrap()
+            .into_manager(&f.root);
+        session.append_message(SessionMessage::Llm(Message::User(UserMessage {
+            content: vec![Content::text(text)],
+            timestamp: 15,
+        })));
+        session.flush().unwrap();
+    }
+    let listed = f.store.all_tasks_page(f.account, None, None, 10).unwrap();
+    assert_eq!(
+        listed
+            .tasks
+            .into_iter()
+            .map(|task| task.uuid)
+            .collect::<Vec<_>>(),
+        [PARENT]
+    );
+
+    // Archive and restore cascade across depth 1, 2, and 3.
+    let states = || -> Vec<String> {
+        f.store
+            .read(|tx| {
+                Ok([CHILD, DEPTH_2, DEPTH_3]
+                    .into_iter()
+                    .map(|uuid| {
+                        tx.query_row("SELECT state FROM tasks WHERE uuid=?1", [uuid], |row| {
+                            row.get(0)
+                        })
+                    })
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap()
+    };
+    f.state(TaskState::Archived);
+    assert_eq!(states(), ["archived", "archived", "archived"]);
+    f.state(TaskState::Active);
+    assert_eq!(states(), ["active", "active", "active"]);
+
+    // Deleting the root tombstones the entire subtree, and bounded GC collects
+    // leaves before parents without wedging.
+    assert!(f.store.mark_task_deleted(f.account, PARENT, 20).unwrap());
+    let deleted = f.store.deleted_tasks(10).unwrap();
+    assert_eq!(deleted.len(), 4);
+    for _ in 0..32 {
+        let batch = f.store.deleted_tasks_for_collection(10).unwrap();
+        if batch.is_empty() {
+            break;
+        }
+        for item in batch {
+            let _ = f.store.collect_task_step(item.account, &item.uuid);
+        }
+    }
+    assert!(
+        f.store.deleted_tasks(10).unwrap().is_empty(),
+        "bounded GC should collect depth 3 -> 2 -> 1 -> 0 without wedging"
+    );
+}

@@ -69,9 +69,11 @@ or `effort` counts as omitted.
 
 The subagent gets project instructions and skills, the enabled core and web
 tools, image reading, `todo_write`, and the tools and instructions of the MCP
-servers enabled for the task. It has no Python, computer use or subagents of
-its own; the `agent_start` description and `list_agent_providers` tell the
-calling model so.
+servers enabled for the task. It has no Python or computer use. By default,
+subagent nesting is capped at depth 1 (`MAPLE_MAX_SUBAGENT_DEPTH`, default `1`,
+structurally supported up to `3`), so a depth-1 subagent gets no delegation
+tools of its own unless higher nesting depth is configured; the `agent_start`
+description and `list_agent_providers` tell the calling model so.
 
 A subagent shares the task's running MCP servers rather than starting its
 own, and a resumed subagent gets them back. A server switched off for the
@@ -87,15 +89,20 @@ with `agent_send`. `answers` does not apply to it.
 
 Under the five tools a Maple subagent works as a CLI agent does: blocking or
 `background: true` turns, the notice and hidden result when a background
-turn ends, `agent_status`, `agent_cancel`, the tool row, the row above the
-composer with Stop, and the cap of four agents per task. `agent_send` starts
+turn ends, `agent_status`, `agent_cancel`, the tool row, the collapsible
+`Subagents` card above the composer with Stop, and the shared active
+concurrency cap (default eight running agents per task). `agent_send` starts
 the next turn in the same session, so the subagent keeps its conversation;
 the call's `model` and `effort` apply from that turn on. A send while a turn
 runs is refused, as for a CLI agent. Stop and `agent_cancel` end the turn,
-withdrawing any approval card it waits on, and keep the session for the next
-send. Stopping the parent run also stops any Maple subagents running for that
-task (including background ones), and stopping a background Maple subagent
-leaves its cancellation for the next prompt instead of waking an idle task.
+withdrawing any approval card it waits on and freeing its active concurrency
+slot, while keeping the session for the next send. Stopping the parent run
+also stops any Maple subagents running for that task (including background
+ones and any nested descendants bottom-up), and stopping a background Maple
+subagent leaves its cancellation for the next prompt instead of waking an idle
+task. Maple's transport applies reactive 429 cooldowns (honoring `Retry-After`
+up to 60 seconds with jitter, scoped per model on `inference_capacity` and per
+account on `rate_limit_exceeded`) rather than proactive client-side semaphores.
 
 The tool row shows text, shell commands, changed files, and todos while the
 subagent works. Unloading the parent or quitting Maple stops the subagent.
@@ -421,9 +428,13 @@ an older reading never replaces a newer change.
 
 ## Limits
 
-- One task keeps at most four agents at a time, Maple subagents included.
-  Agents with saved sessions keep their places across unloads and restarts.
-  A failed start that never got a session frees its place.
+- One task runs at most eight active agent turns at a time by default
+  (`MAPLE_MAX_CONCURRENT_SUBAGENTS`), shared across Maple subagents and
+  external CLI agents. Completed, failed, or cancelled turns immediately free
+  their slots, and there is no lifetime cap on total agents per task.
+- Maple subagent nesting defaults to `max_depth = 1`
+  (`MAPLE_MAX_SUBAGENT_DEPTH`, supported up to `3`), so depth-1 subagents do
+  not spawn further subagents unless explicitly configured.
 - Flatpak builds report CLI agents as unsupported.
 - Codex 0.143 or newer is required.
 - Maple cannot sign Codex in. The Integrations card says when a sign-in is

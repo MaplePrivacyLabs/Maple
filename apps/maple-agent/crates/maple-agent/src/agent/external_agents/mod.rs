@@ -48,7 +48,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -111,6 +111,11 @@ const NOTICE_RESULT_KEY: &str = "resultText";
 /// Maple subagents and external CLI agents.
 const DEFAULT_MAX_CONCURRENT_AGENTS: usize = 8;
 const MAX_CONCURRENT_AGENTS_ENV: &str = "MAPLE_MAX_CONCURRENT_SUBAGENTS";
+/// Default recursion depth cap for Maple subagents (`1` = desktop task can
+/// spawn subagents, but subagents cannot spawn further subagents unless
+/// explicitly configured up to `MAX_SUBAGENT_TREE_DEPTH`).
+pub(super) const DEFAULT_MAX_SUBAGENT_DEPTH: u8 = 1;
+const MAX_SUBAGENT_DEPTH_ENV: &str = "MAPLE_MAX_SUBAGENT_DEPTH";
 /// What the model reads back: the agent's last message, cut like Paseo cuts it.
 const MAX_RESULT_TEXT_CHARS: usize = 4_000;
 /// The part of a background result the model gets.
@@ -290,6 +295,51 @@ pub(crate) struct ExternalAgentHost {
     pub(crate) lifetime: CancellationToken,
 }
 
+/// Recursion lineage carried by a session's delegation tools.
+///
+/// A top-level desktop task runs at `depth == 0` with `root_task_id` equal to
+/// its own task ID, empty `lineage`, and `root_approval == None`. A Maple
+/// subagent at depth `d >= 1` keeps the root task's ID (for `Admission`,
+/// `TaskMcp`, and `PermissionGate`), appends its `agent_id` to `lineage`, and
+/// preserves the depth-1 ancestor's `SubagentApprovalTarget` so deeper approval
+/// cards still anchor to a visible row in the desktop transcript.
+#[derive(Clone)]
+pub(crate) struct SubagentContext {
+    pub(crate) root_task_id: String,
+    pub(crate) depth: u8,
+    pub(crate) max_depth: u8,
+    pub(crate) lineage: Vec<String>,
+    pub(in crate::agent) root_approval: Option<SubagentApprovalTarget>,
+}
+
+impl SubagentContext {
+    pub(crate) fn root(root_task_id: impl Into<String>, max_depth: u8) -> Self {
+        Self {
+            root_task_id: root_task_id.into(),
+            depth: 0,
+            max_depth: clamp_subagent_depth(max_depth),
+            lineage: Vec::new(),
+            root_approval: None,
+        }
+    }
+
+    pub(crate) fn child(
+        &self,
+        agent_id: String,
+        depth_one_approval: SubagentApprovalTarget,
+    ) -> Self {
+        let mut lineage = self.lineage.clone();
+        lineage.push(agent_id);
+        Self {
+            root_task_id: self.root_task_id.clone(),
+            depth: self.depth.saturating_add(1),
+            max_depth: self.max_depth,
+            lineage,
+            root_approval: Some(self.root_approval.clone().unwrap_or(depth_one_approval)),
+        }
+    }
+}
+
 /// One tool call's view of its caller.
 pub(crate) struct ExternalAgentCall {
     pub(crate) session_id: String,
@@ -301,6 +351,14 @@ pub(crate) struct ExternalAgentCall {
     pub(crate) cancel_token: CancellationToken,
     /// The task's permission gate, which judges what the agent asks to do.
     pub(super) permissions: PermissionGate,
+    /// Recursion context for this caller (`depth == 0` for desktop tasks).
+    pub(crate) subagent: SubagentContext,
+}
+
+impl ExternalAgentCall {
+    pub(super) fn root_task_id(&self) -> &str {
+        &self.subagent.root_task_id
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -353,6 +411,18 @@ fn max_concurrent_agents_from_env() -> usize {
         .unwrap_or(DEFAULT_MAX_CONCURRENT_AGENTS)
 }
 
+fn clamp_subagent_depth(depth: u8) -> u8 {
+    depth.clamp(1, crate::store::MAX_SUBAGENT_TREE_DEPTH)
+}
+
+fn max_subagent_depth_from_env() -> u8 {
+    std::env::var(MAX_SUBAGENT_DEPTH_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<u8>().ok())
+        .map(clamp_subagent_depth)
+        .unwrap_or(DEFAULT_MAX_SUBAGENT_DEPTH)
+}
+
 /// The external agents of every task of the running runtime.
 pub(crate) struct ExternalAgentRegistry {
     host: ExternalAgentHost,
@@ -361,6 +431,7 @@ pub(crate) struct ExternalAgentRegistry {
     /// enforcing the per-task active concurrency limit.
     admission: Arc<Admission>,
     max_concurrent_agents: AtomicUsize,
+    max_subagent_depth: AtomicU8,
     next_agent: AtomicU64,
     /// Where a test's fake agents are, in place of the login PATH.
     #[cfg(test)]
@@ -374,6 +445,7 @@ impl ExternalAgentRegistry {
             sessions: Mutex::new(HashMap::new()),
             admission: Arc::default(),
             max_concurrent_agents: AtomicUsize::new(max_concurrent_agents_from_env()),
+            max_subagent_depth: AtomicU8::new(max_subagent_depth_from_env()),
             next_agent: AtomicU64::new(1),
             #[cfg(test)]
             test_search_path: std::sync::Mutex::new(None),
@@ -384,10 +456,40 @@ impl ExternalAgentRegistry {
         self.max_concurrent_agents.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn max_subagent_depth(&self) -> u8 {
+        self.max_subagent_depth.load(Ordering::Relaxed)
+    }
+
     #[cfg(all(test, unix))]
     pub(crate) fn set_max_concurrent_agents(&self, limit: usize) {
         self.max_concurrent_agents
             .store(limit.max(1), Ordering::Relaxed);
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn set_max_subagent_depth(&self, depth: u8) {
+        self.max_subagent_depth
+            .store(clamp_subagent_depth(depth), Ordering::Relaxed);
+    }
+
+    /// Look up an open Maple subagent by its hidden child task UUID.
+    async fn find_native_by_child_id(&self, child_id: &str) -> Option<Arc<native::NativeAgent>> {
+        let sessions = self.sessions.lock().await;
+        sessions
+            .values()
+            .flat_map(|session| session.native.values())
+            .find(|agent| agent.child_id() == child_id)
+            .cloned()
+    }
+
+    /// Look up an open Maple subagent's `AgentSession` by its hidden child task UUID.
+    pub(in crate::agent) async fn native_session(
+        &self,
+        child_id: &str,
+    ) -> Option<pi_coding_agent::AgentSession> {
+        self.find_native_by_child_id(child_id)
+            .await
+            .map(|agent| agent.session())
     }
 
     /// Run a bounded maintenance mutation while no agent of the task is
@@ -486,10 +588,17 @@ impl ExternalAgentRegistry {
         Some(agent)
     }
 
-    /// The latest record of an agent in the task's session.
+    /// The latest record of an agent in the task's (or subagent parent's) session.
     async fn record_of(&self, session_id: &str, agent_id: &str) -> Option<records::AgentRecord> {
-        let runtime = self.host.runtime.upgrade()?;
-        let session = runtime.loaded_session(session_id).await?;
+        let session = if let Some(runtime) = self.host.runtime.upgrade()
+            && let Some(session) = runtime.loaded_session(session_id).await
+        {
+            Some(session)
+        } else {
+            self.find_native_by_child_id(session_id)
+                .await
+                .map(|parent| parent.session())
+        }?;
         session
             .with_session(records::latest)
             .into_iter()
@@ -673,7 +782,13 @@ impl ExternalAgentRegistry {
     /// stores before it runs the call.
     pub(crate) async fn tool_row_id(&self, session_id: &str, call_id: &str) -> String {
         let session = match self.host.runtime.upgrade() {
-            Some(runtime) => runtime.loaded_session(session_id).await,
+            Some(runtime) => match runtime.loaded_session(session_id).await {
+                Some(session) => Some(session),
+                None => self
+                    .find_native_by_child_id(session_id)
+                    .await
+                    .map(|parent| parent.session()),
+            },
             None => None,
         };
         session
@@ -789,13 +904,14 @@ impl ExternalAgentRegistry {
             return Err("prompt must not be empty".to_string());
         }
         let cwd = Self::resolve_cwd(&call, params.cwd.as_deref())?;
-        let recorded = match self.host.runtime.upgrade() {
-            Some(runtime) => runtime
-                .loaded_session(&call.session_id)
-                .await
-                .map(|session| session.with_session(records::latest))
-                .unwrap_or_default(),
-            None => Vec::new(),
+        let recorded = if let Some(runtime) = self.host.runtime.upgrade()
+            && let Some(session) = runtime.loaded_session(&call.session_id).await
+        {
+            session.with_session(records::latest)
+        } else if let Some(parent) = self.find_native_by_child_id(&call.session_id).await {
+            parent.session().with_session(records::latest)
+        } else {
+            Vec::new()
         };
         // Preserve numbering even for records left before a session was confirmed.
         if let Some(highest) = recorded
@@ -812,7 +928,7 @@ impl ExternalAgentRegistry {
         let limit = self.max_concurrent_agents();
         let working = self
             .admission
-            .try_enter(&call.session_id, limit)
+            .try_enter(call.root_task_id(), limit)
             .ok_or_else(|| too_many_agents(limit))?;
         let agent = {
             let mut sessions = self.sessions.lock().await;
@@ -892,7 +1008,7 @@ impl ExternalAgentRegistry {
         let limit = self.max_concurrent_agents();
         let working = self
             .admission
-            .try_enter(&call.session_id, limit)
+            .try_enter(call.root_task_id(), limit)
             .ok_or_else(|| too_many_agents(limit))?;
         agent
             .run_turn(
@@ -950,7 +1066,8 @@ impl ExternalAgentRegistry {
 
     /// Stop the agent's current turn and, for a CLI agent, its process. The
     /// agent stays: a CLI agent's next send starts a fresh process on the
-    /// same thread, and a Maple subagent's continues its session.
+    /// same thread, and a Maple subagent's continues its session. Stopping a
+    /// Maple subagent stops any nested subagents bottom-up first.
     pub(crate) async fn cancel(
         &self,
         session_id: &str,
@@ -964,6 +1081,7 @@ impl ExternalAgentRegistry {
             .and_then(|session| session.native.get(agent_id.trim()))
             .cloned();
         if let Some(native) = native {
+            self.stop_native_turns(native.child_id()).await;
             return Ok(native.stop(None).await);
         }
         let Some(agent) = self.agent(session_id, agent_id).await else {
@@ -973,20 +1091,17 @@ impl ExternalAgentRegistry {
         Ok(agent.activity())
     }
 
-    /// Stop every running Maple subagent turn in `session_id`, keeping their
-    /// sessions open for later follow-ups. CLI external agents are left alone.
+    /// Stop every running Maple subagent turn in `session_id` and its nested
+    /// subtree bottom-up, keeping their sessions open for later follow-ups.
+    /// CLI external agents are left alone.
     pub(crate) async fn stop_native_turns(&self, session_id: &str) {
-        let native: Vec<_> = self
-            .sessions
-            .lock()
-            .await
-            .get(session_id)
-            .map(|session| session.native.values().cloned().collect())
-            .unwrap_or_default();
-        if native.is_empty() {
-            return;
+        let layers = {
+            let sessions = self.sessions.lock().await;
+            collect_native_subtree_layers(&sessions, session_id)
+        };
+        for layer in layers {
+            futures_util::future::join_all(layer.iter().map(|(_, agent)| agent.stop(None))).await;
         }
-        futures_util::future::join_all(native.iter().map(|agent| agent.stop(None))).await;
     }
 
     /// The agents of a task that are still working, for a caller that
@@ -1041,41 +1156,49 @@ impl ExternalAgentRegistry {
             .unwrap_or(0)
     }
 
-    /// End a task's agents, as when the task is deleted.
+    /// End a task's agents (and any nested subagent subtree), as when the task
+    /// is deleted.
     pub(crate) async fn shutdown_session(&self, session_id: &str) {
-        let session = self
-            .sessions
-            .lock()
-            .await
-            .remove(session_id)
-            .unwrap_or_default();
-        end_agents([session], SESSION_SHUTDOWN_TIMEOUT).await;
+        let removed = {
+            let mut sessions = self.sessions.lock().await;
+            let mut ids = vec![session_id.to_owned()];
+            let layers = collect_native_subtree_layers(&sessions, session_id);
+            for layer in layers {
+                for (_, agent) in layer {
+                    ids.push(agent.child_id().to_owned());
+                }
+            }
+            ids.into_iter()
+                .filter_map(|id| sessions.remove(&id))
+                .collect::<Vec<_>>()
+        };
+        end_agents(removed, SESSION_SHUTDOWN_TIMEOUT).await;
     }
 
-    /// Drain a task's Maple subagents on unload. Keep their sessions available
-    /// for a save retry if persistence fails.
+    /// Drain a task's Maple subagents (and any nested descendants) bottom-up on
+    /// unload. Keep their sessions available for a save retry if persistence fails.
     pub(crate) async fn end_subagents(&self, session_id: &str) -> Result<(), String> {
-        let native = self
-            .sessions
-            .lock()
-            .await
-            .get(session_id)
-            .map(|session| session.native.clone())
-            .unwrap_or_default();
-        end_agents(
-            [SessionAgents {
-                agents: HashMap::new(),
-                native: native.clone(),
-            }],
-            SESSION_SHUTDOWN_TIMEOUT,
-        )
-        .await;
-        self.flush_native(
-            native
-                .into_values()
-                .map(|agent| (session_id.to_owned(), agent)),
-        )
-        .await
+        let layers = {
+            let sessions = self.sessions.lock().await;
+            collect_native_subtree_layers(&sessions, session_id)
+        };
+        let mut postorder = Vec::new();
+        for layer in layers {
+            let native_map = layer
+                .iter()
+                .map(|(_, agent)| (agent.info().agent_id.clone(), Arc::clone(agent)))
+                .collect();
+            end_agents(
+                [SessionAgents {
+                    agents: HashMap::new(),
+                    native: native_map,
+                }],
+                SESSION_SHUTDOWN_TIMEOUT,
+            )
+            .await;
+            postorder.extend(layer);
+        }
+        self.flush_native(postorder).await
     }
 
     pub(super) async fn flush_subagents(&self) -> Result<(), String> {
@@ -1188,6 +1311,36 @@ fn too_many_agents(limit: usize) -> String {
     format!(
         "This task already has {limit} agents running (the active concurrency limit). Wait for a running agent to finish, or stop one with {AGENT_CANCEL_TOOL} to free a slot."
     )
+}
+
+fn max_depth_reached(max_depth: u8) -> String {
+    format!(
+        "Maximum Maple subagent nesting depth ({max_depth}) reached. Finish the work directly instead of spawning another subagent."
+    )
+}
+
+/// Collect all open Maple subagents under `root_session_id`, grouped by tree
+/// depth and ordered deepest-first so callers can stop and flush bottom-up.
+fn collect_native_subtree_layers(
+    sessions: &HashMap<String, SessionAgents>,
+    root_session_id: &str,
+) -> Vec<Vec<(String, Arc<native::NativeAgent>)>> {
+    let mut by_depth: BTreeMap<usize, Vec<(String, Arc<native::NativeAgent>)>> = BTreeMap::new();
+    let mut stack = vec![(root_session_id.to_owned(), 0usize)];
+    while let Some((parent_id, depth)) = stack.pop() {
+        let Some(session) = sessions.get(&parent_id) else {
+            continue;
+        };
+        for agent in session.native.values() {
+            let child_id = agent.child_id().to_owned();
+            by_depth
+                .entry(depth)
+                .or_default()
+                .push((parent_id.clone(), Arc::clone(agent)));
+            stack.push((child_id, depth + 1));
+        }
+    }
+    by_depth.into_values().rev().collect()
 }
 
 const OTHER_PROVIDER: &str = "This agent belongs to a different provider.";
