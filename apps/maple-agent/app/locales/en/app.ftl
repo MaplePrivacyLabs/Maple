@@ -1512,6 +1512,8 @@ chat-choose-folder-menu = Use existing folder…
 chat-recent-projects = Recent projects
 chat-scratch-switched-computers = Message not sent: you switched computers. Send again to continue.
 chat-no-integrations = No integrations available for this task.
+chat-integrations-loading = Loading integrations…
+chat-integrations-unavailable = Could not list integrations. Open + to try again.
 chat-setup-integrations = Set up in Settings → Integrations
 chat-manage-integrations = Manage integrations…
 chat-side-thread-hint = Side thread; messages stay here until Esc
@@ -1541,11 +1543,39 @@ chat-model-new-row = { $model }, New
 chat-model-popular = Popular
 # $model is the model's name. The model row's accessible name when it carries the Popular badge.
 chat-model-popular-row = { $model }, Popular
-# $count is the number of integrations.
-chat-integration-count = { $count ->
-    [one] 1 integration
+# $count is the number of integrations turned on for the task. Shown beside a
+# puzzle icon in the composer; as it changes only the number should change.
+chat-integrations-on = { $count ->
+    [0] No integrations
+    [one] { $count } integration
    *[other] { $count } integrations
 }
+# $names is the comma-separated list of integrations turned on for the task.
+chat-integrations-on-tooltip = On for this task: { $names }
+chat-integrations-turn-on = Turn on integrations for this task
+# Heading of the list of integrations a task can switch on.
+chat-integrations-for-task = Integrations for this task
+# Beside "Integrations" in the + menu when none is on.
+chat-integrations-summary-none = None
+# $count is the number of integrations turned on, beside "Integrations" in the + menu.
+chat-integrations-summary-on = { $count } on
+# The + button of a new task: it holds permissions, integrations and attach.
+chat-add = Permissions, integrations and files
+chat-attach-drop-hint = Or drop them anywhere on the box
+# The attach popover's drop zone, titled with chat-attach: its title while files are over it, and the line under it.
+chat-attach-drop = Drop to attach
+chat-attach-or-drop = or drop them here
+# Followed by the paste shortcut, such as ⌘V.
+chat-attach-paste = Paste an image with
+# The send button while a turn runs and a message is drafted: it waits for the next turn.
+chat-queue = Queue
+chat-listening = Listening
+chat-transcribing = Transcribing…
+# $percent is how much of the model's context window the task uses, such as 48%.
+chat-context-used = Context used: { $percent }
+# $percent is how much of the model's context window the task uses, such as 92%.
+chat-context-near-limit = Context { $percent } used, near the limit
+chat-compact = Compact
 # $count is the number of running agents.
 chat-agents-running = { $count } running
 chat-folder-choose = Choose a project folder
@@ -1752,12 +1782,16 @@ chat-send-failed-retained = The failed draft is retained. You can continue; open
 chat-send-unknown = Send outcome is still unknown. Your message and files are retained; Maple will check again after reconnecting.
 # $message is the underlying error, which may be untranslated.
 chat-compaction-failed = Compaction failed: { $message }
+chat-nothing-to-compact = Nothing to compact yet
+chat-already-compacting = This task is already compacting
 # $query is the text the user typed.
 chat-no-model-match = No model matches “{ $query }”
 # $message is the underlying error, which may be untranslated.
 chat-answer-failed = Could not deliver the answer: { $message }
 # $message is the underlying error, which may be untranslated.
 chat-mode-failed = Could not change the mode: { $message }
+# $message is the underlying error, which may be untranslated.
+chat-mode-unconfirmed = Could not confirm the mode change: { $message }
 chat-copy-link = Copy Link
 chat-copy = Copy
 chat-select-all = Select all
@@ -1785,6 +1819,10 @@ chat-host-reload-failed = Could not reload host state: { $error }. Reopen Maple 
 # $error is an untranslated diagnostic.
 chat-thinking-save-failed = Could not save the thinking level: { $error }
 chat-composer-placeholder = Ask Maple to work in this folder…
+# The composer's placeholder in a task between turns.
+chat-composer-placeholder-reply = Reply to Maple…
+# The composer's placeholder while a turn runs: a message sent now waits for the next turn.
+chat-composer-placeholder-queue = Queue a follow-up…
 chat-side-thread-placeholder = Ask a side question (Esc to leave the thread)…
 chat-queue-edit-placeholder = Edit the queued message, then send to keep its place. Escape discards.
 chat-status-failed = failed

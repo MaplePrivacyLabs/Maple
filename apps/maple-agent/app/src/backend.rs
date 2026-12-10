@@ -167,6 +167,30 @@ impl AgentBackend {
         self.call_presented(method, params).await
     }
 
+    /// Make the fixture host answer context-usage reads with `answer`.
+    #[cfg(test)]
+    pub(crate) fn answer_context_usage_for_test(&self, answer: local::ContextUsageAnswer) {
+        if let BackendClient::InProcess(backend) = &self.client {
+            *backend
+                .context_usage_answer
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(answer);
+        }
+    }
+
+    /// The models the fixture host's answered context reads asked about.
+    #[cfg(test)]
+    pub(crate) fn context_usage_asked_for_test(&self) -> Vec<Option<String>> {
+        match &self.client {
+            BackendClient::InProcess(backend) => backend
+                .context_usage_asked
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone(),
+            BackendClient::Host(_) => Vec::new(),
+        }
+    }
+
     pub fn store_state(&self) -> maple_agent::store::StoreState {
         match &self.client {
             BackendClient::Host(client) => client.store_state(),

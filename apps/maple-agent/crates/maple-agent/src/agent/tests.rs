@@ -420,7 +420,7 @@ async fn a_task_runs_saves_and_comes_back_after_a_restart() {
     assert_eq!(listed[0].message_count, 3);
     assert_eq!(listed[0].model.as_deref(), Some("glm-5-3"));
 
-    // The context ring reads Pi's count of the task's context.
+    // The context bar reads Pi's count of the task's context.
     let context = harness
         .handle
         .session_context_tokens(&task)
@@ -3975,6 +3975,38 @@ async fn a_failed_previous_summary_falls_back_to_trimmed_history_on_the_new_mode
     assert!(input.contains("Noted."), "newer messages stay");
     assert_eq!(answer.model.id, "kimi-k3");
     assert!(user_texts(answer).join("\n").contains("Summary by Kimi."));
+}
+
+/// A compaction asked for while another the user asked for still runs on
+/// the task, as from a second window, is refused with its own error, and
+/// the first goes on: running it would abort the first's summary. Once the
+/// first ends, the task compacts again.
+#[tokio::test]
+async fn a_second_compaction_leaves_the_first_running() {
+    let (harness, task) = long_task().await;
+    harness.faux.push_hang();
+    let first = tokio::spawn({
+        let handle = harness.handle.clone();
+        let task = task.clone();
+        async move { handle.compact_session(task).await }
+    });
+    eventually(|| {
+        harness
+            .faux
+            .requests()
+            .iter()
+            .any(|request| summarized(request).is_some())
+    })
+    .await;
+    assert_eq!(
+        harness.handle.compact_session(task.clone()).await,
+        Err(crate::agent::ALREADY_COMPACTING_ERROR.to_string())
+    );
+    assert!(!first.is_finished(), "the first compaction goes on");
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    harness.faux.push_text("Summary.");
+    assert_eq!(harness.handle.compact_session(task).await, Ok(()));
 }
 
 /// A started task previews the model it will switch to with the level the

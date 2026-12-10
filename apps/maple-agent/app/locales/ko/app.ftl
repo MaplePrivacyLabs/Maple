@@ -1459,8 +1459,36 @@ chat-choose-folder-menu = 기존 폴더 사용…
 chat-recent-projects = 최근 프로젝트
 chat-scratch-switched-computers = 메시지를 보내지 못했어요. 컴퓨터가 전환됐어요. 계속하려면 다시 보내 주세요.
 chat-no-integrations = 이 작업에 사용할 수 있는 연동이 없어요.
+chat-integrations-loading = 연동을 불러오는 중…
+chat-integrations-unavailable = 연동 목록을 불러오지 못했어요. +를 열어 다시 시도해 주세요.
 chat-setup-integrations = 설정 → 연동에서 설정
 chat-manage-integrations = 연동 관리…
+# $count is the number of integrations turned on for the task. Shown beside a
+# puzzle icon in the composer; as it changes only the number should change.
+chat-integrations-on = { $count ->
+    [0] 연동 없음
+   *[other] 연동 { $count }개
+}
+# $names is the comma-separated list of integrations turned on for the task.
+chat-integrations-on-tooltip = 이 작업에서 켜짐: { $names }
+chat-integrations-turn-on = 이 작업에 연동 켜기
+chat-integrations-for-task = 이 작업의 연동
+chat-integrations-summary-none = 없음
+# $count is the number of integrations turned on, beside "Integrations" in the + menu.
+chat-integrations-summary-on = { $count }개 켜짐
+chat-add = 권한, 연동, 파일
+chat-attach-drop-hint = 입력창 아무 곳에나 놓아도 돼요
+chat-attach-drop = 놓으면 첨부돼요
+chat-attach-or-drop = 또는 여기에 놓기
+chat-attach-paste = 이미지 붙여넣기
+chat-queue = 대기열
+chat-listening = 듣는 중
+chat-transcribing = 받아쓰는 중…
+# $percent is how much of the model's context window the task uses, such as 48%.
+chat-context-used = 사용한 컨텍스트: { $percent }
+# $percent is how much of the model's context window the task uses, such as 92%.
+chat-context-near-limit = 컨텍스트 { $percent } 사용, 한도에 가까워요
+chat-compact = 압축
 chat-side-thread-hint = 곁가지 스레드예요. Esc를 누를 때까지 메시지가 여기에 머물러요
 chat-thinking = 생각하는 중…
 chat-external-agents = 외부 에이전트
@@ -1488,8 +1516,6 @@ chat-model-new-row = { $model }, 신규
 chat-model-popular = 인기
 # $model is the model's name. The model row's accessible name when it carries the Popular badge.
 chat-model-popular-row = { $model }, 인기
-# $count is the number of integrations.
-chat-integration-count = 연동 { $count }개
 # $count is the number of running agents.
 chat-agents-running = { $count }개 실행 중
 chat-folder-choose = 프로젝트 폴더 선택
@@ -1667,12 +1693,15 @@ chat-send-failed-retained = 실패한 초안은 보존했어요. 계속 진행�
 chat-send-unknown = 전송 결과를 아직 알 수 없어요. 메시지와 파일은 보존했으며, 다시 연결되면 Maple이 다시 확인해요.
 # $message is the underlying error, which may be untranslated.
 chat-compaction-failed = 압축하지 못했어요: { $message }
+chat-nothing-to-compact = 아직 압축할 내용이 없어요
+chat-already-compacting = 이 작업은 이미 압축하는 중이에요
 # $query is the text the user typed.
 chat-no-model-match = “{ $query }”과(와) 일치하는 모델이 없어요
 # $message is the underlying error, which may be untranslated.
 chat-answer-failed = 답변을 전달하지 못했어요: { $message }
 # $message is the underlying error, which may be untranslated.
 chat-mode-failed = 모드를 변경하지 못했어요: { $message }
+chat-mode-unconfirmed = 모드 변경을 확인하지 못했어요: { $message }
 chat-copy-link = 링크 복사
 chat-copy = 복사
 chat-select-all = 모두 선택
@@ -1700,6 +1729,8 @@ chat-host-reload-failed = 호스트 상태를 다시 불러오지 못했어요: 
 # $error is an untranslated diagnostic.
 chat-thinking-save-failed = 사고 수준을 저장하지 못했어요: { $error }
 chat-composer-placeholder = 이 폴더에서 할 작업을 Maple에 요청하세요…
+chat-composer-placeholder-reply = Maple에 답하세요…
+chat-composer-placeholder-queue = 다음 메시지를 대기열에 추가하세요…
 chat-side-thread-placeholder = 곁가지 질문을 입력하세요(Esc로 스레드 나가기)…
 chat-queue-edit-placeholder = 대기 중인 메시지를 편집한 뒤 보내면 순서가 유지돼요. Escape를 누르면 취소돼요.
 chat-status-failed = 실패

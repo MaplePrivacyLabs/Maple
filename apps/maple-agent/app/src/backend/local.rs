@@ -234,6 +234,13 @@ pub struct LocalBackend {
     row_reader: Option<Arc<maple_agent::store::RowReader>>,
     #[cfg(test)]
     pub(super) ui_fixture: bool,
+    /// What a fixture host answers a context-usage read with, in place of
+    /// a loaded task's count.
+    #[cfg(test)]
+    pub(super) context_usage_answer: std::sync::Mutex<Option<ContextUsageAnswer>>,
+    /// The models a fixture host's answered context reads asked about.
+    #[cfg(test)]
+    pub(super) context_usage_asked: std::sync::Mutex<Vec<Option<String>>>,
     pub(crate) account_gate: Arc<tokio::sync::RwLock<()>>,
     restore_lock: tokio::sync::Mutex<()>,
     ui_settings_gate: tokio::sync::Mutex<()>,
@@ -542,6 +549,11 @@ impl LocalBackend {
         maple_agent::maple_api::account_scope(user_id).ok()
     }
 }
+
+/// A context-usage read's answer: (context tokens, context limit), if the
+/// task holds any.
+#[cfg(test)]
+pub(super) type ContextUsageAnswer = Result<Option<(i64, i64)>, String>;
 
 /// Only generated Markdown resources and skills live outside SQL.
 pub fn generated_resource_root() -> PathBuf {
@@ -1319,6 +1331,10 @@ impl LocalBackend {
             row_reader,
             #[cfg(test)]
             ui_fixture: false,
+            #[cfg(test)]
+            context_usage_answer: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            context_usage_asked: std::sync::Mutex::new(Vec::new()),
             restore_lock: tokio::sync::Mutex::new(()),
             ui_settings_gate: tokio::sync::Mutex::new(()),
             account_gate: Arc::new(tokio::sync::RwLock::new(())),
@@ -3460,12 +3476,17 @@ impl LocalBackend {
     }
 
     /// Compact a session's history now; reload the session afterwards.
-    pub async fn compact_session(&self, user_id: &str, session_id: &str) -> Result<(), String> {
+    pub async fn compact_session(
+        &self,
+        user_id: &str,
+        session_id: &str,
+    ) -> Result<(), HostFailure> {
         self.service
             .handle_for_user(user_id)
             .await?
             .compact_session(session_id.to_string())
             .await
+            .map_err(compaction_failure)
     }
 
     /// The subagents still working for a task. A task whose run ended can
@@ -3604,6 +3625,20 @@ impl LocalBackend {
         session_id: &str,
         model: Option<&str>,
     ) -> Result<Option<(i64, i64)>, String> {
+        #[cfg(test)]
+        if self.ui_fixture
+            && let Some(answer) = self
+                .context_usage_answer
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone()
+        {
+            self.context_usage_asked
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(model.map(str::to_owned));
+            return answer;
+        }
         if self.account_scope(user_id).is_none() {
             return Ok(None);
         }
@@ -3917,6 +3952,18 @@ fn credit_amount_failure(error: crate::billing::CreditAmountError) -> HostFailur
     failure
 }
 
+/// A refused compaction, coded so the app can tell a task with nothing old
+/// enough to summarize yet from a compaction that failed.
+fn compaction_failure(error: String) -> HostFailure {
+    if error == maple_agent::agent::NOTHING_TO_COMPACT_ERROR {
+        HostFailure::new("nothing-to-compact", error)
+    } else if error == maple_agent::agent::ALREADY_COMPACTING_ERROR {
+        HostFailure::new("already-compacting", error)
+    } else {
+        HostFailure::from(error)
+    }
+}
+
 #[cfg(test)]
 #[path = "project_names_tests.rs"]
 mod project_names_tests;
@@ -3924,6 +3971,20 @@ mod project_names_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nothing_to_compact_keeps_its_own_code() {
+        let nothing = compaction_failure(maple_agent::agent::NOTHING_TO_COMPACT_ERROR.into());
+        assert_eq!(nothing.code, "nothing-to-compact");
+        assert_eq!(
+            nothing.message,
+            maple_agent::agent::NOTHING_TO_COMPACT_ERROR
+        );
+        let running = compaction_failure(maple_agent::agent::ALREADY_COMPACTING_ERROR.into());
+        assert_eq!(running.code, "already-compacting");
+        let failed = compaction_failure("Compaction failed: the model refused".into());
+        assert_eq!(failed.code, "unknown", "any other refusal stays a failure");
+    }
 
     #[test]
     fn a_start_that_names_no_folder_is_a_gui_start_with_or_without_a_request() {

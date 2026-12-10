@@ -122,6 +122,9 @@ they do not read the GPUI thread's active locale.
   malformed arguments and legacy responses display the original diagnostic.
   A typed producer alone does not translate a caller that still consumes its
   legacy String adapter. Do not infer codes by matching English error text.
+  The one exception is the compaction notice's legacy path: a host from
+  before the `nothing-to-compact` code says `NOTHING_TO_COMPACT_ERROR`'s
+  English alone, and the composer matches that constant.
 - Initial remote-upload admission, persisted send-receipt outcomes and
   string-only error events retain their legacy contracts. Recovery decisions
   must continue to use original diagnostics and receipt authority, never
