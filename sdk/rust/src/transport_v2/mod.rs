@@ -7,6 +7,11 @@ pub(crate) mod client;
 mod crypto;
 pub(crate) mod envelope;
 pub(crate) mod framing;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by /v3/session in a later change")
+)]
+mod key_exchange;
 
 use thiserror::Error;
 
