@@ -387,6 +387,10 @@ impl ChatScreen {
             .retain(|id| self.timeline_index.contains_key(id));
         self.output_summaries
             .retain(|id| self.timeline_index.contains_key(id));
+        self.streaming_thinking_requests
+            .retain(|id| self.timeline_index.contains_key(id));
+        self.provisional_summaries
+            .retain(|id| self.timeline_index.contains_key(id));
         self.pages
             .weights
             .retain(|id| self.timeline_index.contains_key(id));

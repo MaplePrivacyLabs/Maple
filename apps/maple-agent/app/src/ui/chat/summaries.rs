@@ -15,9 +15,10 @@ use crate::backend::{
 };
 use crate::ui::chat::attachments::{PictureShape, image_format_from_bytes, picture_shape};
 
-/// A thinking block shorter than this reads faster than its summary;
-/// skip the model call.
-const THINKING_SUMMARY_MIN_CHARS: usize = 200;
+/// A finished thinking block shorter than this reads faster than its summary.
+const THINKING_SUMMARY_FINAL_MIN_CHARS: usize = 200;
+/// Once this much reasoning is on screen, one early summary can describe it.
+const THINKING_SUMMARY_STREAMING_MIN_CHARS: usize = 300;
 const ATTACHMENT_CHUNK_BYTES: usize = 1024 * 1024;
 // Generated/tool images can be 20 MiB; user image admission remains 10 MiB.
 const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
@@ -37,6 +38,12 @@ fn thinking_text(item: &AgentTimelineItem) -> Option<String> {
     item.text.clone().filter(|text| !text.trim().is_empty())
 }
 
+fn thinking_char_count(item: &AgentTimelineItem) -> usize {
+    item.text
+        .as_deref()
+        .map_or(0, |text| text.trim().chars().count())
+}
+
 /// What one summary request asks the summary model about.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum SummaryAsk {
@@ -46,6 +53,13 @@ pub(super) enum SummaryAsk {
     /// A finished tool call with its output, for a host that does not
     /// summarize from input.
     ToolOutput(String),
+}
+
+/// The exact reasoning snapshot a thinking summary request used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ThinkingSummaryInflight {
+    pub(super) provisional: bool,
+    pub(super) source_text: String,
 }
 
 /// Test seam: summary model requests and stores are recorded instead of
@@ -103,30 +117,40 @@ impl ChatScreen {
         self.request_summary(item_id, cx);
     }
 
-    /// Ask the summary model for a one-line header of the thinking block at
-    /// `index`, once it is final: a later item follows it or its run
-    /// ended. Shares the request slots and store with tool summaries.
+    /// Ask for one early summary of a growing thought, then a final summary
+    /// when a later item or the run's end finalizes it. There are deliberately
+    /// no intermediate refreshes: thinking arrives too quickly for them to be
+    /// useful. Early summaries stay in memory; final summaries share the tool
+    /// summaries' persistence path and request slots.
     pub(super) fn maybe_summarize_thinking(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(item) = self.timeline.get(index) else {
             return;
         };
-        if !matches!(item.item_type.as_str(), "thinking" | "reasoning")
-            || self.tool_summaries.contains_key(&item.id)
-            || self.summary_requests.contains(&item.id)
-            || !self.summaries_enabled
-        {
+        if !matches!(item.item_type.as_str(), "thinking" | "reasoning") || !self.summaries_enabled {
             return;
         }
-        // The newest item of an active run is still streaming; it gets
-        // its summary when the next item or the run's end finalizes it.
-        if index + 1 == self.timeline.len() && self.is_run_active() {
-            return;
+        let streaming = index + 1 == self.timeline.len() && self.is_run_active();
+        if streaming {
+            // These cheap gates avoid counting the whole growing string on
+            // every delta after the one early attempt.
+            if self.streaming_thinking_requests.contains(&item.id)
+                || self.tool_summaries.contains_key(&item.id)
+                || self.summary_requests.contains(&item.id)
+                || thinking_char_count(item) < THINKING_SUMMARY_STREAMING_MIN_CHARS
+            {
+                return;
+            }
+            self.streaming_thinking_requests.insert(item.id.clone());
+        } else {
+            if self.summary_requests.contains(&item.id)
+                || (self.tool_summaries.contains_key(&item.id)
+                    && !self.provisional_summaries.contains(&item.id))
+                || thinking_char_count(item) < THINKING_SUMMARY_FINAL_MIN_CHARS
+            {
+                return;
+            }
         }
-        if thinking_text(item).is_none_or(|text| text.trim().len() < THINKING_SUMMARY_MIN_CHARS) {
-            return;
-        }
-        let item_id = item.id.clone();
-        self.request_summary(item_id, cx);
+        self.request_summary(item.id.clone(), cx);
     }
 
     fn request_summary(&mut self, item_id: String, cx: &mut Context<Self>) {
@@ -158,8 +182,16 @@ impl ChatScreen {
             return;
         };
         let item = &self.timeline[index];
+        let mut thinking_request = None;
         let ask = if matches!(item.item_type.as_str(), "thinking" | "reasoning") {
-            thinking_text(item).map(SummaryAsk::Thinking)
+            thinking_text(item).map(|text| {
+                let provisional = index + 1 == self.timeline.len() && self.is_run_active();
+                thinking_request = Some(ThinkingSummaryInflight {
+                    provisional,
+                    source_text: text.clone(),
+                });
+                SummaryAsk::Thinking(maple_agent::agent::thinking_summary_input(&text))
+            })
         } else if item.input.is_none() {
             None
         } else if !self.output_summaries.contains(&item_id) {
@@ -187,6 +219,9 @@ impl ChatScreen {
         let token = self.next_summary_token;
         self.next_summary_token += 1;
         self.summary_inflight.insert(token, item_id.clone());
+        if let Some(request) = thinking_request {
+            self.thinking_inflight.insert(token, request);
+        }
         #[cfg(test)]
         if let Some(probe) = &mut self.summary_probe {
             probe.requests.push((token, item_id, ask));
@@ -235,21 +270,50 @@ impl ChatScreen {
         let Some(item_id) = self.summary_inflight.remove(&token) else {
             return;
         };
+        let thinking = self.thinking_inflight.remove(&token);
+        let provisional_reply = thinking.as_ref().is_some_and(|request| request.provisional);
+        let index = self.timeline_index.get(&item_id).map(|(index, _)| *index);
         match result {
             Ok(ToolStartSummary::Label(Some(summary))) => {
+                // If no more text arrived while the early request ran and
+                // the thought has since finished, this answer is already the
+                // final one; do not spend another model call on it.
+                let promote = provisional_reply
+                    && thinking.as_ref().is_some_and(|request| {
+                        index.is_some_and(|index| {
+                            !self.thinking_is_streaming(index)
+                                && self.timeline[index].text.as_deref()
+                                    == Some(request.source_text.as_str())
+                        })
+                    });
+                let provisional = provisional_reply && !promote;
                 self.tool_summaries
                     .insert(item_id.clone(), SharedString::from(summary));
-                if let Some(&(index, _)) = self.timeline_index.get(&item_id) {
+                if provisional {
+                    self.provisional_summaries.insert(item_id.clone());
+                    // A final request for this same row must not inherit the
+                    // generic request-once gate.
+                    self.summary_requests.remove(&item_id);
+                } else {
+                    self.provisional_summaries.remove(&item_id);
+                }
+                if let Some(index) = index {
                     self.remeasure_item(index);
-                    // A call summarized as it starts may not have a
-                    // durable row yet; it is stored once it does.
-                    self.unsaved_summaries.insert(item_id);
-                    self.save_summary(index, cx);
+                    if !provisional {
+                        // Provisional summaries are never persisted. A call
+                        // summarized as it starts, or a final thinking answer,
+                        // is stored once its row gains a durable identity.
+                        self.unsaved_summaries.insert(item_id.clone());
+                        self.save_summary(index, cx);
+                    }
                 }
                 cx.notify();
             }
             Ok(ToolStartSummary::Label(None)) => {
                 log::debug!("Tool summary for {item_id} came back empty");
+                if provisional_reply {
+                    self.summary_requests.remove(&item_id);
+                }
             }
             Ok(ToolStartSummary::NeedsOutput) => {
                 log::debug!("Summary for {item_id} waits for its output");
@@ -271,7 +335,21 @@ impl ChatScreen {
                 self.summary_requests.remove(&item_id);
             }
         }
+        // The thought may have finished and grown while its one early query
+        // was in flight. Its response has now released the request-once gate;
+        // ask for the final version (unless it was promoted above).
+        if provisional_reply
+            && let Some(index) = index
+            && !self.thinking_is_streaming(index)
+        {
+            self.maybe_summarize_thinking(index, cx);
+        }
         self.drain_summary_queue(cx);
+    }
+
+    /// Whether this thinking row is still the active run's growing tail.
+    fn thinking_is_streaming(&self, index: usize) -> bool {
+        index + 1 == self.timeline.len() && self.is_run_active()
     }
 
     /// A row's key changed from `old` to `new` (its live row became
@@ -286,6 +364,8 @@ impl ChatScreen {
             &mut self.summary_requests,
             &mut self.unsaved_summaries,
             &mut self.output_summaries,
+            &mut self.streaming_thinking_requests,
+            &mut self.provisional_summaries,
         ] {
             if keys.remove(old) {
                 keys.insert(new.to_string());

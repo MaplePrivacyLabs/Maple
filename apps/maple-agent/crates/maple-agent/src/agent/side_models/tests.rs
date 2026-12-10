@@ -31,6 +31,16 @@ fn summaries_are_one_short_line() {
 }
 
 #[test]
+fn thinking_input_is_bounded_in_unicode_characters() {
+    assert_eq!(thinking_summary_input("short thought"), "short thought");
+
+    let input = "思考".repeat(THINKING_SUMMARY_MAX_INPUT_CHARS + 50);
+    let bounded = thinking_summary_input(&input);
+    assert_eq!(bounded.chars().count(), THINKING_SUMMARY_MAX_INPUT_CHARS);
+    assert_eq!(bounded, "思考".repeat(THINKING_SUMMARY_MAX_INPUT_CHARS / 2));
+}
+
+#[test]
 fn side_questions_keep_the_tools_but_cannot_call_them() {
     assert_eq!(
         without_tool_calls(json!({"model": "m", "tools": []}))["tool_choice"],
