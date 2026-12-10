@@ -46,9 +46,6 @@ pub(super) const CLASSIFIER_MODEL: &str = "decision-small";
 /// The classifier that answers when [`CLASSIFIER_MODEL`] fails.
 pub(super) const FALLBACK_CLASSIFIER_MODEL: &str = SYSTEM_ONE_MODEL_ID;
 const CLASSIFIER_TIMEOUT_MS: u64 = 4_000;
-/// Timeout for a rate-limited retry of [`CLASSIFIER_MODEL`], leaving room for
-/// the shared transport cooldown to elapse before the retry sends.
-const CLASSIFIER_RATE_LIMIT_TIMEOUT_MS: u64 = 15_000;
 const CLASSIFIER_RATE_LIMIT_RETRIES: usize = 2;
 const FALLBACK_CLASSIFIER_TIMEOUT_MS: u64 = 10_000;
 /// How long the classifier has to name the reason for a card Maple shows
@@ -452,18 +449,30 @@ pub(super) async fn classify(
         };
         let mut rate_limit_retries = 0;
         loop {
-            let attempt_timeout = if rate_limit_retries > 0 {
-                CLASSIFIER_RATE_LIMIT_TIMEOUT_MS
-            } else {
-                timeout_ms
-            };
+            let attempt_cancel = cancel.child_token();
             let options = ClassifierOptions {
-                timeout_ms: Some(attempt_timeout),
+                timeout_ms: Some(timeout_ms),
                 max_retries: Some(0),
-                cancel: cancel.clone(),
+                cancel: attempt_cancel.clone(),
                 ..ClassifierOptions::default()
             };
-            let result = models.classify(&model, context.clone(), options).await;
+            let result = if reason_only {
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(timeout_ms),
+                    models.classify(&model, context.clone(), options),
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => {
+                        attempt_cancel.cancel();
+                        log::warn!("Permission classifier {id} timed out while naming a reason");
+                        return None;
+                    }
+                }
+            } else {
+                models.classify(&model, context.clone(), options).await
+            };
             match result.stop_reason {
                 ClassifierStopReason::Aborted if cancel.is_cancelled() => return None,
                 ClassifierStopReason::Stop => {
