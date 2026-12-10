@@ -89,11 +89,7 @@ export function GuestPaymentWarningDialog({ open, onOpenChange }: GuestPaymentWa
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent
-        className="max-w-[calc(100vw-2rem)] sm:max-w-[425px] [&>button]:hidden"
-        onInteractOutside={(e) => e.preventDefault()}
-        onEscapeKeyDown={(e) => e.preventDefault()}
-      >
+      <DialogContent className="max-w-[calc(100vw-2rem)] sm:max-w-[425px]">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-maple-warning">
             <AlertTriangle className="w-5 h-5" />
@@ -107,7 +103,8 @@ export function GuestPaymentWarningDialog({ open, onOpenChange }: GuestPaymentWa
         <div className="space-y-4 py-4">
           <div className="space-y-3 rounded-lg border border-maple-warning/40 bg-maple-warning/10 p-4">
             <p className="text-sm font-medium">
-              Your anonymous account is not activated yet and cannot use the chat feature.
+              Anonymous accounts need a paid plan to chat. You can still close this to read your
+              saved chats and open Settings.
             </p>
             <p className="text-sm text-muted-foreground">
               {isAndroid()
