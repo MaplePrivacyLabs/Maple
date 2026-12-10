@@ -1747,6 +1747,69 @@ mod state_tests {
         });
     }
 
+    #[gpui::test]
+    fn parent_finish_keeps_background_subagent_approval_cards(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        use maple_agent::agent::{
+            AgentLiveRowIdentity, AgentPermissionPrompt, AgentPermissionReason, AgentQuestion,
+            AgentRunEvent, AgentRunTerminal, AgentSubagentPermission,
+        };
+
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            this.active_runs.insert("s1".into(), "r1".into());
+            this.pending_questions
+                .push(crate::backend::PendingQuestion {
+                    session_id: "s1".into(),
+                    request_id: "q-parent".into(),
+                    questions: vec![AgentQuestion {
+                        id: "q".into(),
+                        header: "Question".into(),
+                        question: "Which file?".into(),
+                        options: Vec::new(),
+                        multi_select: false,
+                        permission: None,
+                    }],
+                });
+            this.pending_questions
+                .push(crate::backend::PendingQuestion {
+                    session_id: "s1".into(),
+                    request_id: "q-subagent".into(),
+                    questions: vec![AgentQuestion {
+                        id: "permission".into(),
+                        header: "Allow this action?".into(),
+                        question: "Allow?".into(),
+                        options: Vec::new(),
+                        multi_select: false,
+                        permission: Some(AgentPermissionPrompt {
+                            reason: AgentPermissionReason::Uncertain,
+                            tool: "bash".into(),
+                            action: "touch file".into(),
+                            call_id: None,
+                            subagent: Some(AgentSubagentPermission {
+                                row: AgentLiveRowIdentity {
+                                    run_id: "external-maple-1".into(),
+                                    occurrence: 1,
+                                },
+                                persisted: None,
+                                name: "Ergo (maple-1)".into(),
+                            }),
+                        }),
+                    }],
+                });
+
+            this.handle_run_event(
+                "s1",
+                "r1",
+                AgentRunEvent::Finished(AgentRunTerminal::Completed),
+                cx,
+            );
+
+            assert_eq!(this.pending_questions.len(), 1);
+            assert_eq!(this.pending_questions[0].request_id, "q-subagent");
+        });
+    }
+
     /// A snapshot describes the moment it was asked for. A row that an
     /// event added while the snapshot was in flight must survive it;
     /// nothing re-creates a wiped row until the task is reopened.

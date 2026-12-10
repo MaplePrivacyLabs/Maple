@@ -651,7 +651,8 @@ impl SqliteSessionStore {
         if last != self.state.last_seq {
             return Err(StoreError::Conflict);
         }
-        append_tx(tx, self.task, last + 1, input).map(|change| (last + 1, change))
+        append_tx(tx, self.task, last + 1, self.parent.is_none(), input)
+            .map(|change| (last + 1, change))
     }
 
     fn append_one(&mut self, entry: &SessionEntry, base: Option<&SessionBase>) -> StoreResult<()> {
@@ -981,6 +982,7 @@ impl SqliteSessionStore {
                     tx,
                     self.task,
                     start + index as i64,
+                    self.parent.is_none(),
                     AppendInput {
                         entry: &entries[index],
                         images: &images.entries[index],
@@ -1014,6 +1016,7 @@ fn append_tx(
     tx: &Transaction<'_>,
     task: TaskKey,
     seq: i64,
+    project_timeline: bool,
     input: AppendInput<'_>,
 ) -> StoreResult<StoreChange> {
     let AppendInput {
@@ -1026,7 +1029,17 @@ fn append_tx(
     } = input;
     tx.execute("INSERT INTO entries(task_id,seq,entry_id,kind,created_ms,flags,codec,bytes,payload) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)", params![task.0,seq,entry.id,entry_kind(entry),entry.timestamp,i64::from(images.has_images()),prepared.codec,prepared.payload.len() as i64,prepared.payload])?;
     images.link(tx, task.0)?;
-    let projection = super::projector::append_prepared(tx, task, seq, entry, &prepared.projection)?;
+    let projection = if project_timeline {
+        Some(super::projector::append_prepared(
+            tx,
+            task,
+            seq,
+            entry,
+            &prepared.projection,
+        )?)
+    } else {
+        None
+    };
     let boundary = if let EntryKind::Compaction {
         first_kept_entry_id,
         ..
@@ -1046,6 +1059,9 @@ fn append_tx(
     };
     let base_json = base;
     tx.execute("UPDATE tasks SET last_seq=?2,message_count=?3,model=?4,thinking_level=?5,context_usage=?6,context_estimate=?7,context_start_seq=coalesce(?8,context_start_seq),context_base=coalesce(?9,context_base),updated_ms=max(updated_ms,?10) WHERE id=?1", params![task.0,seq,to_i64(count)?,cache.model,cache.thinking,cache.usage.map(to_i64).transpose()?,to_i64(cache.estimate)?,boundary,base_json,entry.timestamp])?;
+    let Some(projection) = projection else {
+        return Ok(StoreChange::default());
+    };
     Ok(StoreChange {
         rows: projection
             .rows

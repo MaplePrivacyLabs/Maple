@@ -703,9 +703,9 @@ impl AgentInfo {
         self.leave_for_next_prompt(context, custom_type, for_model);
     }
 
-    /// Leave a message the task could not take now for its next prompt, and
-    /// tell the user to send one.
-    pub(super) fn leave_for_next_prompt(
+    /// Append a hidden message to the task's session for the model to read
+    /// with the next prompt, without emitting an undelivered-result notice.
+    pub(super) fn append_hidden_message(
         &self,
         context: &ExtensionContext,
         custom_type: &'static str,
@@ -720,6 +720,17 @@ impl AgentInfo {
             },
             Delivery::Append,
         );
+    }
+
+    /// Leave a message the task could not take now for its next prompt, and
+    /// tell the user to send one.
+    pub(super) fn leave_for_next_prompt(
+        &self,
+        context: &ExtensionContext,
+        custom_type: &'static str,
+        for_model: String,
+    ) {
+        self.append_hidden_message(context, custom_type, for_model);
         self.notice(
             context,
             "undelivered",

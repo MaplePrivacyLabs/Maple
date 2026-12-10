@@ -871,3 +871,39 @@ async fn a_subagents_mcp_call_marks_its_tasks_servers_used() {
     send_to_subagent(&harness, &task, "Echo", "row-3").await;
     assert!(mcp.last_used().unwrap() > before);
 }
+
+#[tokio::test]
+async fn mcp_server_cannot_be_toggled_while_a_background_subagent_works() {
+    let harness = Harness::new().await;
+    let _fake = save_fake_server(&harness).await;
+    let task = maple_task(&harness).await;
+    harness.faux.push_message(vec![faux_tool_call(
+        AGENT_START_TOOL,
+        json!({"provider": "maple", "prompt": "Work in background", "background": true}),
+    )]);
+    harness.faux.push_hang();
+    harness.faux.push_text("Started in background.");
+    let mut run = harness.send(&task, "Delegate").await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    eventually(|| harness.faux.requests().len() == 3).await;
+
+    let error = harness
+        .handle
+        .set_session_mcp_server_enabled(AgentSetSessionMcpServerRequest {
+            session_id: task.clone(),
+            kind: AgentSessionIntegrationKind::Mcp,
+            name: "fake".into(),
+            enabled: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("Stop the running agent"),
+        "expected active subagent to block MCP toggle, got: {error}"
+    );
+    harness
+        .handle
+        .cancel_external_agent(&task, "maple-1")
+        .await
+        .unwrap();
+}

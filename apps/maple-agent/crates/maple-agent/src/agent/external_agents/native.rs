@@ -671,6 +671,38 @@ impl NativeAgent {
 #[derive(Clone, Default)]
 pub(in crate::agent) struct SubagentApprovalTarget(Arc<OnceLock<Weak<Shared>>>);
 
+/// Clears a subagent's pending-permission indicator once the approval card is
+/// answered or cancelled.
+pub(in crate::agent) struct PendingSubagentApproval {
+    shared: Weak<Shared>,
+    id: u64,
+}
+
+impl Drop for PendingSubagentApproval {
+    fn drop(&mut self) {
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        let changed = {
+            let mut view = lock(&shared.view);
+            let before = view.pending_permissions.len();
+            view.pending_permissions.retain(|(id, _)| *id != self.id);
+            if view.pending_permissions.len() == before {
+                false
+            } else {
+                view.activity.pending_permission = view
+                    .pending_permissions
+                    .last()
+                    .map(|(_, label)| label.clone());
+                view.running.is_some()
+            }
+        };
+        if changed {
+            shared.publish(None, false);
+        }
+    }
+}
+
 impl SubagentApprovalTarget {
     pub(in crate::agent) fn target(&self) -> Option<AgentSubagentPermission> {
         let shared = self.0.get()?.upgrade()?;
@@ -688,6 +720,30 @@ impl SubagentApprovalTarget {
             row,
             persisted: shared.info.persisted_row(&row_id),
             name: format!("{label} ({})", shared.info.agent_id),
+        })
+    }
+
+    /// Show on the subagent's live row and composer card that it is waiting
+    /// for the user to approve `action`, until the returned guard drops.
+    pub(in crate::agent) fn wait_for_approval(
+        &self,
+        action: &str,
+    ) -> Option<PendingSubagentApproval> {
+        let shared = self.0.get()?.upgrade()?;
+        let id = {
+            let mut view = lock(&shared.view);
+            view.running?;
+            view.next_permission_id = view.next_permission_id.wrapping_add(1);
+            let id = view.next_permission_id;
+            let label = format!("approve {action}");
+            view.pending_permissions.push((id, label.clone()));
+            view.activity.pending_permission = Some(label);
+            id
+        };
+        shared.publish(None, false);
+        Some(PendingSubagentApproval {
+            shared: Arc::downgrade(&shared),
+            id,
         })
     }
 
@@ -731,6 +787,8 @@ struct NativeView {
     streaming_text: bool,
     reply_error: Option<String>,
     tool_args: HashMap<String, Value>,
+    pending_permissions: Vec<(u64, String)>,
+    next_permission_id: u64,
 }
 
 impl Shared {
@@ -747,6 +805,8 @@ impl Shared {
                 streaming_text: false,
                 reply_error: None,
                 tool_args: HashMap::new(),
+                pending_permissions: Vec::new(),
+                next_permission_id: 0,
             }),
         }
     }
@@ -789,6 +849,8 @@ impl Shared {
         view.streaming_text = false;
         view.reply_error = None;
         view.tool_args.clear();
+        view.pending_permissions.clear();
+        view.activity.pending_permission = None;
         number
     }
 
@@ -797,6 +859,8 @@ impl Shared {
     fn finish(&self, ended: Ended) -> (TurnOutcome, ExternalAgentActivity, String) {
         let mut view = lock(&self.view);
         view.running = None;
+        view.pending_permissions.clear();
+        view.activity.pending_permission = None;
         let reply_error = view.reply_error.take();
         let (outcome, error) = match ended {
             Ended::Stopped => (TurnOutcome::Cancelled, None),
@@ -1332,7 +1396,7 @@ pub(super) async fn report(
         let context = parent.extension_context();
         let for_model = leave_turn_end(info, &context, activity, row_id, outcome);
         if cancelled {
-            info.leave_for_next_prompt(&context, BACKGROUND_RESULT_MESSAGE, for_model);
+            info.append_hidden_message(&context, BACKGROUND_RESULT_MESSAGE, for_model);
             None
         } else {
             Some(for_model)

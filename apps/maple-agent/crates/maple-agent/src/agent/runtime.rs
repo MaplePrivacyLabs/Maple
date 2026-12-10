@@ -289,6 +289,10 @@ impl AgentRuntime {
             .iter()
             .filter(|(id, task)| {
                 !running.contains(*id)
+                    && self
+                        .external_agents
+                        .while_session_idle(id, || Ok(()))
+                        .is_ok()
                     && task
                         .session
                         .with_session(|manager| manager.cwd() == project_root)
