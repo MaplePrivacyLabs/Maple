@@ -15,9 +15,8 @@ async fn server_with_responses(responses: Vec<Value>) -> (MockServer, TestV2Serv
         state.queue_json_response(200, response);
     }
     Mock::given(method("POST"))
-        .and(path("/v2/session"))
+        .and(path("/v3/session"))
         .respond_with(SessionResponder {
-            server_secret: [0x94; 32],
             state: Some(state.clone()),
             delay: None,
         })

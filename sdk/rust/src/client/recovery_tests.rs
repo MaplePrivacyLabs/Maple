@@ -22,13 +22,12 @@ async fn mount_sessions(
     delay_replacement: bool,
 ) {
     let responder = SessionResponder {
-        server_secret: [0x91; 32],
         state: Some(state.clone()),
         delay: None,
     };
     let calls = AtomicUsize::new(0);
     Mock::given(method("POST"))
-        .and(path("/v2/session"))
+        .and(path("/v3/session"))
         .respond_with(move |request: &Request| {
             let response = responder.respond(request);
             if calls.fetch_add(1, Ordering::SeqCst) > 0 && delay_replacement {
@@ -264,13 +263,12 @@ async fn failed_recovery_handshake_does_not_consume_an_inference_send() {
     let server = MockServer::start().await;
     let state = TestV2ServerState::new();
     let responder = SessionResponder {
-        server_secret: [0x94; 32],
         state: Some(state),
         delay: None,
     };
     let calls = AtomicUsize::new(0);
     Mock::given(method("POST"))
-        .and(path("/v2/session"))
+        .and(path("/v3/session"))
         .respond_with(move |request: &Request| {
             if calls.fetch_add(1, Ordering::SeqCst) == 0 {
                 responder.respond(request)
@@ -373,7 +371,7 @@ async fn recovery_ignores_unmarked_wrong_status_and_duplicate_outer_hints() {
 async fn recovery_never_classifies_handshake_errors() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .and(path("/v2/session"))
+        .and(path("/v3/session"))
         .respond_with(recovery_response("session_not_found"))
         .expect(1)
         .mount(&server)
@@ -443,7 +441,7 @@ async fn recovery_fences_credentials_changed_during_replacement_handshake() {
                     .await
             })
         };
-        wait_for_requests(&server, "/v2/session", 2).await;
+        wait_for_requests(&server, "/v3/session", 2).await;
         match authority {
             "api_key" => client.set_api_key("new-fixture-key".to_string()).unwrap(),
             "resumption" => client.session_manager.clear_tokens().unwrap(),
@@ -481,7 +479,7 @@ async fn recovery_keeps_explicit_key_when_managed_default_changes() {
                 .await
         })
     };
-    wait_for_requests(&server, "/v2/session", 2).await;
+    wait_for_requests(&server, "/v3/session", 2).await;
     client.set_api_key("new-default".to_string()).unwrap();
     collect_response_body(pending.await.unwrap().unwrap().into_body())
         .await
@@ -652,13 +650,12 @@ async fn recovery_stops_when_replacement_handshake_fails() {
     let server = MockServer::start().await;
     let state = TestV2ServerState::new();
     let responder = SessionResponder {
-        server_secret: [0x92; 32],
         state: Some(state.clone()),
         delay: None,
     };
     let calls = AtomicUsize::new(0);
     Mock::given(method("POST"))
-        .and(path("/v2/session"))
+        .and(path("/v3/session"))
         .respond_with(move |request: &Request| {
             if calls.fetch_add(1, Ordering::SeqCst) == 0 {
                 responder.respond(request)
