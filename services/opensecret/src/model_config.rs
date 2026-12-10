@@ -1583,6 +1583,15 @@ pub fn openai_models_response() -> Value {
             "short_name": "Voxtral Small",
         }),
         json!({
+            "id": "qwen-embed-text",
+            "object": "model",
+            "created": 0,
+            "owned_by": "opensecret",
+            "tasks": ["embed"],
+            "display_name": "Qwen3 Embedding 0.6B",
+            "short_name": "Qwen3 Embed",
+        }),
+        json!({
             "id": "nomic-embed-text",
             "object": "model",
             "created": 0,
@@ -2249,6 +2258,8 @@ mod tests {
         assert!(data.iter().any(|model| model["id"] == "voxtral-small-24b"));
         assert!(!data.iter().any(|model| model["id"] == "qwen3-tts"));
         assert!(data.iter().any(|model| model["id"] == "voxtral-tts"));
+        assert!(data.iter().any(|model| model["id"] == "qwen-embed-text"));
+        assert!(data.iter().any(|model| model["id"] == "nomic-embed-text"));
     }
 
     #[test]

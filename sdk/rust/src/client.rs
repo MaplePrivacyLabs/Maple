@@ -2625,7 +2625,7 @@ impl OpenSecretClient {
     /// ```ignore
     /// let request = EmbeddingRequest {
     ///     input: "Hello, world!".into(),
-    ///     model: "nomic-embed-text".to_string(),
+    ///     model: "qwen-embed-text".to_string(),
     ///     encoding_format: None,
     ///     dimensions: None,
     ///     user: None,

@@ -609,17 +609,23 @@ struct EmbeddingRequest {
     user: Option<String>,
 }
 
-/// The only embedding model this endpoint forwards to the provider.
-const EMBEDDING_MODEL: &str = "nomic-embed-text";
+/// Embedding models this endpoint forwards to the provider. Tinfoil retires
+/// Nomic on 2026-12-15; both are served until then so callers can re-embed.
+const EMBEDDING_MODELS: [&str; 2] = ["qwen-embed-text", "nomic-embed-text"];
+
+/// A request without a model keeps getting Nomic while it is served: vectors
+/// from different models cannot be compared, so the default must not change
+/// under a caller's stored index.
+const DEFAULT_EMBEDDING_MODEL: &str = "nomic-embed-text";
 
 fn default_embedding_model() -> String {
-    EMBEDDING_MODEL.to_string()
+    DEFAULT_EMBEDDING_MODEL.to_string()
 }
 
 /// Rejects anything the endpoint does not serve before billing or the provider is
 /// contacted. The request model is otherwise forwarded verbatim.
 fn validate_embedding_request(request: &EmbeddingRequest) -> Result<(), ApiError> {
-    if request.model != EMBEDDING_MODEL {
+    if !EMBEDDING_MODELS.contains(&request.model.as_str()) {
         error!("Unsupported embeddings model requested");
         return Err(ApiError::BadRequest);
     }
@@ -7278,13 +7284,16 @@ mod tests {
     }
 
     #[test]
-    fn embeddings_accept_only_the_served_model_and_non_empty_input() {
+    fn embeddings_accept_only_the_served_models_and_non_empty_input() {
         let request = |body: Value| serde_json::from_value::<EmbeddingRequest>(body).unwrap();
         assert!(validate_embedding_request(&request(json!({"input": "hello"}))).is_ok());
-        assert!(validate_embedding_request(&request(
-            json!({"input": ["a", "b"], "model": "nomic-embed-text"})
-        ))
-        .is_ok());
+        assert_eq!(request(json!({"input": "hello"})).model, "nomic-embed-text");
+        for model in ["qwen-embed-text", "nomic-embed-text"] {
+            assert!(validate_embedding_request(&request(
+                json!({"input": ["a", "b"], "model": model})
+            ))
+            .is_ok());
+        }
         for body in [
             json!({"input": "hello", "model": "some-other-embedding-model"}),
             json!({"input": "hello", "model": ""}),
