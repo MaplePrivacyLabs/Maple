@@ -218,7 +218,9 @@ strict: an unknown or repeated field is rejected. The enclave leaves
 gets the same plain `400` as a malformed `/v2/session` request, with no
 reason given, and failures of the outer checks (content type, forbidden
 headers, query string, routing key, and body size) get the corresponding
-`/v2/session` responses.
+`/v2/session` responses. A failure inside the enclave, such as an ML-KEM
+library or key derivation error, an attestation failure or a full session
+store, gets the same plain `503` as it would from `/v2/session`.
 
 Each `X25519MLKEM768` share is two values joined end to end with no
 separator, in the layout [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.txt)
@@ -243,7 +245,7 @@ X25519 half only. It returns plaintext JSON:
 ```json
 {
   "version": 3,
-  "server_hello": "<Base64 of the JSON bytes below>",
+  "server_hello": "<canonical Base64 of the JSON bytes below>",
   "session_id": "<32 lowercase hex characters>",
   "attestation_document": "<Base64 Nitro attestation document>",
   "expires_in_seconds": 3600
@@ -302,6 +304,11 @@ session_id   = Expand(PRK, "opensecret/transport-v2/session-id/v1"   || 0 || tra
 The ML-KEM shared secret goes first, as RFC 10024 specifies for this group.
 The labels keep their V2 names because they key the V2 channel.
 
+The bare concatenation is safe only because both key pairs are single-use
+ephemerals and the attested transcript hash covers both full messages
+(RFC 10024 §6, NIST SP 800-227 §4.6.3). Do not reuse this combiner with
+static keys.
+
 ### Checks a V3 client makes
 
 A client that receives a response makes these checks, in this order, and
@@ -310,13 +317,13 @@ stops at the first failure:
 1. Authenticate the Nitro attestation document and apply the approved-PCR
    policy, exactly as for a session from `/v2/session`, before using anything
    else in the response.
-2. Base64-decode `server_hello` and require `key_exchange` to name an entry
-   it offered, with a `key_share` of the length that name requires: 1120
-   bytes for `X25519MLKEM768`.
-3. Recompute the transcript hash from the exact request body bytes it sent
-   and the exact `server_hello` bytes it received, and require the
-   document's `nonce` to equal the challenge, `user_data` to equal the
-   78-byte value above, and `public_key` to be CBOR null.
+2. Decode `server_hello` as canonical Base64, recompute the transcript
+   hash from the exact request body bytes it sent and those decoded bytes,
+   and require the document's `nonce` to equal the challenge, `user_data` to
+   equal the 78-byte value above, and `public_key` to be CBOR null.
+3. Only then parse `server_hello` as JSON, and require `key_exchange` to
+   name an entry it offered, with a `key_share` of the length that name
+   requires: 1120 bytes for `X25519MLKEM768`.
 4. Finish the key exchange with its own private keys and the server share,
    and reject an all-zero X25519 shared secret.
 5. Derive the request key, response key and session ID with the schedule
