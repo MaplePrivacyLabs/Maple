@@ -428,6 +428,7 @@ impl SettingsScreen {
                         for input in this.account.password.inputs() {
                             input.update(cx, |input, cx| input.clear(cx));
                         }
+                        this.load_account_sessions(cx);
                         (true, UiText::key("settings-account-password-changed"))
                     }
                     Err(message) => (false, message.into()),
@@ -524,6 +525,7 @@ impl SettingsScreen {
         if info.login_method.has_password() {
             pane = pane.child(self.render_password_form(cx));
         }
+        pane = pane.child(self.render_sessions_section(cx));
         pane = pane.child(self.render_sign_out_row(cx));
         if self.advanced_has_content() {
             pane = pane.child(self.render_advanced(cx));

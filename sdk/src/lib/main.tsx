@@ -238,6 +238,17 @@ export type OpenSecretContextType = {
   handleAppleCallback: (code: string, state: string, inviteCode: string) => Promise<void>;
   handleAppleNativeSignIn: (appleUser: api.AppleUser, inviteCode?: string) => Promise<void>;
   mintNativeHandoffGrant: typeof api.mintNativeHandoffGrant;
+  /** Lists durable user and managed-host sessions for the signed-in user. */
+  fetchSessions: () => Promise<api.SessionListResponse>;
+  /** Revokes a single user or managed-host session by ID. */
+  revokeSession: (sessionId: string) => Promise<api.RevokeSessionResponse>;
+  /**
+   * Revokes all other active user sessions (preserving the current session),
+   * and optionally active managed-host sessions as well.
+   */
+  revokeOtherSessions: (
+    request?: api.RevokeOtherSessionsRequest
+  ) => Promise<api.RevokeOtherSessionsResponse>;
 
   /**
    * Custom fetch function for AI requests that handles encryption
@@ -805,6 +816,9 @@ export const OpenSecretContext = createContext<OpenSecretContextType>({
   handleAppleCallback: async () => {},
   handleAppleNativeSignIn: async () => {},
   mintNativeHandoffGrant: api.mintNativeHandoffGrant,
+  fetchSessions: api.fetchSessions,
+  revokeSession: api.revokeSession,
+  revokeOtherSessions: api.revokeOtherSessions,
   aiCustomFetch: async () => new Response(),
   apiUrl: "",
   pcrConfig: DEFAULT_PCR_CONFIG,
@@ -1264,6 +1278,9 @@ export function OpenSecretProvider({
     handleAppleCallback,
     handleAppleNativeSignIn,
     mintNativeHandoffGrant: api.mintNativeHandoffGrant,
+    fetchSessions: () => api.fetchSessions(authenticatedUserId),
+    revokeSession: (sessionId) => api.revokeSession(sessionId, authenticatedUserId),
+    revokeOtherSessions: (request) => api.revokeOtherSessions(request, authenticatedUserId),
     aiCustomFetch: aiCustomFetch || (async () => new Response()),
     apiUrl,
     pcrConfig,
