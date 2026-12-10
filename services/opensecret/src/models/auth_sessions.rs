@@ -256,26 +256,73 @@ impl AuthSessionRow {
         conn: &mut PgConnection,
         user_id: Uuid,
         category: SessionCategory,
+        now: i64,
     ) -> Result<Vec<Self>, DBError> {
-        auth_sessions::table
+        const TOTAL_LIMIT: i64 = 128;
+        let mut active = auth_sessions::table
             .filter(auth_sessions::user_id.eq(user_id))
             .filter(auth_sessions::category.eq(category.as_str()))
-            .order(auth_sessions::created_at.desc())
-            .limit(128)
-            .load(conn)
-            .map_err(Into::into)
-    }
-
-    pub fn list_all_for_user(conn: &mut PgConnection, user_id: Uuid) -> Result<Vec<Self>, DBError> {
-        auth_sessions::table
-            .filter(auth_sessions::user_id.eq(user_id))
+            .filter(auth_sessions::revoked_at.is_null())
+            .filter(auth_sessions::expires_at.gt(now))
             .order((
                 auth_sessions::updated_at.desc(),
                 auth_sessions::created_at.desc(),
             ))
-            .limit(256)
-            .load(conn)
-            .map_err(Into::into)
+            .load::<Self>(conn)?;
+        let remaining = TOTAL_LIMIT.saturating_sub(i64::try_from(active.len()).unwrap_or(i64::MAX));
+        if remaining > 0 {
+            let mut inactive = auth_sessions::table
+                .filter(auth_sessions::user_id.eq(user_id))
+                .filter(auth_sessions::category.eq(category.as_str()))
+                .filter(
+                    auth_sessions::revoked_at
+                        .is_not_null()
+                        .or(auth_sessions::expires_at.le(now)),
+                )
+                .order((
+                    auth_sessions::updated_at.desc(),
+                    auth_sessions::created_at.desc(),
+                ))
+                .limit(remaining)
+                .load::<Self>(conn)?;
+            active.append(&mut inactive);
+        }
+        Ok(active)
+    }
+
+    pub fn list_all_for_user(
+        conn: &mut PgConnection,
+        user_id: Uuid,
+        now: i64,
+    ) -> Result<Vec<Self>, DBError> {
+        const TOTAL_LIMIT: i64 = 256;
+        let mut active = auth_sessions::table
+            .filter(auth_sessions::user_id.eq(user_id))
+            .filter(auth_sessions::revoked_at.is_null())
+            .filter(auth_sessions::expires_at.gt(now))
+            .order((
+                auth_sessions::updated_at.desc(),
+                auth_sessions::created_at.desc(),
+            ))
+            .load::<Self>(conn)?;
+        let remaining = TOTAL_LIMIT.saturating_sub(i64::try_from(active.len()).unwrap_or(i64::MAX));
+        if remaining > 0 {
+            let mut inactive = auth_sessions::table
+                .filter(auth_sessions::user_id.eq(user_id))
+                .filter(
+                    auth_sessions::revoked_at
+                        .is_not_null()
+                        .or(auth_sessions::expires_at.le(now)),
+                )
+                .order((
+                    auth_sessions::updated_at.desc(),
+                    auth_sessions::created_at.desc(),
+                ))
+                .limit(remaining)
+                .load::<Self>(conn)?;
+            active.append(&mut inactive);
+        }
+        Ok(active)
     }
 
     pub fn insert_user_session(

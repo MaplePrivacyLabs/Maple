@@ -529,13 +529,14 @@ async fn list_managed_hosts(
     Extension(session): Extension<TransportSession>,
     Extension(user): Extension<User>,
 ) -> Result<Response, ApiError> {
+    let now = Utc::now().timestamp();
     let worker = app_state.clone();
     let hosts =
         tokio::task::spawn_blocking(move || -> Result<Vec<ManagedHostGrantSummary>, ApiError> {
             let deployment = worker.app_mode.to_string();
             let rows = worker
                 .db
-                .list_auth_sessions_for_user(user.uuid, SessionCategory::ManagedWorkHost)
+                .list_auth_sessions_for_user(user.uuid, SessionCategory::ManagedWorkHost, now)
                 .map_err(|_| ApiError::InternalServerError)?;
             let mut summaries = Vec::new();
             for row in rows {
@@ -630,7 +631,7 @@ async fn list_sessions(
         let deployment = worker.app_mode.to_string();
         let rows = worker
             .db
-            .list_all_auth_sessions_for_user(user.uuid)
+            .list_all_auth_sessions_for_user(user.uuid, now)
             .map_err(|_| ApiError::InternalServerError)?;
         let mut entries: Vec<(bool, SessionSummary)> = Vec::new();
         for row in rows {

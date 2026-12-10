@@ -1214,14 +1214,21 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
 #[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
 async fn db_sessions_audit_and_revocation_end_to_end() {
     use crate::{
-        auth_sessions::managed_host_redeem_pop_message,
+        auth_sessions::{
+            managed_host_redeem_pop_message, new_user_session_record, RevocationReason,
+            SessionBinding, SessionCategory,
+        },
         db::setup_test_db,
         jwt::{NewToken, TokenType},
         login_routes::RegisterCredentials,
-        models::{org_projects::NewOrgProject, orgs::NewOrg},
+        models::{
+            auth_sessions::NewAuthSessionRow, org_projects::NewOrgProject, orgs::NewOrg,
+            schema::auth_sessions,
+        },
         web::remote::{relay, types::*},
         AppMode, AppStateBuilder,
     };
+    use diesel::{ExpressionMethods, QueryDsl, RunQueryDsl};
     use ed25519_dalek::{Signer, SigningKey};
     use uuid::Uuid;
 
@@ -1732,7 +1739,7 @@ async fn db_sessions_audit_and_revocation_end_to_end() {
         "GET",
         "/protected/user",
         None,
-        Some(Credential::new(CredentialKind::Bearer, work_access).unwrap()),
+        Some(Credential::new(CredentialKind::Bearer, work_access.clone()).unwrap()),
     )
     .await;
     assert_eq!(status, 200);
@@ -1747,4 +1754,67 @@ async fn db_sessions_audit_and_revocation_end_to_end() {
     )
     .await;
     assert_eq!(status, 401);
+
+    // 9. Revocation churn (>256 newer revoked rows) must NEVER hide an older active session.
+    {
+        let older_ts = chrono::Utc::now() - chrono::Duration::seconds(120);
+        let conn = &mut app_state.db.get_pool().get().unwrap();
+        diesel::update(
+            auth_sessions::table
+                .filter(auth_sessions::user_id.eq(alice_id))
+                .filter(auth_sessions::revoked_at.is_null()),
+        )
+        .set((
+            auth_sessions::created_at.eq(older_ts),
+            auth_sessions::updated_at.eq(older_ts),
+        ))
+        .execute(conn)
+        .unwrap();
+
+        let deployment = app_state.app_mode.to_string();
+        let now_ts = chrono::Utc::now().timestamp();
+        let mut churn_rows = Vec::with_capacity(260);
+        for _ in 0..260 {
+            let sid = Uuid::new_v4();
+            let mut rec = new_user_session_record(
+                sid,
+                alice_id,
+                project.id,
+                deployment.clone(),
+                Uuid::new_v4(),
+                30 * 24 * 60 * 60,
+                Some("chat".into()),
+            );
+            rec.revoked_at = Some(now_ts);
+            rec.revocation_reason = Some(RevocationReason::Logout);
+            let binding = SessionBinding {
+                session_id: sid,
+                user_id: alice_id,
+                project_id: project.id,
+                deployment: &deployment,
+                category: SessionCategory::User,
+            };
+            let ct = binding.seal(&app_state.enclave_key, &rec).unwrap();
+            churn_rows.push(NewAuthSessionRow::from_sealed(&rec, ct).unwrap());
+        }
+        diesel::insert_into(auth_sessions::table)
+            .values(&churn_rows)
+            .execute(conn)
+            .unwrap();
+    }
+    let (status, listed_under_churn) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "GET",
+        "/v1/sessions",
+        None,
+        Some(Credential::new(CredentialKind::Bearer, work_access).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let churn_items = listed_under_churn["sessions"].as_array().unwrap();
+    assert_eq!(churn_items.len(), 256);
+    assert_eq!(churn_items[0]["is_current"], true);
+    assert!(churn_items[0]["revoked_at"].is_null());
 }

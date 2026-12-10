@@ -171,10 +171,12 @@ pub trait DBConnection {
         &self,
         user_id: Uuid,
         category: SessionCategory,
+        now: i64,
     ) -> Result<Vec<AuthSessionRow>, DBError>;
     fn list_all_auth_sessions_for_user(
         &self,
         user_id: Uuid,
+        now: i64,
     ) -> Result<Vec<AuthSessionRow>, DBError>;
     fn insert_user_auth_session(
         &self,
@@ -980,17 +982,19 @@ impl DBConnection for PostgresConnection {
         &self,
         user_id: Uuid,
         category: SessionCategory,
+        now: i64,
     ) -> Result<Vec<AuthSessionRow>, DBError> {
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
-        AuthSessionRow::list_for_user_and_category(conn, user_id, category)
+        AuthSessionRow::list_for_user_and_category(conn, user_id, category, now)
     }
 
     fn list_all_auth_sessions_for_user(
         &self,
         user_id: Uuid,
+        now: i64,
     ) -> Result<Vec<AuthSessionRow>, DBError> {
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
-        AuthSessionRow::list_all_for_user(conn, user_id)
+        AuthSessionRow::list_all_for_user(conn, user_id, now)
     }
 
     fn insert_user_auth_session(
