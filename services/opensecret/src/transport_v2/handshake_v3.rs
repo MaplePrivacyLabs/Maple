@@ -3,7 +3,7 @@
 //! Pure transformation from the raw client hello request body bytes (plus
 //! fresh randomness inside the selected key exchange) to the exact
 //! `server_hello` JSON bytes, Nitro attestation `user_data`, and derived
-//! Transport V2 session secrets. HTTP framing, routing-key checks, Nitro
+//! Transport V2 session secrets. HTTP framing, the routing-key header, Nitro
 //! attestation, and session storage live in `super::gateway`.
 
 use std::{collections::HashSet, fmt, marker::PhantomData};
@@ -16,7 +16,7 @@ use super::{
         derive_v3_session, v3_attestation_user_data, v3_transcript_hash, SessionSecrets,
         HANDSHAKE_CHALLENGE_BYTES,
     },
-    key_exchange::{KeyExchange, SharedSecret, X25519MlKem768},
+    key_exchange::{KeyExchange, KeyExchangeError, SharedSecret, X25519MlKem768},
 };
 
 pub(crate) const VERSION: u8 = 3;
@@ -24,13 +24,29 @@ pub(crate) const VERSION: u8 = 3;
 const MIN_KEY_SHARES: usize = 1;
 const MAX_KEY_SHARES: usize = 4;
 
-/// Opaque error returned for any rejected V3 client hello.
+/// Why a V3 client hello got no answer, with no detail beyond that.
 ///
-/// The gateway turns every handshake error into the same plain `400`, so this
-/// type deliberately carries no reason detail that could leak to callers.
+/// The gateway answers every `Rejected` with the same plain `400` and every
+/// `Internal` with the same `503`, so neither carries a reason that could leak
+/// to callers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
-#[error("transport-v3 handshake rejected")]
-pub(crate) struct HandshakeError;
+pub(crate) enum HandshakeError {
+    #[error("transport-v3 handshake rejected")]
+    Rejected,
+    #[error("transport-v3 handshake failed inside the enclave")]
+    Internal,
+}
+
+impl From<KeyExchangeError> for HandshakeError {
+    fn from(error: KeyExchangeError) -> Self {
+        match error {
+            KeyExchangeError::ShareLength
+            | KeyExchangeError::EncapsulationKey
+            | KeyExchangeError::NonContributoryKey => Self::Rejected,
+            KeyExchangeError::MlKem => Self::Internal,
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct HandshakeAnswer {
@@ -99,16 +115,25 @@ struct ServerHello<'a> {
 }
 
 /// Everything between reading the `/v3/session` body and asking for the
-/// attestation document.
-pub(crate) fn answer_client_hello(request_body: &[u8]) -> Result<HandshakeAnswer, HandshakeError> {
+/// attestation document. `routing_key` is the outer header's value; a
+/// challenge that differs from it is rejected before any key exchange work.
+pub(crate) fn answer_client_hello(
+    request_body: &[u8],
+    routing_key: &[u8; HANDSHAKE_CHALLENGE_BYTES],
+) -> Result<HandshakeAnswer, HandshakeError> {
     let JsonObject(client_hello): JsonObject<ClientHello> =
-        serde_json::from_slice(request_body).map_err(|_| HandshakeError)?;
+        serde_json::from_slice(request_body).map_err(|_| HandshakeError::Rejected)?;
 
     if client_hello.version != VERSION {
-        return Err(HandshakeError);
+        return Err(HandshakeError::Rejected);
     }
 
     let challenge = decode_canonical_challenge(&client_hello.challenge)?;
+    let matches_routing_key = challenge == *routing_key;
+    if !matches_routing_key {
+        return Err(HandshakeError::Rejected);
+    }
+
     let key_shares: Vec<KeyShareEntry> = client_hello
         .key_shares
         .into_iter()
@@ -132,14 +157,14 @@ pub(crate) fn answer_client_hello(request_body: &[u8]) -> Result<HandshakeAnswer
 fn validate_key_share_list(entries: &[KeyShareEntry]) -> Result<(), HandshakeError> {
     let has_valid_count = (MIN_KEY_SHARES..=MAX_KEY_SHARES).contains(&entries.len());
     if !has_valid_count {
-        return Err(HandshakeError);
+        return Err(HandshakeError::Rejected);
     }
 
     let mut seen_names = HashSet::with_capacity(entries.len());
     for entry in entries {
         let is_unique = seen_names.insert(entry.key_exchange.as_str());
         if !is_unique {
-            return Err(HandshakeError);
+            return Err(HandshakeError::Rejected);
         }
     }
 
@@ -150,15 +175,14 @@ fn select_supported_entry(entries: &[KeyShareEntry]) -> Result<&KeyShareEntry, H
     entries
         .iter()
         .find(|entry| entry.key_exchange == X25519MlKem768::NAME)
-        .ok_or(HandshakeError)
+        .ok_or(HandshakeError::Rejected)
 }
 
 fn run_server_exchange<K: KeyExchange>(
     encoded_client_share: &str,
 ) -> Result<(&'static str, Vec<u8>, SharedSecret), HandshakeError> {
     let client_share = decode_canonical_base64(encoded_client_share, K::CLIENT_SHARE_BYTES)?;
-    let (server_share, shared_secret) =
-        K::server_respond(&client_share).map_err(|_| HandshakeError)?;
+    let (server_share, shared_secret) = K::server_respond(&client_share)?;
     debug_assert_eq!(server_share.len(), K::SERVER_SHARE_BYTES);
     Ok((K::NAME, server_share, shared_secret))
 }
@@ -168,7 +192,7 @@ fn format_server_hello(key_exchange: &str, server_share: &[u8]) -> Result<Vec<u8
         key_exchange,
         key_share: STANDARD.encode(server_share),
     };
-    serde_json::to_vec(&payload).map_err(|_| HandshakeError)
+    serde_json::to_vec(&payload).map_err(|_| HandshakeError::Internal)
 }
 
 fn finish_handshake(
@@ -180,17 +204,12 @@ fn finish_handshake(
 ) -> Result<HandshakeAnswer, HandshakeError> {
     let server_hello = format_server_hello(key_exchange, server_share)?;
 
-    // `v3_transcript_hash` encodes each message length as a big-endian u32.
-    let request_fits = u32::try_from(request_body.len()).is_ok();
-    let server_hello_fits = u32::try_from(server_hello.len()).is_ok();
-    if !request_fits || !server_hello_fits {
-        return Err(HandshakeError);
-    }
-
-    let transcript_hash = v3_transcript_hash(request_body, &server_hello);
+    // Only an oversized request body can fail here; `server_hello` is small.
+    let transcript_hash =
+        v3_transcript_hash(request_body, &server_hello).map_err(|_| HandshakeError::Rejected)?;
     let attestation_user_data = v3_attestation_user_data(&transcript_hash);
     let secrets = derive_v3_session(&challenge, shared_secret, &transcript_hash)
-        .map_err(|_| HandshakeError)?;
+        .map_err(|_| HandshakeError::Internal)?;
 
     Ok(HandshakeAnswer {
         challenge,
@@ -204,18 +223,18 @@ fn decode_canonical_challenge(
     encoded: &str,
 ) -> Result<[u8; HANDSHAKE_CHALLENGE_BYTES], HandshakeError> {
     let decoded = decode_canonical_base64(encoded, HANDSHAKE_CHALLENGE_BYTES)?;
-    decoded.try_into().map_err(|_| HandshakeError)
+    decoded.try_into().map_err(|_| HandshakeError::Rejected)
 }
 
 fn decode_canonical_base64(encoded: &str, expected_len: usize) -> Result<Vec<u8>, HandshakeError> {
     let decoded = STANDARD
         .decode(encoded.as_bytes())
-        .map_err(|_| HandshakeError)?;
+        .map_err(|_| HandshakeError::Rejected)?;
     if decoded.len() != expected_len {
-        return Err(HandshakeError);
+        return Err(HandshakeError::Rejected);
     }
     if STANDARD.encode(&decoded) != encoded {
-        return Err(HandshakeError);
+        return Err(HandshakeError::Rejected);
     }
     Ok(decoded)
 }
@@ -285,7 +304,8 @@ pub(crate) mod test_client {
             let shared_secret = X25519MlKem768::client_finish(self.state, &server_share)
                 .expect("client finishes the key exchange");
 
-            let transcript_hash = v3_transcript_hash(&self.request_body, server_hello);
+            let transcript_hash =
+                v3_transcript_hash(&self.request_body, server_hello).expect("transcript hashes");
             let secrets =
                 derive_v3_session(&self.challenge, shared_secret.as_bytes(), &transcript_hash)
                     .expect("client derives the session");
@@ -357,7 +377,8 @@ mod tests {
                 &exchange.shared_secret,
             )
             .expect("deterministic handshake finishes");
-            let transcript_hash = v3_transcript_hash(request_body.as_bytes(), &answer.server_hello);
+            let transcript_hash = v3_transcript_hash(request_body.as_bytes(), &answer.server_hello)
+                .expect("transcript hashes");
             let server_hello =
                 String::from_utf8(answer.server_hello).expect("server_hello is UTF-8");
 
@@ -428,8 +449,8 @@ mod tests {
         let (client_share, client_state) = valid_client_share();
         let request_body = valid_request_body(&TEST_CHALLENGE, &client_share);
 
-        let answer =
-            answer_client_hello(request_body.as_bytes()).expect("valid client hello succeeds");
+        let answer = answer_client_hello(request_body.as_bytes(), &TEST_CHALLENGE)
+            .expect("valid client hello succeeds");
         assert_eq!(answer.challenge, TEST_CHALLENGE);
 
         let server_hello = parse_server_hello(&answer.server_hello);
@@ -441,7 +462,8 @@ mod tests {
 
         let client_secret =
             X25519MlKem768::client_finish(client_state, &server_share).expect("client finish");
-        let transcript_hash = v3_transcript_hash(request_body.as_bytes(), &answer.server_hello);
+        let transcript_hash = v3_transcript_hash(request_body.as_bytes(), &answer.server_hello)
+            .expect("transcript hashes");
         assert_eq!(
             answer.attestation_user_data,
             v3_attestation_user_data(&transcript_hash)
@@ -489,7 +511,8 @@ mod tests {
         let (client_share, _state) = valid_client_share();
         let request_body = valid_request_body(&TEST_CHALLENGE, &client_share);
 
-        let answer = answer_client_hello(request_body.as_bytes()).expect("handshake succeeds");
+        let answer = answer_client_hello(request_body.as_bytes(), &TEST_CHALLENGE)
+            .expect("handshake succeeds");
         let text = std::str::from_utf8(&answer.server_hello).expect("server_hello is UTF-8");
 
         let prefix = r#"{"key_exchange":"X25519MLKEM768","key_share":""#;
@@ -518,7 +541,8 @@ mod tests {
             ],
         );
 
-        let answer = answer_client_hello(request_body.as_bytes()).expect("handshake succeeds");
+        let answer = answer_client_hello(request_body.as_bytes(), &TEST_CHALLENGE)
+            .expect("handshake succeeds");
         let server_hello = parse_server_hello(&answer.server_hello);
         assert_eq!(server_hello.key_exchange, X25519MlKem768::NAME);
 
@@ -527,7 +551,8 @@ mod tests {
             .expect("server share decodes");
         let client_secret =
             X25519MlKem768::client_finish(client_state, &server_share).expect("client finish");
-        let transcript_hash = v3_transcript_hash(request_body.as_bytes(), &answer.server_hello);
+        let transcript_hash = v3_transcript_hash(request_body.as_bytes(), &answer.server_hello)
+            .expect("transcript hashes");
         let client_secrets =
             derive_v3_session(&TEST_CHALLENGE, client_secret.as_bytes(), &transcript_hash)
                 .expect("client session derives");
@@ -540,10 +565,13 @@ mod tests {
         let compact_body = valid_request_body(&TEST_CHALLENGE, &client_share);
         let padded_body = format!("  {compact_body}\n");
 
-        let answer = answer_client_hello(padded_body.as_bytes()).expect("padded body succeeds");
+        let answer = answer_client_hello(padded_body.as_bytes(), &TEST_CHALLENGE)
+            .expect("padded body succeeds");
 
-        let raw_hash = v3_transcript_hash(padded_body.as_bytes(), &answer.server_hello);
-        let compact_hash = v3_transcript_hash(compact_body.as_bytes(), &answer.server_hello);
+        let raw_hash = v3_transcript_hash(padded_body.as_bytes(), &answer.server_hello)
+            .expect("transcript hashes");
+        let compact_hash = v3_transcript_hash(compact_body.as_bytes(), &answer.server_hello)
+            .expect("transcript hashes");
         assert_ne!(raw_hash, compact_hash);
         assert_eq!(
             answer.attestation_user_data,
@@ -578,11 +606,13 @@ mod tests {
             r#"{{"version":3,"challenge":"{encoded_challenge}","key_shares":[{{"key_exchange":"X25519MLKEM768","key_share":"{encoded_share}"}}],"extensions":{{"future":1}}}}"#
         );
 
-        let answer = answer_client_hello(body.as_bytes()).expect("extensions object accepted");
+        let answer = answer_client_hello(body.as_bytes(), &TEST_CHALLENGE)
+            .expect("extensions object accepted");
         let server_hello_text =
             std::str::from_utf8(&answer.server_hello).expect("server_hello is UTF-8");
         assert!(!server_hello_text.contains("extensions"));
-        let expected_hash = v3_transcript_hash(body.as_bytes(), &answer.server_hello);
+        let expected_hash =
+            v3_transcript_hash(body.as_bytes(), &answer.server_hello).expect("transcript hashes");
         assert_eq!(
             answer.attestation_user_data,
             v3_attestation_user_data(&expected_hash)
@@ -600,10 +630,36 @@ mod tests {
                 r#"{{"version":3,"challenge":"{encoded_challenge}","key_shares":[{{"key_exchange":"X25519MLKEM768","key_share":"{encoded_share}"}}],"extensions":{invalid_extensions}}}"#
             );
             assert_eq!(
-                answer_client_hello(body.as_bytes()).unwrap_err(),
-                HandshakeError,
+                answer_client_hello(body.as_bytes(), &TEST_CHALLENGE).unwrap_err(),
+                HandshakeError::Rejected,
                 "extensions={invalid_extensions} must fail"
             );
+        }
+    }
+
+    #[test]
+    fn rejects_a_challenge_that_differs_from_the_routing_key() {
+        let (client_share, _state) = valid_client_share();
+        let body = valid_request_body(&TEST_CHALLENGE, &client_share);
+        let other_routing_key = [0x22; HANDSHAKE_CHALLENGE_BYTES];
+        assert_eq!(
+            answer_client_hello(body.as_bytes(), &other_routing_key).unwrap_err(),
+            HandshakeError::Rejected
+        );
+    }
+
+    #[test]
+    fn only_ml_kem_library_failures_count_as_internal() {
+        for (error, expected) in [
+            (KeyExchangeError::ShareLength, HandshakeError::Rejected),
+            (KeyExchangeError::EncapsulationKey, HandshakeError::Rejected),
+            (
+                KeyExchangeError::NonContributoryKey,
+                HandshakeError::Rejected,
+            ),
+            (KeyExchangeError::MlKem, HandshakeError::Internal),
+        ] {
+            assert_eq!(HandshakeError::from(error), expected);
         }
     }
 
@@ -616,8 +672,8 @@ mod tests {
             r#"{{"version":2,"challenge":"{encoded_challenge}","key_shares":[{{"key_exchange":"X25519MLKEM768","key_share":"{encoded_share}"}}]}}"#
         );
         assert_eq!(
-            answer_client_hello(body.as_bytes()).unwrap_err(),
-            HandshakeError
+            answer_client_hello(body.as_bytes(), &TEST_CHALLENGE).unwrap_err(),
+            HandshakeError::Rejected
         );
     }
 
@@ -660,8 +716,8 @@ mod tests {
 
         for (label, body) in cases {
             assert_eq!(
-                answer_client_hello(body.as_bytes()).unwrap_err(),
-                HandshakeError,
+                answer_client_hello(body.as_bytes(), &TEST_CHALLENGE).unwrap_err(),
+                HandshakeError::Rejected,
                 "{label} must fail"
             );
         }
@@ -681,12 +737,12 @@ mod tests {
         );
 
         assert_eq!(
-            answer_client_hello(unknown_top_level.as_bytes()).unwrap_err(),
-            HandshakeError
+            answer_client_hello(unknown_top_level.as_bytes(), &TEST_CHALLENGE).unwrap_err(),
+            HandshakeError::Rejected
         );
         assert_eq!(
-            answer_client_hello(unknown_in_entry.as_bytes()).unwrap_err(),
-            HandshakeError
+            answer_client_hello(unknown_in_entry.as_bytes(), &TEST_CHALLENGE).unwrap_err(),
+            HandshakeError::Rejected
         );
     }
 
@@ -719,8 +775,8 @@ mod tests {
 
         for (label, body) in cases {
             assert_eq!(
-                answer_client_hello(body.as_bytes()).unwrap_err(),
-                HandshakeError,
+                answer_client_hello(body.as_bytes(), &TEST_CHALLENGE).unwrap_err(),
+                HandshakeError::Rejected,
                 "{label} must fail"
             );
         }
@@ -753,8 +809,8 @@ mod tests {
                 &[(X25519MlKem768::NAME, &encoded_share)],
             );
             assert_eq!(
-                answer_client_hello(body.as_bytes()).unwrap_err(),
-                HandshakeError,
+                answer_client_hello(body.as_bytes(), &TEST_CHALLENGE).unwrap_err(),
+                HandshakeError::Rejected,
                 "challenge case '{label}' must fail"
             );
         }
@@ -805,8 +861,8 @@ mod tests {
             ("only unknown names", only_unknown),
         ] {
             assert_eq!(
-                answer_client_hello(body.as_bytes()).unwrap_err(),
-                HandshakeError,
+                answer_client_hello(body.as_bytes(), &TEST_CHALLENGE).unwrap_err(),
+                HandshakeError::Rejected,
                 "key_shares case '{label}' must fail"
             );
         }
@@ -827,7 +883,7 @@ mod tests {
             ],
         );
 
-        assert!(answer_client_hello(four_entries.as_bytes()).is_ok());
+        assert!(answer_client_hello(four_entries.as_bytes(), &TEST_CHALLENGE).is_ok());
     }
 
     #[test]
@@ -870,8 +926,8 @@ mod tests {
                 &[(X25519MlKem768::NAME, &bad_share)],
             );
             assert_eq!(
-                answer_client_hello(body.as_bytes()).unwrap_err(),
-                HandshakeError,
+                answer_client_hello(body.as_bytes(), &TEST_CHALLENGE).unwrap_err(),
+                HandshakeError::Rejected,
                 "chosen share case '{label}' must fail"
             );
         }
@@ -885,8 +941,8 @@ mod tests {
         unreduced_ml_kem[..3].fill(0xff);
         let bad_ml_kem_body = valid_request_body(&TEST_CHALLENGE, &unreduced_ml_kem);
         assert_eq!(
-            answer_client_hello(bad_ml_kem_body.as_bytes()).unwrap_err(),
-            HandshakeError
+            answer_client_hello(bad_ml_kem_body.as_bytes(), &TEST_CHALLENGE).unwrap_err(),
+            HandshakeError::Rejected
         );
 
         let mut zero_x25519 = client_share;
@@ -897,8 +953,8 @@ mod tests {
         );
         let bad_x25519_body = valid_request_body(&TEST_CHALLENGE, &zero_x25519);
         assert_eq!(
-            answer_client_hello(bad_x25519_body.as_bytes()).unwrap_err(),
-            HandshakeError
+            answer_client_hello(bad_x25519_body.as_bytes(), &TEST_CHALLENGE).unwrap_err(),
+            HandshakeError::Rejected
         );
     }
 
@@ -913,8 +969,8 @@ mod tests {
             ],
         );
         assert_eq!(
-            answer_client_hello(body.as_bytes()).unwrap_err(),
-            HandshakeError
+            answer_client_hello(body.as_bytes(), &TEST_CHALLENGE).unwrap_err(),
+            HandshakeError::Rejected
         );
     }
 
@@ -985,8 +1041,8 @@ mod tests {
 
         for (label, body) in cases {
             assert_eq!(
-                answer_client_hello(body.as_bytes()).unwrap_err(),
-                HandshakeError,
+                answer_client_hello(body.as_bytes(), &TEST_CHALLENGE).unwrap_err(),
+                HandshakeError::Rejected,
                 "{label} must fail"
             );
         }
@@ -1016,7 +1072,8 @@ mod tests {
         let transcript_hash = v3_transcript_hash(
             fixture.request_body.as_bytes(),
             fixture.server_hello.as_bytes(),
-        );
+        )
+        .expect("transcript hashes");
         assert_eq!(hex::encode(transcript_hash), fixture.transcript_hash);
 
         let user_data = v3_attestation_user_data(&transcript_hash);
@@ -1058,7 +1115,7 @@ mod tests {
         );
 
         // The production server accepts the fixture's exact request body as well.
-        let live_answer = answer_client_hello(fixture.request_body.as_bytes())
+        let live_answer = answer_client_hello(fixture.request_body.as_bytes(), &challenge)
             .expect("production server accepts fixture request body");
         assert_eq!(live_answer.challenge, challenge);
     }
