@@ -43,7 +43,6 @@ impl From<KeyExchangeError> for HandshakeError {
             KeyExchangeError::ShareLength
             | KeyExchangeError::EncapsulationKey
             | KeyExchangeError::NonContributoryKey => Self::Rejected,
-            KeyExchangeError::MlKem => Self::Internal,
         }
     }
 }
@@ -270,7 +269,7 @@ pub(crate) mod test_client {
 
     impl ClientHello {
         pub(crate) fn new(challenge: [u8; HANDSHAKE_CHALLENGE_BYTES]) -> Self {
-            let (share, state) = X25519MlKem768::client_start().expect("client key shares");
+            let (share, state) = X25519MlKem768::client_start();
             let request_body = serde_json::json!({
                 "version": VERSION,
                 "challenge": STANDARD.encode(challenge),
@@ -411,7 +410,7 @@ mod tests {
     }
 
     fn valid_client_share() -> (Vec<u8>, X25519MlKem768ClientState) {
-        X25519MlKem768::client_start().expect("client start")
+        X25519MlKem768::client_start()
     }
 
     fn request_body_with_entries(challenge: &str, entries: &[(&str, &str)]) -> String {
@@ -649,17 +648,13 @@ mod tests {
     }
 
     #[test]
-    fn only_ml_kem_library_failures_count_as_internal() {
-        for (error, expected) in [
-            (KeyExchangeError::ShareLength, HandshakeError::Rejected),
-            (KeyExchangeError::EncapsulationKey, HandshakeError::Rejected),
-            (
-                KeyExchangeError::NonContributoryKey,
-                HandshakeError::Rejected,
-            ),
-            (KeyExchangeError::MlKem, HandshakeError::Internal),
+    fn every_key_exchange_error_rejects_the_client_hello() {
+        for error in [
+            KeyExchangeError::ShareLength,
+            KeyExchangeError::EncapsulationKey,
+            KeyExchangeError::NonContributoryKey,
         ] {
-            assert_eq!(HandshakeError::from(error), expected);
+            assert_eq!(HandshakeError::from(error), HandshakeError::Rejected);
         }
     }
 
