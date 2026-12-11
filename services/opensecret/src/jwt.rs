@@ -422,6 +422,9 @@ impl NewToken {
     }
 
     pub fn new(user: &User, token_type: TokenType, app_state: &AppState) -> Result<Self, ApiError> {
+        if user.is_account_held() {
+            return Err(ApiError::AccountHeld);
+        }
         let (aud, azp, role, duration) = match &token_type {
             TokenType::ThirdParty { aud, azp } => {
                 // Validate the audience URL against allowed domains
@@ -495,6 +498,9 @@ impl NewToken {
         app_state: &AppState,
         auth_context: &AuthContext,
     ) -> Result<Self, ApiError> {
+        if user.is_account_held() {
+            return Err(ApiError::AccountHeld);
+        }
         if user.project_id != auth_context.project_id {
             tracing::error!("User token auth context project does not match user project");
             return Err(ApiError::BadRequest);
@@ -877,6 +883,10 @@ pub async fn validate_jwt(
             e
         );
         return ApiError::InvalidJwt.into_response();
+    }
+
+    if user.is_account_held() {
+        return ApiError::AccountHeld.into_response();
     }
 
     if access_token_expired {

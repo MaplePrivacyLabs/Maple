@@ -6,7 +6,9 @@ use crate::{
     db::setup_test_db,
     jwt::{NewToken, TokenType},
     models::{
-        email_verification::NewEmailVerification, org_projects::OrgProject, schema::org_projects,
+        email_verification::NewEmailVerification,
+        org_projects::OrgProject,
+        schema::{org_projects, users},
         user_api_keys::NewUserApiKey,
     },
     transport_v2::{
@@ -20,7 +22,8 @@ use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
-use diesel::{ExpressionMethods, QueryDsl, RunQueryDsl};
+use chrono::Utc;
+use diesel::{connection::SimpleConnection, Connection, ExpressionMethods, QueryDsl, RunQueryDsl};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -28,16 +31,20 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 fn request(path: &str, kind: CredentialKind, value: String) -> Request<Body> {
-    let body = if path == "/v1/responses" {
-        r#"{"model":"verification-gate-invalid-model","input":"test","conversation":"00000000-0000-0000-0000-000000000000"}"#
+    let body = if path == "/refresh" {
+        Body::empty()
+    } else if path == "/v1/responses" {
+        Body::from(
+            r#"{"model":"verification-gate-invalid-model","input":"test","conversation":"00000000-0000-0000-0000-000000000000"}"#,
+        )
     } else {
-        r#"{"model":"verification-gate-invalid-model","messages":[]}"#
+        Body::from(r#"{"model":"verification-gate-invalid-model","messages":[]}"#)
     };
     let (mut parts, body) = Request::builder()
         .method("POST")
         .uri(path)
         .header("content-type", "application/json")
-        .body(Body::from(body))
+        .body(body)
         .expect("request should build")
         .into_parts();
     parts
@@ -104,6 +111,14 @@ async fn db_existing_jwt_and_api_key_require_email_verification_for_inference() 
     )
     .expect("access token should issue")
     .token;
+    let refresh_token = NewToken::new_with_auth_context(
+        &user,
+        TokenType::TransportV2Refresh,
+        &state,
+        &authenticated.auth_context,
+    )
+    .expect("refresh token should issue")
+    .token;
     let api_key = Uuid::new_v4();
     let hash = format!("{:x}", Sha256::digest(api_key.to_string().as_bytes()));
     state
@@ -144,6 +159,98 @@ async fn db_existing_jwt_and_api_key_require_email_verification_for_inference() 
             .await
             .expect("router should respond after verification");
         assert_ne!(allowed_past_gate.status(), StatusCode::FORBIDDEN);
+    }
+
+    // A reversible operator hold must override completed email verification
+    // for credentials issued before the hold, including refresh and API keys.
+    let held_rows = diesel::update(users::table.filter(users::uuid.eq(user.uuid)))
+        .set(users::account_held_at.eq(Some(Utc::now())))
+        .execute(&mut state.db.get_pool().get().expect("test DB connection"))
+        .expect("test hold should update");
+    assert_eq!(held_rows, 1);
+    let rollback_attempt = state
+        .db
+        .get_pool()
+        .get()
+        .expect("test DB connection")
+        .transaction::<(), diesel::result::Error, _>(|conn| {
+        conn.batch_execute(include_str!(
+            "../migrations/2026-12-11-111500_account_hold/down.sql"
+        ))
+    });
+    assert!(
+        rollback_attempt.is_err(),
+        "down migration must refuse to discard active holds"
+    );
+    let held_user = state
+        .db
+        .get_user_by_uuid(user.uuid)
+        .expect("held user should still exist");
+    assert!(held_user.is_account_held());
+    assert!(matches!(
+        NewToken::new_with_auth_context(
+            &held_user,
+            TokenType::TransportV2Access,
+            &state,
+            &authenticated.auth_context,
+        ),
+        Err(crate::ApiError::AccountHeld)
+    ));
+    for (path, kind, credential) in [
+        ("/v1/responses", CredentialKind::Bearer, token.clone()),
+        (
+            "/v1/chat/completions",
+            CredentialKind::ApiKey,
+            api_key.to_string(),
+        ),
+        ("/refresh", CredentialKind::Resumption, refresh_token),
+    ] {
+        let denied = app
+            .clone()
+            .oneshot(request(path, kind, credential))
+            .await
+            .expect("router should respond to held account");
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(denied.headers()["x-opensecret-error-code"], "account_held");
+    }
+    let released_rows = diesel::update(users::table.filter(users::uuid.eq(user.uuid)))
+        .set(users::account_held_at.eq(None::<chrono::DateTime<Utc>>))
+        .execute(&mut state.db.get_pool().get().expect("test DB connection"))
+        .expect("test release should update");
+    assert_eq!(released_rows, 1);
+    let released_user = state
+        .db
+        .get_user_by_uuid(user.uuid)
+        .expect("released user should still exist");
+    assert!(!released_user.is_account_held());
+    NewToken::new_with_auth_context(
+        &released_user,
+        TokenType::TransportV2Access,
+        &state,
+        &authenticated.auth_context,
+    )
+    .expect("token issuance should recover after release");
+    for (path, kind, credential) in [
+        ("/v1/responses", CredentialKind::Bearer, token.clone()),
+        (
+            "/v1/chat/completions",
+            CredentialKind::ApiKey,
+            api_key.to_string(),
+        ),
+    ] {
+        let resumed = app
+            .clone()
+            .oneshot(request(path, kind, credential))
+            .await
+            .expect("router should respond after release");
+        assert_ne!(
+            resumed
+                .headers()
+                .get("x-opensecret-error-code")
+                .and_then(|value| value.to_str().ok()),
+            Some("account_held"),
+            "{path} should pass the account hold after release"
+        );
     }
     verification.is_verified = false;
     verification

@@ -382,6 +382,9 @@ pub enum ApiError {
     #[error("Unauthorized")]
     Unauthorized,
 
+    #[error("Account access is temporarily unavailable")]
+    AccountHeld,
+
     #[error("Invalid invite code")]
     InvalidInviteCode,
 
@@ -472,6 +475,7 @@ impl IntoResponse for ApiError {
             ApiError::InvalidJwt => StatusCode::UNAUTHORIZED,
             ApiError::AccessTokenExpired => StatusCode::UNAUTHORIZED,
             ApiError::Unauthorized => StatusCode::UNAUTHORIZED,
+            ApiError::AccountHeld => StatusCode::FORBIDDEN,
             ApiError::InternalServerError => StatusCode::INTERNAL_SERVER_ERROR,
             ApiError::ServiceUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::BillingCleanupUnavailable => StatusCode::SERVICE_UNAVAILABLE,
@@ -540,6 +544,7 @@ impl IntoResponse for ApiError {
             ApiError::InferenceCapacity { .. } => Some(INFERENCE_CAPACITY_ERROR_CODE),
             ApiError::RateLimited { .. } => Some("rate_limit_exceeded"),
             ApiError::EmailVerificationRequired => Some("email_verification_required"),
+            ApiError::AccountHeld => Some("account_held"),
             ApiError::InferenceProvider(error) => Some(error.code()),
             ApiError::SystemOneRequest(error) => Some(error.code()),
             ApiError::Transcription(error) => Some(error.code()),
