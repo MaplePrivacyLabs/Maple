@@ -1246,6 +1246,9 @@ fn authenticated_oauth_user(
     provider_name: &str,
     provider_user_id: &str,
 ) -> Result<AuthenticatedOAuthUser, ApiError> {
+    if user.is_account_held() {
+        return Err(ApiError::AccountHeld);
+    }
     let auth_context = app_state
         .oauth_auth_context_for_user(&user, provider_name, provider_user_id)
         .map_err(|e| {
@@ -1342,8 +1345,10 @@ async fn find_or_create_user_from_oauth(
             return Err(ApiError::Unauthorized);
         }
 
+        let authenticated =
+            authenticated_oauth_user(app_state, user, provider_name, &provider_user_id)?;
         update_provider_connection(app_state, &existing_connection, &access_token).await?;
-        return authenticated_oauth_user(app_state, user, provider_name, &provider_user_id);
+        return Ok(authenticated);
     }
 
     let email = email
@@ -1515,10 +1520,9 @@ pub async fn handle_apple_native_signin(
             return Err(ApiError::Unauthorized);
         }
 
-        update_provider_connection(&app_state, &connection, &access_token).await?;
-
         let authenticated_user =
             authenticated_oauth_user(&app_state, user, "apple", &verified_user_id)?;
+        update_provider_connection(&app_state, &connection, &access_token).await?;
         let auth_response = oauth_callback_response(&app_state, &authenticated_user)?;
 
         debug!("Apple sign-in successful for existing user");

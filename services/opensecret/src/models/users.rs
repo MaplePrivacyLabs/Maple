@@ -23,6 +23,8 @@ pub struct User {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub project_id: i32,
+    #[serde(skip)]
+    pub account_held_at: Option<DateTime<Utc>>,
 }
 
 impl User {
@@ -107,6 +109,10 @@ impl User {
 
     pub fn is_guest(&self) -> bool {
         self.email.is_none()
+    }
+
+    pub fn is_account_held(&self) -> bool {
+        self.account_held_at.is_some()
     }
 
     pub fn update(&self, conn: &mut PgConnection) -> Result<(), UserError> {

@@ -54,6 +54,9 @@ pub async fn validate_openai_auth(
                 let key_hash = format!("{:x}", hasher.finalize());
                 match data.db.get_user_by_api_key_hash(&key_hash) {
                     Ok(Some(user)) => {
+                        if user.is_account_held() {
+                            return ApiError::AccountHeld.into_response();
+                        }
                         req.extensions_mut().insert(user);
                         req.extensions_mut().insert(AuthMethod::ApiKey);
                         return next.run(req).await;
@@ -111,6 +114,10 @@ pub async fn validate_openai_auth(
             e
         );
         return ApiError::InvalidJwt.into_response();
+    }
+
+    if user.is_account_held() {
+        return ApiError::AccountHeld.into_response();
     }
 
     if access_token_expired {
