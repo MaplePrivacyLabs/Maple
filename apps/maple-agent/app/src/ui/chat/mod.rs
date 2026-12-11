@@ -973,10 +973,17 @@ pub struct ChatScreen {
     /// Summary requests in flight by token, each with its row's current
     /// key; caps how many ride at once.
     summary_inflight: HashMap<u64, String>,
+    /// The exact reasoning snapshot and finality of each thinking request.
+    thinking_inflight: HashMap<u64, summaries::ThinkingSummaryInflight>,
     next_summary_token: u64,
     /// Tool rows the host could not summarize from their input; each is
     /// summarized from its output once it completes.
     output_summaries: HashSet<String>,
+    /// Thinking rows whose single early summary was attempted. There are
+    /// deliberately no intermediate refresh requests.
+    streaming_thinking_requests: HashSet<String>,
+    /// Entries in `tool_summaries` that are still memory-only early labels.
+    provisional_summaries: HashSet<String>,
     #[cfg(test)]
     summary_probe: Option<summaries::SummaryProbe>,
     /// Item ids waiting for a free summary slot, oldest first.
@@ -1841,8 +1848,11 @@ impl ChatScreen {
             summary_requests: HashSet::new(),
             unsaved_summaries: HashSet::new(),
             summary_inflight: HashMap::new(),
+            thinking_inflight: HashMap::new(),
             next_summary_token: 0,
             output_summaries: HashSet::new(),
+            streaming_thinking_requests: HashSet::new(),
+            provisional_summaries: HashSet::new(),
             #[cfg(test)]
             summary_probe: None,
             summary_queue: std::collections::VecDeque::new(),
@@ -3570,7 +3580,7 @@ impl ChatScreen {
                         this.set_queue(detail.queue.items);
                     }
                     LoadMode::Reload | LoadMode::Recover => {
-                        this.tool_summaries.extend(summaries);
+                        this.merge_stored_summaries(summaries);
                         this.replace_timeline(detail.timeline);
                         this.warm_markdown(cx);
                         this.load_attachment_images(cx);
@@ -3938,6 +3948,8 @@ impl ChatScreen {
         self.subagent_epoch += 1;
         self.subagents.clear();
         self.tool_summaries.clear();
+        self.streaming_thinking_requests.clear();
+        self.provisional_summaries.clear();
         self.release_all_pictures();
         self.picture_rows_read.clear();
         self.attachment_requests.clear();
@@ -3980,6 +3992,7 @@ impl ChatScreen {
         // results are dropped and the queue restarts.
         self.summary_generation += 1;
         self.summary_inflight.clear();
+        self.thinking_inflight.clear();
         self.summary_queue.clear();
         self.summary_requests.clear();
         self.unsaved_summaries.clear();
@@ -4022,7 +4035,7 @@ impl ChatScreen {
             self.abandon_queue_edit(cx);
             self.reset_transcript_view(cx);
         }
-        self.tool_summaries.extend(stored_summaries);
+        self.merge_stored_summaries(stored_summaries);
         let project_root = session.project_root.clone();
         // Opening the task is what reads how its last run ended, so the
         // unread or failed marker goes. Only an explicit settle ever moves
@@ -6827,6 +6840,7 @@ impl ChatScreen {
         // work; the summary checks read the stored item after the merge.
         let completed = item.status.as_deref() == Some("completed");
         let is_tool = matches!(item.item_type.as_str(), "tool" | "toolCall");
+        let is_thinking = matches!(item.item_type.as_str(), "thinking" | "reasoning");
         let new_row = !self.timeline_index.contains_key(&item.id);
         self.load_attachment_images_for(&item, cx);
         let plan = plan_entries(&item);
@@ -6876,6 +6890,12 @@ impl ChatScreen {
                 .is_some_and(|item| matches!(item.item_type.as_str(), "thinking" | "reasoning"))
         {
             self.maybe_summarize_thinking(previous, cx);
+        }
+        // A growing thought gets one early summary after enough Unicode
+        // characters have arrived. Repeated deltas are stopped by cheap
+        // request-state gates before their contents are counted.
+        if is_thinking {
+            self.maybe_summarize_thinking(index, cx);
         }
         // A tool call is summarized from its input as soon as the call
         // starts; the request-once gate makes later updates cheap.
@@ -7070,7 +7090,7 @@ impl ChatScreen {
                         if this.selection_generation == selection
                             && let Some((_, _, _, summaries, _)) = &selected_page
                         {
-                            this.tool_summaries.extend(
+                            this.merge_stored_summaries(
                                 summaries
                                     .iter()
                                     .map(|(key, value)| (key.clone(), value.clone().into())),
@@ -7380,7 +7400,16 @@ impl ChatScreen {
                 if self.active_runs == status.active_runs {
                     return false;
                 }
+                // A status-driven run end can leave a thought at the tail
+                // without a separate terminal event.
+                let finalize_thinking = self.selected_session.as_ref().is_some_and(|session| {
+                    self.active_runs.contains_key(session)
+                        && !status.active_runs.contains_key(session)
+                });
                 self.active_runs = status.active_runs;
+                if finalize_thinking && let Some(last) = self.timeline.len().checked_sub(1) {
+                    self.maybe_summarize_thinking(last, cx);
+                }
                 // Run membership decides the inbox sections: a task woken
                 // from elsewhere moves the moment the snapshot lands.
                 self.sync_sidebar(cx);

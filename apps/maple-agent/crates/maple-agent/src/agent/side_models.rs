@@ -87,6 +87,7 @@ const SUMMARY_TIMEOUT: Duration = Duration::from_secs(15);
 const SUMMARY_TEMPERATURE: f64 = 0.2;
 const SUMMARY_MAX_TOKENS: u64 = 48;
 const SUMMARY_MAX_INPUT_CHARS: usize = 4000;
+const THINKING_SUMMARY_MAX_INPUT_CHARS: usize = 2000;
 const SUMMARY_MAX_CHARS: usize = 100;
 const TOOL_SUMMARY_SYSTEM_PROMPT: &str = "You summarize one tool call for a coding agent's activity feed. Reply with ONE short line of at most 12 words that says what the call did. No prefix, no quotes, no explanations.";
 const TOOL_START_SUMMARY_SYSTEM_PROMPT: &str = "You label one tool call for a coding agent's activity feed from the tool's name and input, before its result is known. Say what the call is for and what it acts on: the program, file, path, query or text that matters. Ignore incidental settings such as timeouts, sleeps, delays, retries and output limits. Never state or imply a result, success or failure. Reply with ONE short line of at most 12 words that starts with a present-tense verb, for example: Installs nitro_cli with cargo. No prefix, no quotes, no explanations.";
@@ -372,6 +373,14 @@ fn bounded_input(text: &str) -> String {
     text.chars().take(SUMMARY_MAX_INPUT_CHARS).collect()
 }
 
+/// Thinking summaries use the opening reasoning, bounded independently of
+/// tool summaries. Building this in the client also bounds remote requests.
+pub fn thinking_summary_input(text: &str) -> String {
+    text.chars()
+        .take(THINKING_SUMMARY_MAX_INPUT_CHARS)
+        .collect()
+}
+
 /// The `tool_choice` a side question's request carries: the task's tools
 /// stay in the request, for its cached prefix, but cannot be called.
 fn without_tool_calls(mut payload: Value) -> Value {
@@ -534,7 +543,7 @@ impl AgentRuntimeHandle {
         self.summarize(
             session_id,
             THINKING_SUMMARY_SYSTEM_PROMPT,
-            bounded_input(thinking_text),
+            thinking_summary_input(thinking_text),
         )
         .await
     }

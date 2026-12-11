@@ -3927,29 +3927,244 @@ mod state_tests {
         });
     }
 
+    const DURABLE_THINKING_ID: &str = "stored:s1:1:5";
+
+    fn durable_thinking(id: &str, text: &str) -> AgentTimelineItem {
+        let mut thought = item(id, "thinking", Some(text));
+        thought.persisted = Some(maple_agent::agent::AgentPersistedRowIdentity {
+            task_id: "s1".to_string(),
+            rows_epoch: 1,
+            row_seq: 5,
+            update_seq: 1,
+        });
+        thought
+    }
+
     #[gpui::test]
-    fn test_thinking_summary_waits_for_a_following_item(cx: &mut TestAppContext) {
+    fn test_streaming_thinking_summary_runs_once_then_finalizes(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let screen = screen(cx);
         screen.update(cx, |this, cx| {
-            this.summaries_enabled = true;
+            probe_summaries(this);
             this.active_runs
                 .insert("s1".to_string(), "run-1".to_string());
-            let long_thought = "x".repeat(600);
-            let index = this
-                .apply_timeline_item("s1", item("th-1", "thinking", Some(&long_thought)))
-                .into_index()
-                .unwrap();
-            // The newest item of an active run is still streaming.
-            this.maybe_summarize_thinking(index, cx);
-            assert!(this.summary_requests.is_empty());
-            // A later item finalizes the block and requests its summary.
+            this.apply_incoming_item(
+                "s1",
+                durable_thinking("th-1", &"思".repeat(299)),
+                cx,
+            );
+            assert!(probe(this).requests.is_empty());
+
+            this.apply_incoming_item(
+                "s1",
+                durable_thinking("th-1", &"思".repeat(300)),
+                cx,
+            );
+            assert_eq!(probe(this).requests.len(), 1);
+            assert!(
+                matches!(&probe(this).requests[0].2, summaries::SummaryAsk::Thinking(text) if text.chars().count() == 300)
+            );
+            let token = probe(this).requests[0].0;
+            assert!(this.thinking_inflight[&token].provisional);
+
+            // More streaming text does not refresh the early summary.
+            this.apply_incoming_item(
+                "s1",
+                durable_thinking("th-1", &"思".repeat(900)),
+                cx,
+            );
+            assert_eq!(probe(this).requests.len(), 1);
+            assert!(this.is_run_active());
+            assert_eq!(this.timeline.len(), 1);
+            assert_eq!(
+                this.thinking_inflight[&token]
+                .source_text
+                .as_deref()
+                .map_or(0, |text| text.chars().count()),
+                300
+            );
+            assert_eq!(
+                this.timeline[0].text.as_deref().map(|text| text.chars().count()),
+                Some(900)
+            );
+            answer(this, token, "Early plan", cx);
+            assert!(this.provisional_summaries.contains(DURABLE_THINKING_ID));
+            assert!(probe(this).saves.is_empty());
+            assert!(!this.summary_requests.contains(DURABLE_THINKING_ID));
+
+            // A following item finalizes the thought and upgrades its label.
             this.apply_incoming_item("s1", item("m-1", "message", Some("done")), cx);
-            assert!(this.summary_requests.contains("th-1"));
-            // A short thought is not worth a model call.
-            this.apply_incoming_item("s1", item("th-2", "thinking", Some("brief")), cx);
-            this.apply_incoming_item("s1", item("m-2", "message", Some("done")), cx);
-            assert!(!this.summary_requests.contains("th-2"));
+            assert_eq!(probe(this).requests.len(), 2);
+            assert!(
+                matches!(&probe(this).requests[1].2, summaries::SummaryAsk::Thinking(text) if text.chars().count() == 900)
+            );
+            let final_token = probe(this).requests[1].0;
+            assert!(!this.thinking_inflight[&final_token].provisional);
+            answer(this, final_token, "Final decision", cx);
+            assert!(!this.provisional_summaries.contains(DURABLE_THINKING_ID));
+            assert_eq!(
+                this.tool_summaries
+                    .get(DURABLE_THINKING_ID)
+                    .map(|s| s.as_ref()),
+                Some("Final decision")
+            );
+            assert_saved_once(this, 5, "Final decision");
+        });
+    }
+
+    #[gpui::test]
+    fn test_unchanged_streaming_snapshot_promotes_to_final(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            probe_summaries(this);
+            this.active_runs
+                .insert("s1".to_string(), "run-1".to_string());
+            this.apply_incoming_item("s1", durable_thinking("th-1", &"p".repeat(300)), cx);
+            assert_eq!(probe(this).requests.len(), 1);
+            let token = probe(this).requests[0].0;
+
+            this.active_runs.clear();
+            this.maybe_summarize_thinking(0, cx);
+            assert_eq!(probe(this).requests.len(), 1);
+            answer(this, token, "Completed thought", cx);
+
+            assert_eq!(probe(this).requests.len(), 1);
+            assert!(!this.provisional_summaries.contains(DURABLE_THINKING_ID));
+            assert_saved_once(this, 5, "Completed thought");
+        });
+    }
+
+    #[gpui::test]
+    fn test_stored_final_summary_replaces_early_without_another_request(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            probe_summaries(this);
+            this.active_runs
+                .insert("s1".to_string(), "run-1".to_string());
+            this.apply_incoming_item("s1", durable_thinking("th-1", &"p".repeat(300)), cx);
+            let token = probe(this).requests[0].0;
+            answer(this, token, "Early plan", cx);
+            assert!(this.provisional_summaries.contains(DURABLE_THINKING_ID));
+            this.active_runs.clear();
+
+            let stored = HashMap::from([(
+                DURABLE_THINKING_ID.to_string(),
+                SharedString::from("Stored final"),
+            )]);
+            this.set_active_session(
+                summary("s1", "A"),
+                vec![durable_thinking("th-1", &"p".repeat(300))],
+                stored,
+                cx,
+            );
+
+            assert!(!this.provisional_summaries.contains(DURABLE_THINKING_ID));
+            assert_eq!(
+                this.tool_summaries
+                    .get(DURABLE_THINKING_ID)
+                    .map(|text| text.as_ref()),
+                Some("Stored final")
+            );
+            assert_eq!(probe(this).requests.len(), 1);
+            assert!(probe(this).saves.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn test_early_response_cannot_replace_a_stored_final_summary(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            probe_summaries(this);
+            this.active_runs
+                .insert("s1".to_string(), "run-1".to_string());
+            this.apply_incoming_item("s1", durable_thinking("th-1", &"p".repeat(300)), cx);
+            let token = probe(this).requests[0].0;
+
+            // Another surface persists its final answer while our early one
+            // is still in flight. The late early response must be ignored.
+            this.merge_stored_summaries(std::iter::once((
+                DURABLE_THINKING_ID.to_string(),
+                SharedString::from("Stored final"),
+            )));
+            this.active_runs.clear();
+            answer(this, token, "Stale early", cx);
+
+            assert_eq!(
+                this.tool_summaries
+                    .get(DURABLE_THINKING_ID)
+                    .map(|text| text.as_ref()),
+                Some("Stored final")
+            );
+            assert!(!this.provisional_summaries.contains(DURABLE_THINKING_ID));
+            assert!(!this.summary_requests.contains(DURABLE_THINKING_ID));
+            assert_eq!(probe(this).requests.len(), 1);
+            assert!(probe(this).saves.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn test_queued_early_thinking_becomes_final_when_it_starts(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            probe_summaries(this);
+            this.active_runs
+                .insert("s1".to_string(), "run-1".to_string());
+            for n in 1..=3 {
+                this.apply_incoming_item("s1", live_tool(n, "running"), cx);
+            }
+            this.apply_incoming_item("s1", durable_thinking("th-1", &"p".repeat(300)), cx);
+            assert_eq!(this.summary_inflight.len(), 3);
+            assert_eq!(this.summary_queue.len(), 1);
+            assert_eq!(probe(this).requests.len(), 3);
+
+            this.active_runs.clear();
+            answer(this, 0, "First tool", cx);
+            assert_eq!(probe(this).requests.len(), 4);
+            let queued_token = probe(this).requests[3].0;
+            assert_eq!(queued_token, 3);
+            assert!(!this.thinking_inflight[&queued_token].provisional);
+            assert!(
+                matches!(&probe(this).requests[3].2, summaries::SummaryAsk::Thinking(text) if text.chars().count() == 300)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn test_streaming_thinking_failure_does_not_start_a_refresh_loop(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            probe_summaries(this);
+            this.active_runs
+                .insert("s1".to_string(), "run-1".to_string());
+            this.apply_incoming_item("s1", durable_thinking("th-1", &"x".repeat(300)), cx);
+            let generation = this.summary_generation;
+            this.finish_summary(0, generation, Err("offline".to_string()), cx);
+            this.apply_incoming_item("s1", durable_thinking("th-1", &"x".repeat(1200)), cx);
+            assert_eq!(probe(this).requests.len(), 1);
+
+            this.active_runs.clear();
+            this.maybe_summarize_thinking(0, cx);
+            assert_eq!(probe(this).requests.len(), 2);
+            assert!(!this.thinking_inflight[&1].provisional);
+        });
+    }
+
+    #[gpui::test]
+    fn test_final_thinking_threshold_counts_unicode_characters(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            probe_summaries(this);
+            this.apply_incoming_item("s1", durable_thinking("th-1", &"思".repeat(199)), cx);
+            assert!(probe(this).requests.is_empty());
+            this.apply_incoming_item("s1", durable_thinking("th-1", &"思".repeat(200)), cx);
+            assert_eq!(probe(this).requests.len(), 1);
+            assert!(!this.thinking_inflight[&0].provisional);
         });
     }
 
