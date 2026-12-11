@@ -254,17 +254,27 @@ pub fn router(app_state: Arc<AppState>) -> Router<()> {
     Router::new()
         .route(
             WEB_SEARCH_PATH,
-            post(search_web).layer(from_fn_with_state(
-                app_state.clone(),
-                decrypt_request::<Value>,
-            )),
+            post(search_web)
+                .layer(from_fn_with_state(
+                    app_state.clone(),
+                    decrypt_request::<Value>,
+                ))
+                .layer(from_fn_with_state(
+                    app_state.clone(),
+                    super::email_verification_gate::require_verified_spending,
+                )),
         )
         .route(
             WEB_EXTRACT_PATH,
-            post(extract_web).layer(from_fn_with_state(
-                app_state.clone(),
-                decrypt_request::<Value>,
-            )),
+            post(extract_web)
+                .layer(from_fn_with_state(
+                    app_state.clone(),
+                    decrypt_request::<Value>,
+                ))
+                .layer(from_fn_with_state(
+                    app_state.clone(),
+                    super::email_verification_gate::require_verified_spending,
+                )),
         )
         .with_state(app_state)
 }

@@ -226,6 +226,10 @@ pub fn router(app_state: Arc<AppState>) -> Router<()> {
                 .layer(axum::middleware::from_fn_with_state(
                     app_state.clone(),
                     decrypt_request::<SystemOneBody>,
+                ))
+                .layer(axum::middleware::from_fn_with_state(
+                    app_state.clone(),
+                    super::email_verification_gate::require_verified_spending,
                 )),
         )
         .with_state(app_state)

@@ -4975,6 +4975,10 @@ pub fn router(state: Arc<AppState>) -> Router {
                 .layer(from_fn_with_state(
                     state.clone(),
                     decrypt_request::<ResponsesCreateRequest>,
+                ))
+                .layer(from_fn_with_state(
+                    state.clone(),
+                    crate::web::email_verification_gate::require_verified_spending,
                 )),
         )
         .route(
