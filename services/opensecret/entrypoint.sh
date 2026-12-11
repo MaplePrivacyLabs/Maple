@@ -152,10 +152,14 @@ log "Reading /app/APP_MODE"
 if [ -f /app/APP_MODE ]; then
     APP_MODE=""
     APP_MODE="$(cat /app/APP_MODE)" || { log "Failed to read /app/APP_MODE"; exit 1; }
+    case "$APP_MODE" in
+        dev|prod) ;;
+        *) log "ERROR: Unsupported enclave application mode"; exit 1 ;;
+    esac
     export APP_MODE
     log "Set APP_MODE=$APP_MODE from /app/APP_MODE"
 else
-    log "ERROR: /app/APP_MODE is missing. Please ensure the file exists and contains a valid mode (dev/preview/prod/custom)"
+    log "ERROR: /app/APP_MODE is missing. Please ensure the file exists and contains a valid mode (dev/prod)"
     exit 1
 fi
 
@@ -1044,7 +1048,12 @@ fi
 
 # Start the opensecret
 log "Starting opensecret..."
-RUST_LOG_STYLE=never RUST_LOG="${RUST_LOG:-info,opensecret=debug}" APP_MODE="$APP_MODE" OPENAI_API_BASE="$OPENAI_API_BASE" TINFOIL_API_KEY="$tinfoil_proxy_api_key" MAPLE_INFERENCE_API_KEY="${MAPLE_INFERENCE_API_KEY:-}" /app/opensecret &
+if [ "$APP_MODE" = prod ]; then
+    : "${RUST_LOG:=warn,opensecret=info}"
+else
+    : "${RUST_LOG:=info,opensecret=debug}"
+fi
+RUST_LOG_STYLE=never RUST_LOG="$RUST_LOG" APP_MODE="$APP_MODE" OPENAI_API_BASE="$OPENAI_API_BASE" TINFOIL_API_KEY="$tinfoil_proxy_api_key" MAPLE_INFERENCE_API_KEY="${MAPLE_INFERENCE_API_KEY:-}" /app/opensecret &
 
 # Wait for the opensecret to start
 log "Waiting for opensecret to start"

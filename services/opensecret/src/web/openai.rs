@@ -11,7 +11,7 @@ use crate::inference::{
 };
 use crate::inference_planning::{RoutePlan, RoutePlanningError};
 use crate::model_config::{
-    model_catalog_response, openai_models_response, ModelAliasTargets, ModelPlan, ReasoningEffort,
+    model_catalog_response, openai_models_response, ModelAliasTargets, ModelPlan,
 };
 use crate::models::token_usage::NewTokenUsage;
 use crate::models::users::User;
@@ -95,7 +95,10 @@ fn chat_completion_response_start_timeout(is_streaming: bool) -> Duration {
 
 const TTS_BILLING_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 const TTS_PROVIDER_TIMEOUT: Duration = Duration::from_secs(120);
-const MAX_TTS_INPUT_CHARS: usize = 100_000;
+// A full 300-word chunk with 32 characters per word fits, including separators
+// and final punctuation. Word counts alone cannot bound unbroken text.
+const MAX_TTS_INPUT_CHARS: usize = 10_000;
+const MAX_TTS_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_BOUNDED_PROVIDER_RESPONSE_BYTES: usize = 256 * 1024;
 
 const PROVIDER_MANAGED_CACHE_SALT_FIELD: &str = "cache_salt";
@@ -133,7 +136,7 @@ pub(crate) struct CompletionCaller {
 /// guests are not, and a caller over their usage limit is refused. `surface` only names the
 /// endpoint in the log line.
 pub(crate) fn completion_entitlement(
-    user_uuid: Uuid,
+    _user_uuid: Uuid,
     is_guest: bool,
     billing_access: Option<crate::billing::ChatBillingAccess>,
     surface: &str,
@@ -143,13 +146,13 @@ pub(crate) fn completion_entitlement(
     );
     if is_guest && !model_plan.is_paid() {
         error!(
-            "Guest user without a paid plan attempted to use {}: {}",
-            surface, user_uuid
+            "Guest user without a paid plan attempted to use {}",
+            surface
         );
         return Err(ApiError::Unauthorized);
     }
     if billing_access.is_some_and(|access| !access.can_use()) {
-        error!("Usage limit reached for user: {}", user_uuid);
+        error!("Usage limit reached");
         return Err(ApiError::UsageLimitReached);
     }
     Ok(model_plan)
@@ -162,20 +165,17 @@ pub(crate) fn completion_entitlement(
 /// billing cannot confirm gets a retryable 503 rather than an upgrade prompt, and never
 /// free access.
 fn ensure_chat_completions_access(
-    user_uuid: Uuid,
+    _user_uuid: Uuid,
     billing_access: Option<crate::billing::ChatBillingAccess>,
 ) -> Result<(), ApiError> {
     match billing_access {
         Some(access) if access.is_paid() => Ok(()),
         Some(_) => {
-            error!("Free plan attempted to use Chat Completions: {}", user_uuid);
+            error!("Free plan attempted to use Chat Completions");
             Err(ApiError::ModelNotAvailableOnPlan)
         }
         None => {
-            error!(
-                "Chat Completions plan could not be confirmed by billing: {}",
-                user_uuid
-            );
+            error!("Chat Completions plan could not be confirmed by billing");
             Err(ApiError::ServiceUnavailable)
         }
     }
@@ -200,399 +200,57 @@ pub(crate) async fn authorize_completion_caller(
     })
 }
 
-#[derive(Clone, Default)]
-struct CompletionRequestLogMetadata {
-    body_bytes: usize,
-    top_level_keys: usize,
-    stream: Option<bool>,
-    stream_options_include_usage: Option<bool>,
-    max_tokens_present: bool,
-    max_tokens_is_null: bool,
-    max_tokens: Option<i64>,
-    temperature: Option<f64>,
-    top_p: Option<f64>,
-    tool_choice_kind: Option<&'static str>,
-    parallel_tool_calls: Option<bool>,
-    tools_count: usize,
-    tools_json_bytes: usize,
-    include_reasoning: Option<bool>,
-    chat_template_enable_thinking: Option<bool>,
-    /// The caller's `reasoning_effort`, reduced to the known enum (or
-    /// `invalid`) so the log never carries free text.
-    reasoning_effort: Option<&'static str>,
-    messages_json_bytes: usize,
-    messages: MessageLogMetadata,
-}
-
-impl std::fmt::Debug for CompletionRequestLogMetadata {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CompletionRequestLogMetadata")
-            .field("body_bytes", &self.body_bytes)
-            .field("top_level_keys", &self.top_level_keys)
-            .field("stream", &self.stream)
-            .field(
-                "stream_options_include_usage",
-                &self.stream_options_include_usage,
-            )
-            .field("max_tokens_present", &self.max_tokens_present)
-            .field("max_tokens_is_null", &self.max_tokens_is_null)
-            .field("max_tokens", &self.max_tokens)
-            .field("temperature", &self.temperature)
-            .field("top_p", &self.top_p)
-            .field("tool_choice_kind", &self.tool_choice_kind)
-            .field("parallel_tool_calls", &self.parallel_tool_calls)
-            .field("tools_count", &self.tools_count)
-            .field("tools_json_bytes", &self.tools_json_bytes)
-            .field("include_reasoning", &self.include_reasoning)
-            .field("reasoning_effort", &self.reasoning_effort)
-            .field(
-                "chat_template_enable_thinking",
-                &self.chat_template_enable_thinking,
-            )
-            .field("messages_json_bytes", &self.messages_json_bytes)
-            .field("messages", &self.messages)
-            .finish()
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-struct MessageLogMetadata {
-    total: usize,
-    role_system: usize,
-    role_user: usize,
-    role_assistant: usize,
-    role_tool: usize,
-    role_other: usize,
-    missing_role: usize,
-    content_string: usize,
-    content_array: usize,
-    content_null: usize,
-    content_missing: usize,
-    content_other: usize,
-    empty_string_content: usize,
-    text_parts: usize,
-    image_parts: usize,
-    image_data_url_parts: usize,
-    image_remote_url_parts: usize,
-    image_other_url_parts: usize,
-    file_parts: usize,
-    unknown_parts: usize,
-    assistant_tool_call_messages: usize,
-    assistant_tool_calls: usize,
-    tool_call_args_total_bytes: usize,
-    tool_call_args_max_bytes: usize,
-    tool_calls_missing_id: usize,
-    tool_calls_duplicate_id: usize,
-    tool_calls_missing_function: usize,
-    tool_calls_missing_arguments: usize,
-    tool_messages_missing_tool_call_id: usize,
-    tool_messages_matched_tool_call_id: usize,
-    tool_messages_unmatched_tool_call_id: usize,
-    total_message_json_bytes: usize,
-    max_message_json_bytes: usize,
-    total_content_json_bytes: usize,
-    max_content_json_bytes: usize,
-}
-
-impl CompletionRequestLogMetadata {
-    fn from_body(body: &Value, body_bytes: usize) -> Self {
-        let tools = body.get("tools");
-        let messages = body.get("messages");
-
-        Self {
-            body_bytes,
-            top_level_keys: body.as_object().map(|obj| obj.len()).unwrap_or_default(),
-            stream: body.get("stream").and_then(Value::as_bool),
-            stream_options_include_usage: body
-                .get("stream_options")
-                .and_then(|opts| opts.get("include_usage"))
-                .and_then(Value::as_bool),
-            max_tokens_present: body.get("max_tokens").is_some(),
-            max_tokens_is_null: body.get("max_tokens").is_some_and(Value::is_null),
-            max_tokens: body.get("max_tokens").and_then(Value::as_i64),
-            temperature: body.get("temperature").and_then(Value::as_f64),
-            top_p: body.get("top_p").and_then(Value::as_f64),
-            tool_choice_kind: body.get("tool_choice").map(value_kind),
-            parallel_tool_calls: body.get("parallel_tool_calls").and_then(Value::as_bool),
-            tools_count: tools
-                .and_then(Value::as_array)
-                .map(Vec::len)
-                .unwrap_or_default(),
-            tools_json_bytes: tools.map(json_value_len).unwrap_or_default(),
-            include_reasoning: body.get("include_reasoning").and_then(Value::as_bool),
-            chat_template_enable_thinking: body
-                .get("chat_template_kwargs")
-                .and_then(|kwargs| kwargs.get("enable_thinking"))
-                .and_then(Value::as_bool),
-            reasoning_effort: body
-                .get(CHAT_REASONING_EFFORT_PARAM)
-                .filter(|value| !value.is_null())
-                .map(|value| {
-                    value
-                        .as_str()
-                        .and_then(ReasoningEffort::parse)
-                        .map_or("invalid", ReasoningEffort::as_str)
-                }),
-            messages_json_bytes: messages.map(json_value_len).unwrap_or_default(),
-            messages: MessageLogMetadata::from_messages(messages.and_then(Value::as_array)),
-        }
-    }
-}
-
-impl MessageLogMetadata {
-    fn from_messages(messages: Option<&Vec<Value>>) -> Self {
-        let mut metadata = Self::default();
-        let mut tool_call_ids = HashSet::new();
-        let mut tool_message_ids = Vec::new();
-
-        let Some(messages) = messages else {
-            return metadata;
-        };
-
-        metadata.total = messages.len();
-
-        for message in messages {
-            let message_json_bytes = json_value_len(message);
-            metadata.total_message_json_bytes += message_json_bytes;
-            metadata.max_message_json_bytes =
-                metadata.max_message_json_bytes.max(message_json_bytes);
-
-            match message.get("role").and_then(Value::as_str) {
-                Some("system") => metadata.role_system += 1,
-                Some("user") => metadata.role_user += 1,
-                Some("assistant") => metadata.role_assistant += 1,
-                Some("tool") => metadata.role_tool += 1,
-                Some(_) => metadata.role_other += 1,
-                None => metadata.missing_role += 1,
-            }
-
-            metadata.record_content(message.get("content"));
-            metadata.record_assistant_tool_calls(message.get("tool_calls"), &mut tool_call_ids);
-
-            if message.get("role").and_then(Value::as_str) == Some("tool") {
-                if let Some(tool_call_id) = message.get("tool_call_id").and_then(Value::as_str) {
-                    tool_message_ids.push(tool_call_id.to_string());
-                } else {
-                    metadata.tool_messages_missing_tool_call_id += 1;
-                }
-            }
-        }
-
-        for tool_message_id in tool_message_ids {
-            if tool_call_ids.contains(&tool_message_id) {
-                metadata.tool_messages_matched_tool_call_id += 1;
-            } else {
-                metadata.tool_messages_unmatched_tool_call_id += 1;
-            }
-        }
-
-        metadata
-    }
-
-    fn record_content(&mut self, content: Option<&Value>) {
-        let Some(content) = content else {
-            self.content_missing += 1;
-            return;
-        };
-
-        let content_json_bytes = json_value_len(content);
-        self.total_content_json_bytes += content_json_bytes;
-        self.max_content_json_bytes = self.max_content_json_bytes.max(content_json_bytes);
-
-        match content {
-            Value::Null => self.content_null += 1,
-            Value::String(text) => {
-                self.content_string += 1;
-                if text.is_empty() {
-                    self.empty_string_content += 1;
-                }
-            }
-            Value::Array(parts) => {
-                self.content_array += 1;
-                for part in parts {
-                    self.record_content_part(part);
-                }
-            }
-            _ => self.content_other += 1,
-        }
-    }
-
-    fn record_content_part(&mut self, part: &Value) {
-        match part.get("type").and_then(Value::as_str) {
-            Some("text") | Some("input_text") => self.text_parts += 1,
-            _ if is_image_part(part) => {
-                self.image_parts += 1;
-                match image_part_url(part) {
-                    Some(url) if url.starts_with("data:") => self.image_data_url_parts += 1,
-                    Some(url) if url.starts_with("http://") || url.starts_with("https://") => {
-                        self.image_remote_url_parts += 1;
-                    }
-                    Some(_) => self.image_other_url_parts += 1,
-                    None => self.image_other_url_parts += 1,
-                }
-            }
-            Some("file") | Some("input_file") => self.file_parts += 1,
-            _ => self.unknown_parts += 1,
-        }
-    }
-
-    fn record_assistant_tool_calls(
-        &mut self,
-        tool_calls: Option<&Value>,
-        tool_call_ids: &mut HashSet<String>,
-    ) {
-        let Some(tool_calls) = tool_calls.and_then(Value::as_array) else {
-            return;
-        };
-
-        if !tool_calls.is_empty() {
-            self.assistant_tool_call_messages += 1;
-        }
-
-        for tool_call in tool_calls {
-            self.assistant_tool_calls += 1;
-
-            match tool_call.get("id").and_then(Value::as_str) {
-                Some(id) => {
-                    if !tool_call_ids.insert(id.to_string()) {
-                        self.tool_calls_duplicate_id += 1;
-                    }
-                }
-                None => self.tool_calls_missing_id += 1,
-            }
-
-            let Some(function) = tool_call.get("function") else {
-                self.tool_calls_missing_function += 1;
-                self.tool_calls_missing_arguments += 1;
-                continue;
-            };
-
-            match function.get("arguments") {
-                Some(Value::String(arguments)) => {
-                    let argument_bytes = arguments.len();
-                    self.tool_call_args_total_bytes += argument_bytes;
-                    self.tool_call_args_max_bytes =
-                        self.tool_call_args_max_bytes.max(argument_bytes);
-                }
-                Some(arguments) => {
-                    let argument_bytes = json_value_len(arguments);
-                    self.tool_call_args_total_bytes += argument_bytes;
-                    self.tool_call_args_max_bytes =
-                        self.tool_call_args_max_bytes.max(argument_bytes);
-                }
-                None => self.tool_calls_missing_arguments += 1,
-            }
-        }
-    }
-}
-
-fn value_kind(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "bool",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
-    }
-}
-
-fn json_value_len(value: &Value) -> usize {
-    serde_json::to_vec(value)
-        .map(|bytes| bytes.len())
-        .unwrap_or_default()
-}
-
-fn image_part_url(part: &Value) -> Option<&str> {
-    part.get("image_url")
-        .and_then(|image| {
-            image
-                .get("url")
-                .and_then(Value::as_str)
-                .or_else(|| image.as_str())
-        })
-        .or_else(|| part.get("image").and_then(Value::as_str))
-}
-
-/// Request structure for TTS (Text-to-Speech) endpoints
-#[derive(Debug, Clone, serde::Deserialize)]
-#[serde(transparent)]
-struct TTSRequest {
-    provider_payload: serde_json::Map<String, Value>,
-}
-
 const VOXTRAL_TTS_MODEL: &str = "voxtral-tts";
 const DEFAULT_VOXTRAL_TTS_VOICE: &str = "neutral_female";
-const VOXTRAL_TTS_VOICE_CONDITIONING_FIELDS: [&str; 4] =
-    ["voice", "speaker", "ref_audio", "references"];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-enum TTSRequestValidationError {
-    #[error("input text is empty")]
-    EmptyInput,
-    #[error("input text exceeds the maximum length")]
-    InputTooLong,
-    #[error("unsupported TTS model")]
-    UnsupportedModel,
-}
-
-#[derive(Debug, PartialEq)]
-struct PreparedTTSRequest {
+// Re-serialize only these fields. In particular, provider-specific conditioning,
+// reference audio, generation controls and streaming overrides are not app inputs.
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct TTSRequest {
+    input: String,
+    #[serde(default = "default_tts_model")]
     model: String,
-    voice_for_log: String,
-    provider_payload: Value,
+    #[serde(default = "default_tts_voice")]
+    voice: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speed: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<String>,
 }
 
-fn prepare_tts_request(
-    mut request: TTSRequest,
-) -> Result<PreparedTTSRequest, TTSRequestValidationError> {
-    let Some(input) = request
-        .provider_payload
-        .get("input")
-        .and_then(Value::as_str)
-    else {
-        return Err(TTSRequestValidationError::EmptyInput);
-    };
-    if input.trim().is_empty() {
-        return Err(TTSRequestValidationError::EmptyInput);
-    }
-    if input.chars().count() > MAX_TTS_INPUT_CHARS {
-        return Err(TTSRequestValidationError::InputTooLong);
-    }
+fn default_tts_model() -> String {
+    VOXTRAL_TTS_MODEL.into()
+}
 
-    if let Some(model) = request.provider_payload.get("model") {
-        if model.as_str() != Some(VOXTRAL_TTS_MODEL) {
-            return Err(TTSRequestValidationError::UnsupportedModel);
+fn default_tts_voice() -> String {
+    DEFAULT_VOXTRAL_TTS_VOICE.into()
+}
+
+impl TTSRequest {
+    fn validate(&self) -> Result<(), ApiError> {
+        if self.input.chars().nth(MAX_TTS_INPUT_CHARS).is_some() {
+            return Err(ApiError::PayloadTooLarge);
         }
+        // A short preset identifier, never a URI, data URL or reference sample.
+        if self.input.trim().is_empty()
+            || self.model != VOXTRAL_TTS_MODEL
+            || self.voice.is_empty()
+            || self.voice.len() > 64
+            || !self
+                .voice
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            || self.speed.is_some_and(|s| !(0.5..=2.0).contains(&s))
+            || !matches!(
+                self.response_format.as_deref(),
+                None | Some("wav" | "mp3" | "opus" | "aac" | "flac" | "pcm")
+            )
+        {
+            return Err(ApiError::BadRequest);
+        }
+        Ok(())
     }
-
-    let provider_payload = &mut request.provider_payload;
-    provider_payload
-        .entry("model".to_string())
-        .or_insert_with(|| Value::String(VOXTRAL_TTS_MODEL.to_string()));
-
-    if !VOXTRAL_TTS_VOICE_CONDITIONING_FIELDS
-        .iter()
-        .any(|field| provider_payload.contains_key(*field))
-    {
-        provider_payload.insert(
-            "voice".to_string(),
-            Value::String(DEFAULT_VOXTRAL_TTS_VOICE.to_string()),
-        );
-    }
-
-    let voice_for_log = match provider_payload.get("voice") {
-        Some(Value::String(voice)) => voice.clone(),
-        Some(Value::Null) => "<null>".to_string(),
-        Some(_) => "<non-string>".to_string(),
-        None => "<provider-conditioned>".to_string(),
-    };
-
-    Ok(PreparedTTSRequest {
-        model: VOXTRAL_TTS_MODEL.to_string(),
-        voice_for_log,
-        provider_payload: Value::Object(request.provider_payload),
-    })
 }
 
 /// Request structure for embeddings endpoints
@@ -650,15 +308,12 @@ fn ensure_embeddings_access(
     billing_access: Option<crate::billing::ChatBillingAccess>,
 ) -> Result<(), ApiError> {
     let Some(access) = billing_access else {
-        error!(
-            "Embeddings plan could not be confirmed by billing: {}",
-            user_uuid
-        );
+        error!("Embeddings plan could not be confirmed by billing");
         return Err(ApiError::ServiceUnavailable);
     };
     completion_entitlement(user_uuid, is_guest, Some(access), "embeddings")?;
     if !access.is_paid() {
-        error!("Free plan attempted to use embeddings: {}", user_uuid);
+        error!("Free plan attempted to use embeddings");
         return Err(ApiError::ModelNotAvailableOnPlan);
     }
     Ok(())
@@ -1156,7 +811,7 @@ fn record_attempt_outcome(
     match outcome {
         AttemptOutcome::ResponseStarted { attempt, status } => {
             let route_key = attempt.route.route_key();
-            debug!(
+            info!(
                 "Inference attempt response started: request_id={}, execution_id={}, attempt_id={}, provider={}, public_model={}, provider_model={}, response_model={}, route_provider={}, route_model={}, source={:?}, bucket={:?}, status={}",
                 attempt.request_id,
                 attempt.execution_id,
@@ -1210,7 +865,7 @@ fn log_attempt_terminal(
         shadow_report.mutated
     );
     match terminal {
-        AttemptTerminal::Completed { evidence, .. } => debug!(
+        AttemptTerminal::Completed { evidence, .. } => info!(
             "Inference attempt completed: request_id={}, execution_id={}, attempt_id={}, provider={}, public_model={}, provider_model={}, evidence={:?}",
             attempt.request_id,
             attempt.execution_id,
@@ -1507,7 +1162,7 @@ async fn process_completion_stream_with_frame_limit(
                                 attempt.request_id,
                                 attempt.execution_id,
                                 attempt.attempt_id,
-                                error
+                                crate::log_redaction::JsonErrorSummary(&error)
                             );
                                 return finish_stream_processing(
                                     &mut usage_accumulator,
@@ -1634,7 +1289,7 @@ async fn publish_stream_usage(
     if !finalization.is_provider_done() {
         warn!(
             "Finalizing streaming usage from terminal fallback: trigger={:?}, provider={}, model={}",
-            finalization, provider, billing_context.model_name
+            finalization, provider, crate::log_redaction::model(&billing_context.model_name)
         );
     }
 
@@ -1665,10 +1320,15 @@ pub fn router(app_state: Arc<AppState>) -> Router<()> {
         )
         .route(
             "/v1/models/catalog",
-            get(proxy_model_catalog).layer(axum::middleware::from_fn_with_state(
-                app_state.clone(),
-                decrypt_request::<()>,
-            )),
+            get(proxy_model_catalog)
+                .layer(axum::middleware::from_fn_with_state(
+                    app_state.rate_limits.model_catalog.clone(),
+                    super::rate_limit::enforce_user,
+                ))
+                .layer(axum::middleware::from_fn_with_state(
+                    app_state.clone(),
+                    decrypt_request::<()>,
+                )),
         )
         .route(
             "/v1/audio/speech",
@@ -1676,6 +1336,10 @@ pub fn router(app_state: Arc<AppState>) -> Router<()> {
                 .layer(axum::middleware::from_fn_with_state(
                     app_state.clone(),
                     super::email_verification_gate::require_verified_spending,
+                ))
+                .layer(axum::middleware::from_fn_with_state(
+                    app_state.rate_limits.tts.clone(),
+                    super::rate_limit::enforce_user,
                 ))
                 .layer(axum::middleware::from_fn_with_state(
                     app_state.clone(),
@@ -1688,6 +1352,10 @@ pub fn router(app_state: Arc<AppState>) -> Router<()> {
                 .layer(axum::middleware::from_fn_with_state(
                     app_state.clone(),
                     super::email_verification_gate::require_verified_spending,
+                ))
+                .layer(axum::middleware::from_fn_with_state(
+                    app_state.rate_limits.transcription.clone(),
+                    super::rate_limit::enforce_user,
                 ))
                 .layer(axum::middleware::from_fn_with_state(
                     app_state.clone(),
@@ -1884,7 +1552,7 @@ pub(crate) fn resolve_inference_model<'a>(
         Err(AutoModelError::PreferredModelNotConfigured) => {
             error!(
                 "Auto tier's preferred model has no configured Router v2 route: selector={}, preferred_model={}",
-                request.requested_model_id, request.alias_target
+                crate::log_redaction::model(request.requested_model_id), crate::log_redaction::model(request.alias_target)
             );
             Err(ApiError::InternalServerError)
         }
@@ -2172,7 +1840,7 @@ async fn proxy_openai(
                 reselected = true;
                 info!(
                     "Chat Auto model lost its routes before send; deciding again without it: selector={}, model={}, retry_after_seconds={:?}",
-                    requested_model_name,
+                    crate::log_redaction::model(&requested_model_name),
                     model_name,
                     retry_after.map(|hint| hint.as_secs())
                 );
@@ -2184,7 +1852,8 @@ async fn proxy_openai(
         if requested_model_name != model_name {
             debug!(
                 "Resolved chat model {} to {}",
-                requested_model_name, model_name
+                crate::log_redaction::model(&requested_model_name),
+                crate::log_redaction::model(&model_name)
             );
         }
         let mut request_body = if can_reselect {
@@ -2219,7 +1888,7 @@ async fn proxy_openai(
                 reselected = true;
                 info!(
                     "Chat Auto model lost its first-send claim; deciding again without it: selector={}, model={}, retry_after_seconds={:?}",
-                    requested_model_name,
+                    crate::log_redaction::model(&requested_model_name),
                     model_name,
                     retry_after.map(|hint| hint.as_secs())
                 );
@@ -2414,12 +2083,12 @@ fn retain_active_route_after_shadow_observation(
 
 fn provider_routing_api_error(error: ProviderRoutingError) -> ApiError {
     match error {
-        ProviderRoutingError::UnsupportedModel(model) => {
-            error!("Unsupported completion model requested: {}", model);
+        ProviderRoutingError::UnsupportedModel(_) => {
+            error!("Unsupported completion model requested");
             ApiError::BadRequest
         }
-        ProviderRoutingError::NoEligibleRoute(model) => {
-            error!("No eligible provider route for completion model: {}", model);
+        ProviderRoutingError::NoEligibleRoute(_) => {
+            error!("No eligible provider route for completion model");
             ApiError::InternalServerError
         }
         ProviderRoutingError::CapacityUnavailable { model, retry_after } => {
@@ -2507,7 +2176,7 @@ pub(crate) async fn prepare_completion_request(
         intent.selection_mode.is_auto(),
         intent.surface,
         intent.workload_class,
-        intent.requested_model_id,
+        crate::log_redaction::model(&intent.requested_model_id),
         intent.preferred_model_id(),
         route.public_model_id,
         intent.auto_model_reason().map(|reason| reason.as_str()),
@@ -2997,7 +2666,7 @@ async fn get_chat_completion_response_with_options(
             pinned.intent.request_id,
             pinned.intent.public_model_id,
             pinned.public_model_id(),
-            body_model_name
+            crate::log_redaction::model(&body_model_name)
         );
         return Err(ApiError::InternalServerError.into());
     }
@@ -3012,7 +2681,7 @@ async fn get_chat_completion_response_with_options(
         error!(
             "Probe recovery changed the prepared public model: request_id={}, prepared_model={}, selected_model={}",
             pinned.intent.request_id,
-            body_model_name,
+            crate::log_redaction::model(&body_model_name),
             selected_route.public_model_id
         );
         drop(probe);
@@ -3037,7 +2706,7 @@ async fn get_chat_completion_response_with_options(
     // Prepare one logical model-turn execution. The provider transport may
     // report more than one attempt when Tinfoil safely refreshes a stale
     // attested route after a proven pre-connect failure.
-    debug!(
+    info!(
         "Sending inference execution: request_id={}, execution_id={}, routing_mode=V2, public_model={}, provider_model={}, provider={}",
         execution.request_id,
         execution.execution_id,
@@ -3049,7 +2718,6 @@ async fn get_chat_completion_response_with_options(
     let (response, successful_provider, attempt, terminal_guard) = {
         let mut request_body = modified_body.clone();
         let proxy_config = selected_route.proxy.clone();
-        let provider_model_name = selected_route.provider_model_id.clone();
 
         ensure_stream_usage(&mut request_body);
 
@@ -3084,18 +2752,6 @@ async fn get_chat_completion_response_with_options(
                 });
             }
         };
-        let request_log_metadata =
-            CompletionRequestLogMetadata::from_body(&request_body_value, request_body_json.len());
-
-        debug!(
-            "Completion request metadata before provider call: request_id={}, execution_id={}, provider={}, model={}, metadata={:?}",
-            execution.request_id,
-            execution.execution_id,
-            proxy_config.provider_name,
-            provider_model_name,
-            request_log_metadata
-        );
-
         log_selected_inference_route(pinned, &attempt);
         terminal_guard.set_stage(AttemptStage::AwaitingResponse);
         let ProviderSendTrace {
@@ -3145,13 +2801,12 @@ async fn get_chat_completion_response_with_options(
             Err(err) => {
                 let failure = attempt_failure_from_provider_error(&err);
                 error!(
-                    "Completion provider attempt failed: request_id={}, execution_id={}, attempt_id={}, kind={:?}, stage={:?}, metadata={:?}",
+                    "Completion provider attempt failed: request_id={}, execution_id={}, attempt_id={}, kind={:?}, stage={:?}",
                     attempt.request_id,
                     attempt.execution_id,
                     attempt.attempt_id,
                     failure.kind,
-                    failure.stage,
-                    request_log_metadata
+                    failure.stage
                 );
                 let public_error = public_completion_error(&err, &failure);
                 let terminal = AttemptTerminal::Failed { attempt, failure };
@@ -3350,7 +3005,7 @@ pub(crate) fn ensure_completion_model_access(
     if !model_plan.allows_model(model_name) {
         error!(
             "Paid completion model requested without entitlement: {}",
-            model_name
+            crate::log_redaction::model(model_name)
         );
         return Err(ApiError::ModelNotAvailableOnPlan);
     }
@@ -3602,18 +3257,6 @@ pub(crate) async fn publish_usage_event_internal(
         BigDecimal::from_str("0.0000053").unwrap() * BigDecimal::from(usage.completion_tokens);
     let total_cost = input_cost + output_cost;
 
-    info!(
-        "Chat completion usage for user {}: model={}, provider={}, prompt_tokens={}, cached_prompt_tokens={}, completion_tokens={}, total_tokens={}, estimated_cost={}",
-        user.uuid,
-        billing_context.model_name,
-        provider_name,
-        usage.prompt_tokens,
-        usage.cached_prompt_tokens.unwrap_or(0),
-        usage.completion_tokens,
-        usage.prompt_tokens + usage.completion_tokens,
-        total_cost
-    );
-
     // Spawn background task for DB + SQS
     let state_clone = state.clone();
     let user_id = user.uuid;
@@ -3633,32 +3276,15 @@ pub(crate) async fn publish_usage_event_internal(
             error!("Failed to save token usage: {:?}", e);
         }
 
-        let cached_input_tokens = usage.cached_prompt_tokens;
-
         // Post event to SQS if configured
         if let Some(publisher) = &state_clone.sqs_publisher {
             let event =
                 build_usage_event(user_id, usage, total_cost, provider_name, &billing_context);
 
-            debug!(
-                "Prepared SQS usage event: user_uuid={}, provider={}, model={}, input_tokens={}, output_tokens={}, cached_input_tokens={:?}",
-                event.user_id,
-                event.provider_name,
-                event.model_name,
-                event.input_tokens,
-                event.output_tokens,
-                event.cached_input_tokens
-            );
-
             match publisher.publish_event(event).await {
                 Ok(_) => debug!("published usage event successfully"),
                 Err(e) => error!("error publishing usage event: {e}"),
             }
-        } else {
-            debug!(
-                "SQS publisher not configured; usage event would include cached_input_tokens={:?}",
-                cached_input_tokens
-            );
         }
     });
 }
@@ -3803,24 +3429,25 @@ async fn proxy_model_catalog(
 }
 
 const TRANSCRIPTION_BILLING_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_CONCURRENT_TRANSCRIPTIONS: usize = 4;
+const MAX_CONCURRENT_PER_AUDIO_ROUTE: usize = 4;
 
-/// Admission is held for the whole provider send and response read. At most four
-/// account IDs are retained, and cancellation releases both account and capacity.
-struct TranscriptionAdmission {
+/// Speech and transcription each have an independent pool. Hold capacity from
+/// provider send through response collection. Cancellation releases both the
+/// account and global slot without leaving a waiting queue.
+struct AudioAdmission {
     accounts: Mutex<HashSet<Uuid>>,
     permits: Arc<Semaphore>,
 }
 
-impl TranscriptionAdmission {
+impl AudioAdmission {
     fn new() -> Self {
         Self {
             accounts: Mutex::new(HashSet::new()),
-            permits: Arc::new(Semaphore::new(MAX_CONCURRENT_TRANSCRIPTIONS)),
+            permits: Arc::new(Semaphore::new(MAX_CONCURRENT_PER_AUDIO_ROUTE)),
         }
     }
 
-    fn try_acquire(&self, account: Uuid) -> Result<TranscriptionPermit<'_>, ApiError> {
+    fn try_acquire(&self, account: Uuid) -> Result<AudioPermit<'_>, ApiError> {
         let mut accounts = self
             .accounts
             .lock()
@@ -3834,7 +3461,7 @@ impl TranscriptionAdmission {
             .try_acquire_owned()
             .map_err(|_| ApiError::ServiceUnavailable)?;
         accounts.insert(account);
-        Ok(TranscriptionPermit {
+        Ok(AudioPermit {
             admission: self,
             account,
             _permit: permit,
@@ -3842,13 +3469,13 @@ impl TranscriptionAdmission {
     }
 }
 
-struct TranscriptionPermit<'a> {
-    admission: &'a TranscriptionAdmission,
+struct AudioPermit<'a> {
+    admission: &'a AudioAdmission,
     account: Uuid,
     _permit: OwnedSemaphorePermit,
 }
 
-impl Drop for TranscriptionPermit<'_> {
+impl Drop for AudioPermit<'_> {
     fn drop(&mut self) {
         self.admission
             .accounts
@@ -3915,14 +3542,14 @@ mod transcription_access_tests {
 
     #[test]
     fn admission_bounds_accounts_and_global_work_and_releases_on_drop() {
-        let admission = TranscriptionAdmission::new();
+        let admission = AudioAdmission::new();
         let first_account = Uuid::new_v4();
         let first = admission.try_acquire(first_account).expect("first account");
         assert!(matches!(
             admission.try_acquire(first_account),
             Err(ApiError::TooManyRequests)
         ));
-        let others = (1..MAX_CONCURRENT_TRANSCRIPTIONS)
+        let others = (1..MAX_CONCURRENT_PER_AUDIO_ROUTE)
             .map(|_| {
                 admission
                     .try_acquire(Uuid::new_v4())
@@ -3943,7 +3570,7 @@ mod transcription_access_tests {
 
     #[tokio::test]
     async fn cancelling_work_releases_account_and_capacity() {
-        let admission = Arc::new(TranscriptionAdmission::new());
+        let admission = Arc::new(AudioAdmission::new());
         let account = Uuid::new_v4();
         let owned = admission.clone();
         let (started, ready) = tokio::sync::oneshot::channel();
@@ -3979,29 +3606,21 @@ async fn proxy_transcription(
     )
     .await?;
 
-    static ADMISSION: OnceLock<TranscriptionAdmission> = OnceLock::new();
+    static ADMISSION: OnceLock<AudioAdmission> = OnceLock::new();
     let _permit = ADMISSION
-        .get_or_init(TranscriptionAdmission::new)
+        .get_or_init(AudioAdmission::new)
         .try_acquire(user.uuid)?;
     let prepared = transcription::prepare(request).map_err(ApiError::Transcription)?;
-    let file_bytes = prepared.file_size();
-    let audio_seconds = prepared.audio_seconds();
     let provider = state
         .proxy_router
         .continuum_proxy()
         .ok_or(ApiError::ServiceUnavailable)?;
-    let started = std::time::Instant::now();
     let response = transcription::execute(&state.provider_client, &provider, prepared)
         .await
         .map_err(ApiError::Transcription)?;
     info!(
-        user_uuid = %user.uuid,
         provider = "continuum",
         model = transcription::MODEL,
-        file_bytes,
-        audio_seconds,
-        billed_seconds = response["usage"]["seconds"].as_f64(),
-        elapsed_ms = started.elapsed().as_millis(),
         "Included transcription completed"
     );
 
@@ -4009,91 +3628,44 @@ async fn proxy_transcription(
     encrypt_response(&state, &session_id, &response).await
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TTSBillingAccess {
-    Allowed,
-    FreeOrExhausted,
-    Unavailable,
-}
-
-fn tts_billing_access_decision(access: TTSBillingAccess) -> Result<(), ApiError> {
-    match access {
-        TTSBillingAccess::Allowed => Ok(()),
-        TTSBillingAccess::FreeOrExhausted => Err(ApiError::UsageLimitReached),
-        TTSBillingAccess::Unavailable => Err(ApiError::ServiceUnavailable),
+async fn ensure_paid_tts_access(
+    billing: Option<&crate::billing::BillingClient>,
+    account: Uuid,
+    auth_method: AuthMethod,
+) -> Result<(), ApiError> {
+    let billing = billing.ok_or(ApiError::ServiceUnavailable)?;
+    // API credits alone do not confer a subscription, nor does a paid
+    // subscription grant permission to use an exhausted pool.
+    let access = timeout(
+        TTS_BILLING_CHECK_TIMEOUT,
+        billing.chat_access(account, auth_method == AuthMethod::ApiKey),
+    )
+    .await
+    .map_err(|_| ApiError::ServiceUnavailable)?
+    .map_err(|_| ApiError::ServiceUnavailable)?;
+    if !access.is_paid() || !access.can_use() {
+        return Err(ApiError::UsageLimitReached);
     }
-}
-
-async fn ensure_paid_tts_access(state: &AppState, user: &User) -> Result<(), ApiError> {
-    let access = if let Some(billing_client) = &state.billing_client {
-        match timeout(
-            TTS_BILLING_CHECK_TIMEOUT,
-            billing_client.can_user_use_paid_features(user.uuid),
-        )
-        .await
-        {
-            Ok(Ok(true)) => TTSBillingAccess::Allowed,
-            Ok(Ok(false)) => TTSBillingAccess::FreeOrExhausted,
-            Ok(Err(_)) => {
-                warn!(
-                    user_uuid = %user.uuid,
-                    "TTS billing entitlement check failed"
-                );
-                TTSBillingAccess::Unavailable
-            }
-            Err(_) => {
-                warn!(
-                    user_uuid = %user.uuid,
-                    timeout_seconds = TTS_BILLING_CHECK_TIMEOUT.as_secs(),
-                    "TTS billing entitlement check timed out"
-                );
-                TTSBillingAccess::Unavailable
-            }
-        }
-    } else {
-        warn!(
-            user_uuid = %user.uuid,
-            "TTS requested while the billing client is unavailable"
-        );
-        TTSBillingAccess::Unavailable
-    };
-
-    let result = tts_billing_access_decision(access);
-    if result.is_err() {
-        warn!(
-            user_uuid = %user.uuid,
-            access = ?access,
-            "Denied paid TTS access"
-        );
-    }
-    result
+    Ok(())
 }
 
 async fn proxy_tts(
     State(state): State<Arc<AppState>>,
     axum::Extension(user): axum::Extension<User>,
-    axum::Extension(_auth_method): axum::Extension<AuthMethod>,
+    axum::Extension(auth_method): axum::Extension<AuthMethod>,
     Decrypted(tts_request): Decrypted<TTSRequest>,
 ) -> Result<Response, ApiError> {
-    let prepared = prepare_tts_request(tts_request).map_err(|validation_error| {
-        warn!(
-            error = %validation_error,
-            "Rejected invalid TTS request"
-        );
-        match validation_error {
-            TTSRequestValidationError::InputTooLong => ApiError::PayloadTooLarge,
-            _ => ApiError::BadRequest,
-        }
-    })?;
-    ensure_paid_tts_access(&state, &user).await?;
+    tts_request.validate()?;
+    ensure_paid_tts_access(state.billing_client.as_ref(), user.uuid, auth_method).await?;
 
+    static ADMISSION: OnceLock<AudioAdmission> = OnceLock::new();
+    let _permit = ADMISSION
+        .get_or_init(AudioAdmission::new)
+        .try_acquire(user.uuid)?;
     let proxy_config = state.proxy_router.get_tinfoil_proxy();
-    let request_body = serde_json::to_vec(&prepared.provider_payload).map_err(|e| {
-        error!("Failed to serialize TTS request: {:?}", e);
-        ApiError::InternalServerError
-    })?;
-
-    let (body_bytes, response_content_type) = timeout(TTS_PROVIDER_TIMEOUT, async {
+    let request_body =
+        serde_json::to_vec(&tts_request).map_err(|_| ApiError::InternalServerError)?;
+    let response = timeout(TTS_PROVIDER_TIMEOUT, async {
         let res = state
             .provider_client
             .send(
@@ -4103,63 +3675,41 @@ async fn proxy_tts(
                     .body(request_body),
             )
             .await
-            .map_err(|e| {
-                error!("Failed to create TTS request: {:?}", e);
-                ApiError::from(e)
-            })?;
-
-        if !res.is_success() {
-            error!(
-                model = %prepared.model,
-                status = res.status_code(),
-                "TTS provider returned a non-success status"
-            );
-            return Err(ApiError::InternalServerError);
-        }
-
-        let content_type = res
-            .content_type()
-            .unwrap_or("application/octet-stream")
-            .to_string();
-        let body_bytes = res.bytes().await.map_err(|e| {
-            error!("Failed to read TTS response body: {:?}", e);
-            ApiError::InternalServerError
-        })?;
-        Ok((body_bytes, content_type))
+            .map_err(ApiError::from)?;
+        tts_provider_response(res).await
     })
     .await
     .map_err(|_| {
-        error!(
-            model = %prepared.model,
-            timeout_seconds = TTS_PROVIDER_TIMEOUT.as_secs(),
-            "TTS provider request timed out"
-        );
+        error!("TTS provider request timed out");
         ApiError::InternalServerError
     })??;
+    info!(model = VOXTRAL_TTS_MODEL, "TTS response completed");
+    Ok(response)
+}
 
-    let is_json_response = serde_json::from_slice::<Value>(&body_bytes).is_ok();
-    if is_json_response {
-        warn!(
-            model = %prepared.model,
-            voice = %prepared.voice_for_log,
-            response_bytes = body_bytes.len(),
-            "TTS provider returned a successful JSON response"
+async fn tts_provider_response(res: ProviderResponse) -> Result<Response, ApiError> {
+    if !res.is_success() {
+        error!(
+            status = res.status_code(),
+            "TTS provider returned a non-success status"
         );
-    } else {
-        info!(
-            model = %prepared.model,
-            voice = %prepared.voice_for_log,
-            content_type = %response_content_type,
-            audio_bytes = body_bytes.len(),
-            "TTS synthesis succeeded"
-        );
+        return Err(ApiError::InternalServerError);
     }
-
-    // The gateway encrypts the complete logical HTTP response, so the
-    // provider's native audio or JSON bytes pass through unchanged.
+    let content_type = res
+        .content_type()
+        .unwrap_or("application/octet-stream")
+        .to_owned();
+    let body = collect_bounded_provider_response_body(res.bytes_stream(), MAX_TTS_RESPONSE_BYTES)
+        .await
+        .map_err(|error| {
+            error!(%error, "Failed to read bounded TTS response");
+            ApiError::InternalServerError
+        })?;
+    // Preserve native audio and the provider's existing JSON response
+    // contract without parsing or logging a second copy of the body.
     Response::builder()
-        .header(header::CONTENT_TYPE, response_content_type)
-        .body(Body::from(body_bytes))
+        .header(header::CONTENT_TYPE, content_type)
+        .body(Body::from(body))
         .map_err(|_| ApiError::InternalServerError)
 }
 
@@ -7064,210 +6614,137 @@ mod tests {
         assert!(ensure_completion_model_access("not-a-real-model", ModelPlan::Free).is_ok());
     }
 
-    fn tts_request(payload: Value) -> TTSRequest {
-        serde_json::from_value(payload).unwrap()
+    fn validated_tts_payload(body: Value) -> Result<Value, ApiError> {
+        let input: TTSRequest = serde_json::from_value(body).map_err(|_| ApiError::BadRequest)?;
+        input.validate()?;
+        Ok(serde_json::to_value(input).unwrap())
     }
 
     #[test]
-    fn voxtral_is_the_default_tts_model_with_a_minimal_payload() {
-        let request = tts_request(json!({
-            "input": "Privacy-safe speech",
-        }));
-
-        let prepared = prepare_tts_request(request).unwrap();
-        assert_eq!(prepared.model, VOXTRAL_TTS_MODEL);
-        assert_eq!(prepared.voice_for_log, DEFAULT_VOXTRAL_TTS_VOICE);
+    fn tts_defaults_and_shipped_read_aloud_chunks_are_preserved() {
         assert_eq!(
-            prepared.provider_payload,
-            json!({
-                "model": VOXTRAL_TTS_MODEL,
-                "voice": DEFAULT_VOXTRAL_TTS_VOICE,
-                "input": "Privacy-safe speech",
-            })
+            validated_tts_payload(json!({"input": "Hello"})).unwrap(),
+            json!({"input": "Hello", "model": "voxtral-tts", "voice": "neutral_female"})
         );
-        assert_eq!(
-            prepared.provider_payload.as_object().unwrap().len(),
-            3,
-            "Voxtral payloads should contain only model, voice, and input"
-        );
-    }
-
-    #[test]
-    fn tts_request_is_an_exact_passthrough_when_defaults_are_present() {
-        let payload = json!({
-            "input": "Privacy-safe speech",
-            "model": VOXTRAL_TTS_MODEL,
-            "voice": "neutral_male",
-            "speed": 1.2,
-            "response_format": "flac",
-            "stream": false,
-            "stream_format": "audio",
-            "task_type": "CustomVoice",
-            "max_new_tokens": 2048,
-            "seed": 42,
-            "language": "fr",
-            "instructions": "Speak warmly",
-            "ref_audio": "data:audio/wav;base64,UklGRg==",
-            "ref_text": "Reference text",
-            "ref_audio_2": "data:audio/wav;base64,UklGRg==",
-            "ambient_sound": "quiet room",
-            "duration_seconds": 4.5,
-            "x_vector_only_mode": false,
-            "speaker_embedding": [0.1, 0.2],
-            "initial_codec_chunk_frames": 4,
-            "non_streaming_mode": true,
-            "word_timestamps": false,
-            "extra_params": {"cfg_alpha": 0.5},
-        });
-        let prepared = prepare_tts_request(tts_request(payload.clone())).unwrap();
-
-        assert_eq!(prepared.voice_for_log, "neutral_male");
-        assert_eq!(prepared.provider_payload, payload);
-    }
-
-    #[test]
-    fn tts_preserves_unknown_future_parameters_and_provider_validates_voice() {
-        let payload = json!({
-            "input": "Privacy-safe speech",
-            "model": VOXTRAL_TTS_MODEL,
-            "voice": "future_provider_voice",
-            "future_top_level": {"nested": [1, true, "value"]},
-        });
-        let prepared = prepare_tts_request(tts_request(payload.clone())).unwrap();
-
-        assert_eq!(prepared.voice_for_log, "future_provider_voice");
-        assert_eq!(prepared.provider_payload, payload);
-    }
-
-    #[test]
-    fn tts_preserves_speed_and_explicit_nulls() {
-        let payload = json!({
-            "input": "Privacy-safe speech",
-            "model": VOXTRAL_TTS_MODEL,
-            "voice": null,
-            "speed": 1.2,
-            "language": null,
-            "instructions": null,
-            "ref_audio": null,
-            "ref_text": null,
-            "speaker_embedding": null,
-            "max_new_tokens": null,
-            "seed": null,
-            "extra_params": null,
-            "future_optional": null,
-        });
-        let prepared = prepare_tts_request(tts_request(payload.clone())).unwrap();
-
-        assert_eq!(prepared.voice_for_log, "<null>");
-        assert_eq!(prepared.provider_payload, payload);
-    }
-
-    #[test]
-    fn tts_defaults_voice_only_without_voice_conditioning() {
-        for payload in [
-            json!({
-                "input": "Privacy-safe speech",
-                "speaker": "provider-speaker-id",
-            }),
-            json!({
-                "input": "Privacy-safe speech",
-                "ref_audio": "data:audio/wav;base64,UklGRg==",
-            }),
-            json!({
-                "input": "Privacy-safe speech",
-                "references": [{
-                    "audio_path": "data:audio/wav;base64,UklGRg==",
-                    "text": "Reference text",
-                }],
-            }),
-            json!({
-                "input": "Privacy-safe speech",
-                "speaker": null,
-            }),
+        for (voice, speed) in [
+            ("fr_female", 0.5),
+            ("casual_female", 1.2),
+            ("neutral_male", 2.0),
         ] {
-            let prepared = prepare_tts_request(tts_request(payload.clone())).unwrap();
-            let provider_payload = prepared.provider_payload.as_object().unwrap();
-
-            assert_eq!(
-                provider_payload.get("model"),
-                Some(&json!(VOXTRAL_TTS_MODEL))
-            );
-            assert!(!provider_payload.contains_key("voice"));
-            for (key, value) in payload.as_object().unwrap() {
-                assert_eq!(provider_payload.get(key), Some(value));
+            // Both clients chunk on words. A voice selection and the current
+            // speed accompany every chunk, not just the first one.
+            for word in ["internationalization", "次の段落です"] {
+                let body = json!({
+                    "input": vec![word; 300].join(" "),
+                    "model": "voxtral-tts",
+                    "voice": voice,
+                    "speed": speed
+                });
+                assert_eq!(validated_tts_payload(body.clone()).unwrap(), body);
             }
+        }
+        let sdk = json!({"input":"Hello", "model":"voxtral-tts", "voice":"af_sky", "response_format":"mp3"});
+        assert_eq!(validated_tts_payload(sdk.clone()).unwrap(), sdk);
+    }
+
+    #[test]
+    fn tts_limits_whole_chunks_even_when_clients_split_by_word_count() {
+        let word = "a".repeat(32);
+        let long_chunk = format!("{}.", vec![word; 300].join(" "));
+        assert!(validated_tts_payload(json!({"input": long_chunk})).is_ok());
+
+        // Work can send an entire unbroken paragraph. Count Unicode scalar
+        // values so a multibyte language gets the same allowance as ASCII.
+        assert!(validated_tts_payload(json!({"input": "文".repeat(10_000)})).is_ok());
+        // Research splits individual words over 1,000 characters but can still
+        // pack several very long words into a single request.
+        for input in ["文".repeat(10_001), vec!["a".repeat(1_000); 10].join(" ")] {
+            assert!(matches!(
+                validated_tts_payload(json!({"input": input})),
+                Err(ApiError::PayloadTooLarge)
+            ));
         }
     }
 
     #[test]
-    fn tts_stream_fields_are_passed_through_for_the_buffered_encrypted_response() {
-        let payload = json!({
-            "input": "Privacy-safe speech",
-            "model": VOXTRAL_TTS_MODEL,
-            "voice": "neutral_female",
-            "stream": true,
-            "stream_format": "sse",
-        });
-
-        let prepared = prepare_tts_request(tts_request(payload.clone())).unwrap();
-
-        assert_eq!(prepared.provider_payload, payload);
+    fn tts_rejects_unrecognized_controls_and_invalid_fields() {
+        for body in [
+            json!({"input":" \n\t"}),
+            json!({"input":123}),
+            json!({"voice":"neutral_female"}),
+            json!({"input":"hi", "model":"qwen3-tts"}),
+            json!({"input":"hi", "model":"a".repeat(1_024)}),
+            json!({"input":"hi", "model":null}),
+            json!({"input":"hi", "voice":null}),
+            json!({"input":"hi", "voice":"https://example.org/voice"}),
+            json!({"input":"hi", "voice":"a".repeat(65)}),
+            json!({"input":"hi", "speed":0.49}),
+            json!({"input":"hi", "speed":2.01}),
+            json!({"input":"hi", "speed":"1.2"}),
+            json!({"input":"hi", "response_format":"sse"}),
+            json!({"input":"hi", "response_format":"a".repeat(1_024)}),
+            json!({"input":"hi", "stream":true}),
+            json!({"input":"hi", "references":[{"audio_path":"sample"}]}),
+            json!({"input":"hi", "ref_audio":"sample"}),
+            json!({"input":"hi", "speaker":"sample"}),
+            json!({"input":"hi", "extra_params":{"seed":1}}),
+            json!({"input":"hi", "max_new_tokens":2048}),
+        ] {
+            assert!(matches!(
+                validated_tts_payload(body),
+                Err(ApiError::BadRequest)
+            ));
+        }
     }
 
-    #[test]
-    fn tts_validation_rejects_empty_input_and_non_voxtral_models() {
-        assert_eq!(
-            prepare_tts_request(tts_request(json!({
-                "input": " \n\t",
-                "model": VOXTRAL_TTS_MODEL,
-            }))),
-            Err(TTSRequestValidationError::EmptyInput)
-        );
-        assert_eq!(
-            prepare_tts_request(tts_request(json!({
-                "input": "Privacy-safe speech",
-                "model": "qwen3-tts",
-            }))),
-            Err(TTSRequestValidationError::UnsupportedModel)
-        );
-        assert_eq!(
-            prepare_tts_request(tts_request(json!({
-                "input": "Privacy-safe speech",
-                "model": "unknown-tts",
-            }))),
-            Err(TTSRequestValidationError::UnsupportedModel)
-        );
-        assert_eq!(
-            prepare_tts_request(tts_request(json!({
-                "input": "Privacy-safe speech",
-                "model": null,
-            }))),
-            Err(TTSRequestValidationError::UnsupportedModel)
-        );
-        assert_eq!(
-            prepare_tts_request(tts_request(json!({"input": 123}))),
-            Err(TTSRequestValidationError::EmptyInput)
-        );
-        assert_eq!(
-            prepare_tts_request(tts_request(json!({"voice": "neutral_female"}))),
-            Err(TTSRequestValidationError::EmptyInput)
-        );
+    // A multi-chunk synthetic PCM stream. No real provider or credentials.
+    fn speech_response(
+        chunks: impl Iterator<Item = bytes::Bytes> + Send + 'static,
+    ) -> ProviderResponse {
+        let stream = futures::stream::iter(chunks.map(Ok::<_, std::io::Error>));
+        ProviderResponse::Tinfoil(
+            axum::http::Response::builder()
+                .header(header::CONTENT_TYPE, "audio/wav")
+                .body(reqwest::Body::wrap_stream(stream))
+                .unwrap()
+                .into(),
+        )
     }
 
-    #[test]
-    fn tts_input_length_has_a_high_sanity_ceiling() {
-        let at_limit = tts_request(json!({
-            "input": "a".repeat(MAX_TTS_INPUT_CHARS),
-        }));
-        assert!(prepare_tts_request(at_limit).is_ok());
+    #[tokio::test]
+    async fn tts_long_wav_round_trips_and_oversized_stream_fails_before_output() {
+        // 300 words at 120 wpm and half speed, 24 kHz signed 16-bit mono.
+        let seconds = 300;
+        let bytes_per_second = 48_000;
+        let data_len = (seconds * bytes_per_second) as u32;
+        let mut header = b"RIFF".to_vec();
+        header.extend_from_slice(&(36 + data_len).to_le_bytes());
+        header.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        header.extend_from_slice(&24_000u32.to_le_bytes());
+        header.extend_from_slice(&48_000u32.to_le_bytes());
+        header.extend_from_slice(b"\x02\0\x10\0data");
+        header.extend_from_slice(&data_len.to_le_bytes());
+        let audio = bytes::Bytes::from(vec![1; bytes_per_second]);
+        let chunks =
+            std::iter::once(bytes::Bytes::from(header)).chain(std::iter::repeat_n(audio, seconds));
+        let response = tts_provider_response(speech_response(chunks))
+            .await
+            .unwrap();
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "audio/wav");
+        let wav = axum::body::to_bytes(response.into_body(), MAX_TTS_RESPONSE_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(&wav[..4], b"RIFF");
+        assert_eq!(wav.len(), 44 + data_len as usize);
 
-        let over_limit = tts_request(json!({
-            "input": "a".repeat(MAX_TTS_INPUT_CHARS + 1),
-        }));
-        assert_eq!(
-            prepare_tts_request(over_limit),
-            Err(TTSRequestValidationError::InputTooLong)
+        let oversized = std::iter::repeat_n(
+            bytes::Bytes::from_static(&[0; 65536]),
+            MAX_TTS_RESPONSE_BYTES / 65536 + 1,
         );
+        assert!(matches!(
+            tts_provider_response(speech_response(oversized)).await,
+            Err(ApiError::InternalServerError)
+        ));
     }
 
     #[test]
@@ -7326,17 +6803,54 @@ mod tests {
         }
     }
 
-    #[test]
-    fn tts_entitlement_decision_is_fail_closed() {
-        assert!(tts_billing_access_decision(TTSBillingAccess::Allowed).is_ok());
+    #[tokio::test]
+    async fn tts_requires_plan_and_the_authenticated_usage_pool_without_debit() {
+        use crate::billing::BillingClient;
+        let user_id = Uuid::new_v4();
         assert!(matches!(
-            tts_billing_access_decision(TTSBillingAccess::FreeOrExhausted),
-            Err(ApiError::UsageLimitReached)
-        ));
-        assert!(matches!(
-            tts_billing_access_decision(TTSBillingAccess::Unavailable),
+            ensure_paid_tts_access(None, user_id, AuthMethod::Jwt).await,
             Err(ApiError::ServiceUnavailable)
         ));
+        // Give the pools opposite answers. A paid frontend allowance must
+        // never substitute for a denied API request, or vice versa.
+        for (free, frontend, api) in [
+            (false, true, false),
+            (false, false, true),
+            (true, true, true),
+        ] {
+            let (url, server) = start_mock_provider(
+                Router::new()
+                    .route("/v1/admin/check-usage", get(move || async move {
+                        Json(json!({"is_free": free, "can_use": frontend}))
+                    }))
+                    .route("/v2/admin/check-usage", get(move || async move {
+                        Json(json!({"is_free": free, "frontend_can_use": frontend, "api_can_use": api}))
+                    })),
+            ).await;
+            let billing = BillingClient::new("synthetic".into(), url);
+            for (method, allowed) in [(AuthMethod::Jwt, frontend), (AuthMethod::ApiKey, api)] {
+                let result = ensure_paid_tts_access(Some(&billing), user_id, method).await;
+                if allowed && !free {
+                    assert!(result.is_ok());
+                } else {
+                    assert!(matches!(result, Err(ApiError::UsageLimitReached)));
+                }
+            }
+            server.abort();
+        }
+
+        let (url, server) = start_mock_provider(
+            Router::new().fallback(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+        )
+        .await;
+        let billing = BillingClient::new("synthetic".into(), url);
+        for method in [AuthMethod::ApiKey, AuthMethod::Jwt] {
+            assert!(matches!(
+                ensure_paid_tts_access(Some(&billing), user_id, method).await,
+                Err(ApiError::ServiceUnavailable)
+            ));
+        }
+        server.abort();
     }
 
     #[test]

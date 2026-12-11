@@ -142,16 +142,6 @@ pub(crate) struct PreparedTranscription {
     temperature: Option<f64>,
 }
 
-impl PreparedTranscription {
-    pub(crate) fn audio_seconds(&self) -> Option<f64> {
-        self.audio_seconds
-    }
-
-    pub(crate) fn file_size(&self) -> usize {
-        self.audio.len()
-    }
-}
-
 #[derive(Clone, Copy)]
 struct AudioFormat {
     content_type: &'static str,
@@ -759,11 +749,35 @@ mod tests {
         request.content_type = "audio/mpeg".to_owned();
         request.model = "whisper-large-v3-turbo".to_owned();
         let prepared = prepare(request).unwrap_or_else(|error| panic!("{error}"));
-        assert_eq!(prepared.audio_seconds(), None);
-        assert_eq!(prepared.file_size(), 22);
+        assert_eq!(prepared.audio_seconds, None);
+        assert_eq!(prepared.audio.len(), 22);
         let legacy: TranscriptionRequest = serde_json::from_value(json!({"file":"YWJj"})).unwrap();
         assert_eq!(legacy.content_type, "audio/mpeg");
         assert_eq!(legacy.response_format, "json");
+    }
+
+    #[test]
+    fn transcription_accepts_sdk_container_types_and_rejects_other_media() {
+        for mime in [
+            "audio/mpeg",
+            "audio/mp4",
+            "audio/m4a",
+            "audio/flac",
+            "audio/ogg",
+            "audio/webm; codecs=opus",
+        ] {
+            let mut input = request(b"opaque fixture");
+            input.content_type = mime.into();
+            let prepared = prepare(input).unwrap_or_else(|error| panic!("{error}"));
+            // Only validated waveforms have a trusted pre-send duration.
+            assert_eq!(prepared.audio_seconds, None);
+        }
+        let mut unknown = request(b"unsupported media");
+        unknown.content_type = "audio/unknown".into();
+        assert!(matches!(
+            prepare(unknown),
+            Err(TranscriptionError::UnsupportedAudio)
+        ));
     }
 
     #[test]

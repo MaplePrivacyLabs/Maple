@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::{
-    db::DBError,
     jwt::{
         issue_native_handoff_grant, validate_jwt, validate_native_handoff_grant, AuthContext,
         NewToken, TokenType,
@@ -111,20 +110,10 @@ async fn redeem_native_handoff(
 
     let (user_id, auth_context) =
         validate_native_handoff_grant(&request.grant, session_id, request_id, &app_state)?;
-    let user = app_state
-        .db
-        .get_user_by_uuid(user_id)
-        .map_err(|error| match error {
-            DBError::UserNotFound => ApiError::InvalidJwt,
-            _ => ApiError::InternalServerError,
-        })?;
-    if user.project_id != auth_context.project_id
-        || app_state
-            .verify_seed_wrap_for_auth_context(&user, &auth_context)
-            .is_err()
-    {
-        return Err(ApiError::InvalidJwt);
-    }
+    let user = app_state.auth_user(user_id)?;
+    app_state
+        .verify_seed_wrap_for_auth_context(&user, &auth_context)
+        .map_err(crate::hosted::session_error)?;
 
     let access_token = NewToken::new_with_auth_context(
         &user,

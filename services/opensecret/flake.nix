@@ -564,6 +564,11 @@
                   ))
                 );
           };
+          # Identify the exact filtered server source without making a new
+          # enclave measurement for every unrelated monorepo commit.
+          preBuild = ''
+            export OPENSECRET_SOURCE_ID="$(basename "$src")"
+          '';
           cargoLock = {
             lockFile = ./Cargo.lock;
             outputHashes = {

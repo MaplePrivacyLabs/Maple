@@ -21,6 +21,13 @@ pub struct OrgProjectSecret {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Queryable)]
+pub struct SecretMetadata {
+    pub key_name: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
 impl std::fmt::Debug for OrgProjectSecret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OrgProjectSecret")
@@ -59,13 +66,23 @@ impl OrgProjectSecret {
             .map_err(OrgProjectSecretError::DatabaseError)
     }
 
-    pub fn get_all_for_project(
+    pub fn metadata_for_project(
         conn: &mut PgConnection,
         lookup_project_id: i32,
-    ) -> Result<Vec<OrgProjectSecret>, OrgProjectSecretError> {
-        org_project_secrets::table
-            .filter(org_project_secrets::project_id.eq(lookup_project_id))
-            .load::<OrgProjectSecret>(conn)
+        keys: Option<&[&str]>,
+    ) -> Result<Vec<SecretMetadata>, OrgProjectSecretError> {
+        use org_project_secrets as secrets;
+        let mut query = secrets::table
+            .filter(secrets::project_id.eq(lookup_project_id))
+            .select((secrets::key_name, secrets::created_at, secrets::updated_at))
+            .into_boxed();
+        if let Some(keys) = keys {
+            // (project_id, key_name) is unique, bounding a hosted read to
+            // one metadata row per approved key without fetching ciphertext.
+            query = query.filter(secrets::key_name.eq_any(keys));
+        }
+        query
+            .load(conn)
             .map_err(OrgProjectSecretError::DatabaseError)
     }
 

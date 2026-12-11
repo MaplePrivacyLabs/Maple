@@ -230,8 +230,6 @@ impl ContextOutcome {
 }
 
 struct ObservationInner {
-    user_uuid: Uuid,
-    conversation_uuid: Uuid,
     response_uuid: Uuid,
     initial_model: &'static str,
     prepared_model: Mutex<&'static str>,
@@ -281,8 +279,6 @@ impl Drop for ResponseAdmissionObservation {
 
 impl ResponseContextObservation {
     pub(super) fn new(
-        user_uuid: Uuid,
-        conversation_uuid: Uuid,
         response_uuid: Uuid,
         model: &str,
         policy: ContextPolicy,
@@ -291,15 +287,13 @@ impl ResponseContextObservation {
         let model = telemetry::model_id(model);
         tracing::info!(
             event = "responses.context.decision",
-            %user_uuid, %conversation_uuid, %response_uuid,
+            %response_uuid,
             context_mode = policy.strategy.as_str(),
             decision_reason = policy.reason.as_str(),
             initial_model = model,
             "Responses context strategy selected"
         );
         Self(Arc::new(ObservationInner {
-            user_uuid,
-            conversation_uuid,
             response_uuid,
             initial_model: model,
             prepared_model: Mutex::new(model),
@@ -379,8 +373,6 @@ impl ResponseContextObservation {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         tracing::info!(
             event = "responses.context.outcome",
-            user_uuid = %self.0.user_uuid,
-            conversation_uuid = %self.0.conversation_uuid,
             response_uuid = %self.0.response_uuid,
             context_mode = self.0.policy.strategy.as_str(),
             decision_reason = self.0.policy.reason.as_str(),
@@ -409,9 +401,6 @@ impl ResponseContextObservation {
             legacy_source_observed = metrics.legacy_source_observed,
             legacy_fetched_rows = metrics.legacy_fetched_rows,
             legacy_fetch_batches = metrics.legacy_fetch_batches,
-            legacy_fetched_bytes = metrics.legacy_fetched_bytes,
-            legacy_max_batch_bytes = metrics.legacy_max_batch_bytes,
-            legacy_projected_bytes = metrics.legacy_projected_bytes,
             "Responses context execution finished"
         );
     }
@@ -468,14 +457,7 @@ mod tests {
         policy: ContextPolicy,
         metrics: Arc<ContextMetrics>,
     ) -> ResponseContextObservation {
-        ResponseContextObservation::new(
-            Uuid::from_u128(1),
-            Uuid::from_u128(2),
-            Uuid::from_u128(3),
-            "gpt-oss-120b",
-            policy,
-            metrics,
-        )
+        ResponseContextObservation::new(Uuid::from_u128(3), "gpt-oss-120b", policy, metrics)
     }
 
     #[test]
@@ -562,6 +544,8 @@ mod tests {
             1
         );
         assert!(logs.contains("context_mode=\"compaction\""));
+        assert!(!logs.contains("user_uuid") && !logs.contains("conversation_uuid"));
+        assert!(!logs.contains("_bytes="));
         assert!(logs.contains("outcome=\"failed\""));
         assert!(logs.contains("accepted=true"));
         assert!(logs.contains("initial_model=\"gpt-oss-120b\""));
@@ -576,8 +560,6 @@ mod tests {
         let metrics = Arc::new(ContextMetrics::default());
         let logs = telemetry::capture_logs(|| {
             let observation = ResponseContextObservation::new(
-                Uuid::from_u128(1),
-                Uuid::from_u128(2),
                 Uuid::from_u128(3),
                 "PRIVATE_MODEL_OUTPUT",
                 ContextPolicy::compaction(),
@@ -663,8 +645,6 @@ mod tests {
     fn diagnostics_keep_only_canonical_labels_and_safe_error_metadata() {
         let logs = telemetry::capture_logs(|| {
             let observation = ResponseContextObservation::new(
-                Uuid::from_u128(1),
-                Uuid::from_u128(2),
                 Uuid::from_u128(3),
                 "PRIVATE_MODEL_OUTPUT_SECRET",
                 ContextPolicy::legacy(),

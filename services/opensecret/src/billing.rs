@@ -317,11 +317,8 @@ impl BillingClient {
                 is_free: true,
             });
         }
-        let plan_usage = plan_usage.unwrap_or_else(|error| {
-            warn!(
-                "Billing plan lookup failed for API request (user_id={}): {}; using free model access",
-                user_id, error
-            );
+        let plan_usage = plan_usage.unwrap_or_else(|_| {
+            warn!("Billing plan lookup failed for API request, using free model access");
             UsageResponse {
                 can_use: false,
                 is_free: true,

@@ -326,10 +326,6 @@ async fn get_project_oauth_client(
             if let Some(ref mut settings) = apple_settings {
                 if !settings.client_id.ends_with(".services") {
                     settings.client_id = format!("{}.services", settings.client_id);
-                    debug!(
-                        "Modified Apple client ID for OAuth client: {}",
-                        settings.client_id
-                    );
                 }
             }
 
@@ -350,20 +346,20 @@ async fn get_project_oauth_client(
             (enabled, standard_settings, secret)
         }
         _ => {
-            error!("Unsupported OAuth provider: {}", provider_name);
+            error!("Unsupported OAuth provider");
             return Err(ApiError::BadRequest);
         }
     };
 
     // Verify OAuth is enabled for this provider
     if !enabled {
-        error!("{} OAuth is not enabled for this project", provider_name);
+        error!("OAuth is not enabled for this project");
         return Err(ApiError::BadRequest);
     }
 
     // Get provider settings
     let provider_settings = provider_settings.ok_or_else(|| {
-        error!("{} OAuth settings not configured", provider_name);
+        error!("OAuth settings not configured");
         ApiError::BadRequest
     })?;
 
@@ -373,7 +369,7 @@ async fn get_project_oauth_client(
 
     // Get and decrypt client secret
     let secret = secret_key.ok_or_else(|| {
-        error!("{} OAuth secret not found", provider_name);
+        error!("OAuth secret not found");
         ApiError::BadRequest
     })?;
 
@@ -398,7 +394,7 @@ async fn get_project_oauth_client(
         .oauth_manager
         .get_provider(provider_name)
         .ok_or_else(|| {
-            error!("{} provider not initialized", provider_name);
+            error!("OAuth provider not initialized");
             ApiError::InternalServerError
         })?;
 
@@ -498,7 +494,6 @@ pub async fn initiate_oauth(
 ) -> Result<Response, ApiError> {
     // Get project
     let project = app_state
-        .db
         .get_org_project_by_client_id(auth_request.client_id)
         .map_err(|_| ApiError::BadRequest)?;
 
@@ -516,7 +511,7 @@ pub async fn initiate_oauth(
         .oauth_manager
         .get_provider(provider_name)
         .ok_or_else(|| {
-            error!("{} provider not initialized", provider_name);
+            error!("OAuth provider not initialized");
             ApiError::InternalServerError
         })?;
 
@@ -591,15 +586,6 @@ pub async fn oauth_callback(
     Extension(session_id): Extension<TransportSession>,
     provider_name: &str,
 ) -> Result<Response, ApiError> {
-    debug!(
-        "Received code (redacted, len={})",
-        callback_request.code.len()
-    );
-    debug!(
-        "Received OAuth state (redacted, len={})",
-        callback_request.state.len()
-    );
-
     // Decode and parse the state
     let state_json = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(&callback_request.state)
@@ -619,7 +605,7 @@ pub async fn oauth_callback(
         .oauth_manager
         .get_provider(provider_name)
         .ok_or_else(|| {
-            error!("{} provider not initialized", provider_name);
+            error!("OAuth provider not initialized");
             ApiError::InternalServerError
         })?;
 
@@ -629,7 +615,7 @@ pub async fn oauth_callback(
         .consume_state_for_session(&state, session_id.session_id())
         .await
     else {
-        error!("Invalid state in {} callback", provider_name);
+        error!("Invalid state in OAuth callback");
         return Err(ApiError::BadRequest);
     };
 
@@ -640,15 +626,10 @@ pub async fn oauth_callback(
     };
 
     // Get project (we can trust the client_id now since we validated it against our stored state)
-    debug!("Getting project from client_id: {:?}", state.client_id);
     let project = app_state
-        .db
         .get_org_project_by_client_id(state.client_id)
-        .map_err(|e| {
-            error!(
-                "Could not get project by client {:?} id: {:?}",
-                state.client_id, e
-            );
+        .map_err(|_| {
+            error!("Could not resolve OAuth project");
             ApiError::BadRequest
         })?;
 
@@ -662,12 +643,6 @@ pub async fn oauth_callback(
     .await?;
 
     // Exchange the code for an access token
-    debug!(
-        "Exchanging authorization code for access token with provider: {}",
-        provider_name
-    );
-
-    // For Apple, add extra debugging for token exchange
     // Return both the token and the ID token for Apple
     let (token, apple_id_token): (
         StandardTokenResponse<EmptyExtraTokenFields, BasicTokenType>,
@@ -798,8 +773,8 @@ pub async fn oauth_callback(
             .form(&params);
 
         // Send the request
-        let response = request.send().await.map_err(|e| {
-            error!("HTTP request failed: {:?}", e);
+        let response = request.send().await.map_err(|_| {
+            error!("Apple token request failed");
             ApiError::InternalServerError
         })?;
 
@@ -817,17 +792,16 @@ pub async fn oauth_callback(
         }
 
         // Parse the successful response
-        let token_json = response.text().await.map_err(|e| {
-            error!("Failed to read response body: {:?}", e);
+        let token_json = response.text().await.map_err(|_| {
+            error!("Failed to read Apple token response");
             ApiError::InternalServerError
         })?;
 
         // Parse the JSON using our custom AppleTokenResponse struct
         let apple_token: AppleTokenResponse = serde_json::from_str(&token_json).map_err(|e| {
             error!(
-                "Failed to parse Apple token response: {} (response_bytes={})",
-                JsonErrorSummary(&e),
-                token_json.len()
+                "Failed to parse Apple token response: {}",
+                JsonErrorSummary(&e)
             );
             ApiError::InternalServerError
         })?;
@@ -854,8 +828,8 @@ pub async fn oauth_callback(
             // send client credentials to an attacker-controlled destination.
             .redirect(oauth2::reqwest::redirect::Policy::none())
             .build()
-            .map_err(|e| {
-                error!("Failed to build OAuth HTTP client: {:?}", e);
+            .map_err(|_| {
+                error!("Failed to build OAuth HTTP client");
                 ApiError::InternalServerError
             })?;
         // The code is exchanged only with this session's PKCE verifier.
@@ -864,19 +838,14 @@ pub async fn oauth_callback(
             .set_pkce_verifier(pkce_verifier.ok_or(ApiError::InternalServerError)?);
         let token = exchange.request_async(&http_client).await.map_err(|e| {
             match &e {
-                // The raw body may hold tokens; log only where parsing failed.
-                RequestTokenError::Parse(parse_error, body) => error!(
-                    "Failed to parse {} token response at {}: {} (response_bytes={})",
-                    provider_name,
-                    parse_error.path(),
-                    JsonErrorSummary(parse_error.inner()),
-                    body.len()
+                // Error descriptions, JSON paths, URLs and raw bodies can
+                // contain untrusted or credential-bearing provider data.
+                RequestTokenError::Parse(parse_error, _) => error!(
+                    "Failed to parse OAuth token response: {}",
+                    JsonErrorSummary(parse_error.inner())
                 ),
-                RequestTokenError::Request(request_error) => error!(
-                    "Failed to exchange code for access token: {:?}",
-                    request_error
-                ),
-                _ => error!("Failed to exchange code for access token: {}", e),
+                RequestTokenError::Request(_) => error!("OAuth token request failed"),
+                _ => error!("OAuth token exchange failed"),
             }
             ApiError::InternalServerError
         })?;
@@ -884,8 +853,6 @@ pub async fn oauth_callback(
         // No ID token for non-Apple providers
         (token, None)
     };
-
-    debug!("Successfully obtained {} token", provider_name);
 
     let access_token = token.access_token().secret().to_string();
 
@@ -904,7 +871,7 @@ pub async fn oauth_callback(
                     user
                 }
                 Err(e) => {
-                    error!("Failed to fetch GitHub user: {:?}", e);
+                    error!("Failed to fetch GitHub user");
                     return Err(e);
                 }
             };
@@ -933,7 +900,7 @@ pub async fn oauth_callback(
                     user
                 }
                 Err(e) => {
-                    error!("Failed to fetch Google user: {:?}", e);
+                    error!("Failed to fetch Google user");
                     return Err(e);
                 }
             };
@@ -980,7 +947,6 @@ pub async fn oauth_callback(
             // This is because Apple requires Services ID for web flow, not App ID
             if !client_id.ends_with(".services") {
                 client_id = format!("{}.services", client_id);
-                debug!("Modified Apple client ID for web flow: {}", client_id);
             }
 
             // For Apple, we need to extract the ID token from the token exchange response
@@ -1010,7 +976,7 @@ pub async fn oauth_callback(
                     user
                 }
                 Err(e) => {
-                    error!("Failed to verify Apple ID token: {:?}", e);
+                    error!("Failed to verify Apple ID token");
                     return Err(e);
                 }
             };
@@ -1034,7 +1000,7 @@ pub async fn oauth_callback(
             .await?
         }
         _ => {
-            error!("Unsupported provider: {}", provider_name);
+            error!("Unsupported provider");
             return Err(ApiError::InternalServerError);
         }
     };
@@ -1050,15 +1016,14 @@ async fn fetch_github_user(
     let client = crate::http_client::client();
     let user_url = &github_provider.user_info_url;
 
-    debug!("Sending request to GitHub API: {}", user_url);
     let response = client
         .get(user_url)
         .header("Authorization", format!("token {}", access_token))
         .header("User-Agent", "OpenSecret")
         .send()
         .await
-        .map_err(|e| {
-            error!("Failed to send request to GitHub API: {:?}", e);
+        .map_err(|_| {
+            error!("Failed to send request to GitHub API");
             ApiError::InternalServerError
         })?;
 
@@ -1074,17 +1039,13 @@ async fn fetch_github_user(
         return Err(ApiError::InternalServerError);
     }
 
-    let user_body = response.text().await.map_err(|e| {
-        error!("Failed to read GitHub user response body: {:?}", e);
+    let user_body = response.text().await.map_err(|_| {
+        error!("Failed to read GitHub user response body");
         ApiError::InternalServerError
     })?;
 
     let mut github_user: GithubUser = serde_json::from_str(&user_body).map_err(|e| {
-        error!(
-            "Failed to parse GitHub user JSON: {} (response_bytes={})",
-            JsonErrorSummary(&e),
-            user_body.len()
-        );
+        error!("Failed to parse GitHub user JSON: {}", JsonErrorSummary(&e));
         ApiError::InternalServerError
     })?;
 
@@ -1093,7 +1054,6 @@ async fn fetch_github_user(
     // sign in without an email; new accounts require a verified address.
     github_user.email = None;
     let emails_url = "https://api.github.com/user/emails";
-    debug!("Fetching GitHub user emails: {}", emails_url);
     let emails_response = match client
         .get(emails_url)
         .header("Authorization", format!("token {}", access_token))
@@ -1102,8 +1062,8 @@ async fn fetch_github_user(
         .await
     {
         Ok(response) => response,
-        Err(e) => {
-            error!("Failed to send request for GitHub user emails: {:?}", e);
+        Err(_) => {
+            error!("Failed to send request for GitHub user emails");
             return Ok(github_user);
         }
     };
@@ -1121,8 +1081,8 @@ async fn fetch_github_user(
 
     let emails_body = match emails_response.text().await {
         Ok(body) => body,
-        Err(e) => {
-            error!("Failed to read GitHub emails response body: {:?}", e);
+        Err(_) => {
+            error!("Failed to read GitHub emails response body");
             return Ok(github_user);
         }
     };
@@ -1131,9 +1091,8 @@ async fn fetch_github_user(
         Ok(emails) => emails,
         Err(e) => {
             error!(
-                "Failed to parse GitHub emails JSON: {} (response_bytes={})",
-                JsonErrorSummary(&e),
-                emails_body.len()
+                "Failed to parse GitHub emails JSON: {}",
+                JsonErrorSummary(&e)
             );
             return Ok(github_user);
         }
@@ -1171,14 +1130,13 @@ async fn fetch_google_user(
     let client = crate::http_client::client();
     let user_url = &google_provider.user_info_url;
 
-    debug!("Sending request to Google API: {}", user_url);
     let response = client
         .get(user_url)
         .header(AUTHORIZATION, format!("Bearer {}", access_token))
         .send()
         .await
-        .map_err(|e| {
-            error!("Failed to send request to Google API: {:?}", e);
+        .map_err(|_| {
+            error!("Failed to send request to Google API");
             ApiError::InternalServerError
         })?;
 
@@ -1188,8 +1146,8 @@ async fn fetch_google_user(
         return Err(ApiError::InternalServerError);
     }
 
-    let google_user: GoogleUser = response.json().await.map_err(|e| {
-        error!("Failed to parse Google user JSON: {}", e);
+    let google_user: GoogleUser = response.json().await.map_err(|_| {
+        error!("Failed to parse Google user JSON");
         ApiError::InternalServerError
     })?;
 
@@ -1248,15 +1206,15 @@ fn authenticated_oauth_user(
 ) -> Result<AuthenticatedOAuthUser, ApiError> {
     let auth_context = app_state
         .oauth_auth_context_for_user(&user, provider_name, provider_user_id)
-        .map_err(|e| {
-            error!("Failed to compute OAuth auth context: {:?}", e);
+        .map_err(|_| {
+            error!("Failed to compute OAuth auth context");
             ApiError::InternalServerError
         })?;
 
     app_state
         .verify_seed_wrap_for_auth_context(&user, &auth_context)
-        .map_err(|e| {
-            error!("OAuth seed wrap verification failed: {:?}", e);
+        .map_err(|_| {
+            error!("OAuth seed wrap verification failed");
             ApiError::Unauthorized
         })?;
 
@@ -1273,8 +1231,8 @@ fn oauth_callback_response(
         app_state,
         &authenticated_user.auth_context,
     )
-    .map_err(|e| {
-        error!("Failed to generate access token: {:?}", e);
+    .map_err(|_| {
+        error!("Failed to generate access token");
         ApiError::InternalServerError
     })?;
     let refresh_token = NewToken::new_with_auth_context(
@@ -1283,8 +1241,8 @@ fn oauth_callback_response(
         app_state,
         &authenticated_user.auth_context,
     )
-    .map_err(|e| {
-        error!("Failed to generate refresh token: {:?}", e);
+    .map_err(|_| {
+        error!("Failed to generate refresh token");
         ApiError::InternalServerError
     })?;
 
@@ -1312,12 +1270,12 @@ async fn find_or_create_user_from_oauth(
     let provider = app_state
         .db
         .get_oauth_provider_by_name(provider_name)
-        .map_err(|e| {
-            error!("Failed to get {} OAuth provider: {:?}", provider_name, e);
+        .map_err(|_| {
+            error!("Failed to get OAuth provider");
             ApiError::InternalServerError
         })?
         .ok_or_else(|| {
-            error!("{} OAuth provider not found", provider_name);
+            error!("OAuth provider not found");
             ApiError::InternalServerError
         })?;
 
@@ -1328,11 +1286,8 @@ async fn find_or_create_user_from_oauth(
             &provider_user_id,
             project_id,
         )
-        .map_err(|e| {
-            error!(
-                "Failed to get OAuth connection for verified provider subject: {:?}",
-                e
-            );
+        .map_err(|_| {
+            error!("Failed to get OAuth connection for verified provider subject");
             ApiError::InternalServerError
         })?
     {
@@ -1358,19 +1313,16 @@ async fn find_or_create_user_from_oauth(
             let existing_connection = app_state
                 .db
                 .get_user_oauth_connection_by_user_and_provider(existing_user.uuid, provider.id)
-                .map_err(|e| {
-                    error!("Failed to get existing OAuth connection: {:?}", e);
+                .map_err(|_| {
+                    error!("Failed to get existing OAuth connection");
                     ApiError::InternalServerError
                 })?;
 
             if existing_connection.is_some() {
-                error!(
-                    "Existing user has a {} connection, but not for the verified provider subject",
-                    provider_name
-                );
+                error!("Existing OAuth connection does not match the verified subject");
                 Err(ApiError::UserExistsNotLinked)
             } else {
-                error!("User exists but hasn't linked {} before", provider_name);
+                error!("Existing user has no connection to this provider");
                 Err(ApiError::UserExistsNotLinked)
             }
         }
@@ -1401,8 +1353,8 @@ async fn find_or_create_user_from_oauth(
                     encrypted_access_token,
                     user_seed_words.as_bytes(),
                 )
-                .map_err(|e| {
-                    error!("Failed to create new OAuth user and seed wrap: {:?}", e);
+                .map_err(|_| {
+                    error!("Failed to create new OAuth user and seed wrap");
                     ApiError::InternalServerError
                 })?;
 
@@ -1411,8 +1363,8 @@ async fn find_or_create_user_from_oauth(
 
             authenticated_oauth_user(app_state, user, provider_name, &provider_user_id)
         }
-        Err(e) => {
-            error!("Database error when fetching user: {:?}", e);
+        Err(_) => {
+            error!("Database error when fetching user");
             Err(ApiError::InternalServerError)
         }
     }
@@ -1428,7 +1380,6 @@ pub async fn handle_apple_native_signin(
 
     // Get project
     let project = app_state
-        .db
         .get_org_project_by_client_id(request.client_id)
         .map_err(|_| ApiError::BadRequest)?;
 
@@ -1479,8 +1430,8 @@ pub async fn handle_apple_native_signin(
     let apple_provider = app_state
         .db
         .get_oauth_provider_by_name("apple")
-        .map_err(|e| {
-            error!("Failed to get Apple OAuth provider: {:?}", e);
+        .map_err(|_| {
+            error!("Failed to get Apple OAuth provider");
             ApiError::InternalServerError
         })?
         .ok_or_else(|| {
@@ -1499,11 +1450,8 @@ pub async fn handle_apple_native_signin(
             &verified_user_id,
             project.id,
         )
-        .map_err(|e| {
-            error!(
-                "Failed to get Apple OAuth connection for verified subject: {:?}",
-                e
-            );
+        .map_err(|_| {
+            error!("Failed to get Apple OAuth connection for verified subject");
             ApiError::InternalServerError
         })?
     {
@@ -1599,8 +1547,8 @@ async fn update_provider_connection(
     app_state
         .db
         .update_user_oauth_connection(&connection)
-        .map_err(|e| {
-            error!("Failed to update OAuth connection: {:?}", e);
+        .map_err(|_| {
+            error!("Failed to update OAuth connection");
             ApiError::InternalServerError
         })?;
 
@@ -1634,8 +1582,8 @@ async fn create_provider_connection(
     app_state
         .db
         .create_user_oauth_connection(new_connection)
-        .map_err(|e| {
-            error!("Failed to create new OAuth connection: {:?}", e);
+        .map_err(|_| {
+            error!("Failed to create new OAuth connection");
             ApiError::InternalServerError
         })?;
 
@@ -1646,8 +1594,8 @@ async fn encrypt_access_token(
     app_state: &AppState,
     access_token: &str,
 ) -> Result<Vec<u8>, ApiError> {
-    let secret_key = SecretKey::from_slice(&app_state.enclave_key).map_err(|e| {
-        error!("Failed to create SecretKey from enclave key: {:?}", e);
+    let secret_key = SecretKey::from_slice(&app_state.enclave_key).map_err(|_| {
+        error!("Failed to create SecretKey from enclave key");
         ApiError::InternalServerError
     })?;
     Ok(encrypt::encrypt_with_key(&secret_key, access_token.as_bytes()).await)

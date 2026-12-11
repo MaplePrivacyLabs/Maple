@@ -5,8 +5,8 @@ pub(crate) mod types;
 use types::*;
 
 use axum::{
-    extract::State,
-    middleware::from_fn_with_state,
+    extract::{Request, State},
+    middleware::{from_fn_with_state, Next},
     response::Response,
     routing::{get, post},
     Extension, Router,
@@ -15,14 +15,18 @@ use chrono::Utc;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use uuid::Uuid;
 
 use crate::{
     db::DBError,
     models::{remote_enrollment::Record, users::User},
     remote_enrollment::Binding,
-    web::encryption_middleware::{decrypt_request, encrypt_response, Decrypted, TransportSession},
+    web::{
+        email_verification_gate::require_verified_user,
+        encryption_middleware::{decrypt_request, encrypt_response, Decrypted, TransportSession},
+        rate_limit::enforce_user,
+    },
     ApiError, AppState,
 };
 
@@ -33,31 +37,81 @@ const ADMISSION_LEASE: i64 = 120;
 const WINDOW_RETENTION: i64 = 24 * 60 * 60;
 
 pub(crate) fn router(state: Arc<AppState>) -> Router<()> {
+    let access = from_fn_with_state(state.clone(), require_remote_access);
+    let rate = from_fn_with_state(state.rate_limits.remote.clone(), enforce_user);
     Router::new()
         .route(
             "/v1/remote/devices",
             get(list)
+                .layer(access.clone())
+                .layer(rate.clone())
                 .layer(from_fn_with_state(state.clone(), decrypt_request::<()>))
-                .merge(post(register).layer(from_fn_with_state(
-                    state.clone(),
-                    decrypt_request::<RegisterRemoteDevice>,
-                ))),
+                .merge(
+                    post(register)
+                        .layer(access.clone())
+                        .layer(rate.clone())
+                        .layer(from_fn_with_state(
+                            state.clone(),
+                            decrypt_request::<RegisterRemoteDevice>,
+                        )),
+                ),
         )
         .route(
             "/v1/remote/admissions",
-            post(admit).layer(from_fn_with_state(
-                state.clone(),
-                decrypt_request::<RemoteAdmissionRequest>,
-            )),
+            post(admit)
+                .layer(access.clone())
+                .layer(rate.clone())
+                .layer(from_fn_with_state(
+                    state.clone(),
+                    decrypt_request::<RemoteAdmissionRequest>,
+                )),
         )
         .route(
             "/v1/remote/admissions/check",
-            post(check).layer(from_fn_with_state(
-                state.clone(),
-                decrypt_request::<CheckRemoteAdmission>,
-            )),
+            post(check)
+                .layer(access)
+                .layer(rate)
+                .layer(from_fn_with_state(
+                    state.clone(),
+                    decrypt_request::<CheckRemoteAdmission>,
+                )),
         )
         .with_state(state)
+}
+
+async fn require_remote_access(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<User>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    require_eligible_account(&state, &user)?;
+    require_paid_plan(&state, user.uuid).await?;
+    Ok(next.run(request).await)
+}
+
+// Both discovery and service admission check the current account. The relay
+// does not traverse the JWT router. Never rely on an old lease as proof of
+// verification or of a current subscription.
+fn require_eligible_account(state: &AppState, user: &User) -> Result<(), ApiError> {
+    if !state.allows_project(user.project_id) {
+        return Err(ApiError::InvalidJwt);
+    }
+    require_verified_user(state, user)
+}
+
+async fn require_paid_plan(state: &AppState, account: Uuid) -> Result<(), ApiError> {
+    let billing = state
+        .billing_client
+        .as_ref()
+        .ok_or(ApiError::ServiceUnavailable)?;
+    // Remote access is plan-gated. Frontend usage and purchased API credits
+    // are separate decisions and must not decide remote eligibility.
+    match tokio::time::timeout(Duration::from_secs(2), billing.is_user_paid(account)).await {
+        Ok(Ok(true)) => Ok(()),
+        Ok(Ok(false)) => Err(ApiError::RemotePlanRequired),
+        Ok(Err(_)) | Err(_) => Err(ApiError::ServiceUnavailable),
+    }
 }
 
 fn db_error(error: DBError) -> ApiError {
@@ -155,6 +209,7 @@ fn validate_registration(
         .get_org_project_by_id(user.project_id)
         .map_err(db_error)?;
     if registration.account != user.uuid
+        || state.hosted.is_some_and(|maple| !maple.matches(&project))
         || registration.project != project.client_id
         || registration.deployment != state.app_mode.to_string()
         || !matches!(registration.channel.as_str(), "unpackaged" | "dev" | "prod")

@@ -98,7 +98,7 @@ existing recovery rows.
 `APP_MODE=local` writes line-buffered tracing to stdout so redirected `cargo run`
 logs appear immediately. When `RUST_LOG` is unset the default is
 `opensecret=debug`; set `RUST_LOG` to change it (production uses
-`info,opensecret=debug`). Do not log secrets, tokens, decrypted bodies, or raw
+`warn,opensecret=info`). Do not log secrets, tokens, decrypted bodies, or raw
 provider payloads.
 
 Non-success inference responses add `upstream_diagnostic` to the correlated

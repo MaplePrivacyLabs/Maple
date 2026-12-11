@@ -4,6 +4,29 @@
 
 use std::fmt;
 
+/// Return a catalog label or a fixed placeholder. Never copy unknown input.
+pub(crate) fn model(value: &str) -> &'static str {
+    crate::model_config::resolve_public_model_id(value).unwrap_or("unknown")
+}
+
+pub(crate) fn tool(value: &str) -> &'static str {
+    match value {
+        "open_urls" => "open_urls",
+        "web_search" => "web_search",
+        _ => "unknown",
+    }
+}
+
+pub(crate) fn finish_reason(value: &str) -> &'static str {
+    match value {
+        "stop" => "stop",
+        "length" => "length",
+        "tool_calls" => "tool_calls",
+        "content_filter" => "content_filter",
+        _ => "unknown",
+    }
+}
+
 /// Location and category of a `serde_json` failure, without the message.
 ///
 /// A `serde_json::Error` message quotes the offending value for type and
@@ -26,6 +49,22 @@ impl fmt::Display for JsonErrorSummary<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unrecognized_metadata_never_becomes_a_log_label() {
+        for label in [
+            "private-marker",
+            "open_urls\nprivate-marker",
+            "stop private-marker",
+            "",
+        ] {
+            assert_eq!(model(label), "unknown");
+            assert_eq!(tool(label), "unknown");
+            assert_eq!(finish_reason(label), "unknown");
+        }
+        assert_eq!(tool("web_search"), "web_search");
+        assert_eq!(finish_reason("stop"), "stop");
+    }
 
     #[test]
     fn json_error_summary_omits_the_offending_value() {

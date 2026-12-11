@@ -17,11 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use uuid::Uuid;
 
-use crate::db::DBError;
 use crate::{ApiError, AppState};
-use jsonwebtoken::{
-    encode as jwt_encode, Algorithm as JwtAlgorithm, EncodingKey, Header as JwtHeader,
-};
 use url::Url;
 
 use crate::models::{platform_users::PlatformUser, users::User};
@@ -247,186 +243,45 @@ impl TokenType {
             TRANSPORT_V2_NATIVE_HANDOFF,
         ];
 
-        // 1. Check for reserved audiences
-        if RESERVED_AUDIENCES.contains(&aud) || RETIRED_SESSION_AUDIENCES.contains(&aud) {
-            tracing::error!(
-                "Third-party tokens cannot use internal audience types: {}",
-                aud
-            );
+        if RESERVED_AUDIENCES.contains(&aud)
+            || RETIRED_SESSION_AUDIENCES.contains(&aud)
+            || aud.is_empty()
+            || aud.len() > 50
+            || !aud
+                .chars()
+                .all(|c| c.is_alphanumeric() || ".-:/_~?&=+%#".contains(c))
+            || (aud.contains(':') && Url::parse(aud).is_err())
+        {
             return Err(ApiError::BadRequest);
         }
-
-        // 2. Check length limit (max 50 characters)
-        const MAX_AUDIENCE_LENGTH: usize = 50;
-        if aud.len() > MAX_AUDIENCE_LENGTH {
-            tracing::error!(
-                "Audience value exceeds maximum length of {}: {} (length: {})",
-                MAX_AUDIENCE_LENGTH,
-                aud,
-                aud.len()
-            );
-            return Err(ApiError::BadRequest);
-        }
-
-        // 3. Check for null bytes which can cause issues in some systems
-        if aud.contains('\0') {
-            tracing::error!("Audience contains null bytes which is not allowed");
-            return Err(ApiError::BadRequest);
-        }
-
-        // 4. Check for character set restrictions - only allow alphanumeric, dots, dashes, colons, and slashes
-        // This helps prevent injection attacks while still allowing typical URL characters
-        if !aud.chars().all(|c| {
-            c.is_alphanumeric()
-                || c == '.'
-                || c == '-'
-                || c == ':'
-                || c == '/'
-                || c == '_'
-                || c == '~'
-                || c == '?'
-                || c == '&'
-                || c == '='
-                || c == '+'
-                || c == '%'
-                || c == '#'
-        }) {
-            tracing::error!("Audience contains disallowed characters: {}", aud);
-            return Err(ApiError::BadRequest);
-        }
-
-        // 5. Reject empty audience values
-        if aud.is_empty() {
-            tracing::error!("Audience value cannot be empty");
-            return Err(ApiError::BadRequest);
-        }
-
-        // 6. Parse as URI to ensure it's valid if it contains ':'
-        if aud.contains(':') {
-            Url::parse(aud).map_err(|e| {
-                tracing::error!("Invalid audience URI format: {}, error: {:?}", aud, e);
-                ApiError::BadRequest
-            })?;
-        }
-
         Ok(())
     }
 }
 
-impl NewToken {
-    /// Attempts to generate a token for third-party authentication using a project-specific JWT key.
-    /// Falls back to the default JWT key if no project-specific key exists.
-    fn get_third_party_token(
-        azp: &str,
-        app_state: &AppState,
-        header: &Header,
-        claims: &Claims<CustomClaims>,
-    ) -> Result<String, ApiError> {
-        use crate::web::platform::common::THIRD_PARTY_JWT_SECRET;
-
-        // Parse the "azp" value which should be the project client_id
-        let project_client_id = Uuid::parse_str(azp).map_err(|e| {
-            tracing::error!(
-                "Invalid project client_id format in azp: {}, error: {:?}",
-                azp,
-                e
-            );
-            ApiError::BadRequest
-        })?;
-
-        // Look up the project by client_id (not UUID)
-        let project = app_state
-            .db
-            .get_org_project_by_client_id(project_client_id)
-            .map_err(|e| {
-                tracing::error!(
-                    "Error looking up project with client_id {}: {:?}",
-                    project_client_id,
-                    e
-                );
-                match e {
-                    DBError::OrgProjectNotFound => ApiError::BadRequest,
-                    _ => ApiError::InternalServerError,
-                }
-            })?;
-
-        // Look up a custom JWT secret for this project
-        match app_state
-            .db
-            .get_org_project_secret_by_key_name_and_project(THIRD_PARTY_JWT_SECRET, project.id)
-        {
-            Ok(Some(secret)) => {
-                // Decrypt the custom JWT secret using the enclave key
-                let secret_key =
-                    secp256k1::SecretKey::from_slice(&app_state.enclave_key).map_err(|e| {
-                        tracing::error!("Failed to create secret key from enclave key: {:?}", e);
-                        ApiError::InternalServerError
-                    })?;
-
-                let decrypted_key =
-                    crate::encrypt::decrypt_with_key(&secret_key, &secret.secret_enc).map_err(
-                        |e| {
-                            tracing::error!(
-                                "Failed to decrypt custom JWT secret for project {}: {:?}",
-                                project_client_id,
-                                e
-                            );
-                            ApiError::InternalServerError
-                        },
-                    )?;
-
-                // For custom secrets, use HS256 algorithm (HMAC with shared secret)
-                // This is what third-party services like Supabase expect
-                tracing::debug!(
-                    "Using custom JWT secret with HS256 for project {}",
-                    project_client_id
-                );
-
-                // Create HS256 header
-                let jwt_header = JwtHeader::new(JwtAlgorithm::HS256);
-
-                // Create encoding key from the decrypted secret
-                let encoding_key = EncodingKey::from_secret(&decrypted_key);
-
-                // Encode the token using HS256
-                jwt_encode(&jwt_header, claims, &encoding_key).map_err(|e| {
-                    tracing::error!("Error creating HS256 token with custom secret: {:?}", e);
-                    ApiError::InternalServerError
-                })
-            }
-            Ok(None) => {
-                // No custom secret found, use the default key
-                tracing::debug!(
-                    "No custom JWT secret found for project {}, using default",
-                    project_client_id
-                );
-                let es256k = Es256k::<Sha256>::new(app_state.config.jwt_keys.secp.clone());
-
-                es256k
-                    .token(header, claims, &app_state.config.jwt_keys.signing_key)
-                    .map_err(|e| {
-                        tracing::error!("Error creating token: {:?}", e);
-                        ApiError::InternalServerError
-                    })
-            }
-            Err(e) => {
-                // Database error looking up the secret
-                tracing::error!(
-                    "Database error looking up custom JWT secret for project {}: {:?}",
-                    project_client_id,
-                    e
-                );
-                Err(ApiError::InternalServerError)
-            }
-        }
+// Match the exact audience submitted by the shipped clients. No host-only,
+// URL normalization or absent-audience fallback in a hosted deployment.
+fn validate_billing_audience(mode: &crate::AppMode, aud: Option<&str>) -> Result<(), ApiError> {
+    use crate::AppMode;
+    match (mode, aud) {
+        (AppMode::Local, None) => Ok(()),
+        (AppMode::Local, Some(aud)) => TokenType::validate_third_party_audience(aud),
+        (AppMode::Dev, Some("https://billing-dev.opensecret.cloud"))
+        | (AppMode::Prod, Some("https://billing.opensecret.cloud")) => Ok(()),
+        _ => Err(ApiError::BadRequest),
     }
+}
 
+impl NewToken {
     pub fn new(user: &User, token_type: TokenType, app_state: &AppState) -> Result<Self, ApiError> {
         let (aud, azp, role, duration) = match &token_type {
             TokenType::ThirdParty { aud, azp } => {
-                // Validate the audience URL against allowed domains
-                if aud.is_some() {
-                    TokenType::validate_third_party_audience(aud.as_ref().expect("just checked"))?;
+                validate_billing_audience(&app_state.app_mode, aud.as_deref())?;
+                if !app_state.allows_project(user.project_id)
+                    || app_state
+                        .hosted
+                        .is_some_and(|project| *azp != project.client_id.to_string())
+                {
+                    return Err(ApiError::BadRequest);
                 }
 
                 (
@@ -466,23 +321,9 @@ impl NewToken {
         // Create header with typ field
         let header = Header::empty().with_token_type("JWT");
 
-        // Check if we need to use a custom JWT secret for third-party tokens
-        let token_string = if let TokenType::ThirdParty { azp, .. } = &token_type {
-            // Try to get the third-party token using project-specific key or fall back to default key
-            Self::get_third_party_token(azp, app_state, &header, &claims)?
-        } else {
-            // For normal user tokens, use the default key
-            let es256k = Es256k::<Sha256>::new(app_state.config.jwt_keys.secp.clone());
-
-            es256k
-                .token(&header, &claims, &app_state.config.jwt_keys.signing_key)
-                .map_err(|e| {
-                    tracing::error!("Error creating token: {:?}", e);
-                    ApiError::InternalServerError
-                })?
-        };
-
-        tracing::debug!("Successfully created token");
+        let token_string = Es256k::<Sha256>::new(app_state.config.jwt_keys.secp.clone())
+            .token(&header, &claims, &app_state.config.jwt_keys.signing_key)
+            .map_err(|_| ApiError::InternalServerError)?;
 
         Ok(Self {
             token: token_string,
@@ -495,7 +336,8 @@ impl NewToken {
         app_state: &AppState,
         auth_context: &AuthContext,
     ) -> Result<Self, ApiError> {
-        if user.project_id != auth_context.project_id {
+        if user.project_id != auth_context.project_id || !app_state.allows_project(user.project_id)
+        {
             tracing::error!("User token auth context project does not match user project");
             return Err(ApiError::BadRequest);
         }
@@ -525,12 +367,6 @@ impl NewToken {
             auth_binding: None,
         };
         auth_context.apply_to_claims(&mut custom_claims);
-
-        tracing::debug!(
-            "Creating new v2 user token for user {} with audience {:?}",
-            user.get_id(),
-            custom_claims.aud
-        );
 
         let now = Utc::now();
         let iat = now - Duration::minutes(1);
@@ -858,12 +694,9 @@ pub async fn validate_jwt(
         }
     };
 
-    let user = match data.get_user(user_uuid).await {
+    let user = match data.auth_user(user_uuid) {
         Ok(user) => user,
-        Err(e) => {
-            tracing::error!("Error getting user: {:?}", e);
-            return ApiError::InternalServerError.into_response();
-        }
+        Err(err) => return err.into_response(),
     };
 
     if user.project_id != auth_context.project_id {
@@ -872,11 +705,7 @@ pub async fn validate_jwt(
     }
 
     if let Err(e) = data.verify_seed_wrap_for_auth_context(&user, &auth_context) {
-        tracing::error!(
-            "JWT auth context no longer unwraps an active seed wrap: {:?}",
-            e
-        );
-        return ApiError::InvalidJwt.into_response();
+        return crate::hosted::session_error(e).into_response();
     }
 
     if access_token_expired {
@@ -913,10 +742,8 @@ pub async fn validate_platform_jwt(
 
     let platform_user = match data.db.get_platform_user_by_uuid(platform_user_id) {
         Ok(user) => user,
-        Err(e) => {
-            tracing::error!("Error getting platform user: {:?}", e);
-            return ApiError::Unauthorized.into_response();
-        }
+        Err(crate::DBError::PlatformUserNotFound) => return ApiError::Unauthorized.into_response(),
+        Err(_) => return ApiError::ServiceUnavailable.into_response(),
     };
 
     if access_token_expired {
@@ -979,8 +806,8 @@ fn validate_token_with_keys_for_auth(
     // First parse the token with the correct type
     let parsed_token = match UntrustedToken::new(original_token) {
         Ok(token) => token,
-        Err(e) => {
-            tracing::error!("Failed to parse token: {:?}", e);
+        Err(_) => {
+            tracing::error!("Failed to parse token");
             return Err(ApiError::InvalidJwt);
         }
     };
@@ -994,15 +821,11 @@ fn validate_token_with_keys_for_auth(
                 let claims: &Claims<CustomClaims> = token.claims();
                 if let Some(audience) = &claims.custom.aud {
                     if audience != expected_audience {
-                        tracing::error!(
-                            "Invalid audience: got {}, expected {}",
-                            audience,
-                            expected_audience
-                        );
+                        tracing::error!("Invalid token audience");
                         return Err(ApiError::InvalidJwt);
                     }
                 } else {
-                    tracing::error!("Missing audience in token, expected {}", expected_audience);
+                    tracing::error!("Missing token audience");
                     return Err(ApiError::InvalidJwt);
                 }
 
@@ -1025,8 +848,8 @@ fn validate_token_with_keys_for_auth(
 
                 (token, access_token_expired)
             }
-            Err(e) => {
-                tracing::debug!("ES256K validation failed: {:?}", e);
+            Err(_) => {
+                tracing::debug!("ES256K validation failed");
                 return Err(ApiError::InvalidJwt);
             }
         };
@@ -1037,7 +860,6 @@ fn validate_token_with_keys_for_auth(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jsonwebtoken::{decode as jwt_decode, DecodingKey, Validation};
 
     fn test_keys(byte: u8) -> JwtKeys {
         JwtKeys::new(vec![byte; 32]).unwrap()
@@ -1336,43 +1158,30 @@ mod tests {
     }
 
     #[test]
-    fn test_jsonwebtoken_hs256_round_trip() {
-        let now = Utc::now();
-        let claims = {
-            let mut claims = Claims::new(CustomClaims {
-                sub: "user-id".to_string(),
-                aud: Some("https://example.com".to_string()),
-                azp: Some(Uuid::nil().to_string()),
-                role: Some("authenticated".to_string()),
-                token_format: None,
-                auth_method: None,
-                project_id: None,
-                auth_binding: None,
-            });
-            claims.issued_at = Some(now);
-            claims.not_before = Some(now);
-            claims.expiration = Some(now + Duration::minutes(5));
-            claims
-        };
-
-        let token = jwt_encode(
-            &JwtHeader::new(JwtAlgorithm::HS256),
-            &claims,
-            &EncodingKey::from_secret(b"super-secret"),
-        )
-        .expect("token should encode");
-
-        let mut validation = Validation::new(JwtAlgorithm::HS256);
-        validation.set_audience(&["https://example.com"]);
-
-        let decoded = jwt_decode::<Claims<CustomClaims>>(
-            &token,
-            &DecodingKey::from_secret(b"super-secret"),
-            &validation,
-        )
-        .expect("token should decode");
-
-        assert_eq!(decoded.claims.custom, claims.custom);
+    fn billing_audiences_are_exact_and_mode_specific() {
+        use crate::AppMode;
+        let dev = "https://billing-dev.opensecret.cloud";
+        let prod = "https://billing.opensecret.cloud";
+        for (mode, expected) in [(AppMode::Prod, prod), (AppMode::Dev, dev)] {
+            for aud in [
+                None,
+                Some(dev),
+                Some(prod),
+                Some("https://billing.opensecret.cloud/"),
+                Some("https://billing.opensecret.cloud:443"),
+                Some("https://billing.opensecret.cloud.example"),
+                Some(""),
+                Some(TRANSPORT_V2_USER_ACCESS),
+            ] {
+                assert_eq!(
+                    validate_billing_audience(&mode, aud).is_ok(),
+                    aud == Some(expected)
+                );
+            }
+        }
+        assert!(validate_billing_audience(&AppMode::Preview, Some(dev)).is_err());
+        assert!(validate_billing_audience(&AppMode::Local, Some("http://127.0.0.1:36849")).is_ok());
+        assert!(validate_billing_audience(&AppMode::Local, None).is_ok());
     }
 
     #[test]

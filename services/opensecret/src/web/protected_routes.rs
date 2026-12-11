@@ -242,130 +242,32 @@ impl KeyOptions {
 /// - WORDS' must be one of VALID_BIP39_WORD_COUNTS (12', 18', 24', must be hardened)
 /// - INDEX' is the derivation index (must be hardened)
 pub fn validate_bip85_path(path: &str) -> Result<(), ApiError> {
-    // Split the path into segments
-    let segments: Vec<&str> = path.split('/').collect();
-
-    // Path must have exactly 6 segments: m/PURPOSE'/APP'/LANGUAGE'/WORDS'/INDEX'
-    if segments.len() != 6 {
-        error!(
-            "BIP-85 path must have exactly 6 segments, found {}: {}",
-            segments.len(),
-            path
-        );
+    if path.len() > 256 {
         return Err(ApiError::BadRequest);
     }
-
-    // First segment should be "m" (master key)
-    if segments[0] != "m" {
-        error!(
-            "BIP-85 path must start with 'm', found '{}': {}",
-            segments[0], path
-        );
+    let parts: Vec<_> = path.split('/').collect();
+    let ["m", purpose, app, language, words, index] = parts.as_slice() else {
         return Err(ApiError::BadRequest);
-    }
-
-    let purpose = parse_hardened_bip85_segment(segments[1], "purpose", path)?;
-    if purpose != BIP85_PURPOSE {
-        error!(
-            "BIP-85 path purpose must be {}' or {}h, found '{}': {}",
-            BIP85_PURPOSE, BIP85_PURPOSE, segments[1], path
-        );
-        return Err(ApiError::BadRequest);
-    }
-
-    let application = parse_hardened_bip85_segment(segments[2], "application", path)?;
-    if application != BIP85_APPLICATION_BIP39 {
-        error!(
-            "BIP-85 path application must be {}' or {}h for BIP-39 mnemonics, found '{}': {}",
-            BIP85_APPLICATION_BIP39, BIP85_APPLICATION_BIP39, segments[2], path
-        );
-        return Err(ApiError::BadRequest);
-    }
-
-    let language = parse_hardened_bip85_segment(segments[3], "language", path)?;
-    if language != 0 {
-        error!(
-            "BIP-85 path language must be 0' or 0h for English, found '{}': {}",
-            segments[3], path
-        );
-        return Err(ApiError::BadRequest);
-    }
-
-    // Check word count is valid (12, 18, 24) and hardened
-    let word_count = segments[4];
-    let word_count_value = match word_count.trim_end_matches(&['\'', 'h'][..]).parse::<u32>() {
-        Ok(value) => value,
-        Err(_) => {
-            error!(
-                "BIP-85 path word count must be a number, found '{}': {}",
-                word_count, path
-            );
-            return Err(ApiError::BadRequest);
-        }
     };
-
-    // Validate word count is one of the valid options
-    if !VALID_BIP39_WORD_COUNTS.contains(&word_count_value) {
-        error!(
-            "BIP-85 path word count must be one of {:?}, found {}: {}",
-            VALID_BIP39_WORD_COUNTS, word_count_value, path
-        );
+    if hardened_segment(purpose)? != BIP85_PURPOSE
+        || hardened_segment(app)? != BIP85_APPLICATION_BIP39
+        || hardened_segment(language)? != 0
+        || !VALID_BIP39_WORD_COUNTS.contains(&hardened_segment(words)?)
+    {
         return Err(ApiError::BadRequest);
     }
-
-    // Check word count is hardened
-    if !(word_count.ends_with('\'') || word_count.ends_with('h')) {
-        error!(
-            "BIP-85 path word count must be hardened, found '{}': {}",
-            word_count, path
-        );
+    if hardened_segment(index)? >= 1 << 31 {
         return Err(ApiError::BadRequest);
     }
-
-    // Check index is hardened
-    let index = segments[5];
-    if !(index.ends_with('\'') || index.ends_with('h')) {
-        error!(
-            "BIP-85 path index must be hardened, found '{}': {}",
-            index, path
-        );
-        return Err(ApiError::BadRequest);
-    }
-
-    // Try to parse the index to ensure it's a valid number
-    match index.trim_end_matches(&['\'', 'h'][..]).parse::<u32>() {
-        Ok(value) => value,
-        Err(_) => {
-            error!(
-                "BIP-85 path index must be a valid number, found '{}': {}",
-                index, path
-            );
-            return Err(ApiError::BadRequest);
-        }
-    };
-
     Ok(())
 }
 
-fn parse_hardened_bip85_segment(segment: &str, name: &str, path: &str) -> Result<u32, ApiError> {
-    if !(segment.ends_with('\'') || segment.ends_with('h')) {
-        error!(
-            "BIP-85 path {} must be hardened, found '{}': {}",
-            name, segment, path
-        );
-        return Err(ApiError::BadRequest);
-    }
-
+fn hardened_segment(segment: &str) -> Result<u32, ApiError> {
     segment
-        .trim_end_matches(&['\'', 'h'][..])
+        .strip_suffix(['\'', 'h'])
+        .ok_or(ApiError::BadRequest)?
         .parse::<u32>()
-        .map_err(|_| {
-            error!(
-                "BIP-85 path {} must be a valid number, found '{}': {}",
-                name, segment, path
-            );
-            ApiError::BadRequest
-        })
+        .map_err(|_| ApiError::BadRequest)
 }
 
 /// Query parameters for endpoints that accept a derivation path.
@@ -386,16 +288,14 @@ impl DerivationPathQuery {
 
 /// Helper function to validate a derivation path
 fn validate_path(path: &str) -> Result<(), ApiError> {
+    crate::private_key::check_path_bounds(path).map_err(|_| ApiError::BadRequest)?;
     // Allow empty path or "m" alone
     if path.is_empty() || path == "m" {
         return Ok(());
     }
 
     // For non-empty paths, validate using bitcoin library's DerivationPath
-    DerivationPath::from_str(path).map_err(|e| {
-        error!("Invalid derivation path format: {}", e);
-        ApiError::BadRequest
-    })?;
+    DerivationPath::from_str(path).map_err(|_| ApiError::BadRequest)?;
 
     Ok(())
 }
@@ -536,8 +436,51 @@ pub struct ListApiKeysResponse {
     pub keys: Vec<ApiKeyInfo>,
 }
 
+fn local_key_routes(app_state: &Arc<AppState>) -> Router<Arc<AppState>> {
+    if app_state.app_mode != crate::AppMode::Local {
+        return Router::new();
+    }
+    Router::new()
+        .route(
+            "/protected/private_key",
+            get(get_private_key)
+                .layer(from_fn_with_state(app_state.clone(), decrypt_request::<()>)),
+        )
+        .route(
+            "/protected/private_key_bytes",
+            get(get_private_key_bytes)
+                .layer(from_fn_with_state(app_state.clone(), decrypt_request::<()>)),
+        )
+        .route(
+            "/protected/sign_message",
+            post(sign_message).layer(from_fn_with_state(
+                app_state.clone(),
+                decrypt_request::<SignMessageRequest>,
+            )),
+        )
+        .route(
+            "/protected/public_key",
+            get(get_public_key).layer(from_fn_with_state(app_state.clone(), decrypt_request::<()>)),
+        )
+        .route(
+            "/protected/encrypt",
+            post(encrypt_data).layer(from_fn_with_state(
+                app_state.clone(),
+                decrypt_request::<EncryptDataRequest>,
+            )),
+        )
+        .route(
+            "/protected/decrypt",
+            post(decrypt_data).layer(from_fn_with_state(
+                app_state.clone(),
+                decrypt_request::<DecryptDataRequest>,
+            )),
+        )
+}
+
 pub fn router(app_state: Arc<AppState>) -> Router<()> {
     Router::new()
+        .merge(local_key_routes(&app_state))
         .route(
             "/protected/user",
             get(user_protected).layer(from_fn_with_state(app_state.clone(), decrypt_request::<()>)),
@@ -569,45 +512,10 @@ pub fn router(app_state: Arc<AppState>) -> Router<()> {
             )),
         )
         .route(
-            "/protected/private_key",
-            get(get_private_key)
-                .layer(from_fn_with_state(app_state.clone(), decrypt_request::<()>)),
-        )
-        .route(
-            "/protected/private_key_bytes",
-            get(get_private_key_bytes)
-                .layer(from_fn_with_state(app_state.clone(), decrypt_request::<()>)),
-        )
-        .route(
-            "/protected/sign_message",
-            post(sign_message).layer(from_fn_with_state(
-                app_state.clone(),
-                decrypt_request::<SignMessageRequest>,
-            )),
-        )
-        .route(
-            "/protected/public_key",
-            get(get_public_key).layer(from_fn_with_state(app_state.clone(), decrypt_request::<()>)),
-        )
-        .route(
             "/protected/third_party_token",
             post(generate_third_party_token).layer(from_fn_with_state(
                 app_state.clone(),
                 decrypt_request::<ThirdPartyTokenRequest>,
-            )),
-        )
-        .route(
-            "/protected/encrypt",
-            post(encrypt_data).layer(from_fn_with_state(
-                app_state.clone(),
-                decrypt_request::<EncryptDataRequest>,
-            )),
-        )
-        .route(
-            "/protected/decrypt",
-            post(decrypt_data).layer(from_fn_with_state(
-                app_state.clone(),
-                decrypt_request::<DecryptDataRequest>,
             )),
         )
         // API Key management endpoints
@@ -859,11 +767,13 @@ pub async fn get_private_key(
     // Check if BIP-85 derivation is requested
     if let Some(bip85_path) = &query.key_options.seed_phrase_derivation_path {
         // Derive a child mnemonic
-        let child_mnemonic =
-            derive_bip85_mnemonic_from_root(root_mnemonic, bip85_path).map_err(|e| {
-                error!("BIP-85 derivation error: {:?}", e);
-                ApiError::BadRequest
-            })?;
+        let path = bip85_path.clone();
+        let child_mnemonic = tokio::task::spawn_blocking(move || {
+            derive_bip85_mnemonic_from_root(root_mnemonic, &path)
+        })
+        .await
+        .map_err(|_| ApiError::InternalServerError)?
+        .map_err(|_| ApiError::BadRequest)?;
 
         let response = PrivateKeyResponse {
             mnemonic: child_mnemonic.to_string(),
@@ -1033,15 +943,13 @@ pub async fn generate_third_party_token(
     Decrypted(request): Decrypted<ThirdPartyTokenRequest>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
-    // Validate the audience
-    if let Some(audience) = request.audience.as_ref() {
-        if audience.is_empty() || (audience.contains(':') && url::Url::parse(audience).is_err()) {
-            error!("Invalid audience provided: {}", audience);
-            return Err(ApiError::BadRequest);
-        }
-    }
-
     let project = data.db.get_org_project_by_id(user.project_id)?;
+    if data
+        .hosted
+        .is_some_and(|expected| !expected.matches(&project))
+    {
+        return Err(ApiError::BadRequest);
+    }
 
     let token = match NewToken::new(
         &user,
@@ -1192,7 +1100,7 @@ pub async fn initiate_account_deletion(
     Decrypted(delete_request): Decrypted<InitiateAccountDeletionRequest>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
-    info!("User {} is initiating account deletion request", user.uuid);
+    info!("Account deletion requested");
 
     // Create the account deletion request
     match data
@@ -1226,7 +1134,7 @@ pub async fn confirm_account_deletion(
     Decrypted(confirm_request): Decrypted<ConfirmAccountDeletionRequest>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
-    info!("User {} is confirming account deletion", user.uuid);
+    info!("Account deletion confirmation requested");
 
     // Confirm the account deletion
     match data
@@ -1275,7 +1183,7 @@ pub async fn create_api_key(
     Decrypted(request): Decrypted<CreateApiKeyRequest>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
-    debug!("Creating new API key for user: {}", user.uuid);
+    debug!("Creating API key");
 
     require_verified_user(&data, &user)?;
 
@@ -1324,7 +1232,7 @@ pub async fn create_api_key(
         created_at: api_key_record.created_at,
     };
 
-    info!("Created API key '{}' for user {}", response.name, user.uuid);
+    info!("Created API key");
     encrypt_response(&data, &session_id, &response).await
 }
 
@@ -1333,7 +1241,7 @@ pub async fn list_api_keys(
     Extension(user): Extension<User>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
-    debug!("Listing API keys for user: {}", user.uuid);
+    debug!("Listing API keys");
 
     let api_keys = data
         .db
@@ -1362,7 +1270,7 @@ pub async fn delete_api_key(
     Extension(user): Extension<User>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
-    debug!("Deleting API key '{}' for user: {}", name, user.uuid);
+    debug!("Deleting API key");
 
     data.db
         .delete_user_api_key_by_name(&name, user.uuid)
@@ -1376,7 +1284,7 @@ pub async fn delete_api_key(
             }
         })?;
 
-    info!("Deleted API key '{}' for user {}", name, user.uuid);
+    info!("Deleted API key");
 
     let response = json!({ "success": true });
     encrypt_response(&data, &session_id, &response).await
@@ -1510,10 +1418,7 @@ pub async fn enroll_recovery(
         .get_recovery_wrap(user.uuid)
         .map(|existing| existing.is_some())
         .map_err(|e| {
-            error!(
-                "Failed to check recovery enrollment for user {}: {:?}",
-                user.uuid, e
-            );
+            error!("Failed to check recovery enrollment: {:?}", e);
             ApiError::InternalServerError
         })?
     {
@@ -1542,7 +1447,7 @@ pub async fn enroll_recovery(
         })?;
 
     notify_recovery_code_changed(&data, &user, RecoveryCodeEvent::Enrolled);
-    info!("Recovery code enrolled for user {}", user.uuid);
+    info!("Recovery code enrolled");
     let response = RecoveryCodeResponse {
         // Shown to the user exactly once in the encrypted response; never
         // logged, stored in a path, or included in any other channel. The
@@ -1597,7 +1502,7 @@ pub async fn rotate_recovery(
         })?;
 
     notify_recovery_code_changed(&data, &user, RecoveryCodeEvent::Rotated);
-    info!("Recovery code rotated for user {}", user.uuid);
+    info!("Recovery code rotated");
     let response = RecoveryCodeResponse {
         recovery_code: code.display(),
     };
@@ -1638,7 +1543,7 @@ pub async fn disable_recovery(
     if deleted > 0 {
         notify_recovery_code_changed(&data, &user, RecoveryCodeEvent::Disabled);
     }
-    info!("Recovery disabled for user {}", user.uuid);
+    info!("Recovery disabled");
     let response = json!({ "message": "Recovery disabled successfully" });
     encrypt_response(&data, &transport_session, &response).await
 }
@@ -1763,29 +1668,30 @@ mod tests {
 
         // Test invalid BIP-85 paths
         let invalid_bip85_paths = vec![
-            "m/44'/0'/0'/0/0",             // Not a BIP-85 path (wrong purpose)
-            "m/83696968/39'/0'/12'/0'",    // Purpose not hardened
-            "m/83696968'/39/0'/12'/0'",    // Application not hardened
-            "m/83696968'/39'/0/12'/0'",    // Language not hardened
-            "m/83696968'/39'/0'/12/0'",    // Word count not hardened
-            "m/83696968'/39'/0'/12'/0",    // Index not hardened
-            "m/83696968'/39'/0'/13'/0'",   // Invalid word count (not 12,18,24)
-            "m/83696968'/39'/0'/15'/0'",   // Invalid word count (not 12,18,24)
-            "m/83696968'/39'/0'/21'/0'",   // Invalid word count (not 12,18,24)
-            "m/83696968'/39'/0'/256'/0'",  // Word count too large
-            "m/836969681'/39'/0'/12'/0'",  // Wrong purpose with valid prefix
-            "m/83696968'/390'/0'/12'/0'",  // Wrong application with valid prefix
-            "m/83696968'/39'/1'/12'/0'",   // Unsupported non-English language
-            "m/83696968'",                 // Incomplete path (too few segments)
-            "m/83696968'/39'",             // Incomplete path (too few segments)
-            "m/83696968'/39'/0'",          // Incomplete path (too few segments)
-            "m/83696968'/39'/0'/12'",      // Incomplete path (too few segments)
-            "83696968'/39'/0'/12'/0'",     // Missing 'm' prefix
-            "m/83696968'/38'/0'/12'/0'",   // Wrong application (not 39)
-            "m/83696968'/39'/0'/12'/0'/0", // Extra segment
-            "m/83696968'/39'/ABC'/12'/0'", // Non-numeric language
-            "m/83696968'/39'/0'/ABC'/0'",  // Non-numeric word count
-            "m/83696968'/39'/0'/12'/ABC'", // Non-numeric index
+            "m/44'/0'/0'/0/0",                    // Not a BIP-85 path (wrong purpose)
+            "m/83696968/39'/0'/12'/0'",           // Purpose not hardened
+            "m/83696968'/39/0'/12'/0'",           // Application not hardened
+            "m/83696968'/39'/0/12'/0'",           // Language not hardened
+            "m/83696968'/39'/0'/12/0'",           // Word count not hardened
+            "m/83696968'/39'/0'/12'/0",           // Index not hardened
+            "m/83696968'/39'/0'/13'/0'",          // Invalid word count (not 12,18,24)
+            "m/83696968'/39'/0'/15'/0'",          // Invalid word count (not 12,18,24)
+            "m/83696968'/39'/0'/21'/0'",          // Invalid word count (not 12,18,24)
+            "m/83696968'/39'/0'/256'/0'",         // Word count too large
+            "m/836969681'/39'/0'/12'/0'",         // Wrong purpose with valid prefix
+            "m/83696968'/390'/0'/12'/0'",         // Wrong application with valid prefix
+            "m/83696968'/39'/1'/12'/0'",          // Unsupported non-English language
+            "m/83696968'",                        // Incomplete path (too few segments)
+            "m/83696968'/39'",                    // Incomplete path (too few segments)
+            "m/83696968'/39'/0'",                 // Incomplete path (too few segments)
+            "m/83696968'/39'/0'/12'",             // Incomplete path (too few segments)
+            "83696968'/39'/0'/12'/0'",            // Missing 'm' prefix
+            "m/83696968'/38'/0'/12'/0'",          // Wrong application (not 39)
+            "m/83696968'/39'/0'/12'/0'/0",        // Extra segment
+            "m/83696968'/39'/ABC'/12'/0'",        // Non-numeric language
+            "m/83696968'/39'/0'/ABC'/0'",         // Non-numeric word count
+            "m/83696968'/39'/0'/12'/2147483648'", // outside BIP32 child number range
+            "m/83696968'/39'/0'/12'/ABC'",        // Non-numeric index
         ];
 
         for path in invalid_bip85_paths {

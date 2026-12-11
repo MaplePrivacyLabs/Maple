@@ -249,9 +249,9 @@ impl GithubProvider {
         redirect_url: String,
     ) -> Result<BasicClient, Error> {
         let auth_url = AuthUrl::new(self.auth_url.clone())
-            .map_err(|e| Error::OAuthError(format!("Invalid auth URL: {}", e)))?;
+            .map_err(|_| Error::OAuthError("Invalid auth URL".into()))?;
         let token_url = TokenUrl::new(self.token_url.clone())
-            .map_err(|e| Error::OAuthError(format!("Invalid token URL: {}", e)))?;
+            .map_err(|_| Error::OAuthError("Invalid token URL".into()))?;
 
         Ok(OAuthBasicClient::new(ClientId::new(client_id))
             .set_client_secret(ClientSecret::new(client_secret))
@@ -259,7 +259,7 @@ impl GithubProvider {
             .set_token_uri(token_url)
             .set_redirect_uri(
                 RedirectUrl::new(redirect_url)
-                    .map_err(|e| Error::OAuthError(format!("Invalid redirect URL: {}", e)))?,
+                    .map_err(|_| Error::OAuthError("Invalid redirect URL".into()))?,
             ))
     }
 
@@ -300,10 +300,7 @@ impl GithubProvider {
             match db.create_oauth_provider(new_provider) {
                 Ok(_) => info!("GitHub OAuth provider successfully added to database"),
                 Err(e) => {
-                    error!(
-                        "Failed to create GitHub OAuth provider in database: {:?}",
-                        e
-                    );
+                    error!("Failed to create GitHub OAuth provider in database");
                     return Err(e.into());
                 }
             }
@@ -350,9 +347,9 @@ impl GoogleProvider {
         redirect_url: String,
     ) -> Result<BasicClient, Error> {
         let auth_url = AuthUrl::new(self.auth_url.clone())
-            .map_err(|e| Error::OAuthError(format!("Invalid auth URL: {}", e)))?;
+            .map_err(|_| Error::OAuthError("Invalid auth URL".into()))?;
         let token_url = TokenUrl::new(self.token_url.clone())
-            .map_err(|e| Error::OAuthError(format!("Invalid token URL: {}", e)))?;
+            .map_err(|_| Error::OAuthError("Invalid token URL".into()))?;
 
         Ok(OAuthBasicClient::new(ClientId::new(client_id))
             .set_client_secret(ClientSecret::new(client_secret))
@@ -360,7 +357,7 @@ impl GoogleProvider {
             .set_token_uri(token_url)
             .set_redirect_uri(
                 RedirectUrl::new(redirect_url)
-                    .map_err(|e| Error::OAuthError(format!("Invalid redirect URL: {}", e)))?,
+                    .map_err(|_| Error::OAuthError("Invalid redirect URL".into()))?,
             ))
     }
 
@@ -402,10 +399,7 @@ impl GoogleProvider {
             match db.create_oauth_provider(new_provider) {
                 Ok(_) => info!("Google OAuth provider successfully added to database"),
                 Err(e) => {
-                    error!(
-                        "Failed to create Google OAuth provider in database: {:?}",
-                        e
-                    );
+                    error!("Failed to create Google OAuth provider in database");
                     return Err(e.into());
                 }
             }
@@ -453,9 +447,9 @@ impl AppleProvider {
         redirect_url: String,
     ) -> Result<BasicClient, Error> {
         let auth_url = AuthUrl::new(self.auth_url.clone())
-            .map_err(|e| Error::OAuthError(format!("Invalid auth URL: {}", e)))?;
+            .map_err(|_| Error::OAuthError("Invalid auth URL".into()))?;
         let token_url = TokenUrl::new(self.token_url.clone())
-            .map_err(|e| Error::OAuthError(format!("Invalid token URL: {}", e)))?;
+            .map_err(|_| Error::OAuthError("Invalid token URL".into()))?;
 
         Ok(OAuthBasicClient::new(ClientId::new(client_id))
             .set_client_secret(ClientSecret::new(client_secret))
@@ -463,7 +457,7 @@ impl AppleProvider {
             .set_token_uri(token_url)
             .set_redirect_uri(
                 RedirectUrl::new(redirect_url)
-                    .map_err(|e| Error::OAuthError(format!("Invalid redirect URL: {}", e)))?,
+                    .map_err(|_| Error::OAuthError("Invalid redirect URL".into()))?,
             ))
     }
 
@@ -508,7 +502,7 @@ impl AppleProvider {
             match db.create_oauth_provider(new_provider) {
                 Ok(_) => info!("Apple OAuth provider successfully added to database"),
                 Err(e) => {
-                    error!("Failed to create Apple OAuth provider in database: {:?}", e);
+                    error!("Failed to create Apple OAuth provider in database");
                     return Err(e.into());
                 }
             }

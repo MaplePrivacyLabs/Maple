@@ -59,11 +59,23 @@ pub fn plaintext_user_seed_to_key(
     derive_mnemonic_to_key(root_mnemonic, derivation_path, seed_phrase_derivation_path)
 }
 
+pub(crate) fn check_path_bounds(path: &str) -> Result<(), Error> {
+    if path.len() > 256 || path.strip_prefix("m/").unwrap_or(path).split('/').count() > 10 {
+        return Err(Error::InvalidDerivationPath(
+            "Path exceeds derivation limits".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn derive_mnemonic_to_key(
     root_mnemonic: Mnemonic,
     derivation_path: Option<&str>,
     seed_phrase_derivation_path: Option<&str>,
 ) -> Result<SecretKey, Error> {
+    if let Some(path) = derivation_path {
+        check_path_bounds(path)?;
+    }
     // If seed_phrase_derivation_path is provided, derive a child mnemonic using BIP-85
     let source_mnemonic = if let Some(bip85_path) = seed_phrase_derivation_path {
         derive_bip85_mnemonic_from_root(root_mnemonic, bip85_path)?
@@ -131,10 +143,8 @@ pub fn decrypt_and_derive_bip85_mnemonic(
 ) -> Result<Mnemonic, Error> {
     // 1. Validate BIP-85 path format
     // Convert ApiError to our Error type
-    validate_bip85_path(bip85_path).map_err(|_| {
-        error!("BIP-85 path validation failed: {}", bip85_path);
-        Error::InvalidDerivationPath(format!("Invalid BIP-85 path format: {}", bip85_path))
-    })?;
+    validate_bip85_path(bip85_path)
+        .map_err(|_| Error::InvalidDerivationPath("Invalid BIP-85 path format".into()))?;
 
     // 2. Decrypt user root mnemonic
     let root_mnemonic = decrypt_user_seed_to_mnemonic(enclave_key, encrypted_seed)?;
@@ -147,10 +157,8 @@ pub fn derive_bip85_mnemonic_from_root(
 ) -> Result<Mnemonic, Error> {
     // 1. Validate BIP-85 path format
     // Convert ApiError to our Error type
-    validate_bip85_path(bip85_path).map_err(|_| {
-        error!("BIP-85 path validation failed: {}", bip85_path);
-        Error::InvalidDerivationPath(format!("Invalid BIP-85 path format: {}", bip85_path))
-    })?;
+    validate_bip85_path(bip85_path)
+        .map_err(|_| Error::InvalidDerivationPath("Invalid BIP-85 path format".into()))?;
 
     let root_seed = root_mnemonic.to_seed("");
 
@@ -165,52 +173,31 @@ pub fn derive_bip85_mnemonic_from_root(
     // Safe to unwrap these values since we already validated the path
     let segments: Vec<&str> = bip85_path.split('/').collect();
 
-    // Extract word count (segment 4)
-    let word_count_segment = segments[4].trim_end_matches(&['\'', 'h'][..]);
-    let word_count = word_count_segment.parse::<u32>().map_err(|_| {
-        error!("Failed to parse word count: {}", word_count_segment);
-        Error::InvalidDerivationPath(format!("Invalid word count: {}", word_count_segment))
-    })?;
-
-    // Validate word count is one of the allowed values
-    if !VALID_BIP39_WORD_COUNTS.contains(&word_count) {
-        error!(
-            "Invalid word count: {}, must be one of: {:?}",
-            word_count, VALID_BIP39_WORD_COUNTS
-        );
-        return Err(Error::InvalidDerivationPath(format!(
-            "Word count must be one of {:?}, got: {}",
-            VALID_BIP39_WORD_COUNTS, word_count
-        )));
-    }
-
-    // Extract derivation index (segment 5)
-    let index_segment = segments[5].trim_end_matches(&['\'', 'h'][..]);
-    let index = index_segment.parse::<u32>().map_err(|_| {
-        error!("Failed to parse index: {}", index_segment);
-        Error::InvalidDerivationPath(format!("Invalid index: {}", index_segment))
-    })?;
-
-    // 4. Use the bip85_extended crate to derive the mnemonic
-    let bip85_mnemonic_result =
-        bip85_extended::mnemonic::to_mnemonic(&secp, &xpriv, word_count, index);
-
-    // 5. Return the derived mnemonic or convert error
-    match bip85_mnemonic_result {
-        Ok(derived_mnemonic) => Ok(derived_mnemonic),
-        Err(e) => {
-            error!("BIP-85 derivation failed: {}, path: {}", e, bip85_path);
-            Err(Error::KeyDerivationError(format!(
-                "BIP-85 derivation error: {}. Path: {}",
-                e, bip85_path
-            )))
-        }
-    }
+    let number = |value: &str| {
+        value
+            .trim_end_matches(['\'', 'h'])
+            .parse::<u32>()
+            .map_err(|_| Error::InvalidDerivationPath("Invalid BIP-85 segment".into()))
+    };
+    let word_count = number(segments[4])?;
+    let index = number(segments[5])?;
+    bip85_extended::mnemonic::to_mnemonic(&secp, &xpriv, word_count, index)
+        .map_err(|_| Error::KeyDerivationError("BIP-85 derivation failed".into()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_path_bounds_apply_to_absolute_and_relative_paths() {
+        for prefix in ["", "m/"] {
+            assert!(check_path_bounds(&format!("{prefix}{}", ["0"; 10].join("/"))).is_ok());
+            assert!(check_path_bounds(&format!("{prefix}{}", ["0"; 11].join("/"))).is_err());
+        }
+        assert!(check_path_bounds(&"0".repeat(256)).is_ok());
+        assert!(check_path_bounds(&"0".repeat(257)).is_err());
+    }
     use crate::encrypt::encrypt_with_key;
     use secp256k1::SecretKey;
     use std::str::FromStr;

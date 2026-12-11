@@ -42,7 +42,7 @@ where
                 "true" => Ok(Some(true)),
                 "false" => Ok(Some(false)),
                 // Could add more variants like "1"/"0" if needed
-                _ => Err(E::custom(format!("Invalid boolean string: {}", value))),
+                _ => Err(E::custom("Invalid boolean string")),
             }
         }
 
@@ -86,8 +86,8 @@ pub struct AppleKey {
 
 impl AppleKey {
     pub fn to_decoding_key(&self) -> Result<DecodingKey, ApiError> {
-        DecodingKey::from_rsa_components(&self.n, &self.e).map_err(|e| {
-            error!("Failed to create decoding key from RSA components: {:?}", e);
+        DecodingKey::from_rsa_components(&self.n, &self.e).map_err(|_| {
+            error!("Failed to create decoding key from RSA components");
             ApiError::InternalServerError
         })
     }
@@ -156,8 +156,8 @@ impl AppleJwtVerifier {
             return Err(ApiError::InvalidJwt);
         }
         // Get the kid from the token header
-        let header = decode_header(token).map_err(|e| {
-            error!("Failed to decode JWT header: {:?}", e);
+        let header = decode_header(token).map_err(|_| {
+            error!("Failed to decode JWT header");
             ApiError::InvalidJwt
         })?;
 
@@ -165,8 +165,6 @@ impl AppleJwtVerifier {
             error!("JWT header doesn't contain kid");
             ApiError::InvalidJwt
         })?;
-
-        debug!("Validating Apple JWT with kid: {}", kid);
 
         // Get the matching public key
         let decoding_key = self.get_key_for_kid(&kid).await?;
@@ -186,8 +184,8 @@ impl AppleJwtVerifier {
         // Decode and verify the token
         let token_data =
             jsonwebtoken::decode::<AppleIdTokenClaims>(token, &decoding_key, &validation).map_err(
-                |e| {
-                    error!("JWT verification failed: {:?}", e);
+                |_| {
+                    error!("JWT verification failed");
                     ApiError::InvalidJwt
                 },
             )?;
@@ -242,7 +240,7 @@ impl AppleJwtVerifier {
         // Now try to get the key with a fresh cache
         let cache = self.jwks_cache.read().await;
         let key = cache.keys.get(kid).ok_or_else(|| {
-            error!("Key ID {} not found in Apple JWKS even after refresh", kid);
+            error!("Apple signing key not found after JWKS refresh");
             ApiError::InvalidJwt
         })?;
 
@@ -267,14 +265,14 @@ impl AppleJwtVerifier {
             e: String,
         }
 
-        info!("Fetching Apple JWKS from {}", APPLE_JWKS_URL);
+        info!("Fetching Apple JWKS");
         let response = self
             .http_client
             .get(APPLE_JWKS_URL)
             .send()
             .await
-            .map_err(|e| {
-                error!("Failed to fetch Apple JWKS: {:?}", e);
+            .map_err(|_| {
+                error!("Failed to fetch Apple JWKS");
                 ApiError::InternalServerError
             })?;
 
@@ -283,8 +281,8 @@ impl AppleJwtVerifier {
             return Err(ApiError::InternalServerError);
         }
 
-        let jwks: JwksResponse = response.json().await.map_err(|e| {
-            error!("Failed to parse Apple JWKS response: {:?}", e);
+        let jwks: JwksResponse = response.json().await.map_err(|_| {
+            error!("Failed to parse Apple JWKS response");
             ApiError::InternalServerError
         })?;
 
@@ -399,6 +397,9 @@ pub fn generate_apple_client_secret(
 }
 
 #[cfg(test)]
+pub(crate) use tests::generate_test_ec_keypair_pems;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -409,7 +410,7 @@ mod tests {
         rsa::Rsa,
     };
 
-    fn generate_test_ec_keypair_pems() -> (String, String) {
+    pub(crate) fn generate_test_ec_keypair_pems() -> (String, String) {
         let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).expect("EC curve should exist");
         let ec_key = EcKey::generate(&group).expect("EC key should generate");
         let pkey = PKey::from_ec_key(ec_key).expect("EC key should convert to PKey");
@@ -450,6 +451,59 @@ mod tests {
         exp: i64,
         aud: String,
         sub: String,
+    }
+
+    #[test]
+    fn hosted_oauth_pin_vectors_cover_all_providers_and_reject_bad_keys() {
+        use crate::hosted::oauth_pin;
+        use base64::engine::general_purpose::STANDARD;
+        use sha2::{Digest, Sha256};
+
+        // Same bytes, different provider-specific domains. The fixed vectors
+        // catch changes to the version, separators or byte representation.
+        for (provider, expected) in [
+            (
+                "google",
+                "65b2fc3f334afd66bf734e6329555d032068d7d6986b6dbdcca6b072dba09803",
+            ),
+            (
+                "github",
+                "5a5ba6a7ec8aca4143b15b14df1fcf4d39ae391dde80f13a7846068519ef61d2",
+            ),
+        ] {
+            assert_eq!(
+                hex::encode(oauth_pin(provider, b"synthetic-client-secret").unwrap()),
+                expected
+            );
+            assert!(oauth_pin(provider, b"").is_err());
+        }
+        assert!(oauth_pin("other", b"synthetic-client-secret").is_err());
+
+        // Compute the public SPKI using OpenSSL independently of the rustls
+        // parsing and signing path used for discovery.
+        let (private, public) = generate_test_ec_keypair_pems();
+        let spki = PKey::public_key_from_pem(public.as_bytes())
+            .unwrap()
+            .public_key_to_der()
+            .unwrap();
+        let expected: [u8; 32] = Sha256::digest(spki).into();
+        for pem in [private.clone(), private.replace('\n', "\r\n")] {
+            assert_eq!(
+                oauth_pin("apple", STANDARD.encode(pem).as_bytes()).unwrap(),
+                expected
+            );
+        }
+        let wrong_curve = EcGroup::from_curve_name(Nid::SECP384R1).unwrap();
+        let wrong_key = PKey::from_ec_key(EcKey::generate(&wrong_curve).unwrap()).unwrap();
+        for invalid in [
+            String::new(),
+            "invalid-base64".into(),
+            STANDARD.encode(b"invalid-key"),
+            STANDARD.encode(public),
+            STANDARD.encode(wrong_key.private_key_to_pem_pkcs8().unwrap()),
+        ] {
+            assert!(oauth_pin("apple", invalid.as_bytes()).is_err());
+        }
     }
 
     #[test]

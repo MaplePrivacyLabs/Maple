@@ -134,6 +134,94 @@ const ENCRYPTED_TABLES_NOT_USER_PRIVATE_STORAGE: &[&str] = &[
     "user_oauth_connections",
 ];
 
+/// Complement the disposable router tests with wiring checks. Request-body
+/// extraction may still precede admission on some routes. These checks do
+/// not assume that every request is rate-limited before deserialization.
+#[test]
+fn remote_and_relay_recheck_eligibility_before_spending_bandwidth() {
+    let remote = include_str!("web/remote/mod.rs");
+    let relay = include_str!("web/remote/relay.rs");
+    let account = extract_function_body(remote, "fn require_eligible_account");
+    assert_patterns_in_order(account, &["allows_project(", "require_verified_user("]);
+    for body in [
+        extract_function_body(remote, "async fn require_remote_access"),
+        extract_function_body(relay, "async fn registered("),
+    ] {
+        assert_patterns_in_order(body, &["require_eligible_account(", "require_paid_plan("]);
+    }
+    let router = extract_function_body(remote, "fn router(");
+    assert!(router.contains("enforce_user"));
+    assert!(router.contains("require_remote_access"));
+    for source in [
+        include_str!("web/openai.rs"),
+        include_str!("web/web_routes.rs"),
+    ] {
+        assert!(extract_function_body(source, "fn router(").contains("enforce_user"));
+    }
+}
+
+#[test]
+fn hosted_routes_use_explicit_mode_and_platform_policy() {
+    let protected = include_str!("web/protected_routes.rs");
+    let local = extract_function_body(protected, "fn local_key_routes");
+    assert_patterns_in_order(local, &["!= crate::AppMode::Local", "return Router::new()"]);
+    for path in [
+        "private_key",
+        "private_key_bytes",
+        "public_key",
+        "sign_message",
+        "encrypt",
+        "decrypt",
+    ] {
+        let route = format!("\"/protected/{path}\"");
+        assert!(local.contains(&route));
+        assert_eq!(protected.matches(&route).count(), 1);
+    }
+    let platform = include_str!("web/platform/access.rs");
+    assert!(extract_function_body(platform, "async fn public_access").contains("!public_route("));
+    assert_patterns_in_order(
+        extract_function_body(platform, "async fn owner_access"),
+        &["!owner_route(", "!is_owner_or_local(", "next.run("],
+    );
+    for (source, layer) in [
+        (
+            include_str!("web/platform/login_routes.rs"),
+            "access::public_access",
+        ),
+        (include_str!("web/platform/mod.rs"), "access::owner_access"),
+    ] {
+        assert!(extract_function_body(source, "fn router(").contains(layer));
+    }
+}
+
+#[test]
+fn oauth_verified_email_and_outbound_email_policies_remain_connected() {
+    let oauth = include_str!("web/oauth_routes.rs");
+    assert!(extract_function_body(oauth, "async fn fetch_google_user")
+        .contains("!google_user.email_verified"));
+    assert!(
+        extract_function_body(oauth, "fn github_user_with_verified_email")
+            .contains("email.primary && email.verified")
+    );
+    assert!(extract_function_body(oauth, "async fn fetch_apple_user")
+        .contains("email_verified.unwrap_or(false)"));
+    assert!(
+        extract_function_body(oauth, "async fn handle_apple_native_signin")
+            .contains("verified_apple_email(")
+    );
+    let email = include_str!("email.rs");
+    let settings = extract_function_body(email, "fn get_project_email_settings");
+    assert!(settings.contains("validate_email_settings("));
+    let write = extract_function_body(
+        include_str!("web/platform/project_routes.rs"),
+        "async fn update_email_settings",
+    );
+    assert_patterns_in_order(
+        write,
+        &["validate_email_settings(", "update_hosted_email_settings("],
+    );
+}
+
 #[test]
 fn request_time_paths_do_not_use_legacy_seed_decrypt_helpers() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));

@@ -1,5 +1,6 @@
 mod maple_templates;
 
+use crate::models::{org_projects::OrgProject, project_settings::EmailSettings};
 use crate::AppMode;
 use crate::DBError;
 use crate::PROJECT_RESEND_API_KEY;
@@ -23,27 +24,53 @@ pub enum EmailError {
     DatabaseError(#[from] DBError),
 }
 
-async fn get_project_email_settings(
+/// Keep the sender and the full verification base in one environment-specific
+/// tuple. A syntactically valid URL is not sufficient for a verification link.
+pub(crate) fn validate_email_settings(
+    mode: &AppMode,
+    settings: &EmailSettings,
+) -> Result<(), EmailError> {
+    if settings.provider != "resend" || settings.send_from.is_empty() {
+        return Err(EmailError::IncompleteSettings);
+    }
+    let approved = match mode {
+        AppMode::Local => return Ok(()),
+        AppMode::Prod => ("hello@email.trymaple.ai", "https://trymaple.ai/verify"),
+        AppMode::Dev => ("dev@email.trymaple.ai", "https://dev.secretgpt.ai/verify"),
+        _ => return Err(EmailError::IncompleteSettings),
+    };
+    if (
+        settings.send_from.as_str(),
+        settings.email_verification_url.as_str(),
+    ) != approved
+    {
+        return Err(EmailError::IncompleteSettings);
+    }
+    Ok(())
+}
+
+fn email_project(state: &crate::AppState, project_id: i32) -> Result<OrgProject, EmailError> {
+    if !state.allows_project(project_id) {
+        return Err(EmailError::IncompleteSettings);
+    }
+    let project = state.db.get_org_project_by_id(project_id)?;
+    if state.hosted.is_some_and(|maple| !maple.matches(&project)) {
+        return Err(EmailError::IncompleteSettings);
+    }
+    Ok(project)
+}
+
+fn get_project_email_settings(
     app_state: &crate::AppState,
     project_id: i32,
-) -> Result<(String, String), EmailError> {
+) -> Result<(String, EmailSettings), EmailError> {
     // Get project email settings
     let email_settings = app_state
         .db
         .get_project_email_settings(project_id)?
         .ok_or(EmailError::ProjectSettingsNotFound)?;
 
-    // Verify provider is resend
-    if email_settings.provider != "resend" {
-        error!("Unsupported email provider: {}", email_settings.provider);
-        return Err(EmailError::IncompleteSettings);
-    }
-
-    // Verify send_from is set
-    if email_settings.send_from.is_empty() {
-        error!("Project send_from email not configured");
-        return Err(EmailError::IncompleteSettings);
-    }
+    validate_email_settings(&app_state.app_mode, &email_settings)?;
 
     // Get project's Resend API key
     let secret = app_state
@@ -60,7 +87,15 @@ async fn get_project_email_settings(
     )
     .map_err(|_| EmailError::UnknownError)?;
 
-    Ok((api_key, email_settings.send_from))
+    Ok((api_key, email_settings))
+}
+
+// Preserve the existing delivery contract. Preparation errors are returned
+// to the caller. A provider failure is best effort and its body stays private.
+async fn send_best_effort(api_key: &str, email: CreateEmailBaseOptions) {
+    if Resend::new(api_key).emails.send(email).await.is_err() {
+        error!("Failed to send email");
+    }
 }
 
 // TODO remove the send email and do it outside of the enclave
@@ -70,13 +105,7 @@ pub async fn send_hello_email(
     to_email: String,
 ) -> Result<(), EmailError> {
     // Get project name
-    let project = app_state
-        .db
-        .get_org_project_by_id(project_id)
-        .map_err(|e| {
-            error!("Failed to get project: {}", e);
-            EmailError::UnknownError
-        })?;
+    let project = email_project(app_state, project_id)?;
 
     // Only send welcome email for Maple project for now. It has no team
     // sign-off, so it needs no organization name.
@@ -87,8 +116,7 @@ pub async fn send_hello_email(
 
     tracing::debug!("Sending maple hello email");
 
-    let (api_key, from_email) = get_project_email_settings(app_state, project_id).await?;
-    let resend = Resend::new(&api_key);
+    let (api_key, email_settings) = get_project_email_settings(app_state, project_id)?;
 
     let to = [to_email];
 
@@ -96,16 +124,16 @@ pub async fn send_hello_email(
     let scheduled_time = Utc::now() + Duration::minutes(5);
     let scheduled_at = scheduled_time.to_rfc3339();
 
-    let email =
-        CreateEmailBaseOptions::new(sender(&project.name, &from_email), to, message.subject)
-            .with_html(&message.html)
-            .with_scheduled_at(&scheduled_at);
+    let email = CreateEmailBaseOptions::new(
+        sender(&project.name, &email_settings.send_from),
+        to,
+        message.subject,
+    )
+    .with_html(&message.html)
+    .with_scheduled_at(&scheduled_at);
 
     let email = with_account_reply_to(email, &project.name);
-    let _email = resend.emails.send(email).await.map_err(|e| {
-        tracing::error!("Failed to send email: {}", e);
-        EmailError::UnknownError
-    });
+    send_best_effort(&api_key, email).await;
     Ok(())
 }
 
@@ -521,23 +549,35 @@ fn legacy_account_deletion_confirmation_html(
     )
 }
 
-pub async fn send_verification_email(
+fn verification_message(
+    email_settings: &EmailSettings,
+    verification_code: Uuid,
+    project_name: &str,
+    org_name: &str,
+) -> Result<Option<AccountMessage>, EmailError> {
+    // Ensure base URL has exactly one trailing slash
+    let base_url = email_settings.email_verification_url.trim_end_matches('/');
+    let verification_url = format!("{}/{}", base_url, verification_code);
+    let verification_code = verification_code.to_string();
+
+    account_message(
+        AccountEmail::Verification {
+            url: &verification_url,
+            code: &verification_code,
+        },
+        project_name,
+        org_name,
+    )
+}
+
+pub(crate) fn prepare_verification_email(
     app_state: &crate::AppState,
     project_id: i32,
     to_email: String,
     verification_code: uuid::Uuid,
-) -> Result<(), EmailError> {
-    let (api_key, from_email) = get_project_email_settings(app_state, project_id).await?;
-    let resend = Resend::new(&api_key);
-
-    // Get project name and email settings
-    let project = app_state
-        .db
-        .get_org_project_by_id(project_id)
-        .map_err(|e| {
-            error!("Failed to get project: {}", e);
-            EmailError::UnknownError
-        })?;
+) -> Result<Option<(String, CreateEmailBaseOptions)>, EmailError> {
+    let project = email_project(app_state, project_id)?;
+    let (api_key, email_settings) = get_project_email_settings(app_state, project_id)?;
 
     // Get organization name for the team signature
     let org = app_state.db.get_org_by_id(project.org_id).map_err(|e| {
@@ -545,39 +585,36 @@ pub async fn send_verification_email(
         EmailError::UnknownError
     })?;
 
-    let email_settings = app_state
-        .db
-        .get_project_email_settings(project_id)?
-        .ok_or(EmailError::ProjectSettingsNotFound)?;
-
     let to = [to_email];
 
-    // Ensure base URL has exactly one trailing slash
-    let base_url = email_settings.email_verification_url.trim_end_matches('/');
-    let verification_url = format!("{}/{}", base_url, verification_code);
-    let verification_code = verification_code.to_string();
+    let Some(message) =
+        verification_message(&email_settings, verification_code, &project.name, &org.name)?
+    else {
+        return Ok(None);
+    };
 
-    let Some(message) = account_message(
-        AccountEmail::Verification {
-            url: &verification_url,
-            code: &verification_code,
-        },
-        &project.name,
-        &org.name,
-    )?
+    let email = CreateEmailBaseOptions::new(
+        sender(&project.name, &email_settings.send_from),
+        to,
+        message.subject,
+    )
+    .with_html(&message.html);
+
+    Ok(Some((api_key, with_account_reply_to(email, &project.name))))
+}
+
+pub async fn send_verification_email(
+    app_state: &crate::AppState,
+    project_id: i32,
+    to_email: String,
+    verification_code: uuid::Uuid,
+) -> Result<(), EmailError> {
+    let Some((api_key, email)) =
+        prepare_verification_email(app_state, project_id, to_email, verification_code)?
     else {
         return Ok(());
     };
-
-    let email =
-        CreateEmailBaseOptions::new(sender(&project.name, &from_email), to, message.subject)
-            .with_html(&message.html);
-
-    let email = with_account_reply_to(email, &project.name);
-    let _email = resend.emails.send(email).await.map_err(|e| {
-        tracing::error!("Failed to send email: {}", e);
-        EmailError::UnknownError
-    });
+    send_best_effort(&api_key, email).await;
     Ok(())
 }
 
@@ -587,17 +624,8 @@ pub async fn send_password_reset_email(
     to_email: String,
     alphanumeric_code: String,
 ) -> Result<(), EmailError> {
-    let (api_key, from_email) = get_project_email_settings(app_state, project_id).await?;
-    let resend = Resend::new(&api_key);
-
-    // Get project name
-    let project = app_state
-        .db
-        .get_org_project_by_id(project_id)
-        .map_err(|e| {
-            error!("Failed to get project: {}", e);
-            EmailError::UnknownError
-        })?;
+    let project = email_project(app_state, project_id)?;
+    let (api_key, email_settings) = get_project_email_settings(app_state, project_id)?;
 
     // Get organization name for the team signature
     let org = app_state.db.get_org_by_id(project.org_id).map_err(|e| {
@@ -618,15 +646,15 @@ pub async fn send_password_reset_email(
         return Ok(());
     };
 
-    let email =
-        CreateEmailBaseOptions::new(sender(&project.name, &from_email), to, message.subject)
-            .with_html(&message.html);
+    let email = CreateEmailBaseOptions::new(
+        sender(&project.name, &email_settings.send_from),
+        to,
+        message.subject,
+    )
+    .with_html(&message.html);
 
     let email = with_account_reply_to(email, &project.name);
-    let _email = resend.emails.send(email).await.map_err(|e| {
-        tracing::error!("Failed to send email: {}", e);
-        EmailError::UnknownError
-    });
+    send_best_effort(&api_key, email).await;
     Ok(())
 }
 
@@ -677,17 +705,8 @@ async fn send_account_security_email(
     to_email: String,
     notification: AccountEmail<'_>,
 ) -> Result<(), EmailError> {
-    let (api_key, from_email) = get_project_email_settings(app_state, project_id).await?;
-    let resend = Resend::new(&api_key);
-
-    // Get project name
-    let project = app_state
-        .db
-        .get_org_project_by_id(project_id)
-        .map_err(|e| {
-            error!("Failed to get project: {}", e);
-            EmailError::UnknownError
-        })?;
+    let project = email_project(app_state, project_id)?;
+    let (api_key, email_settings) = get_project_email_settings(app_state, project_id)?;
 
     // Get organization name for the team signature
     let org = app_state.db.get_org_by_id(project.org_id).map_err(|e| {
@@ -701,15 +720,22 @@ async fn send_account_security_email(
         return Ok(());
     };
 
-    let email =
-        CreateEmailBaseOptions::new(sender(&project.name, &from_email), to, message.subject)
-            .with_html(&message.html);
+    let email = CreateEmailBaseOptions::new(
+        sender(&project.name, &email_settings.send_from),
+        to,
+        message.subject,
+    )
+    .with_html(&message.html);
 
     let email = with_account_reply_to(email, &project.name);
-    resend.emails.send(email).await.map_err(|_| {
-        error!("Account security notification delivery failed");
-        EmailError::UnknownError
-    })?;
+    Resend::new(&api_key)
+        .emails
+        .send(email)
+        .await
+        .map_err(|_| {
+            error!("Account security notification delivery failed");
+            EmailError::UnknownError
+        })?;
     Ok(())
 }
 
@@ -723,8 +749,6 @@ pub async fn send_platform_verification_email(
         return Err(EmailError::ApiKeyNotFound);
     }
     let api_key = resend_api_key.expect("just checked");
-
-    let resend = Resend::new(&api_key);
 
     let to = [to_email];
     let from_email = from_opensecret_email(app_state.app_mode.clone());
@@ -779,10 +803,7 @@ pub async fn send_platform_verification_email(
 
     let email = CreateEmailBaseOptions::new(from_email, to, subject).with_html(&html_content);
 
-    let _email = resend.emails.send(email).await.map_err(|e| {
-        tracing::error!("Failed to send email: {}", e);
-        EmailError::UnknownError
-    });
+    send_best_effort(&api_key, email).await;
     Ok(())
 }
 
@@ -798,8 +819,6 @@ pub async fn send_platform_invite_email(
         return Err(EmailError::ApiKeyNotFound);
     }
     let api_key = resend_api_key.expect("just checked");
-
-    let resend = Resend::new(&api_key);
 
     let from = from_opensecret_email(app_mode.clone());
     let to = [to_email];
@@ -849,15 +868,15 @@ pub async fn send_platform_invite_email(
         </body>
         </html>
         "#,
-        organization_name, invite_url, invite_url, invite_code
+        maple_templates::escape_html(&organization_name),
+        invite_url,
+        invite_url,
+        invite_code
     );
 
     let email = CreateEmailBaseOptions::new(from, to, subject).with_html(&html_content);
 
-    let _email = resend.emails.send(email).await.map_err(|e| {
-        tracing::error!("Failed to send email: {}", e);
-        EmailError::UnknownError
-    });
+    send_best_effort(&api_key, email).await;
     Ok(())
 }
 
@@ -881,8 +900,6 @@ pub async fn send_platform_password_reset_email(
         return Err(EmailError::ApiKeyNotFound);
     }
     let api_key = resend_api_key.expect("just checked");
-
-    let resend = Resend::new(&api_key);
 
     let to = [to_email];
     let from_email = from_opensecret_email(app_state.app_mode.clone());
@@ -938,10 +955,7 @@ pub async fn send_platform_password_reset_email(
 
     let email = CreateEmailBaseOptions::new(from_email, to, subject).with_html(&html_content);
 
-    let _email = resend.emails.send(email).await.map_err(|e| {
-        tracing::error!("Failed to send email: {}", e);
-        EmailError::UnknownError
-    });
+    send_best_effort(&api_key, email).await;
     Ok(())
 }
 
@@ -954,8 +968,6 @@ pub async fn send_platform_password_reset_confirmation_email(
         return Err(EmailError::ApiKeyNotFound);
     }
     let api_key = resend_api_key.expect("just checked");
-
-    let resend = Resend::new(&api_key);
 
     let to = [to_email];
     let from_email = from_opensecret_email(app_state.app_mode.clone());
@@ -993,10 +1005,7 @@ pub async fn send_platform_password_reset_confirmation_email(
 
     let email = CreateEmailBaseOptions::new(from_email, to, subject).with_html(&html_content);
 
-    let _email = resend.emails.send(email).await.map_err(|e| {
-        tracing::error!("Failed to send email: {}", e);
-        EmailError::UnknownError
-    });
+    send_best_effort(&api_key, email).await;
     Ok(())
 }
 
@@ -1006,17 +1015,8 @@ pub async fn send_account_deletion_email(
     to_email: String,
     confirmation_code: String,
 ) -> Result<(), EmailError> {
-    let (api_key, from_email) = get_project_email_settings(app_state, project_id).await?;
-    let resend = Resend::new(&api_key);
-
-    // Get project name
-    let project = app_state
-        .db
-        .get_org_project_by_id(project_id)
-        .map_err(|e| {
-            error!("Failed to get project: {}", e);
-            EmailError::UnknownError
-        })?;
+    let project = email_project(app_state, project_id)?;
+    let (api_key, email_settings) = get_project_email_settings(app_state, project_id)?;
 
     // Get organization name for the team signature
     let org = app_state.db.get_org_by_id(project.org_id).map_err(|e| {
@@ -1037,15 +1037,15 @@ pub async fn send_account_deletion_email(
         return Ok(());
     };
 
-    let email =
-        CreateEmailBaseOptions::new(sender(&project.name, &from_email), to, message.subject)
-            .with_html(&message.html);
+    let email = CreateEmailBaseOptions::new(
+        sender(&project.name, &email_settings.send_from),
+        to,
+        message.subject,
+    )
+    .with_html(&message.html);
 
     let email = with_account_reply_to(email, &project.name);
-    let _email = resend.emails.send(email).await.map_err(|e| {
-        tracing::error!("Failed to send email: {}", e);
-        EmailError::UnknownError
-    });
+    send_best_effort(&api_key, email).await;
     Ok(())
 }
 
@@ -1054,17 +1054,8 @@ pub async fn send_account_deletion_confirmation_email(
     project_id: i32,
     to_email: String,
 ) -> Result<(), EmailError> {
-    let (api_key, from_email) = get_project_email_settings(app_state, project_id).await?;
-    let resend = Resend::new(&api_key);
-
-    // Get project name
-    let project = app_state
-        .db
-        .get_org_project_by_id(project_id)
-        .map_err(|e| {
-            error!("Failed to get project: {}", e);
-            EmailError::UnknownError
-        })?;
+    let project = email_project(app_state, project_id)?;
+    let (api_key, email_settings) = get_project_email_settings(app_state, project_id)?;
 
     // Get organization name for the team signature
     let org = app_state.db.get_org_by_id(project.org_id).map_err(|e| {
@@ -1083,15 +1074,15 @@ pub async fn send_account_deletion_confirmation_email(
         return Ok(());
     };
 
-    let email =
-        CreateEmailBaseOptions::new(sender(&project.name, &from_email), to, message.subject)
-            .with_html(&message.html);
+    let email = CreateEmailBaseOptions::new(
+        sender(&project.name, &email_settings.send_from),
+        to,
+        message.subject,
+    )
+    .with_html(&message.html);
 
     let email = with_account_reply_to(email, &project.name);
-    let _email = resend.emails.send(email).await.map_err(|e| {
-        tracing::error!("Failed to send email: {}", e);
-        EmailError::UnknownError
-    });
+    send_best_effort(&api_key, email).await;
     Ok(())
 }
 
@@ -1117,8 +1108,64 @@ mod tests {
         other: Option<(&'static str, &'static str)>,
     }
 
-    /// Existing account emails, with the values used by the legacy snapshots.
+    #[test]
+    fn hosted_email_requires_an_exact_environment_tuple_and_builds_the_approved_link() {
+        use super::{validate_email_settings, verification_message, AppMode, EmailSettings};
+        let approved = EmailSettings {
+            provider: "resend".into(),
+            send_from: "hello@email.trymaple.ai".into(),
+            email_verification_url: "https://trymaple.ai/verify".into(),
+        };
+        let dev = EmailSettings {
+            provider: "resend".into(),
+            send_from: "dev@email.trymaple.ai".into(),
+            email_verification_url: "https://dev.secretgpt.ai/verify".into(),
+        };
+        validate_email_settings(&AppMode::Dev, &dev).unwrap();
+        assert!(validate_email_settings(&AppMode::Prod, &dev).is_err());
+        validate_email_settings(&AppMode::Prod, &approved).unwrap();
+        let message = verification_message(
+            &approved,
+            VERIFY_CODE.parse().unwrap(),
+            "Maple",
+            "OpenSecret",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(message
+            .html
+            .contains(&format!("https://trymaple.ai/verify/{VERIFY_CODE}")));
+        for mode in [
+            AppMode::Dev,
+            AppMode::Preview,
+            AppMode::Custom("prod".into()),
+        ] {
+            assert!(validate_email_settings(&mode, &approved).is_err());
+        }
+        for url in [
+            "https://example.com/verify",
+            "https://trymaple.ai/another",
+            "https://trymaple.ai/verify?next=x",
+            "https://trymaple.ai/verify#fragment",
+            "https://trymaple.ai:8443/verify",
+            "http://trymaple.ai/verify",
+            "https://trymaple.ai@example.com/verify",
+        ] {
+            let mut settings = approved.clone();
+            settings.email_verification_url = url.into();
+            assert!(validate_email_settings(&AppMode::Prod, &settings).is_err());
+            validate_email_settings(&AppMode::Local, &settings).unwrap();
+        }
+        let mut wrong = approved.clone();
+        wrong.send_from = "other@example.com".into();
+        assert!(validate_email_settings(&AppMode::Prod, &wrong).is_err());
+        wrong = approved;
+        wrong.provider = "other".into();
+        assert!(validate_email_settings(&AppMode::Prod, &wrong).is_err());
+    }
+
     /// Recovery notifications have separate event and project coverage below.
+    /// Existing account emails, with the values used by the legacy snapshots.
     fn every_account_email() -> Vec<(AccountEmail<'static>, Expected)> {
         [
             AccountEmail::Welcome,

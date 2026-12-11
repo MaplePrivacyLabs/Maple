@@ -124,11 +124,8 @@ pub fn load_instruction_messages<D: DBConnection + ?Sized>(
     };
     tracing::debug!(
         event = "responses.recall.instructions_loaded",
-        user_uuid = %user_id,
-        conversation_id,
         instruction_source,
         internal_instructions_present = internal_instructions.is_some(),
-        instruction_tokens = result.1,
         elapsed_ms = telemetry::elapsed_ms(started),
         "Responses instruction metadata loaded"
     );
@@ -300,10 +297,6 @@ fn build_snapshot(
 ) -> Result<ContextSnapshot, crate::ApiError> {
     let started = std::time::Instant::now();
     let payload_rows = raw.len();
-    let payload_bytes = raw
-        .iter()
-        .map(|row| row.content_enc.as_ref().map_or(0, Vec::len))
-        .fold(0usize, usize::saturating_add);
     let result = build_snapshot_inner(
         instructions,
         instruction_tokens,
@@ -325,7 +318,6 @@ fn build_snapshot(
             model_id = telemetry::model_id(model),
             source_items = metadata.len(),
             payload_rows,
-            payload_bytes,
             complete = require_all_payloads,
             unloaded_items = snapshot.items.iter().filter(|item| !item.payload_loaded).count(),
             checkpoint_present = checkpoint.is_some(),
@@ -339,7 +331,6 @@ fn build_snapshot(
             model_id = telemetry::model_id(model),
             source_items = metadata.len(),
             payload_rows,
-            payload_bytes,
             complete = require_all_payloads,
             checkpoint_present = checkpoint.is_some(),
             error_category = telemetry::api_error_category(error),
@@ -1221,6 +1212,7 @@ mod tests {
         });
         assert!(logs.contains("responses.recall.snapshot_built"));
         assert!(logs.contains("payload_rows=1"));
+        assert!(!logs.contains("payload_bytes="));
         assert!(logs.contains("checkpoint_present=true"));
         assert!(logs.contains(&response_uuid.to_string()));
         for sensitive in [

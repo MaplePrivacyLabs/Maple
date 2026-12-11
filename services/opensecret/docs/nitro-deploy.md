@@ -307,19 +307,14 @@ sudo systemctl restart nitro-enclaves-allocator.service
 
 ## App deployment
 
-When deploying the app in the Nitro enclave, make sure to set the `APP_MODE` to one of:
-- `dev` for development environment
-- `preview` for preview/staging environment
-- `prod` for production environment
+Hosted application images require an explicit `APP_MODE` of `dev` or `prod`.
+Preview and custom deployments cannot boot under the current Maple policy.
+Use `local` only for the host development binary.
 
-The application also supports a `custom` mode with `ENV_NAME`, but the current
-flake does not export a custom EIF. Supporting one requires adding and reviewing
-a named flake output. `ENV_NAME` is used to:
-- Form the KMS key alias (`alias/open-secret-{env_name}-enclave`)
-- Form the database URL secret name (`opensecret_{env_name}_database_url`)
-- Form the Continuum proxy API key secret name (`continuum_proxy_{env_name}_api_key`)
-- Form the Tinfoil API key secret name (`tinfoil_proxy_{env_name}_api_key`;
-  the historical secret name is retained for deployment compatibility)
+Before rollout, check the existing Maple project, owner, provider settings and
+email configuration as described in [the hosted startup checks](development-contracts.md#hosted-startup-and-compatibility).
+A missing or inconsistent required setting stops startup. Provision configuration
+before deployment. The hosted process does not seed or repair it.
 
 The named Nix outputs are the only supported OpenSecret application EIF build
 path. The parent-instance credential requester and logging containers described

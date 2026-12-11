@@ -629,8 +629,6 @@ pub(super) async fn prepare_prompt(
     let preparation = executor.budget.metrics.start_preparation(force);
     let span = tracing::info_span!(
         "responses_compaction",
-        user_uuid = %executor.user.uuid,
-        conversation_id,
         response_uuid = %current_response_uuid,
         model_id = telemetry::model_id(&executor.body.model),
         forced = force,
@@ -748,10 +746,8 @@ async fn prepare_prompt_inner(
             })?;
         tracing::debug!(
             event = "responses.compaction.metadata_loaded",
-            conversation_uuid = %source.conversation_uuid,
             preparation_step,
             source_items = source.items.len(),
-            source_ciphertext_bytes = source.items.iter().map(|item| u64::try_from(item.encrypted_bytes.max(0)).unwrap_or(u64::MAX)).fold(0u64, u64::saturating_add),
             active_responses = source.active_response_uuids.len(),
             has_checkpoint = source.checkpoint.is_some(),
             elapsed_ms = telemetry::elapsed_ms(source_started),
@@ -867,12 +863,6 @@ async fn prepare_prompt_inner(
             .iter()
             .map(|work| work.items.len())
             .sum::<usize>();
-        let planned_source_bytes = plan
-            .summary_work
-            .iter()
-            .flat_map(|work| &work.items)
-            .map(|item| item.source_bytes)
-            .fold(0usize, usize::saturating_add);
         let planned_input_tokens = plan
             .summary_work
             .iter()
@@ -912,7 +902,6 @@ async fn prepare_prompt_inner(
                 archived_items = active.archived_items(),
                 truncated = active.is_truncated(),
                 planned_items,
-                planned_source_bytes,
                 planned_input_tokens,
                 forced = force,
                 preparation_step,

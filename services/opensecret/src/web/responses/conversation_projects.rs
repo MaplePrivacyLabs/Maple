@@ -325,10 +325,7 @@ async fn delete_conversation_project(
     Extension(session_id): Extension<TransportSession>,
     Extension(user): Extension<User>,
 ) -> Result<Response, ApiError> {
-    debug!(
-        "Deleting conversation project {} for user {}",
-        project_id, user.uuid
-    );
+    debug!("Deleting conversation project");
 
     let project = state
         .db

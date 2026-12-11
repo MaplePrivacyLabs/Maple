@@ -260,6 +260,10 @@ pub fn router(app_state: Arc<AppState>) -> Router<()> {
                     super::email_verification_gate::require_verified_spending,
                 ))
                 .layer(from_fn_with_state(
+                    app_state.rate_limits.web.clone(),
+                    super::rate_limit::enforce_user,
+                ))
+                .layer(from_fn_with_state(
                     app_state.clone(),
                     decrypt_request::<Value>,
                 )),
@@ -270,6 +274,10 @@ pub fn router(app_state: Arc<AppState>) -> Router<()> {
                 .layer(from_fn_with_state(
                     app_state.clone(),
                     super::email_verification_gate::require_verified_spending,
+                ))
+                .layer(from_fn_with_state(
+                    app_state.rate_limits.web.clone(),
+                    super::rate_limit::enforce_user,
                 ))
                 .layer(from_fn_with_state(
                     app_state.clone(),
@@ -363,8 +371,6 @@ async fn ensure_paid_web_access(state: &AppState, user: &User) -> Result<(), Api
     let result = paid_web_access_decision(&state.app_mode, user.is_guest(), access);
     if result.is_err() {
         warn!(
-            user_uuid = %user.uuid,
-            is_guest = user.is_guest(),
             access = ?access,
             "Denied paid web-provider access"
         );
@@ -393,7 +399,7 @@ async fn execute_search(
                 break 'categories;
             }
             let Ok(url) = normalize_public_https_url(&result.url) else {
-                debug!(category, "Dropped a non-public web-search result URL");
+                debug!("Dropped a non-public web-search result URL");
                 continue;
             };
             if !seen_urls.insert(url.clone()) {
@@ -426,11 +432,7 @@ async fn execute_search(
         }
     }
 
-    info!(
-        result_count = results.len(),
-        trace_id = trace_id.as_deref().unwrap_or("unavailable"),
-        "Completed web search"
-    );
+    info!("Completed web search");
     Ok(WebSearchResponse { trace_id, results })
 }
 
@@ -652,12 +654,7 @@ fn format_extract_response(urls: &[String], response: ExtractResponse) -> WebExt
         })
         .collect::<Vec<_>>();
 
-    info!(
-        page_count = pages.len(),
-        failed_page_count = pages.iter().filter(|page| page.error.is_some()).count(),
-        trace_id = trace_id.as_deref().unwrap_or("unavailable"),
-        "Completed web extraction"
-    );
+    info!("Completed web extraction");
     WebExtractResponse { trace_id, pages }
 }
 
@@ -762,12 +759,7 @@ fn map_kagi_error(operation: &'static str, error: &KagiError) -> WebRouteError {
         KagiError::Api { .. } => "api_error",
         KagiError::InvalidResponse { .. } => "invalid_response",
     };
-    warn!(
-        operation,
-        error_kind,
-        trace_id = trace_id.as_deref().unwrap_or("unavailable"),
-        "Web provider request failed"
-    );
+    warn!(operation, error_kind, "Web provider request failed");
 
     match error {
         KagiError::InvalidQuery
