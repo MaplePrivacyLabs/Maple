@@ -96,6 +96,8 @@ mod client_app;
 mod crypto_property_tests;
 mod db;
 mod email;
+#[cfg(test)]
+mod email_verification_route_tests;
 mod encrypt;
 mod http_client;
 mod inference;
