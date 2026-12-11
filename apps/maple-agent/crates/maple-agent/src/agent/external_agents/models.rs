@@ -2,19 +2,19 @@
 //!
 //! Nothing here hardcodes model names or aliases: every model list comes from
 //! probing the installed CLI over its own transport, then caching the result
-//! in memory keyed by provider, executable path, and reported version.
+//! in memory keyed by provider, executable path, and binary fingerprint.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::json;
 use tokio::sync::Mutex;
 
 use super::super::AgentPermissionMode;
-use super::super::integrations::detect;
+use super::super::integrations::{detect, find_executable};
 use super::app_server::RpcClient;
 use super::catalog::{CatalogEntry, Transport};
 use super::owner::ContainedChild;
@@ -56,10 +56,24 @@ pub(super) struct ProviderModels {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BinaryFingerprint {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+fn binary_fingerprint(path: &Path) -> Option<BinaryFingerprint> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(BinaryFingerprint {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ModelCacheKey {
     provider_id: String,
     executable: PathBuf,
-    version: Option<String>,
+    fingerprint: Option<BinaryFingerprint>,
 }
 
 #[derive(Clone)]
@@ -112,17 +126,13 @@ pub(super) async fn list_for_provider(
     call: &ExternalAgentCall,
     refresh: bool,
 ) -> Result<ProviderModels, String> {
-    let detection = detect(entry, call.login_path.as_deref()).await;
-    let executable = match (detection.executable, detection.problem) {
-        (None, _) => return Err(entry.text.launch_missing.clone()),
-        (Some(_), Some(problem)) => return Err(problem),
-        (Some(executable), None) => executable,
+    let Some(executable) = find_executable(&entry.executable, call.login_path.as_deref()) else {
+        return Err(entry.text.launch_missing.clone());
     };
-    let signed_in = detection.signed_in;
     let key = ModelCacheKey {
         provider_id: entry.id.clone(),
         executable: executable.clone(),
-        version: detection.version,
+        fingerprint: binary_fingerprint(&executable),
     };
     if !refresh && let Some(cached) = cache.get(&key).await {
         return Ok(cached);
@@ -140,6 +150,18 @@ pub(super) async fn list_for_provider(
     if !refresh && let Some(cached) = cache.get(&key).await {
         return Ok(cached);
     }
+
+    let detection = tokio::select! {
+        biased;
+        _ = call.cancel_token.cancelled() => {
+            return Err("Model discovery was cancelled.".to_string());
+        }
+        detection = detect(entry, call.login_path.as_deref()) => detection,
+    };
+    if let Some(problem) = detection.problem {
+        return Err(problem);
+    }
+    let signed_in = detection.signed_in;
 
     let timeout = entry.startup_timeout().unwrap_or(LAUNCH_TIMEOUT);
     let probe = probe_provider(entry, &executable, call);

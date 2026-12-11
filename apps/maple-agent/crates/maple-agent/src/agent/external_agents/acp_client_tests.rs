@@ -631,3 +631,31 @@ fn an_approval_names_the_command_or_file_however_the_agent_spells_it() {
     let untitled = arguments(json!({"toolCallId": "t", "kind": "execute", "title": "ls"}));
     assert!(untitled.is_empty());
 }
+
+#[test]
+fn combined_model_effort_prefers_longest_prefix_and_never_splits_exact_match() {
+    let options = config_options(&json!({"configOptions": [
+        {"id": "model", "category": "model", "type": "select", "currentValue": "claude-sonnet-4-5",
+            "options": [
+                {"value": "claude-sonnet-4"},
+                {"value": "claude-sonnet-4-5"},
+                {"value": "grok-4.7"},
+                {"value": "grok-4.7-build-fast"}
+            ]}
+    ]}))
+    .unwrap();
+    let model = &options[0];
+    assert_eq!(
+        split_model_prefix(model, "claude-sonnet-4-5-high"),
+        Some(("claude-sonnet-4-5".into(), "high".into()))
+    );
+    assert_eq!(
+        split_model_prefix(model, "claude-sonnet-4-low"),
+        Some(("claude-sonnet-4".into(), "low".into()))
+    );
+    assert_eq!(split_model_prefix(model, "grok-4.7-build-fast"), None);
+    assert_eq!(
+        split_model_prefix(model, "grok-4.7-build-fast-xhigh"),
+        Some(("grok-4.7-build-fast".into(), "xhigh".into()))
+    );
+}

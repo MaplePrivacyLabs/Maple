@@ -19,9 +19,12 @@ pub(super) enum AgentEvent {
         thread_id: String,
     },
     /// The model and/or effort the agent is actually running with.
+    /// `effort` is `None` when the event does not report effort, `Some(None)`
+    /// when the active model offers no effort option, and `Some(Some(value))`
+    /// when the agent reports an active effort level.
     ConfigSelected {
         model: Option<String>,
-        effort: Option<String>,
+        effort: Option<Option<String>>,
     },
     TurnStarted {
         turn_id: Option<String>,

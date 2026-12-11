@@ -717,6 +717,13 @@ impl AgentMachine {
         };
         self.messages.clear();
         self.activity.begin_turn();
+        // A one-turn-per-process agent (such as Claude Code) starts a fresh
+        // process on each turn with its defaults unless this turn overrides
+        // them; long-lived threads (Codex, ACP) carry their settings forward.
+        if self.one_turn_per_process {
+            self.activity.model = None;
+            self.activity.effort = None;
+        }
         if let Some(model) = spec
             .model
             .as_deref()
@@ -1142,9 +1149,9 @@ impl AgentMachine {
                     changed = true;
                 }
                 if let Some(effort) = effort
-                    && self.activity.effort.as_deref() != Some(effort.as_str())
+                    && self.activity.effort != effort
                 {
-                    self.activity.effort = Some(effort);
+                    self.activity.effort = effort;
                     changed = true;
                 }
                 if changed {

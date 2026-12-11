@@ -1454,7 +1454,8 @@ async fn list_models_discovers_and_caches_claude_models_without_persisting_sessi
     let init_count = harness.log().matches("\"subtype\":\"initialize\"").count();
     assert_eq!(init_count, 1);
 
-    // Cached second call does not spawn Claude again.
+    // Cached second call does not spawn Claude at all (not even detect / auth status).
+    harness.remove_pid_file();
     let second = harness
         .registry
         .list_models(
@@ -1467,8 +1468,113 @@ async fn list_models_discovers_and_caches_claude_models_without_persisting_sessi
         .await
         .unwrap();
     assert_eq!(content_text(&second.content), text);
+    assert!(!harness.fixtures.pid_file.exists());
     assert_eq!(
         harness.log().matches("\"subtype\":\"initialize\"").count(),
         1
     );
+
+    // A cancelled refresh returns immediately without spawning detect or probe.
+    let cancelled_call = harness.call("claude-models", "r3");
+    cancelled_call.cancel_token.cancel();
+    let cancelled = harness
+        .registry
+        .list_models(
+            &cancelled_call,
+            AgentModelsParams {
+                provider: "claude".into(),
+                refresh: true,
+            },
+        )
+        .await;
+    assert_eq!(cancelled.unwrap_err(), "Model discovery was cancelled.");
+    assert!(!harness.fixtures.pid_file.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_clears_stale_effort_on_followup_turn_while_codex_keeps_sticky_config() {
+    // Claude spawns a fresh process per turn: omitting effort on turn 2 runs
+    // at Claude's default effort, so stale Effort: high must not linger.
+    let claude = Harness::new("normal");
+    let first = claude
+        .registry
+        .start(
+            claude.call("claude-effort", "r1"),
+            AgentStartParams {
+                provider: "claude".into(),
+                prompt: "First".into(),
+                background: false,
+                model: Some("opus".into()),
+                effort: Some("high".into()),
+                cwd: None,
+            },
+        )
+        .await;
+    let first_text = result_text(&first);
+    assert!(first_text.contains("Effort: high\n"), "{first_text}");
+
+    let second = claude
+        .registry
+        .send(
+            claude.call("claude-effort", "r2"),
+            AgentSendParams {
+                provider: "claude".into(),
+                agent_id: "claude-1".into(),
+                prompt: "Second".into(),
+                answers: BTreeMap::new(),
+                background: false,
+                model: None,
+                effort: None,
+            },
+        )
+        .await;
+    let second_text = result_text(&second);
+    assert!(!second_text.contains("Effort:"), "{second_text}");
+    claude.registry.shutdown_all(Duration::from_secs(5)).await;
+
+    // Codex keeps its thread's model and effort sticky across follow-up turns.
+    let codex = Harness::new("normal");
+    let first = codex
+        .registry
+        .start(
+            codex.call("codex-sticky", "r1"),
+            AgentStartParams {
+                provider: "codex".into(),
+                prompt: "First".into(),
+                background: false,
+                model: Some("gpt-6.2-astra".into()),
+                effort: Some("high".into()),
+                cwd: None,
+            },
+        )
+        .await;
+    let first_text = result_text(&first);
+    assert!(
+        first_text.contains("Model: gpt-6.2-astra\n"),
+        "{first_text}"
+    );
+    assert!(first_text.contains("Effort: high\n"), "{first_text}");
+
+    let second = codex
+        .registry
+        .send(
+            codex.call("codex-sticky", "r2"),
+            AgentSendParams {
+                provider: "codex".into(),
+                agent_id: "codex-1".into(),
+                prompt: "Second".into(),
+                answers: BTreeMap::new(),
+                background: false,
+                model: None,
+                effort: None,
+            },
+        )
+        .await;
+    let second_text = result_text(&second);
+    assert!(
+        second_text.contains("Model: gpt-6.2-astra\n"),
+        "{second_text}"
+    );
+    assert!(second_text.contains("Effort: high\n"), "{second_text}");
+    codex.registry.shutdown_all(Duration::from_secs(5)).await;
 }

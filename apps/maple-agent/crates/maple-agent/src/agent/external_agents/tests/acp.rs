@@ -797,14 +797,85 @@ async fn list_models_probes_per_model_acp_efforts_restores_default_and_closes_se
         text.contains("- fixture-fast (Fixture Fast) — effort: low (default)"),
         "{text}"
     );
-    // Switched to fixture-fast to read its efforts, restored fixture-default, then closed.
+    // Switched to fixture-fast (which clamped effort to low), restored
+    // fixture-default, restored original effort (high), then closed.
     let set_calls = sent(&harness.log(), "session/set_config_option");
-    assert_eq!(set_calls.len(), 2);
+    assert_eq!(set_calls.len(), 3);
     assert_eq!(set_calls[0]["params"]["value"], "fixture-fast");
     assert_eq!(set_calls[1]["params"]["value"], "fixture-default");
+    assert_eq!(set_calls[2]["params"]["configId"], "reasoning_effort");
+    assert_eq!(set_calls[2]["params"]["value"], "high");
     assert_eq!(sent(&harness.log(), "session/close").len(), 1);
     let pid = harness.fixture_pid().await;
     wait_for(|| (!process_alive(pid)).then_some(())).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_probe_does_not_reuse_previous_models_efforts_when_switch_fails() {
+    let harness = Harness::new("acp-switch-fails");
+    harness.install_fixture("agy", "acp-switch-fails");
+    let result = harness
+        .registry
+        .list_models(
+            &harness.call("acp-switch-fails", "row-1"),
+            AgentModelsParams {
+                provider: "antigravity".into(),
+                refresh: false,
+            },
+        )
+        .await
+        .unwrap();
+    let text = content_text(&result.content);
+    assert!(
+        text.contains("- fixture-default (Fixture Default, default) — effort: low, high (default)"),
+        "{text}"
+    );
+    // Switching to fixture-fast failed, so it must NOT inherit fixture-default's efforts.
+    assert!(text.contains("- fixture-fast (Fixture Fast)\n"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_refused_effort_rolls_back_model_switch_on_live_session() {
+    let harness = Harness::new("acp");
+    harness.install_fixture("agy", "acp");
+    let first = harness
+        .registry
+        .start(
+            harness.call("acp-rollback", "row-1"),
+            acp_start("antigravity", "Start on default"),
+        )
+        .await;
+    assert!(result_text(&first).contains("Model: fixture-default\n"));
+
+    // Ask for a valid new model with an invalid effort on the same live session.
+    let refused = harness
+        .registry
+        .send(
+            harness.call("acp-rollback", "row-2"),
+            AgentSendParams {
+                model: Some("fixture-fast".into()),
+                effort: Some("bogus".into()),
+                ..acp_send("antigravity", "antigravity-1", "Should not run")
+            },
+        )
+        .await;
+    assert!(refused.is_err());
+
+    // A subsequent turn with no model override must still run on fixture-default.
+    let next = harness
+        .registry
+        .send(
+            harness.call("acp-rollback", "row-3"),
+            acp_send("antigravity", "antigravity-1", "Continue"),
+        )
+        .await;
+    let text = result_text(&next);
+    assert!(text.contains("Model: fixture-default\n"), "{text}");
+    assert!(
+        text.contains("Done: Continue (fixture-default, high)"),
+        "{text}"
+    );
+    harness.registry.shutdown_all(Duration::from_secs(5)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

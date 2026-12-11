@@ -194,10 +194,27 @@ fn run() {
             }
             // An agent that never applies its options.
             "session/set_config_option" if mode == "acp-config-hangs" => {}
+            "session/set_config_option"
+                if mode == "acp-switch-fails"
+                    && params["configId"].as_str() == Some("model")
+                    && params["value"].as_str() == Some(MODELS[1]) =>
+            {
+                agent.send(json!({
+                    "id": id,
+                    "error": { "code": -32000, "message": "Model not entitled" }
+                }));
+            }
             "session/set_config_option" => {
                 let value = params["value"].as_str().unwrap_or_default().to_string();
                 match params["configId"].as_str() {
-                    Some("model") => agent.model = value,
+                    Some("model") => {
+                        agent.model = value;
+                        // Switching to a model with a narrower effort set clamps
+                        // the session's active effort, as real ACP harnesses do.
+                        if mode == "acp-per-model-efforts" && agent.model == MODELS[1] {
+                            agent.effort = "low".to_string();
+                        }
+                    }
                     Some("reasoning_effort") => agent.effort = value,
                     Some("mode") => agent.mode = value,
                     _ => {}

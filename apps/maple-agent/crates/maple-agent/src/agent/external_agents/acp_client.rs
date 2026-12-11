@@ -247,7 +247,9 @@ impl Client {
             Some(mut current_options) => {
                 if let Some(model_opt) = find_option(&current_options, "model").cloned() {
                     let original_model = model_opt.current.clone();
+                    let (_, original_effort) = thought_level_options(&current_options);
                     let mut active_model = original_model.clone();
+                    let mut options_model = original_model.clone();
                     let probe_efforts =
                         session_id.is_some() && model_opt.choices.len() <= MAX_EFFORT_PROBE_MODELS;
                     let mut models = Vec::with_capacity(model_opt.choices.len());
@@ -270,15 +272,15 @@ impl Client {
                             active_model = Some(choice.value.clone());
                             if let Some(updated) = config_options(&reply) {
                                 current_options = updated;
+                                options_model = Some(choice.value.clone());
                             }
                         }
-                        let (efforts, default_effort) = if probe_efforts
-                            || original_model.as_deref() == Some(choice.value.as_str())
-                        {
-                            thought_level_options(&current_options)
-                        } else {
-                            (Vec::new(), None)
-                        };
+                        let (efforts, default_effort) =
+                            if options_model.as_deref() == Some(choice.value.as_str()) {
+                                thought_level_options(&current_options)
+                            } else {
+                                (Vec::new(), None)
+                            };
                         models.push(ProviderModel {
                             id: choice.value.clone(),
                             name: choice.name.clone().filter(|name| name != &choice.value),
@@ -289,14 +291,15 @@ impl Client {
                             default_effort,
                         });
                     }
-                    // Restore the opening model so probing never changes a
-                    // harness's persisted default model.
+                    // Restore the opening model (and its effort if switching
+                    // models changed it) so probing never changes a harness's
+                    // persisted defaults.
                     if probe_efforts
                         && active_model != original_model
                         && let (Some(sid), Some(original)) =
                             (session_id.as_deref(), original_model.as_deref())
                     {
-                        let _ = self
+                        if let Ok(reply) = self
                             .rpc
                             .call(
                                 "session/set_config_option",
@@ -306,12 +309,33 @@ impl Client {
                                     "value": original,
                                 }),
                             )
-                            .await;
+                            .await
+                            && let Some(updated) = config_options(&reply)
+                        {
+                            current_options = updated;
+                        }
+                        if let Some(orig_effort) = original_effort.as_deref()
+                            && let Some(thought_opt) =
+                                find_option(&current_options, "thought_level")
+                            && thought_opt.current.as_deref() != Some(orig_effort)
+                            && thought_opt.has_value(orig_effort)
+                        {
+                            let _ = self
+                                .rpc
+                                .call(
+                                    "session/set_config_option",
+                                    json!({
+                                        "sessionId": sid,
+                                        "configId": thought_opt.id,
+                                        "value": orig_effort,
+                                    }),
+                                )
+                                .await;
+                        }
                     }
-                    let (_, default_effort) = thought_level_options(&current_options);
                     ProviderModels {
                         models,
-                        default_effort,
+                        default_effort: original_effort,
                     }
                 } else {
                     models_from_session_result(&result)
@@ -422,26 +446,63 @@ impl Client {
             .map(str::trim)
             .filter(|wanted| !wanted.is_empty());
 
+        let original_model = self.current_option("model");
+        let original_effort = self.current_option("thought_level");
         if let (Some(model), None) = (wanted_model, wanted_effort)
             && let Some((base_model, inferred_effort)) = self.split_combined_model_effort(model)
         {
-            let original_model = self.current_option("model");
             self.choose("model", "model", Some(&base_model)).await?;
-            if self.option_has_value("thought_level", &inferred_effort) {
+            let effort_result = if self.option_has_value("thought_level", &inferred_effort) {
                 self.choose("thought_level", "effort level", Some(&inferred_effort))
-                    .await?;
+                    .await
             } else {
-                if let Some(original) = original_model.as_deref() {
-                    let _ = self.choose("model", "model", Some(original)).await;
-                }
-                return Err(self.unknown_option_error("model", "model", model));
+                Err(self.unknown_option_error("model", "model", model))
+            };
+            if let Err(error) = effort_result {
+                self.restore_model_and_effort(
+                    original_model.as_deref(),
+                    original_effort.as_deref(),
+                )
+                .await;
+                return Err(error);
             }
         } else {
             self.choose("model", "model", wanted_model).await?;
-            self.choose("thought_level", "effort level", wanted_effort)
-                .await?;
+            if let Err(error) = self
+                .choose("thought_level", "effort level", wanted_effort)
+                .await
+            {
+                if wanted_model.is_some() {
+                    self.restore_model_and_effort(
+                        original_model.as_deref(),
+                        original_effort.as_deref(),
+                    )
+                    .await;
+                }
+                return Err(error);
+            }
         }
         Ok(())
+    }
+
+    async fn restore_model_and_effort(
+        &self,
+        original_model: Option<&str>,
+        original_effort: Option<&str>,
+    ) {
+        if let Some(original) = original_model
+            && self.current_option("model").as_deref() != Some(original)
+        {
+            let _ = self.choose("model", "model", Some(original)).await;
+        }
+        if let Some(effort) = original_effort
+            && self.current_option("thought_level").as_deref() != Some(effort)
+            && self.option_has_value("thought_level", effort)
+        {
+            let _ = self
+                .choose("thought_level", "effort level", Some(effort))
+                .await;
+        }
     }
 
     fn current_option(&self, category: &str) -> Option<String> {
@@ -456,25 +517,12 @@ impl Client {
 
     /// When a caller passes a combined `<model>-<effort>` string (such as a
     /// CLI's displayed `gemini-4-neon-high`) without an explicit `effort`,
-    /// find the unique live model prefix it splits from. Exact model matches
+    /// find the longest live model prefix it splits from. Exact model matches
     /// are never split.
     fn split_combined_model_effort(&self, wanted: &str) -> Option<(String, String)> {
         let state = lock(&self.state);
         let option = find_option(&state.options, "model")?;
-        if option.has_value(wanted) {
-            return None;
-        }
-        let mut matches = wanted.match_indices('-').filter_map(|(idx, _)| {
-            let base = &wanted[..idx];
-            let suffix = &wanted[idx + 1..];
-            (!suffix.is_empty() && option.has_value(base))
-                .then(|| (base.to_string(), suffix.to_string()))
-        });
-        let first = matches.next()?;
-        if matches.next().is_some() {
-            return None;
-        }
-        Some(first)
+        split_model_prefix(option, wanted)
     }
 
     fn unknown_option_error(&self, category: &str, label: &str, wanted: &str) -> String {
@@ -496,7 +544,7 @@ impl Client {
     /// the agent sends later. The prompt is written before this returns, so a
     /// cancel cannot reach the agent ahead of it.
     pub(super) async fn prompt(&self, request: &TurnRequest<'_>) -> Result<(), String> {
-        let (session, prompt, selected_model, selected_effort) = {
+        let (session, prompt, has_options, selected_model, selected_effort) = {
             let mut state = lock(&self.state);
             state.prompt += 1;
             state.segment = 0;
@@ -514,17 +562,18 @@ impl Client {
             (
                 state.id.clone(),
                 state.prompt,
+                !state.options.is_empty(),
                 selected_model,
                 selected_effort,
             )
         };
         let session = session.ok_or("The agent has no open session.")?;
-        if selected_model.is_some() || selected_effort.is_some() {
+        if has_options || selected_model.is_some() || selected_effort.is_some() {
             let _ = self
                 .events
                 .send(DriverMessage::Event(AgentEvent::ConfigSelected {
                     model: selected_model,
-                    effort: selected_effort,
+                    effort: Some(selected_effort),
                 }))
                 .await;
         }
@@ -727,6 +776,20 @@ fn turn_end(
             Some(format!("The agent stopped: {other}.")),
         ),
     }
+}
+
+/// Split a combined `<model>-<effort>` string on the longest matching live
+/// model prefix. Exact model matches are never split.
+fn split_model_prefix(option: &ConfigOption, wanted: &str) -> Option<(String, String)> {
+    if option.has_value(wanted) {
+        return None;
+    }
+    wanted.rmatch_indices('-').find_map(|(idx, _)| {
+        let base = &wanted[..idx];
+        let suffix = &wanted[idx + 1..];
+        (!suffix.is_empty() && option.has_value(base))
+            .then(|| (base.to_string(), suffix.to_string()))
+    })
 }
 
 /// Find the option matching `category`, preferring an exact id+category match

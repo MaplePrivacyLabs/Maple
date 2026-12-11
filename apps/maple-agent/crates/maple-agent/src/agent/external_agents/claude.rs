@@ -171,7 +171,8 @@ pub(super) fn parse_models(init_response: &Value) -> ProviderModels {
             .get("resolvedModel")
             .and_then(Value::as_str)
             .map(str::trim);
-        let is_default = default_resolved.is_some()
+        let is_default = !matched_default
+            && default_resolved.is_some()
             && (resolved == default_resolved || Some(value) == default_resolved);
         if is_default {
             matched_default = true;
@@ -786,6 +787,13 @@ mod tests {
                     "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]
                 },
                 {
+                    "value": "claude-opus-5-5[1m]",
+                    "resolvedModel": "claude-opus-5-5",
+                    "displayName": "Opus 1M",
+                    "supportsEffort": true,
+                    "supportedEffortLevels": ["low", "medium", "high"]
+                },
+                {
                     "value": "claude-fable-5-2[1m]",
                     "resolvedModel": "claude-fable-5-2",
                     "displayName": "Fable",
@@ -802,7 +810,7 @@ mod tests {
             ]
         });
         let catalog = parse_models(&init);
-        assert_eq!(catalog.models.len(), 3);
+        assert_eq!(catalog.models.len(), 4);
         assert_eq!(catalog.models[0].id, "opus");
         assert_eq!(catalog.models[0].name.as_deref(), Some("Opus"));
         assert_eq!(
@@ -814,9 +822,12 @@ mod tests {
             catalog.models[0].efforts,
             ["low", "medium", "high", "xhigh", "max"]
         );
-        assert_eq!(catalog.models[1].id, "claude-fable-5-2[1m]");
+        // Only the first matching alias is marked default.
+        assert_eq!(catalog.models[1].id, "claude-opus-5-5[1m]");
         assert!(!catalog.models[1].is_default);
-        assert_eq!(catalog.models[2].id, "haiku");
-        assert!(catalog.models[2].efforts.is_empty());
+        assert_eq!(catalog.models[2].id, "claude-fable-5-2[1m]");
+        assert!(!catalog.models[2].is_default);
+        assert_eq!(catalog.models[3].id, "haiku");
+        assert!(catalog.models[3].efforts.is_empty());
     }
 }
