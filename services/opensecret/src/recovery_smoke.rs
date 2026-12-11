@@ -1,4 +1,5 @@
-//! Real HTTP v2 smoke client, invoked only by scripts/test-recovery-flow.sh.
+//! Real HTTP smoke client, invoked only by scripts/test-recovery-flow.sh. It
+//! opens a V3 session and sends Transport V2 requests through it.
 //! Local mock attestation and a disposable email-proof fixture are intentional;
 //! this is not an SDK or Nitro attestation verifier.
 use crate::{
@@ -10,11 +11,10 @@ use crate::{
     },
     seed_wrapping::password_reset_code_mac,
     transport_v2::{
-        crypto::{
-            attestation_user_data, derive_client_session, HandshakeTranscript, SessionSecrets,
-        },
+        crypto::SessionSecrets,
         envelope::{Credential, CredentialKind, LogicalHeader, RequestEnvelope, RequestId},
         framing::ResponseRecord,
+        handshake_v3::test_client::ClientHello,
     },
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -22,7 +22,6 @@ use diesel::{ExpressionMethods, OptionalExtension, QueryDsl, RunQueryDsl};
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
-use x25519_dalek::{EphemeralSecret, PublicKey};
 
 struct Client {
     http: reqwest::Client,
@@ -42,16 +41,23 @@ impl Client {
             .timeout(Duration::from_secs(30))
             .build()
             .unwrap();
-        let secret = EphemeralSecret::random();
-        let public = PublicKey::from(&secret).to_bytes();
         let challenge = crate::encrypt::generate_random::<32>();
         let routing = STANDARD.encode(challenge);
-        let response = http.post(format!("{url}/v2/session"))
+        let client_hello = ClientHello::new(challenge);
+        let response = http
+            .post(format!("{url}/v3/session"))
+            .header("content-type", "application/json")
             .header("x-opensecret-routing-key", &routing)
-            .json(&json!({"version":2,"challenge":routing,"client_public_key":STANDARD.encode(public)}))
-            .send().await.expect("session HTTP request");
+            .body(client_hello.request_body.clone())
+            .send()
+            .await
+            .expect("session HTTP request");
         assert_eq!(response.status().as_u16(), 200, "session status");
         let response: Value = response.json().await.unwrap();
+        assert_eq!(response["version"], 3, "session version");
+        let server_hello = STANDARD
+            .decode(response["server_hello"].as_str().unwrap())
+            .unwrap();
         let cose: serde_cbor::Value = serde_cbor::from_slice(
             &STANDARD
                 .decode(response["attestation_document"].as_str().unwrap())
@@ -67,19 +73,22 @@ impl Client {
         let serde_cbor::Value::Map(document) = serde_cbor::from_slice(payload).unwrap() else {
             panic!("attestation map required")
         };
-        let field = |name: &str| match document.get(&serde_cbor::Value::Text(name.into())).unwrap()
-        {
+        let field = |name: &str| document.get(&serde_cbor::Value::Text(name.into())).unwrap();
+        let bytes_field = |name: &str| match field(name) {
             serde_cbor::Value::Bytes(bytes) => bytes.clone(),
             _ => panic!("attestation bytes required"),
         };
-        assert!(field("nonce") == challenge, "challenge binding");
+        assert!(bytes_field("nonce") == challenge, "challenge binding");
         assert!(
-            field("user_data") == attestation_user_data(&public),
-            "client binding"
+            *field("public_key") == serde_cbor::Value::Null,
+            "a V3 attestation carries no public key"
         );
-        let transcript =
-            HandshakeTranscript::new(challenge, public, field("public_key").try_into().unwrap());
-        let secrets = derive_client_session(secret, &transcript).unwrap();
+        let session = client_hello.finish(&server_hello);
+        assert!(
+            bytes_field("user_data") == session.attestation_user_data,
+            "transcript binding"
+        );
+        let secrets = session.secrets;
         assert!(
             response["session_id"].as_str().unwrap() == secrets.session_id().to_string(),
             "session binding"
@@ -222,7 +231,9 @@ impl Fixture {
     async fn proof(&mut self, client: &Client) -> Value {
         use crate::models::schema::password_reset_requests as r;
         let secret = Uuid::new_v4().to_string();
-        let code = Uuid::new_v4().simple().to_string();
+        // The server uppercases a submitted code before its MAC, so the stored
+        // MAC must be over the uppercase code, as issued codes are.
+        let code = Uuid::new_v4().simple().to_string().to_ascii_uppercase();
         let hash = crate::generate_reset_hash(secret.clone());
         client
             .call(

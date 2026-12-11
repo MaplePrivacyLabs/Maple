@@ -36,7 +36,7 @@ use crate::{
 use super::{
     crypto::{
         attestation_user_data, derive_server_session, CryptoError, HandshakeTranscript, SessionId,
-        HANDSHAKE_CHALLENGE_BYTES, MIN_REQUEST_RECORD_BYTES, RECORD_TAG_BYTES,
+        SessionSecrets, HANDSHAKE_CHALLENGE_BYTES, MIN_REQUEST_RECORD_BYTES, RECORD_TAG_BYTES,
         X25519_PUBLIC_KEY_BYTES,
     },
     diagnostics::{Diagnostics, DispatchGuard, Outcome, RequestDiagnostics, Stage, TerminalGuard},
@@ -47,12 +47,16 @@ use super::{
     framing::{
         frame_ciphertext, FramingError, ResponseRecord, ResponseStart, MAX_RESPONSE_CHUNK_BYTES,
     },
+    handshake_v3::{self, answer_client_hello, HandshakeAnswer, HandshakeError},
     session::{ReplayBudget, ReplayError, Session, SessionError, SessionStore, SessionStoreError},
 };
 
 const SESSION_LIFETIME: Duration = Duration::from_secs(60 * 60);
 const SESSION_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_SESSION_REQUEST_BYTES: usize = 4 * 1024;
+// An X25519MLKEM768 client hello is about 1.8 KiB; the cap leaves room for
+// more key shares in the same list.
+const MAX_V3_SESSION_REQUEST_BYTES: usize = 16 * 1024;
 const MAX_SESSIONS: usize = 2_097_152;
 const MAX_REPLAY_IDS_PER_SESSION: usize = 1_048_576;
 const MAX_REPLAY_IDS_PROCESS_WIDE: usize = 16_777_216;
@@ -96,6 +100,27 @@ struct CreateSessionResponse {
     session_id: String,
     attestation_document: String,
     expires_in_seconds: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct CreateSessionV3Response {
+    version: u8,
+    server_hello: String,
+    session_id: String,
+    attestation_document: String,
+    expires_in_seconds: u64,
+}
+
+impl CreateSessionV3Response {
+    fn new(server_hello: &[u8], session_id: SessionId, attestation_document: &[u8]) -> Self {
+        Self {
+            version: handshake_v3::VERSION,
+            server_hello: STANDARD.encode(server_hello),
+            session_id: session_id.to_string(),
+            attestation_document: STANDARD.encode(attestation_document),
+            expires_in_seconds: SESSION_LIFETIME.as_secs(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -194,6 +219,7 @@ impl TransportV2Gateway {
             .merge(
                 Router::new()
                     .route("/v2/session", post(create_session))
+                    .route("/v3/session", post(create_session_v3))
                     .with_state(Arc::clone(&self.session_state)),
             )
             .merge(
@@ -226,14 +252,8 @@ async fn create_session(
     State(state): State<Arc<SessionGatewayState>>,
     request: Request<Body>,
 ) -> Result<Json<CreateSessionResponse>, OuterError> {
-    require_content_type(request.headers(), "application/json")?;
-    reject_forbidden_outer_headers(request.headers())?;
-    if request.uri().query().is_some() {
-        return Err(OuterError::BadRequest);
-    }
-    let routing_key = parse_outer_routing_key(request.headers())?;
-    reject_declared_oversize(request.headers(), MAX_SESSION_REQUEST_BYTES)?;
-    let body = read_bounded_body(request.into_body(), MAX_SESSION_REQUEST_BYTES).await?;
+    let SessionRequest { routing_key, body } =
+        read_session_request(request, MAX_SESSION_REQUEST_BYTES).await?;
     let payload: CreateSessionRequest =
         serde_json::from_slice(&body).map_err(|_| OuterError::BadRequest)?;
     if payload.version != VERSION {
@@ -265,21 +285,7 @@ async fn create_session(
     .await
     .map_err(|_| OuterError::Unavailable)?;
 
-    let session = Arc::new(
-        Session::new(
-            secrets,
-            challenge,
-            SESSION_LIFETIME,
-            NonZeroUsize::new(MAX_REPLAY_IDS_PER_SESSION)
-                .expect("transport-v2 per-session replay capacity must be non-zero"),
-            Arc::clone(&state.replay_budget),
-        )
-        .map_err(|_| OuterError::Unavailable)?,
-    );
-    state
-        .sessions
-        .insert(session)
-        .map_err(map_session_insert_error)?;
+    store_session(&state.sessions, &state.replay_budget, secrets, challenge)?;
 
     Ok(Json(CreateSessionResponse {
         version: VERSION,
@@ -287,6 +293,96 @@ async fn create_session(
         attestation_document: STANDARD.encode(attestation_document),
         expires_in_seconds: SESSION_LIFETIME.as_secs(),
     }))
+}
+
+async fn create_session_v3(
+    State(state): State<Arc<SessionGatewayState>>,
+    request: Request<Body>,
+) -> Result<Json<CreateSessionV3Response>, OuterError> {
+    let answer = accept_v3_client_hello(request).await?;
+    let session_id = answer.secrets.session_id();
+
+    let attestation_document = generate_attestation_document(
+        Arc::clone(&state.app_state),
+        v3_attestation_request(&answer),
+    )
+    .await
+    .map_err(|_| OuterError::Unavailable)?;
+
+    store_session(
+        &state.sessions,
+        &state.replay_budget,
+        answer.secrets,
+        answer.challenge,
+    )?;
+
+    Ok(Json(CreateSessionV3Response::new(
+        &answer.server_hello,
+        session_id,
+        &attestation_document,
+    )))
+}
+
+/// The `/v3/session` steps before the attestation document: the outer checks
+/// and the handshake itself, which matches the challenge to the routing key.
+async fn accept_v3_client_hello(request: Request<Body>) -> Result<HandshakeAnswer, OuterError> {
+    let SessionRequest { routing_key, body } =
+        read_session_request(request, MAX_V3_SESSION_REQUEST_BYTES).await?;
+    // The handshake hashes `body` exactly as read; it must never be re-encoded.
+    answer_client_hello(&body, &routing_key).map_err(map_handshake_error)
+}
+
+/// A V3 attestation binds the handshake through `user_data` alone. The enclave
+/// has no single public key to attest, so `public_key` stays unset and the
+/// document carries it as CBOR null.
+fn v3_attestation_request(answer: &HandshakeAnswer) -> NsmRequest {
+    NsmRequest::Attestation {
+        user_data: Some(ByteBuf::from(answer.attestation_user_data.clone())),
+        public_key: None,
+        nonce: Some(ByteBuf::from(answer.challenge.to_vec())),
+    }
+}
+
+struct SessionRequest {
+    routing_key: [u8; HANDSHAKE_CHALLENGE_BYTES],
+    body: Bytes,
+}
+
+/// The outer checks every session handshake makes before it parses a body,
+/// followed by a body read capped at `maximum` bytes.
+async fn read_session_request(
+    request: Request<Body>,
+    maximum: usize,
+) -> Result<SessionRequest, OuterError> {
+    require_content_type(request.headers(), "application/json")?;
+    reject_forbidden_outer_headers(request.headers())?;
+    if request.uri().query().is_some() {
+        return Err(OuterError::BadRequest);
+    }
+    let routing_key = parse_outer_routing_key(request.headers())?;
+    reject_declared_oversize(request.headers(), maximum)?;
+    let body = read_bounded_body(request.into_body(), maximum).await?;
+    Ok(SessionRequest { routing_key, body })
+}
+
+fn store_session(
+    sessions: &SessionStore,
+    replay_budget: &Arc<ReplayBudget>,
+    secrets: SessionSecrets,
+    challenge: [u8; HANDSHAKE_CHALLENGE_BYTES],
+) -> Result<(), OuterError> {
+    let session = Arc::new(
+        Session::new(
+            secrets,
+            challenge,
+            SESSION_LIFETIME,
+            NonZeroUsize::new(MAX_REPLAY_IDS_PER_SESSION)
+                .expect("transport-v2 per-session replay capacity must be non-zero"),
+            Arc::clone(replay_budget),
+        )
+        .map_err(|_| OuterError::Unavailable)?,
+    );
+    sessions.insert(session).map_err(map_session_insert_error)
 }
 
 async fn dispatch_request(
@@ -763,6 +859,15 @@ fn decode_canonical_fixed<const N: usize>(encoded: &str) -> Result<[u8; N], Oute
     Ok(bytes)
 }
 
+/// Bad client input gets the plain opaque `400`; a fault inside the enclave
+/// gets the same `503` as the other session-creation failures.
+fn map_handshake_error(error: HandshakeError) -> OuterError {
+    match error {
+        HandshakeError::Rejected => OuterError::BadRequest,
+        HandshakeError::Internal => OuterError::Unavailable,
+    }
+}
+
 fn map_session_insert_error(error: SessionStoreError) -> OuterError {
     match error {
         SessionStoreError::Collision
@@ -812,6 +917,7 @@ mod tests {
     use crate::transport_v2::{
         crypto::{derive_client_session, SessionSecrets},
         envelope::{Credential, CredentialKind},
+        handshake_v3::test_client::ClientHello,
     };
 
     include!("oauth_callback_tests.rs");
@@ -945,6 +1051,7 @@ mod tests {
             map_admission_error(SessionError::Crypto(CryptoError::TruncatedRecord)),
             map_admission_error(SessionError::Crypto(CryptoError::Encryption)),
             map_admission_error(SessionError::Crypto(CryptoError::SequenceExhausted)),
+            map_handshake_error(HandshakeError::Rejected),
         ] {
             assert_outer_rejection(error.into_response(), StatusCode::BAD_REQUEST, None);
         }
@@ -960,6 +1067,7 @@ mod tests {
             map_admission_error(SessionError::Replay(ReplayError::GlobalCapacity)),
             map_admission_error(SessionError::Replay(ReplayError::Unavailable)),
             map_admission_error(SessionError::InvalidLifetime),
+            map_handshake_error(HandshakeError::Internal),
         ] {
             assert_outer_rejection(error.into_response(), StatusCode::SERVICE_UNAVAILABLE, None);
         }
@@ -2214,5 +2322,289 @@ mod tests {
             diagnostics.count(Stage::Admission, Route::UNKNOWN, Outcome::Rejected),
             0
         );
+    }
+
+    const V3_TEST_CHALLENGE: [u8; HANDSHAKE_CHALLENGE_BYTES] = [0x33; HANDSHAKE_CHALLENGE_BYTES];
+
+    fn v3_session_request(
+        routing_key: &[u8; HANDSHAKE_CHALLENGE_BYTES],
+        body: impl Into<Body>,
+    ) -> Request<Body> {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v3/session")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(&ROUTING_KEY_HEADER, STANDARD.encode(routing_key))
+            .body(body.into())
+            .unwrap()
+    }
+
+    fn unpolled_body() -> Body {
+        Body::from_stream(stream::once(async {
+            panic!("a request refused by its outer checks must not have its body read");
+            #[allow(unreachable_code)]
+            Ok::<_, io::Error>(Bytes::new())
+        }))
+    }
+
+    async fn v3_rejection(request: Request<Body>) -> Response {
+        accept_v3_client_hello(request)
+            .await
+            .expect_err("the request must be refused")
+            .into_response()
+    }
+
+    async fn v3_answer(client_hello: &ClientHello) -> HandshakeAnswer {
+        let body = client_hello.request_body.clone();
+        accept_v3_client_hello(v3_session_request(&client_hello.challenge, body))
+            .await
+            .expect("a valid client hello is accepted")
+    }
+
+    #[tokio::test]
+    async fn v3_session_body_one_byte_over_the_cap_is_too_large() {
+        let oversized = vec![b' '; MAX_V3_SESSION_REQUEST_BYTES + 1];
+
+        let mut declared = v3_session_request(&V3_TEST_CHALLENGE, unpolled_body());
+        declared
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(oversized.len()));
+        assert_outer_rejection(
+            v3_rejection(declared).await,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            None,
+        );
+
+        let (first_half, second_half) = oversized.split_at(MAX_V3_SESSION_REQUEST_BYTES / 2);
+        let chunks = [
+            Ok::<_, io::Error>(Bytes::copy_from_slice(first_half)),
+            Ok(Bytes::copy_from_slice(second_half)),
+        ];
+        let streamed =
+            v3_session_request(&V3_TEST_CHALLENGE, Body::from_stream(stream::iter(chunks)));
+        assert_outer_rejection(
+            v3_rejection(streamed).await,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            None,
+        );
+    }
+
+    #[tokio::test]
+    async fn v3_session_body_at_the_cap_reaches_the_handshake() {
+        // Whitespace is valid JSON padding, so a hello padded to exactly the
+        // cap passes the size checks and is answered.
+        let client_hello = ClientHello::new(V3_TEST_CHALLENGE);
+        let mut body = client_hello.request_body.clone();
+        body.resize(MAX_V3_SESSION_REQUEST_BYTES, b' ');
+
+        let body_length = body.len();
+        let mut request = v3_session_request(&V3_TEST_CHALLENGE, body);
+        request
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(body_length));
+        let answer = accept_v3_client_hello(request)
+            .await
+            .expect("a body at the cap is accepted");
+        assert_eq!(answer.challenge, V3_TEST_CHALLENGE);
+    }
+
+    #[tokio::test]
+    async fn v3_session_outer_checks_refuse_before_reading_the_body() {
+        let mut wrong_content_type = v3_session_request(&V3_TEST_CHALLENGE, unpolled_body());
+        wrong_content_type
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        assert_outer_rejection(
+            v3_rejection(wrong_content_type).await,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            None,
+        );
+
+        let mut forbidden_header = v3_session_request(&V3_TEST_CHALLENGE, unpolled_body());
+        forbidden_header.headers_mut().insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer stolen"),
+        );
+        assert_outer_rejection(
+            v3_rejection(forbidden_header).await,
+            StatusCode::BAD_REQUEST,
+            None,
+        );
+
+        let mut query_string = v3_session_request(&V3_TEST_CHALLENGE, unpolled_body());
+        *query_string.uri_mut() = Uri::from_static("/v3/session?retry=1");
+        assert_outer_rejection(
+            v3_rejection(query_string).await,
+            StatusCode::BAD_REQUEST,
+            None,
+        );
+
+        let mut missing_routing_key = v3_session_request(&V3_TEST_CHALLENGE, unpolled_body());
+        missing_routing_key
+            .headers_mut()
+            .remove(&ROUTING_KEY_HEADER);
+        assert_outer_rejection(
+            v3_rejection(missing_routing_key).await,
+            StatusCode::BAD_REQUEST,
+            None,
+        );
+    }
+
+    #[tokio::test]
+    async fn v3_session_routing_key_must_equal_the_challenge() {
+        let client_hello = ClientHello::new(V3_TEST_CHALLENGE);
+        let other_routing_key = [0x44; HANDSHAKE_CHALLENGE_BYTES];
+        let request = v3_session_request(&other_routing_key, client_hello.request_body.clone());
+        assert_outer_rejection(v3_rejection(request).await, StatusCode::BAD_REQUEST, None);
+
+        // The same hello with a matching routing key is answered.
+        v3_answer(&client_hello).await;
+    }
+
+    #[tokio::test]
+    async fn v3_session_rejects_a_bad_client_hello_like_a_malformed_v2_session() {
+        let encoded_challenge = STANDARD.encode(V3_TEST_CHALLENGE);
+        let valid_hello = ClientHello::new(V3_TEST_CHALLENGE);
+        let hello: serde_json::Value = serde_json::from_slice(&valid_hello.request_body).unwrap();
+        let valid_share = STANDARD
+            .decode(hello["key_shares"][0]["key_share"].as_str().unwrap())
+            .unwrap();
+        let hello_with_share = |share: &[u8]| {
+            serde_json::json!({
+                "version": 3,
+                "challenge": encoded_challenge,
+                "key_shares": [{ "key_exchange": "X25519MLKEM768", "key_share": STANDARD.encode(share) }],
+            })
+            .to_string()
+        };
+
+        let wrong_version = String::from_utf8(valid_hello.request_body)
+            .unwrap()
+            .replacen(r#""version":3"#, r#""version":2"#, 1);
+        let unknown_key_exchange = serde_json::json!({
+            "version": 3,
+            "challenge": encoded_challenge,
+            "key_shares": [{ "key_exchange": "X25519", "key_share": encoded_challenge }],
+        })
+        .to_string();
+        let one_byte_short = hello_with_share(&valid_share[1..]);
+        let one_byte_long = hello_with_share(&[valid_share.as_slice(), &[0]].concat());
+        let mut unreduced_ml_kem = valid_share.clone();
+        unreduced_ml_kem[..3].fill(0xff);
+        let mut zero_x25519 = valid_share.clone();
+        let x25519_start = zero_x25519.len() - X25519_PUBLIC_KEY_BYTES;
+        zero_x25519[x25519_start..].fill(0);
+
+        let malformed_v2_session = OuterError::BadRequest.into_response();
+        let expected_status = malformed_v2_session.status();
+        let expected_headers = malformed_v2_session.headers().clone();
+        let expected_body = to_bytes(malformed_v2_session.into_body(), usize::MAX)
+            .await
+            .unwrap();
+
+        for body in [
+            "not json".to_string(),
+            wrong_version,
+            unknown_key_exchange,
+            one_byte_short,
+            one_byte_long,
+            hello_with_share(&unreduced_ml_kem),
+            hello_with_share(&zero_x25519),
+        ] {
+            let response = v3_rejection(v3_session_request(&V3_TEST_CHALLENGE, body)).await;
+            assert_eq!(response.status(), expected_status);
+            assert_eq!(response.headers(), &expected_headers);
+            let response_body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(response_body, expected_body);
+        }
+    }
+
+    #[tokio::test]
+    async fn v3_session_response_has_exactly_five_fields() {
+        let answer = v3_answer(&ClientHello::new(V3_TEST_CHALLENGE)).await;
+        let session_id = answer.secrets.session_id();
+        let attestation_document = b"attestation document";
+
+        let response =
+            CreateSessionV3Response::new(&answer.server_hello, session_id, attestation_document);
+        let serde_json::Value::Object(fields) = serde_json::to_value(response).unwrap() else {
+            panic!("the response is a JSON object");
+        };
+
+        let mut names = fields.keys().map(String::as_str).collect::<Vec<_>>();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "attestation_document",
+                "expires_in_seconds",
+                "server_hello",
+                "session_id",
+                "version",
+            ]
+        );
+        assert_eq!(fields["version"], 3);
+        let server_hello = STANDARD
+            .decode(fields["server_hello"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(server_hello, answer.server_hello);
+        assert_eq!(fields["session_id"], session_id.to_string());
+        assert_eq!(
+            fields["attestation_document"],
+            STANDARD.encode(attestation_document)
+        );
+        assert_eq!(fields["expires_in_seconds"], SESSION_LIFETIME.as_secs());
+    }
+
+    #[tokio::test]
+    async fn v3_attestation_binds_the_transcript_and_challenge_without_a_public_key() {
+        const V3_USER_DATA_BYTES: usize = 78;
+        let answer = v3_answer(&ClientHello::new(V3_TEST_CHALLENGE)).await;
+
+        let NsmRequest::Attestation {
+            user_data,
+            public_key,
+            nonce,
+        } = v3_attestation_request(&answer)
+        else {
+            panic!("a V3 session requests an attestation document");
+        };
+
+        let user_data = user_data.expect("user_data is set").into_vec();
+        assert_eq!(user_data.len(), V3_USER_DATA_BYTES);
+        assert_eq!(user_data, answer.attestation_user_data);
+        assert_eq!(
+            nonce.expect("nonce is set").into_vec(),
+            V3_TEST_CHALLENGE.to_vec()
+        );
+        assert!(public_key.is_none());
+    }
+
+    #[tokio::test]
+    async fn v3_session_serves_v2_requests_sealed_with_client_derived_keys() {
+        let client_hello = ClientHello::new(V3_TEST_CHALLENGE);
+        let answer = v3_answer(&client_hello).await;
+        let server_hello = answer.server_hello.clone();
+        let session_id = answer.secrets.session_id();
+
+        let sessions = Arc::new(SessionStore::new(NonZeroUsize::new(2).unwrap()));
+        let replay_budget = Arc::new(ReplayBudget::new(NonZeroUsize::new(128).unwrap()));
+        store_session(&sessions, &replay_budget, answer.secrets, answer.challenge).unwrap();
+
+        let client = client_hello.finish(&server_hello);
+        assert_eq!(client.secrets.session_id(), session_id);
+
+        let dispatches = Arc::new(AtomicUsize::new(0));
+        let router = request_router(counting_application(&dispatches), sessions);
+        let request_id = RequestId::from_bytes([0x34; 16]);
+        let record = seal_request(&client.secrets, request_id, "/count", None);
+        let response = router
+            .oneshot(outer_request(session_id, &V3_TEST_CHALLENGE, record))
+            .await
+            .unwrap();
+
+        let records = decrypt_records(&client.secrets, request_id, response).await;
+        assert!(matches!(&records[0], ResponseRecord::Start(start) if start.status() == 204));
+        assert_eq!(dispatches.load(Ordering::SeqCst), 1);
     }
 }

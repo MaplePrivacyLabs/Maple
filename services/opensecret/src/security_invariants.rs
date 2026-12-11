@@ -51,7 +51,9 @@ const REDACTED_DEBUG_TYPES: &[&str] = &[
     "RecoveryCodeResponse",
     "RefreshRequest",
     "RotateRecoveryRequest",
+    "SharedSecret",
     "ThirdPartyTokenResponse",
+    "X25519MlKem768ClientState",
 ];
 
 /// Trace output is disabled in every deployment (the attested entrypoint pins
@@ -1894,7 +1896,7 @@ fn application_routes_are_served_only_behind_the_transport_v2_gateway() {
         (
             "src/transport_v2/gateway.rs",
             "pub(crate) fn router",
-            &["\"/v2/session\"", "\"/v2/request\""][..],
+            &["\"/v2/session\"", "\"/v2/request\"", "\"/v3/session\""][..],
         ),
     ] {
         let source = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(path))
