@@ -262,7 +262,9 @@ upstream. Request compatibility alone does not establish that privacy boundary.
 
 - Add a new timestamped Diesel migration; do not rewrite deployed history.
   Review `up.sql`, `down.sql`, generated schema, model/query changes, scoping,
-  and indexes together.
+  and indexes together. Every foreign key reachable from `DELETE FROM users`
+  must have a valid leading supporting index; see
+  [account deletion and bounded cleanup](account-deletion.md).
 - Enforce ownership in database queries. Filtering an unscoped result in a
   handler is not authorization.
 - Identify the owning key before changing encrypted data. User-private content

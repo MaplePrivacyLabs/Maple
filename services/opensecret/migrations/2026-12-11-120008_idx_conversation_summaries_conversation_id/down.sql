@@ -1,0 +1,1 @@
+DROP INDEX CONCURRENTLY IF EXISTS idx_conversation_summaries_conversation_id;

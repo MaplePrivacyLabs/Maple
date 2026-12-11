@@ -3448,3 +3448,919 @@ mod password_reset_limits {
         delete_platform_user(&app_state, &user);
     }
 }
+
+mod account_deletion_cascade_tests {
+    use super::*;
+    use crate::models::schema::{
+        account_deletion_requests, agent_schedule_runs, agent_schedules, agents, memory_blocks,
+        notification_deliveries, notification_events, push_devices, remote_enrollment_records,
+        user_api_keys, user_embeddings, user_kv, user_preferences, users,
+    };
+    use diesel::{
+        sql_query,
+        sql_types::{BigInt, Integer, Text, Uuid as SqlUuid},
+        Connection, QueryableByName,
+    };
+
+    #[derive(Debug, QueryableByName)]
+    struct MissingCascadeIndexRow {
+        #[diesel(sql_type = Text)]
+        parent_table: String,
+        #[diesel(sql_type = Text)]
+        child_table: String,
+        #[diesel(sql_type = Text)]
+        fk_cols: String,
+        #[diesel(sql_type = Text)]
+        conname: String,
+    }
+
+    #[derive(Debug, QueryableByName)]
+    struct InvalidIndexRow {
+        #[diesel(sql_type = Text)]
+        index_name: String,
+        #[diesel(sql_type = Text)]
+        table_name: String,
+    }
+
+    #[derive(Debug, QueryableByName)]
+    struct PlanLineRow {
+        #[diesel(sql_type = Text)]
+        #[diesel(column_name = "QUERY PLAN")]
+        query_plan: String,
+    }
+
+    #[derive(Debug, QueryableByName)]
+    struct CountRow {
+        #[diesel(sql_type = BigInt)]
+        count: i64,
+    }
+
+    struct ExtendedCascadeIds {
+        push_device_id: i64,
+        notification_event_id: i64,
+    }
+
+    fn insert_extended_cascade_data_for_user(
+        app_state: &AppState,
+        project_id: i32,
+        user_id: Uuid,
+    ) -> ExtendedCascadeIds {
+        insert_response_storage_stack_for_user(app_state, user_id);
+
+        let conn = &mut app_state
+            .db
+            .get_pool()
+            .get()
+            .expect("test database connection should be available");
+
+        let conversation_id: i64 = conversations::table
+            .filter(conversations::user_id.eq(user_id))
+            .select(conversations::id)
+            .first(conn)
+            .expect("inserted conversation should exist");
+
+        let user_message_id: i64 = user_messages::table
+            .filter(user_messages::user_id.eq(user_id))
+            .select(user_messages::id)
+            .first(conn)
+            .expect("inserted user message should exist");
+
+        // Second conversation for a subagent to exercise self-referential agents FK too.
+        let sub_conversation = NewConversation {
+            uuid: Uuid::new_v4(),
+            user_id,
+            project_id: None,
+            is_pinned: false,
+            metadata_enc: Some(vec![31, 32]),
+        }
+        .insert(conn)
+        .expect("subagent conversation should insert");
+
+        // Message-linked and archival embeddings
+        diesel::insert_into(user_embeddings::table)
+            .values((
+                user_embeddings::uuid.eq(Uuid::new_v4()),
+                user_embeddings::user_id.eq(user_id),
+                user_embeddings::source_type.eq("message"),
+                user_embeddings::user_message_id.eq(Some(user_message_id)),
+                user_embeddings::conversation_id.eq(Some(conversation_id)),
+                user_embeddings::vector_enc.eq(vec![1, 2, 3]),
+                user_embeddings::embedding_model.eq("nomic-embed-text"),
+                user_embeddings::content_enc.eq(vec![4, 5, 6]),
+                user_embeddings::token_count.eq(4),
+            ))
+            .execute(conn)
+            .expect("message embedding should insert");
+
+        diesel::insert_into(user_embeddings::table)
+            .values((
+                user_embeddings::uuid.eq(Uuid::new_v4()),
+                user_embeddings::user_id.eq(user_id),
+                user_embeddings::source_type.eq("archival"),
+                user_embeddings::vector_enc.eq(vec![7, 8, 9]),
+                user_embeddings::embedding_model.eq("nomic-embed-text"),
+                user_embeddings::content_enc.eq(vec![10, 11, 12]),
+                user_embeddings::token_count.eq(5),
+            ))
+            .execute(conn)
+            .expect("archival embedding should insert");
+
+        // Agents (main + subagent), schedule, and schedule run
+        let main_agent_id: i64 = diesel::insert_into(agents::table)
+            .values((
+                agents::user_id.eq(user_id),
+                agents::conversation_id.eq(conversation_id),
+                agents::kind.eq("main"),
+            ))
+            .returning(agents::id)
+            .get_result(conn)
+            .expect("main agent should insert");
+
+        diesel::insert_into(agents::table)
+            .values((
+                agents::user_id.eq(user_id),
+                agents::conversation_id.eq(sub_conversation.id),
+                agents::kind.eq("subagent"),
+                agents::parent_agent_id.eq(Some(main_agent_id)),
+            ))
+            .execute(conn)
+            .expect("subagent should insert");
+
+        let schedule_id: i64 = diesel::insert_into(agent_schedules::table)
+            .values((
+                agent_schedules::user_id.eq(user_id),
+                agent_schedules::agent_id.eq(main_agent_id),
+                agent_schedules::description.eq("synthetic schedule"),
+                agent_schedules::instruction_enc.eq(vec![1, 2]),
+                agent_schedules::schedule_kind.eq("one_off"),
+                agent_schedules::schedule_spec.eq(serde_json::json!({})),
+                agent_schedules::timezone_mode.eq("follow_user"),
+                agent_schedules::resolved_timezone.eq("UTC"),
+            ))
+            .returning(agent_schedules::id)
+            .get_result(conn)
+            .expect("agent schedule should insert");
+
+        let now = Utc::now();
+        diesel::insert_into(agent_schedule_runs::table)
+            .values((
+                agent_schedule_runs::schedule_id.eq(schedule_id),
+                agent_schedule_runs::user_id.eq(user_id),
+                agent_schedule_runs::agent_id.eq(main_agent_id),
+                agent_schedule_runs::scheduled_for.eq(now),
+                agent_schedule_runs::stale_after_at.eq(now + chrono::Duration::minutes(15)),
+            ))
+            .execute(conn)
+            .expect("agent schedule run should insert");
+
+        // Push devices, notification events, and deliveries
+        let push_device_id: i64 = diesel::insert_into(push_devices::table)
+            .values((
+                push_devices::user_id.eq(user_id),
+                push_devices::installation_id.eq(Uuid::new_v4()),
+                push_devices::platform.eq("ios"),
+                push_devices::provider.eq("apns"),
+                push_devices::environment.eq("dev"),
+                push_devices::app_id.eq("ai.trymaple.test"),
+                push_devices::push_token_enc.eq(vec![1, 2, 3]),
+                push_devices::push_token_hash.eq(user_id.as_bytes().to_vec()),
+                push_devices::notification_public_key.eq(vec![4, 5, 6]),
+                push_devices::key_algorithm.eq("p256_ecdh_v1"),
+            ))
+            .returning(push_devices::id)
+            .get_result(conn)
+            .expect("push device should insert");
+
+        let notification_event_id: i64 = diesel::insert_into(notification_events::table)
+            .values((
+                notification_events::project_id.eq(project_id),
+                notification_events::user_id.eq(user_id),
+                notification_events::kind.eq("synthetic"),
+                notification_events::delivery_mode.eq("generic"),
+                notification_events::fallback_title.eq("Title"),
+                notification_events::fallback_body.eq("Body"),
+            ))
+            .returning(notification_events::id)
+            .get_result(conn)
+            .expect("notification event should insert");
+
+        diesel::insert_into(notification_deliveries::table)
+            .values((
+                notification_deliveries::event_id.eq(notification_event_id),
+                notification_deliveries::push_device_id.eq(push_device_id),
+            ))
+            .execute(conn)
+            .expect("notification delivery should insert");
+
+        // Additional user-scoped tables
+        diesel::insert_into(user_kv::table)
+            .values((
+                user_kv::user_id.eq(user_id),
+                user_kv::key_enc.eq(vec![1, 2]),
+                user_kv::value_enc.eq(vec![3, 4]),
+            ))
+            .execute(conn)
+            .expect("user_kv should insert");
+
+        diesel::insert_into(user_preferences::table)
+            .values((
+                user_preferences::user_id.eq(user_id),
+                user_preferences::key.eq("theme"),
+                user_preferences::value_enc.eq(vec![5, 6]),
+            ))
+            .execute(conn)
+            .expect("user_preferences should insert");
+
+        diesel::insert_into(memory_blocks::table)
+            .values((
+                memory_blocks::user_id.eq(user_id),
+                memory_blocks::label.eq("persona"),
+                memory_blocks::value_enc.eq(vec![7, 8]),
+            ))
+            .execute(conn)
+            .expect("memory_blocks should insert");
+
+        NewUserApiKey::new(
+            user_id,
+            format!("{:064x}", user_id.as_u128()),
+            "cascade-test-key".to_string(),
+        )
+        .insert(conn)
+        .expect("user_api_keys should insert");
+
+        NewUserSeedWrapping {
+            user_id,
+            credential_kind: CredentialKind::Password.as_str().to_string(),
+            credential_lookup_hash: user_id.as_bytes().to_vec(),
+            wrapping_version: 1,
+            seed_enc: vec![9, 10, 11],
+        }
+        .insert(conn)
+        .expect("user_seed_wrappings should insert");
+
+        diesel::insert_into(remote_enrollment_records::table)
+            .values((
+                remote_enrollment_records::user_id.eq(user_id),
+                remote_enrollment_records::project_id.eq(project_id),
+                remote_enrollment_records::kind.eq("device"),
+                remote_enrollment_records::record_id.eq(format!("dev-{user_id}")),
+                remote_enrollment_records::nonce.eq(Uuid::new_v4()),
+                remote_enrollment_records::expires_at.eq(now.timestamp() + 3600),
+                remote_enrollment_records::ciphertext.eq(vec![12, 13]),
+            ))
+            .execute(conn)
+            .expect("remote_enrollment_records should insert");
+
+        ExtendedCascadeIds {
+            push_device_id,
+            notification_event_id,
+        }
+    }
+
+    fn assert_all_cascade_rows_present_or_absent(
+        app_state: &AppState,
+        user_id: Uuid,
+        ids: &ExtendedCascadeIds,
+        expect_present: bool,
+    ) {
+        let conn = &mut app_state
+            .db
+            .get_pool()
+            .get()
+            .expect("test database connection should be available");
+
+        let expected = i64::from(expect_present);
+        let expected_two = if expect_present { 2 } else { 0 };
+
+        assert_eq!(
+            conversations::table
+                .filter(conversations::user_id.eq(user_id))
+                .count()
+                .get_result::<i64>(conn)
+                .unwrap(),
+            expected_two,
+            "conversations count for {user_id}"
+        );
+        assert_eq!(
+            conversation_projects::table
+                .filter(conversation_projects::user_id.eq(user_id))
+                .count()
+                .get_result::<i64>(conn)
+                .unwrap(),
+            expected,
+            "conversation_projects count for {user_id}"
+        );
+        assert_eq!(
+            conversation_summaries::table
+                .filter(conversation_summaries::user_id.eq(user_id))
+                .count()
+                .get_result::<i64>(conn)
+                .unwrap(),
+            expected,
+            "conversation_summaries count for {user_id}"
+        );
+        assert_eq!(
+            responses::table
+                .filter(responses::user_id.eq(user_id))
+                .count()
+                .get_result::<i64>(conn)
+                .unwrap(),
+            expected,
+            "responses count for {user_id}"
+        );
+        assert_eq!(
+            user_messages::table
+                .filter(user_messages::user_id.eq(user_id))
+                .count()
+                .get_result::<i64>(conn)
+                .unwrap(),
+            expected,
+            "user_messages count for {user_id}"
+        );
+        assert_eq!(
+            assistant_messages::table
+                .filter(assistant_messages::user_id.eq(user_id))
+                .count()
+                .get_result::<i64>(conn)
+                .unwrap(),
+            expected,
+            "assistant_messages count for {user_id}"
+        );
+        assert_eq!(
+            tool_calls::table
+                .filter(tool_calls::user_id.eq(user_id))
+                .count()
+                .get_result::<i64>(conn)
+                .unwrap(),
+            expected,
+            "tool_calls count for {user_id}"
+        );
+        assert_eq!(
+            tool_outputs::table
+                .filter(tool_outputs::user_id.eq(user_id))
+                .count()
+                .get_result::<i64>(conn)
+                .unwrap(),
+            expected,
+            "tool_outputs count for {user_id}"
+        );
+        assert_eq!(
+            reasoning_items::table
+                .filter(reasoning_items::user_id.eq(user_id))
+                .count()
+                .get_result::<i64>(conn)
+                .unwrap(),
+            expected,
+            "reasoning_items count for {user_id}"
+        );
+        assert_eq!(
+            user_embeddings::table
+                .filter(user_embeddings::user_id.eq(user_id))
+                .count()
+                .get_result::<i64>(conn)
+                .unwrap(),
+            expected_two,
+            "user_embeddings count for {user_id}"
+        );
+        assert_eq!(
+            agents::table
+                .filter(agents::user_id.eq(user_id))
+                .count()
+                .get_result::<i64>(conn)
+                .unwrap(),
+            expected_two,
+            "agents count for {user_id}"
+        );
+        assert_eq!(
+            agent_schedules::table
+                .filter(agent_schedules::user_id.eq(user_id))
+                .count()
+                .get_result::<i64>(conn)
+                .unwrap(),
+            expected,
+            "agent_schedules count for {user_id}"
+        );
+        assert_eq!(
+            agent_schedule_runs::table
+                .filter(agent_schedule_runs::user_id.eq(user_id))
+                .count()
+                .get_result::<i64>(conn)
+                .unwrap(),
+            expected,
+            "agent_schedule_runs count for {user_id}"
+        );
+        assert_eq!(
+            push_devices::table
+                .filter(push_devices::user_id.eq(user_id))
+                .count()
+                .get_result::<i64>(conn)
+                .unwrap(),
+            expected,
+            "push_devices count for {user_id}"
+        );
+        assert_eq!(
+            notification_events::table
+                .filter(notification_events::user_id.eq(user_id))
+                .count()
+                .get_result::<i64>(conn)
+                .unwrap(),
+            expected,
+            "notification_events count for {user_id}"
+        );
+        assert_eq!(
+            notification_deliveries::table
+                .filter(notification_deliveries::push_device_id.eq(ids.push_device_id))
+                .count()
+                .get_result::<i64>(conn)
+                .unwrap(),
+            expected,
+            "notification_deliveries by push_device_id for {user_id}"
+        );
+        assert_eq!(
+            notification_deliveries::table
+                .filter(notification_deliveries::event_id.eq(ids.notification_event_id))
+                .count()
+                .get_result::<i64>(conn)
+                .unwrap(),
+            expected,
+            "notification_deliveries by event_id for {user_id}"
+        );
+        assert_eq!(
+            user_kv::table
+                .filter(user_kv::user_id.eq(user_id))
+                .count()
+                .get_result::<i64>(conn)
+                .unwrap(),
+            expected,
+            "user_kv count for {user_id}"
+        );
+        assert_eq!(
+            user_preferences::table
+                .filter(user_preferences::user_id.eq(user_id))
+                .count()
+                .get_result::<i64>(conn)
+                .unwrap(),
+            expected,
+            "user_preferences count for {user_id}"
+        );
+        assert_eq!(
+            memory_blocks::table
+                .filter(memory_blocks::user_id.eq(user_id))
+                .count()
+                .get_result::<i64>(conn)
+                .unwrap(),
+            expected,
+            "memory_blocks count for {user_id}"
+        );
+        assert_eq!(
+            user_api_keys::table
+                .filter(user_api_keys::user_id.eq(user_id))
+                .count()
+                .get_result::<i64>(conn)
+                .unwrap(),
+            expected,
+            "user_api_keys count for {user_id}"
+        );
+        assert_eq!(
+            user_seed_wrappings::table
+                .filter(user_seed_wrappings::user_id.eq(user_id))
+                .count()
+                .get_result::<i64>(conn)
+                .unwrap(),
+            expected,
+            "user_seed_wrappings count for {user_id}"
+        );
+        assert_eq!(
+            remote_enrollment_records::table
+                .filter(remote_enrollment_records::user_id.eq(user_id))
+                .count()
+                .get_result::<i64>(conn)
+                .unwrap(),
+            expected,
+            "remote_enrollment_records count for {user_id}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+    async fn db_users_cascade_foreign_keys_have_valid_leading_indexes() {
+        let database_url = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL")
+            .expect("this test requires disposable migrated Postgres");
+        let app_state = build_local_test_app_state(database_url).await;
+        let conn = &mut app_state
+            .db
+            .get_pool()
+            .get()
+            .expect("test database connection should be available");
+
+        let invalid_indexes: Vec<InvalidIndexRow> = sql_query(
+            r#"
+            SELECT c.relname AS index_name, t.relname AS table_name
+            FROM pg_index i
+            JOIN pg_class c ON c.oid = i.indexrelid
+            JOIN pg_class t ON t.oid = i.indrelid
+            JOIN pg_namespace n ON n.oid = t.relnamespace
+            WHERE n.nspname = 'public'
+              AND (NOT i.indisvalid OR NOT i.indisready)
+            "#,
+        )
+        .load(conn)
+        .expect("pg_index query should succeed");
+        assert!(
+            invalid_indexes.is_empty(),
+            "expected no invalid/unready indexes, found: {:?}",
+            invalid_indexes
+                .iter()
+                .map(|r| format!("{}.{}", r.table_name, r.index_name))
+                .collect::<Vec<_>>()
+        );
+
+        // Every FK reachable from DELETE FROM users (direct or transitive) must have a
+        // valid, ready index whose leading columns match conkey and whose partial
+        // predicate (if any) only excludes NULL on a single-column FK.
+        let missing: Vec<MissingCascadeIndexRow> = sql_query(
+            r#"
+            WITH RECURSIVE cascade_tree AS (
+                SELECT
+                    0 AS depth,
+                    c.conname,
+                    c.conrelid,
+                    c.confrelid,
+                    c.conkey,
+                    ARRAY[c.confrelid, c.conrelid] AS path
+                FROM pg_constraint c
+                WHERE c.contype = 'f'
+                  AND c.confrelid = 'users'::regclass
+
+                UNION ALL
+
+                SELECT
+                    ct.depth + 1,
+                    c.conname,
+                    c.conrelid,
+                    c.confrelid,
+                    c.conkey,
+                    ct.path || c.conrelid
+                FROM pg_constraint c
+                JOIN cascade_tree ct ON c.confrelid = ct.conrelid
+                WHERE c.contype = 'f'
+                  AND c.confdeltype IN ('c', 'n', 'd')
+                  AND ct.depth < 6
+                  AND NOT (c.conrelid = ANY(ct.path) AND c.conrelid <> c.confrelid)
+            ),
+            distinct_fks AS (
+                SELECT DISTINCT ON (conname)
+                    conname,
+                    conrelid,
+                    confrelid,
+                    conkey
+                FROM cascade_tree
+                ORDER BY conname, depth
+            )
+            SELECT
+                f.confrelid::regclass::text AS parent_table,
+                f.conrelid::regclass::text AS child_table,
+                (
+                    SELECT string_agg(a.attname, ', ' ORDER BY u.ord)
+                    FROM unnest(f.conkey) WITH ORDINALITY AS u(attnum, ord)
+                    JOIN pg_attribute a ON a.attrelid = f.conrelid AND a.attnum = u.attnum
+                ) AS fk_cols,
+                f.conname::text AS conname
+            FROM distinct_fks f
+            WHERE NOT EXISTS (
+                SELECT 1
+                FROM pg_index i
+                WHERE i.indrelid = f.conrelid
+                  AND i.indisvalid
+                  AND i.indisready
+                  AND (i.indkey::int2[])[0:array_length(f.conkey, 1) - 1] = f.conkey
+                  AND (
+                      i.indpred IS NULL
+                      OR (
+                          array_length(f.conkey, 1) = 1
+                          AND pg_get_expr(i.indpred, i.indrelid) = (
+                              SELECT '(' || quote_ident(a.attname) || ' IS NOT NULL)'
+                              FROM pg_attribute a
+                              WHERE a.attrelid = f.conrelid AND a.attnum = f.conkey[1]
+                          )
+                      )
+                  )
+            )
+            ORDER BY 1, 2, 4
+            "#,
+        )
+        .load(conn)
+        .expect("cascade FK index audit query should succeed");
+        assert!(
+            missing.is_empty(),
+            "every FK in the users cascade tree must have a supporting leading index; missing: {:?}",
+            missing
+                .iter()
+                .map(|r| format!(
+                    "{}.{} ({}) -> {}",
+                    r.child_table, r.fk_cols, r.conname, r.parent_table
+                ))
+                .collect::<Vec<_>>()
+        );
+
+        // Verify PostgreSQL can actually plan index lookups for each newly indexed FK
+        // (including the partial index on user_embeddings.conversation_id).
+        let plan_checks: &[(&str, &str)] = &[
+            (
+                "EXPLAIN SELECT 1 FROM ONLY responses WHERE user_id = '00000000-0000-0000-0000-000000000000'::uuid",
+                "idx_responses_user_id",
+            ),
+            (
+                "EXPLAIN SELECT 1 FROM ONLY user_messages WHERE user_id = '00000000-0000-0000-0000-000000000000'::uuid",
+                "idx_user_messages_user_id",
+            ),
+            (
+                "EXPLAIN SELECT 1 FROM ONLY assistant_messages WHERE user_id = '00000000-0000-0000-0000-000000000000'::uuid",
+                "idx_assistant_messages_user_id",
+            ),
+            (
+                "EXPLAIN SELECT 1 FROM ONLY tool_calls WHERE user_id = '00000000-0000-0000-0000-000000000000'::uuid",
+                "idx_tool_calls_user_id",
+            ),
+            (
+                "EXPLAIN SELECT 1 FROM ONLY tool_outputs WHERE user_id = '00000000-0000-0000-0000-000000000000'::uuid",
+                "idx_tool_outputs_user_id",
+            ),
+            (
+                "EXPLAIN SELECT 1 FROM ONLY reasoning_items WHERE user_id = '00000000-0000-0000-0000-000000000000'::uuid",
+                "idx_reasoning_items_user_id",
+            ),
+            (
+                "EXPLAIN SELECT 1 FROM ONLY agent_schedule_runs WHERE user_id = '00000000-0000-0000-0000-000000000000'::uuid",
+                "idx_agent_schedule_runs_user_id",
+            ),
+            (
+                "EXPLAIN SELECT 1 FROM ONLY conversation_summaries WHERE conversation_id = -1",
+                "idx_conversation_summaries_conversation_id",
+            ),
+            (
+                "EXPLAIN SELECT 1 FROM ONLY user_embeddings WHERE conversation_id = -1",
+                "idx_user_embeddings_conversation_id",
+            ),
+            (
+                "EXPLAIN SELECT 1 FROM ONLY notification_deliveries WHERE push_device_id = -1",
+                "idx_notification_deliveries_push_device_id",
+            ),
+        ];
+
+        conn.transaction::<_, diesel::result::Error, _>(|tx| {
+            sql_query("SET LOCAL enable_seqscan = off").execute(tx)?;
+            for (explain_sql, expected_index) in plan_checks {
+                let plan_lines: Vec<PlanLineRow> = sql_query(*explain_sql).load(tx)?;
+                let rendered = plan_lines
+                    .iter()
+                    .map(|line| line.query_plan.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    rendered.contains(expected_index),
+                    "expected query plan for `{explain_sql}` to use `{expected_index}`, got:\n{rendered}"
+                );
+            }
+            Ok(())
+        })
+        .expect("planner check transaction should succeed");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+    async fn db_single_account_deletion_cascades_all_child_tables_and_preserves_other_users() {
+        let database_url = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL")
+            .expect("this test requires disposable migrated Postgres");
+        let app_state = build_local_test_app_state(database_url).await;
+        let project = first_active_project(&app_state);
+        let marker = Uuid::new_v4();
+
+        let target_user = app_state
+            .db
+            .create_user(NewUser::new(
+                Some(format!("cascade-single-target-{marker}@example.com")),
+                None,
+                project.id,
+            ))
+            .expect("target user should insert");
+        let bystander_user = app_state
+            .db
+            .create_user(NewUser::new(
+                Some(format!("cascade-single-bystander-{marker}@example.com")),
+                None,
+                project.id,
+            ))
+            .expect("bystander user should insert");
+
+        let target_ids =
+            insert_extended_cascade_data_for_user(&app_state, project.id, target_user.uuid);
+        let bystander_ids =
+            insert_extended_cascade_data_for_user(&app_state, project.id, bystander_user.uuid);
+
+        let code = Uuid::new_v4();
+        let encrypted_code = crate::encrypt::encrypt_key_deterministic(
+            &SecretKey::from_slice(&app_state.enclave_key).unwrap(),
+            code.as_bytes(),
+        );
+        let deletion_request = app_state
+            .db
+            .create_account_deletion_request(
+                crate::models::account_deletion::NewAccountDeletionRequest::new(
+                    target_user.uuid,
+                    project.id,
+                    generate_reset_hash("synthetic-single-cascade-secret".into()),
+                    encrypted_code,
+                    24,
+                ),
+            )
+            .expect("deletion request should insert");
+
+        assert_all_cascade_rows_present_or_absent(&app_state, target_user.uuid, &target_ids, true);
+        assert_all_cascade_rows_present_or_absent(
+            &app_state,
+            bystander_user.uuid,
+            &bystander_ids,
+            true,
+        );
+
+        app_state
+            .db
+            .mark_and_delete_user(&target_user, &deletion_request)
+            .expect("single-account deletion should succeed");
+
+        assert!(matches!(
+            app_state.db.get_user_by_uuid(target_user.uuid),
+            Err(DBError::UserNotFound)
+        ));
+        assert_all_cascade_rows_present_or_absent(&app_state, target_user.uuid, &target_ids, false);
+
+        // Deletion audit record is preserved and marked complete.
+        let conn = &mut app_state
+            .db
+            .get_pool()
+            .get()
+            .expect("test database connection should be available");
+        let completed_requests: i64 = account_deletion_requests::table
+            .filter(account_deletion_requests::user_id.eq(target_user.uuid))
+            .filter(account_deletion_requests::is_deleted.eq(true))
+            .filter(account_deletion_requests::completed_at.is_not_null())
+            .count()
+            .get_result(conn)
+            .expect("account_deletion_requests should be readable");
+        assert_eq!(completed_requests, 1);
+
+        // Bystander user and all child tables remain untouched.
+        assert_eq!(
+            app_state.db.get_user_by_uuid(bystander_user.uuid).unwrap(),
+            bystander_user
+        );
+        assert_all_cascade_rows_present_or_absent(
+            &app_state,
+            bystander_user.uuid,
+            &bystander_ids,
+            true,
+        );
+
+        // Cleanup bystander so disposable DB stays tidy.
+        app_state
+            .db
+            .delete_user(&bystander_user)
+            .expect("bystander cleanup should succeed");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+    async fn db_bounded_batch_account_deletion_commits_chunks_and_rolls_back_on_error() {
+        let database_url = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL")
+            .expect("this test requires disposable migrated Postgres");
+        let app_state = build_local_test_app_state(database_url).await;
+        let project = first_active_project(&app_state);
+        let marker = Uuid::new_v4();
+
+        let mut targets = Vec::new();
+        for idx in 0..5 {
+            let user = app_state
+                .db
+                .create_user(NewUser::new(
+                    Some(format!("cascade-batch-{marker}-target-{idx}@example.com")),
+                    None,
+                    project.id,
+                ))
+                .expect("target user should insert");
+            let ids = insert_extended_cascade_data_for_user(&app_state, project.id, user.uuid);
+            targets.push((user, ids));
+        }
+
+        let mut bystanders = Vec::new();
+        for idx in 0..2 {
+            let user = app_state
+                .db
+                .create_user(NewUser::new(
+                    Some(format!(
+                        "cascade-batch-{marker}-bystander-{idx}@example.com"
+                    )),
+                    None,
+                    project.id,
+                ))
+                .expect("bystander user should insert");
+            let ids = insert_extended_cascade_data_for_user(&app_state, project.id, user.uuid);
+            bystanders.push((user, ids));
+        }
+
+        let target_uuids: Vec<Uuid> = targets.iter().map(|(u, _)| u.uuid).collect();
+        let conn = &mut app_state
+            .db
+            .get_pool()
+            .get()
+            .expect("test database connection should be available");
+
+        // 1. Rollback on error inside a bounded batch leaves all targets and child rows intact.
+        let rolled_back = conn.transaction::<(), diesel::result::Error, _>(|tx| {
+            let deleted =
+                diesel::delete(users::table.filter(users::uuid.eq_any(&target_uuids[..2])))
+                    .execute(tx)?;
+            assert_eq!(deleted, 2);
+            Err(diesel::result::Error::RollbackTransaction)
+        });
+        assert!(matches!(
+            rolled_back,
+            Err(diesel::result::Error::RollbackTransaction)
+        ));
+
+        let remaining_after_rollback: i64 = users::table
+            .filter(users::uuid.eq_any(&target_uuids))
+            .count()
+            .get_result(conn)
+            .expect("count after rollback should succeed");
+        assert_eq!(remaining_after_rollback, 5);
+        for (user, ids) in &targets {
+            assert_all_cascade_rows_present_or_absent(&app_state, user.uuid, ids, true);
+        }
+
+        // 2. Bounded chunked deletion (batch_size = 2 across 5 accounts -> chunks of 2, 2, 1)
+        //    using the same CTE pattern documented in the incident runbook.
+        let batch_size: i32 = 2;
+        let mut chunk_counts = Vec::new();
+        loop {
+            let deleted_in_chunk = conn
+                .transaction::<i64, diesel::result::Error, _>(|tx| {
+                    sql_query("SET LOCAL statement_timeout = '15s'").execute(tx)?;
+                    sql_query("SET LOCAL lock_timeout = '5s'").execute(tx)?;
+                    let row: CountRow = sql_query(
+                        r#"
+                        WITH batch AS (
+                            SELECT uuid
+                            FROM users
+                            WHERE uuid = ANY($1)
+                            ORDER BY id
+                            LIMIT $2
+                            FOR UPDATE SKIP LOCKED
+                        ),
+                        deleted AS (
+                            DELETE FROM users
+                            WHERE uuid IN (SELECT uuid FROM batch)
+                            RETURNING uuid
+                        )
+                        SELECT count(*)::bigint AS count FROM deleted
+                        "#,
+                    )
+                    .bind::<diesel::sql_types::Array<SqlUuid>, _>(&target_uuids)
+                    .bind::<Integer, _>(batch_size)
+                    .get_result(tx)?;
+                    Ok(row.count)
+                })
+                .expect("bounded batch chunk transaction should commit");
+
+            if deleted_in_chunk == 0 {
+                break;
+            }
+            chunk_counts.push(deleted_in_chunk);
+        }
+
+        assert_eq!(chunk_counts, vec![2, 2, 1]);
+
+        let remaining_targets: i64 = users::table
+            .filter(users::uuid.eq_any(&target_uuids))
+            .count()
+            .get_result(conn)
+            .expect("final target count should succeed");
+        assert_eq!(remaining_targets, 0);
+
+        for (user, ids) in &targets {
+            assert_all_cascade_rows_present_or_absent(&app_state, user.uuid, ids, false);
+        }
+        for (user, ids) in &bystanders {
+            assert_eq!(app_state.db.get_user_by_uuid(user.uuid).unwrap(), *user);
+            assert_all_cascade_rows_present_or_absent(&app_state, user.uuid, ids, true);
+        }
+
+        // Cleanup bystanders so disposable DB stays tidy.
+        for (user, _) in &bystanders {
+            app_state
+                .db
+                .delete_user(user)
+                .expect("bystander cleanup should succeed");
+        }
+    }
+}
