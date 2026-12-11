@@ -257,11 +257,11 @@ pub fn router(app_state: Arc<AppState>) -> Router<()> {
             post(search_web)
                 .layer(from_fn_with_state(
                     app_state.clone(),
-                    decrypt_request::<Value>,
+                    super::email_verification_gate::require_verified_spending,
                 ))
                 .layer(from_fn_with_state(
                     app_state.clone(),
-                    super::email_verification_gate::require_verified_spending,
+                    decrypt_request::<Value>,
                 )),
         )
         .route(
@@ -269,11 +269,11 @@ pub fn router(app_state: Arc<AppState>) -> Router<()> {
             post(extract_web)
                 .layer(from_fn_with_state(
                     app_state.clone(),
-                    decrypt_request::<Value>,
+                    super::email_verification_gate::require_verified_spending,
                 ))
                 .layer(from_fn_with_state(
                     app_state.clone(),
-                    super::email_verification_gate::require_verified_spending,
+                    decrypt_request::<Value>,
                 )),
         )
         .with_state(app_state)

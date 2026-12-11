@@ -1,5 +1,5 @@
 //! Exercises the actual inner application router with a disposable database.
-//! The malformed bodies stop after authorization and parsing, before providers.
+//! Invalid model names stop after authorization, before any provider request.
 
 use crate::{
     application_routes,
@@ -28,11 +28,16 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 fn request(path: &str, kind: CredentialKind, value: String) -> Request<Body> {
+    let body = if path == "/v1/responses" {
+        r#"{"model":"verification-gate-invalid-model","input":"test","conversation":"00000000-0000-0000-0000-000000000000"}"#
+    } else {
+        r#"{"model":"verification-gate-invalid-model","messages":[]}"#
+    };
     let (mut parts, body) = Request::builder()
         .method("POST")
         .uri(path)
         .header("content-type", "application/json")
-        .body(Body::from("{"))
+        .body(Body::from(body))
         .expect("request should build")
         .into_parts();
     parts
@@ -108,7 +113,7 @@ async fn db_existing_jwt_and_api_key_require_email_verification_for_inference() 
 
     let app = application_routes(state.clone());
     let credentials = [
-        ("/v1/responses", CredentialKind::Bearer, token),
+        ("/v1/responses", CredentialKind::Bearer, token.clone()),
         (
             "/v1/chat/completions",
             CredentialKind::ApiKey,
@@ -138,8 +143,33 @@ async fn db_existing_jwt_and_api_key_require_email_verification_for_inference() 
             .oneshot(request(path, kind, credential))
             .await
             .expect("router should respond after verification");
-        assert_eq!(allowed_past_gate.status(), StatusCode::BAD_REQUEST);
+        assert_ne!(allowed_past_gate.status(), StatusCode::FORBIDDEN);
     }
+    verification.is_verified = false;
+    verification
+        .update(&mut state.db.get_pool().get().expect("test DB connection"))
+        .expect("test account should become unverified again");
+    let mut rate_limited = false;
+    for _ in 0..110 {
+        let response = app
+            .clone()
+            .oneshot(request(
+                "/v1/responses",
+                CredentialKind::Bearer,
+                token.clone(),
+            ))
+            .await
+            .expect("router should respond");
+        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+            rate_limited = true;
+            break;
+        }
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+    assert!(
+        rate_limited,
+        "per-user limiter must precede verification lookup"
+    );
     state
         .db
         .delete_user(&user)

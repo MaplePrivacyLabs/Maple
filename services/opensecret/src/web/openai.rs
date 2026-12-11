@@ -1651,16 +1651,16 @@ pub fn router(app_state: Arc<AppState>) -> Router<()> {
             "/v1/chat/completions",
             post(proxy_openai)
                 .layer(axum::middleware::from_fn_with_state(
+                    app_state.clone(),
+                    super::email_verification_gate::require_verified_spending,
+                ))
+                .layer(axum::middleware::from_fn_with_state(
                     app_state.rate_limits.inference.clone(),
                     super::rate_limit::enforce_user,
                 ))
                 .layer(axum::middleware::from_fn_with_state(
                     app_state.clone(),
                     decrypt_request::<Value>,
-                ))
-                .layer(axum::middleware::from_fn_with_state(
-                    app_state.clone(),
-                    super::email_verification_gate::require_verified_spending,
                 )),
         )
         .route(
@@ -1675,11 +1675,11 @@ pub fn router(app_state: Arc<AppState>) -> Router<()> {
             post(proxy_tts)
                 .layer(axum::middleware::from_fn_with_state(
                     app_state.clone(),
-                    decrypt_request::<TTSRequest>,
+                    super::email_verification_gate::require_verified_spending,
                 ))
                 .layer(axum::middleware::from_fn_with_state(
                     app_state.clone(),
-                    super::email_verification_gate::require_verified_spending,
+                    decrypt_request::<TTSRequest>,
                 )),
         )
         .route(
@@ -1687,16 +1687,20 @@ pub fn router(app_state: Arc<AppState>) -> Router<()> {
             post(proxy_transcription)
                 .layer(axum::middleware::from_fn_with_state(
                     app_state.clone(),
-                    decrypt_request::<TranscriptionRequest>,
+                    super::email_verification_gate::require_verified_spending,
                 ))
                 .layer(axum::middleware::from_fn_with_state(
                     app_state.clone(),
-                    super::email_verification_gate::require_verified_spending,
+                    decrypt_request::<TranscriptionRequest>,
                 )),
         )
         .route(
             "/v1/embeddings",
             post(proxy_embeddings)
+                .layer(axum::middleware::from_fn_with_state(
+                    app_state.clone(),
+                    super::email_verification_gate::require_verified_spending,
+                ))
                 .layer(axum::middleware::from_fn_with_state(
                     app_state.rate_limits.inference.clone(),
                     super::rate_limit::enforce_user,
@@ -1704,10 +1708,6 @@ pub fn router(app_state: Arc<AppState>) -> Router<()> {
                 .layer(axum::middleware::from_fn_with_state(
                     app_state.clone(),
                     decrypt_request::<EmbeddingRequest>,
-                ))
-                .layer(axum::middleware::from_fn_with_state(
-                    app_state.clone(),
-                    super::email_verification_gate::require_verified_spending,
                 )),
         )
         .with_state(app_state)
