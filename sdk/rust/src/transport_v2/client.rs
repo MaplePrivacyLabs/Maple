@@ -957,18 +957,6 @@ mod tests {
         }
     }
 
-    struct MeasuredSessionResponder;
-
-    impl Respond for MeasuredSessionResponder {
-        fn respond(&self, request: &Request) -> ResponseTemplate {
-            SessionResponder {
-                state: None,
-                delay: None,
-            }
-            .respond(request)
-        }
-    }
-
     fn request_challenge(request: &Request) -> [u8; HANDSHAKE_CHALLENGE_BYTES] {
         let hello: Value = serde_json::from_slice(&request.body).unwrap();
         decode_challenge(&hello)
@@ -1289,7 +1277,10 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v3/session"))
-            .respond_with(MeasuredSessionResponder)
+            .respond_with(SessionResponder {
+                state: None,
+                delay: None,
+            })
             .expect(1)
             .mount(&server)
             .await;
@@ -1538,7 +1529,10 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v3/session"))
-            .respond_with(MeasuredSessionResponder)
+            .respond_with(SessionResponder {
+                state: None,
+                delay: None,
+            })
             .expect(1)
             .mount(&server)
             .await;

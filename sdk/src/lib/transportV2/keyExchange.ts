@@ -1,18 +1,13 @@
 import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
 import nacl from "tweetnacl";
-import {
-  TransportV2ProtocolError,
-  concatBytes,
-  X25519MLKEM768_NAME,
-  X25519MLKEM768_SERVER_SHARE_BYTES
-} from "./protocol";
+import { TransportV2ProtocolError, concatBytes } from "./protocol";
 
-export { X25519MLKEM768_NAME, X25519MLKEM768_SERVER_SHARE_BYTES } from "./protocol";
-
+export const X25519MLKEM768_NAME = "X25519MLKEM768";
 export const ML_KEM_768_PUBLIC_KEY_BYTES = 1184;
 export const ML_KEM_768_CIPHERTEXT_BYTES = 1088;
 export const ML_KEM_768_SECRET_KEY_BYTES = 2400;
 export const X25519MLKEM768_CLIENT_SHARE_BYTES = 1216;
+export const X25519MLKEM768_SERVER_SHARE_BYTES = 1120;
 export const X25519MLKEM768_SHARED_SECRET_BYTES = 64;
 
 const ZERO_X25519_SECRET = new Uint8Array(nacl.scalarMult.groupElementLength);

@@ -1,9 +1,7 @@
 import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { deriveTransportV2SessionKeysForTesting } from "../../../test/transportV2TestKeys";
 import { serializePcrConfig, type PcrConfig } from "../pcr";
-import {
-  deriveTransportV2SessionKeysForTesting,
-  encryptTransportV2ResponseForTesting
-} from "../transportV2/crypto";
+import { encryptTransportV2ResponseForTesting } from "../transportV2/crypto";
 import {
   TransportV2ProtocolError,
   concatBytes,

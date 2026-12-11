@@ -3,8 +3,6 @@ import { hasDuplicateJsonMember } from "../releaseEvidence/duplicateJsonKey";
 
 export const TRANSPORT_V2_VERSION = 2 as const;
 export const TRANSPORT_V3_VERSION = 3 as const;
-export const X25519MLKEM768_NAME = "X25519MLKEM768";
-export const X25519MLKEM768_SERVER_SHARE_BYTES = 1120;
 const V3_SESSION_LIFETIME_SECONDS = 3600;
 
 export const SESSION_ID_BYTES = 16;
@@ -353,7 +351,8 @@ export function parseV3SessionResponse(body: Uint8Array) {
 
 export function parseV3ServerHelloBytes(
   rawServerHello: Uint8Array,
-  offeredKeyExchanges: readonly string[]
+  offeredKeyExchanges: readonly string[],
+  expectedServerShareBytes: number
 ) {
   const description = "Transport v3 server hello";
   const value = parseHandshakeJson(rawServerHello, description);
@@ -369,12 +368,12 @@ export function parseV3ServerHelloBytes(
   }
   const object = exactObject(value, fields, description);
   if (
-    object.key_exchange !== X25519MLKEM768_NAME ||
+    typeof object.key_exchange !== "string" ||
     !offeredKeyExchanges.includes(object.key_exchange)
   ) {
     throw new TransportV2ProtocolError(`${description} selected an unsupported key exchange.`);
   }
-  const keyShare = decodeCanonicalBase64(object.key_share, X25519MLKEM768_SERVER_SHARE_BYTES);
+  const keyShare = decodeCanonicalBase64(object.key_share, expectedServerShareBytes);
   return { keyShare };
 }
 

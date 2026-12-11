@@ -14,7 +14,6 @@ import {
   utf8
 } from "./protocol";
 
-const HANDSHAKE_DOMAIN = utf8("opensecret/transport-v2/session/v1");
 const V3_HANDSHAKE_DOMAIN = utf8("opensecret/transport-v3/session/v1");
 const V3_ATTESTATION_USER_DATA_DOMAIN = utf8("opensecret/transport-v3/session/v1/transcript");
 const TRANSCRIPT_HASH_BYTES = 32;
@@ -29,12 +28,6 @@ const RESPONSE_RECORD_DOMAIN = utf8("opensecret/transport-v2/response-record/v1"
 const ZERO = new Uint8Array([0]);
 const ZERO_NONCE = new Uint8Array(RECORD_NONCE_BYTES);
 
-export interface TransportV2Transcript {
-  challenge: Uint8Array;
-  clientPublicKey: Uint8Array;
-  serverPublicKey: Uint8Array;
-}
-
 export interface TransportV2SessionKeys {
   sessionId: string;
   sessionIdBytes: Uint8Array;
@@ -46,27 +39,6 @@ function requireLength(value: Uint8Array, length: number, description: string): 
   if (value.byteLength !== length) {
     throw new TransportV2ProtocolError(`${description} has an invalid length.`);
   }
-}
-
-async function digestTranscript(
-  transcript: TransportV2Transcript,
-  subtle: SubtleCrypto
-): Promise<Uint8Array> {
-  requireLength(transcript.challenge, 32, "Transport v2 challenge");
-  requireLength(transcript.clientPublicKey, 32, "Transport v2 client public key");
-  requireLength(transcript.serverPublicKey, 32, "Transport v2 server public key");
-  return new Uint8Array(
-    await subtle.digest(
-      "SHA-256",
-      concatBytes(
-        HANDSHAKE_DOMAIN,
-        ZERO,
-        transcript.challenge,
-        transcript.clientPublicKey,
-        transcript.serverPublicKey
-      )
-    )
-  );
 }
 
 async function hkdf(
@@ -105,24 +77,6 @@ async function hkdfExpandPrk(
     return new Uint8Array(block);
   } catch {
     throw new TransportV2ProtocolError("Transport v2 record-key derivation failed.");
-  }
-}
-
-/** @internal Preserves the backend's original V2 key and record vectors. */
-export async function deriveTransportV2SessionKeysForTesting(
-  sharedSecret: Uint8Array,
-  transcript: TransportV2Transcript,
-  subtle: SubtleCrypto = globalThis.crypto.subtle
-): Promise<TransportV2SessionKeys> {
-  requireLength(sharedSecret, TRAFFIC_KEY_BYTES, "Transport v2 shared secret");
-  if (sharedSecret.every((byte) => byte === 0)) {
-    throw new TransportV2ProtocolError("Transport v2 X25519 exchange is non-contributory.");
-  }
-  const digest = await digestTranscript(transcript, subtle);
-  try {
-    return await deriveSessionKeys(sharedSecret, transcript.challenge, digest, subtle);
-  } finally {
-    digest.fill(0);
   }
 }
 
@@ -168,7 +122,8 @@ export async function deriveTransportV3SessionKeys(
   return deriveSessionKeys(sharedSecret, challenge, transcriptHash, subtle);
 }
 
-async function deriveSessionKeys(
+/** @internal Shared by the V3 handshake and the test-vector adapter. */
+export async function deriveSessionKeys(
   sharedSecret: Uint8Array,
   challenge: Uint8Array,
   transcriptHash: Uint8Array,
