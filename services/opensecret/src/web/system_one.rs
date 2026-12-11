@@ -220,6 +220,10 @@ pub fn router(app_state: Arc<AppState>) -> Router<()> {
             SYSTEM_ONE_PATH,
             post(system_one)
                 .layer(axum::middleware::from_fn_with_state(
+                    app_state.clone(),
+                    super::email_verification_gate::require_verified_spending,
+                ))
+                .layer(axum::middleware::from_fn_with_state(
                     app_state.rate_limits.inference.clone(),
                     super::rate_limit::enforce_user,
                 ))

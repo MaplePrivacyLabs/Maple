@@ -4969,6 +4969,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/v1/responses",
             post(create_response_stream)
                 .layer(from_fn_with_state(
+                    state.clone(),
+                    crate::web::email_verification_gate::require_verified_spending,
+                ))
+                .layer(from_fn_with_state(
                     state.rate_limits.inference.clone(),
                     crate::web::rate_limit::enforce_user,
                 ))

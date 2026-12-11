@@ -96,6 +96,8 @@ mod client_app;
 mod crypto_property_tests;
 mod db;
 mod email;
+#[cfg(test)]
+mod email_verification_route_tests;
 mod encrypt;
 mod http_client;
 mod inference;
@@ -435,6 +437,9 @@ pub enum ApiError {
     #[error("This environment is limited to internal accounts")]
     InternalAccountRequired,
 
+    #[error("Verify your email before using this feature")]
+    EmailVerificationRequired,
+
     #[error(
         "Password must be at least {} characters",
         web::password_policy::MIN_PASSWORD_CHARS
@@ -500,6 +505,7 @@ impl IntoResponse for ApiError {
             ApiError::TooManyRequests => StatusCode::TOO_MANY_REQUESTS,
             ApiError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
             ApiError::InternalAccountRequired => StatusCode::FORBIDDEN,
+            ApiError::EmailVerificationRequired => StatusCode::FORBIDDEN,
         };
         // Preserve the legacy flat fields while making these application
         // rejections readable by independently versioned OpenAI clients.
@@ -533,6 +539,7 @@ impl IntoResponse for ApiError {
             ApiError::ImageDescriptionUnavailable => Some(IMAGE_DESCRIPTION_UNAVAILABLE_ERROR_CODE),
             ApiError::InferenceCapacity { .. } => Some(INFERENCE_CAPACITY_ERROR_CODE),
             ApiError::RateLimited { .. } => Some("rate_limit_exceeded"),
+            ApiError::EmailVerificationRequired => Some("email_verification_required"),
             ApiError::InferenceProvider(error) => Some(error.code()),
             ApiError::SystemOneRequest(error) => Some(error.code()),
             ApiError::Transcription(error) => Some(error.code()),

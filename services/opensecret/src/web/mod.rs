@@ -1,5 +1,6 @@
 pub mod attestation_routes;
 pub(crate) mod dev_spend_gate;
+pub(crate) mod email_verification_gate;
 pub mod encryption_middleware;
 mod health_routes;
 pub mod login_routes;

@@ -38,6 +38,12 @@ transport; protected routes are not ordinary plaintext `fetch`, `curl`, or
 - JWT and API-key contexts are different. Do not give an API-key path access to
   user-private storage without an explicit key-ownership and authorization
   design.
+- Email-backed accounts must complete the email challenge before creating an
+  API key or using inference and provider-backed web routes. Check the
+  current verification row on each request so an existing JWT or API key cannot
+  bypass the gate. Guest accounts have no email challenge and retain their
+  separate plan and quota controls. A missing row denies access; a database
+  lookup failure must not grant access.
 - Validate all client-controlled input before writes or provider side effects.
   Preserve method, status, content type, error shape, streaming order,
   cancellation, usage, encryption, and one terminal condition when changing a

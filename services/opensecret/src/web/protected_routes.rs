@@ -7,6 +7,7 @@ use crate::private_key::{
 };
 use crate::recovery_code::RecoveryCode;
 use crate::seed_wrapping::new_recovery_seed_wrapping;
+use crate::web::email_verification_gate::require_verified_user;
 use crate::web::encryption_middleware::{
     decrypt_request, encrypt_response, Decrypted, TransportSession,
 };
@@ -1275,6 +1276,8 @@ pub async fn create_api_key(
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
     debug!("Creating new API key for user: {}", user.uuid);
+
+    require_verified_user(&data, &user)?;
 
     // Validate the request
     if request.validate().is_err() {
