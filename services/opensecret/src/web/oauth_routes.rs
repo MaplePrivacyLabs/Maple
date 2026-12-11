@@ -144,7 +144,6 @@ struct AuthenticatedOAuthUser {
 pub struct AppleNativeSignInRequest {
     pub identity_token: String,          // JWT from Apple
     pub user_identifier: Option<String>, // Apple's unique user ID (sub) - Optional since we can extract from token
-    pub email: Option<String>,           // Email (only provided on first sign-in)
     pub given_name: Option<String>,      // First name (only provided on first sign-in)
     pub family_name: Option<String>,     // Last name (only provided on first sign-in)
     pub client_id: Uuid,                 // Your app's client ID for the project
@@ -1089,59 +1088,80 @@ async fn fetch_github_user(
         ApiError::InternalServerError
     })?;
 
-    // If the email is not public, fetch the email separately
-    if github_user.email.is_none() {
-        let emails_url = "https://api.github.com/user/emails";
-        debug!("Fetching GitHub user emails: {}", emails_url);
-        let emails_response = client
-            .get(emails_url)
-            .header("Authorization", format!("token {}", access_token))
-            .header("User-Agent", "OpenSecret")
-            .send()
-            .await
-            .map_err(|e| {
-                error!("Failed to send request for GitHub user emails: {:?}", e);
-                ApiError::InternalServerError
-            })?;
-
-        let emails_status = emails_response.status();
-
-        if !emails_status.is_success() {
-            error!(
-                "GitHub API returned non-success status for emails: {} {}",
-                emails_status,
-                emails_status.canonical_reason().unwrap_or("")
-            );
-            return Err(ApiError::InternalServerError);
+    // The public profile's email has no verification flag. Ignore it even if
+    // the separate email lookup fails: only an existing linked subject can
+    // sign in without an email; new accounts require a verified address.
+    github_user.email = None;
+    let emails_url = "https://api.github.com/user/emails";
+    debug!("Fetching GitHub user emails: {}", emails_url);
+    let emails_response = match client
+        .get(emails_url)
+        .header("Authorization", format!("token {}", access_token))
+        .header("User-Agent", "OpenSecret")
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(e) => {
+            error!("Failed to send request for GitHub user emails: {:?}", e);
+            return Ok(github_user);
         }
+    };
 
-        let emails_body = emails_response.text().await.map_err(|e| {
+    let emails_status = emails_response.status();
+
+    if !emails_status.is_success() {
+        error!(
+            "GitHub API returned non-success status for emails: {} {}",
+            emails_status,
+            emails_status.canonical_reason().unwrap_or("")
+        );
+        return Ok(github_user);
+    }
+
+    let emails_body = match emails_response.text().await {
+        Ok(body) => body,
+        Err(e) => {
             error!("Failed to read GitHub emails response body: {:?}", e);
-            ApiError::InternalServerError
-        })?;
+            return Ok(github_user);
+        }
+    };
 
-        let emails: Vec<GithubEmail> = serde_json::from_str(&emails_body).map_err(|e| {
+    let emails: Vec<GithubEmail> = match serde_json::from_str(&emails_body) {
+        Ok(emails) => emails,
+        Err(e) => {
             error!(
                 "Failed to parse GitHub emails JSON: {} (response_bytes={})",
                 JsonErrorSummary(&e),
                 emails_body.len()
             );
-            ApiError::InternalServerError
-        })?;
+            return Ok(github_user);
+        }
+    };
 
-        github_user.email = emails
-            .into_iter()
-            .find(|e| e.primary && e.verified)
-            .map(|e| e.email);
+    Ok(github_user_with_verified_email(github_user, emails))
+}
+
+fn github_user_with_verified_email(mut user: GithubUser, emails: Vec<GithubEmail>) -> GithubUser {
+    user.email = emails
+        .into_iter()
+        .find(|email| email.primary && email.verified && !email.email.trim().is_empty())
+        .map(|email| email.email);
+
+    user
+}
+
+fn verified_apple_email(
+    email: Option<&str>,
+    email_verified: Option<bool>,
+) -> Result<&str, ApiError> {
+    match (email, email_verified) {
+        (Some(email), Some(true)) if !email.trim().is_empty() => Ok(email),
+        _ => {
+            error!("No verified email found in Apple identity token for new user");
+            Err(ApiError::NoEmailFound)
+        }
     }
-
-    // If we still don't have an email, return an error
-    if github_user.email.is_none() {
-        error!("No valid email found for GitHub user");
-        return Err(ApiError::NoEmailFound);
-    }
-
-    Ok(github_user)
 }
 
 async fn fetch_google_user(
@@ -1508,17 +1528,10 @@ pub async fn handle_apple_native_signin(
     // If we get here, user doesn't exist - need to create new user
     debug!("No existing Apple OAuth connection; creating new user");
 
-    // For new users, we absolutely need an email
-    // Determine the email to use - prioritize the one from the token if available
-    // Make sure we actually have an email - don't allow empty strings
-    let email = claims
-        .email
-        .or(request.email.clone())
-        .filter(|e| !e.is_empty())
-        .ok_or_else(|| {
-            error!("No valid email found in Apple token or request for new user");
-            ApiError::NoEmailFound
-        })?;
+    // Apple may omit email on subsequent authorizations. A previously linked
+    // subject can sign in above, but a new account must use an email verified
+    // in the signed identity token, never the client-provided fallback.
+    let email = verified_apple_email(claims.email.as_deref(), claims.email_verified)?.to_string();
 
     // Construct a name from given_name and family_name if provided
     // and ensure it's None if empty or just whitespace
@@ -1661,6 +1674,70 @@ mod tests {
                 "http://127.0.0.1:3000/auth/callback".to_string(),
             ]),
         }
+    }
+
+    #[test]
+    fn apple_native_registration_requires_a_signed_verified_email() {
+        // Older clients still send an email, but it is untrusted and ignored.
+        let request: AppleNativeSignInRequest = serde_json::from_value(serde_json::json!({
+            "identity_token": "test-token",
+            "client_id": Uuid::nil(),
+            "email": "untrusted@example.test"
+        }))
+        .unwrap();
+        assert_eq!(request.identity_token, "test-token");
+
+        for (email, verified) in [
+            (None, Some(true)),
+            (Some(""), Some(true)),
+            (Some("  "), Some(true)),
+            (Some("untrusted@example.test"), Some(false)),
+            (Some("untrusted@example.test"), None),
+        ] {
+            assert!(matches!(
+                verified_apple_email(email, verified),
+                Err(ApiError::NoEmailFound)
+            ));
+        }
+        assert_eq!(
+            verified_apple_email(Some("signed@example.test"), Some(true)).unwrap(),
+            "signed@example.test"
+        );
+    }
+
+    #[test]
+    fn github_public_email_requires_verified_primary_confirmation() {
+        let user = || GithubUser {
+            id: 1,
+            login: "test-user".to_string(),
+            name: None,
+            email: Some("unverified@example.test".to_string()),
+        };
+        let email = |address: &str, primary, verified| GithubEmail {
+            email: address.to_string(),
+            primary,
+            verified,
+        };
+
+        for emails in [
+            vec![],
+            vec![email("unverified@example.test", true, false)],
+            vec![email("other@example.test", false, true)],
+            vec![email(" ", true, true)],
+        ] {
+            assert!(github_user_with_verified_email(user(), emails)
+                .email
+                .is_none());
+        }
+
+        let confirmed = github_user_with_verified_email(
+            user(),
+            vec![
+                email("unverified@example.test", true, false),
+                email("verified@example.test", true, true),
+            ],
+        );
+        assert_eq!(confirmed.email.as_deref(), Some("verified@example.test"));
     }
 
     #[test]
@@ -1850,6 +1927,71 @@ mod tests {
             attacker_connection.is_none(),
             "failed same-email OAuth attempt must not create attacker subject connection"
         );
+
+        let _ = app_state.db.delete_user(&user);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+    async fn db_oauth_missing_verified_email_allows_linked_subject_only() {
+        let Some(database_url) = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL").ok() else {
+            eprintln!("skipping: AEAD_TAMPER_TEST_DATABASE_URL is not set");
+            return;
+        };
+
+        let app_state = build_local_test_app_state(database_url).await;
+        let project = first_active_project(&app_state);
+        let marker = Uuid::new_v4();
+        let linked_subject = format!("github-linked-{marker}");
+        let unlinked_subject = format!("github-unlinked-{marker}");
+        let user = create_oauth_wrapped_user(
+            &app_state,
+            project.id,
+            format!("oauth-linked-{marker}@example.test"),
+            "github",
+            linked_subject.clone(),
+        )
+        .await;
+
+        let linked = find_or_create_user_from_oauth(
+            &app_state,
+            None,
+            linked_subject,
+            "github",
+            "".to_string(),
+            None,
+            project.id,
+        )
+        .await
+        .expect("existing provider subject should sign in without an email claim");
+        assert_eq!(linked.user.uuid, user.uuid);
+
+        let unlinked = find_or_create_user_from_oauth(
+            &app_state,
+            None,
+            unlinked_subject.clone(),
+            "github",
+            "".to_string(),
+            None,
+            project.id,
+        )
+        .await;
+        assert!(matches!(unlinked, Err(ApiError::NoEmailFound)));
+
+        let provider = app_state
+            .db
+            .get_oauth_provider_by_name("github")
+            .unwrap()
+            .unwrap();
+        assert!(app_state
+            .db
+            .get_project_user_oauth_connection_by_provider_subject(
+                provider.id,
+                &unlinked_subject,
+                project.id,
+            )
+            .unwrap()
+            .is_none());
 
         let _ = app_state.db.delete_user(&user);
     }
