@@ -1,5 +1,6 @@
 pub mod account_deletion;
 pub mod app_data_migrations;
+pub mod auth_sessions;
 pub mod email_verification;
 pub mod enclave_secrets;
 pub mod invite_codes;

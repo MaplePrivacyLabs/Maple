@@ -70,11 +70,20 @@ pub struct LoginResponse {
     pub refresh_token: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LogoutRequest {
     pub refresh_token: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub push_device_id: Option<Uuid>,
+}
+
+impl std::fmt::Debug for LogoutRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LogoutRequest")
+            .field("refresh_token", &"[REDACTED]")
+            .field("push_device_id", &self.push_device_id)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

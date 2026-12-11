@@ -1,7 +1,17 @@
 use crate::{
     error::{Error, Result},
+    managed_host::{
+        build_managed_host_logout_pop_message, build_managed_host_redeem_pop_message,
+        build_managed_host_refresh_pop_message, validate_ed25519_point_strict,
+        ManagedHostAuthResponse, ManagedHostGrantRequest, ManagedHostGrantResponse,
+        ManagedHostHandoffGrant, ManagedHostListResponse, ManagedHostLogoutRequest,
+        ManagedHostLogoutResponse, ManagedHostPoPSigner, ManagedHostRedeemRequest,
+        ManagedHostRefreshRequest, ManagedHostRefreshResponse, RevokeManagedHostResponse,
+        RevokeOtherSessionsRequest, RevokeOtherSessionsResponse, RevokeSessionResponse,
+        SessionListResponse,
+    },
     pcr::{Pcr0Environment, Pcr0TrustPolicy},
-    session::{CredentialFence, SessionManager},
+    session::{CredentialFence, CredentialSnapshot, SessionManager, TokensUpdatedCallback},
     system_one::{SystemOneRequest, SystemOneResponse},
     transport_v2::{
         client::{ResponseEventStream, TransportV2Client, TransportV2Session},
@@ -210,6 +220,40 @@ impl fmt::Debug for NativeOAuthHandoffGrant {
 #[derive(Serialize)]
 struct NativeOAuthHandoffRedeemRequest<'a> {
     grant: &'a str,
+}
+
+/// One exact Transport V2 request reserved for managed-host handoff redemption.
+///
+/// This handle is intentionally opaque and non-Clone. Its advertised IDs are
+/// public routing values sent to the user's controller so the enclave can bind
+/// its signed handoff grant to this exact request; session keys and the
+/// prepared request capability never leave the SDK.
+pub struct PreparedManagedHostHandoff {
+    session: Arc<TransportV2Session>,
+    prepared_request: crate::transport_v2::client::PreparedRequestId,
+    session_id: String,
+    request_id: String,
+    credential_generation: u64,
+}
+
+impl PreparedManagedHostHandoff {
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn request_id(&self) -> &str {
+        &self.request_id
+    }
+}
+
+impl fmt::Debug for PreparedManagedHostHandoff {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PreparedManagedHostHandoff")
+            .field("session_id", &self.session_id)
+            .field("request_id", &self.request_id)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Caller-persistable provider-cache namespace root for Transport V2.
@@ -579,6 +623,9 @@ fn permits_session_recovery(target: &str) -> bool {
             | "/auth/google/callback"
             | "/auth/apple/callback"
             | "/auth/native-handoff/redeem"
+            | "/auth/managed-host/redeem"
+            | "/auth/managed-host/refresh"
+            | "/auth/managed-host/logout"
     )
 }
 
@@ -899,6 +946,34 @@ impl OpenSecretClient {
         self.client_app
     }
 
+    /// Register a persistence callback invoked whenever a new [`TokenPair`] is
+    /// committed to this client (including silent proactive refreshes).
+    ///
+    /// The callback is always invoked after internal session locks are released
+    /// so callers may safely inspect the client without deadlocking. Never log
+    /// raw token values from this callback.
+    #[must_use]
+    pub fn with_on_tokens_updated(self, callback: TokensUpdatedCallback) -> Self {
+        let _ = self.session_manager.set_on_tokens_updated(callback);
+        self
+    }
+
+    /// Register or replace the persistence callback invoked whenever a new
+    /// [`TokenPair`] is committed to this client (including silent proactive
+    /// refreshes).
+    ///
+    /// The callback is always invoked after internal session locks are released
+    /// so callers may safely inspect the client without deadlocking. Never log
+    /// raw token values from this callback.
+    pub fn set_on_tokens_updated(&self, callback: TokensUpdatedCallback) -> Result<()> {
+        self.session_manager.set_on_tokens_updated(callback)
+    }
+
+    /// Remove any previously registered token-update callback.
+    pub fn clear_on_tokens_updated(&self) -> Result<()> {
+        self.session_manager.clear_on_tokens_updated()
+    }
+
     /// Return the most recent completed release-verification observation.
     ///
     /// This audit report does not affect session acceptance or requests. It is
@@ -1073,28 +1148,222 @@ impl OpenSecretClient {
                 return Err(error.into());
             }
         };
-        let installed = {
+        let (installed, notification) = {
             // The response belongs to the retained session. Do not install it
             // into a client whose session was replaced while redemption was
             // in flight, even if its credential generation is still anonymous.
             let current = self.transport_session.read().map_err(|_| {
                 Error::Session("Transport V2 session state is unavailable".to_string())
             })?;
-            current
+            if current
                 .as_ref()
                 .is_some_and(|current| Arc::ptr_eq(current, &prepared.session))
-                && self.session_manager.set_tokens_if_anonymous_generation(
-                    prepared.credential_generation,
-                    response.access_token.clone(),
-                    response.refresh_token.clone(),
-                )?
+            {
+                self.session_manager
+                    .set_tokens_if_anonymous_generation_deferred(
+                        prepared.credential_generation,
+                        response.access_token.clone(),
+                        response.refresh_token.clone(),
+                    )?
+            } else {
+                (false, None)
+            }
         };
+        if let Some(notification) = notification {
+            notification.notify();
+        }
         if !installed {
             response.access_token.zeroize();
             response.refresh_token.zeroize();
             self.clear_transport_session_if(&prepared.session)?;
             return Err(Error::Authentication(
                 "Authentication changed during native OAuth handoff".to_string(),
+            ));
+        }
+        Ok(response)
+    }
+
+    /// Reserve one exact anonymous Transport V2 request for managed-host
+    /// handoff redemption.
+    ///
+    /// The returned `session_id` and `request_id` are sent to the user's
+    /// controller so OpenSecret can bind the 5-minute handoff grant to this
+    /// exact Transport V2 request. The handle itself is non-Clone and consumed
+    /// once by [`Self::redeem_managed_host_handoff`].
+    pub async fn prepare_managed_host_handoff(&self) -> Result<PreparedManagedHostHandoff> {
+        let credential_generation = self
+            .session_manager
+            .anonymous_generation_with_error("Managed-host handoff requires an anonymous client")?;
+        let session = self.ensure_transport_session().await?;
+        let prepared_request = {
+            let current = self.transport_session.read().map_err(|_| {
+                Error::Session("Transport V2 session state is unavailable".to_string())
+            })?;
+            if !current
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &session))
+            {
+                return Err(Error::Session(
+                    "Managed-host transport session is no longer current".to_string(),
+                ));
+            }
+            self.session_manager
+                .admit_if_anonymous_generation_is_current_with_error(
+                    credential_generation,
+                    "Authentication changed during managed-host handoff",
+                    || session.prepare_request_id().map_err(transport_error),
+                )?
+        };
+        let session_id = session.encoded_id();
+        let request_id = prepared_request.encoded();
+        Ok(PreparedManagedHostHandoff {
+            session,
+            prepared_request,
+            session_id,
+            request_id,
+            credential_generation,
+        })
+    }
+
+    /// Redeem a 5-minute managed-host handoff grant through the exact
+    /// Transport V2 request prepared by [`Self::prepare_managed_host_handoff`].
+    ///
+    /// Signs `maple.managed-host.redeem.v1` with `signer`, attaches no
+    /// Transport V2 credential or cache namespace root, sends at most once,
+    /// and atomically installs both the returned managed-host tokens and
+    /// `signer` into this client so future refreshes automatically perform
+    /// managed-host PoP refresh.
+    pub async fn redeem_managed_host_handoff(
+        &self,
+        prepared: PreparedManagedHostHandoff,
+        grant: ManagedHostHandoffGrant,
+        signer: Arc<dyn ManagedHostPoPSigner>,
+    ) -> Result<ManagedHostAuthResponse> {
+        validate_ed25519_point_strict(&signer.public_key_bytes(), "host_public_key")?;
+        let host_public_key = signer.host_public_key_hex();
+        let pop_message = build_managed_host_redeem_pop_message(
+            grant.as_str(),
+            prepared.session_id(),
+            prepared.request_id(),
+            &host_public_key,
+        )?;
+        let signature = signer.sign_pop_hex(&pop_message)?;
+        drop(pop_message);
+
+        let sealed = {
+            let current = self.transport_session.read().map_err(|_| {
+                Error::Session("Transport V2 session state is unavailable".to_string())
+            })?;
+            let current = current.as_ref().ok_or_else(|| {
+                Error::Session("Managed-host transport session is no longer current".to_string())
+            })?;
+            if current.is_expired() || !Arc::ptr_eq(current, &prepared.session) {
+                return Err(Error::Session(
+                    "Managed-host transport session is no longer current".to_string(),
+                ));
+            }
+            self.session_manager
+                .admit_if_anonymous_generation_is_current_with_error(
+                    prepared.credential_generation,
+                    "Authentication changed during managed-host handoff",
+                    || {
+                        let body = Bytes::from(serde_json::to_vec(&ManagedHostRedeemRequest {
+                            grant: grant.as_str().to_string(),
+                            signature,
+                        })?);
+                        let request = LogicalRequest::new(
+                            None,
+                            None,
+                            http::Method::POST,
+                            "/auth/managed-host/redeem".to_string(),
+                            vec![LogicalHeader::new(
+                                header::CONTENT_TYPE.as_str().to_string(),
+                                "application/json".to_string(),
+                            )
+                            .map_err(transport_error)?],
+                            Some(body),
+                        )
+                        .map_err(transport_error)?;
+                        self.transport_v2
+                            .seal_with_id(&prepared.session, prepared.prepared_request, request)
+                            .map_err(transport_error)
+                    },
+                )?
+        };
+        drop(grant);
+
+        let events = match self.transport_v2.send_sealed(sealed).await {
+            Ok(events) => events,
+            Err(error) => {
+                self.clear_transport_session_if(&prepared.session)?;
+                return Err(transport_error(error));
+            }
+        };
+        let response = match response_from_events(
+            events,
+            Some((
+                Arc::clone(&self.transport_session),
+                Arc::clone(&prepared.session),
+            )),
+        )
+        .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                self.clear_transport_session_if(&prepared.session)?;
+                return Err(error);
+            }
+        };
+        let status = response.status();
+        let body = match collect_response_body(response.into_body()).await {
+            Ok(body) => body,
+            Err(error) => {
+                self.clear_transport_session_if(&prepared.session)?;
+                return Err(error);
+            }
+        };
+        if !status.is_success() {
+            self.clear_transport_session_if(&prepared.session)?;
+            return Err(Error::Api {
+                status: status.as_u16(),
+                message: String::from_utf8_lossy(&body).into_owned(),
+            });
+        }
+        let mut response: ManagedHostAuthResponse = match serde_json::from_slice(&body) {
+            Ok(response) => response,
+            Err(error) => {
+                self.clear_transport_session_if(&prepared.session)?;
+                return Err(error.into());
+            }
+        };
+        let (installed, notification) = {
+            let current = self.transport_session.read().map_err(|_| {
+                Error::Session("Transport V2 session state is unavailable".to_string())
+            })?;
+            if current
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &prepared.session))
+            {
+                self.session_manager
+                    .set_managed_host_tokens_if_anonymous_generation_deferred(
+                        prepared.credential_generation,
+                        response.access_token.clone(),
+                        response.refresh_token.clone(),
+                        signer,
+                    )?
+            } else {
+                (false, None)
+            }
+        };
+        if let Some(notification) = notification {
+            notification.notify();
+        }
+        if !installed {
+            response.access_token.zeroize();
+            response.refresh_token.zeroize();
+            self.clear_transport_session_if(&prepared.session)?;
+            return Err(Error::Authentication(
+                "Authentication changed during managed-host handoff".to_string(),
             ));
         }
         Ok(response)
@@ -1872,6 +2141,10 @@ impl OpenSecretClient {
 
     async fn refresh_token_inner(&self) -> Result<()> {
         let credentials = self.session_manager.get_credential_snapshot()?;
+        if credentials.managed_host_signer.is_some() {
+            self.refresh_managed_host_token_inner().await?;
+            return Ok(());
+        }
         let refresh_token = credentials
             .tokens
             .as_ref()
@@ -1891,6 +2164,133 @@ impl OpenSecretClient {
         let status = response.status();
         let body = collect_response_body(response.into_body()).await?;
         self.apply_authenticated_refresh_response(token_generation, status, &body)
+    }
+
+    /// Refresh a managed-host token pair using a proof-of-possession signature
+    /// bound to a pre-allocated Transport V2 `(session_id, request_id)` and
+    /// `CredentialKind::Resumption` (`POST /auth/managed-host/refresh`).
+    pub async fn refresh_managed_host_token(&self) -> Result<ManagedHostRefreshResponse> {
+        let _refresh_guard = self.refresh_lock.lock().await;
+        self.refresh_managed_host_token_inner().await
+    }
+
+    async fn refresh_managed_host_token_inner(&self) -> Result<ManagedHostRefreshResponse> {
+        let credentials = self.session_manager.get_credential_snapshot()?;
+        let signer = credentials.managed_host_signer.ok_or_else(|| {
+            Error::Authentication("No managed-host signer configured".to_string())
+        })?;
+        let refresh_token = Zeroizing::new(
+            credentials
+                .tokens
+                .as_ref()
+                .and_then(|tokens| tokens.refresh_token.clone())
+                .ok_or_else(|| Error::Authentication("No refresh token available".to_string()))?,
+        );
+        let token_generation = credentials.token_generation;
+
+        validate_ed25519_point_strict(&signer.public_key_bytes(), "host_public_key")?;
+        let host_public_key = signer.host_public_key_hex();
+
+        let session = self.ensure_transport_session().await?;
+        let prepared_request = session.prepare_request_id().map_err(transport_error)?;
+        let session_id = session.encoded_id();
+        let request_id = prepared_request.encoded();
+        let pop_message = build_managed_host_refresh_pop_message(
+            refresh_token.as_str(),
+            &session_id,
+            &request_id,
+            &host_public_key,
+        )?;
+        let signature = signer.sign_pop_hex(&pop_message)?;
+        drop(pop_message);
+
+        let sealed = {
+            let current = self.transport_session.read().map_err(|_| {
+                Error::Session("Transport V2 session state is unavailable".to_string())
+            })?;
+            let current = current.as_ref().ok_or_else(|| {
+                Error::Session("Transport V2 session is no longer current".to_string())
+            })?;
+            if current.is_expired() || !Arc::ptr_eq(current, &session) {
+                return Err(Error::Session(
+                    "Transport V2 session is no longer current".to_string(),
+                ));
+            }
+            self.session_manager.admit_if_credential_is_current(
+                Some(CredentialFence::ManagedHostRefreshToken {
+                    generation: token_generation,
+                    value: refresh_token.as_str(),
+                    host_public_key: &host_public_key,
+                }),
+                || {
+                    let mut headers = vec![LogicalHeader::new(
+                        header::CONTENT_TYPE.as_str().to_string(),
+                        "application/json".to_string(),
+                    )
+                    .map_err(transport_error)?];
+                    if let Some(client_app) = self.client_app {
+                        headers.push(
+                            LogicalHeader::new(
+                                "x-maple-client-app".to_string(),
+                                client_app.as_str().to_string(),
+                            )
+                            .map_err(transport_error)?,
+                        );
+                    }
+                    let credential =
+                        Credential::new(CredentialKind::Resumption, refresh_token.to_string())
+                            .map_err(transport_error)?;
+                    let body = Bytes::from(serde_json::to_vec(&ManagedHostRefreshRequest {
+                        signature,
+                    })?);
+                    let request = LogicalRequest::new(
+                        Some(credential),
+                        None,
+                        http::Method::POST,
+                        "/auth/managed-host/refresh".to_string(),
+                        headers,
+                        Some(body),
+                    )
+                    .map_err(transport_error)?;
+                    self.transport_v2
+                        .seal_with_id(&session, prepared_request, request)
+                        .map_err(transport_error)
+                },
+            )?
+        };
+        drop(refresh_token);
+
+        let events = match self.transport_v2.send_sealed(sealed).await {
+            Ok(events) => events,
+            Err(error) => {
+                if should_retire_transport_session(&error) {
+                    self.clear_transport_session_if(&session)?;
+                }
+                return Err(transport_error(error));
+            }
+        };
+        let response =
+            response_from_events(events, Some((Arc::clone(&self.transport_session), session)))
+                .await?;
+        let status = response.status();
+        let body = collect_response_body(response.into_body()).await?;
+        if !status.is_success() {
+            if matches!(status.as_u16(), 401 | 403) {
+                self.session_manager
+                    .clear_tokens_if_generation(token_generation)?;
+            }
+            return Err(Error::Api {
+                status: status.as_u16(),
+                message: String::from_utf8_lossy(&body).into_owned(),
+            });
+        }
+        let response: ManagedHostRefreshResponse = serde_json::from_slice(&body)?;
+        self.session_manager.set_tokens_if_generation(
+            token_generation,
+            response.access_token.clone(),
+            Some(response.refresh_token.clone()),
+        )?;
+        Ok(response)
     }
 
     fn apply_authenticated_refresh_response(
@@ -1934,6 +2334,9 @@ impl OpenSecretClient {
         // and win through the generation check below.
         let _refresh_guard = self.refresh_lock.lock().await;
         let credentials = self.session_manager.get_credential_snapshot()?;
+        if credentials.managed_host_signer.is_some() {
+            return self.logout_managed_host_inner(credentials).await;
+        }
         let refresh_token = credentials
             .tokens
             .as_ref()
@@ -1971,12 +2374,145 @@ impl OpenSecretClient {
         Ok(())
     }
 
+    async fn logout_managed_host_inner(&self, credentials: CredentialSnapshot) -> Result<()> {
+        let generation = credentials.generation;
+        let outcome = self.send_managed_host_logout(credentials).await;
+        // Always clear local managed-host tokens and signer (unless superseded
+        // by a concurrent credential change) so a managed host is never stuck
+        // holding dead or revoked credentials.
+        self.session_manager.clear_all_if_generation(generation)?;
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(Error::Api { status: 401, .. }) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn send_managed_host_logout(&self, credentials: CredentialSnapshot) -> Result<()> {
+        let signer = credentials.managed_host_signer.ok_or_else(|| {
+            Error::Authentication("No managed-host signer configured".to_string())
+        })?;
+        let refresh_token = Zeroizing::new(
+            credentials
+                .tokens
+                .as_ref()
+                .and_then(|tokens| tokens.refresh_token.clone())
+                .ok_or_else(|| Error::Authentication("No refresh token available".to_string()))?,
+        );
+        let token_generation = credentials.token_generation;
+
+        validate_ed25519_point_strict(&signer.public_key_bytes(), "host_public_key")?;
+        let host_public_key = signer.host_public_key_hex();
+
+        let session = self.ensure_transport_session().await?;
+        let prepared_request = session.prepare_request_id().map_err(transport_error)?;
+        let session_id = session.encoded_id();
+        let request_id = prepared_request.encoded();
+        let pop_message = build_managed_host_logout_pop_message(
+            refresh_token.as_str(),
+            &session_id,
+            &request_id,
+            &host_public_key,
+        )?;
+        let signature = signer.sign_pop_hex(&pop_message)?;
+        drop(pop_message);
+
+        let sealed = {
+            let current = self.transport_session.read().map_err(|_| {
+                Error::Session("Transport V2 session state is unavailable".to_string())
+            })?;
+            let current = current.as_ref().ok_or_else(|| {
+                Error::Session("Transport V2 session is no longer current".to_string())
+            })?;
+            if current.is_expired() || !Arc::ptr_eq(current, &session) {
+                return Err(Error::Session(
+                    "Transport V2 session is no longer current".to_string(),
+                ));
+            }
+            self.session_manager.admit_if_credential_is_current(
+                Some(CredentialFence::ManagedHostRefreshToken {
+                    generation: token_generation,
+                    value: refresh_token.as_str(),
+                    host_public_key: &host_public_key,
+                }),
+                || {
+                    let mut headers = vec![LogicalHeader::new(
+                        header::CONTENT_TYPE.as_str().to_string(),
+                        "application/json".to_string(),
+                    )
+                    .map_err(transport_error)?];
+                    if let Some(client_app) = self.client_app {
+                        headers.push(
+                            LogicalHeader::new(
+                                "x-maple-client-app".to_string(),
+                                client_app.as_str().to_string(),
+                            )
+                            .map_err(transport_error)?,
+                        );
+                    }
+                    let credential =
+                        Credential::new(CredentialKind::Resumption, refresh_token.to_string())
+                            .map_err(transport_error)?;
+                    let body =
+                        Bytes::from(serde_json::to_vec(&ManagedHostLogoutRequest { signature })?);
+                    let request = LogicalRequest::new(
+                        Some(credential),
+                        None,
+                        http::Method::POST,
+                        "/auth/managed-host/logout".to_string(),
+                        headers,
+                        Some(body),
+                    )
+                    .map_err(transport_error)?;
+                    self.transport_v2
+                        .seal_with_id(&session, prepared_request, request)
+                        .map_err(transport_error)
+                },
+            )?
+        };
+        drop(refresh_token);
+
+        let events = match self.transport_v2.send_sealed(sealed).await {
+            Ok(events) => events,
+            Err(error) => {
+                if should_retire_transport_session(&error) {
+                    self.clear_transport_session_if(&session)?;
+                }
+                return Err(transport_error(error));
+            }
+        };
+        let response =
+            response_from_events(events, Some((Arc::clone(&self.transport_session), session)))
+                .await?;
+        let status = response.status();
+        let body = collect_response_body(response.into_body()).await?;
+        if !status.is_success() {
+            return Err(Error::Api {
+                status: status.as_u16(),
+                message: String::from_utf8_lossy(&body).into_owned(),
+            });
+        }
+        let _: ManagedHostLogoutResponse = serde_json::from_slice(&body)?;
+        Ok(())
+    }
+
     pub async fn logout(&self) -> Result<()> {
         self.logout_inner(None).await
     }
 
     pub async fn logout_with_push_device_id(&self, push_device_id: Uuid) -> Result<()> {
         self.logout_inner(Some(push_device_id)).await
+    }
+
+    /// Clear locally stored JWT tokens and any active managed-host PoP signer
+    /// without contacting the server.
+    ///
+    /// Serializes with in-flight token refreshes so a pending refresh cannot
+    /// race the clear. Preserves any configured API key and the
+    /// identity-neutral Transport V2 session.
+    pub async fn clear_tokens(&self) -> Result<()> {
+        let _refresh_guard = self.refresh_lock.lock().await;
+        self.session_manager.clear_tokens()
     }
 
     pub fn get_access_token(&self) -> Result<Option<String>> {
@@ -1998,6 +2534,95 @@ impl OpenSecretClient {
 
     pub fn set_tokens(&self, access_token: String, refresh_token: Option<String>) -> Result<()> {
         self.session_manager.set_tokens(access_token, refresh_token)
+    }
+
+    /// Install a persisted managed-host token pair together with its Ed25519
+    /// PoP signer so proactive and explicit token refreshes use
+    /// `POST /auth/managed-host/refresh`.
+    pub fn set_managed_host_tokens(
+        &self,
+        access_token: String,
+        refresh_token: Option<String>,
+        signer: Arc<dyn ManagedHostPoPSigner>,
+    ) -> Result<()> {
+        validate_ed25519_point_strict(&signer.public_key_bytes(), "host_public_key")?;
+        self.session_manager
+            .set_managed_host_tokens(access_token, refresh_token, signer)
+    }
+
+    /// Returns `true` when this client currently holds a managed-host session.
+    pub fn is_managed_host_session(&self) -> Result<bool> {
+        self.session_manager.is_managed_host_session()
+    }
+
+    /// Returns the active managed-host Ed25519 public key (64-char lowercase
+    /// hex), if this client is in managed-host mode.
+    pub fn managed_host_public_key(&self) -> Result<Option<String>> {
+        self.session_manager.managed_host_public_key()
+    }
+
+    /// Mint a 5-minute single-use managed-host handoff grant for a guest VM
+    /// (`POST /auth/managed-host/grant`, controller user session only).
+    pub async fn create_managed_host_grant(
+        &self,
+        request: ManagedHostGrantRequest,
+    ) -> Result<ManagedHostGrantResponse> {
+        request.validate()?;
+        self.authenticated_api_call("/auth/managed-host/grant", "POST", Some(request))
+            .await
+    }
+
+    /// List managed-host grants belonging to the authenticated user
+    /// (`GET /v1/managed-hosts`, controller user session only).
+    pub async fn list_managed_hosts(&self) -> Result<ManagedHostListResponse> {
+        self.authenticated_api_call("/v1/managed-hosts", "GET", None::<()>)
+            .await
+    }
+
+    /// Revoke a managed-host grant and its active relay lease
+    /// (`POST /v1/managed-hosts/:session_id/revoke`, controller user session only).
+    pub async fn revoke_managed_host(&self, session_id: Uuid) -> Result<RevokeManagedHostResponse> {
+        self.authenticated_api_call(
+            &format!("/v1/managed-hosts/{}/revoke", session_id),
+            "POST",
+            None::<()>,
+        )
+        .await
+    }
+
+    /// List all durable user and managed-host sessions for the authenticated user
+    /// (`GET /v1/sessions`, controller user session only).
+    pub async fn list_sessions(&self) -> Result<SessionListResponse> {
+        self.authenticated_api_call("/v1/sessions", "GET", None::<()>)
+            .await
+    }
+
+    /// Revoke a single user or managed-host session by ID
+    /// (`POST /v1/sessions/:session_id/revoke`, controller user session only).
+    pub async fn revoke_session(&self, session_id: Uuid) -> Result<RevokeSessionResponse> {
+        self.authenticated_api_call(
+            &format!("/v1/sessions/{}/revoke", session_id),
+            "POST",
+            None::<()>,
+        )
+        .await
+    }
+
+    /// Revoke all other active user sessions (preserving the caller's current
+    /// session), and optionally all active managed-host grants as well
+    /// (`POST /v1/sessions/revoke-others`, controller user session only).
+    pub async fn revoke_other_sessions(
+        &self,
+        include_managed_hosts: bool,
+    ) -> Result<RevokeOtherSessionsResponse> {
+        self.authenticated_api_call(
+            "/v1/sessions/revoke-others",
+            "POST",
+            Some(RevokeOtherSessionsRequest {
+                include_managed_hosts,
+            }),
+        )
+        .await
     }
 
     // User Profile API
@@ -4308,3 +4933,6 @@ mod recovery_tests;
 
 #[cfg(test)]
 mod client_app_tests;
+
+#[cfg(test)]
+mod managed_host_tests;

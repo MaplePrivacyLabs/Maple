@@ -341,6 +341,14 @@ trying to export transport keys.
 Tokens are automatically stored after login/registration. You can:
 
 ```rust
+use std::sync::Arc;
+
+// Persist rotated token pairs (including silent proactive refreshes) outside internal locks
+client.set_on_tokens_updated(Arc::new(|tokens| {
+    // Store `tokens` securely; never log raw token values.
+    let _ = tokens;
+}))?;
+
 // Get one coherent access/refresh pair snapshot
 let tokens = client.get_tokens()?;
 
@@ -351,9 +359,22 @@ let refresh_token = client.get_refresh_token()?;
 // Refresh tokens
 client.refresh_token().await?;
 
-// Logout (clears credentials; the identity-neutral crypto session is reusable)
+// Clear local tokens (and any managed-host signer) without calling the server
+client.clear_tokens().await?;
+
+// Logout (revokes server session and clears local credentials; the crypto session is reusable)
 client.logout().await?;
 ```
+
+`with_on_tokens_updated` and `clear_on_tokens_updated` are also available on `OpenSecretClient` (and `set_on_tokens_updated` / `clear_on_tokens_updated` on `SessionManager`).
+
+### Managed Hosts & Durable Sessions
+
+The [`managed_host`](src/managed_host.rs) module implements proof-of-possession (PoP) authentication for managed Maple Work hosts bound to an Ed25519 host identity key (`Ed25519ManagedHostKey` or custom `ManagedHostPoPSigner`):
+
+- **Controller flow (user session):** call `create_managed_host_grant` with the guest's prepared Transport V2 `(session_id, request_id)` and `host_public_key`, audit grants with `list_managed_hosts`, and revoke with `revoke_managed_host`.
+- **Guest flow (managed host):** call `prepare_managed_host_handoff`, redeem the single-use grant with `redeem_managed_host_handoff(prepared, grant, signer)`, or restore persisted credentials with `set_managed_host_tokens`. Register `set_on_tokens_updated` (or `with_on_tokens_updated`) so silent proactive refreshes (`POST /auth/managed-host/refresh`, also callable via `refresh_managed_host_token`) are persisted before restart. Calling `logout()` in managed-host mode sends a PoP-signed `POST /auth/managed-host/logout` request and always clears local tokens and signer (including on `401` when already revoked).
+- **Durable session management (user session):** audit active and recent user/managed-host sessions with `list_sessions` (`SessionSummary.is_active` reflects server-evaluated liveness), revoke an individual session with `revoke_session`, or revoke all other user sessions (and optionally managed hosts) with `revoke_other_sessions(include_managed_hosts)`.
 
 ## Session Management
 

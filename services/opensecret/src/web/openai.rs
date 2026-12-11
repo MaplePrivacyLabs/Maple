@@ -3863,7 +3863,7 @@ async fn transcription_access(
     paid_lookup: impl std::future::Future<Output = Result<bool, ()>>,
     deadline: Duration,
 ) -> Result<(), ApiError> {
-    if auth_method != AuthMethod::Jwt {
+    if !matches!(auth_method, AuthMethod::Jwt | AuthMethod::ManagedWorkHost) {
         return Err(ApiError::Transcription(TranscriptionError::AppOnly));
     }
     match timeout(deadline, paid_lookup).await {

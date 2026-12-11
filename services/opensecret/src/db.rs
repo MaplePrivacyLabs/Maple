@@ -1,8 +1,13 @@
+use crate::auth_sessions::{AuthSessionRecord, RevocationReason, SessionCategory};
 use crate::models::account_deletion::{
     AccountDeletionError, AccountDeletionRequest, NewAccountDeletionRequest,
 };
 use crate::models::app_data_migrations::{
     AppDataMigration, AppDataMigrationError, NewAppDataMigration,
+};
+use crate::models::auth_sessions::{
+    AuthSessionRow, ManagedHostRefreshOutcome, NewAuthSessionRow, PasswordResetRevocationMode,
+    RevokeAnySessionOutcome, RevokeOtherSessionsOutcome, RevokeSessionOutcome,
 };
 use crate::models::enclave_secrets::{EnclaveSecret, EnclaveSecretError, NewEnclaveSecret};
 use crate::models::invite_codes::{InviteCode, InviteCodeError, NewInviteCode};
@@ -151,10 +156,109 @@ pub enum DBError {
     StaleCredentialState,
     #[error("Remote enrollment capacity reached")]
     RemoteEnrollmentCapacity,
+    #[error("Remote enrollment forbidden for this host key")]
+    RemoteEnrollmentForbidden,
+    #[error("Auth session capacity reached")]
+    AuthSessionCapacity,
+    #[error("Auth session already exists")]
+    AuthSessionAlreadyExists,
+    #[error("Auth session state is invalid or revoked")]
+    InvalidSessionState,
 }
 
 #[allow(dead_code)]
 pub trait DBConnection {
+    fn get_auth_session(&self, session_id: Uuid) -> Result<Option<AuthSessionRow>, DBError>;
+    fn list_auth_sessions_by_host_public_key(
+        &self,
+        host_public_key: &str,
+    ) -> Result<Vec<AuthSessionRow>, DBError>;
+    fn bump_legacy_tokens_revoked_before(&self, user_id: Uuid, cutoff: i64) -> Result<(), DBError>;
+    fn list_auth_sessions_for_user(
+        &self,
+        user_id: Uuid,
+        category: SessionCategory,
+        now: i64,
+    ) -> Result<Vec<AuthSessionRow>, DBError>;
+    fn list_all_auth_sessions_for_user(
+        &self,
+        user_id: Uuid,
+        now: i64,
+    ) -> Result<Vec<AuthSessionRow>, DBError>;
+    fn insert_user_auth_session(
+        &self,
+        row: &NewAuthSessionRow,
+        now: i64,
+    ) -> Result<AuthSessionRow, DBError>;
+    #[allow(clippy::too_many_arguments)]
+    fn redeem_managed_host_auth_session(
+        &self,
+        issuing_user_sid: Uuid,
+        user_id: Uuid,
+        expected_project_id: i32,
+        deployment: &str,
+        enclave_key: &[u8],
+        new_row: &NewAuthSessionRow,
+        now: i64,
+    ) -> Result<AuthSessionRow, DBError>;
+    #[allow(clippy::too_many_arguments)]
+    fn refresh_user_auth_session(
+        &self,
+        session_id: Uuid,
+        user_id: Uuid,
+        project_id: i32,
+        deployment: &str,
+        enclave_key: &[u8],
+        new_refresh_jti: Uuid,
+        refresh_ttl_secs: i64,
+        now: i64,
+    ) -> Result<AuthSessionRecord, DBError>;
+    #[allow(clippy::too_many_arguments)]
+    fn refresh_managed_host_auth_session(
+        &self,
+        session_id: Uuid,
+        user_id: Uuid,
+        project_id: i32,
+        deployment: &str,
+        enclave_key: &[u8],
+        expected_host_public_key: &str,
+        presented_refresh_jti: Uuid,
+        new_refresh_jti: Uuid,
+        now: i64,
+    ) -> Result<ManagedHostRefreshOutcome, DBError>;
+    #[allow(clippy::too_many_arguments)]
+    fn revoke_auth_session(
+        &self,
+        session_id: Uuid,
+        user_id: Uuid,
+        project_id: i32,
+        deployment: &str,
+        enclave_key: &[u8],
+        expected_category: SessionCategory,
+        reason: RevocationReason,
+        now: i64,
+    ) -> Result<RevokeSessionOutcome, DBError>;
+    #[allow(clippy::too_many_arguments)]
+    fn revoke_any_auth_session(
+        &self,
+        session_id: Uuid,
+        user_id: Uuid,
+        project_id: i32,
+        deployment: &str,
+        enclave_key: &[u8],
+        now: i64,
+    ) -> Result<RevokeAnySessionOutcome, DBError>;
+    #[allow(clippy::too_many_arguments)]
+    fn revoke_other_auth_sessions(
+        &self,
+        user_id: Uuid,
+        project_id: i32,
+        deployment: &str,
+        enclave_key: &[u8],
+        preserve_session_id: Option<Uuid>,
+        include_managed_hosts: bool,
+        now: i64,
+    ) -> Result<RevokeOtherSessionsOutcome, DBError>;
     fn remote_relay_candidates(
         &self,
         endpoint: &str,
@@ -163,6 +267,14 @@ pub trait DBConnection {
         &self,
         record: crate::models::remote_enrollment::Record,
         now: i64,
+    ) -> Result<crate::models::remote_enrollment::Record, DBError>;
+    fn put_remote_enrollment_guarded(
+        &self,
+        record: crate::models::remote_enrollment::Record,
+        now: i64,
+        managed_host_session_id: Option<Uuid>,
+        deployment: &str,
+        enclave_key: &[u8],
     ) -> Result<crate::models::remote_enrollment::Record, DBError>;
     fn delete_remote_enrollment_unchanged(
         &self,
@@ -249,12 +361,15 @@ pub trait DBConnection {
         user_id: Uuid,
         hashed_secret: &str,
     ) -> Result<bool, DBError>;
+    #[allow(clippy::too_many_arguments)]
     fn update_user_password_and_seed_wrap(
         &self,
         user: &User,
         expected_password_enc: &[u8],
         new_password_enc: Vec<u8>,
         new_wrapping: NewUserSeedWrapping,
+        deployment: &str,
+        enclave_key: &[u8],
     ) -> Result<(), DBError>;
     fn mark_password_reset_as_complete(
         &self,
@@ -287,6 +402,7 @@ pub trait DBConnection {
     /// either wins the whole commit or the call fails with
     /// `StaleCredentialState` / `PasswordResetRequestNotFound` and nothing
     /// is written.
+    #[allow(clippy::too_many_arguments)]
     fn complete_preserving_password_reset(
         &self,
         user: &User,
@@ -294,6 +410,8 @@ pub trait DBConnection {
         recovery_wrap: &UserSeedWrapping,
         new_password_enc: Vec<u8>,
         new_wrapping: NewUserSeedWrapping,
+        deployment: &str,
+        enclave_key: &[u8],
     ) -> Result<(), DBError>;
 
     // Account Deletion methods
@@ -876,6 +994,196 @@ pub(crate) struct PostgresConnection {
 }
 
 impl DBConnection for PostgresConnection {
+    fn get_auth_session(&self, session_id: Uuid) -> Result<Option<AuthSessionRow>, DBError> {
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        AuthSessionRow::get(conn, session_id)
+    }
+
+    fn list_auth_sessions_by_host_public_key(
+        &self,
+        host_public_key: &str,
+    ) -> Result<Vec<AuthSessionRow>, DBError> {
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        AuthSessionRow::list_by_host_public_key_global(conn, host_public_key)
+    }
+
+    fn bump_legacy_tokens_revoked_before(&self, user_id: Uuid, cutoff: i64) -> Result<(), DBError> {
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        User::bump_legacy_tokens_revoked_before(conn, user_id, cutoff).map_err(DBError::from)
+    }
+
+    fn list_auth_sessions_for_user(
+        &self,
+        user_id: Uuid,
+        category: SessionCategory,
+        now: i64,
+    ) -> Result<Vec<AuthSessionRow>, DBError> {
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        AuthSessionRow::list_for_user_and_category(conn, user_id, category, now)
+    }
+
+    fn list_all_auth_sessions_for_user(
+        &self,
+        user_id: Uuid,
+        now: i64,
+    ) -> Result<Vec<AuthSessionRow>, DBError> {
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        AuthSessionRow::list_all_for_user(conn, user_id, now)
+    }
+
+    fn insert_user_auth_session(
+        &self,
+        row: &NewAuthSessionRow,
+        now: i64,
+    ) -> Result<AuthSessionRow, DBError> {
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        AuthSessionRow::insert_user_session(conn, row, now)
+    }
+
+    fn redeem_managed_host_auth_session(
+        &self,
+        issuing_user_sid: Uuid,
+        user_id: Uuid,
+        expected_project_id: i32,
+        deployment: &str,
+        enclave_key: &[u8],
+        new_row: &NewAuthSessionRow,
+        now: i64,
+    ) -> Result<AuthSessionRow, DBError> {
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        AuthSessionRow::redeem_managed_host_atomic(
+            conn,
+            issuing_user_sid,
+            user_id,
+            expected_project_id,
+            deployment,
+            enclave_key,
+            new_row,
+            now,
+        )
+    }
+
+    fn refresh_user_auth_session(
+        &self,
+        session_id: Uuid,
+        user_id: Uuid,
+        project_id: i32,
+        deployment: &str,
+        enclave_key: &[u8],
+        new_refresh_jti: Uuid,
+        refresh_ttl_secs: i64,
+        now: i64,
+    ) -> Result<AuthSessionRecord, DBError> {
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        AuthSessionRow::refresh_user_session_atomic(
+            conn,
+            session_id,
+            user_id,
+            project_id,
+            deployment,
+            enclave_key,
+            new_refresh_jti,
+            refresh_ttl_secs,
+            now,
+        )
+    }
+
+    fn refresh_managed_host_auth_session(
+        &self,
+        session_id: Uuid,
+        user_id: Uuid,
+        project_id: i32,
+        deployment: &str,
+        enclave_key: &[u8],
+        expected_host_public_key: &str,
+        presented_refresh_jti: Uuid,
+        new_refresh_jti: Uuid,
+        now: i64,
+    ) -> Result<ManagedHostRefreshOutcome, DBError> {
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        AuthSessionRow::refresh_managed_host_atomic(
+            conn,
+            session_id,
+            user_id,
+            project_id,
+            deployment,
+            enclave_key,
+            expected_host_public_key,
+            presented_refresh_jti,
+            new_refresh_jti,
+            now,
+        )
+    }
+
+    fn revoke_auth_session(
+        &self,
+        session_id: Uuid,
+        user_id: Uuid,
+        project_id: i32,
+        deployment: &str,
+        enclave_key: &[u8],
+        expected_category: SessionCategory,
+        reason: RevocationReason,
+        now: i64,
+    ) -> Result<RevokeSessionOutcome, DBError> {
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        AuthSessionRow::revoke_atomic(
+            conn,
+            session_id,
+            user_id,
+            project_id,
+            deployment,
+            enclave_key,
+            expected_category,
+            reason,
+            now,
+        )
+    }
+
+    fn revoke_any_auth_session(
+        &self,
+        session_id: Uuid,
+        user_id: Uuid,
+        project_id: i32,
+        deployment: &str,
+        enclave_key: &[u8],
+        now: i64,
+    ) -> Result<RevokeAnySessionOutcome, DBError> {
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        AuthSessionRow::revoke_any_category_atomic(
+            conn,
+            session_id,
+            user_id,
+            project_id,
+            deployment,
+            enclave_key,
+            now,
+        )
+    }
+
+    fn revoke_other_auth_sessions(
+        &self,
+        user_id: Uuid,
+        project_id: i32,
+        deployment: &str,
+        enclave_key: &[u8],
+        preserve_session_id: Option<Uuid>,
+        include_managed_hosts: bool,
+        now: i64,
+    ) -> Result<RevokeOtherSessionsOutcome, DBError> {
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        AuthSessionRow::revoke_other_sessions_atomic(
+            conn,
+            user_id,
+            project_id,
+            deployment,
+            enclave_key,
+            preserve_session_id,
+            include_managed_hosts,
+            now,
+        )
+    }
+
     fn remote_relay_candidates(
         &self,
         endpoint: &str,
@@ -890,6 +1198,17 @@ impl DBConnection for PostgresConnection {
     ) -> Result<crate::models::remote_enrollment::Record, DBError> {
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
         record.put(conn, now)
+    }
+    fn put_remote_enrollment_guarded(
+        &self,
+        record: crate::models::remote_enrollment::Record,
+        now: i64,
+        managed_host_session_id: Option<Uuid>,
+        deployment: &str,
+        enclave_key: &[u8],
+    ) -> Result<crate::models::remote_enrollment::Record, DBError> {
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        record.put_guarded(conn, now, managed_host_session_id, deployment, enclave_key)
     }
     fn delete_remote_enrollment_unchanged(
         &self,
@@ -1154,8 +1473,11 @@ impl DBConnection for PostgresConnection {
         expected_password_enc: &[u8],
         new_password_enc: Vec<u8>,
         new_wrapping: NewUserSeedWrapping,
+        deployment: &str,
+        enclave_key: &[u8],
     ) -> Result<(), DBError> {
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        let now = Utc::now().timestamp();
         conn.transaction::<_, DBError, _>(|conn| {
             let updated_user_count = diesel::update(
                 users::table
@@ -1177,6 +1499,16 @@ impl DBConnection for PostgresConnection {
                 CredentialKind::Password.as_str(),
             )?;
             new_wrapping.insert(conn)?;
+            AuthSessionRow::revoke_all_for_user_in_tx(
+                conn,
+                user.uuid,
+                PasswordResetRevocationMode::PreserveAudit {
+                    project_id: user.project_id,
+                    deployment,
+                    enclave_key,
+                },
+                now,
+            )?;
             Ok(())
         })
     }
@@ -1299,6 +1631,12 @@ impl DBConnection for PostgresConnection {
                 .execute(conn)?;
 
             new_wrapping.upsert_by_credential(conn)?;
+            AuthSessionRow::revoke_all_for_user_in_tx(
+                conn,
+                user_id,
+                PasswordResetRevocationMode::Destructive,
+                Utc::now().timestamp(),
+            )?;
 
             Ok(())
         })
@@ -1342,10 +1680,13 @@ impl DBConnection for PostgresConnection {
         recovery_wrap: &UserSeedWrapping,
         new_password_enc: Vec<u8>,
         new_wrapping: NewUserSeedWrapping,
+        deployment: &str,
+        enclave_key: &[u8],
     ) -> Result<(), DBError> {
         use crate::models::schema::{password_reset_requests, user_seed_wrappings, users};
 
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        let now = Utc::now().timestamp();
 
         conn.transaction::<_, DBError, _>(|conn| {
             // Same user-row lock order as the destructive reset and password
@@ -1444,6 +1785,16 @@ impl DBConnection for PostgresConnection {
                     .eq(user_seed_wrappings::recovery_use_count + 1),
             ))
             .execute(conn)?;
+            AuthSessionRow::revoke_all_for_user_in_tx(
+                conn,
+                user.uuid,
+                PasswordResetRevocationMode::PreserveAudit {
+                    project_id: user.project_id,
+                    deployment,
+                    enclave_key,
+                },
+                now,
+            )?;
             Ok(())
         })
     }

@@ -114,6 +114,23 @@ diesel::table! {
 }
 
 diesel::table! {
+    auth_sessions (session_id) {
+        session_id -> Uuid,
+        user_id -> Uuid,
+        project_id -> Int4,
+        category -> Text,
+        host_public_key -> Nullable<Text>,
+        revision -> Int8,
+        active_refresh_jti -> Uuid,
+        expires_at -> Int8,
+        revoked_at -> Nullable<Int8>,
+        ciphertext -> Bytea,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
     conversation_projects (id) {
         id -> Int8,
         uuid -> Uuid,
@@ -620,6 +637,7 @@ diesel::table! {
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
         project_id -> Int4,
+        legacy_tokens_revoked_before -> Nullable<Int8>,
     }
 }
 
@@ -629,6 +647,7 @@ diesel::joinable!(agent_schedules -> agents (agent_id));
 diesel::joinable!(agents -> conversations (conversation_id));
 diesel::joinable!(assistant_messages -> conversations (conversation_id));
 diesel::joinable!(assistant_messages -> responses (response_id));
+diesel::joinable!(auth_sessions -> org_projects (project_id));
 diesel::joinable!(conversation_summaries -> conversations (conversation_id));
 diesel::joinable!(conversations -> conversation_projects (project_id));
 diesel::joinable!(invite_codes -> orgs (org_id));
@@ -665,6 +684,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     agents,
     app_data_migrations,
     assistant_messages,
+    auth_sessions,
     conversation_projects,
     conversation_summaries,
     conversations,

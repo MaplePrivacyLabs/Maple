@@ -1,12 +1,15 @@
 # Maple remote enrollment and relay admission
 
 The service supplies account-private discovery and admission, not device grants.
-`GET/POST /v1/remote/devices`, `POST /v1/remote/admissions`, and
-`POST /v1/remote/admissions/check` require JWT authorization and Transport V2.
-The Rust SDK provides the corresponding typed methods. Registration additionally
-proves possession of the endpoint Ed25519 key over a versioned fixed-schema
-message. Client and service have matching copies of `remote_registration_v1.json`
-with independent fixture tests; they are not a single shared source file.
+`GET /v1/remote/devices` and `POST /v1/remote/admissions` require user JWT
+authorization and Transport V2. `POST /v1/remote/devices` and
+`POST /v1/remote/admissions/check` accept either a user JWT or a
+`managed_work_host` access JWT scoped strictly to that host's own
+`host_public_key`. The Rust SDK provides the corresponding typed methods.
+Registration additionally proves possession of the endpoint Ed25519 key over a
+versioned fixed-schema message. Client and service have matching copies of
+`remote_registration_v1.json` with independent fixture tests; they are not a
+single shared source file.
 
 Device leases expire after 15 minutes; active daemons refresh every minute. A
 pairing window lasts at most five minutes and repeated registration of the same
@@ -39,9 +42,19 @@ cloud state from silently enrolling a controller.
 It accepts only a dedicated relay-to-service bearer credential and the
 relay-authenticated endpoint in **`X-Iroh-NodeId`**, the actual header emitted by
 `iroh-relay 1.3.0` (that version's nearby documentation names a different header).
-A current encrypted device lease for that exact key allows admission. Success is
-HTTP 200 with the literal body `true`; all denial paths fail closed. No credential
-means all relay admission is denied. Clients never receive the relay credential.
+A current encrypted device lease for that exact key allows admission. When the
+endpoint key appears in any AEAD-authenticated `managed_work_host` session row
+in `auth_sessions`, both `POST /v1/remote/devices` (inside the `users FOR UPDATE`
+transaction, alongside an active-session TOCTOU recheck for managed-host
+callers) and `POST /v1/remote/relay-access` require the lease owner to hold an
+active unrevoked `managed_work_host` grant for that key with no conflicting
+foreign account ownership. Revoking a managed host atomically removes its
+`device`, `window`, and host-targeted `admission` rows unless another active
+grant exists for `(user_id, host_public_key)`, and prevents a stolen host key
+from re-registering or passing relay admission under another account. Success is
+HTTP 200 with the literal body `true`; all denial paths fail closed. No
+credential means all relay admission is denied. Clients never receive the relay
+credential.
 
 For a future deployment, provision `maple_remote_relay_auth_v1` through the
 existing KMS-encrypted enclave-secret mechanism. Its authenticated plaintext is:

@@ -1,3 +1,6 @@
+use crate::auth_sessions::{RevocationReason, SessionCategory};
+use crate::client_app::ClientApp;
+use crate::models::auth_sessions::RevokeSessionOutcome;
 use crate::transport_v2::envelope::{Credential, CredentialKind};
 use crate::web::encryption_middleware::TransportSession;
 use crate::web::password_policy::validate_password;
@@ -5,7 +8,7 @@ use crate::User;
 use crate::{
     db::DBError,
     email::{send_hello_email, send_verification_email},
-    jwt::{validate_token, AuthContext, NewToken, TokenType},
+    jwt::{issue_durable_user_tokens, AuthContext, NewToken, TokenType, TRANSPORT_V2_USER_REFRESH},
     models::email_verification::NewEmailVerification,
 };
 use crate::{
@@ -16,15 +19,17 @@ use crate::{ApiError, AppState};
 use axum::{
     body::{Body, HttpBody},
     extract::{Path, State},
-    http::Request,
+    http::{HeaderMap, Request},
     middleware::{from_fn, from_fn_with_state, Next},
     response::Response,
     routing::{get, post},
     Extension, Router,
 };
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
+use subtle::ConstantTimeEq;
 use tokio::spawn;
 use tracing::{error, info};
 use uuid::Uuid;
@@ -252,20 +257,38 @@ async fn prepare_refresh_request(
 
 #[derive(Deserialize, Clone)]
 pub struct LogoutRequest {
-    refresh_token: String,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub push_device_id: Option<Uuid>,
+}
+
+impl std::fmt::Debug for LogoutRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LogoutRequest")
+            .field("refresh_token", &"[redacted]")
+            .field("push_device_id", &self.push_device_id)
+            .finish()
+    }
 }
 
 pub async fn login(
     State(data): State<Arc<AppState>>,
+    headers: HeaderMap,
     Decrypted(creds): Decrypted<Credentials>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
-    let auth_response = login_internal(data.clone(), creds).await?;
+    let client_app = ClientApp::from_headers(&headers).map(|app| app.as_str().to_owned());
+    let auth_response = login_internal(data.clone(), creds, client_app).await?;
     let result = encrypt_response(&data, &session_id, &auth_response).await;
     result
 }
 
-async fn login_internal(data: Arc<AppState>, creds: Credentials) -> Result<AuthResponse, ApiError> {
+async fn login_internal(
+    data: Arc<AppState>,
+    creds: Credentials,
+    client_app: Option<String>,
+) -> Result<AuthResponse, ApiError> {
     // First get the project by client_id and verify it's active
     let project = data
         .db
@@ -331,17 +354,11 @@ async fn login_internal(data: Arc<AppState>, creds: Credentials) -> Result<AuthR
         .await
     {
         Ok(Some(authenticated_user)) => {
-            let access_token = NewToken::new_with_auth_context(
+            let (_session_id, access_token, refresh_token) = issue_durable_user_tokens(
                 &authenticated_user.user,
-                TokenType::TransportV2Access,
-                &data,
                 &authenticated_user.auth_context,
-            )?;
-            let refresh_token = NewToken::new_with_auth_context(
-                &authenticated_user.user,
-                TokenType::TransportV2Refresh,
                 &data,
-                &authenticated_user.auth_context,
+                client_app,
             )?;
             let auth_response = AuthResponse {
                 id: authenticated_user.user.get_id(),
@@ -364,19 +381,95 @@ async fn login_internal(data: Arc<AppState>, creds: Credentials) -> Result<AuthR
 
 pub async fn logout(
     State(data): State<Arc<AppState>>,
+    credential: Option<Extension<Credential>>,
     Decrypted(logout_request): Decrypted<LogoutRequest>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
     info!("Logout request received");
-    // TODO actually delete the refresh token
-    drop(logout_request.refresh_token);
+
+    let envelope_token = match credential {
+        Some(Extension(cred)) if cred.kind() == CredentialKind::Resumption => {
+            Some(cred.value().to_owned())
+        }
+        Some(_) => return Err(ApiError::InvalidJwt),
+        None => None,
+    };
+    let token = match (envelope_token, logout_request.refresh_token) {
+        (Some(env_tok), Some(body_tok)) => {
+            if env_tok.len() != body_tok.len()
+                || !bool::from(env_tok.as_bytes().ct_eq(body_tok.as_bytes()))
+            {
+                return Err(ApiError::BadRequest);
+            }
+            env_tok
+        }
+        (Some(env_tok), None) => env_tok,
+        (None, Some(body_tok)) => body_tok,
+        (None, None) => return Err(ApiError::InvalidJwt),
+    };
+
+    let (claims, _issued_at) =
+        crate::jwt::validate_token_with_iat(&token, &data, TRANSPORT_V2_USER_REFRESH)?;
+    let user_id = Uuid::parse_str(&claims.sub).map_err(|_| ApiError::InvalidJwt)?;
+    let user = data.db.get_user_by_uuid(user_id).map_err(|err| match err {
+        DBError::UserNotFound => ApiError::InvalidJwt,
+        _ => ApiError::InternalServerError,
+    })?;
+    let auth_context = AuthContext::from_claims(&claims)?;
+    if user.project_id != auth_context.project_id {
+        return Err(ApiError::InvalidJwt);
+    }
+    data.verify_seed_wrap_for_auth_context(&user, &auth_context)
+        .map_err(|_| ApiError::InvalidJwt)?;
+
+    if let Some(ref sid_str) = claims.session_id {
+        let sid = Uuid::parse_str(sid_str).map_err(|_| ApiError::InvalidJwt)?;
+        if sid.is_nil() || sid.to_string() != *sid_str {
+            return Err(ApiError::InvalidJwt);
+        }
+        let now = Utc::now().timestamp();
+        let deployment = data.app_mode.to_string();
+        let worker = data.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            worker.db.revoke_auth_session(
+                sid,
+                user.uuid,
+                user.project_id,
+                &deployment,
+                &worker.enclave_key,
+                SessionCategory::User,
+                RevocationReason::Logout,
+                now,
+            )
+        })
+        .await
+        .map_err(|_| ApiError::InternalServerError)?
+        .map_err(|err| match err {
+            DBError::InvalidSessionState => ApiError::InvalidJwt,
+            _ => ApiError::InternalServerError,
+        })?;
+        if matches!(outcome, RevokeSessionOutcome::NotFound) {
+            return Err(ApiError::InvalidJwt);
+        }
+    } else if data.config.allow_legacy_stateless_user_tokens {
+        let now = Utc::now().timestamp();
+        let worker = data.clone();
+        let uid = user.uuid;
+        tokio::task::spawn_blocking(move || worker.db.bump_legacy_tokens_revoked_before(uid, now))
+            .await
+            .map_err(|_| ApiError::InternalServerError)?
+            .map_err(|_| ApiError::InternalServerError)?;
+    } else {
+        return Err(ApiError::InvalidJwt);
+    }
+
     let response = json!({ "message": "Logged out successfully" });
-    let result = encrypt_response(&data, &session_id, &response).await;
-    result
+    encrypt_response(&data, &session_id, &response).await
 }
 
 pub async fn register(
     State(data): State<Arc<AppState>>,
+    headers: HeaderMap,
     Decrypted(creds): Decrypted<RegisterCredentials>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
@@ -400,6 +493,7 @@ pub async fn register(
     handle_new_user_registration(&data, &user, true).await?;
 
     // After registration, proceed with login
+    let client_app = ClientApp::from_headers(&headers).map(|app| app.as_str().to_owned());
     let login_result = login_internal(
         data.clone(),
         Credentials {
@@ -408,6 +502,7 @@ pub async fn register(
             password: creds.password,
             client_id: creds.client_id,
         },
+        client_app,
     )
     .await?;
 
@@ -465,37 +560,100 @@ pub async fn handle_new_user_registration(
 
 pub async fn refresh_token(
     State(data): State<Arc<AppState>>,
+    headers: HeaderMap,
     Decrypted(refresh_request): Decrypted<RefreshRequest>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
     info!("Refresh token request received");
 
-    let claims = validate_token(
+    let (claims, issued_at) = crate::jwt::validate_token_with_iat(
         &refresh_request.refresh_token,
         &data,
         crate::jwt::TRANSPORT_V2_USER_REFRESH,
     )?;
 
-    // Audience check is now handled by validate_token
+    // Audience check is now handled by validate_token_with_iat
     let user_id = Uuid::parse_str(&claims.sub).map_err(|_| ApiError::InvalidJwt)?;
 
-    let user = data
-        .get_user(user_id)
-        .await
-        .map_err(|_| ApiError::Unauthorized)?;
+    let user = data.db.get_user_by_uuid(user_id).map_err(|err| match err {
+        DBError::UserNotFound => ApiError::InvalidJwt,
+        _ => ApiError::InternalServerError,
+    })?;
 
     let auth_context = AuthContext::from_claims(&claims)?;
+    if user.project_id != auth_context.project_id {
+        return Err(ApiError::InvalidJwt);
+    }
     data.verify_seed_wrap_for_auth_context(&user, &auth_context)
         .map_err(|_| ApiError::InvalidJwt)?;
 
-    let new_access_token =
-        NewToken::new_with_auth_context(&user, TokenType::TransportV2Access, &data, &auth_context)?;
-    let new_refresh_token = NewToken::new_with_auth_context(
-        &user,
-        TokenType::TransportV2Refresh,
-        &data,
-        &auth_context,
-    )?;
+    let (new_access_token, new_refresh_token) = if let Some(ref sid_str) = claims.session_id {
+        let sid = Uuid::parse_str(sid_str).map_err(|_| ApiError::InvalidJwt)?;
+        if sid.is_nil() || sid.to_string() != *sid_str {
+            return Err(ApiError::InvalidJwt);
+        }
+        let new_access_jti = Uuid::new_v4();
+        let new_refresh_jti = Uuid::new_v4();
+        let refresh_ttl_secs = data
+            .config
+            .refresh_token_maxage
+            .saturating_mul(24 * 60 * 60);
+        let now = Utc::now().timestamp();
+        let deployment = data.app_mode.to_string();
+        let worker = data.clone();
+        let uid = user.uuid;
+        let pid = user.project_id;
+        tokio::task::spawn_blocking(move || {
+            worker.db.refresh_user_auth_session(
+                sid,
+                uid,
+                pid,
+                &deployment,
+                &worker.enclave_key,
+                new_refresh_jti,
+                refresh_ttl_secs,
+                now,
+            )
+        })
+        .await
+        .map_err(|_| ApiError::InternalServerError)?
+        .map_err(|err| match err {
+            DBError::InvalidSessionState => ApiError::InvalidJwt,
+            _ => ApiError::InternalServerError,
+        })?;
+
+        let access = NewToken::new_with_auth_context_and_session(
+            &user,
+            TokenType::TransportV2Access,
+            &data,
+            &auth_context,
+            Some(sid),
+            Some(new_access_jti),
+        )?;
+        let refresh = NewToken::new_with_auth_context_and_session(
+            &user,
+            TokenType::TransportV2Refresh,
+            &data,
+            &auth_context,
+            Some(sid),
+            Some(new_refresh_jti),
+        )?;
+        (access, refresh)
+    } else if data.config.allow_legacy_stateless_user_tokens {
+        if let Some(cutoff) = user.legacy_tokens_revoked_before {
+            if issued_at.is_none_or(|iat| iat < cutoff) {
+                return Err(ApiError::InvalidJwt);
+            }
+        }
+        // Transparently upgrade a legacy stateless user refresh token into a
+        // durable auth_sessions row.
+        let client_app = ClientApp::from_headers(&headers).map(|app| app.as_str().to_owned());
+        let (_sid, access, refresh) =
+            issue_durable_user_tokens(&user, &auth_context, &data, client_app)?;
+        (access, refresh)
+    } else {
+        return Err(ApiError::InvalidJwt);
+    };
 
     let response = RefreshResponse {
         access_token: new_access_token.token,
@@ -772,6 +930,7 @@ fn map_preserving_completion_error(e: Error) -> ApiError {
 /// access and refresh tokens bound to the new password credential.
 pub async fn password_reset_v2_complete(
     State(data): State<Arc<AppState>>,
+    headers: HeaderMap,
     Extension(transport_session): Extension<TransportSession>,
     Decrypted(request): Decrypted<CompletePasswordResetV2Request>,
 ) -> Result<Response, ApiError> {
@@ -838,19 +997,10 @@ pub async fn password_reset_v2_complete(
         }
     };
 
-    // Tokens are bound to the new password credential.
-    let access_token = NewToken::new_with_auth_context(
-        &user,
-        TokenType::TransportV2Access,
-        &data,
-        &new_auth_context,
-    )?;
-    let refresh_token = NewToken::new_with_auth_context(
-        &user,
-        TokenType::TransportV2Refresh,
-        &data,
-        &new_auth_context,
-    )?;
+    // Tokens are bound to the new password credential and a fresh durable session.
+    let client_app = ClientApp::from_headers(&headers).map(|app| app.as_str().to_owned());
+    let (_sid, access_token, refresh_token) =
+        issue_durable_user_tokens(&user, &new_auth_context, &data, client_app)?;
 
     let response = CompletePasswordResetV2Response {
         message: "Password reset successful.".to_string(),

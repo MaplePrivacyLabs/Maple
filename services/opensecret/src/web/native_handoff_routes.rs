@@ -1,17 +1,20 @@
 use std::{str::FromStr, sync::Arc};
 
 use axum::{
-    extract::State, middleware::from_fn_with_state, response::Response, routing::post, Extension,
-    Router,
+    extract::State, http::HeaderMap, middleware::from_fn_with_state, response::Response,
+    routing::post, Extension, Router,
 };
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::{
+    auth_sessions::{DurableUserSession, SessionBinding, SessionCategory},
+    client_app::ClientApp,
     db::DBError,
     jwt::{
-        issue_native_handoff_grant, validate_jwt, validate_native_handoff_grant, AuthContext,
-        NewToken, TokenType,
+        issue_durable_user_tokens, issue_native_handoff_grant, validate_jwt,
+        validate_native_handoff_grant, AuthContext,
     },
     models::users::User,
     provider_cache::CacheNamespaceRoot,
@@ -70,6 +73,7 @@ async fn create_native_handoff_grant(
     Extension(session): Extension<TransportSession>,
     Extension(user): Extension<User>,
     Extension(auth_context): Extension<AuthContext>,
+    durable_session: Option<Extension<DurableUserSession>>,
     Decrypted(request): Decrypted<NativeHandoffGrantRequest>,
 ) -> Result<Response, ApiError> {
     let target_session_id =
@@ -77,6 +81,7 @@ async fn create_native_handoff_grant(
     let mut issued = issue_native_handoff_grant(
         &user,
         &auth_context,
+        durable_session.map(|Extension(s)| s.session_id),
         target_session_id,
         request.native_request_id,
         &app_state,
@@ -98,6 +103,7 @@ async fn create_native_handoff_grant(
 
 async fn redeem_native_handoff(
     State(app_state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Extension(session): Extension<TransportSession>,
     Extension(request_id): Extension<RequestId>,
     credential: Option<Extension<Credential>>,
@@ -109,7 +115,7 @@ async fn redeem_native_handoff(
         return Err(ApiError::BadRequest);
     }
 
-    let (user_id, auth_context) =
+    let (user_id, auth_context, issuing_user_sid) =
         validate_native_handoff_grant(&request.grant, session_id, request_id, &app_state)?;
     let user = app_state
         .db
@@ -126,18 +132,41 @@ async fn redeem_native_handoff(
         return Err(ApiError::InvalidJwt);
     }
 
-    let access_token = NewToken::new_with_auth_context(
-        &user,
-        TokenType::TransportV2Access,
-        &app_state,
-        &auth_context,
-    )?;
-    let refresh_token = NewToken::new_with_auth_context(
-        &user,
-        TokenType::TransportV2Refresh,
-        &app_state,
-        &auth_context,
-    )?;
+    if let Some(usid) = issuing_user_sid {
+        let Some(row) = app_state
+            .db
+            .get_auth_session(usid)
+            .map_err(|_| ApiError::InternalServerError)?
+        else {
+            return Err(ApiError::InvalidJwt);
+        };
+        if row.user_id != user.uuid
+            || row.project_id != user.project_id
+            || row.category != SessionCategory::User.as_str()
+        {
+            return Err(ApiError::InvalidJwt);
+        }
+        let deployment = app_state.app_mode.to_string();
+        let binding = SessionBinding {
+            session_id: usid,
+            user_id: user.uuid,
+            project_id: user.project_id,
+            deployment: &deployment,
+            category: SessionCategory::User,
+        };
+        let record = binding
+            .open(&app_state.enclave_key, &row.ciphertext)
+            .map_err(|_| ApiError::InvalidJwt)?;
+        if !record.is_active(Utc::now().timestamp()) {
+            return Err(ApiError::InvalidJwt);
+        }
+    } else if !app_state.config.allow_legacy_stateless_user_tokens {
+        return Err(ApiError::InvalidJwt);
+    }
+
+    let client_app = ClientApp::from_headers(&headers).map(|app| app.as_str().to_owned());
+    let (_sid, access_token, refresh_token) =
+        issue_durable_user_tokens(&user, &auth_context, &app_state, client_app)?;
     encrypt_response(
         &app_state,
         &session,

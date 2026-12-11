@@ -620,11 +620,14 @@ async fn db_password_change_cannot_commit_after_destructive_reset_rotates_seed()
         .await
         .expect("destructive reset should win the race and commit first");
 
+    let deployment = app_state.app_mode.to_string();
     let stale_password_change_result = app_state.db.update_user_password_and_seed_wrap(
         &old_login.user,
         &expected_old_password_enc,
         racing_password_enc,
         stale_racing_wrapping,
+        &deployment,
+        &app_state.enclave_key,
     );
     assert!(
         matches!(
