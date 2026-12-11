@@ -458,6 +458,7 @@ fn converted_modules_do_not_reintroduce_inline_labels() {
     visitor.visit_file(&syn::parse_file(include_str!("../settings/general.rs")).unwrap());
     visitor.visit_file(&syn::parse_file(include_str!("../settings.rs")).unwrap());
     visitor.visit_file(&syn::parse_file(include_str!("../settings/account.rs")).unwrap());
+    visitor.visit_file(&syn::parse_file(include_str!("../settings/sessions.rs")).unwrap());
     visitor.visit_file(&syn::parse_file(include_str!("../settings/advanced.rs")).unwrap());
     visitor.visit_file(&syn::parse_file(include_str!("../settings/api_credits.rs")).unwrap());
     visitor.visit_file(&syn::parse_file(include_str!("../settings/api_keys.rs")).unwrap());

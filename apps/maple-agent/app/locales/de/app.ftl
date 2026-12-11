@@ -2555,3 +2555,57 @@ settings-tools-web = Web
 settings-tools-web-description = Das Web durchsuchen und öffentliche Seiten lesen.
 settings-tools-python = Python
 settings-tools-python-description = Python in einer Arbeitsumgebung ausführen, deren Variablen zwischen Aufrufen erhalten bleiben.
+
+# Einstellungen → Konto → Sitzungen und Geräte
+runtime-error-sessions-load-status = Sitzungen konnten nicht geladen werden. Bitte erneut versuchen.
+runtime-error-sessions-load-connection = Sitzungen konnten nicht geladen werden. Prüfe deine Verbindung und versuche es erneut.
+runtime-error-session-revoke-status = Die Sitzung konnte nicht widerrufen werden. Bitte erneut versuchen.
+runtime-error-session-revoke-connection = Die Sitzung konnte nicht widerrufen werden. Prüfe deine Verbindung und versuche es erneut.
+runtime-error-sessions-revoke-others-status = Andere Geräte konnten nicht abgemeldet werden. Bitte erneut versuchen.
+runtime-error-sessions-revoke-others-connection = Andere Geräte konnten nicht abgemeldet werden. Prüfe deine Verbindung und versuche es erneut.
+runtime-error-session-missing = Diese Sitzung existiert nicht mehr.
+runtime-error-sessions-unavailable = Die Sitzungsverwaltung ist auf diesem Server noch nicht verfügbar.
+runtime-error-session-id-invalid = Ungültige Sitzungs-ID.
+
+settings-sessions-title = Sitzungen & Geräte
+settings-sessions-refresh = Aktualisieren
+settings-sessions-refreshing = Wird aktualisiert…
+settings-sessions-loading = Sitzungen werden geladen…
+settings-sessions-empty = Keine aktiven Sitzungen gefunden.
+settings-sessions-prerollout-note = Sitzungen, die vor der Einführung dauerhafter Sitzungen erstellt wurden, werden hier nicht einzeln aufgeführt, aber „Andere Geräte abmelden“ meldet sie dennoch sofort ab.
+settings-sessions-auth-expired = Diese Sitzung ist nicht mehr aktiv. Melde dich ab und erneut an, um fortzufahren.
+settings-sessions-sign-in-again = Erneut anmelden
+settings-sessions-current-badge = Aktuelle Sitzung
+settings-sessions-client-chat = Maple Research
+settings-sessions-client-work = Maple Work
+settings-sessions-client-proxy = Maple Proxy
+settings-sessions-client-managed-host = Cloud-Sandbox
+settings-sessions-client-unknown = Maple-Sitzung
+settings-sessions-category-device = Gerät
+settings-sessions-category-managed-host = Cloud-Sandbox
+settings-sessions-signed-in-on = Angemeldet am { $date }
+settings-sessions-last-active-on = Zuletzt aktiv am { $date }
+settings-sessions-expires-on = Läuft ab am { $date }
+settings-sessions-ended-on = Beendet am { $date }
+settings-sessions-revoke = Widerrufen
+settings-sessions-confirm-revoke = Widerruf bestätigen
+settings-sessions-revoking = Wird widerrufen…
+settings-sessions-revoked-one = Sitzung widerrufen.
+settings-sessions-revoke-others-title = Andere Geräte abmelden
+settings-sessions-revoke-others-subtitle = Meldet alle anderen angemeldeten Maple-Apps und gekoppelten persönlichen Computer ab, während dieses Gerät angemeldet bleibt. Cloud-Sandboxes laufen weiter, sofern du das Kontrollkästchen unten nicht aktivierst.
+settings-sessions-include-managed-hosts = Cloud-Sandboxes ebenfalls widerrufen
+settings-sessions-revoke-others = Andere Geräte abmelden
+settings-sessions-confirm-revoke-others = Abmelden bestätigen
+settings-sessions-revoking-others = Wird abgemeldet…
+settings-sessions-revoked-none = Keine anderen aktiven Sitzungen zum Abmelden.
+settings-sessions-revoked-others = { $count ->
+    [one] { $count } andere Sitzung abgemeldet.
+   *[other] { $count } andere Sitzungen abgemeldet.
+}
+settings-sessions-ended-toggle = Kürzliche / beendete Sitzungen ({ $count })
+settings-sessions-reason-logout = Abgemeldet
+settings-sessions-reason-revoked = Widerrufen
+settings-sessions-reason-password-changed = Passwort geändert
+settings-sessions-reason-security-revoked = Aus Sicherheitsgründen widerrufen
+settings-sessions-reason-account-deleted = Konto gelöscht
+settings-sessions-reason-expired = Abgelaufen

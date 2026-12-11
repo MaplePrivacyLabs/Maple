@@ -2374,3 +2374,57 @@ settings-tools-web = Web
 settings-tools-web-description = Busca en la web y lee páginas públicas.
 settings-tools-python = Python
 settings-tools-python-description = Ejecuta Python en un espacio que conserva sus variables entre llamadas.
+
+# Configuración → Cuenta → Sesiones y dispositivos
+runtime-error-sessions-load-status = No se pudieron cargar las sesiones. Inténtalo de nuevo.
+runtime-error-sessions-load-connection = No se pudieron cargar las sesiones. Revisa tu conexión e inténtalo de nuevo.
+runtime-error-session-revoke-status = No se pudo revocar la sesión. Inténtalo de nuevo.
+runtime-error-session-revoke-connection = No se pudo revocar la sesión. Revisa tu conexión e inténtalo de nuevo.
+runtime-error-sessions-revoke-others-status = No se pudo cerrar sesión en otros dispositivos. Inténtalo de nuevo.
+runtime-error-sessions-revoke-others-connection = No se pudo cerrar sesión en otros dispositivos. Revisa tu conexión e inténtalo de nuevo.
+runtime-error-session-missing = Esa sesión ya no existe.
+runtime-error-sessions-unavailable = La gestión de sesiones aún no está disponible en este servidor.
+runtime-error-session-id-invalid = Identificador de sesión no válido.
+
+settings-sessions-title = Sesiones y dispositivos
+settings-sessions-refresh = Actualizar
+settings-sessions-refreshing = Actualizando…
+settings-sessions-loading = Cargando sesiones…
+settings-sessions-empty = No se encontraron sesiones activas.
+settings-sessions-prerollout-note = Las sesiones creadas antes de habilitar las sesiones duraderas no aparecerán individualmente aquí, pero «Cerrar sesión en otros dispositivos» las cierra de inmediato.
+settings-sessions-auth-expired = Esta sesión ya no está activa. Cierra sesión e inicia sesión de nuevo para continuar.
+settings-sessions-sign-in-again = Iniciar sesión de nuevo
+settings-sessions-current-badge = Sesión actual
+settings-sessions-client-chat = Maple Research
+settings-sessions-client-work = Maple Work
+settings-sessions-client-proxy = Maple Proxy
+settings-sessions-client-managed-host = Sandbox en la nube
+settings-sessions-client-unknown = Sesión de Maple
+settings-sessions-category-device = Dispositivo
+settings-sessions-category-managed-host = Sandbox en la nube
+settings-sessions-signed-in-on = Iniciada el { $date }
+settings-sessions-last-active-on = Última actividad el { $date }
+settings-sessions-expires-on = Caduca el { $date }
+settings-sessions-ended-on = Finalizó el { $date }
+settings-sessions-revoke = Revocar
+settings-sessions-confirm-revoke = Confirmar revocación
+settings-sessions-revoking = Revocando…
+settings-sessions-revoked-one = Sesión revocada.
+settings-sessions-revoke-others-title = Cerrar sesión en otros dispositivos
+settings-sessions-revoke-others-subtitle = Cierra sesión en todas las demás apps de Maple y computadoras personales emparejadas, manteniendo este dispositivo conectado. Los sandboxes en la nube seguirán activos a menos que marques la casilla de abajo.
+settings-sessions-include-managed-hosts = Revocar también sandboxes en la nube
+settings-sessions-revoke-others = Cerrar sesión en otros dispositivos
+settings-sessions-confirm-revoke-others = Confirmar cierre
+settings-sessions-revoking-others = Cerrando sesiones…
+settings-sessions-revoked-none = No hay otras sesiones activas para cerrar.
+settings-sessions-revoked-others = { $count ->
+    [one] Se cerró { $count } otra sesión.
+   *[other] Se cerraron { $count } otras sesiones.
+}
+settings-sessions-ended-toggle = Sesiones recientes o finalizadas ({ $count })
+settings-sessions-reason-logout = Sesión cerrada
+settings-sessions-reason-revoked = Revocada
+settings-sessions-reason-password-changed = Contraseña cambiada
+settings-sessions-reason-security-revoked = Revocada por seguridad
+settings-sessions-reason-account-deleted = Cuenta eliminada
+settings-sessions-reason-expired = Caducada

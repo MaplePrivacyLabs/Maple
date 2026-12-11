@@ -15,13 +15,21 @@ use crate::ui::theme;
 use crate::ui::widgets;
 
 /// Rows in the Account pane that Application Vim can land on.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum AccountTarget {
     ResendVerification,
     PasswordCurrent,
     PasswordNew,
     PasswordConfirm,
     PasswordSave,
+    SessionsRefresh,
+    SessionsSignInAgain,
+    SessionCancelRevoke(String),
+    SessionRevoke(String),
+    SessionsIncludeManagedHosts,
+    SessionsCancelRevokeOthers,
+    SessionsRevokeOthers,
+    SessionsEndedToggle,
     SignOut,
     DeleteStart,
     DeleteAcknowledge,
@@ -40,6 +48,7 @@ pub(super) struct AccountState {
     /// The profile; None until loaded or when loading failed.
     pub(super) info: Option<MapleAccount>,
     pub(super) load_error: Option<UiText>,
+    pub(super) auth_rejected: bool,
     pub(super) verification_notice: Option<UiText>,
     pub(super) verification_busy: bool,
     pub(super) password: PasswordForm,
@@ -131,6 +140,7 @@ impl AccountState {
         Self {
             info: None,
             load_error: None,
+            auth_rejected: false,
             verification_notice: None,
             verification_busy: false,
             password,
@@ -185,8 +195,13 @@ impl SettingsScreen {
                     Ok(info) => {
                         this.account.info = Some(info);
                         this.account.load_error = None;
+                        this.account.auth_rejected = false;
                     }
-                    Err(message) => this.account.load_error = Some(message.into()),
+                    Err(failure) => {
+                        this.account.auth_rejected =
+                            super::sessions::is_auth_rejected_failure(&failure);
+                        this.account.load_error = Some(failure.into());
+                    }
                 }
                 if this.settings.application_vim_enabled {
                     this.reconcile_application_vim_target();
@@ -198,6 +213,13 @@ impl SettingsScreen {
 
     pub(super) fn account_targets(&self) -> Vec<SettingsTarget> {
         let mut targets = Vec::new();
+        if self.account.info.is_none() {
+            if self.account.auth_rejected || self.sessions.auth_rejected {
+                targets.push(SettingsTarget::Account(AccountTarget::SessionsSignInAgain));
+            }
+            targets.push(SettingsTarget::Account(AccountTarget::SignOut));
+            return targets;
+        }
         if self.account.can_resend_verification() {
             targets.push(SettingsTarget::Account(AccountTarget::ResendVerification));
         }
@@ -212,10 +234,9 @@ impl SettingsScreen {
                 .map(SettingsTarget::Account),
             );
         }
+        targets.extend(self.sessions_targets());
         targets.push(SettingsTarget::Account(AccountTarget::SignOut));
-        if self.account.info.is_some() {
-            targets.push(SettingsTarget::Account(AccountTarget::DeleteStart));
-        }
+        targets.push(SettingsTarget::Account(AccountTarget::DeleteStart));
         targets
     }
 
@@ -240,6 +261,18 @@ impl SettingsScreen {
                 focus_input(&self.account.password.confirm, window, cx)
             }
             AccountTarget::PasswordSave => self.submit_password_change(cx),
+            AccountTarget::SessionsRefresh => self.load_account_sessions(cx),
+            AccountTarget::SessionsSignInAgain => cx.emit(SignOutRequested),
+            AccountTarget::SessionCancelRevoke(_) => self.cancel_revoke_account_session(cx),
+            AccountTarget::SessionRevoke(session_id) => self.revoke_account_session(session_id, cx),
+            AccountTarget::SessionsIncludeManagedHosts => {
+                self.toggle_sessions_include_managed_hosts(cx)
+            }
+            AccountTarget::SessionsCancelRevokeOthers => {
+                self.cancel_revoke_other_account_sessions(cx)
+            }
+            AccountTarget::SessionsRevokeOthers => self.revoke_other_account_sessions(cx),
+            AccountTarget::SessionsEndedToggle => self.toggle_sessions_ended(cx),
             AccountTarget::SignOut => cx.emit(SignOutRequested),
             AccountTarget::DeleteStart => self.begin_account_deletion(cx),
             AccountTarget::DeleteAcknowledge => focus_input(&self.account.delete_ack, window, cx),
@@ -428,6 +461,7 @@ impl SettingsScreen {
                         for input in this.account.password.inputs() {
                             input.update(cx, |input, cx| input.clear(cx));
                         }
+                        this.load_account_sessions(cx);
                         (true, UiText::key("settings-account-password-changed"))
                     }
                     Err(message) => (false, message.into()),
@@ -472,15 +506,19 @@ impl SettingsScreen {
             &tr("settings-account-subtitle"),
         ));
         let Some(info) = self.account.info.as_ref() else {
-            pane = pane.child(
-                div()
-                    .text_sm()
-                    .text_color(gpui::rgb(theme::text_faint()))
-                    .child(match &self.account.load_error {
-                        Some(message) => message.resolve(),
-                        None => tr("settings-account-loading-account"),
-                    }),
-            );
+            if self.account.auth_rejected || self.sessions.auth_rejected {
+                pane = pane.child(self.render_sessions_auth_expired_banner(cx));
+            } else {
+                pane = pane.child(
+                    div()
+                        .text_sm()
+                        .text_color(gpui::rgb(theme::text_faint()))
+                        .child(match &self.account.load_error {
+                            Some(message) => message.resolve(),
+                            None => tr("settings-account-loading-account"),
+                        }),
+                );
+            }
             // Sign out and the local encryption controls do not depend on the
             // profile fetch; an expired or offline session still needs them.
             pane = pane
@@ -524,6 +562,7 @@ impl SettingsScreen {
         if info.login_method.has_password() {
             pane = pane.child(self.render_password_form(cx));
         }
+        pane = pane.child(self.render_sessions_section(cx));
         pane = pane.child(self.render_sign_out_row(cx));
         if self.advanced_has_content() {
             pane = pane.child(self.render_advanced(cx));
@@ -751,15 +790,19 @@ impl SettingsScreen {
                                 )
                                 .child(
                                     self.application_target(
-                                        move || SettingsTarget::Account(action_target),
+                                        {
+                                            let target = action_target.clone();
+                                            move || SettingsTarget::Account(target)
+                                        },
                                         widgets::danger_button("account-delete-action")
                                             .py_1p5()
                                             .when(busy || !ready, |el| el.opacity(0.5))
                                             .when(!busy && ready, |el| {
+                                                let click_target = action_target.clone();
                                                 el.on_click(cx.listener(
                                                     move |this, _event, window, cx| {
                                                         this.activate_account_target(
-                                                            action_target,
+                                                            click_target.clone(),
                                                             window,
                                                             cx,
                                                         );

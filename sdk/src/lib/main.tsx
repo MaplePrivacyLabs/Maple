@@ -238,6 +238,17 @@ export type OpenSecretContextType = {
   handleAppleCallback: (code: string, state: string, inviteCode: string) => Promise<void>;
   handleAppleNativeSignIn: (appleUser: api.AppleUser, inviteCode?: string) => Promise<void>;
   mintNativeHandoffGrant: typeof api.mintNativeHandoffGrant;
+  /** Lists durable user and managed-host sessions for the signed-in user. */
+  fetchSessions: () => Promise<api.SessionListResponse>;
+  /** Revokes a single user or managed-host session by ID. */
+  revokeSession: (sessionId: string) => Promise<api.RevokeSessionResponse>;
+  /**
+   * Revokes all other active user sessions (preserving the current session),
+   * and optionally active managed-host sessions as well.
+   */
+  revokeOtherSessions: (
+    request?: api.RevokeOtherSessionsRequest
+  ) => Promise<api.RevokeOtherSessionsResponse>;
 
   /**
    * Retrieves the user's private key mnemonic phrase
@@ -968,6 +979,9 @@ export const OpenSecretContext = createContext<OpenSecretContextType>({
   handleAppleCallback: async () => {},
   handleAppleNativeSignIn: async () => {},
   mintNativeHandoffGrant: api.mintNativeHandoffGrant,
+  fetchSessions: api.fetchSessions,
+  revokeSession: api.revokeSession,
+  revokeOtherSessions: api.revokeOtherSessions,
   getPrivateKey: api.fetchPrivateKey,
   getPrivateKeyBytes: api.fetchPrivateKeyBytes,
   getPublicKey: api.fetchPublicKey,
@@ -1433,6 +1447,9 @@ export function OpenSecretProvider({
     handleAppleCallback,
     handleAppleNativeSignIn,
     mintNativeHandoffGrant: api.mintNativeHandoffGrant,
+    fetchSessions: () => api.fetchSessions(authenticatedUserId),
+    revokeSession: (sessionId) => api.revokeSession(sessionId, authenticatedUserId),
+    revokeOtherSessions: (request) => api.revokeOtherSessions(request, authenticatedUserId),
     getPrivateKey: api.fetchPrivateKey,
     getPrivateKeyBytes: api.fetchPrivateKeyBytes,
     getPublicKey: api.fetchPublicKey,

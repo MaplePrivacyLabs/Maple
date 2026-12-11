@@ -119,6 +119,69 @@ impl<'de> Deserialize<'de> for MapleApiKeyCreated {
     }
 }
 
+/// One durable user or managed-host session returned by `GET /v1/sessions`.
+/// Contains only public/safe audit metadata (never bearer or refresh tokens).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MapleAccountSession {
+    pub session_id: String,
+    pub category: String,
+    pub is_current: bool,
+    #[serde(default)]
+    pub is_active: Option<bool>,
+    #[serde(default)]
+    pub client_app: Option<String>,
+    #[serde(default)]
+    pub device_name: Option<String>,
+    #[serde(default)]
+    pub host_public_key: Option<String>,
+    pub approved_at: i64,
+    pub last_refreshed_at: i64,
+    pub inactivity_expires_at: i64,
+    #[serde(default)]
+    pub absolute_expires_at: Option<i64>,
+    #[serde(default)]
+    pub revoked_at: Option<i64>,
+    #[serde(default)]
+    pub revocation_reason: Option<String>,
+}
+
+impl From<maple_sdk::SessionSummary> for MapleAccountSession {
+    fn from(summary: maple_sdk::SessionSummary) -> Self {
+        Self {
+            session_id: summary.session_id.to_string(),
+            category: summary.category,
+            is_current: summary.is_current,
+            is_active: Some(summary.is_active),
+            client_app: summary.client_app,
+            device_name: summary.device_name,
+            host_public_key: summary.host_public_key,
+            approved_at: summary.approved_at,
+            last_refreshed_at: summary.last_refreshed_at,
+            inactivity_expires_at: summary.inactivity_expires_at,
+            absolute_expires_at: summary.absolute_expires_at,
+            revoked_at: summary.revoked_at,
+            revocation_reason: summary.revocation_reason,
+        }
+    }
+}
+
+/// Response from revoking a single account session (`POST /v1/sessions/:id/revoke`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MapleRevokedSession {
+    pub session_id: String,
+    pub category: String,
+    pub revoked_at: i64,
+}
+
+/// Response from revoking all other account sessions (`POST /v1/sessions/revoke-others`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MapleRevokedOtherSessions {
+    pub revoked_count: u64,
+    pub revoked_user_count: u64,
+    pub revoked_managed_host_count: u64,
+    pub revoked_at: i64,
+}
+
 /// An account-management call that failed. The HTTP status is kept so the
 /// UI can name the cause (a wrong password, a duplicate key name) without
 /// echoing backend detail.
@@ -566,11 +629,62 @@ impl MapleApiSession {
         response.map_err(map_account_error)
     }
 
-    /// Tell the server about the sign-out (`POST /logout`), as the web SDK
-    /// does. The backend does not revoke the refresh token yet; this is so
-    /// it can once it does. The session keeps its credentials object; the
-    /// caller invalidates it afterwards. Callers treat failure as best
-    /// effort: the local sign-out proceeds anyway.
+    /// Durable user and managed-host sessions on the account (`GET /v1/sessions`).
+    pub async fn list_sessions(&self) -> Result<Vec<MapleAccountSession>, MapleAccountError> {
+        let snapshot = self.client_snapshot().await?;
+        let response = snapshot.client.list_sessions().await;
+        self.record_refresh(&snapshot).await?;
+        Ok(response
+            .map_err(map_account_error)?
+            .sessions
+            .into_iter()
+            .map(MapleAccountSession::from)
+            .collect())
+    }
+
+    /// Revoke one user or managed-host session by ID (`POST /v1/sessions/:id/revoke`).
+    pub async fn revoke_session(
+        &self,
+        session_id: uuid::Uuid,
+    ) -> Result<MapleRevokedSession, MapleAccountError> {
+        let snapshot = self.client_snapshot().await?;
+        let response = snapshot.client.revoke_session(session_id).await;
+        self.record_refresh(&snapshot).await?;
+        let revoked = response.map_err(map_account_error)?;
+        Ok(MapleRevokedSession {
+            session_id: revoked.session_id.to_string(),
+            category: revoked.category,
+            revoked_at: revoked.revoked_at,
+        })
+    }
+
+    /// Revoke all other active user sessions (and optionally managed hosts)
+    /// while preserving this session (`POST /v1/sessions/revoke-others`).
+    pub async fn revoke_other_sessions(
+        &self,
+        include_managed_hosts: bool,
+    ) -> Result<MapleRevokedOtherSessions, MapleAccountError> {
+        let snapshot = self.client_snapshot().await?;
+        let response = snapshot
+            .client
+            .revoke_other_sessions(include_managed_hosts)
+            .await;
+        self.record_refresh(&snapshot).await?;
+        let revoked = response.map_err(map_account_error)?;
+        Ok(MapleRevokedOtherSessions {
+            revoked_count: revoked.revoked_count,
+            revoked_user_count: revoked.revoked_user_count,
+            revoked_managed_host_count: revoked.revoked_managed_host_count,
+            revoked_at: revoked.revoked_at,
+        })
+    }
+
+    /// Tell OpenSecret about the sign-out (`POST /logout` for user sessions,
+    /// `POST /auth/managed-host/logout` for managed hosts) so the server
+    /// durably revokes this session's access and refresh tokens (or advances
+    /// the legacy cutoff for pre-durable tokens). The session keeps its
+    /// credentials object; the caller invalidates it afterwards and treats
+    /// network failure as best effort so local sign-out always proceeds.
     pub async fn logout(&self) -> Result<(), MapleAccountError> {
         let snapshot = self.client_snapshot().await?;
         // No `record_refresh`: the SDK clears its tokens on success, and a
