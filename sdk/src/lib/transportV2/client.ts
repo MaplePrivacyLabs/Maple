@@ -1,4 +1,3 @@
-import nacl from "tweetnacl";
 import awsRootCertDer from "../../assets/aws_root.der";
 import {
   authenticateBytes,
@@ -19,17 +18,26 @@ import {
   type ReleaseEvidenceObservation
 } from "../releaseEvidence/observe";
 import {
-  attestationUserData,
-  deriveTransportV2SessionKeys,
+  deriveTransportV3SessionKeys,
+  v3AttestationUserData,
+  v3TranscriptHash,
   type TransportV2SessionKeys
 } from "./crypto";
 import {
+  X25519MLKEM768_NAME,
+  X25519MLKEM768_SERVER_SHARE_BYTES,
+  x25519MlKem768,
+  type X25519MlKem768ClientState
+} from "./keyExchange";
+import {
   CHALLENGE_BYTES,
-  TRANSPORT_V2_VERSION,
+  TRANSPORT_V3_VERSION,
   TransportV2ProtocolError,
-  X25519_KEY_BYTES,
+  decodeCanonicalBase64,
   encodeCanonicalBase64,
-  hexToFixedBytes,
+  parseV3ServerHelloBytes,
+  parseV3SessionResponse,
+  utf8,
   type TransportV2Request
 } from "./protocol";
 import {
@@ -39,13 +47,7 @@ import {
 } from "./session";
 
 const MAX_SESSION_RESPONSE_BYTES = 64 * 1024;
-const EXPECTED_SESSION_LIFETIME_SECONDS = 60 * 60;
 const SESSION_ESTABLISHMENT_TIMEOUT_MS = 30_000;
-
-interface X25519KeyPair {
-  publicKey: Uint8Array;
-  secretKey: Uint8Array;
-}
 
 export interface TransportV2ClientOptions {
   apiUrl: string;
@@ -56,14 +58,14 @@ export interface TransportV2ClientOptions {
 /** @internal Dependency boundary for deterministic protocol tests. */
 export interface TransportV2ClientDependencies {
   randomBytes: (length: number) => Uint8Array;
-  generateKeyPair: () => X25519KeyPair;
-  verifyDocument: (
+  startKeyExchange: typeof x25519MlKem768.clientStart;
+  finishKeyExchange: typeof x25519MlKem768.clientFinish;
+  authenticateDocument: (
     encodedDocument: string,
     challenge: Uint8Array,
-    clientPublicKey: Uint8Array,
     apiUrl: string,
     pcrConfig: PcrConfig
-  ) => Promise<Uint8Array>;
+  ) => Promise<{ document: AttestationDocument; observer?: ReleaseEvidenceObserver }>;
   /** Test override; production establishment is independently bounded to 30 seconds. */
   establishmentTimeoutMs?: number;
 }
@@ -99,7 +101,7 @@ export function canonicalizeTransportV2ApiUrl(value: string): string {
   return `${url.origin}${path}`;
 }
 
-async function localDocument(encodedDocument: string): Promise<AttestationDocument> {
+async function parseLocalDocument(encodedDocument: string): Promise<AttestationDocument> {
   const parsed = await parseDocumentData(encodedDocument);
   return parseDocumentPayload(parsed.payload);
 }
@@ -107,19 +109,19 @@ async function localDocument(encodedDocument: string): Promise<AttestationDocume
 type ReleaseEvidenceObserver = (observation: ReleaseEvidenceObservation) => Promise<unknown>;
 
 /** @internal Dependency boundary for PCR-gate ordering tests. */
-export interface TransportV2AttestationVerificationDependencies {
+export interface TransportV3AttestationVerificationDependencies {
   isLocalDevelopmentApiUrl: typeof isLocalDevelopmentApiUrl;
   authenticateDocument: typeof authenticateBytes;
-  parseLocalDocument: typeof localDocument;
+  parseLocalDocument: typeof parseLocalDocument;
   requireTrustedPcr0: typeof requireTrustedPcr0;
   /** Absent means no observation, as in the existing ordering tests. */
   observeReleaseEvidence?: ReleaseEvidenceObserver;
 }
 
-const defaultVerificationDependencies: TransportV2AttestationVerificationDependencies = {
+const defaultVerificationDependencies: TransportV3AttestationVerificationDependencies = {
   isLocalDevelopmentApiUrl,
   authenticateDocument: authenticateBytes,
-  parseLocalDocument: localDocument,
+  parseLocalDocument,
   requireTrustedPcr0,
   observeReleaseEvidence
 };
@@ -141,64 +143,41 @@ function observeWithoutWaiting(
   });
 }
 
-/**
- * Verifies the complete Nitro document and PCR policy before returning the
- * attested server key. For a remote enclave that passes, it also starts the
- * report-only release-evidence observation, which may fetch the release
- * bundle in the background. A policy built from a static PCR0 allowlist runs
- * no such observation: it pins enclaves the caller supplied, which are not
- * Maple releases. Exported only for deterministic security tests.
- */
-export async function verifyTransportV2AttestationDocumentWithDependencies(
+/** @internal Authenticates the document before the client reads the server hello. */
+export async function authenticateTransportV3AttestationDocumentWithDependencies(
   encodedDocument: string,
   challenge: Uint8Array,
-  clientPublicKey: Uint8Array,
   apiUrl: string,
   pcrConfig: PcrConfig,
-  dependencies: TransportV2AttestationVerificationDependencies = defaultVerificationDependencies
-): Promise<Uint8Array> {
-  const local = dependencies.isLocalDevelopmentApiUrl(apiUrl);
-  const document = local
-    ? await dependencies.parseLocalDocument(encodedDocument)
-    : await dependencies.authenticateDocument(encodedDocument, awsRootCertDer, challenge);
+  dependencies: TransportV3AttestationVerificationDependencies = defaultVerificationDependencies
+): Promise<{ document: AttestationDocument; observer?: ReleaseEvidenceObserver }> {
+  if (dependencies.isLocalDevelopmentApiUrl(apiUrl)) {
+    const document = await dependencies.parseLocalDocument(encodedDocument);
+    return { document };
+  }
 
-  if (!document.nonce || !equalBytes(document.nonce, challenge)) {
-    throw new TransportV2ProtocolError("Transport v2 attestation challenge does not match.");
-  }
-  if (!document.public_key || document.public_key.byteLength !== X25519_KEY_BYTES) {
-    throw new TransportV2ProtocolError("Transport v2 attestation server key is invalid.");
-  }
-  const expectedUserData = attestationUserData(clientPublicKey);
-  if (!document.user_data || !equalBytes(document.user_data, expectedUserData)) {
-    throw new TransportV2ProtocolError("Transport v2 attestation client key binding is invalid.");
-  }
-  // A loopback development server's document is not authenticated, so it gets
-  // neither the PCR gate nor a release-evidence observation.
-  if (!local) {
-    const pcrConfigSnapshot = snapshotPcrConfig(pcrConfig);
-    await dependencies.requireTrustedPcr0(document.pcrs, pcrConfigSnapshot);
-    if (!isStaticAllowlistPcrConfig(pcrConfigSnapshot)) {
-      const observer = dependencies.observeReleaseEvidence;
-      if (observer) {
-        // The snapshot always names the environment; an unset one means production.
-        const environment = pcrConfigSnapshot.environment ?? "production";
-        const observation = releaseEvidenceObservationFromPcrs(document.pcrs, environment);
-        observeWithoutWaiting(observer, observation);
-      }
-    }
-  }
-  return new Uint8Array(document.public_key);
+  const document = await dependencies.authenticateDocument(
+    encodedDocument,
+    awsRootCertDer,
+    challenge
+  );
+  await dependencies.requireTrustedPcr0(document.pcrs, pcrConfig);
+  const observer = isStaticAllowlistPcrConfig(pcrConfig)
+    ? undefined
+    : dependencies.observeReleaseEvidence;
+  return { document, observer };
 }
 
 const defaultDependencies: TransportV2ClientDependencies = {
   randomBytes: (length) => globalThis.crypto.getRandomValues(new Uint8Array(length)),
-  generateKeyPair: () => nacl.box.keyPair(),
-  verifyDocument: verifyTransportV2AttestationDocumentWithDependencies
+  startKeyExchange: x25519MlKem768.clientStart,
+  finishKeyExchange: x25519MlKem768.clientFinish,
+  authenticateDocument: authenticateTransportV3AttestationDocumentWithDependencies
 };
 
 async function readBoundedBody(response: Response, maximum: number): Promise<Uint8Array> {
   if (!response.body) {
-    throw new TransportV2ProtocolError("Transport v2 session response has no body.");
+    throw new TransportV2ProtocolError("Transport v3 session response has no body.");
   }
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -211,7 +190,7 @@ async function readBoundedBody(response: Response, maximum: number): Promise<Uin
       length += value.byteLength;
       if (length > maximum) {
         await reader.cancel("session response too large");
-        throw new TransportV2ProtocolError("Transport v2 session response is too large.");
+        throw new TransportV2ProtocolError("Transport v3 session response is too large.");
       }
       chunks.push(value);
     }
@@ -225,39 +204,6 @@ async function readBoundedBody(response: Response, maximum: number): Promise<Uin
     offset += chunk.byteLength;
   }
   return body;
-}
-
-function parseSessionResponse(body: Uint8Array) {
-  let value: unknown;
-  try {
-    value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
-  } catch {
-    throw new TransportV2ProtocolError("Transport v2 session response is invalid JSON.");
-  }
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    throw new TransportV2ProtocolError("Transport v2 session response is invalid.");
-  }
-  const object = value as Record<string, unknown>;
-  const keys = Object.keys(object).sort();
-  const expected = ["attestation_document", "expires_in_seconds", "session_id", "version"];
-  if (keys.length !== expected.length || keys.some((key, index) => key !== expected[index])) {
-    throw new TransportV2ProtocolError("Transport v2 session response has an unexpected shape.");
-  }
-  if (
-    object.version !== TRANSPORT_V2_VERSION ||
-    typeof object.session_id !== "string" ||
-    typeof object.attestation_document !== "string" ||
-    !Number.isSafeInteger(object.expires_in_seconds) ||
-    object.expires_in_seconds !== EXPECTED_SESSION_LIFETIME_SECONDS
-  ) {
-    throw new TransportV2ProtocolError("Transport v2 session response is invalid.");
-  }
-  hexToFixedBytes(object.session_id, 16);
-  return {
-    sessionId: object.session_id,
-    attestationDocument: object.attestation_document,
-    expiresInSeconds: object.expires_in_seconds as number
-  };
 }
 
 function isJsonContentType(value: string | null): boolean {
@@ -292,27 +238,14 @@ export class TransportV2Client {
     const fetchImplementation = options.fetch ?? globalThis.fetch.bind(globalThis);
     const policy = snapshotPcrConfig(options.pcrConfig);
     const challenge = dependencies.randomBytes(CHALLENGE_BYTES);
-    if (challenge.byteLength !== CHALLENGE_BYTES) {
-      throw new TransportV2ProtocolError("Transport v2 challenge generator returned wrong length.");
-    }
-    const routingKey = encodeCanonicalBase64(challenge);
-    const keyPair = dependencies.generateKeyPair();
-    if (
-      keyPair.publicKey.byteLength !== X25519_KEY_BYTES ||
-      keyPair.secretKey.byteLength !== X25519_KEY_BYTES
-    ) {
-      keyPair.secretKey.fill(0);
-      throw new TransportV2ProtocolError("Transport v2 X25519 key pair is invalid.");
-    }
-
-    const requestBody = JSON.stringify({
-      version: TRANSPORT_V2_VERSION,
-      challenge: routingKey,
-      client_public_key: encodeCanonicalBase64(keyPair.publicKey)
-    });
-    let sessionKeys: TransportV2SessionKeys | undefined;
-    let serverPublicKey: Uint8Array | undefined;
+    let clientShare: Uint8Array | undefined;
+    let exchangeState: X25519MlKem768ClientState | undefined;
+    let serverHelloBytes: Uint8Array | undefined;
+    let serverKeyShare: Uint8Array | undefined;
     let sharedSecret: Uint8Array | undefined;
+    let transcriptHash: Uint8Array | undefined;
+    let expectedUserData: Uint8Array | undefined;
+    let sessionKeys: TransportV2SessionKeys | undefined;
     const timeoutController = new AbortController();
     let timedOut = false;
     const timeout = setTimeout(() => {
@@ -320,7 +253,28 @@ export class TransportV2Client {
       timeoutController.abort();
     }, dependencies.establishmentTimeoutMs ?? SESSION_ESTABLISHMENT_TIMEOUT_MS);
     try {
-      const response = await fetchImplementation(`${apiUrl}/v2/session`, {
+      if (challenge.byteLength !== CHALLENGE_BYTES) {
+        throw new TransportV2ProtocolError(
+          "Transport v3 challenge generator returned wrong length."
+        );
+      }
+      const routingKey = encodeCanonicalBase64(challenge);
+      const exchange = dependencies.startKeyExchange();
+      clientShare = exchange.clientShare;
+      exchangeState = exchange.state;
+      const requestBody = utf8(
+        JSON.stringify({
+          version: TRANSPORT_V3_VERSION,
+          challenge: routingKey,
+          key_shares: [
+            {
+              key_exchange: X25519MLKEM768_NAME,
+              key_share: encodeCanonicalBase64(clientShare)
+            }
+          ]
+        })
+      );
+      const response = await fetchImplementation(`${apiUrl}/v3/session`, {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -338,38 +292,52 @@ export class TransportV2Client {
         !isJsonContentType(response.headers.get("content-type"))
       ) {
         await response.body
-          ?.cancel("unauthenticated transport-v2 session response")
+          ?.cancel("unauthenticated transport-v3 session response")
           .catch(() => {});
         throw new TransportV2ProtocolError(
-          "Transport v2 session establishment returned an unauthenticated outer response."
+          "Transport v3 session establishment returned an unauthenticated outer response."
         );
       }
       const body = await readBoundedBody(response, MAX_SESSION_RESPONSE_BYTES);
       timeoutController.signal.throwIfAborted();
-      const sessionResponse = parseSessionResponse(body);
+      const sessionResponse = parseV3SessionResponse(body);
 
-      // Full Nitro verification and PCR policy enforcement happen before any
-      // key derived from this response is trusted or returned to a caller.
-      serverPublicKey = await dependencies.verifyDocument(
+      // Authenticate the enclave before decoding the hello, and authenticate
+      // the exact hello bytes before parsing them or using the key share.
+      const { document, observer } = await dependencies.authenticateDocument(
         sessionResponse.attestationDocument,
         challenge,
-        keyPair.publicKey,
         apiUrl,
         policy
       );
       timeoutController.signal.throwIfAborted();
-      if (serverPublicKey.byteLength !== X25519_KEY_BYTES) {
-        throw new TransportV2ProtocolError("Transport v2 attested server key is invalid.");
+      serverHelloBytes = decodeCanonicalBase64(sessionResponse.serverHello);
+      transcriptHash = await v3TranscriptHash(requestBody, serverHelloBytes);
+      timeoutController.signal.throwIfAborted();
+      expectedUserData = v3AttestationUserData(transcriptHash);
+      if (!document.nonce || !equalBytes(document.nonce, challenge)) {
+        throw new TransportV2ProtocolError("Transport v3 attestation challenge does not match.");
       }
-      sharedSecret = nacl.scalarMult(keyPair.secretKey, serverPublicKey);
-      sessionKeys = await deriveTransportV2SessionKeys(sharedSecret, {
-        challenge,
-        clientPublicKey: keyPair.publicKey,
-        serverPublicKey
-      });
+      if (!document.user_data || !equalBytes(document.user_data, expectedUserData)) {
+        throw new TransportV2ProtocolError(
+          "Transport v3 attestation transcript binding is invalid."
+        );
+      }
+      if (document.public_key !== null) {
+        throw new TransportV2ProtocolError("Transport v3 attestation public key must be null.");
+      }
+
+      const serverHello = parseV3ServerHelloBytes(
+        serverHelloBytes,
+        [X25519MLKEM768_NAME],
+        X25519MLKEM768_SERVER_SHARE_BYTES
+      );
+      serverKeyShare = serverHello.keyShare;
+      sharedSecret = dependencies.finishKeyExchange(exchangeState, serverKeyShare);
+      sessionKeys = await deriveTransportV3SessionKeys(sharedSecret, challenge, transcriptHash);
       timeoutController.signal.throwIfAborted();
       if (sessionKeys.sessionId !== sessionResponse.sessionId) {
-        throw new TransportV2ProtocolError("Transport v2 derived session ID does not match.");
+        throw new TransportV2ProtocolError("Transport v3 derived session ID does not match.");
       }
       const session = new TransportV2Session(
         sessionKeys,
@@ -377,19 +345,27 @@ export class TransportV2Client {
         sessionResponse.expiresInSeconds,
         establishmentStartedAtMs
       );
+      if (observer) {
+        const environment = policy.environment ?? "production";
+        const observation = releaseEvidenceObservationFromPcrs(document.pcrs, environment);
+        observeWithoutWaiting(observer, observation);
+      }
       return new TransportV2Client(apiUrl, fetchImplementation, session);
     } catch (error) {
       if (timedOut) {
-        throw new TransportV2ProtocolError("Transport v2 session establishment timed out.");
+        throw new TransportV2ProtocolError("Transport v3 session establishment timed out.");
       }
       throw error;
     } finally {
       clearTimeout(timeout);
       challenge.fill(0);
-      keyPair.publicKey.fill(0);
-      keyPair.secretKey.fill(0);
-      serverPublicKey?.fill(0);
+      clientShare?.fill(0);
+      exchangeState?.wipe();
+      serverHelloBytes?.fill(0);
+      serverKeyShare?.fill(0);
       sharedSecret?.fill(0);
+      transcriptHash?.fill(0);
+      expectedUserData?.fill(0);
       sessionKeys?.sessionIdBytes.fill(0);
       sessionKeys?.requestKey.fill(0);
       sessionKeys?.responseKey.fill(0);

@@ -1,9 +1,7 @@
 import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { deriveTransportV2SessionKeysForTesting } from "../../../test/transportV2TestKeys";
 import { serializePcrConfig, type PcrConfig } from "../pcr";
-import {
-  deriveTransportV2SessionKeys,
-  encryptTransportV2ResponseForTesting
-} from "../transportV2/crypto";
+import { encryptTransportV2ResponseForTesting } from "../transportV2/crypto";
 import {
   TransportV2ProtocolError,
   concatBytes,
@@ -127,7 +125,7 @@ function responseRecord(
 }
 
 async function encryptedFrames(
-  keys: Awaited<ReturnType<typeof deriveTransportV2SessionKeys>>,
+  keys: Awaited<ReturnType<typeof deriveTransportV2SessionKeysForTesting>>,
   requestId: Uint8Array,
   records: readonly Uint8Array[]
 ): Promise<Uint8Array[]> {
@@ -523,7 +521,7 @@ describe("Transport V2 runtime", () => {
   });
 
   test("reconstructs authenticated incremental Start/Chunk/End bodies and bodyless 204s", async () => {
-    const keys = await deriveTransportV2SessionKeys(new Uint8Array(32).fill(0x44), {
+    const keys = await deriveTransportV2SessionKeysForTesting(new Uint8Array(32).fill(0x44), {
       challenge: new Uint8Array(32).fill(0x11),
       clientPublicKey: new Uint8Array(32).fill(0x22),
       serverPublicKey: new Uint8Array(32).fill(0x33)

@@ -7,6 +7,7 @@ pub(crate) mod client;
 mod crypto;
 pub(crate) mod envelope;
 pub(crate) mod framing;
+mod key_exchange;
 
 use thiserror::Error;
 

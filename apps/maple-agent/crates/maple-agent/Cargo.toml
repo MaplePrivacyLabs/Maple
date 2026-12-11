@@ -89,6 +89,7 @@ zbus = { version = "5.19", default-features = false, features = ["blocking-api",
 cua-driver-sdk = { git = "https://github.com/trycua/cua.git", rev = "2a3975570a885f45ef83f7e81bba54a01804ebd0", package = "cua-driver-sdk", features = ["portal-input"] }
 
 [dev-dependencies]
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 hkdf = "0.12"
 axum = "0.8"
 ciborium = "0.2"

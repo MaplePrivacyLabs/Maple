@@ -45,6 +45,7 @@
   },
   "dependencies": {
     "@freedomofpress/crypto-browser": "0.3.0",
+    "@noble/post-quantum": "0.8.0",
     "@peculiar/x509": "1.14.3",
     "@stablelib/base64": "2.0.1",
     "@stablelib/chacha20poly1305": "2.0.1",

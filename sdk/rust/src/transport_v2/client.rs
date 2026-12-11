@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    marker::PhantomData,
     net::IpAddr,
     pin::Pin,
     str::FromStr,
@@ -12,8 +13,8 @@ use bytes::{Bytes, BytesMut};
 use futures::{Future, Stream, StreamExt};
 use rand_core::{OsRng, RngCore};
 use reqwest::{header, redirect::Policy, Client, Url};
-use serde::{Deserialize, Serialize};
-use x25519_dalek::{EphemeralSecret, PublicKey};
+use serde::{de, Deserialize, Deserializer, Serialize};
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::{
@@ -27,16 +28,16 @@ use crate::{
 
 use super::{
     crypto::{
-        attestation_user_data, derive_client_session, HandshakeTranscript, SessionId,
-        SessionSecrets, HANDSHAKE_CHALLENGE_BYTES, MIN_REQUEST_RECORD_BYTES,
-        X25519_PUBLIC_KEY_BYTES,
+        derive_v3_session, v3_attestation_user_data, v3_transcript_hash, SessionId, SessionSecrets,
+        HANDSHAKE_CHALLENGE_BYTES, MIN_REQUEST_RECORD_BYTES,
     },
     envelope::{LogicalRequest, RequestId},
     framing::{ResponseDecoder, ResponseEvent},
+    key_exchange::{KeyExchange, KeyExchangeError, X25519MlKem768},
     Result, TransportV2Error, ROUTING_KEY_HEADER,
 };
 
-const VERSION: u8 = 2;
+const SESSION_HANDSHAKE_VERSION: u8 = 3;
 const MAX_SESSION_RESPONSE_BYTES: usize = 64 * 1024;
 const EXPECTED_SESSION_LIFETIME_SECONDS: u64 = 60 * 60;
 const SESSION_EXPIRY_SKEW: Duration = Duration::from_secs(30);
@@ -219,19 +220,62 @@ impl PreparedRequestId {
 }
 
 #[derive(Serialize)]
-struct CreateSessionRequest {
+struct CreateSessionRequest<'a> {
     version: u8,
-    challenge: String,
-    client_public_key: String,
+    challenge: &'a str,
+    key_shares: [KeyShare<'a>; 1],
+}
+
+#[derive(Serialize)]
+struct KeyShare<'a> {
+    key_exchange: &'a str,
+    key_share: String,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(deny_unknown_fields)]
+struct CreateSessionResponse {
+    version: u8,
+    server_hello: String,
+    session_id: String,
+    attestation_document: String,
+    expires_in_seconds: u64,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CreateSessionResponse {
-    version: u8,
-    session_id: String,
-    attestation_document: String,
-    expires_in_seconds: u64,
+struct ServerHello {
+    key_exchange: String,
+    key_share: String,
+    #[serde(default, rename = "extensions")]
+    _extensions: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Restrict derived structs to JSON objects while retaining Serde's field checks.
+struct JsonObject<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for JsonObject<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct ObjectVisitor<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> de::Visitor<'de> for ObjectVisitor<T> {
+            type Value = JsonObject<T>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                T::deserialize(de::value::MapAccessDeserializer::new(map)).map(JsonObject)
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor(PhantomData))
+    }
 }
 
 impl TransportV2Client {
@@ -322,7 +366,7 @@ impl TransportV2Client {
         self.release_observations.last_result()
     }
 
-    /// Establish one session from a single attested X25519 exchange.
+    /// Establish one session from a single attested X25519MLKEM768 exchange.
     ///
     /// A prepared client secret is never retried. Production documents pass
     /// Nitro verification and PCR policy before any derived key is trusted.
@@ -330,20 +374,26 @@ impl TransportV2Client {
         let started_at = Instant::now();
         let challenge = fresh_challenge()?;
         let encoded_routing_key = STANDARD.encode(challenge);
-        let client_secret = EphemeralSecret::random();
-        let client_public_key = PublicKey::from(&client_secret).to_bytes();
+        let (client_share, client_state) =
+            X25519MlKem768::client_start().map_err(|_| TransportV2Error::KeyDerivation)?;
         let request = CreateSessionRequest {
-            version: VERSION,
-            challenge: encoded_routing_key.clone(),
-            client_public_key: STANDARD.encode(client_public_key),
+            version: SESSION_HANDSHAKE_VERSION,
+            challenge: &encoded_routing_key,
+            key_shares: [KeyShare {
+                key_exchange: X25519MlKem768::NAME,
+                key_share: STANDARD.encode(client_share),
+            }],
         };
+        let request_body =
+            serde_json::to_vec(&request).map_err(|_| TransportV2Error::InvalidRequest)?;
+        let request_body = Bytes::from(request_body);
 
         let response = self
             .client
-            .post(format!("{}/v2/session", self.base_url))
+            .post(format!("{}/v3/session", self.base_url))
             .header(header::CONTENT_TYPE, SESSION_CONTENT_TYPE)
             .header(ROUTING_KEY_HEADER, encoded_routing_key)
-            .json(&request)
+            .body(request_body.clone())
             .send()
             .await
             .map_err(TransportV2Error::Http)?;
@@ -353,37 +403,45 @@ impl TransportV2Client {
             return Err(TransportV2Error::UntrustedOuterResponse);
         }
         let body = read_bounded_response(response, MAX_SESSION_RESPONSE_BYTES).await?;
-        let response: CreateSessionResponse =
+        let JsonObject(response): JsonObject<CreateSessionResponse> =
             serde_json::from_slice(&body).map_err(|_| TransportV2Error::InvalidSessionResponse)?;
-        if response.version != VERSION
+        if response.version != SESSION_HANDSHAKE_VERSION
             || response.expires_in_seconds != EXPECTED_SESSION_LIFETIME_SECONDS
         {
             return Err(TransportV2Error::InvalidSessionResponse);
         }
 
-        let (document, authenticated_document) = if self.use_mock_attestation {
-            (
-                parse_mock_attestation(&response.attestation_document)?,
-                None,
-            )
+        let document = if self.use_mock_attestation {
+            parse_mock_attestation(&response.attestation_document)?
         } else {
             let document =
                 self.authenticate_session_document(&response.attestation_document, &challenge)?;
             verify_attested_pcr0(&self.pcr0_trust_policy, &document).await?;
-            (document.clone(), Some(document))
+            document
         };
 
-        let server_public_key =
-            validate_attested_transcript(&document, &challenge, &client_public_key)?;
-        let transcript = HandshakeTranscript::new(challenge, client_public_key, server_public_key);
-        let secrets = derive_client_session(client_secret, &transcript)?;
+        // Authenticate the exact hello bytes before parsing their JSON or using a share.
+        let server_hello = decode_canonical_base64(&response.server_hello)?;
+        let transcript_hash = Zeroizing::new(v3_transcript_hash(&request_body, &server_hello)?);
+        validate_attested_transcript(&document, &challenge, &transcript_hash)?;
+
+        let server_share = parse_server_hello(&server_hello)?;
+        let shared_secret = X25519MlKem768::client_finish(client_state, &server_share).map_err(
+            |error| match error {
+                KeyExchangeError::NonContributoryKey => TransportV2Error::NonContributoryKey,
+                KeyExchangeError::ShareLength | KeyExchangeError::MlKem => {
+                    TransportV2Error::InvalidSessionResponse
+                }
+            },
+        )?;
+        let secrets = derive_v3_session(&challenge, shared_secret.as_bytes(), &transcript_hash)?;
         let stated_session_id = SessionId::from_str(&response.session_id)?;
-        if secrets.session_id() != stated_session_id {
+        let session_id = secrets.session_id();
+        let session_id_matches = session_id.as_bytes().ct_eq(stated_session_id.as_bytes());
+        if !bool::from(session_id_matches) {
             return Err(TransportV2Error::InvalidSessionResponse);
         }
-        if let Some(document) = authenticated_document {
-            // Only the Nitro-authenticated, PCR-authorized branch reaches this
-            // point. Transcript and session-ID checks completed before scheduling.
+        if !self.use_mock_attestation {
             self.observe_authenticated_document(document);
         }
         Ok(TransportV2Session {
@@ -539,20 +597,39 @@ fn fresh_challenge() -> Result<[u8; HANDSHAKE_CHALLENGE_BYTES]> {
 fn validate_attested_transcript(
     document: &AttestationDocument,
     challenge: &[u8; HANDSHAKE_CHALLENGE_BYTES],
-    client_public_key: &[u8; X25519_PUBLIC_KEY_BYTES],
-) -> Result<[u8; X25519_PUBLIC_KEY_BYTES]> {
+    transcript_hash: &[u8; 32],
+) -> Result<()> {
+    let expected_user_data = Zeroizing::new(v3_attestation_user_data(transcript_hash));
     if document.nonce.as_deref() != Some(challenge.as_slice())
-        || document.user_data.as_deref()
-            != Some(attestation_user_data(client_public_key).as_slice())
+        || document.user_data.as_deref() != Some(expected_user_data.as_slice())
+        || document.public_key.is_some()
     {
         return Err(TransportV2Error::AttestationRejected);
     }
-    document
-        .public_key
-        .as_deref()
-        .ok_or(TransportV2Error::AttestationRejected)?
-        .try_into()
-        .map_err(|_| TransportV2Error::AttestationRejected)
+    Ok(())
+}
+
+fn decode_canonical_base64(encoded: &str) -> Result<Vec<u8>> {
+    let decoded = STANDARD
+        .decode(encoded)
+        .map_err(|_| TransportV2Error::InvalidSessionResponse)?;
+    if STANDARD.encode(&decoded) != encoded {
+        return Err(TransportV2Error::InvalidSessionResponse);
+    }
+    Ok(decoded)
+}
+
+fn parse_server_hello(bytes: &[u8]) -> Result<Vec<u8>> {
+    let JsonObject(hello): JsonObject<ServerHello> =
+        serde_json::from_slice(bytes).map_err(|_| TransportV2Error::InvalidSessionResponse)?;
+    if hello.key_exchange != X25519MlKem768::NAME {
+        return Err(TransportV2Error::InvalidSessionResponse);
+    }
+    let server_share = decode_canonical_base64(&hello.key_share)?;
+    if server_share.len() != X25519MlKem768::SERVER_SHARE_BYTES {
+        return Err(TransportV2Error::InvalidSessionResponse);
+    }
+    Ok(server_share)
 }
 
 const ERROR_CONTRACT_HEADER: &str = "x-opensecret-error-contract";
@@ -670,7 +747,7 @@ fn parse_mock_attestation(document_b64: &str) -> Result<AttestationDocument> {
         _ => return Err(TransportV2Error::AttestationRejected),
     };
 
-    let mut public_key = None;
+    let mut has_public_key = false;
     let mut user_data = None;
     let mut nonce = None;
     for (key, value) in map {
@@ -678,11 +755,15 @@ fn parse_mock_attestation(document_b64: &str) -> Result<AttestationDocument> {
             continue;
         };
         match (key.as_str(), value) {
-            ("public_key", CborValue::Bytes(bytes)) => public_key = Some(bytes),
+            ("public_key", CborValue::Null) if !has_public_key => has_public_key = true,
+            ("public_key", _) => return Err(TransportV2Error::AttestationRejected),
             ("user_data", CborValue::Bytes(bytes)) => user_data = Some(bytes),
             ("nonce", CborValue::Bytes(bytes)) => nonce = Some(bytes),
             _ => {}
         }
+    }
+    if !has_public_key {
+        return Err(TransportV2Error::AttestationRejected);
     }
     Ok(AttestationDocument {
         module_id: "mock-module".to_string(),
@@ -691,7 +772,7 @@ fn parse_mock_attestation(document_b64: &str) -> Result<AttestationDocument> {
         pcrs: HashMap::new(),
         certificate: Vec::new(),
         cabundle: Vec::new(),
-        public_key,
+        public_key: None,
         user_data,
         nonce,
     })
@@ -724,6 +805,7 @@ mod tests {
         framing::frame_response_for_test,
     };
     use http::Method;
+    use serde_json::{json, Value};
     use std::{
         collections::VecDeque,
         sync::{Arc, Mutex as StdMutex},
@@ -732,7 +814,6 @@ mod tests {
         matchers::{method, path},
         Mock, MockServer, Request, Respond, ResponseTemplate,
     };
-    use x25519_dalek::StaticSecret;
 
     #[derive(Clone)]
     pub(crate) struct TestV2ServerState {
@@ -853,7 +934,6 @@ mod tests {
     }
 
     pub(crate) struct SessionResponder {
-        pub(crate) server_secret: [u8; 32],
         pub(crate) state: Option<TestV2ServerState>,
         pub(crate) delay: Option<Duration>,
     }
@@ -865,60 +945,11 @@ mod tests {
 
     impl Respond for SessionResponder {
         fn respond(&self, request: &Request) -> ResponseTemplate {
-            self.respond_to_request(request)
-        }
-    }
-
-    impl SessionResponder {
-        fn respond_to_request(&self, request: &Request) -> ResponseTemplate {
-            let request: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-            let challenge: [u8; 32] = STANDARD
-                .decode(request["challenge"].as_str().unwrap())
-                .unwrap()
-                .try_into()
-                .unwrap();
-            let client_public_key: [u8; 32] = STANDARD
-                .decode(request["client_public_key"].as_str().unwrap())
-                .unwrap()
-                .try_into()
-                .unwrap();
-            let server_secret = StaticSecret::from(self.server_secret);
-            let server_public_key = PublicKey::from(&server_secret).to_bytes();
-            let shared_secret = server_secret.diffie_hellman(&PublicKey::from(client_public_key));
-            let transcript =
-                HandshakeTranscript::new(challenge, client_public_key, server_public_key);
-            let secrets = session_from_shared_for_test(*shared_secret.as_bytes(), transcript);
-            let session_id = secrets.session_id();
+            let (response, secrets) = answer_session(request, encode_server_hello);
             if let Some(state) = &self.state {
                 *state.secrets.lock().unwrap() = Some(Arc::new(secrets));
             }
-
-            let payload = CborValue::Map(vec![
-                (
-                    CborValue::Text("public_key".into()),
-                    CborValue::Bytes(server_public_key.to_vec()),
-                ),
-                (
-                    CborValue::Text("user_data".into()),
-                    CborValue::Bytes(attestation_user_data(&client_public_key)),
-                ),
-                (
-                    CborValue::Text("nonce".into()),
-                    CborValue::Bytes(challenge.to_vec()),
-                ),
-            ]);
-            let cose = CborValue::Array(vec![
-                CborValue::Bytes(Vec::new()),
-                CborValue::Map(Vec::new()),
-                CborValue::Bytes(cbor::to_vec(&payload).unwrap()),
-                CborValue::Bytes(Vec::new()),
-            ]);
-            let response = ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "version": VERSION,
-                "session_id": session_id.to_string(),
-                "attestation_document": STANDARD.encode(cbor::to_vec(&cose).unwrap()),
-                "expires_in_seconds": EXPECTED_SESSION_LIFETIME_SECONDS,
-            }));
+            let response = ResponseTemplate::new(200).set_body_json(response);
             match self.delay {
                 Some(delay) => response.set_delay(delay),
                 None => response,
@@ -926,19 +957,77 @@ mod tests {
         }
     }
 
-    pub(crate) struct MeasuredSessionResponder {
-        pub(crate) server_secret: [u8; 32],
+    fn request_challenge(request: &Request) -> [u8; HANDSHAKE_CHALLENGE_BYTES] {
+        let hello: Value = serde_json::from_slice(&request.body).unwrap();
+        decode_challenge(&hello)
     }
 
-    impl Respond for MeasuredSessionResponder {
-        fn respond(&self, request: &Request) -> ResponseTemplate {
-            SessionResponder {
-                server_secret: self.server_secret,
-                state: None,
-                delay: None,
-            }
-            .respond_to_request(request)
+    fn decode_challenge(hello: &Value) -> [u8; HANDSHAKE_CHALLENGE_BYTES] {
+        let encoded = hello["challenge"].as_str().unwrap();
+        STANDARD.decode(encoded).unwrap().try_into().unwrap()
+    }
+
+    fn encode_server_hello(share: KeyShare<'_>) -> Vec<u8> {
+        serde_json::to_vec(&share).unwrap()
+    }
+
+    fn answer_session(
+        request: &Request,
+        write_server_hello: impl FnOnce(KeyShare<'_>) -> Vec<u8>,
+    ) -> (CreateSessionResponse, SessionSecrets) {
+        let hello: Value = serde_json::from_slice(&request.body).unwrap();
+        let challenge = decode_challenge(&hello);
+        let offer = &hello["key_shares"][0];
+        assert_eq!(offer["key_exchange"], X25519MlKem768::NAME);
+        let client_share = decode_canonical_base64(offer["key_share"].as_str().unwrap()).unwrap();
+        let (server_share, shared_secret) = X25519MlKem768::server_respond(&client_share).unwrap();
+        let server_hello = write_server_hello(KeyShare {
+            key_exchange: X25519MlKem768::NAME,
+            key_share: STANDARD.encode(server_share),
+        });
+        let transcript_hash = v3_transcript_hash(&request.body, &server_hello).unwrap();
+        let user_data = v3_attestation_user_data(&transcript_hash);
+        assert_eq!(user_data.len(), 78);
+        let secrets =
+            derive_v3_session(&challenge, shared_secret.as_bytes(), &transcript_hash).unwrap();
+        let response = CreateSessionResponse {
+            version: SESSION_HANDSHAKE_VERSION,
+            server_hello: STANDARD.encode(server_hello),
+            session_id: secrets.session_id().to_string(),
+            attestation_document: mock_document(&challenge, user_data, Some(CborValue::Null)),
+            expires_in_seconds: EXPECTED_SESSION_LIFETIME_SECONDS,
+        };
+        (response, secrets)
+    }
+
+    /// Wraps mock attestation fields in the COSE_Sign1 envelope the parser
+    /// expects and base64-encodes the result.
+    fn encode_mock_document(fields: Vec<(CborValue, CborValue)>) -> String {
+        let payload = cbor::to_vec(&CborValue::Map(fields)).unwrap();
+        let cose = CborValue::Array(vec![
+            CborValue::Bytes(Vec::new()),
+            CborValue::Map(Vec::new()),
+            CborValue::Bytes(payload),
+            CborValue::Bytes(Vec::new()),
+        ]);
+        STANDARD.encode(cbor::to_vec(&cose).unwrap())
+    }
+
+    fn mock_document(nonce: &[u8], user_data: Vec<u8>, public_key: Option<CborValue>) -> String {
+        let mut fields = vec![
+            (
+                CborValue::Text("nonce".into()),
+                CborValue::Bytes(nonce.to_vec()),
+            ),
+            (
+                CborValue::Text("user_data".into()),
+                CborValue::Bytes(user_data),
+            ),
+        ];
+        if let Some(public_key) = public_key {
+            fields.push((CborValue::Text("public_key".into()), public_key));
         }
+        encode_mock_document(fields)
     }
 
     impl Respond for RequestResponder {
@@ -1097,9 +1186,9 @@ mod tests {
             pcrs,
             certificate: Vec::new(),
             cabundle: Vec::new(),
-            public_key: Some(vec![0x33; X25519_PUBLIC_KEY_BYTES]),
-            user_data: Some(attestation_user_data(&[0x22; X25519_PUBLIC_KEY_BYTES])),
-            nonce: Some(vec![0x11; HANDSHAKE_CHALLENGE_BYTES]),
+            public_key: None,
+            user_data: None,
+            nonce: None,
         }
     }
 
@@ -1187,9 +1276,10 @@ mod tests {
 
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path("/v2/session"))
-            .respond_with(MeasuredSessionResponder {
-                server_secret: [0x77; 32],
+            .and(path("/v3/session"))
+            .respond_with(SessionResponder {
+                state: None,
+                delay: None,
             })
             .expect(1)
             .mount(&server)
@@ -1438,9 +1528,10 @@ mod tests {
 
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path("/v2/session"))
-            .respond_with(MeasuredSessionResponder {
-                server_secret: [0x77; 32],
+            .and(path("/v3/session"))
+            .respond_with(SessionResponder {
+                state: None,
+                delay: None,
             })
             .expect(1)
             .mount(&server)
@@ -1664,9 +1755,8 @@ mod tests {
     async fn one_round_mock_handshake_binds_both_keys_and_binary_challenge() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path("/v2/session"))
+            .and(path("/v3/session"))
             .respond_with(SessionResponder {
-                server_secret: [0x77; 32],
                 state: None,
                 delay: None,
             })
@@ -1685,9 +1775,8 @@ mod tests {
         let state = TestV2ServerState::new();
         state.queue_json_response(200, serde_json::json!({"ok": true}));
         Mock::given(method("POST"))
-            .and(path("/v2/session"))
+            .and(path("/v3/session"))
             .respond_with(SessionResponder {
-                server_secret: [0x77; 32],
                 state: Some(state.clone()),
                 delay: None,
             })
@@ -1732,30 +1821,381 @@ mod tests {
         assert_eq!(decoded.len(), HANDSHAKE_CHALLENGE_BYTES);
         assert_eq!(STANDARD.encode(decoded), session_routing_key);
         assert!(session_routing_key.ends_with('='));
+        let hello = &requests[0];
+        assert_eq!(hello.url.query(), None);
+        assert_eq!(hello.headers[header::CONTENT_TYPE], SESSION_CONTENT_TYPE);
+        for forbidden in [
+            "authorization",
+            "proxy-authorization",
+            "cookie",
+            "content-encoding",
+        ] {
+            assert!(!hello.headers.contains_key(forbidden));
+        }
+        let share = session_body["key_shares"][0]["key_share"].as_str().unwrap();
+        assert_eq!(
+            session_body,
+            json!({
+                "version": 3,
+                "challenge": session_routing_key,
+                "key_shares": [{"key_exchange": "X25519MLKEM768", "key_share": share}],
+            })
+        );
+        let client_share = STANDARD.decode(share).unwrap();
+        assert_eq!(client_share.len(), X25519MlKem768::CLIENT_SHARE_BYTES);
+        assert_eq!(STANDARD.encode(client_share), share);
+    }
+
+    async fn session_fixture(
+        respond: impl Fn(&Request) -> CreateSessionResponse + Send + Sync + 'static,
+    ) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v3/session"))
+            .respond_with(move |request: &Request| {
+                ResponseTemplate::new(200).set_body_json(respond(request))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn client_with_release_observation_forbidden(server: &MockServer) -> TransportV2Client {
+        let policy = release_policy(crate::pcr::Pcr0Environment::Development, &release_pcrs());
+        TransportV2Client::new(server.uri(), policy)
+            .unwrap()
+            .with_release_observer_for_test(
+                |_| -> futures::future::Ready<ReleaseVerificationResult> {
+                    panic!("unexpected release observation")
+                },
+            )
+    }
+
+    #[tokio::test]
+    async fn nitro_authentication_rejects_before_decoding_server_hello() {
+        let server = session_fixture(|request| {
+            let (mut response, _) = answer_session(request, encode_server_hello);
+            response.server_hello = "!".into();
+            response
+        })
+        .await;
+        let mut client = client_with_release_observation_forbidden(&server);
+        // Exercise the real Nitro verifier against an unsigned fixture.
+        client.use_mock_attestation = false;
+        assert!(matches!(
+            client.establish_session().await,
+            Err(TransportV2Error::AttestationRejected)
+        ));
+    }
+
+    #[tokio::test]
+    async fn pcr_policy_rejects_before_decoding_server_hello() {
+        let server = session_fixture(|request| {
+            let (mut response, _) = answer_session(request, encode_server_hello);
+            response.server_hello = "!".into();
+            response
+        })
+        .await;
+        let client = client_with_release_observation_forbidden(&server)
+            .with_attestation_verifier_for_test(|document, _| {
+                let mut document = parse_mock_attestation(document)?;
+                document.pcrs.insert(0, vec![0x43; 48]);
+                Ok(document)
+            });
+        assert!(matches!(
+            client.establish_session().await,
+            Err(TransportV2Error::AttestationRejected)
+        ));
+    }
+
+    #[tokio::test]
+    async fn transcript_rejects_tampered_hello_before_json_parsing() {
+        let server = session_fixture(|request| {
+            let (mut response, _) = answer_session(request, encode_server_hello);
+            response.server_hello = STANDARD.encode(b"invalid JSON");
+            response
+        })
+        .await;
+        let client = client_with_release_observation_forbidden(&server)
+            .with_attestation_verifier_for_test(|document, _| {
+                let mut document = parse_mock_attestation(document)?;
+                document.pcrs = release_pcrs();
+                Ok(document)
+            });
+        assert!(matches!(
+            client.establish_session().await,
+            Err(TransportV2Error::AttestationRejected)
+        ));
+    }
+
+    #[tokio::test]
+    async fn transcript_covers_exact_request_and_server_hello_bytes() {
+        for changed_message in ["request body", "server hello"] {
+            let server = session_fixture(move |request| {
+                let (mut response, _) = answer_session(request, encode_server_hello);
+                let mut server_hello = STANDARD.decode(&response.server_hello).unwrap();
+                if changed_message == "server hello" {
+                    server_hello.push(b' ');
+                    response.server_hello = STANDARD.encode(server_hello);
+                } else {
+                    let mut other_body = request.body.clone();
+                    other_body.push(b' ');
+                    let hash = v3_transcript_hash(&other_body, &server_hello).unwrap();
+                    response.attestation_document = mock_document(
+                        &request_challenge(request),
+                        v3_attestation_user_data(&hash),
+                        Some(CborValue::Null),
+                    );
+                }
+                response
+            })
+            .await;
+            let client = TransportV2Client::new(server.uri(), Pcr0TrustPolicy::default()).unwrap();
+            assert!(
+                matches!(
+                    client.establish_session().await,
+                    Err(TransportV2Error::AttestationRejected)
+                ),
+                "{changed_message} whitespace must affect the transcript"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mock_attestation_requires_explicit_null_public_key() {
+        for public_key in [
+            None,
+            Some(CborValue::Integer(1.into())),
+            Some(CborValue::Bytes(vec![0; 32])),
+        ] {
+            let server = session_fixture(move |request| {
+                let (mut response, _) = answer_session(request, encode_server_hello);
+                let document = parse_mock_attestation(&response.attestation_document).unwrap();
+                response.attestation_document = mock_document(
+                    &document.nonce.unwrap(),
+                    document.user_data.unwrap(),
+                    public_key.clone(),
+                );
+                response
+            })
+            .await;
+            let client = TransportV2Client::new(server.uri(), Pcr0TrustPolicy::default()).unwrap();
+            assert!(matches!(
+                client.establish_session().await,
+                Err(TransportV2Error::AttestationRejected)
+            ));
+        }
     }
 
     #[test]
-    fn transcript_rejects_mismatched_nonce_or_client_key_binding() {
-        let challenge = [0x11; HANDSHAKE_CHALLENGE_BYTES];
-        let client_public_key = [0x22; X25519_PUBLIC_KEY_BYTES];
-        let valid = test_attestation_document(None);
-        assert_eq!(
-            validate_attested_transcript(&valid, &challenge, &client_public_key).unwrap(),
-            [0x33; X25519_PUBLIC_KEY_BYTES]
-        );
+    fn mock_attestation_rejects_repeated_public_key() {
+        let fields = vec![
+            (
+                CborValue::Text("nonce".into()),
+                CborValue::Bytes(vec![0; 32]),
+            ),
+            (
+                CborValue::Text("user_data".into()),
+                CborValue::Bytes(vec![0; 78]),
+            ),
+            (CborValue::Text("public_key".into()), CborValue::Null),
+            (CborValue::Text("public_key".into()), CborValue::Null),
+        ];
+        let encoded = encode_mock_document(fields);
 
-        let mut wrong_nonce = valid.clone();
-        wrong_nonce.nonce = Some(vec![0x12; HANDSHAKE_CHALLENGE_BYTES]);
         assert!(matches!(
-            validate_attested_transcript(&wrong_nonce, &challenge, &client_public_key),
+            parse_mock_attestation(&encoded),
             Err(TransportV2Error::AttestationRejected)
         ));
+    }
 
-        let mut wrong_client_key = valid;
-        wrong_client_key.user_data = Some(attestation_user_data(&[0x23; X25519_PUBLIC_KEY_BYTES]));
+    #[test]
+    fn authenticated_transcript_requires_nonce_user_data_and_null_public_key() {
+        let challenge = [0x11; HANDSHAKE_CHALLENGE_BYTES];
+        let transcript_hash = [0x22; 32];
+        let user_data = v3_attestation_user_data(&transcript_hash);
+        let valid = AttestationDocument {
+            nonce: Some(challenge.to_vec()),
+            user_data: Some(user_data.clone()),
+            ..test_attestation_document(None)
+        };
+        validate_attested_transcript(&valid, &challenge, &transcript_hash).unwrap();
+        let mut wrong_nonce = challenge;
+        wrong_nonce[0] ^= 1;
+        let mut wrong_user_data = user_data;
+        wrong_user_data[0] ^= 1;
+        for document in [
+            AttestationDocument {
+                nonce: Some(wrong_nonce.to_vec()),
+                ..valid.clone()
+            },
+            AttestationDocument {
+                user_data: Some(wrong_user_data),
+                ..valid.clone()
+            },
+            AttestationDocument {
+                public_key: Some(Vec::new()),
+                ..valid
+            },
+        ] {
+            assert!(matches!(
+                validate_attested_transcript(&document, &challenge, &transcript_hash),
+                Err(TransportV2Error::AttestationRejected)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn server_hello_accepts_and_binds_exact_json_with_extensions() {
+        for extensions in [json!({}), json!({"future": 1})] {
+            let server = session_fixture(move |request| {
+                let (response, _) = answer_session(request, |share| {
+                    serde_json::to_vec_pretty(&json!({
+                        "extensions": extensions,
+                        "key_exchange": share.key_exchange,
+                        "key_share": share.key_share,
+                    }))
+                    .unwrap()
+                });
+                response
+            })
+            .await;
+            let client = TransportV2Client::new(server.uri(), Pcr0TrustPolicy::default()).unwrap();
+            client.establish_session().await.unwrap();
+        }
+    }
+
+    #[test]
+    fn server_hello_rejects_unknown_duplicate_fields_and_invalid_extensions() {
+        let share = STANDARD.encode([0; X25519MlKem768::SERVER_SHARE_BYTES]);
+        let exchange = X25519MlKem768::NAME;
+        let fields = format!(r#""key_exchange":"{exchange}","key_share":"{share}""#);
+        for other_fields in [
+            r#""extensions":null"#,
+            r#""extensions":[]"#,
+            r#""extensions":1"#,
+            r#""future":1"#,
+            r#""extensions":{},"extensions":{}"#,
+            r#""key_share":"duplicate""#,
+        ] {
+            let hello = format!("{{{fields},{other_fields}}}");
+            assert!(
+                parse_server_hello(hello.as_bytes()).is_err(),
+                "unexpectedly accepted {other_fields}"
+            );
+        }
+        let array = json!([exchange, share, {}]);
+        assert!(parse_server_hello(&serde_json::to_vec(&array).unwrap()).is_err());
+    }
+
+    #[test]
+    fn server_hello_requires_offered_exchange_and_canonical_share() {
+        let share = STANDARD.encode([0; X25519MlKem768::SERVER_SHARE_BYTES]);
+        let short_share = STANDARD.encode([0; X25519MlKem768::SERVER_SHARE_BYTES - 1]);
+        for (exchange, share) in [
+            ("X25519", share.as_str()),
+            (X25519MlKem768::NAME, short_share.as_str()),
+            (X25519MlKem768::NAME, share.trim_end_matches('=')),
+        ] {
+            let bytes = encode_server_hello(KeyShare {
+                key_exchange: exchange,
+                key_share: share.into(),
+            });
+            assert!(parse_server_hello(&bytes).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn response_requires_canonical_server_hello_base64() {
+        let server = session_fixture(|request| {
+            let (mut response, _) = answer_session(request, encode_server_hello);
+            let mut hello = STANDARD.decode(&response.server_hello).unwrap();
+            // Ensure the canonical encoding requires padding.
+            while hello.len() % 3 != 1 {
+                hello.push(b' ');
+            }
+            let hash = v3_transcript_hash(&request.body, &hello).unwrap();
+            response.attestation_document = mock_document(
+                &request_challenge(request),
+                v3_attestation_user_data(&hash),
+                Some(CborValue::Null),
+            );
+            response.server_hello = STANDARD.encode(hello).trim_end_matches('=').into();
+            response
+        })
+        .await;
+        let client = TransportV2Client::new(server.uri(), Pcr0TrustPolicy::default()).unwrap();
         assert!(matches!(
-            validate_attested_transcript(&wrong_client_key, &challenge, &client_public_key),
-            Err(TransportV2Error::AttestationRejected)
+            client.establish_session().await,
+            Err(TransportV2Error::InvalidSessionResponse)
+        ));
+    }
+
+    #[tokio::test]
+    async fn one_bit_ml_kem_ciphertext_flip_fails_session_confirmation() {
+        let server = session_fixture(|request| {
+            // The fixture binds the modified hello into both the document and
+            // the session ID, but derives the latter with the encapsulated secret.
+            let (response, _) = answer_session(request, |mut share| {
+                let mut bytes = STANDARD.decode(&share.key_share).unwrap();
+                bytes[0] ^= 1;
+                share.key_share = STANDARD.encode(bytes);
+                encode_server_hello(share)
+            });
+            response
+        })
+        .await;
+        let client = client_with_release_observation_forbidden(&server)
+            .with_attestation_verifier_for_test(|document, _| {
+                let mut document = parse_mock_attestation(document)?;
+                document.pcrs = release_pcrs();
+                Ok(document)
+            });
+        assert!(matches!(
+            client.establish_session().await,
+            Err(TransportV2Error::InvalidSessionResponse)
+        ));
+    }
+
+    #[tokio::test]
+    async fn rejects_non_contributory_x25519_in_an_attested_share() {
+        use crate::transport_v2::key_exchange::ML_KEM_768_CIPHERTEXT_BYTES;
+
+        let server = session_fixture(|request| {
+            let (response, _) = answer_session(request, |mut share| {
+                let mut bytes = STANDARD.decode(&share.key_share).unwrap();
+                bytes[ML_KEM_768_CIPHERTEXT_BYTES..].fill(0);
+                share.key_share = STANDARD.encode(bytes);
+                encode_server_hello(share)
+            });
+            response
+        })
+        .await;
+        let client = TransportV2Client::new(server.uri(), Pcr0TrustPolicy::default()).unwrap();
+        assert!(matches!(
+            client.establish_session().await,
+            Err(TransportV2Error::NonContributoryKey)
+        ));
+    }
+
+    #[tokio::test]
+    async fn rejects_mismatched_session_id_after_a_valid_exchange() {
+        let server = session_fixture(|request| {
+            let (mut response, _) = answer_session(request, encode_server_hello);
+            let replacement = if response.session_id.starts_with('0') {
+                "1"
+            } else {
+                "0"
+            };
+            response.session_id.replace_range(..1, replacement);
+            response
+        })
+        .await;
+        let client = TransportV2Client::new(server.uri(), Pcr0TrustPolicy::default()).unwrap();
+        assert!(matches!(
+            client.establish_session().await,
+            Err(TransportV2Error::InvalidSessionResponse)
         ));
     }
 
@@ -1778,30 +2218,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unavailable_v2_endpoint_never_falls_back_to_v1() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v2/session"))
-            .respond_with(ResponseTemplate::new(404))
-            .expect(1)
-            .mount(&server)
-            .await;
+    async fn rejected_v3_session_does_not_retry_or_fall_back() {
+        for status in [400, 404] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v3/session"))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
 
-        let client = TransportV2Client::new(server.uri(), Pcr0TrustPolicy::default()).unwrap();
-        assert!(matches!(
-            client.establish_session().await,
-            Err(TransportV2Error::UntrustedOuterResponse)
-        ));
-        let requests = server.received_requests().await.unwrap();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].url.path(), "/v2/session");
+            let client = TransportV2Client::new(server.uri(), Pcr0TrustPolicy::default()).unwrap();
+            assert!(matches!(
+                client.establish_session().await,
+                Err(TransportV2Error::UntrustedOuterResponse)
+            ));
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].url.path(), "/v3/session");
+        }
     }
 
     #[tokio::test]
     async fn redirects_are_not_followed_during_session_setup() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path("/v2/session"))
+            .and(path("/v3/session"))
             .respond_with(ResponseTemplate::new(307).insert_header("location", "/must-not-follow"))
             .expect(1)
             .mount(&server)

@@ -1183,6 +1183,7 @@ mod tests {
             "Maple API authentication validation timed out"
         ));
     }
+    use aws_lc_rs::kem;
     use axum::{
         Json, Router,
         body::Bytes,
@@ -1296,22 +1297,12 @@ mod tests {
             .collect()
     }
 
-    fn mock_attestation_document(
-        challenge: &[u8; 32],
-        client_public_key: &[u8; 32],
-        server_public_key: &[u8; 32],
-    ) -> String {
+    fn mock_attestation_document(challenge: &[u8; 32], user_data: Vec<u8>) -> String {
         let payload = CborValue::Map(vec![
-            (
-                CborValue::Text("public_key".to_string()),
-                CborValue::Bytes(server_public_key.to_vec()),
-            ),
+            (CborValue::Text("public_key".to_string()), CborValue::Null),
             (
                 CborValue::Text("user_data".to_string()),
-                CborValue::Bytes(fixture_context(
-                    b"opensecret/transport-v2/session/v1/client-public-key",
-                    &[client_public_key],
-                )),
+                CborValue::Bytes(user_data),
             ),
             (
                 CborValue::Text("nonce".to_string()),
@@ -1333,27 +1324,79 @@ mod tests {
 
     async fn session_handler(
         State(state): State<RefreshThenStallState>,
-        Json(request): Json<serde_json::Value>,
+        body: Bytes,
     ) -> Json<serde_json::Value> {
+        const VERSION: u8 = 3;
+        const KEY_EXCHANGE: &str = "X25519MLKEM768";
+        const ML_KEM_PUBLIC_KEY_BYTES: usize = 1184;
+        const X25519_PUBLIC_KEY_BYTES: usize = 32;
+        const SESSION_LIFETIME_SECONDS: u64 = 3600;
+
+        let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(request["version"], VERSION);
         let challenge: [u8; 32] = BASE64
             .decode(request["challenge"].as_str().unwrap())
             .unwrap()
             .try_into()
             .unwrap();
-        let client_public_bytes: [u8; 32] = BASE64
-            .decode(request["client_public_key"].as_str().unwrap())
+        let offer = request["key_shares"]
+            .as_array()
             .unwrap()
-            .try_into()
-            .unwrap();
-        let client_public_key = maple_sdk::crypto::PublicKey::from(client_public_bytes);
-        let shared_secret =
-            maple_sdk::crypto::derive_shared_secret(&state.key_pair.secret, &client_public_key);
-        let server_public_key = state.key_pair.public.as_bytes();
+            .iter()
+            .find(|offer| offer["key_exchange"] == KEY_EXCHANGE)
+            .expect("client offers X25519MLKEM768");
+        let client_share = BASE64.decode(offer["key_share"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            client_share.len(),
+            ML_KEM_PUBLIC_KEY_BYTES + X25519_PUBLIC_KEY_BYTES
+        );
+        let (ml_kem_public_key, client_x25519_bytes) =
+            client_share.split_at(ML_KEM_PUBLIC_KEY_BYTES);
+        let client_x25519_bytes: [u8; X25519_PUBLIC_KEY_BYTES] =
+            client_x25519_bytes.try_into().unwrap();
+        let client_x25519_key = maple_sdk::crypto::PublicKey::from(client_x25519_bytes);
+        let x25519_shared =
+            maple_sdk::crypto::derive_shared_secret(&state.key_pair.secret, &client_x25519_key);
+        assert!(x25519_shared.was_contributory());
+        let encapsulation_key =
+            kem::EncapsulationKey::new(&kem::ML_KEM_768, ml_kem_public_key).unwrap();
+        let (ciphertext, ml_kem_shared) = encapsulation_key.encapsulate().unwrap();
+
+        let server_share = [ciphertext.as_ref(), state.key_pair.public.as_bytes()].concat();
+        let server_hello = serde_json::to_vec(&serde_json::json!({
+            "key_exchange": KEY_EXCHANGE,
+            "key_share": BASE64.encode(server_share),
+        }))
+        .unwrap();
+        let body_len = u32::try_from(body.len()).unwrap().to_be_bytes();
+        let server_hello_len = u32::try_from(server_hello.len()).unwrap().to_be_bytes();
         let transcript = Sha256::digest(fixture_context(
-            b"opensecret/transport-v2/session/v1",
-            &[&challenge, &client_public_bytes, server_public_key],
+            b"opensecret/transport-v3/session/v1",
+            &[&body_len, &body, &server_hello_len, &server_hello],
         ));
-        let hkdf = Hkdf::<Sha256>::new(Some(&challenge), shared_secret.as_bytes());
+        let user_data = fixture_context(
+            b"opensecret/transport-v3/session/v1/transcript",
+            &[&transcript],
+        );
+        let shared_secret = [ml_kem_shared.as_ref(), x25519_shared.as_bytes()].concat();
+        let secrets = derive_fixture_session(&challenge, &shared_secret, &transcript);
+        let session_id = fixture_session_id(&secrets);
+        *state.secrets.lock().unwrap() = Some(secrets);
+        Json(serde_json::json!({
+            "version": VERSION,
+            "server_hello": BASE64.encode(server_hello),
+            "session_id": session_id,
+            "expires_in_seconds": SESSION_LIFETIME_SECONDS,
+            "attestation_document": mock_attestation_document(&challenge, user_data),
+        }))
+    }
+
+    fn derive_fixture_session(
+        challenge: &[u8; 32],
+        shared_secret: &[u8],
+        transcript: &[u8],
+    ) -> FixtureSessionSecrets {
+        let hkdf = Hkdf::<Sha256>::new(Some(challenge), shared_secret);
         let mut secrets = FixtureSessionSecrets {
             session_id: [0; 16],
             request_key: [0; 32],
@@ -1373,21 +1416,10 @@ mod tests {
                 secrets.session_id.as_mut_slice(),
             ),
         ] {
-            hkdf.expand(&fixture_context(label, &[&transcript]), output)
+            hkdf.expand(&fixture_context(label, &[transcript]), output)
                 .unwrap();
         }
-        let session_id = fixture_session_id(&secrets);
-        *state.secrets.lock().unwrap() = Some(secrets);
-        Json(serde_json::json!({
-            "version": 2,
-            "session_id": session_id,
-            "expires_in_seconds": 3600,
-            "attestation_document": mock_attestation_document(
-                &challenge,
-                &client_public_bytes,
-                server_public_key,
-            ),
-        }))
+        secrets
     }
 
     fn fixture_record_key(
@@ -1521,7 +1553,7 @@ mod tests {
         };
         let requests = Arc::clone(&state.requests);
         let app = Router::new()
-            .route("/v2/session", post(session_handler))
+            .route("/v3/session", post(session_handler))
             .route("/v2/request", post(refresh_then_stall_handler))
             .with_state(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

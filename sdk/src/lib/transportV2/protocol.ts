@@ -1,6 +1,10 @@
 import { decode, encode } from "@stablelib/base64";
+import { hasDuplicateJsonMember } from "../releaseEvidence/duplicateJsonKey";
 
 export const TRANSPORT_V2_VERSION = 2 as const;
+export const TRANSPORT_V3_VERSION = 3 as const;
+const V3_SESSION_LIFETIME_SECONDS = 3600;
+
 export const SESSION_ID_BYTES = 16;
 export const REQUEST_ID_BYTES = 16;
 export const TRAFFIC_KEY_BYTES = 32;
@@ -137,8 +141,11 @@ export function encodeCanonicalBase64(value: Uint8Array): string {
   return encode(value);
 }
 
-export function decodeCanonicalBase64(value: unknown, expectedBytes: number): Uint8Array {
-  if (typeof value !== "string" || value.length > Math.ceil(expectedBytes / 3) * 4) {
+export function decodeCanonicalBase64(value: unknown, expectedBytes?: number): Uint8Array {
+  if (
+    typeof value !== "string" ||
+    (expectedBytes !== undefined && value.length > Math.ceil(expectedBytes / 3) * 4)
+  ) {
     throw new TransportV2ProtocolError("Transport v2 field is not canonical base64.");
   }
   let decoded: Uint8Array;
@@ -147,7 +154,8 @@ export function decodeCanonicalBase64(value: unknown, expectedBytes: number): Ui
   } catch {
     throw new TransportV2ProtocolError("Transport v2 field is not canonical base64.");
   }
-  if (decoded.byteLength !== expectedBytes || encode(decoded) !== value) {
+  const wrongLength = expectedBytes !== undefined && decoded.byteLength !== expectedBytes;
+  if (wrongLength || encode(decoded) !== value) {
     decoded.fill(0);
     throw new TransportV2ProtocolError("Transport v2 field is not canonical base64.");
   }
@@ -268,16 +276,15 @@ export function encodeRequestEnvelope(request: TransportV2Request): Uint8Array {
 }
 
 function exactObject(value: unknown, keys: readonly string[], description: string) {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+  if (!isJsonObject(value)) {
     throw new TransportV2ProtocolError(`${description} is not an object.`);
   }
-  const object = value as Record<string, unknown>;
-  const actual = Object.keys(object).sort();
+  const actual = Object.keys(value).sort();
   const expected = [...keys].sort();
   if (actual.length !== expected.length || actual.some((key, index) => key !== expected[index])) {
     throw new TransportV2ProtocolError(`${description} has an unexpected shape.`);
   }
-  return object;
+  return value;
 }
 
 function parseMetadata(value: Uint8Array, keys: readonly string[], description: string) {
@@ -292,6 +299,82 @@ function parseMetadata(value: Uint8Array, keys: readonly string[], description: 
     throw new TransportV2ProtocolError(`${description} is not valid JSON.`);
   }
   return exactObject(parsed, keys, description);
+}
+
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseHandshakeJson(bytes: Uint8Array, description: string): unknown {
+  let value: unknown;
+  let duplicate: boolean;
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    duplicate = hasDuplicateJsonMember(text);
+    value = JSON.parse(text);
+  } catch {
+    throw new TransportV2ProtocolError(`${description} is invalid JSON.`);
+  }
+  if (duplicate) {
+    throw new TransportV2ProtocolError(`${description} has duplicate fields.`);
+  }
+  return value;
+}
+
+export function parseV3SessionResponse(body: Uint8Array) {
+  const description = "Transport v3 session response";
+  const fields = [
+    "attestation_document",
+    "expires_in_seconds",
+    "server_hello",
+    "session_id",
+    "version"
+  ];
+  const object = exactObject(parseHandshakeJson(body, description), fields, description);
+  if (
+    object.version !== TRANSPORT_V3_VERSION ||
+    object.expires_in_seconds !== V3_SESSION_LIFETIME_SECONDS ||
+    typeof object.session_id !== "string" ||
+    !LOWERCASE_HEX_32.test(object.session_id) ||
+    typeof object.attestation_document !== "string" ||
+    typeof object.server_hello !== "string"
+  ) {
+    throw new TransportV2ProtocolError(`${description} is invalid.`);
+  }
+  return {
+    sessionId: object.session_id,
+    attestationDocument: object.attestation_document,
+    expiresInSeconds: object.expires_in_seconds,
+    serverHello: object.server_hello
+  };
+}
+
+export function parseV3ServerHelloBytes(
+  rawServerHello: Uint8Array,
+  offeredKeyExchanges: readonly string[],
+  expectedServerShareBytes: number
+) {
+  const description = "Transport v3 server hello";
+  const value = parseHandshakeJson(rawServerHello, description);
+  if (!isJsonObject(value)) {
+    throw new TransportV2ProtocolError(`${description} is not an object.`);
+  }
+  const fields = ["key_exchange", "key_share"];
+  if (Object.prototype.hasOwnProperty.call(value, "extensions")) {
+    if (!isJsonObject(value.extensions)) {
+      throw new TransportV2ProtocolError(`${description} extensions must be an object.`);
+    }
+    fields.push("extensions");
+  }
+  const object = exactObject(value, fields, description);
+  if (
+    typeof object.key_exchange !== "string" ||
+    !offeredKeyExchanges.includes(object.key_exchange)
+  ) {
+    throw new TransportV2ProtocolError(`${description} selected an unsupported key exchange.`);
+  }
+  const keyShare = decodeCanonicalBase64(object.key_share, expectedServerShareBytes);
+  return { keyShare };
 }
 
 export function decodeResponseRecord(plaintext: Uint8Array): TransportV2ResponseRecord {

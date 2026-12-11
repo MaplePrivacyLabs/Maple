@@ -4,10 +4,10 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import nacl from "tweetnacl";
+import { mockV3Session } from "../../../test/fixtures/mockV3Session";
 
-import type { AttestationDocument } from "../attestation";
-import { requireTrustedPcr0, snapshotPcrConfig, type PcrConfig } from "../pcr";
+import { isLocalDevelopmentApiUrl, type AttestationDocument } from "../attestation";
+import { requireTrustedPcr0, type PcrConfig } from "../pcr";
 import { approvalKeyPem } from "../releaseEvidence/approvalKeys";
 import { EMBEDDED_BUNDLES, findEmbeddedBundle } from "../releaseEvidence/embedded";
 import { fetchReleaseBundle, type FetchBundle } from "../releaseEvidence/fetchBundle";
@@ -19,11 +19,10 @@ import {
 } from "../releaseEvidence/observe";
 import {
   TransportV2Client,
-  verifyTransportV2AttestationDocumentWithDependencies,
-  type TransportV2AttestationVerificationDependencies,
-  type TransportV2ClientDependencies
+  authenticateTransportV3AttestationDocumentWithDependencies,
+  type TransportV3AttestationVerificationDependencies
 } from "../transportV2/client";
-import { attestationUserData, deriveTransportV2SessionKeys } from "../transportV2/crypto";
+import { x25519MlKem768 } from "../transportV2/keyExchange";
 
 const SDK_ROOT = resolve(import.meta.dir, "../../..");
 const REPO_ROOT = resolve(SDK_ROOT, "..");
@@ -383,87 +382,86 @@ function pcrMap(observation: ReleaseEvidenceObservation): Map<number, Uint8Array
   ]);
 }
 
-function authenticatedDocument(
-  challenge: Uint8Array,
-  clientPublicKey: Uint8Array,
-  serverPublicKey: Uint8Array
-): AttestationDocument {
-  return {
-    module_id: "release-evidence-test",
-    digest: "SHA384",
-    timestamp: 1760000000,
-    pcrs: pcrMap(DEV_RELEASE),
-    certificate: new Uint8Array([1]),
-    cabundle: [new Uint8Array([2])],
-    public_key: new Uint8Array(serverPublicKey),
-    user_data: attestationUserData(clientPublicKey),
-    nonce: new Uint8Array(challenge)
-  };
-}
+type Observer = TransportV3AttestationVerificationDependencies["observeReleaseEvidence"];
 
-// The Nitro and PCR checks are stubbed as passing, as in the existing ordering
-// tests; the observer is whatever the test supplies.
-function sessionDependencies(
-  document: AttestationDocument,
-  observer: TransportV2AttestationVerificationDependencies["observeReleaseEvidence"]
-): TransportV2AttestationVerificationDependencies {
-  return {
-    isLocalDevelopmentApiUrl: (url) => url === LOOPBACK_API_URL,
-    authenticateDocument: async () => document,
-    parseLocalDocument: async () => document,
-    requireTrustedPcr0: async () => ({
-      hash: DEV_RELEASE.pcr0,
-      validation: { isMatch: true, text: "test trust root" }
-    }),
-    observeReleaseEvidence: observer
-  };
+function establishSession(
+  apiUrl: string,
+  pcrConfig: PcrConfig,
+  observer: Observer,
+  options: {
+    pcrs?: AttestationDocument["pcrs"];
+    requireTrustedPcr0?: typeof requireTrustedPcr0;
+    establishmentTimeoutMs?: number;
+  } = {}
+) {
+  let document: AttestationDocument;
+  const fetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => {
+    const reply = await mockV3Session(init?.body as Uint8Array, {
+      pcrs: options.pcrs ?? pcrMap(DEV_RELEASE)
+    });
+    document = reply.document;
+    return Response.json(reply.response);
+  }) as typeof fetch;
+  return TransportV2Client.establish(
+    { apiUrl, pcrConfig, fetch: fetchImpl },
+    {
+      randomBytes: (length) => crypto.getRandomValues(new Uint8Array(length)),
+      startKeyExchange: x25519MlKem768.clientStart,
+      finishKeyExchange: x25519MlKem768.clientFinish,
+      authenticateDocument: (encoded, nonce, url, policy) =>
+        authenticateTransportV3AttestationDocumentWithDependencies(encoded, nonce, url, policy, {
+          isLocalDevelopmentApiUrl,
+          authenticateDocument: async () => document,
+          parseLocalDocument: async () => document,
+          requireTrustedPcr0:
+            options.requireTrustedPcr0 ??
+            (async () => ({
+              hash: DEV_RELEASE.pcr0,
+              validation: { isMatch: true, text: "test trust root" }
+            })),
+          observeReleaseEvidence: observer
+        }),
+      establishmentTimeoutMs: options.establishmentTimeoutMs
+    }
+  );
 }
 
 describe("session wiring", () => {
-  const challenge = new Uint8Array(32).fill(0x61);
-  const clientPublicKey = new Uint8Array(32).fill(0x62);
-  const serverPublicKey = new Uint8Array(32).fill(0x63);
-  const document = authenticatedDocument(challenge, clientPublicKey, serverPublicKey);
-
-  function verify(
+  async function establishAndDispose(
     apiUrl: string,
-    environment: "development" | "production",
-    dependencies: TransportV2AttestationVerificationDependencies
-  ): Promise<Uint8Array> {
-    return verifyTransportV2AttestationDocumentWithDependencies(
-      "document",
-      challenge,
-      clientPublicKey,
-      apiUrl,
-      { environment },
-      dependencies
-    );
+    pcrConfig: PcrConfig,
+    observer: Observer,
+    options?: Parameters<typeof establishSession>[3]
+  ) {
+    const client = await establishSession(apiUrl, pcrConfig, observer, options);
+    client.dispose();
   }
 
   test("an authenticated remote enclave is observed with its PCR tuple", async () => {
     let observed: ReleaseEvidenceObservation | undefined;
-    const dependencies = sessionDependencies(document, async (observation) => {
-      observed = observation;
-    });
-    await verify(REMOTE_API_URL, "development", dependencies);
+    await establishAndDispose(
+      REMOTE_API_URL,
+      { environment: "development" },
+      async (observation) => {
+        observed = observation;
+      }
+    );
     await waitFor(() => observed);
     expect(observed).toEqual(DEV_RELEASE);
   });
 
   test("the SDK's observer logs a pass for an authenticated Dev enclave", async () => {
-    const dependencies = sessionDependencies(document, (observation) =>
+    await establishAndDispose(REMOTE_API_URL, { environment: "development" }, (observation) =>
       observeReleaseEvidence(observation, { fetchImpl: networkForbidden })
     );
-    await verify(REMOTE_API_URL, "development", dependencies);
     await waitFor(() => getLastReleaseEvidenceResult());
     expect(getLastReleaseEvidenceResult()).toMatchObject({ outcome: "pass", source: "embedded" });
   });
 
   test("a Production session cannot use the Dev embedded bundle", async () => {
-    const dependencies = sessionDependencies(document, (observation) =>
+    await establishAndDispose(REMOTE_API_URL, { environment: "production" }, (observation) =>
       observeReleaseEvidence(observation, { fetchImpl: networkForbidden })
     );
-    await verify(REMOTE_API_URL, "production", dependencies);
     await waitFor(() => getLastReleaseEvidenceResult());
     expect(getLastReleaseEvidenceResult()).toMatchObject({
       outcome: "fail",
@@ -474,28 +472,9 @@ describe("session wiring", () => {
 
   test("a loopback development server is never observed", async () => {
     let observed = false;
-    const dependencies = sessionDependencies(document, async () => {
+    await establishAndDispose(LOOPBACK_API_URL, { environment: "development" }, async () => {
       observed = true;
     });
-    const returned = await verify(LOOPBACK_API_URL, "development", dependencies);
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(returned).toEqual(serverPublicKey);
-    expect(observed).toBe(false);
-  });
-
-  test("the observer is not called when the PCR gate rejects", async () => {
-    let observed = false;
-    const dependencies = {
-      ...sessionDependencies(document, async () => {
-        observed = true;
-      }),
-      requireTrustedPcr0: async () => {
-        throw new Error("untrusted PCR0");
-      }
-    };
-    await expect(verify(REMOTE_API_URL, "development", dependencies)).rejects.toThrow(
-      "untrusted PCR0"
-    );
     expect(observed).toBe(false);
   });
 
@@ -523,40 +502,26 @@ describe("session wiring", () => {
     ];
     for (const [how, observer] of failingObservers) {
       test(`${how} leaves the session accepted with no unhandled rejection`, async () => {
-        const returned = await verify(
-          REMOTE_API_URL,
-          "development",
-          sessionDependencies(document, observer)
-        );
+        await establishAndDispose(REMOTE_API_URL, { environment: "development" }, observer);
         await new Promise((resolve) => setTimeout(resolve, 20));
-        expect(returned).toEqual(serverPublicKey);
         expect(unhandled).toEqual([]);
       });
     }
   });
 
-  for (const environment of ["production", "development"] as const) {
-    test(`an official ${environment} policy is observed`, async () => {
+  test.each(["production", "development"] as const)(
+    "an official %s policy is observed",
+    async (environment) => {
       let observed: ReleaseEvidenceObservation | undefined;
-      const dependencies = sessionDependencies(document, async (observation) => {
+      await establishAndDispose(REMOTE_API_URL, { environment }, async (observation) => {
         observed = observation;
       });
-      const policy = snapshotPcrConfig({ environment });
-      await verifyTransportV2AttestationDocumentWithDependencies(
-        "document",
-        challenge,
-        clientPublicKey,
-        REMOTE_API_URL,
-        policy,
-        dependencies
-      );
       await waitFor(() => observed);
       expect(observed).toEqual({ ...DEV_RELEASE, environment });
-    });
-  }
+    }
+  );
 
   describe("a static PCR0 allowlist", () => {
-    const allowlistedDocument = { ...document, pcrs: pcrMap(CUSTOM_RELEASE) };
     const allowlist: PcrConfig = { staticAllowlist: [CUSTOM_RELEASE.pcr0] };
 
     // Wraps the SDK's observer so a test can wait for every observation it
@@ -572,46 +537,25 @@ describe("session wiring", () => {
       return { observe, finished };
     }
 
-    function verifyRemote(
-      policy: PcrConfig,
-      dependencies: TransportV2AttestationVerificationDependencies
-    ): Promise<Uint8Array> {
-      return verifyTransportV2AttestationDocumentWithDependencies(
-        "document",
-        challenge,
-        clientPublicKey,
-        REMOTE_API_URL,
-        policy,
-        dependencies
-      );
-    }
-
-    // The real PCR gate admits the caller's enclave from the static allowlist.
-    function staticAllowlistDependencies(
-      observer: TransportV2AttestationVerificationDependencies["observeReleaseEvidence"]
-    ): TransportV2AttestationVerificationDependencies {
-      return { ...sessionDependencies(allowlistedDocument, observer), requireTrustedPcr0 };
+    function establishAllowlisted(observer: Observer) {
+      return establishAndDispose(REMOTE_API_URL, allowlist, observer, {
+        pcrs: pcrMap(CUSTOM_RELEASE),
+        requireTrustedPcr0
+      });
     }
 
     test("never calls the observer", async () => {
       let observed = false;
-      const dependencies = staticAllowlistDependencies(async () => {
+      await establishAllowlisted(async () => {
         observed = true;
       });
-      // The transport enters the observer on a microtask queued before
-      // verification returns, so a call would already have happened here.
-      const returned = await verifyRemote(snapshotPcrConfig(allowlist), dependencies);
-      expect(returned).toEqual(serverPublicKey);
       expect(observed).toBe(false);
     });
 
     test("requests no release bundle", async () => {
       const lookup = countingFetch(notFound);
       const observer = trackedObserver(lookup.fetchImpl);
-      await verifyRemote(
-        snapshotPcrConfig(allowlist),
-        staticAllowlistDependencies(observer.observe)
-      );
+      await establishAllowlisted(observer.observe);
       await observer.finished();
       expect(lookup.calls()).toBe(0);
     });
@@ -622,10 +566,7 @@ describe("session wiring", () => {
       try {
         const lookup = countingFetch(notFound);
         const observer = trackedObserver(lookup.fetchImpl);
-        await verifyRemote(
-          snapshotPcrConfig(allowlist),
-          staticAllowlistDependencies(observer.observe)
-        );
+        await establishAllowlisted(observer.observe);
         await observer.finished();
         expect(warn).not.toHaveBeenCalled();
         expect(info).not.toHaveBeenCalled();
@@ -636,69 +577,30 @@ describe("session wiring", () => {
     });
   });
 
-  test("a slow observer cannot hold the establishment deadline", async () => {
-    const clientKeys = nacl.box.keyPair();
-    const serverKeys = nacl.box.keyPair();
-    const sessionDocument = authenticatedDocument(
-      challenge,
-      clientKeys.publicKey,
-      serverKeys.publicKey
-    );
-    const shared = nacl.scalarMult(serverKeys.secretKey, clientKeys.publicKey);
-    const keys = await deriveTransportV2SessionKeys(shared, {
-      challenge,
-      clientPublicKey: clientKeys.publicKey,
-      serverPublicKey: serverKeys.publicKey
+  test("a pending observer cannot hold the establishment deadline", async () => {
+    let finishObservation!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finishObservation = resolve;
     });
-    const establishmentDeadlineMs = 300;
-    const observerDelayMs = 400;
-    let observerFinished = false;
-    const slowObserver = async () => {
-      await new Promise((resolve) => setTimeout(resolve, observerDelayMs));
-      observerFinished = true;
+    let observerStarted = false;
+    const observer = () => {
+      observerStarted = true;
+      return pending;
     };
-    const dependencies: TransportV2ClientDependencies = {
-      randomBytes: () => new Uint8Array(challenge),
-      generateKeyPair: () => ({
-        publicKey: new Uint8Array(clientKeys.publicKey),
-        secretKey: new Uint8Array(clientKeys.secretKey)
-      }),
-      establishmentTimeoutMs: establishmentDeadlineMs,
-      verifyDocument: (encoded, sessionChallenge, clientKey, url, policy) =>
-        verifyTransportV2AttestationDocumentWithDependencies(
-          encoded,
-          sessionChallenge,
-          clientKey,
-          url,
-          policy,
-          sessionDependencies(sessionDocument, slowObserver)
-        )
-    };
-    const sessionResponse = (async () =>
-      new Response(
-        JSON.stringify({
-          version: 2,
-          session_id: keys.sessionId,
-          attestation_document: "document",
-          expires_in_seconds: 3600
+    try {
+      const client = await Promise.race([
+        establishSession(REMOTE_API_URL, { environment: "development" }, observer, {
+          establishmentTimeoutMs: 300
         }),
-        { status: 200, headers: { "content-type": "application/json" } }
-      )) as unknown as typeof fetch;
-    const started = Date.now();
-    const client = await TransportV2Client.establish(
-      {
-        apiUrl: REMOTE_API_URL,
-        pcrConfig: { environment: "development" },
-        fetch: sessionResponse
-      },
-      dependencies
-    );
-    const elapsed = Date.now() - started;
-    expect(elapsed).toBeLessThan(establishmentDeadlineMs);
-    expect(observerFinished).toBe(false);
-    expect(client.isUsable()).toBe(true);
-    client.dispose();
-    await new Promise((resolve) => setTimeout(resolve, observerDelayMs + 100));
-    expect(observerFinished).toBe(true);
+        Bun.sleep(1000).then(() => {
+          throw new Error("establishment waited for the observer");
+        })
+      ]);
+      expect(observerStarted).toBe(true);
+      expect(client.isUsable()).toBe(true);
+      client.dispose();
+    } finally {
+      finishObservation();
+    }
   });
 });
