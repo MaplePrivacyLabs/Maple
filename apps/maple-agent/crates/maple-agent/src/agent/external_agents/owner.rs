@@ -893,7 +893,7 @@ impl ContainedChild {
     }
 
     /// End the process and everything it started, and reap it.
-    async fn kill_and_wait(&mut self) {
+    pub(super) async fn kill_and_wait(&mut self) {
         self.signal();
         let _ = self.child.wait().await;
     }

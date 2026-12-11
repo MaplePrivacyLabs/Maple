@@ -1,7 +1,7 @@
 //! External coding agents a task can hand work to.
 //!
 //! A task delegates through `agent_start`, `agent_send`, `agent_status`,
-//! `agent_cancel`, and `list_agent_providers`. Each external agent is a
+//! `agent_cancel`, `list_agent_providers`, and `list_agent_models`. Each external agent is a
 //! session of its own vendor's, worked by a child process the task owns;
 //! the task's [`records`] let a restart of Maple open it again. Pi stays the
 //! engine; the external agent runs under its own configuration, its
@@ -26,6 +26,7 @@ mod claude;
 mod codex;
 mod driver;
 mod machine;
+mod models;
 mod owner;
 mod records;
 mod skills;
@@ -79,13 +80,15 @@ pub(crate) const AGENT_SEND_TOOL: &str = "agent_send";
 pub(crate) const AGENT_STATUS_TOOL: &str = "agent_status";
 pub(crate) const AGENT_CANCEL_TOOL: &str = "agent_cancel";
 pub(crate) const LIST_AGENT_PROVIDERS_TOOL: &str = "list_agent_providers";
+pub(crate) const LIST_AGENT_MODELS_TOOL: &str = "list_agent_models";
 /// Every tool this module adds, in catalog order.
-pub(crate) const EXTERNAL_AGENT_TOOLS: [&str; 5] = [
+pub(crate) const EXTERNAL_AGENT_TOOLS: [&str; 6] = [
     AGENT_START_TOOL,
     AGENT_SEND_TOOL,
     AGENT_STATUS_TOOL,
     AGENT_CANCEL_TOOL,
     LIST_AGENT_PROVIDERS_TOOL,
+    LIST_AGENT_MODELS_TOOL,
 ];
 /// The key under which a tool result and a persisted notice carry the
 /// activity payload the transcript renders.
@@ -140,6 +143,12 @@ fn render_activity(activity: &ExternalAgentActivity, guidance: &str) -> String {
     let _ = writeln!(out, "Agent ID: {}", activity.agent_id);
     if let Some(thread_id) = &activity.thread_id {
         let _ = writeln!(out, "Thread ID: {thread_id}");
+    }
+    if let Some(model) = &activity.model {
+        let _ = writeln!(out, "Model: {model}");
+    }
+    if let Some(effort) = &activity.effort {
+        let _ = writeln!(out, "Effort: {effort}");
     }
     if let Some(error) = &activity.error {
         let _ = writeln!(out, "Error: {error}");
@@ -251,6 +260,7 @@ pub(crate) fn tool_title(name: &str) -> Option<&'static str> {
         AGENT_STATUS_TOOL => "External agent: status",
         AGENT_CANCEL_TOOL => "External agent: stop",
         LIST_AGENT_PROVIDERS_TOOL => "External agent: providers",
+        LIST_AGENT_MODELS_TOOL => "External agent: models",
         _ => return None,
     })
 }
@@ -332,6 +342,14 @@ pub(crate) struct AgentRefParams {
     pub(crate) agent_id: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AgentModelsParams {
+    pub(crate) provider: String,
+    #[serde(default)]
+    pub(crate) refresh: bool,
+}
+
 #[derive(Default)]
 struct SessionAgents {
     agents: HashMap<String, Arc<ExternalAgent>>,
@@ -343,6 +361,7 @@ pub(crate) struct ExternalAgentRegistry {
     sessions: Mutex<HashMap<String, SessionAgents>>,
     /// Which tasks' agents are working, for maintenance to wait out.
     admission: Arc<Admission>,
+    model_cache: models::ModelCatalogCache,
     next_agent: AtomicU64,
     /// Where a test's fake agents are, in place of the login PATH.
     #[cfg(test)]
@@ -355,6 +374,7 @@ impl ExternalAgentRegistry {
             host,
             sessions: Mutex::new(HashMap::new()),
             admission: Arc::default(),
+            model_cache: models::ModelCatalogCache::default(),
             next_agent: AtomicU64::new(1),
             #[cfg(test)]
             test_search_path: std::sync::Mutex::new(None),
@@ -649,9 +669,22 @@ impl ExternalAgentRegistry {
         }
         let _ = writeln!(
             out,
-            "\nStart one with {AGENT_START_TOOL}(provider, prompt). Write a self-contained briefing: the new agent has none of this conversation's context."
+            "\nCall {LIST_AGENT_MODELS_TOOL}(provider) to inspect a provider's exact model IDs and effort levels before overriding defaults. Start one with {AGENT_START_TOOL}(provider, prompt). Write a self-contained briefing: the new agent has none of this conversation's context."
         );
         AgentToolResult::text(out)
+    }
+
+    pub(crate) async fn list_models(
+        &self,
+        call: &ExternalAgentCall,
+        params: AgentModelsParams,
+    ) -> Result<AgentToolResult, String> {
+        let entry = Self::require_provider(&params.provider)?;
+        let catalog =
+            models::list_for_provider(&self.model_cache, entry, call, params.refresh).await?;
+        Ok(AgentToolResult::text(models::render_models(
+            entry, &catalog,
+        )))
     }
 
     pub(crate) async fn start(

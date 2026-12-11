@@ -1,5 +1,5 @@
 //! The tools a desktop task delegates with. Every desktop task has all
-//! five; the model sees them while the task may use a provider, and a call
+//! six; the model sees them while the task may use a provider, and a call
 //! must name a provider the task may use.
 
 use std::path::PathBuf;
@@ -15,9 +15,9 @@ use serde_json::{Value, json};
 
 use super::super::permissions::PermissionGate;
 use super::{
-    AGENT_CANCEL_TOOL, AGENT_SEND_TOOL, AGENT_START_TOOL, AGENT_STATUS_TOOL, AgentRefParams,
-    AgentSendParams, AgentStartParams, EXTERNAL_AGENT_TOOLS, ExternalAgentCall,
-    ExternalAgentRegistry, LIST_AGENT_PROVIDERS_TOOL,
+    AGENT_CANCEL_TOOL, AGENT_SEND_TOOL, AGENT_START_TOOL, AGENT_STATUS_TOOL, AgentModelsParams,
+    AgentRefParams, AgentSendParams, AgentStartParams, EXTERNAL_AGENT_TOOLS, ExternalAgentCall,
+    ExternalAgentRegistry, LIST_AGENT_MODELS_TOOL, LIST_AGENT_PROVIDERS_TOOL,
 };
 
 /// The providers a task may use now: switched on in Settings and for the
@@ -60,6 +60,7 @@ enum Action {
     Status,
     Cancel,
     ListProviders,
+    ListModels,
 }
 
 /// A task's external agent tools, registered but not declared until
@@ -143,6 +144,12 @@ impl ExternalAgentTool {
                 let call = self.call(&invocation, None);
                 Ok(registry.list_providers(&call, &providers).await)
             }
+            Action::ListModels => {
+                let params: AgentModelsParams = arguments(&invocation.args)?;
+                enabled(&providers, &params.provider)?;
+                let call = self.call(&invocation, None);
+                registry.list_models(&call, params).await
+            }
             Action::Start => {
                 let params: AgentStartParams = arguments(&invocation.args)?;
                 enabled(&providers, &params.provider)?;
@@ -211,7 +218,7 @@ fn enabled(providers: &[String], provider: &str) -> Result<(), String> {
     }
 }
 
-fn declarations() -> [(Action, Tool, String); 5] {
+fn declarations() -> [(Action, Tool, String); 6] {
     let names = super::catalog::example_names();
     let ids = super::catalog::example_ids();
     let reference = || {
@@ -235,14 +242,14 @@ The new agent knows nothing about this conversation: write a complete briefing w
 Some agents run under their own sandbox and approval settings, and Maple accepts their approval requests; others follow this task's permission mode, so the user or Maple may refuse what they ask, and the result lists what was not allowed. {LIST_AGENT_PROVIDERS_TOOL} says which. \
 Blocking by default: the call returns the agent's result. With background=true the call returns at once and Maple tells you when the agent finishes; do not poll. \
 When the agent asks a question, the call returns with status waiting and the question; answer it with {AGENT_SEND_TOOL}, deciding yourself when you can and asking the user only when the answer is theirs to give. \
-Call {LIST_AGENT_PROVIDERS_TOOL} first when unsure what is installed."
+Call {LIST_AGENT_PROVIDERS_TOOL} first when unsure what is installed, and call {LIST_AGENT_MODELS_TOOL}(provider) before passing a specific `model` or `effort` instead of guessing model IDs."
                 ),
                 json!({
                     "type": "object",
                     "properties": {
                         "provider": {
                             "type": "string",
-                            "description": format!("Which external agent to use, from list_agent_providers (for example {ids})")
+                            "description": format!("Which external agent to use, from {LIST_AGENT_PROVIDERS_TOOL} (for example {ids})")
                         },
                         "prompt": {
                             "type": "string",
@@ -254,11 +261,11 @@ Call {LIST_AGENT_PROVIDERS_TOOL} first when unsure what is installed."
                         },
                         "model": {
                             "type": "string",
-                            "description": "Optional model override for the provider; omit to use its own default"
+                            "description": format!("Optional exact model ID from {LIST_AGENT_MODELS_TOOL}; omit to use the provider's default")
                         },
                         "effort": {
                             "type": "string",
-                            "description": "Optional reasoning effort for the provider (for example \"low\", \"medium\", \"high\"); omit to use its default"
+                            "description": format!("Optional reasoning effort from {LIST_AGENT_MODELS_TOOL} for the chosen model; omit to use its default")
                         },
                         "cwd": {
                             "type": "string",
@@ -295,8 +302,8 @@ When the agent asked a question, this answers it: the prompt answers a single qu
                             "type": "boolean",
                             "description": "Return at once and let the agent work on; Maple reports when it finishes (default false)"
                         },
-                        "model": { "type": "string", "description": "Optional model override for a new turn" },
-                        "effort": { "type": "string", "description": "Optional reasoning effort for a new turn" }
+                        "model": { "type": "string", "description": format!("Optional exact model ID from {LIST_AGENT_MODELS_TOOL} for a new turn") },
+                        "effort": { "type": "string", "description": format!("Optional reasoning effort from {LIST_AGENT_MODELS_TOOL} for a new turn") }
                     },
                     "required": ["provider", "agent_id"]
                 }),
@@ -334,6 +341,31 @@ When the agent asked a question, this answers it: the prompt answers a single qu
                 }),
             ),
             "List the external coding agents this task may delegate to".to_string(),
+        ),
+        (
+            Action::ListModels,
+            Tool::new(
+                LIST_AGENT_MODELS_TOOL,
+                format!(
+                    "List the exact model IDs, human-readable names, defaults, and per-model reasoning effort levels an installed external coding agent offers on this computer, read-only, without starting a task. Call this before passing `model` or `effort` to {AGENT_START_TOOL} or {AGENT_SEND_TOOL}; do not guess model IDs or scrape CLI help."
+                ),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "provider": {
+                            "type": "string",
+                            "description": format!("Which external agent to inspect, from {LIST_AGENT_PROVIDERS_TOOL} (for example {ids})")
+                        },
+                        "refresh": {
+                            "type": "boolean",
+                            "description": "Query the provider again instead of using the cached model list (default false)"
+                        }
+                    },
+                    "required": ["provider"]
+                }),
+            ),
+            "List the models and reasoning effort levels an external coding agent offers"
+                .to_string(),
         ),
     ]
 }

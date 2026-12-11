@@ -17,6 +17,7 @@ const MODES: [&str; 2] = ["default", "auto"];
 struct Agent {
     out: File,
     log: Option<String>,
+    mode_name: String,
     model: String,
     effort: String,
     mode: String,
@@ -41,6 +42,21 @@ impl Agent {
     }
 
     fn options(&self) -> Value {
+        let model_choices = json!([
+            { "value": MODELS[0], "name": "Fixture Default" },
+            { "value": MODELS[1], "name": "Fixture Fast" },
+        ]);
+        let efforts: &[&str] =
+            if self.mode_name == "acp-per-model-efforts" && self.model == MODELS[1] {
+                &["low"]
+            } else {
+                &EFFORTS
+            };
+        let current_effort = if efforts.contains(&self.effort.as_str()) {
+            self.effort.as_str()
+        } else {
+            efforts[0]
+        };
         let choices = |values: &[&str]| {
             values
                 .iter()
@@ -49,9 +65,9 @@ impl Agent {
         };
         json!([
             { "id": "model", "category": "model", "type": "select",
-              "currentValue": self.model, "options": choices(&MODELS) },
+              "currentValue": self.model, "options": model_choices },
             { "id": "reasoning_effort", "category": "thought_level", "type": "select",
-              "currentValue": self.effort, "options": choices(&EFFORTS) },
+              "currentValue": current_effort, "options": choices(efforts) },
             { "id": "mode", "category": "mode", "type": "select",
               "currentValue": self.mode, "options": choices(&MODES) },
         ])
@@ -106,6 +122,7 @@ fn run() {
     let mut agent = Agent {
         out,
         log: std::env::var(FIXTURE_LOG).ok(),
+        mode_name: mode.clone(),
         model: MODELS[0].to_string(),
         effort: EFFORTS[1].to_string(),
         mode: MODES[0].to_string(),
@@ -139,14 +156,23 @@ fn run() {
                 // A load-only agent reopens sessions with `session/load`.
                 let capabilities = if mode == "acp-load-replay" {
                     json!({ "loadSession": true })
+                } else if mode == "acp-session-options" {
+                    json!({ "loadSession": true, "sessionCapabilities": { "resume": {}, "options": {} } })
                 } else {
-                    json!({ "loadSession": true, "sessionCapabilities": { "resume": {} } })
+                    json!({ "loadSession": true, "sessionCapabilities": { "resume": {}, "close": {} } })
                 };
                 agent.send(json!({ "id": id, "result": {
                     "protocolVersion": 1,
                     "agentCapabilities": capabilities,
                     "authMethods": [],
                 } }));
+            }
+            "session/options" => {
+                let options = agent.options();
+                agent.send(json!({ "id": id, "result": { "configOptions": options } }));
+            }
+            "session/close" => {
+                agent.send(json!({ "id": id, "result": {} }));
             }
             "session/new" if mode == "acp-signed-out" => agent.send(json!({ "id": id,
                 "error": { "code": -32000, "message": "Authentication required" } })),
@@ -168,10 +194,27 @@ fn run() {
             }
             // An agent that never applies its options.
             "session/set_config_option" if mode == "acp-config-hangs" => {}
+            "session/set_config_option"
+                if mode == "acp-switch-fails"
+                    && params["configId"].as_str() == Some("model")
+                    && params["value"].as_str() == Some(MODELS[1]) =>
+            {
+                agent.send(json!({
+                    "id": id,
+                    "error": { "code": -32000, "message": "Model not entitled" }
+                }));
+            }
             "session/set_config_option" => {
                 let value = params["value"].as_str().unwrap_or_default().to_string();
                 match params["configId"].as_str() {
-                    Some("model") => agent.model = value,
+                    Some("model") => {
+                        agent.model = value;
+                        // Switching to a model with a narrower effort set clamps
+                        // the session's active effort, as real ACP harnesses do.
+                        if mode == "acp-per-model-efforts" && agent.model == MODELS[1] {
+                            agent.effort = "low".to_string();
+                        }
+                    }
                     Some("reasoning_effort") => agent.effort = value,
                     Some("mode") => agent.mode = value,
                     _ => {}

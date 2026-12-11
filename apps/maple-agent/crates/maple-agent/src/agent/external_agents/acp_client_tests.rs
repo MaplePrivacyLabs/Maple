@@ -433,7 +433,14 @@ fn maple_follows_the_mode_and_options_the_agent_reports() {
                 "options": [{"value": "default"}, {"value": "plan"}]}]}),
     );
     assert_eq!(state.options[0].current.as_deref(), Some("plan"));
-    assert_eq!(state.options[0].values, ["default", "plan"]);
+    assert_eq!(
+        state.options[0]
+            .choices
+            .iter()
+            .map(|choice| choice.value.as_str())
+            .collect::<Vec<_>>(),
+        ["default", "plan"]
+    );
 }
 
 #[test]
@@ -513,9 +520,28 @@ fn options_turn_ends_and_failures_read_as_agents_send_them() {
         {"id": "reasoning_effort", "category": "thought_level", "currentValue": "high",
             "options": [{"group": "Levels", "name": "Levels", "options": [{"value": "low"}, {"value": "high"}]}]}]}))
     .unwrap();
-    assert_eq!(options[0].values, ["grok-4.7", "grok-4.6"]);
+    assert_eq!(
+        options[0]
+            .choices
+            .iter()
+            .map(|choice| choice.value.as_str())
+            .collect::<Vec<_>>(),
+        ["grok-4.7", "grok-4.6"]
+    );
+    assert_eq!(options[0].choices[0].name.as_deref(), Some("Grok 4.7"));
+    assert_eq!(
+        options[0].format_choices(),
+        "grok-4.7 (Grok 4.7), grok-4.6 (Grok 4.6)"
+    );
     assert_eq!(options[1].category.as_deref(), Some("thought_level"));
-    assert_eq!(options[1].values, ["low", "high"]);
+    assert_eq!(
+        options[1]
+            .choices
+            .iter()
+            .map(|choice| choice.value.as_str())
+            .collect::<Vec<_>>(),
+        ["low", "high"]
+    );
     assert!(config_options(&json!({})).is_none());
 
     let grok = super::super::catalog::entry("grok").unwrap();
@@ -604,4 +630,32 @@ fn an_approval_names_the_command_or_file_however_the_agent_spells_it() {
     assert_eq!(located["path"], "/p/old.txt");
     let untitled = arguments(json!({"toolCallId": "t", "kind": "execute", "title": "ls"}));
     assert!(untitled.is_empty());
+}
+
+#[test]
+fn combined_model_effort_prefers_longest_prefix_and_never_splits_exact_match() {
+    let options = config_options(&json!({"configOptions": [
+        {"id": "model", "category": "model", "type": "select", "currentValue": "claude-sonnet-4-5",
+            "options": [
+                {"value": "claude-sonnet-4"},
+                {"value": "claude-sonnet-4-5"},
+                {"value": "grok-4.7"},
+                {"value": "grok-4.7-build-fast"}
+            ]}
+    ]}))
+    .unwrap();
+    let model = &options[0];
+    assert_eq!(
+        split_model_prefix(model, "claude-sonnet-4-5-high"),
+        Some(("claude-sonnet-4-5".into(), "high".into()))
+    );
+    assert_eq!(
+        split_model_prefix(model, "claude-sonnet-4-low"),
+        Some(("claude-sonnet-4".into(), "low".into()))
+    );
+    assert_eq!(split_model_prefix(model, "grok-4.7-build-fast"), None);
+    assert_eq!(
+        split_model_prefix(model, "grok-4.7-build-fast-xhigh"),
+        Some(("grok-4.7-build-fast".into(), "xhigh".into()))
+    );
 }

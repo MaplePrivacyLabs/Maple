@@ -14,7 +14,8 @@ code review, a design check, a bug hunt, or a second opinion on a plan.
 ## Steps
 
 1. Call `list_agent_providers`. If no provider is usable, tell the user and
-   do the review yourself.
+   do the review yourself. If the user asked for a specific model or effort,
+   call `list_agent_models` for that provider to get the exact IDs.
 2. Write a self-contained briefing: the question, the files to read, the
    constraints, and the shape of answer you want. End it with:
    "This is analysis only. Do NOT edit, create, or delete any files."

@@ -116,9 +116,10 @@ agent runtime; its desktop Agent page points users to Maple Work.
   skill when a task needs it. Prompt templates come from the account's
   `prompts` folder and a trusted project's `.maple/prompts`.
 - The task's latest todo list stays pinned above the composer.
-- External agents: a task can hand work to Codex or Claude Code installed on
-  this computer with the `agent_start`, `agent_send`, `agent_status`,
-  `agent_cancel`, and `list_agent_providers` tools, once the provider is enabled
+- External agents: a task can hand work to Codex, Claude Code, Grok Build, or
+  Antigravity installed on this computer with the `agent_start`, `agent_send`,
+  `agent_status`, `agent_cancel`, `list_agent_providers`, and `list_agent_models`
+  tools, once the provider is enabled
   under Settings > Integrations. Each agent runs in the project with its own
   account, context, and sandbox settings; Maple accepts its approval
   requests, and its questions still come to you through Maple's question

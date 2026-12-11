@@ -112,6 +112,7 @@ pub(crate) fn tool_name(item: &AgentTimelineItem, cache: &MessageCache) -> Optio
             "agent_status" => tr("runtime-timeline-agent-status"),
             "agent_cancel" => tr("runtime-timeline-agent-cancel"),
             "list_agent_providers" => tr("runtime-timeline-agent-providers"),
+            "list_agent_models" => tr("runtime-timeline-agent-models"),
             _ => return None,
         })
     })

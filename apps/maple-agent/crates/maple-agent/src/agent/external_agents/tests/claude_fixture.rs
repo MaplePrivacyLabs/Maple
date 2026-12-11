@@ -131,10 +131,39 @@ fn run() {
                     );
                     continue;
                 }
+                let response = if message["request"]["subtype"] == "initialize" {
+                    json!({
+                        "models": [
+                            {
+                                "value": "default",
+                                "resolvedModel": "claude-opus-5-5",
+                                "displayName": "Default (recommended)",
+                                "supportsEffort": true,
+                                "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]
+                            },
+                            {
+                                "value": "opus",
+                                "resolvedModel": "claude-opus-5-5",
+                                "displayName": "Opus",
+                                "supportsEffort": true,
+                                "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]
+                            },
+                            {
+                                "value": "sonnet",
+                                "resolvedModel": "claude-sonnet-5-5",
+                                "displayName": "Sonnet",
+                                "supportsEffort": true,
+                                "supportedEffortLevels": ["low", "medium", "high"]
+                            }
+                        ]
+                    })
+                } else {
+                    json!({})
+                };
                 send(
                     &mut out,
                     json!({"type": "control_response", "response": {
-                        "subtype": "success", "request_id": message["request_id"], "response": {},
+                        "subtype": "success", "request_id": message["request_id"], "response": response,
                     }}),
                 );
                 if message["request"]["subtype"] == "interrupt" {

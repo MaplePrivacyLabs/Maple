@@ -21,6 +21,8 @@ with `agent_send`, and ask the user only when the answer is theirs to give.
 
 1. Call `list_agent_providers` first. If no provider is usable, tell the
    user what is missing (install, PATH, or the provider’s sign-in command) and stop.
+   If the user asked for a specific model or effort, call `list_agent_models`
+   for that provider to get the exact IDs.
 2. Write a self-contained briefing. The agent has zero context, so the
    briefing must carry everything:
    - **Task**: what to do, in one or two sentences.

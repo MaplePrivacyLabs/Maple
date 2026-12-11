@@ -8,7 +8,7 @@ delegation tools and task controls.
 
 ## What the task sees
 
-Five tools appear when at least one external agent is selected in the
+Six tools appear when at least one external agent is selected in the
 composer's Integrations menu. Settings > Integrations controls which providers
 are available to select for this account on this device. Disabled providers
 are hidden from the composer. Each new desktop task selects every provider
@@ -30,6 +30,7 @@ The tools are:
 | Tool | Purpose |
 | --- | --- |
 | `list_agent_providers` | Selected providers, their installation status and version, and setup or sign-in guidance. |
+| `list_agent_models` | Exact model IDs, human-readable names, defaults, and per-model effort levels queried dynamically from an installed provider (cached in memory). |
 | `agent_start` | Start an agent on a self-contained briefing. Blocking by default; `background: true` returns at once. |
 | `agent_send` | Give a started agent more instructions in the same thread. |
 | `agent_status` | Read an agent's status, last message, changed files, and commands. |
@@ -39,9 +40,10 @@ All tools except `list_agent_providers` take `provider` (`"codex"`,
 `"claude"`, `"grok"` or `"antigravity"`). `agent_start` also takes optional
 `model`, `effort`, and `cwd`. `cwd` must be inside the project root.
 
-A result has Paseo's shape: a status line, the agent ID and thread ID, the
-files changed and commands run, the agent's last message inside an
-`<agent-response>` block cut at 4,000 characters, and one line of guidance.
+A result has Paseo's shape: a status line, the agent ID and thread ID (plus
+the active model and effort when reported), the files changed and commands
+run, the agent's last message inside an `<agent-response>` block cut at
+4,000 characters, and one line of guidance.
 
 Starting an agent is an ordinary tool call, judged by the task's
 [permission mode](permissions.md). Codex and Claude Code keep their own

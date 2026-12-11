@@ -911,6 +911,12 @@ pub struct ExternalAgentActivity {
     pub agent_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
+    /// The model the agent ran with, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The reasoning effort the agent ran with, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// `running`, `waiting` (on its caller's answer), `completed`,
     /// `failed`, `cancelled`, or `idle`.
     pub status: String,
