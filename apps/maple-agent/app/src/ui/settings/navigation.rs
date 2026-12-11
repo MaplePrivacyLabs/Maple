@@ -1513,6 +1513,7 @@ mod tests {
                         session_id: "current-work".into(),
                         category: "user".into(),
                         is_current: true,
+                        is_active: Some(true),
                         client_app: Some("work".into()),
                         device_name: None,
                         host_public_key: None,
@@ -1527,6 +1528,7 @@ mod tests {
                         session_id: "other-chat".into(),
                         category: "user".into(),
                         is_current: false,
+                        is_active: Some(true),
                         client_app: Some("chat".into()),
                         device_name: None,
                         host_public_key: None,
@@ -1541,6 +1543,7 @@ mod tests {
                         session_id: "host-1".into(),
                         category: "managed_work_host".into(),
                         is_current: false,
+                        is_active: Some(true),
                         client_app: Some("managed_work_host".into()),
                         device_name: Some("Sandbox VM".into()),
                         host_public_key: Some("a".repeat(64)),
@@ -1555,6 +1558,7 @@ mod tests {
                         session_id: "ended-1".into(),
                         category: "user".into(),
                         is_current: false,
+                        is_active: Some(false),
                         client_app: Some("proxy".into()),
                         device_name: None,
                         host_public_key: None,
@@ -1589,14 +1593,108 @@ mod tests {
         );
         assert!(cx.debug_bounds("account-sessions-revoke-others").is_some());
         assert!(cx.debug_bounds("account-sessions-ended-toggle").is_some());
+        assert!(cx.debug_bounds("session-category-host-1").is_some());
+        assert!(cx.debug_bounds("session-current-current-work").is_some());
 
-        // Simulating a remote 401 revocation shows the re-sign-in prompt without crashing.
+        // Application Vim exposes every Sessions interactive control in display order.
+        settings.read_with(cx, |this, _| {
+            let targets = this.account_targets();
+            assert!(targets.contains(&SettingsTarget::Account(AccountTarget::SessionsRefresh)));
+            assert!(
+                targets.contains(&SettingsTarget::Account(AccountTarget::SessionRevoke(
+                    "other-chat".into()
+                )))
+            );
+            assert!(
+                targets.contains(&SettingsTarget::Account(AccountTarget::SessionRevoke(
+                    "host-1".into()
+                )))
+            );
+            assert!(targets.contains(&SettingsTarget::Account(
+                AccountTarget::SessionsIncludeManagedHosts
+            )));
+            assert!(targets.contains(&SettingsTarget::Account(
+                AccountTarget::SessionsRevokeOthers
+            )));
+            assert!(targets.contains(&SettingsTarget::Account(AccountTarget::SessionsEndedToggle)));
+        });
+
+        // Two-step inline confirm: first revoke enters confirm state with Cancel button & Vim target.
+        settings.update(cx, |this, cx| {
+            this.revoke_account_session("other-chat".into(), cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("account-session-cancel-revoke-other-chat")
+                .is_some()
+        );
+        settings.read_with(cx, |this, _| {
+            assert_eq!(
+                this.sessions.confirm_revoke_id.as_deref(),
+                Some("other-chat")
+            );
+            assert!(this.sessions.revoking_id.is_none());
+            assert!(this.account_targets().contains(&SettingsTarget::Account(
+                AccountTarget::SessionCancelRevoke("other-chat".into())
+            )));
+        });
+
+        // Switching to Revoke Others cancels single-session confirm and shows Cancel + Confirm.
+        settings.update(cx, |this, cx| {
+            this.revoke_other_account_sessions(cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("account-session-cancel-revoke-other-chat")
+                .is_none()
+        );
+        assert!(
+            cx.debug_bounds("account-sessions-cancel-revoke-others")
+                .is_some()
+        );
+        settings.read_with(cx, |this, _| {
+            assert!(this.sessions.confirm_revoke_id.is_none());
+            assert!(this.sessions.confirm_revoke_others);
+            assert!(!this.sessions.revoking_others);
+            assert!(this.account_targets().contains(&SettingsTarget::Account(
+                AccountTarget::SessionsCancelRevokeOthers
+            )));
+        });
+        settings.update(cx, |this, cx| {
+            this.cancel_revoke_other_account_sessions(cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("account-sessions-cancel-revoke-others")
+                .is_none()
+        );
+
+        // Simulating a remote 401 revocation shows the re-sign-in prompt without crashing,
+        // both when profile info is loaded AND when account.info is None (initial 401 load).
         settings.update(cx, |this, cx| {
             this.sessions.auth_rejected = true;
             cx.notify();
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("account-sessions-sign-in-again").is_some());
+
+        settings.update(cx, |this, cx| {
+            this.account.info = None;
+            this.account.auth_rejected = true;
+            this.sessions.auth_rejected = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("account-sessions-sign-in-again").is_some(),
+            "401 session-expired banner must remain reachable even when account.info is None"
+        );
+        settings.read_with(cx, |this, _| {
+            assert!(
+                this.account_targets()
+                    .contains(&SettingsTarget::Account(AccountTarget::SessionsSignInAgain))
+            );
+        });
     }
 
     #[gpui::test]

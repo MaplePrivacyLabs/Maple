@@ -1,13 +1,16 @@
 //! Sessions & Devices section inside Account → Security settings.
 //!
-//! Displays durable controller (`user`) and remote computer
+//! Displays durable controller (`user`) and cloud sandbox
 //! (`managed_work_host`) sessions returned by `GET /v1/sessions`, allows
-//! revoking individual non-current sessions or signing out all other devices,
-//! and keeps all sorting/grouping/formatting out of `render_*`.
+//! revoking individual non-current sessions or signing out all other devices
+//! behind two-step inline confirmation, and keeps all sorting/grouping/
+//! formatting out of `render_*`.
 
 use gpui::{Context, Div, SharedString, div, prelude::*, px, text};
 
-use super::{SettingsScreen, SignOutRequested, subsection_title};
+use super::{
+    SettingsScreen, SettingsTarget, SignOutRequested, account::AccountTarget, subsection_title,
+};
 use crate::backend::{MapleAccountSession, MapleRevokedOtherSessions, MapleRevokedSession};
 use crate::ui::i18n::{MessageCache, UiText, tr, tr_args};
 use crate::ui::task::Failure;
@@ -15,6 +18,7 @@ use crate::ui::theme;
 use crate::ui::widgets;
 
 const CATEGORY_MANAGED_WORK_HOST: &str = "managed_work_host";
+const SESSIONS_TAB_INDEX: isize = 15;
 
 /// Precomputed display fields for one session row so `render_*` never sorts,
 /// parses timestamps, or formats Fluent templates per frame.
@@ -36,13 +40,14 @@ pub(super) struct SessionsState {
     pub(super) raw: Option<Vec<MapleAccountSession>>,
     pub(super) active: Vec<SessionDisplayRow>,
     pub(super) ended: Vec<SessionDisplayRow>,
-    pub(super) has_other_active_user_sessions: bool,
     pub(super) has_active_managed_hosts: bool,
     pub(super) include_managed_hosts: bool,
     pub(super) show_ended: bool,
     pub(super) loading: bool,
     pub(super) load_error: Option<UiText>,
     pub(super) auth_rejected: bool,
+    pub(super) confirm_revoke_id: Option<String>,
+    pub(super) confirm_revoke_others: bool,
     pub(super) revoking_id: Option<String>,
     pub(super) revoking_others: bool,
     pub(super) notice: Option<(bool, UiText)>,
@@ -55,13 +60,14 @@ impl SessionsState {
             raw: None,
             active: Vec::new(),
             ended: Vec::new(),
-            has_other_active_user_sessions: false,
             has_active_managed_hosts: false,
             include_managed_hosts: false,
             show_ended: false,
             loading: false,
             load_error: None,
             auth_rejected: false,
+            confirm_revoke_id: None,
+            confirm_revoke_others: false,
             revoking_id: None,
             revoking_others: false,
             notice: None,
@@ -69,11 +75,16 @@ impl SessionsState {
         }
     }
 
-    /// Whether clicking "Sign out other devices" would revoke at least one
-    /// active session under the current `include_managed_hosts` selection.
+    pub(super) fn clear_confirmations(&mut self) {
+        self.confirm_revoke_id = None;
+        self.confirm_revoke_others = false;
+    }
+
+    /// Whether "Sign out other devices" is available: stays enabled whenever
+    /// any active session is loaded so users can also revoke invisible
+    /// pre-rollout legacy tokens via `users.legacy_tokens_revoked_before`.
     pub(super) fn can_revoke_others(&self) -> bool {
-        self.has_other_active_user_sessions
-            || (self.has_active_managed_hosts && self.include_managed_hosts)
+        !self.active.is_empty()
     }
 
     pub(super) fn set_sessions(
@@ -84,6 +95,7 @@ impl SessionsState {
         self.raw = Some(sessions);
         self.load_error = None;
         self.auth_rejected = false;
+        self.clear_confirmations();
         self.rebuild_rows_at(chrono::Utc::now().timestamp(), messages);
         if !self.has_active_managed_hosts {
             self.include_managed_hosts = false;
@@ -98,7 +110,6 @@ impl SessionsState {
         let Some(sessions) = self.raw.as_ref() else {
             self.active.clear();
             self.ended.clear();
-            self.has_other_active_user_sessions = false;
             self.has_active_managed_hosts = false;
             self.ended_toggle_label = SharedString::default();
             return;
@@ -128,9 +139,6 @@ impl SessionsState {
                 .then_with(|| a.session_id.cmp(&b.session_id))
         });
 
-        self.has_other_active_user_sessions = active_raw
-            .iter()
-            .any(|s| s.category != CATEGORY_MANAGED_WORK_HOST && !s.is_current);
         self.has_active_managed_hosts = active_raw
             .iter()
             .any(|s| s.category == CATEGORY_MANAGED_WORK_HOST);
@@ -158,7 +166,9 @@ pub(super) fn effective_expiry(session: &MapleAccountSession) -> i64 {
 }
 
 pub(super) fn is_session_active(session: &MapleAccountSession, now: i64) -> bool {
-    session.revoked_at.is_none() && now < effective_expiry(session)
+    session
+        .is_active
+        .unwrap_or_else(|| session.revoked_at.is_none() && now < effective_expiry(session))
 }
 
 fn ended_timestamp(session: &MapleAccountSession) -> i64 {
@@ -275,13 +285,70 @@ pub(super) fn is_auth_rejected_failure(failure: &Failure) -> bool {
     }
 }
 
+fn session_status_badge(id: String, label: SharedString, color: u32) -> gpui::Stateful<Div> {
+    div()
+        .id(SharedString::from(id.clone()))
+        .debug_selector(move || id.clone())
+        .role(gpui::Role::Status)
+        .aria_label(label.clone())
+        .flex_none()
+        .px_2()
+        .py_0p5()
+        .rounded_full()
+        .bg(gpui::rgb(theme::bg_sidebar_pill()))
+        .text_xs()
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(gpui::rgb(color))
+        .child(label)
+}
+
 impl SettingsScreen {
+    /// Interactive controls in the Sessions & Devices section, in display order,
+    /// for Application Vim navigation.
+    pub(super) fn sessions_targets(&self) -> Vec<SettingsTarget> {
+        let mut targets = vec![SettingsTarget::Account(AccountTarget::SessionsRefresh)];
+        if self.sessions.auth_rejected || self.account.auth_rejected {
+            targets.push(SettingsTarget::Account(AccountTarget::SessionsSignInAgain));
+        }
+        for row in &self.sessions.active {
+            if row.is_current {
+                continue;
+            }
+            if self.sessions.confirm_revoke_id.as_deref() == Some(row.session_id.as_str()) {
+                targets.push(SettingsTarget::Account(AccountTarget::SessionCancelRevoke(
+                    row.session_id.clone(),
+                )));
+            }
+            targets.push(SettingsTarget::Account(AccountTarget::SessionRevoke(
+                row.session_id.clone(),
+            )));
+        }
+        if !self.sessions.active.is_empty() {
+            if self.sessions.has_active_managed_hosts {
+                targets.push(SettingsTarget::Account(
+                    AccountTarget::SessionsIncludeManagedHosts,
+                ));
+            }
+            if self.sessions.confirm_revoke_others {
+                targets.push(SettingsTarget::Account(
+                    AccountTarget::SessionsCancelRevokeOthers,
+                ));
+            }
+            targets.push(SettingsTarget::Account(AccountTarget::SessionsRevokeOthers));
+        }
+        if !self.sessions.ended.is_empty() {
+            targets.push(SettingsTarget::Account(AccountTarget::SessionsEndedToggle));
+        }
+        targets
+    }
+
     pub(super) fn load_account_sessions(&mut self, cx: &mut Context<Self>) {
         if self.sessions.loading {
             return;
         }
         self.sessions.loading = true;
         self.sessions.load_error = None;
+        self.sessions.clear_confirmations();
         let backend = self.backend.clone();
         let user_id = self.user_id.clone();
         self.call_presented(
@@ -313,12 +380,48 @@ impl SettingsScreen {
         );
     }
 
+    pub(super) fn cancel_revoke_account_session(&mut self, cx: &mut Context<Self>) {
+        if self.sessions.confirm_revoke_id.is_none() {
+            return;
+        }
+        self.sessions.confirm_revoke_id = None;
+        if self.settings.application_vim_enabled {
+            self.reconcile_application_vim_target();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn cancel_revoke_other_account_sessions(&mut self, cx: &mut Context<Self>) {
+        if !self.sessions.confirm_revoke_others {
+            return;
+        }
+        self.sessions.confirm_revoke_others = false;
+        if self.settings.application_vim_enabled {
+            self.reconcile_application_vim_target();
+        }
+        cx.notify();
+    }
+
+    /// First press asks for inline confirmation on the row; the second revokes.
     pub(super) fn revoke_account_session(&mut self, session_id: String, cx: &mut Context<Self>) {
         if self.sessions.revoking_id.is_some() || self.sessions.revoking_others {
             return;
         }
+        if self.sessions.confirm_revoke_id.as_deref() != Some(session_id.as_str()) {
+            self.sessions.confirm_revoke_id = Some(session_id);
+            self.sessions.confirm_revoke_others = false;
+            if self.settings.application_vim_enabled {
+                self.reconcile_application_vim_target();
+            }
+            cx.notify();
+            return;
+        }
+        self.sessions.clear_confirmations();
         self.sessions.revoking_id = Some(session_id.clone());
         self.sessions.notice = None;
+        if self.settings.application_vim_enabled {
+            self.reconcile_application_vim_target();
+        }
         cx.notify();
         let backend = self.backend.clone();
         let user_id = self.user_id.clone();
@@ -345,11 +448,15 @@ impl SettingsScreen {
                         this.sessions.notice = Some((false, failure.into()));
                     }
                 }
+                if this.settings.application_vim_enabled {
+                    this.reconcile_application_vim_target();
+                }
                 cx.notify();
             },
         );
     }
 
+    /// First press asks for inline confirmation; the second revokes all other sessions.
     pub(super) fn revoke_other_account_sessions(&mut self, cx: &mut Context<Self>) {
         if self.sessions.revoking_others || self.sessions.revoking_id.is_some() {
             return;
@@ -357,9 +464,23 @@ impl SettingsScreen {
         if !self.sessions.can_revoke_others() {
             return;
         }
-        let include_managed_hosts = self.sessions.include_managed_hosts;
+        if !self.sessions.confirm_revoke_others {
+            self.sessions.confirm_revoke_id = None;
+            self.sessions.confirm_revoke_others = true;
+            if self.settings.application_vim_enabled {
+                self.reconcile_application_vim_target();
+            }
+            cx.notify();
+            return;
+        }
+        let include_managed_hosts =
+            self.sessions.has_active_managed_hosts && self.sessions.include_managed_hosts;
+        self.sessions.clear_confirmations();
         self.sessions.revoking_others = true;
         self.sessions.notice = None;
+        if self.settings.application_vim_enabled {
+            self.reconcile_application_vim_target();
+        }
         cx.notify();
         let backend = self.backend.clone();
         let user_id = self.user_id.clone();
@@ -394,6 +515,9 @@ impl SettingsScreen {
                         this.sessions.notice = Some((false, failure.into()));
                     }
                 }
+                if this.settings.application_vim_enabled {
+                    this.reconcile_application_vim_target();
+                }
                 cx.notify();
             },
         );
@@ -401,12 +525,55 @@ impl SettingsScreen {
 
     pub(super) fn toggle_sessions_include_managed_hosts(&mut self, cx: &mut Context<Self>) {
         self.sessions.include_managed_hosts = !self.sessions.include_managed_hosts;
+        if !self.sessions.can_revoke_others() {
+            self.sessions.confirm_revoke_others = false;
+        }
+        if self.settings.application_vim_enabled {
+            self.reconcile_application_vim_target();
+        }
         cx.notify();
     }
 
     pub(super) fn toggle_sessions_ended(&mut self, cx: &mut Context<Self>) {
         self.sessions.show_ended = !self.sessions.show_ended;
         cx.notify();
+    }
+
+    pub(super) fn render_sessions_auth_expired_banner(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        widgets::card_row()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex_1()
+                    .text_sm()
+                    .text_color(gpui::rgb(theme::status_error()))
+                    .child(text!(tr("settings-sessions-auth-expired"))),
+            )
+            .child(
+                self.application_target(
+                    || SettingsTarget::Account(AccountTarget::SessionsSignInAgain),
+                    widgets::secondary_button("account-sessions-sign-in-again")
+                        .debug_selector(|| "account-sessions-sign-in-again".into())
+                        .flex_none()
+                        .py_1p5()
+                        .tab_index(SESSIONS_TAB_INDEX)
+                        .on_click(cx.listener(|_this, _event, _window, cx| {
+                            cx.emit(SignOutRequested);
+                        }))
+                        .on_key_down(Self::on_press_key(
+                            |_this, cx| cx.emit(SignOutRequested),
+                            cx,
+                        ))
+                        .child(text!(tr("settings-sessions-sign-in-again"))),
+                ),
+            )
+            .into_any_element()
     }
 
     pub(super) fn render_sessions_section(&self, cx: &mut Context<Self>) -> Div {
@@ -422,21 +589,34 @@ impl SettingsScreen {
                     .gap_2()
                     .child(subsection_title(&tr("settings-sessions-title")))
                     .child(
-                        widgets::ghost_button("account-sessions-refresh")
-                            .debug_selector(|| "account-sessions-refresh".into())
-                            .py_1()
-                            .px_2()
-                            .when(!self.sessions.loading, |btn| {
-                                btn.on_click(cx.listener(|this, _event, _window, cx| {
-                                    this.load_account_sessions(cx);
-                                    cx.notify();
-                                }))
-                            })
-                            .child(text!(if self.sessions.loading {
-                                tr("settings-sessions-refreshing")
-                            } else {
-                                tr("settings-sessions-refresh")
-                            })),
+                        self.application_target(
+                            || SettingsTarget::Account(AccountTarget::SessionsRefresh),
+                            widgets::ghost_button("account-sessions-refresh")
+                                .debug_selector(|| "account-sessions-refresh".into())
+                                .py_1()
+                                .px_2()
+                                .tab_index(SESSIONS_TAB_INDEX)
+                                .when(!self.sessions.loading, |btn| {
+                                    btn.on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.load_account_sessions(cx);
+                                        cx.notify();
+                                    }))
+                                    .on_key_down(
+                                        Self::on_press_key(
+                                            |this, cx| {
+                                                this.load_account_sessions(cx);
+                                                cx.notify();
+                                            },
+                                            cx,
+                                        ),
+                                    )
+                                })
+                                .child(text!(if self.sessions.loading {
+                                    tr("settings-sessions-refreshing")
+                                } else {
+                                    tr("settings-sessions-refresh")
+                                })),
+                        ),
                     ),
             )
             .child(
@@ -446,31 +626,8 @@ impl SettingsScreen {
                     .child(text!(tr("settings-sessions-prerollout-note"))),
             );
 
-        if self.sessions.auth_rejected {
-            section = section.child(
-                widgets::card_row()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_sm()
-                            .text_color(gpui::rgb(theme::status_error()))
-                            .child(text!(tr("settings-sessions-auth-expired"))),
-                    )
-                    .child(
-                        widgets::secondary_button("account-sessions-sign-in-again")
-                            .debug_selector(|| "account-sessions-sign-in-again".into())
-                            .flex_none()
-                            .py_1p5()
-                            .on_click(cx.listener(|_this, _event, _window, cx| {
-                                cx.emit(SignOutRequested);
-                            }))
-                            .child(text!(tr("settings-account-sign-out"))),
-                    ),
-            );
+        if self.sessions.auth_rejected || self.account.auth_rejected {
+            section = section.child(self.render_sessions_auth_expired_banner(cx));
         } else if let Some(error) = &self.sessions.load_error {
             section = section.child(widgets::banner(widgets::Tone::Error, error.clone()));
         }
@@ -511,7 +668,7 @@ impl SettingsScreen {
             );
         }
 
-        if self.sessions.has_other_active_user_sessions || self.sessions.has_active_managed_hosts {
+        if !self.sessions.active.is_empty() {
             section = section.child(self.render_revoke_others_card(cx));
         }
 
@@ -527,6 +684,8 @@ impl SettingsScreen {
         row: &SessionDisplayRow,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let is_confirming =
+            self.sessions.confirm_revoke_id.as_deref() == Some(row.session_id.as_str());
         let is_revoking = self.sessions.revoking_id.as_deref() == Some(row.session_id.as_str());
         let action_disabled = self.sessions.revoking_id.is_some() || self.sessions.revoking_others;
 
@@ -551,7 +710,8 @@ impl SettingsScreen {
                     )),
             );
         }
-        title_row = title_row.child(widgets::status_badge(
+        title_row = title_row.child(session_status_badge(
+            format!("session-category-{}", row.session_id),
             row.category_label.clone(),
             if row.is_managed_host {
                 theme::accent()
@@ -560,7 +720,8 @@ impl SettingsScreen {
             },
         ));
         if row.is_current {
-            title_row = title_row.child(widgets::status_badge(
+            title_row = title_row.child(session_status_badge(
+                format!("session-current-{}", row.session_id),
                 tr("settings-sessions-current-badge"),
                 theme::status_success(),
             ));
@@ -607,27 +768,115 @@ impl SettingsScreen {
             let button_id =
                 SharedString::from(format!("account-session-revoke-{}", row.session_id));
             let debug_id = button_id.clone();
-            let mut btn = widgets::danger_outline_button(button_id)
-                .debug_selector(move || debug_id.to_string())
-                .flex_none()
-                .py_1()
-                .px_2p5()
-                .child(text!(
-                    id = format!("session-revoke-label-{}", row.session_id),
-                    if is_revoking {
-                        tr("settings-sessions-revoking")
-                    } else {
-                        tr("settings-sessions-revoke")
-                    }
-                ));
-            if action_disabled {
-                btn = btn.opacity(0.5);
+            let label = text!(
+                id = format!("session-revoke-label-{}", row.session_id),
+                if is_revoking {
+                    tr("settings-sessions-revoking")
+                } else if is_confirming {
+                    tr("settings-sessions-confirm-revoke")
+                } else {
+                    tr("settings-sessions-revoke")
+                }
+            );
+            let revoke_target_sid = sid.clone();
+            let revoke_btn = if is_confirming || is_revoking {
+                let mut btn = widgets::danger_button(button_id)
+                    .debug_selector(move || debug_id.to_string())
+                    .flex_none()
+                    .py_1()
+                    .px_2p5()
+                    .tab_index(SESSIONS_TAB_INDEX)
+                    .child(label);
+                if action_disabled {
+                    btn = btn.opacity(0.5);
+                } else {
+                    let click_sid = sid.clone();
+                    let key_sid = sid.clone();
+                    btn = btn
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.revoke_account_session(click_sid.clone(), cx);
+                        }))
+                        .on_key_down(Self::on_press_key(
+                            move |this, cx| this.revoke_account_session(key_sid.clone(), cx),
+                            cx,
+                        ));
+                }
+                self.application_target(
+                    move || {
+                        SettingsTarget::Account(AccountTarget::SessionRevoke(revoke_target_sid))
+                    },
+                    btn,
+                )
             } else {
-                btn = btn.on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.revoke_account_session(sid.clone(), cx);
-                }));
-            }
-            card = card.child(btn);
+                let mut btn = widgets::danger_outline_button(button_id)
+                    .debug_selector(move || debug_id.to_string())
+                    .flex_none()
+                    .py_1()
+                    .px_2p5()
+                    .tab_index(SESSIONS_TAB_INDEX)
+                    .child(label);
+                if action_disabled {
+                    btn = btn.opacity(0.5);
+                } else {
+                    let click_sid = sid.clone();
+                    let key_sid = sid.clone();
+                    btn = btn
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.revoke_account_session(click_sid.clone(), cx);
+                        }))
+                        .on_key_down(Self::on_press_key(
+                            move |this, cx| this.revoke_account_session(key_sid.clone(), cx),
+                            cx,
+                        ));
+                }
+                self.application_target(
+                    move || {
+                        SettingsTarget::Account(AccountTarget::SessionRevoke(revoke_target_sid))
+                    },
+                    btn,
+                )
+            };
+
+            let actions = div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .when(is_confirming, |actions| {
+                    let cancel_id = SharedString::from(format!(
+                        "account-session-cancel-revoke-{}",
+                        row.session_id
+                    ));
+                    let cancel_debug_id = cancel_id.clone();
+                    let cancel_sid = sid.clone();
+                    actions.child(
+                        self.application_target(
+                            move || {
+                                SettingsTarget::Account(AccountTarget::SessionCancelRevoke(
+                                    cancel_sid,
+                                ))
+                            },
+                            widgets::ghost_button(cancel_id)
+                                .debug_selector(move || cancel_debug_id.to_string())
+                                .py_1()
+                                .px_2()
+                                .tab_index(SESSIONS_TAB_INDEX)
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.cancel_revoke_account_session(cx);
+                                }))
+                                .on_key_down(Self::on_press_key(
+                                    Self::cancel_revoke_account_session,
+                                    cx,
+                                ))
+                                .child(text!(
+                                    id = format!("session-cancel-revoke-label-{}", row.session_id),
+                                    tr("settings-password-cancel")
+                                )),
+                        ),
+                    )
+                })
+                .child(revoke_btn);
+            card = card.child(actions);
         }
 
         card.into_any_element()
@@ -637,6 +886,7 @@ impl SettingsScreen {
         let can_submit = self.sessions.can_revoke_others()
             && !self.sessions.revoking_others
             && self.sessions.revoking_id.is_none();
+        let is_confirming = self.sessions.confirm_revoke_others;
 
         let mut left =
             div()
@@ -652,34 +902,101 @@ impl SettingsScreen {
 
         if self.sessions.has_active_managed_hosts {
             left = left.child(
-                widgets::checkbox(
-                    "account-sessions-include-managed-hosts",
-                    self.sessions.include_managed_hosts,
-                    tr("settings-sessions-include-managed-hosts"),
-                )
-                .debug_selector(|| "account-sessions-include-managed-hosts".into())
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.toggle_sessions_include_managed_hosts(cx);
-                })),
+                self.application_target(
+                    || SettingsTarget::Account(AccountTarget::SessionsIncludeManagedHosts),
+                    widgets::checkbox(
+                        "account-sessions-include-managed-hosts",
+                        self.sessions.include_managed_hosts,
+                        tr("settings-sessions-include-managed-hosts"),
+                    )
+                    .debug_selector(|| "account-sessions-include-managed-hosts".into())
+                    .tab_index(SESSIONS_TAB_INDEX)
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.toggle_sessions_include_managed_hosts(cx);
+                    }))
+                    .on_key_down(Self::on_press_key(
+                        Self::toggle_sessions_include_managed_hosts,
+                        cx,
+                    )),
+                ),
             );
         }
 
-        let mut button = widgets::secondary_button("account-sessions-revoke-others")
-            .debug_selector(|| "account-sessions-revoke-others".into())
-            .flex_none()
-            .py_1p5()
-            .child(text!(if self.sessions.revoking_others {
-                tr("settings-sessions-revoking-others")
-            } else {
-                tr("settings-sessions-revoke-others")
-            }));
-        if can_submit {
-            button = button.on_click(cx.listener(|this, _event, _window, cx| {
-                this.revoke_other_account_sessions(cx);
-            }));
+        let button_label = text!(if self.sessions.revoking_others {
+            tr("settings-sessions-revoking-others")
+        } else if is_confirming {
+            tr("settings-sessions-confirm-revoke-others")
         } else {
-            button = button.opacity(0.5);
-        }
+            tr("settings-sessions-revoke-others")
+        });
+        let revoke_others_btn = if is_confirming || self.sessions.revoking_others {
+            let mut button = widgets::danger_button("account-sessions-revoke-others")
+                .debug_selector(|| "account-sessions-revoke-others".into())
+                .flex_none()
+                .py_1p5()
+                .tab_index(SESSIONS_TAB_INDEX)
+                .child(button_label);
+            if can_submit {
+                button = button
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.revoke_other_account_sessions(cx);
+                    }))
+                    .on_key_down(Self::on_press_key(Self::revoke_other_account_sessions, cx));
+            } else {
+                button = button.opacity(0.5);
+            }
+            self.application_target(
+                || SettingsTarget::Account(AccountTarget::SessionsRevokeOthers),
+                button,
+            )
+        } else {
+            let mut button = widgets::secondary_button("account-sessions-revoke-others")
+                .debug_selector(|| "account-sessions-revoke-others".into())
+                .flex_none()
+                .py_1p5()
+                .tab_index(SESSIONS_TAB_INDEX)
+                .child(button_label);
+            if can_submit {
+                button = button
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.revoke_other_account_sessions(cx);
+                    }))
+                    .on_key_down(Self::on_press_key(Self::revoke_other_account_sessions, cx));
+            } else {
+                button = button.opacity(0.5);
+            }
+            self.application_target(
+                || SettingsTarget::Account(AccountTarget::SessionsRevokeOthers),
+                button,
+            )
+        };
+
+        let actions = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .when(is_confirming, |actions| {
+                actions.child(
+                    self.application_target(
+                        || SettingsTarget::Account(AccountTarget::SessionsCancelRevokeOthers),
+                        widgets::ghost_button("account-sessions-cancel-revoke-others")
+                            .debug_selector(|| "account-sessions-cancel-revoke-others".into())
+                            .py_1p5()
+                            .px_2()
+                            .tab_index(SESSIONS_TAB_INDEX)
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.cancel_revoke_other_account_sessions(cx);
+                            }))
+                            .on_key_down(Self::on_press_key(
+                                Self::cancel_revoke_other_account_sessions,
+                                cx,
+                            ))
+                            .child(text!(tr("settings-password-cancel"))),
+                    ),
+                )
+            })
+            .child(revoke_others_btn);
 
         widgets::card_row()
             .flex()
@@ -687,20 +1004,25 @@ impl SettingsScreen {
             .justify_between()
             .gap_4()
             .child(left)
-            .child(button)
+            .child(actions)
     }
 
     fn render_ended_sessions_block(&self, cx: &mut Context<Self>) -> Div {
         let mut block = div().flex().flex_col().gap_2().child(
-            widgets::ghost_button("account-sessions-ended-toggle")
-                .debug_selector(|| "account-sessions-ended-toggle".into())
-                .self_start()
-                .py_1()
-                .px_2()
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.toggle_sessions_ended(cx);
-                }))
-                .child(text!(self.sessions.ended_toggle_label.clone())),
+            self.application_target(
+                || SettingsTarget::Account(AccountTarget::SessionsEndedToggle),
+                widgets::ghost_button("account-sessions-ended-toggle")
+                    .debug_selector(|| "account-sessions-ended-toggle".into())
+                    .self_start()
+                    .py_1()
+                    .px_2()
+                    .tab_index(SESSIONS_TAB_INDEX)
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.toggle_sessions_ended(cx);
+                    }))
+                    .on_key_down(Self::on_press_key(Self::toggle_sessions_ended, cx))
+                    .child(text!(self.sessions.ended_toggle_label.clone())),
+            ),
         );
 
         if self.sessions.show_ended {
@@ -737,12 +1059,17 @@ impl SettingsScreen {
                     )),
             );
         }
-        title_row = title_row.child(widgets::status_badge(
+        title_row = title_row.child(session_status_badge(
+            format!("session-ended-category-{}", row.session_id),
             row.category_label.clone(),
             theme::text_muted(),
         ));
         if let Some(reason) = &row.reason_label {
-            title_row = title_row.child(widgets::status_badge(reason.clone(), theme::text_faint()));
+            title_row = title_row.child(session_status_badge(
+                format!("session-ended-reason-{}", row.session_id),
+                reason.clone(),
+                theme::text_faint(),
+            ));
         }
 
         let dates_row = div()
@@ -793,6 +1120,7 @@ mod tests {
             session_id: id.into(),
             category: category.into(),
             is_current,
+            is_active: None,
             client_app: client_app.map(str::to_owned),
             device_name: (category == CATEGORY_MANAGED_WORK_HOST)
                 .then(|| "Work Sandbox".to_owned()),
@@ -815,7 +1143,7 @@ mod tests {
         assert_eq!(client_app_label(Some("proxy")).as_ref(), "Maple Proxy");
         assert_eq!(
             client_app_label(Some("managed_work_host")).as_ref(),
-            "Remote computer"
+            "Cloud sandbox"
         );
         assert_eq!(client_app_label(None).as_ref(), "Maple session");
         assert_eq!(client_app_label(Some("unknown")).as_ref(), "Maple session");
@@ -823,8 +1151,38 @@ mod tests {
         assert_eq!(category_label("user").as_ref(), "Device");
         assert_eq!(
             category_label("managed_work_host").as_ref(),
-            "Remote computer"
+            "Cloud sandbox"
         );
+    }
+
+    #[test]
+    fn is_session_active_prefers_server_computed_flag_over_skewed_client_clock() {
+        let now = 1_750_000_000;
+        let mut server_active_with_skewed_clock = sample_session(
+            "skew-active",
+            "user",
+            false,
+            Some("work"),
+            now - 100,
+            now - 10, // local clock thinks it expired
+            None,
+            None,
+        );
+        server_active_with_skewed_clock.is_active = Some(true);
+        assert!(is_session_active(&server_active_with_skewed_clock, now));
+
+        let mut server_ended_with_skewed_clock = sample_session(
+            "skew-ended",
+            "user",
+            false,
+            Some("work"),
+            now - 100,
+            now + 3600, // local clock thinks it's active
+            None,
+            None,
+        );
+        server_ended_with_skewed_clock.is_active = Some(false);
+        assert!(!is_session_active(&server_ended_with_skewed_clock, now));
     }
 
     #[test]
@@ -933,20 +1291,23 @@ mod tests {
         assert_eq!(state.ended[1].session_id, "revoked-chat");
         assert_eq!(state.ended[1].reason_label.as_deref(), Some("Signed out"));
 
-        assert!(state.has_other_active_user_sessions);
         assert!(state.has_active_managed_hosts);
         assert!(!state.include_managed_hosts);
         assert!(state.can_revoke_others());
     }
 
     #[test]
-    fn include_managed_hosts_gates_revoke_others_when_only_managed_hosts_exist() {
+    fn revoke_others_stays_available_whenever_active_sessions_exist_and_resets_sandbox_checkbox() {
         let _guard = TestLocalizationGuard::enable();
-        let now = 1_750_000_000;
+        let now = chrono::Utc::now().timestamp();
         let messages = MessageCache::default();
         let mut state = SessionsState::new();
-        state.raw = Some(vec![
-            sample_session(
+        assert!(!state.can_revoke_others());
+
+        // Even with only the current durable session (e.g. to revoke invisible
+        // pre-rollout legacy tokens), Sign out other devices remains available.
+        state.set_sessions(
+            vec![sample_session(
                 "current-work",
                 "user",
                 true,
@@ -955,27 +1316,60 @@ mod tests {
                 now + 3600,
                 None,
                 None,
-            ),
-            sample_session(
-                "host-active",
-                CATEGORY_MANAGED_WORK_HOST,
-                false,
-                Some(CATEGORY_MANAGED_WORK_HOST),
-                now - 20,
+            )],
+            &messages,
+        );
+        assert!(!state.has_active_managed_hosts);
+        assert!(!state.include_managed_hosts);
+        assert!(state.can_revoke_others());
+
+        // When a cloud sandbox is active, include_managed_hosts defaults false
+        // and resets to false if active cloud sandboxes drop to 0.
+        state.set_sessions(
+            vec![
+                sample_session(
+                    "current-work",
+                    "user",
+                    true,
+                    Some("work"),
+                    now - 50,
+                    now + 3600,
+                    None,
+                    None,
+                ),
+                sample_session(
+                    "host-active",
+                    CATEGORY_MANAGED_WORK_HOST,
+                    false,
+                    Some(CATEGORY_MANAGED_WORK_HOST),
+                    now - 20,
+                    now + 3600,
+                    None,
+                    None,
+                ),
+            ],
+            &messages,
+        );
+        assert!(state.has_active_managed_hosts);
+        assert!(!state.include_managed_hosts);
+        assert!(state.can_revoke_others());
+
+        state.include_managed_hosts = true;
+        state.set_sessions(
+            vec![sample_session(
+                "current-work",
+                "user",
+                true,
+                Some("work"),
+                now - 50,
                 now + 3600,
                 None,
                 None,
-            ),
-        ]);
-        state.rebuild_rows_at(now, &messages);
-
-        assert!(!state.has_other_active_user_sessions);
-        assert!(state.has_active_managed_hosts);
+            )],
+            &messages,
+        );
+        assert!(!state.has_active_managed_hosts);
         assert!(!state.include_managed_hosts);
-        assert!(!state.can_revoke_others());
-
-        state.include_managed_hosts = true;
-        assert!(state.can_revoke_others());
     }
 
     #[test]
