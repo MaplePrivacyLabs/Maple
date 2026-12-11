@@ -48,6 +48,27 @@ transport; protected routes are not ordinary plaintext `fetch`, `curl`, or
   new-server and new-client / old-server behavior when they can update
   independently; gate or stage incompatible changes.
 
+### Durable sessions and managed-host isolation
+
+- User sessions (`category = "user"`) and managed work host grants
+  (`category = "managed_work_host"`) are persisted as AEAD-sealed rows in
+  `auth_sessions` bound to `(session_id, user_id, project_id, deployment, category)`.
+  Authorization always checks the authenticated ciphertext rather than mutable
+  SQL index columns.
+- Managed-host access tokens use distinct audiences, never carry or construct
+  `AuthContext`, and are admitted only on explicitly allowlisted capability
+  routes (`validate_user_or_managed_host_jwt_for` and the explicit path
+  allowlist in `src/web/openai_auth.rs`, which fails closed on any unknown path).
+- Password changes and seed-preserving password resets mark active sessions
+  revoked with `RevocationReason::PasswordChanged` (preserving 90-day audit
+  history), clear only managed-host relay leases/admissions, and advance
+  `users.legacy_tokens_revoked_before` so pre-rollout stateless tokens fail
+  closed; destructive password resets wipe `auth_sessions` and all
+  `remote_enrollment_records` in the same transaction.
+- `POST /v1/sessions/revoke-others` and legacy stateless `POST /logout` also
+  advance `users.legacy_tokens_revoked_before`. `ALLOW_LEGACY_STATELESS_USER_TOKENS`
+  controls whether pre-rollout stateless tokens without `sid` are accepted at all.
+
 ### Request limits
 
 `src/web/rate_limit.rs` holds every request limit. Limits run on the inner

@@ -28,6 +28,9 @@ pub const MANAGED_HOST_REDEEM_POP_DOMAIN: &[u8] = b"maple.managed-host.redeem.v1
 /// Domain separation prefix for `POST /auth/managed-host/refresh` PoP signatures.
 pub const MANAGED_HOST_REFRESH_POP_DOMAIN: &[u8] = b"maple.managed-host.refresh.v1\0";
 
+/// Domain separation prefix for `POST /auth/managed-host/logout` PoP signatures.
+pub const MANAGED_HOST_LOGOUT_POP_DOMAIN: &[u8] = b"maple.managed-host.logout.v1\0";
+
 const MAX_MANAGED_HOST_HANDOFF_GRANT_BYTES: usize = 4 * 1024;
 const MAX_DEVICE_NAME_CHARS: usize = 128;
 
@@ -314,6 +317,30 @@ impl fmt::Debug for ManagedHostRefreshResponse {
     }
 }
 
+/// Guest request body for `POST /auth/managed-host/logout`.
+///
+/// `signature` is redacted from [`fmt::Debug`] and zeroized on drop.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedHostLogoutRequest {
+    pub signature: String,
+}
+
+impl fmt::Debug for ManagedHostLogoutRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ManagedHostLogoutRequest")
+            .field("signature", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Guest response from `POST /auth/managed-host/logout`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManagedHostLogoutResponse {
+    pub session_id: Uuid,
+    pub revoked_at: i64,
+}
+
 /// Summary of one managed-host grant returned by `GET /v1/managed-hosts`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ManagedHostGrantSummary {
@@ -351,6 +378,8 @@ pub struct SessionSummary {
     pub session_id: Uuid,
     pub category: String,
     pub is_current: bool,
+    #[serde(default)]
+    pub is_active: bool,
     #[serde(default)]
     pub client_app: Option<String>,
     #[serde(default)]
@@ -569,6 +598,25 @@ pub fn build_managed_host_refresh_pop_message(
 ) -> Result<Vec<u8>> {
     build_pop_message(
         MANAGED_HOST_REFRESH_POP_DOMAIN,
+        refresh_token,
+        transport_session_id,
+        transport_request_id,
+        host_public_key,
+        "refresh_token",
+    )
+}
+
+/// Builds the canonical `maple.managed-host.logout.v1` PoP signing message:
+///
+/// `b"maple.managed-host.logout.v1\0" || sha256_hex(refresh_token) || "\0" || transport_session_id || "\0" || transport_request_id || "\0" || host_public_key`
+pub fn build_managed_host_logout_pop_message(
+    refresh_token: &str,
+    transport_session_id: &str,
+    transport_request_id: &str,
+    host_public_key: &str,
+) -> Result<Vec<u8>> {
+    build_pop_message(
+        MANAGED_HOST_LOGOUT_POP_DOMAIN,
         refresh_token,
         transport_session_id,
         transport_request_id,
@@ -877,6 +925,170 @@ mod tests {
     }
 
     #[test]
+    fn canonical_logout_pop_vector_layout_sign_and_verify_strict() {
+        let key = rfc8032_key();
+        let refresh_token = "eyJhbGciOiJFUzI1NksifQ.eyJzaWQiOiIxMjMifQ.bG9nb3V0";
+        let token_hash = sha256_hex(refresh_token.as_bytes());
+
+        let message = build_managed_host_logout_pop_message(
+            refresh_token,
+            TEST_SESSION_ID,
+            TEST_REQUEST_ID,
+            RFC8032_PUBKEY_HEX,
+        )
+        .unwrap();
+
+        let expected = format!(
+            "maple.managed-host.logout.v1\0{token_hash}\0{TEST_SESSION_ID}\0{TEST_REQUEST_ID}\0{RFC8032_PUBKEY_HEX}"
+        );
+        assert_eq!(message, expected.as_bytes());
+        assert_eq!(message.len(), 29 + 64 + 1 + 32 + 1 + 32 + 1 + 64);
+
+        let signature_hex = key.sign_pop_hex(&message).unwrap();
+        verify_managed_host_pop_strict(RFC8032_PUBKEY_HEX, &message, &signature_hex).unwrap();
+
+        // Cross-domain rejection: logout signature must not verify as refresh or redeem.
+        let refresh_message = build_managed_host_refresh_pop_message(
+            refresh_token,
+            TEST_SESSION_ID,
+            TEST_REQUEST_ID,
+            RFC8032_PUBKEY_HEX,
+        )
+        .unwrap();
+        assert!(verify_managed_host_pop_strict(
+            RFC8032_PUBKEY_HEX,
+            &refresh_message,
+            &signature_hex
+        )
+        .is_err());
+        let redeem_message = build_managed_host_redeem_pop_message(
+            refresh_token,
+            TEST_SESSION_ID,
+            TEST_REQUEST_ID,
+            RFC8032_PUBKEY_HEX,
+        )
+        .unwrap();
+        assert!(verify_managed_host_pop_strict(
+            RFC8032_PUBKEY_HEX,
+            &redeem_message,
+            &signature_hex
+        )
+        .is_err());
+    }
+
+    /// Shared golden PoP test vector pinned identically in
+    /// `services/opensecret/src/auth_sessions.rs` so CI detects any drift in
+    /// domain separation, field ordering, encoding, or Ed25519 signing.
+    #[test]
+    fn shared_golden_pop_test_vector_matches_opensecret_byte_for_byte() {
+        const GOLDEN_SEED: [u8; 32] = [0x42u8; 32];
+        const GOLDEN_TOKEN: &str = "golden-pop-token-v1";
+        const GOLDEN_TOKEN_SHA256: &str =
+            "094f9e8045fdb58e1cb92e936ff05b04e6d4df1278c8f6ab074c7e1cbbdc5f04";
+        const GOLDEN_SESSION_ID: &str = "0102030405060708090a0b0c0d0e0f10";
+        const GOLDEN_REQUEST_ID: &str = "1112131415161718191a1b1c1d1e1f20";
+        const GOLDEN_HOST_PUBKEY: &str =
+            "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12";
+
+        const GOLDEN_REDEEM_MSG_SHA256: &str =
+            "750fda346007d790f40b8d6e3ad9f559976f64b6aa0182a6383b5ddf94e2b8dc";
+        const GOLDEN_REDEEM_SIG: &str =
+            "6757dcaad4e4f68d1b4cd161cedbce16cfb148c60d82e9fc523d1efcec7fe666\
+             56061e5df2c6d4f197184cab5c3b27193e499698099e30075b77d9fc85c34a0e";
+
+        const GOLDEN_REFRESH_MSG_SHA256: &str =
+            "d06e095f31e48275b68328ed07505a9bd51bcfe36b4a67179ad534a2ab4af8aa";
+        const GOLDEN_REFRESH_SIG: &str =
+            "6bc11089e58a81c8d174425f68333b1c9ecb1467aeae45c881fd09c677df8826\
+             9f7c317e234d8ce458f0b9deec3b85c5ba3cabd88147ba9047e8a2ecce8e9808";
+
+        const GOLDEN_LOGOUT_MSG_SHA256: &str =
+            "73b41df0127e86d117ad1e98afce7b9f25abc8a25bde14ac0ccc2903d1e677c9";
+        const GOLDEN_LOGOUT_SIG: &str =
+            "15d60534595c84cc36f9a9194ffe81cbb0546657fef5035eac8bdb361719bc48\
+             09a5d05c9ec648991078fdd90bf3f6d65e30e9b0a55caa214194a0bf5f6f5907";
+
+        let key = Ed25519ManagedHostKey::from_seed(GOLDEN_SEED).unwrap();
+        assert_eq!(key.host_public_key_hex(), GOLDEN_HOST_PUBKEY);
+        assert_eq!(sha256_hex(GOLDEN_TOKEN.as_bytes()), GOLDEN_TOKEN_SHA256);
+
+        let redeem_msg = build_managed_host_redeem_pop_message(
+            GOLDEN_TOKEN,
+            GOLDEN_SESSION_ID,
+            GOLDEN_REQUEST_ID,
+            GOLDEN_HOST_PUBKEY,
+        )
+        .unwrap();
+        assert_eq!(
+            redeem_msg,
+            format!(
+                "maple.managed-host.redeem.v1\0{GOLDEN_TOKEN_SHA256}\0{GOLDEN_SESSION_ID}\0{GOLDEN_REQUEST_ID}\0{GOLDEN_HOST_PUBKEY}"
+            )
+            .as_bytes()
+        );
+        assert_eq!(sha256_hex(&redeem_msg), GOLDEN_REDEEM_MSG_SHA256);
+        let redeem_sig = key.sign_pop_hex(&redeem_msg).unwrap();
+        assert_eq!(redeem_sig, GOLDEN_REDEEM_SIG);
+        verify_managed_host_pop_strict(GOLDEN_HOST_PUBKEY, &redeem_msg, &redeem_sig).unwrap();
+
+        let refresh_msg = build_managed_host_refresh_pop_message(
+            GOLDEN_TOKEN,
+            GOLDEN_SESSION_ID,
+            GOLDEN_REQUEST_ID,
+            GOLDEN_HOST_PUBKEY,
+        )
+        .unwrap();
+        assert_eq!(
+            refresh_msg,
+            format!(
+                "maple.managed-host.refresh.v1\0{GOLDEN_TOKEN_SHA256}\0{GOLDEN_SESSION_ID}\0{GOLDEN_REQUEST_ID}\0{GOLDEN_HOST_PUBKEY}"
+            )
+            .as_bytes()
+        );
+        assert_eq!(sha256_hex(&refresh_msg), GOLDEN_REFRESH_MSG_SHA256);
+        let refresh_sig = key.sign_pop_hex(&refresh_msg).unwrap();
+        assert_eq!(refresh_sig, GOLDEN_REFRESH_SIG);
+        verify_managed_host_pop_strict(GOLDEN_HOST_PUBKEY, &refresh_msg, &refresh_sig).unwrap();
+
+        let logout_msg = build_managed_host_logout_pop_message(
+            GOLDEN_TOKEN,
+            GOLDEN_SESSION_ID,
+            GOLDEN_REQUEST_ID,
+            GOLDEN_HOST_PUBKEY,
+        )
+        .unwrap();
+        assert_eq!(
+            logout_msg,
+            format!(
+                "maple.managed-host.logout.v1\0{GOLDEN_TOKEN_SHA256}\0{GOLDEN_SESSION_ID}\0{GOLDEN_REQUEST_ID}\0{GOLDEN_HOST_PUBKEY}"
+            )
+            .as_bytes()
+        );
+        assert_eq!(sha256_hex(&logout_msg), GOLDEN_LOGOUT_MSG_SHA256);
+        let logout_sig = key.sign_pop_hex(&logout_msg).unwrap();
+        assert_eq!(logout_sig, GOLDEN_LOGOUT_SIG);
+        verify_managed_host_pop_strict(GOLDEN_HOST_PUBKEY, &logout_msg, &logout_sig).unwrap();
+
+        // Cross-domain signatures must never verify across domains.
+        assert!(verify_managed_host_pop_strict(
+            GOLDEN_HOST_PUBKEY,
+            &refresh_msg,
+            GOLDEN_REDEEM_SIG
+        )
+        .is_err());
+        assert!(verify_managed_host_pop_strict(
+            GOLDEN_HOST_PUBKEY,
+            &logout_msg,
+            GOLDEN_REFRESH_SIG
+        )
+        .is_err());
+        assert!(
+            verify_managed_host_pop_strict(GOLDEN_HOST_PUBKEY, &redeem_msg, GOLDEN_LOGOUT_SIG)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn pop_message_builders_reject_malformed_inputs() {
         assert!(build_managed_host_redeem_pop_message(
             "",
@@ -904,6 +1116,13 @@ mod tests {
             TEST_SESSION_ID,
             TEST_REQUEST_ID,
             &RFC8032_PUBKEY_HEX.to_uppercase()
+        )
+        .is_err());
+        assert!(build_managed_host_logout_pop_message(
+            "",
+            TEST_SESSION_ID,
+            TEST_REQUEST_ID,
+            RFC8032_PUBKEY_HEX
         )
         .is_err());
     }
@@ -1009,6 +1228,13 @@ mod tests {
         assert!(!dbg.contains(secret_refresh));
         assert!(dbg.contains("[REDACTED]"));
 
+        let logout_req = ManagedHostLogoutRequest {
+            signature: secret_sig.clone(),
+        };
+        let dbg = format!("{logout_req:?}");
+        assert!(!dbg.contains(&secret_sig));
+        assert!(dbg.contains("[REDACTED]"));
+
         let key = rfc8032_key();
         let dbg = format!("{key:?}");
         assert!(!dbg.contains(RFC8032_SEED_HEX));
@@ -1078,6 +1304,45 @@ mod tests {
         let revoke: RevokeManagedHostResponse = serde_json::from_value(revoke_json).unwrap();
         assert_eq!(revoke.session_id, sid);
         assert_eq!(revoke.revoked_at, 2000);
+
+        // Managed-host logout request rejects unknown fields and response parses exact wire fields.
+        assert!(
+            serde_json::from_value::<ManagedHostLogoutRequest>(serde_json::json!({
+                "signature": "ab".repeat(64),
+                "unexpected": true
+            }))
+            .is_err()
+        );
+        let logout_resp: ManagedHostLogoutResponse = serde_json::from_value(serde_json::json!({
+            "session_id": sid,
+            "revoked_at": 2500
+        }))
+        .unwrap();
+        assert_eq!(logout_resp.session_id, sid);
+        assert_eq!(logout_resp.revoked_at, 2500);
+
+        // SessionSummary parses additive `is_active` and defaults to `false` when omitted.
+        let active_summary: SessionSummary = serde_json::from_value(serde_json::json!({
+            "session_id": sid,
+            "category": "managed_work_host",
+            "is_current": false,
+            "is_active": true,
+            "approved_at": 1000,
+            "last_refreshed_at": 1500,
+            "inactivity_expires_at": 2593500
+        }))
+        .unwrap();
+        assert!(active_summary.is_active);
+        let legacy_summary: SessionSummary = serde_json::from_value(serde_json::json!({
+            "session_id": sid,
+            "category": "user",
+            "is_current": true,
+            "approved_at": 1000,
+            "last_refreshed_at": 1500,
+            "inactivity_expires_at": 2593500
+        }))
+        .unwrap();
+        assert!(!legacy_summary.is_active);
     }
 
     #[test]

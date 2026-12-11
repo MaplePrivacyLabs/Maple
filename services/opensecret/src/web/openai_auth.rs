@@ -1,7 +1,8 @@
 use crate::auth_sessions::ManagedHostCapability;
+use crate::db::DBError;
 use crate::jwt::{
     authenticate_managed_host_access_token, peek_signed_token_audience,
-    validate_access_token_for_auth, verify_durable_user_session, AuthContext,
+    validate_access_token_for_auth_with_iat, verify_durable_user_session, AuthContext,
     TRANSPORT_V2_MANAGED_HOST_ACCESS, TRANSPORT_V2_USER_ACCESS,
 };
 use crate::transport_v2::envelope::{Credential, CredentialKind};
@@ -82,12 +83,14 @@ pub async fn validate_openai_auth(
     if peek_signed_token_audience(token, &data)
         .is_ok_and(|aud| aud == TRANSPORT_V2_MANAGED_HOST_ACCESS)
     {
-        let required_capability =
-            if req.uri().path() == "/v1/models" || req.uri().path() == "/v1/models/catalog" {
-                ManagedHostCapability::ModelsAndCatalog
-            } else {
-                ManagedHostCapability::Inference
-            };
+        let required_capability = match req.uri().path() {
+            "/v1/models" | "/v1/models/catalog" => ManagedHostCapability::ModelsAndCatalog,
+            "/v1/chat/completions"
+            | "/v1/embeddings"
+            | "/v1/audio/speech"
+            | "/v1/audio/transcriptions" => ManagedHostCapability::Inference,
+            _ => return ApiError::InvalidJwt.into_response(),
+        };
         return match authenticate_managed_host_access_token(&data, token, required_capability).await
         {
             Ok((user, managed_host)) => {
@@ -100,8 +103,8 @@ pub async fn validate_openai_auth(
         };
     }
 
-    let (claims, access_token_expired) =
-        match validate_access_token_for_auth(token, &data, TRANSPORT_V2_USER_ACCESS) {
+    let (claims, issued_at, access_token_expired) =
+        match validate_access_token_for_auth_with_iat(token, &data, TRANSPORT_V2_USER_ACCESS) {
             Ok(validation) => validation,
             Err(_) => return ApiError::InvalidJwt.into_response(),
         };
@@ -119,8 +122,9 @@ pub async fn validate_openai_auth(
         }
     };
 
-    let user = match data.get_user(user_uuid).await {
+    let user = match data.db.get_user_by_uuid(user_uuid) {
         Ok(user) => user,
+        Err(DBError::UserNotFound) => return ApiError::InvalidJwt.into_response(),
         Err(e) => {
             tracing::error!("Error getting user: {:?}", e);
             return ApiError::InternalServerError.into_response();
@@ -140,7 +144,7 @@ pub async fn validate_openai_auth(
         return ApiError::InvalidJwt.into_response();
     }
 
-    let durable_session = match verify_durable_user_session(&data, &user, &claims) {
+    let durable_session = match verify_durable_user_session(&data, &user, &claims, issued_at) {
         Ok(durable_session) => durable_session,
         Err(err) => return err.into_response(),
     };

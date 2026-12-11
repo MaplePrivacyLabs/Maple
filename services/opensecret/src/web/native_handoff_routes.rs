@@ -4,10 +4,12 @@ use axum::{
     extract::State, http::HeaderMap, middleware::from_fn_with_state, response::Response,
     routing::post, Extension, Router,
 };
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::{
+    auth_sessions::{DurableUserSession, SessionBinding, SessionCategory},
     client_app::ClientApp,
     db::DBError,
     jwt::{
@@ -71,6 +73,7 @@ async fn create_native_handoff_grant(
     Extension(session): Extension<TransportSession>,
     Extension(user): Extension<User>,
     Extension(auth_context): Extension<AuthContext>,
+    durable_session: Option<Extension<DurableUserSession>>,
     Decrypted(request): Decrypted<NativeHandoffGrantRequest>,
 ) -> Result<Response, ApiError> {
     let target_session_id =
@@ -78,6 +81,7 @@ async fn create_native_handoff_grant(
     let mut issued = issue_native_handoff_grant(
         &user,
         &auth_context,
+        durable_session.map(|Extension(s)| s.session_id),
         target_session_id,
         request.native_request_id,
         &app_state,
@@ -111,7 +115,7 @@ async fn redeem_native_handoff(
         return Err(ApiError::BadRequest);
     }
 
-    let (user_id, auth_context) =
+    let (user_id, auth_context, issuing_user_sid) =
         validate_native_handoff_grant(&request.grant, session_id, request_id, &app_state)?;
     let user = app_state
         .db
@@ -125,6 +129,38 @@ async fn redeem_native_handoff(
             .verify_seed_wrap_for_auth_context(&user, &auth_context)
             .is_err()
     {
+        return Err(ApiError::InvalidJwt);
+    }
+
+    if let Some(usid) = issuing_user_sid {
+        let Some(row) = app_state
+            .db
+            .get_auth_session(usid)
+            .map_err(|_| ApiError::InternalServerError)?
+        else {
+            return Err(ApiError::InvalidJwt);
+        };
+        if row.user_id != user.uuid
+            || row.project_id != user.project_id
+            || row.category != SessionCategory::User.as_str()
+        {
+            return Err(ApiError::InvalidJwt);
+        }
+        let deployment = app_state.app_mode.to_string();
+        let binding = SessionBinding {
+            session_id: usid,
+            user_id: user.uuid,
+            project_id: user.project_id,
+            deployment: &deployment,
+            category: SessionCategory::User,
+        };
+        let record = binding
+            .open(&app_state.enclave_key, &row.ciphertext)
+            .map_err(|_| ApiError::InvalidJwt)?;
+        if !record.is_active(Utc::now().timestamp()) {
+            return Err(ApiError::InvalidJwt);
+        }
+    } else if !app_state.config.allow_legacy_stateless_user_tokens {
         return Err(ApiError::InvalidJwt);
     }
 

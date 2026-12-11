@@ -515,7 +515,9 @@ async fn recovery_wrap_loading_bounds_host_data_and_rejects_duplicate_slots() {
                 &request,
                 &old,
                 vec![9; 32],
-                replacement.clone()
+                replacement.clone(),
+                "local",
+                &[0u8; 32],
             ),
             Err(DBError::UserSeedWrappingError(
                 UserSeedWrappingError::InvalidRecoveryWrapping
@@ -646,7 +648,15 @@ async fn recovery_reset_rechecks_expiry_after_waiting_for_the_user_lock() {
         let request_snapshot = request.clone();
         worker = Some(std::thread::spawn(move || {
             let new_wrap = NewUserSeedWrapping::new(user.uuid,"password",vec![2;32],1,vec![3;32]);
-            db.complete_preserving_password_reset(&user,&request_snapshot,&wrap,vec![4;32],new_wrap)
+            db.complete_preserving_password_reset(
+                &user,
+                &request_snapshot,
+                &wrap,
+                vec![4; 32],
+                new_wrap,
+                "local",
+                &[0u8; 32],
+            )
         }));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {

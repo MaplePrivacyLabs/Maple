@@ -637,6 +637,7 @@ diesel::table! {
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
         project_id -> Int4,
+        legacy_tokens_revoked_before -> Nullable<Int8>,
     }
 }
 

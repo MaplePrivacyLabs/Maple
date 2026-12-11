@@ -8,10 +8,11 @@ use maple_sdk::{
 };
 use uuid::Uuid;
 
-fn assert_unauthorized(result: Result<impl std::fmt::Debug>, label: &str) {
+fn assert_unauthorized<T>(result: Result<T>, label: &str) {
     match result {
         Err(Error::Api { status: 401, .. }) | Err(Error::Authentication(_)) => {}
-        other => panic!("expected 401/Authentication error for {label}, got {other:?}"),
+        Ok(_) => panic!("expected 401/Authentication error for {label}, got Ok"),
+        Err(other) => panic!("expected 401/Authentication error for {label}, got Err({other:?})"),
     }
 }
 
@@ -82,9 +83,9 @@ async fn live_managed_host_handoff_pop_refresh_revocation_and_logout() -> Result
     let models = guest.get_models().await?;
     assert!(!models.data.is_empty());
     let _catalog = guest.get_model_catalog().await?;
-    let _devices = guest.list_remote_devices().await?;
 
-    // User-only routes are strictly denied (401).
+    // User-only routes are strictly denied (401), including GET /v1/remote/devices.
+    assert_unauthorized(guest.list_remote_devices().await, "GET /v1/remote/devices");
     assert_unauthorized(
         guest.get_private_key(None).await,
         "GET /protected/private_key",
@@ -123,6 +124,7 @@ async fn live_managed_host_handoff_pop_refresh_revocation_and_logout() -> Result
         .find(|s| s.is_current)
         .expect("controller session must be marked is_current");
     assert_eq!(current_work.category, "user");
+    assert!(current_work.is_active);
     assert_eq!(current_work.client_app.as_deref(), Some("work"));
     let chat_session = all_sessions
         .sessions
@@ -131,12 +133,14 @@ async fn live_managed_host_handoff_pop_refresh_revocation_and_logout() -> Result
         .expect("chat session must be visible in GET /v1/sessions");
     assert_eq!(chat_session.category, "user");
     assert!(!chat_session.is_current);
+    assert!(chat_session.is_active);
     let host_summary = all_sessions
         .sessions
         .iter()
         .find(|s| s.session_id == host_session_id)
         .expect("managed host must be visible in GET /v1/sessions");
     assert_eq!(host_summary.category, "managed_work_host");
+    assert!(host_summary.is_active);
     assert_eq!(
         host_summary.client_app.as_deref(),
         Some("managed_work_host")
@@ -190,6 +194,60 @@ async fn live_managed_host_handoff_pop_refresh_revocation_and_logout() -> Result
     assert_unauthorized(
         probe_revoked_host.get_user().await,
         "unexpired managed-host access token after revoke",
+    );
+
+    // Revoked host calling logout() hits 401 on the server and still clears local state cleanly.
+    guest.logout().await?;
+    assert!(!guest.is_managed_host_session()?);
+    assert!(guest.get_tokens()?.is_none());
+
+    // Mint & redeem a second managed host to exercise active managed-host self-logout
+    // via POST /auth/managed-host/logout with maple.managed-host.logout.v1 PoP.
+    let self_logout_guest = common::new_test_client(base_url.clone())?;
+    let prepared_self_logout = self_logout_guest.prepare_managed_host_handoff().await?;
+    let self_logout_key = Arc::new(Ed25519ManagedHostKey::generate()?);
+    let self_logout_grant = controller
+        .create_managed_host_grant(ManagedHostGrantRequest {
+            target_session_id: prepared_self_logout.session_id().to_string(),
+            target_request_id: prepared_self_logout.request_id().to_string(),
+            host_public_key: self_logout_key.host_public_key_hex(),
+            device_name: Some("Live M1 Self-Logout Sandbox".to_string()),
+        })
+        .await?;
+    let self_logout_session_id = self_logout_grant.session_id;
+    let self_logout_auth = self_logout_guest
+        .redeem_managed_host_handoff(
+            prepared_self_logout,
+            self_logout_grant.into_handoff_grant()?,
+            self_logout_key,
+        )
+        .await?;
+    let self_logout_access = self_logout_auth.access_token.clone();
+    assert_eq!(self_logout_guest.get_user().await?.user.id, registered.id);
+
+    self_logout_guest.logout().await?;
+    assert!(!self_logout_guest.is_managed_host_session()?);
+    assert!(self_logout_guest.get_tokens()?.is_none());
+
+    // Self-logged-out managed host is marked inactive in GET /v1/sessions and its
+    // unexpired access token is rejected immediately.
+    let sessions_after_self_logout = controller.list_sessions().await?;
+    let logged_out_host = sessions_after_self_logout
+        .sessions
+        .iter()
+        .find(|s| s.session_id == self_logout_session_id)
+        .expect("self-logged-out managed host must remain in session history");
+    assert!(!logged_out_host.is_active);
+    assert!(logged_out_host.revoked_at.is_some());
+
+    let probe_self_logged_out_host = common::new_test_client(base_url.clone())?;
+    probe_self_logged_out_host
+        .perform_attestation_handshake()
+        .await?;
+    probe_self_logged_out_host.set_tokens(self_logout_access, None)?;
+    assert_unauthorized(
+        probe_self_logged_out_host.get_user().await,
+        "unexpired managed-host access token after managed-host logout",
     );
 
     // Controller logout -> unexpired user access token is rejected immediately.

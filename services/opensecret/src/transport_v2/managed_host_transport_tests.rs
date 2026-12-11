@@ -1,6 +1,12 @@
 // Included in gateway::tests to drive the full production Transport V2
 // application router against disposable migrated Postgres.
 
+fn unique_test_signing_key(marker: uuid::Uuid, tag: &str) -> ed25519_dalek::SigningKey {
+    use sha2::{Digest, Sha256};
+    let seed: [u8; 32] = Sha256::digest(format!("managed-host-e2e:{marker}:{tag}")).into();
+    ed25519_dalek::SigningKey::from_bytes(&seed)
+}
+
 async fn gateway_json_request(
     gateway: &Router<()>,
     session: &TestSession,
@@ -34,6 +40,31 @@ async fn gateway_json_request_with_headers(
     credential: Option<Credential>,
     extra_headers: &[(&str, &str)],
 ) -> (u16, serde_json::Value) {
+    let (status, _headers, json) = gateway_json_request_full(
+        gateway,
+        session,
+        request_id,
+        method,
+        target,
+        payload,
+        credential,
+        extra_headers,
+    )
+    .await;
+    (status, json)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn gateway_json_request_full(
+    gateway: &Router<()>,
+    session: &TestSession,
+    request_id: RequestId,
+    method: &str,
+    target: &str,
+    payload: Option<&serde_json::Value>,
+    credential: Option<Credential>,
+    extra_headers: &[(&str, &str)],
+) -> (u16, Vec<LogicalHeader>, serde_json::Value) {
     let mut headers = if payload.is_some() {
         vec![
             LogicalHeader::new("content-type".to_string(), "application/json".to_string()).unwrap(),
@@ -85,7 +116,7 @@ async fn gateway_json_request_with_headers(
         serde_json::from_slice(&body)
             .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&body).into()))
     };
-    (start.status(), json)
+    (start.status(), start.headers().to_vec(), json)
 }
 
 #[tokio::test]
@@ -93,19 +124,21 @@ async fn gateway_json_request_with_headers(
 async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
     use crate::{
         auth_sessions::{
-            managed_host_redeem_pop_message, managed_host_refresh_pop_message,
-            new_managed_host_session_record, SessionBinding, SessionCategory,
-            MAX_ACTIVE_SESSIONS_PER_CATEGORY,
+            managed_host_logout_pop_message, managed_host_redeem_pop_message,
+            managed_host_refresh_pop_message, new_managed_host_session_record, RevocationReason,
+            SessionBinding, SessionCategory, MAX_ACTIVE_SESSIONS_PER_CATEGORY,
         },
-        db::setup_test_db,
-        jwt::{issue_durable_user_tokens, NewToken, TokenType},
+        db::{setup_test_db, DBError},
+        jwt::{
+            issue_durable_user_tokens, NewToken, TokenType, TRANSPORT_V2_MANAGED_HOST_ACCESS,
+        },
         login_routes::RegisterCredentials,
         models::{
             auth_sessions::NewAuthSessionRow, org_projects::NewOrgProject, orgs::NewOrg,
             schema::auth_sessions,
         },
-        web::remote::{relay, types::*},
-        AppMode, AppStateBuilder,
+        web::remote::{register_inner_with_session, relay, types::*},
+        ApiError, AppMode, AppStateBuilder,
     };
     use diesel::{ExpressionMethods, QueryDsl, RunQueryDsl};
     use ed25519_dalek::{Signer, SigningKey};
@@ -349,9 +382,9 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
     )
     .await;
     assert_eq!(status, 200);
-    let host_signing = SigningKey::from_bytes(&[0x51; 32]);
+    let host_signing = unique_test_signing_key(marker, "host-1");
     let host_pubkey = hex::encode(host_signing.verifying_key().to_bytes());
-    let other_signing = SigningKey::from_bytes(&[0x52; 32]);
+    let other_signing = unique_test_signing_key(marker, "other-1");
     let other_pubkey = hex::encode(other_signing.verifying_key().to_bytes());
     let redeem_rid_0 = next_rid();
     let (status, _) = gateway_json_request(
@@ -366,10 +399,25 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
             "host_public_key": host_pubkey,
             "device_name": "Sandbox 1",
         })),
-        Some(Credential::new(CredentialKind::Bearer, legacy_access).unwrap()),
+        Some(Credential::new(CredentialKind::Bearer, legacy_access.clone()).unwrap()),
     )
     .await;
     assert_eq!(status, 401);
+    // Legacy stateless refresh transparently upgrades before cutoff is advanced.
+    let (status, upgraded) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "POST",
+        "/refresh",
+        None,
+        Some(Credential::new(CredentialKind::Resumption, legacy_refresh.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(upgraded["access_token"].as_str().is_some());
+    // Legacy stateless POST /logout advances users.legacy_tokens_revoked_before
+    // so both the legacy access and legacy refresh tokens fail closed immediately.
     let (status, _) = gateway_json_request(
         &gateway,
         &user_sess,
@@ -381,7 +429,18 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
     )
     .await;
     assert_eq!(status, 200);
-    let (status, upgraded) = gateway_json_request(
+    let (status, _) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "GET",
+        "/protected/user",
+        None,
+        Some(Credential::new(CredentialKind::Bearer, legacy_access).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 401);
+    let (status, _) = gateway_json_request(
         &gateway,
         &user_sess,
         next_rid(),
@@ -391,8 +450,7 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
         Some(Credential::new(CredentialKind::Resumption, legacy_refresh).unwrap()),
     )
     .await;
-    assert_eq!(status, 200);
-    assert!(upgraded["access_token"].as_str().is_some());
+    assert_eq!(status, 401);
 
     // 2. Managed-host grant + Ed25519 PoP redeem + single-use check.
     let redeem_rid = next_rid();
@@ -466,8 +524,50 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
     let host_access = host_auth["access_token"].as_str().unwrap().to_string();
     let host_refresh_1 = host_auth["refresh_token"].as_str().unwrap().to_string();
 
+    // Single-use grant enforcement: second redemption with the same grant_id
+    // fails at the DB primary-key uniqueness boundary (AuthSessionAlreadyExists).
+    {
+        let existing = app_state.db.get_auth_session(grant_sid).unwrap().unwrap();
+        let dup_row = NewAuthSessionRow {
+            session_id: grant_sid,
+            user_id: alice_id,
+            project_id: project.id,
+            category: SessionCategory::ManagedWorkHost.as_str().to_owned(),
+            host_public_key: Some(host_pubkey.clone()),
+            revision: 0,
+            active_refresh_jti: Uuid::new_v4(),
+            expires_at: existing.expires_at,
+            revoked_at: None,
+            ciphertext: existing.ciphertext,
+        };
+        let issuing_user_sid = {
+            let conn = &mut app_state.db.get_pool().get().unwrap();
+            auth_sessions::table
+                .filter(auth_sessions::user_id.eq(alice_id))
+                .filter(auth_sessions::category.eq(SessionCategory::User.as_str()))
+                .filter(auth_sessions::revoked_at.is_null())
+                .select(auth_sessions::session_id)
+                .first::<Uuid>(conn)
+                .unwrap()
+        };
+        let dup_err = app_state
+            .db
+            .redeem_managed_host_auth_session(
+                issuing_user_sid,
+                alice_id,
+                project.id,
+                "local",
+                &app_state.enclave_key,
+                &dup_row,
+                chrono::Utc::now().timestamp(),
+            )
+            .err()
+            .expect("second redemption of the same grant_id must fail");
+        assert!(matches!(dup_err, DBError::AuthSessionAlreadyExists));
+    }
+
     // 3. Managed-host allowlist & strict route denials.
-    for target in ["/protected/user", "/v1/models", "/v1/models/catalog", "/v1/remote/devices"] {
+    for target in ["/protected/user", "/v1/models", "/v1/models/catalog"] {
         let (status, _) = gateway_json_request(
             &gateway,
             &guest_sess,
@@ -480,6 +580,29 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
         .await;
         assert_eq!(status, 200, "managed host should be allowed on GET {target}");
     }
+    // GET /v1/remote/devices is strictly user-only (401 for ManagedWorkHost, 200 for User).
+    let (status, _) = gateway_json_request(
+        &gateway,
+        &guest_sess,
+        next_rid(),
+        "GET",
+        "/v1/remote/devices",
+        None,
+        Some(Credential::new(CredentialKind::Bearer, host_access.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 401);
+    let (status, _) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "GET",
+        "/v1/remote/devices",
+        None,
+        Some(Credential::new(CredentialKind::Bearer, user2_access_latest.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
 
     // Own-endpoint registration succeeds; foreign endpoint fails with 401.
     let make_reg = |key: &SigningKey, window_id: Option<Uuid>| {
@@ -655,6 +778,59 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
             "/v1/systemone",
             Some(serde_json::json!({ "state": {}, "questions": {} })),
         ),
+        (
+            "POST",
+            "/protected/delete-account/request",
+            Some(serde_json::json!({ "hashed_secret": "a".repeat(64) })),
+        ),
+        (
+            "POST",
+            "/protected/delete-account/confirm",
+            Some(serde_json::json!({
+                "confirmation_code": "123456",
+                "plaintext_secret": "secret",
+            })),
+        ),
+        (
+            "POST",
+            "/auth/native-handoff/grant",
+            Some(serde_json::json!({
+                "native_session_id": guest_sess.server.id().to_string(),
+                "native_request_id": next_rid().to_string(),
+            })),
+        ),
+        (
+            "POST",
+            "/auth/managed-host/grant",
+            Some(serde_json::json!({
+                "target_session_id": guest_sess.server.id().to_string(),
+                "target_request_id": next_rid().to_string(),
+                "host_public_key": host_pubkey,
+            })),
+        ),
+        (
+            "POST",
+            "/protected/encrypt",
+            Some(serde_json::json!({ "data": "secret" })),
+        ),
+        (
+            "POST",
+            "/protected/decrypt",
+            Some(serde_json::json!({ "encrypted_data": "secret" })),
+        ),
+        (
+            "POST",
+            "/protected/sign_message",
+            Some(serde_json::json!({
+                "message_base64": "aGVsbG8=",
+                "algorithm": "schnorr",
+            })),
+        ),
+        (
+            "POST",
+            "/v1/responses",
+            Some(serde_json::json!({ "model": "llama-3.3-70b", "input": "hi" })),
+        ),
     ] {
         let (status, _) = gateway_json_request(
             &gateway,
@@ -736,10 +912,65 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
     )
     .await;
     assert_eq!(status, 200);
-    let host_access_2 = refreshed_host["access_token"].as_str().unwrap().to_string();
+    let _host_access_2 = refreshed_host["access_token"].as_str().unwrap().to_string();
 
-    // Replay rotated-out host_refresh_1 with valid PoP -> RFC 9700 revokes the
-    // entire grant and clears relay lease.
+    // Single-step 60-second crash-recovery grace retry: retrying host_refresh_1
+    // ONCE with valid PoP within 60s recovers cleanly and rotates to a fresh pair.
+    let grace_rid = next_rid();
+    let grace_msg = managed_host_refresh_pop_message(
+        &host_refresh_1,
+        guest_sess.server.id(),
+        grace_rid,
+        &host_pubkey,
+    );
+    let grace_sig = hex::encode(host_signing.sign(&grace_msg).to_bytes());
+    let (status, grace_recovered) = gateway_json_request(
+        &gateway,
+        &guest_sess,
+        grace_rid,
+        "POST",
+        "/auth/managed-host/refresh",
+        Some(&serde_json::json!({ "signature": grace_sig })),
+        Some(Credential::new(CredentialKind::Resumption, host_refresh_1.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let host_access_3 = grace_recovered["access_token"].as_str().unwrap().to_string();
+
+    // 1h access JWT expiry returns AccessTokenExpired while the grant is still
+    // active, but once revoked the exact same expired access JWT returns
+    // InvalidJwt (grant revocation takes precedence over 1h access expiry).
+    let expired_host_access = NewToken::new_for_managed_host(
+        &authenticated.user,
+        TRANSPORT_V2_MANAGED_HOST_ACCESS,
+        grant_sid,
+        Uuid::new_v4(),
+        &host_pubkey,
+        chrono::Utc::now() - chrono::Duration::seconds(60),
+        &app_state,
+    )
+    .unwrap()
+    .token;
+    let (status, exp_active_headers, _) = gateway_json_request_full(
+        &gateway,
+        &guest_sess,
+        next_rid(),
+        "GET",
+        "/protected/user",
+        None,
+        Some(Credential::new(CredentialKind::Bearer, expired_host_access.clone()).unwrap()),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 401);
+    let active_error_code = exp_active_headers
+        .iter()
+        .find(|h| h.name() == "x-opensecret-error-code")
+        .map(|h| h.value());
+    assert_eq!(active_error_code, Some("access_token_expired"));
+
+    // Second replay of host_refresh_1 after the single-step grace slot was
+    // consumed triggers RFC 9700 grant revocation and clears the relay lease.
     let replay_rid = next_rid();
     let replay_msg = managed_host_refresh_pop_message(
         &host_refresh_1,
@@ -761,7 +992,8 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
     assert_eq!(status, 401);
     assert!(!relay::registered(&app_state, &host_pubkey));
 
-    // Unexpired host_access_2 is immediately rejected after reuse revocation.
+    // Unexpired host_access_3 is immediately rejected after reuse revocation,
+    // and the expired access JWT now returns InvalidJwt (not AccessTokenExpired).
     let (status, _) = gateway_json_request(
         &gateway,
         &guest_sess,
@@ -769,12 +1001,45 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
         "GET",
         "/protected/user",
         None,
-        Some(Credential::new(CredentialKind::Bearer, host_access_2).unwrap()),
+        Some(Credential::new(CredentialKind::Bearer, host_access_3).unwrap()),
     )
     .await;
     assert_eq!(status, 401);
+    let (status, exp_revoked_headers, _) = gateway_json_request_full(
+        &gateway,
+        &guest_sess,
+        next_rid(),
+        "GET",
+        "/protected/user",
+        None,
+        Some(Credential::new(CredentialKind::Bearer, expired_host_access).unwrap()),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 401);
+    let revoked_error_code = exp_revoked_headers
+        .iter()
+        .find(|h| h.name() == "x-opensecret-error-code")
+        .map(|h| h.value());
+    assert_ne!(revoked_error_code, Some("access_token_expired"));
 
-    // 5. Reauthorized host relay-lease preservation (Refinement #3).
+    // Revoke-vs-register TOCTOU guard: a revoked managed-host session_id cannot
+    // write a device lease even if invoked directly after middleware passed.
+    let toctou_reg: RegisterRemoteDevice =
+        serde_json::from_value(make_reg(&host_signing, None)).unwrap();
+    let toctou_err = match register_inner_with_session(
+        &app_state,
+        &authenticated.user,
+        toctou_reg,
+        Some(grant_sid),
+    ) {
+        Ok(_) => panic!("revoked managed host must not write remote_enrollment_records"),
+        Err(err) => err,
+    };
+    assert!(matches!(toctou_err, ApiError::InvalidJwt));
+    assert!(!relay::registered(&app_state, &host_pubkey));
+
+    // 5. Auto-supersede on reauth, relay-lease preservation, and POST /auth/managed-host/logout.
     let mint_and_redeem = |user_access: String, rid: RequestId| {
         let gateway = gateway.clone();
         let user_sess_ref = &user_sess;
@@ -814,13 +1079,15 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
             )
             .await;
             assert_eq!(st, 200);
-            (sid, auth["access_token"].as_str().unwrap().to_string())
+            (
+                sid,
+                auth["access_token"].as_str().unwrap().to_string(),
+                auth["refresh_token"].as_str().unwrap().to_string(),
+            )
         }
     };
 
-    let (reauth_sid_1, reauth_access_1) =
-        mint_and_redeem(user2_access_latest.clone(), next_rid()).await;
-    let (reauth_sid_2, reauth_access_2) =
+    let (reauth_sid_1, reauth_access_1, _reauth_refresh_1) =
         mint_and_redeem(user2_access_latest.clone(), next_rid()).await;
     let (status, _) = gateway_json_request(
         &gateway,
@@ -835,47 +1102,85 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
     assert_eq!(status, 200);
     assert!(relay::registered(&app_state, &host_pubkey));
 
-    // Idempotent re-revoke of old grant_sid must NOT delete the reauthorized host's relay lease.
-    let (status, _) = gateway_json_request(
-        &gateway,
-        &user_sess,
-        next_rid(),
-        "POST",
-        &format!("/v1/managed-hosts/{grant_sid}/revoke"),
-        None,
-        Some(Credential::new(CredentialKind::Bearer, user2_access_latest.clone()).unwrap()),
-    )
-    .await;
-    assert_eq!(status, 200);
+    // Redeeming a fresh grant for the same (user_id, host_public_key) atomically
+    // supersedes reauth_sid_1 WITHOUT deleting the host's relay lease.
+    let (reauth_sid_2, reauth_access_2, reauth_refresh_2) =
+        mint_and_redeem(user2_access_latest.clone(), next_rid()).await;
     assert!(relay::registered(&app_state, &host_pubkey));
-
-    // Revoking reauth_sid_1 while reauth_sid_2 is active preserves relay lease.
     let (status, _) = gateway_json_request(
         &gateway,
-        &user_sess,
+        &guest_sess,
         next_rid(),
-        "POST",
-        &format!("/v1/managed-hosts/{reauth_sid_1}/revoke"),
+        "GET",
+        "/protected/user",
         None,
-        Some(Credential::new(CredentialKind::Bearer, user2_access_latest.clone()).unwrap()),
+        Some(Credential::new(CredentialKind::Bearer, reauth_access_1).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 401);
+
+    // Idempotent re-revoke of old grant_sid / superseded reauth_sid_1 must NOT
+    // delete the reauthorized host's relay lease.
+    for old_sid in [grant_sid, reauth_sid_1] {
+        let (status, _) = gateway_json_request(
+            &gateway,
+            &user_sess,
+            next_rid(),
+            "POST",
+            &format!("/v1/managed-hosts/{old_sid}/revoke"),
+            None,
+            Some(Credential::new(CredentialKind::Bearer, user2_access_latest.clone()).unwrap()),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(relay::registered(&app_state, &host_pubkey));
+    }
+
+    // Host voluntary self-logout via POST /auth/managed-host/logout revokes
+    // reauth_sid_2 with RevocationReason::Logout, clears relay lease, and is idempotent.
+    let logout_rid_1 = next_rid();
+    let logout_msg_1 = managed_host_logout_pop_message(
+        &reauth_refresh_2,
+        guest_sess.server.id(),
+        logout_rid_1,
+        &host_pubkey,
+    );
+    let logout_sig_1 = hex::encode(host_signing.sign(&logout_msg_1).to_bytes());
+    let (status, logout_resp_1) = gateway_json_request(
+        &gateway,
+        &guest_sess,
+        logout_rid_1,
+        "POST",
+        "/auth/managed-host/logout",
+        Some(&serde_json::json!({ "signature": logout_sig_1 })),
+        Some(Credential::new(CredentialKind::Resumption, reauth_refresh_2.clone()).unwrap()),
     )
     .await;
     assert_eq!(status, 200);
-    assert!(relay::registered(&app_state, &host_pubkey));
-
-    // Revoking the final active grant (reauth_sid_2) immediately deletes relay lease.
-    let (status, _) = gateway_json_request(
-        &gateway,
-        &user_sess,
-        next_rid(),
-        "POST",
-        &format!("/v1/managed-hosts/{reauth_sid_2}/revoke"),
-        None,
-        Some(Credential::new(CredentialKind::Bearer, user2_access_latest.clone()).unwrap()),
-    )
-    .await;
-    assert_eq!(status, 200);
+    assert_eq!(logout_resp_1["session_id"], reauth_sid_2.to_string());
     assert!(!relay::registered(&app_state, &host_pubkey));
+
+    let logout_rid_2 = next_rid();
+    let logout_msg_2 = managed_host_logout_pop_message(
+        &reauth_refresh_2,
+        guest_sess.server.id(),
+        logout_rid_2,
+        &host_pubkey,
+    );
+    let logout_sig_2 = hex::encode(host_signing.sign(&logout_msg_2).to_bytes());
+    let (status, logout_resp_2) = gateway_json_request(
+        &gateway,
+        &guest_sess,
+        logout_rid_2,
+        "POST",
+        "/auth/managed-host/logout",
+        Some(&serde_json::json!({ "signature": logout_sig_2 })),
+        Some(Credential::new(CredentialKind::Resumption, reauth_refresh_2).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(logout_resp_2["revoked_at"], logout_resp_1["revoked_at"]);
+
     let (status, _) = gateway_json_request(
         &gateway,
         &guest_sess,
@@ -889,7 +1194,7 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
     assert_eq!(status, 401);
 
     // 6. Grant expiry (30d inactivity / 90d absolute) rejects unexpired access token with 401 InvalidJwt.
-    let (exp_sid, exp_access) = mint_and_redeem(user2_access_latest.clone(), next_rid()).await;
+    let (exp_sid, exp_access, _) = mint_and_redeem(user2_access_latest.clone(), next_rid()).await;
     {
         let row = app_state.db.get_auth_session(exp_sid).unwrap().unwrap();
         let binding = SessionBinding {
@@ -900,7 +1205,8 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
             category: SessionCategory::ManagedWorkHost,
         };
         let mut record = binding.open(&app_state.enclave_key, &row.ciphertext).unwrap();
-        record.inactivity_expires_at = chrono::Utc::now().timestamp() - 10;
+        let expired_ts = chrono::Utc::now().timestamp() - 10;
+        record.inactivity_expires_at = expired_ts;
         let resealed = binding.seal(&app_state.enclave_key, &record).unwrap();
         let conn = &mut app_state.db.get_pool().get().unwrap();
         diesel::update(auth_sessions::table.find(exp_sid))
@@ -919,10 +1225,20 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
     )
     .await;
     assert_eq!(status, 401);
+    {
+        // Sync SQL hint column with AEAD expiry after verifying ciphertext precedence.
+        let conn = &mut app_state.db.get_pool().get().unwrap();
+        diesel::update(auth_sessions::table.find(exp_sid))
+            .set(auth_sessions::expires_at.eq(chrono::Utc::now().timestamp() - 10))
+            .execute(conn)
+            .unwrap();
+    }
 
-    // 7. Password change revokes active managed hosts + relay leases AND blocks
-    // redemption of a previously minted 5-minute handoff grant (Refinement #4).
-    let (pw_host_sid, pw_host_access) =
+    // 7. Password change revokes active managed hosts + relay leases (preserving
+    // 90-day audit history with RevocationReason::PasswordChanged and leaving
+    // personal-device admissions intact) AND blocks redemption of previously
+    // minted 5-minute handoff grants (managed-host and native-handoff usid).
+    let (pw_host_sid, pw_host_access, _) =
         mint_and_redeem(user2_access_latest.clone(), next_rid()).await;
     let (status, _) = gateway_json_request(
         &gateway,
@@ -936,6 +1252,39 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
     .await;
     assert_eq!(status, 200);
     assert!(relay::registered(&app_state, &host_pubkey));
+
+    // Register a personal non-managed execution device + pending admission so we
+    // verify non-destructive password change preserves personal-device admissions.
+    let personal_exec_signing = unique_test_signing_key(marker, "personal-exec");
+    let personal_exec_pubkey = hex::encode(personal_exec_signing.verifying_key().to_bytes());
+    let personal_window_id = Uuid::new_v4();
+    let (status, _) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "POST",
+        "/v1/remote/devices",
+        Some(&make_reg(&personal_exec_signing, Some(personal_window_id))),
+        Some(Credential::new(CredentialKind::Bearer, user2_access_latest.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, personal_admission) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "POST",
+        "/v1/remote/admissions",
+        Some(&serde_json::json!({
+            "controller": other_pubkey,
+            "execution": personal_exec_pubkey,
+            "window": personal_window_id,
+        })),
+        Some(Credential::new(CredentialKind::Bearer, user2_access_latest.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let personal_admission_handle = personal_admission["handle"].as_str().unwrap().to_string();
 
     // Mint a pending 5-minute handoff grant BEFORE changing password.
     let pending_rid = next_rid();
@@ -956,6 +1305,64 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
     assert_eq!(status, 200);
     let pending_grant = pending_grant_resp["grant"].as_str().unwrap().to_string();
 
+    // Also mint a native-handoff grant bound to a separate durable user session,
+    // revoke that session via POST /logout, and verify usid binding blocks redeem.
+    let (status, handoff_login) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "POST",
+        "/login",
+        Some(&serde_json::json!({
+            "email": alice_email,
+            "password": password,
+            "client_id": project.client_id,
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let handoff_access = handoff_login["access_token"].as_str().unwrap().to_string();
+    let handoff_refresh = handoff_login["refresh_token"].as_str().unwrap().to_string();
+    let native_redeem_rid = next_rid();
+    let (status, native_grant_resp) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "POST",
+        "/auth/native-handoff/grant",
+        Some(&serde_json::json!({
+            "native_session_id": guest_sess.server.id().to_string(),
+            "native_request_id": native_redeem_rid.to_string(),
+        })),
+        Some(Credential::new(CredentialKind::Bearer, handoff_access).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let native_grant = native_grant_resp["grant"].as_str().unwrap().to_string();
+    let (status, _) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "POST",
+        "/logout",
+        Some(&serde_json::json!({ "refresh_token": handoff_refresh })),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, _) = gateway_json_request(
+        &gateway,
+        &guest_sess,
+        native_redeem_rid,
+        "POST",
+        "/auth/native-handoff/redeem",
+        Some(&serde_json::json!({ "grant": native_grant })),
+        None,
+    )
+    .await;
+    assert_eq!(status, 401);
+
     // Change password.
     let (status, pw_changed) = gateway_json_request(
         &gateway,
@@ -973,7 +1380,8 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
     assert_eq!(status, 200);
     let fresh_user_access = pw_changed["access_token"].as_str().unwrap().to_string();
 
-    // Existing managed host is revoked and its relay lease is gone.
+    // Existing managed host is revoked (audit row preserved with PasswordChanged)
+    // and its relay lease is gone, while personal-device admission survived.
     assert!(!relay::registered(&app_state, &host_pubkey));
     let (status, _) = gateway_json_request(
         &gateway,
@@ -986,7 +1394,41 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
     )
     .await;
     assert_eq!(status, 401);
-    assert!(app_state.db.get_auth_session(pw_host_sid).unwrap().is_none());
+    let pw_host_row = app_state
+        .db
+        .get_auth_session(pw_host_sid)
+        .unwrap()
+        .expect("non-destructive password change must preserve 90d audit history");
+    let pw_host_record = SessionBinding {
+        session_id: pw_host_sid,
+        user_id: alice_id,
+        project_id: project.id,
+        deployment: "local",
+        category: SessionCategory::ManagedWorkHost,
+    }
+    .open(&app_state.enclave_key, &pw_host_row.ciphertext)
+    .unwrap();
+    assert_eq!(
+        pw_host_record.revocation_reason,
+        Some(RevocationReason::PasswordChanged)
+    );
+    let (status, personal_check) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "POST",
+        "/v1/remote/admissions/check",
+        Some(&serde_json::json!({
+            "handle": personal_admission_handle,
+            "controller": other_pubkey,
+            "execution": personal_exec_pubkey,
+            "window": personal_window_id,
+        })),
+        Some(Credential::new(CredentialKind::Bearer, fresh_user_access.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(personal_check["valid"], true);
 
     // Pending grant minted by the pre-password-change user session MUST fail redemption!
     let pending_msg = managed_host_redeem_pop_message(
@@ -1011,7 +1453,8 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
     .await;
     assert_eq!(status, 401);
 
-    // Caller's fresh post-password-change user session works and lists 0 active hosts.
+    // Caller's fresh post-password-change user session works and lists 0 active hosts
+    // (only revoked/expired historical audit entries remain).
     let (status, listed) = gateway_json_request(
         &gateway,
         &user_sess,
@@ -1023,7 +1466,44 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
     )
     .await;
     assert_eq!(status, 200);
-    assert_eq!(listed["hosts"].as_array().unwrap().len(), 0);
+    let now_after_pw = chrono::Utc::now().timestamp();
+    assert_eq!(
+        listed["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|h| {
+                h["revoked_at"].is_null()
+                    && h["inactivity_expires_at"].as_i64().unwrap_or(0) > now_after_pw
+            })
+            .count(),
+        0
+    );
+    let (status, sessions_after_pw) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "GET",
+        "/v1/sessions",
+        None,
+        Some(Credential::new(CredentialKind::Bearer, fresh_user_access.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let pw_sessions = sessions_after_pw["sessions"].as_array().unwrap();
+    assert_eq!(
+        pw_sessions
+            .iter()
+            .filter(|s| s["category"] == "managed_work_host" && s["is_active"] == true)
+            .count(),
+        0
+    );
+    let pw_host_summary = pw_sessions
+        .iter()
+        .find(|s| s["session_id"] == pw_host_sid.to_string())
+        .expect("password-changed managed host must remain in 90d audit history");
+    assert_eq!(pw_host_summary["is_active"], false);
+    assert_eq!(pw_host_summary["revocation_reason"], "password_changed");
 
     // 8. Capacity behavior at MAX_ACTIVE_SESSIONS_PER_CATEGORY (64):
     //    - 65th SessionCategory::User login LRU-evicts the oldest active user
@@ -1129,7 +1609,9 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
     .await;
     assert_eq!(status, 200);
 
-    // Managed-host grants strictly enforce the 64-session cap with 429 TooManyRequests.
+    // Managed-host grants strictly enforce the 64-session cap for distinct hosts
+    // with 429 TooManyRequests, while reauthorizing one of the existing 64 hosts
+    // supersedes its prior grant without hitting 429.
     let (issuing_sid, issuing_access, _) = issue_durable_user_tokens(
         &fresh_auth.user,
         &fresh_auth.auth_context,
@@ -1139,13 +1621,19 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
     .unwrap();
     let now_ts = chrono::Utc::now().timestamp();
     let deployment = app_state.app_mode.to_string();
+    let mut existing_cap_key = None;
     for i in 0..MAX_ACTIVE_SESSIONS_PER_CATEGORY {
+        let distinct_signing = unique_test_signing_key(marker, &format!("cap-host-{i}"));
+        let distinct_pubkey = hex::encode(distinct_signing.verifying_key().as_bytes());
+        if i == 0 {
+            existing_cap_key = Some((distinct_signing, distinct_pubkey.clone()));
+        }
         let rec = new_managed_host_session_record(
             Uuid::new_v4(),
             alice_id,
             project.id,
             deployment.clone(),
-            host_pubkey.clone(),
+            distinct_pubkey,
             Uuid::new_v4(),
             Some(format!("Sandbox {i}")),
             now_ts,
@@ -1172,6 +1660,7 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
             )
             .unwrap();
     }
+    // 65th distinct host key -> 429 TooManyRequests.
     let cap_rid = next_rid();
     let (status, cap_grant_resp) = gateway_json_request(
         &gateway,
@@ -1185,7 +1674,7 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
             "host_public_key": host_pubkey,
             "device_name": "Sandbox 65",
         })),
-        Some(Credential::new(CredentialKind::Bearer, issuing_access.token).unwrap()),
+        Some(Credential::new(CredentialKind::Bearer, issuing_access.token.clone()).unwrap()),
     )
     .await;
     assert_eq!(status, 200);
@@ -1208,6 +1697,45 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
     )
     .await;
     assert_eq!(status, 429);
+
+    // Reauthorizing an already-active host key at 64/64 succeeds (auto-supersedes).
+    let (existing_signing, existing_pubkey) = existing_cap_key.unwrap();
+    let reauth_cap_rid = next_rid();
+    let (status, reauth_cap_grant_resp) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "POST",
+        "/auth/managed-host/grant",
+        Some(&serde_json::json!({
+            "target_session_id": guest_sess.server.id().to_string(),
+            "target_request_id": reauth_cap_rid.to_string(),
+            "host_public_key": existing_pubkey,
+            "device_name": "Sandbox 0 Reauth",
+        })),
+        Some(Credential::new(CredentialKind::Bearer, issuing_access.token).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let reauth_cap_grant = reauth_cap_grant_resp["grant"].as_str().unwrap().to_string();
+    let reauth_cap_msg = managed_host_redeem_pop_message(
+        &reauth_cap_grant,
+        guest_sess.server.id(),
+        reauth_cap_rid,
+        &existing_pubkey,
+    );
+    let reauth_cap_sig = hex::encode(existing_signing.sign(&reauth_cap_msg).to_bytes());
+    let (status, _) = gateway_json_request(
+        &gateway,
+        &guest_sess,
+        reauth_cap_rid,
+        "POST",
+        "/auth/managed-host/redeem",
+        Some(&serde_json::json!({ "grant": reauth_cap_grant, "signature": reauth_cap_sig })),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
 }
 
 #[tokio::test]
@@ -1366,7 +1894,7 @@ async fn db_sessions_audit_and_revocation_end_to_end() {
         .unwrap()
     };
 
-    let host1_signing = SigningKey::from_bytes(&[0x61; 32]);
+    let host1_signing = unique_test_signing_key(marker, "audit-host-1");
     let host1_pubkey = hex::encode(host1_signing.verifying_key().to_bytes());
     let host1_rid = next_rid();
     let (status, host1_grant_resp) = gateway_json_request(
@@ -1462,6 +1990,7 @@ async fn db_sessions_audit_and_revocation_end_to_end() {
         .expect("work session should be marked current");
     assert_eq!(work_item["category"], "user");
     assert_eq!(work_item["client_app"], "work");
+    assert_eq!(work_item["is_active"], true);
     let chat_item = items
         .iter()
         .find(|s| s["client_app"] == "chat")
@@ -1493,6 +2022,7 @@ async fn db_sessions_audit_and_revocation_end_to_end() {
     )
     .unwrap()
     .token;
+    let legacy_access_after_revoke = legacy_access.clone();
     let (status, legacy_listed) = gateway_json_request(
         &gateway,
         &user_sess,
@@ -1601,9 +2131,13 @@ async fn db_sessions_audit_and_revocation_end_to_end() {
     let after_items = listed_after_revokes["sessions"].as_array().unwrap();
     assert_eq!(after_items.len(), 4);
     assert!(after_items[0]["revoked_at"].is_null());
+    assert_eq!(after_items[0]["is_active"], true);
     assert!(after_items[1]["revoked_at"].is_null());
+    assert_eq!(after_items[1]["is_active"], true);
     assert!(after_items[2]["revoked_at"].is_number());
+    assert_eq!(after_items[2]["is_active"], false);
     assert!(after_items[3]["revoked_at"].is_number());
+    assert_eq!(after_items[3]["is_active"], false);
     let chat_hist = after_items
         .iter()
         .find(|s| s["session_id"] == chat_sid.to_string())
@@ -1616,7 +2150,7 @@ async fn db_sessions_audit_and_revocation_end_to_end() {
     assert_eq!(host1_hist["revocation_reason"], "user_revoked_host");
 
     // 7. POST /v1/sessions/revoke-others with include_managed_hosts=false keeps caller + host2, revokes plain user session.
-    let host2_signing = SigningKey::from_bytes(&[0x62; 32]);
+    let host2_signing = unique_test_signing_key(marker, "audit-host-2");
     let host2_pubkey = hex::encode(host2_signing.verifying_key().to_bytes());
     let host2_rid = next_rid();
     let (status, host2_grant_resp) = gateway_json_request(
@@ -1678,6 +2212,20 @@ async fn db_sessions_audit_and_revocation_end_to_end() {
     assert_eq!(rev_others_users["revoked_count"], 1);
     assert_eq!(rev_others_users["revoked_user_count"], 1);
     assert_eq!(rev_others_users["revoked_managed_host_count"], 0);
+
+    // POST /v1/sessions/revoke-others advances users.legacy_tokens_revoked_before
+    // so pre-rollout/OAuth legacy stateless tokens immediately fail closed.
+    let (status, _) = gateway_json_request(
+        &gateway,
+        &user_sess,
+        next_rid(),
+        "GET",
+        "/protected/user",
+        None,
+        Some(Credential::new(CredentialKind::Bearer, legacy_access_after_revoke).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 401);
 
     // Caller (work) still works; plain user session is 401; host2 + relay lease still active.
     let (status, _) = gateway_json_request(
@@ -1816,5 +2364,438 @@ async fn db_sessions_audit_and_revocation_end_to_end() {
     let churn_items = listed_under_churn["sessions"].as_array().unwrap();
     assert_eq!(churn_items.len(), 256);
     assert_eq!(churn_items[0]["is_current"], true);
+    assert_eq!(churn_items[0]["is_active"], true);
     assert!(churn_items[0]["revoked_at"].is_null());
+}
+
+#[tokio::test]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_cross_account_stolen_host_key_cannot_bypass_relay_revocation() {
+    use crate::{
+        auth_sessions::{managed_host_redeem_pop_message, SessionBinding, SessionCategory},
+        db::setup_test_db,
+        login_routes::RegisterCredentials,
+        models::{
+            org_projects::NewOrgProject, orgs::NewOrg, remote_enrollment::Record as RemoteRecord,
+        },
+        remote_enrollment::Binding as RemoteBinding,
+        web::remote::{relay, types::*},
+        AppMode, AppStateBuilder,
+    };
+    use ed25519_dalek::{Signer, SigningKey};
+    use uuid::Uuid;
+
+    let database_url = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL")
+        .expect("this test requires disposable migrated local Postgres");
+    let database_host = url::Url::parse(&database_url).expect("database URL must parse");
+    assert!(matches!(
+        database_host.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]")
+    ));
+
+    let app_state = Arc::new(
+        AppStateBuilder::default()
+            .app_mode(AppMode::Local)
+            .db(setup_test_db(database_url))
+            .enclave_key([42u8; 32].to_vec())
+            .aws_credential_manager(Arc::new(tokio::sync::RwLock::new(None)))
+            .openai_api_base("http://127.0.0.1:9".to_string())
+            .tinfoil_api_base("http://127.0.0.1:9".to_string())
+            .jwt_secret([24u8; 32].to_vec())
+            .build()
+            .await
+            .unwrap(),
+    );
+
+    let marker = Uuid::new_v4();
+    let org = app_state
+        .db
+        .create_org(NewOrg::new(format!("stolen-key-m1-{marker}")))
+        .unwrap();
+    let project = app_state
+        .db
+        .create_org_project(NewOrgProject::new(org.id, "stolen-key-m1".to_string()))
+        .unwrap();
+
+    let alice_email = format!("victim-alice-{marker}@opensecret.cloud");
+    let bob_email = format!("attacker-bob-{marker}@opensecret.cloud");
+    let password = "stolen-key-password-1";
+    let alice = app_state
+        .register_user(RegisterCredentials {
+            name: Some("Victim Alice".into()),
+            email: Some(alice_email.clone()),
+            password: password.into(),
+            client_id: project.client_id,
+        })
+        .await
+        .unwrap();
+    let bob = app_state
+        .register_user(RegisterCredentials {
+            name: Some("Attacker Bob".into()),
+            email: Some(bob_email.clone()),
+            password: password.into(),
+            client_id: project.client_id,
+        })
+        .await
+        .unwrap();
+
+    let application = crate::transport_v2_application(app_state.clone());
+    let alice_sess = test_session(0xF1);
+    let bob_sess = test_session(0xF2);
+    let guest_sess = test_session(0xF3);
+    let sessions = Arc::new(SessionStore::new(NonZeroUsize::new(8).unwrap()));
+    sessions.insert(Arc::clone(&alice_sess.server)).unwrap();
+    sessions.insert(Arc::clone(&bob_sess.server)).unwrap();
+    sessions.insert(Arc::clone(&guest_sess.server)).unwrap();
+    let gateway = request_router(application, sessions);
+
+    let mut seq = 0u32;
+    let mut next_rid = || {
+        seq += 1;
+        let mut bytes = [0u8; 16];
+        bytes[12..16].copy_from_slice(&seq.to_be_bytes());
+        RequestId::from_bytes(bytes)
+    };
+
+    let (st, alice_login) = gateway_json_request(
+        &gateway,
+        &alice_sess,
+        next_rid(),
+        "POST",
+        "/login",
+        Some(&serde_json::json!({
+            "email": alice_email,
+            "password": password,
+            "client_id": project.client_id,
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let alice_access = alice_login["access_token"].as_str().unwrap().to_string();
+
+    let (st, bob_login) = gateway_json_request(
+        &gateway,
+        &bob_sess,
+        next_rid(),
+        "POST",
+        "/login",
+        Some(&serde_json::json!({
+            "email": bob_email,
+            "password": password,
+            "client_id": project.client_id,
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let bob_access = bob_login["access_token"].as_str().unwrap().to_string();
+
+    let host_signing = unique_test_signing_key(marker, "victim-host");
+    let host_pubkey = hex::encode(host_signing.verifying_key().as_bytes());
+    let make_reg = |account: Uuid, key: &SigningKey| {
+        let reg = RemoteRegistration {
+            account,
+            project: project.client_id,
+            deployment: "local".into(),
+            channel: "unpackaged".into(),
+            endpoint: hex::encode(key.verifying_key().to_bytes()),
+            name: "Victim Sandbox".into(),
+            addresses: RemoteAddresses::default(),
+            accepting_connections: true,
+            window: None,
+        };
+        let sig = hex::encode(key.sign(&reg.proof_message().unwrap()).to_bytes());
+        serde_json::to_value(RegisterRemoteDevice {
+            registration: reg,
+            signature: sig,
+        })
+        .unwrap()
+    };
+
+    // 1. Alice authorizes managed host K and host K registers on the relay.
+    let redeem_rid_1 = next_rid();
+    let (st, grant_1) = gateway_json_request(
+        &gateway,
+        &alice_sess,
+        next_rid(),
+        "POST",
+        "/auth/managed-host/grant",
+        Some(&serde_json::json!({
+            "target_session_id": guest_sess.server.id().to_string(),
+            "target_request_id": redeem_rid_1.to_string(),
+            "host_public_key": host_pubkey,
+            "device_name": "Victim Sandbox",
+        })),
+        Some(Credential::new(CredentialKind::Bearer, alice_access.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let grant_1_str = grant_1["grant"].as_str().unwrap().to_string();
+    let grant_1_sid = Uuid::parse_str(grant_1["session_id"].as_str().unwrap()).unwrap();
+    let redeem_msg_1 = managed_host_redeem_pop_message(
+        &grant_1_str,
+        guest_sess.server.id(),
+        redeem_rid_1,
+        &host_pubkey,
+    );
+    let redeem_sig_1 = hex::encode(host_signing.sign(&redeem_msg_1).to_bytes());
+    let (st, host_auth_1) = gateway_json_request(
+        &gateway,
+        &guest_sess,
+        redeem_rid_1,
+        "POST",
+        "/auth/managed-host/redeem",
+        Some(&serde_json::json!({ "grant": grant_1_str, "signature": redeem_sig_1 })),
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let host_access_1 = host_auth_1["access_token"].as_str().unwrap().to_string();
+    let (st, _) = gateway_json_request(
+        &gateway,
+        &guest_sess,
+        next_rid(),
+        "POST",
+        "/v1/remote/devices",
+        Some(&make_reg(alice.uuid, &host_signing)),
+        Some(Credential::new(CredentialKind::Bearer, host_access_1).unwrap()),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(relay::registered(&app_state, &host_pubkey));
+
+    // 2. Attacker Bob steals host_signing and tries to register K on Bob's account
+    //    via POST /v1/remote/devices OR redeem a managed-host grant for K -> both 403.
+    let (st, _) = gateway_json_request(
+        &gateway,
+        &bob_sess,
+        next_rid(),
+        "POST",
+        "/v1/remote/devices",
+        Some(&make_reg(bob.uuid, &host_signing)),
+        Some(Credential::new(CredentialKind::Bearer, bob_access.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(st, 403);
+
+    let bob_redeem_rid = next_rid();
+    let (st, bob_grant) = gateway_json_request(
+        &gateway,
+        &bob_sess,
+        next_rid(),
+        "POST",
+        "/auth/managed-host/grant",
+        Some(&serde_json::json!({
+            "target_session_id": guest_sess.server.id().to_string(),
+            "target_request_id": bob_redeem_rid.to_string(),
+            "host_public_key": host_pubkey,
+        })),
+        Some(Credential::new(CredentialKind::Bearer, bob_access.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let bob_grant_str = bob_grant["grant"].as_str().unwrap().to_string();
+    let bob_redeem_msg = managed_host_redeem_pop_message(
+        &bob_grant_str,
+        guest_sess.server.id(),
+        bob_redeem_rid,
+        &host_pubkey,
+    );
+    let bob_redeem_sig = hex::encode(host_signing.sign(&bob_redeem_msg).to_bytes());
+    let (st, _) = gateway_json_request(
+        &gateway,
+        &guest_sess,
+        bob_redeem_rid,
+        "POST",
+        "/auth/managed-host/redeem",
+        Some(&serde_json::json!({ "grant": bob_grant_str, "signature": bob_redeem_sig })),
+        None,
+    )
+    .await;
+    assert_eq!(st, 403);
+
+    // 3. Alice revokes managed host K -> relay immediately rejects K.
+    let (st, _) = gateway_json_request(
+        &gateway,
+        &alice_sess,
+        next_rid(),
+        "POST",
+        &format!("/v1/managed-hosts/{grant_1_sid}/revoke"),
+        None,
+        Some(Credential::new(CredentialKind::Bearer, alice_access.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(!relay::registered(&app_state, &host_pubkey));
+
+    // Neither Bob nor Alice (without an active grant) can register K via POST /v1/remote/devices.
+    let (st, _) = gateway_json_request(
+        &gateway,
+        &bob_sess,
+        next_rid(),
+        "POST",
+        "/v1/remote/devices",
+        Some(&make_reg(bob.uuid, &host_signing)),
+        Some(Credential::new(CredentialKind::Bearer, bob_access).unwrap()),
+    )
+    .await;
+    assert_eq!(st, 403);
+    let (st, _) = gateway_json_request(
+        &gateway,
+        &alice_sess,
+        next_rid(),
+        "POST",
+        "/v1/remote/devices",
+        Some(&make_reg(alice.uuid, &host_signing)),
+        Some(Credential::new(CredentialKind::Bearer, alice_access.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(st, 403);
+
+    // 4. Defense-in-depth: even if Bob had pre-planted a valid encrypted
+    //    remote_enrollment_records lease for K before revocation, relay::registered
+    //    MUST still return false.
+    let now = chrono::Utc::now().timestamp();
+    let bob_planted_device = RemoteDevice {
+        channel: "unpackaged".into(),
+        endpoint: host_pubkey.clone(),
+        name: "Stolen Lease".into(),
+        addresses: RemoteAddresses::default(),
+        accepting_connections: true,
+        window: None,
+        expires_at: now + 900,
+    };
+    let bob_binding = RemoteBinding {
+        account: bob.uuid,
+        project: bob.project_id,
+        deployment: "local",
+        kind: "device",
+        id: &host_pubkey,
+    };
+    let bob_ct = bob_binding
+        .seal(&app_state.enclave_key, &bob_planted_device)
+        .unwrap();
+    app_state
+        .db
+        .put_remote_enrollment(
+            RemoteRecord {
+                user_id: bob.uuid,
+                project_id: bob.project_id,
+                kind: "device".into(),
+                record_id: host_pubkey.clone(),
+                nonce: Uuid::new_v4(),
+                expires_at: now + 900,
+                ciphertext: bob_ct,
+            },
+            now,
+        )
+        .unwrap();
+    assert!(
+        !relay::registered(&app_state, &host_pubkey),
+        "stolen host key lease on attacker account must NEVER pass relay admission after victim revocation"
+    );
+
+    // 5. Alice legitimately reauthorizes K and re-registers -> relay admits Alice's host again.
+    let redeem_rid_2 = next_rid();
+    let (st, grant_2) = gateway_json_request(
+        &gateway,
+        &alice_sess,
+        next_rid(),
+        "POST",
+        "/auth/managed-host/grant",
+        Some(&serde_json::json!({
+            "target_session_id": guest_sess.server.id().to_string(),
+            "target_request_id": redeem_rid_2.to_string(),
+            "host_public_key": host_pubkey,
+            "device_name": "Victim Sandbox Reauth",
+        })),
+        Some(Credential::new(CredentialKind::Bearer, alice_access.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let grant_2_str = grant_2["grant"].as_str().unwrap().to_string();
+    let grant_2_sid = Uuid::parse_str(grant_2["session_id"].as_str().unwrap()).unwrap();
+    let redeem_msg_2 = managed_host_redeem_pop_message(
+        &grant_2_str,
+        guest_sess.server.id(),
+        redeem_rid_2,
+        &host_pubkey,
+    );
+    let redeem_sig_2 = hex::encode(host_signing.sign(&redeem_msg_2).to_bytes());
+    let (st, host_auth_2) = gateway_json_request(
+        &gateway,
+        &guest_sess,
+        redeem_rid_2,
+        "POST",
+        "/auth/managed-host/redeem",
+        Some(&serde_json::json!({ "grant": grant_2_str, "signature": redeem_sig_2 })),
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let host_access_2 = host_auth_2["access_token"].as_str().unwrap().to_string();
+    let (st, _) = gateway_json_request(
+        &gateway,
+        &guest_sess,
+        next_rid(),
+        "POST",
+        "/v1/remote/devices",
+        Some(&make_reg(alice.uuid, &host_signing)),
+        Some(Credential::new(CredentialKind::Bearer, host_access_2.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(relay::registered(&app_state, &host_pubkey));
+
+    // 6. Password-reset E2E revocation (destructive password reset wipes
+    //    auth_sessions + remote_enrollment_records + bumps legacy cutoff).
+    let reset_secret = format!("reset-secret-{marker}");
+    let hashed_secret = crate::generate_reset_hash(reset_secret.clone());
+    let reset_code = app_state
+        .create_password_reset_request(alice_email.clone(), hashed_secret, project.id)
+        .await
+        .unwrap();
+    app_state
+        .confirm_password_reset(
+            alice_email,
+            reset_code,
+            reset_secret,
+            "stolen-key-password-2".to_string(),
+            project.id,
+        )
+        .await
+        .unwrap();
+    assert!(app_state.db.get_auth_session(grant_2_sid).unwrap().is_none());
+    let (st, _) = gateway_json_request(
+        &gateway,
+        &guest_sess,
+        next_rid(),
+        "GET",
+        "/protected/user",
+        None,
+        Some(Credential::new(CredentialKind::Bearer, host_access_2).unwrap()),
+    )
+    .await;
+    assert_eq!(st, 401);
+    let (st, _) = gateway_json_request(
+        &gateway,
+        &alice_sess,
+        next_rid(),
+        "GET",
+        "/protected/user",
+        None,
+        Some(Credential::new(CredentialKind::Bearer, alice_access).unwrap()),
+    )
+    .await;
+    assert_eq!(st, 401);
+    // Keep SessionBinding & SessionCategory used when verifying post-reset state.
+    let _ = (SessionBinding {
+        session_id: grant_2_sid,
+        user_id: alice.uuid,
+        project_id: project.id,
+        deployment: "local",
+        category: SessionCategory::ManagedWorkHost,
+    })
+    .open(&app_state.enclave_key, &[]);
 }

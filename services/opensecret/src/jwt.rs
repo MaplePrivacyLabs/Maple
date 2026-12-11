@@ -108,6 +108,8 @@ struct NativeHandoffClaims {
     target_session_id: String,
     #[serde(rename = "rid")]
     request_id: String,
+    #[serde(rename = "usid", default, skip_serializing_if = "Option::is_none")]
+    issuing_user_sid: Option<String>,
 }
 
 pub(crate) struct IssuedNativeHandoffGrant {
@@ -771,6 +773,7 @@ impl NewToken {
 pub(crate) fn issue_native_handoff_grant(
     user: &User,
     auth_context: &AuthContext,
+    issuing_user_sid: Option<Uuid>,
     target_session_id: SessionId,
     request_id: RequestId,
     app_state: &AppState,
@@ -781,6 +784,7 @@ pub(crate) fn issue_native_handoff_grant(
     issue_native_handoff_grant_with_keys(
         user.get_id(),
         auth_context,
+        issuing_user_sid,
         target_session_id,
         request_id,
         &app_state.config.jwt_keys,
@@ -788,9 +792,11 @@ pub(crate) fn issue_native_handoff_grant(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn issue_native_handoff_grant_with_keys(
     user_id: Uuid,
     auth_context: &AuthContext,
+    issuing_user_sid: Option<Uuid>,
     target_session_id: SessionId,
     request_id: RequestId,
     jwt_keys: &JwtKeys,
@@ -809,6 +815,7 @@ fn issue_native_handoff_grant_with_keys(
         auth_binding: URL_SAFE_NO_PAD.encode(auth_context.auth_binding),
         target_session_id: target_session_id.to_string(),
         request_id: request_id.to_string(),
+        issuing_user_sid: issuing_user_sid.map(|sid| sid.to_string()),
     };
     let mut claims = Claims::new(custom_claims);
     claims.issued_at = Some(issued_at);
@@ -841,7 +848,7 @@ pub(crate) fn validate_native_handoff_grant(
     expected_session_id: SessionId,
     expected_request_id: RequestId,
     app_state: &AppState,
-) -> Result<(Uuid, AuthContext), ApiError> {
+) -> Result<(Uuid, AuthContext, Option<Uuid>), ApiError> {
     validate_native_handoff_grant_with_keys(
         grant,
         expected_session_id,
@@ -857,7 +864,7 @@ fn validate_native_handoff_grant_with_keys(
     expected_request_id: RequestId,
     jwt_keys: &JwtKeys,
     now: DateTime<Utc>,
-) -> Result<(Uuid, AuthContext), ApiError> {
+) -> Result<(Uuid, AuthContext, Option<Uuid>), ApiError> {
     if !is_canonical_compact_jwt(grant) {
         return Err(ApiError::InvalidJwt);
     }
@@ -897,7 +904,17 @@ fn validate_native_handoff_grant_with_keys(
         category: None,
         host_public_key: None,
     })?;
-    Ok((user_id, auth_context))
+    let issuing_user_sid = match claims.custom.issuing_user_sid.as_deref() {
+        Some(sid_str) => {
+            let sid = Uuid::parse_str(sid_str).map_err(|_| ApiError::InvalidJwt)?;
+            if sid.is_nil() || sid.to_string() != sid_str {
+                return Err(ApiError::InvalidJwt);
+            }
+            Some(sid)
+        }
+        None => None,
+    };
+    Ok((user_id, auth_context, issuing_user_sid))
 }
 
 pub(crate) fn issue_durable_user_tokens(
@@ -1249,12 +1266,21 @@ pub(crate) fn verify_durable_user_session(
     data: &AppState,
     user: &User,
     claims: &CustomClaims,
+    issued_at: Option<i64>,
 ) -> Result<Option<DurableUserSession>, ApiError> {
     let Some(ref sid_str) = claims.session_id else {
-        if data.config.allow_legacy_stateless_user_tokens {
-            return Ok(None);
+        if !data.config.allow_legacy_stateless_user_tokens {
+            return Err(ApiError::InvalidJwt);
         }
-        return Err(ApiError::InvalidJwt);
+        if let Some(cutoff) = user.legacy_tokens_revoked_before {
+            let Some(iat) = issued_at else {
+                return Err(ApiError::InvalidJwt);
+            };
+            if iat < cutoff {
+                return Err(ApiError::InvalidJwt);
+            }
+        }
+        return Ok(None);
     };
     let session_id = Uuid::parse_str(sid_str).map_err(|_| ApiError::InvalidJwt)?;
     if session_id.is_nil() || session_id.to_string() != *sid_str {
@@ -1294,14 +1320,17 @@ pub(crate) async fn authenticate_user_access_token(
     data: &AppState,
     token: &str,
 ) -> Result<(User, AuthContext, Option<DurableUserSession>), ApiError> {
-    let (claims, access_token_expired) =
-        validate_access_token_for_auth(token, data, TRANSPORT_V2_USER_ACCESS)?;
+    let (claims, issued_at, access_token_expired) =
+        validate_access_token_for_auth_with_iat(token, data, TRANSPORT_V2_USER_ACCESS)?;
     let auth_context = AuthContext::from_claims(&claims)?;
     let user_uuid = Uuid::parse_str(&claims.sub).map_err(|_| ApiError::InvalidJwt)?;
     let user = data
-        .get_user(user_uuid)
-        .await
-        .map_err(|_| ApiError::InternalServerError)?;
+        .db
+        .get_user_by_uuid(user_uuid)
+        .map_err(|err| match err {
+            DBError::UserNotFound => ApiError::InvalidJwt,
+            _ => ApiError::InternalServerError,
+        })?;
     if user.project_id != auth_context.project_id {
         tracing::error!("JWT auth context project does not match user project");
         return Err(ApiError::InvalidJwt);
@@ -1313,7 +1342,7 @@ pub(crate) async fn authenticate_user_access_token(
         );
         return Err(ApiError::InvalidJwt);
     }
-    let durable_session = verify_durable_user_session(data, &user, &claims)?;
+    let durable_session = verify_durable_user_session(data, &user, &claims, issued_at)?;
     if access_token_expired {
         return Err(ApiError::AccessTokenExpired);
     }
@@ -1368,9 +1397,12 @@ pub(crate) async fn authenticate_managed_host_access_token(
     parse_host_public_key(host_public_key).map_err(|_| ApiError::InvalidJwt)?;
 
     let user = data
-        .get_user(user_uuid)
-        .await
-        .map_err(|_| ApiError::InternalServerError)?;
+        .db
+        .get_user_by_uuid(user_uuid)
+        .map_err(|err| match err {
+            DBError::UserNotFound => ApiError::InvalidJwt,
+            _ => ApiError::InternalServerError,
+        })?;
     if user.project_id != project_id {
         return Err(ApiError::InvalidJwt);
     }
@@ -1449,8 +1481,8 @@ pub async fn validate_jwt(
         return ApiError::InvalidJwt.into_response();
     };
 
-    let (claims, access_token_expired) =
-        match validate_access_token_for_auth(token, &data, TRANSPORT_V2_USER_ACCESS) {
+    let (claims, issued_at, access_token_expired) =
+        match validate_access_token_for_auth_with_iat(token, &data, TRANSPORT_V2_USER_ACCESS) {
             Ok(validation) => validation,
             Err(_) => return ApiError::InvalidJwt.into_response(),
         };
@@ -1468,8 +1500,9 @@ pub async fn validate_jwt(
         }
     };
 
-    let user = match data.get_user(user_uuid).await {
+    let user = match data.db.get_user_by_uuid(user_uuid) {
         Ok(user) => user,
+        Err(DBError::UserNotFound) => return ApiError::InvalidJwt.into_response(),
         Err(e) => {
             tracing::error!("Error getting user: {:?}", e);
             return ApiError::InternalServerError.into_response();
@@ -1489,7 +1522,7 @@ pub async fn validate_jwt(
         return ApiError::InvalidJwt.into_response();
     }
 
-    let durable_session = match verify_durable_user_session(&data, &user, &claims) {
+    let durable_session = match verify_durable_user_session(&data, &user, &claims, issued_at) {
         Ok(durable_session) => durable_session,
         Err(err) => return err.into_response(),
     };
@@ -1597,15 +1630,46 @@ pub(crate) fn validate_token(
     validate_token_with_keys(original_token, &data.config.jwt_keys, expected_audience)
 }
 
+pub(crate) fn validate_token_with_iat(
+    original_token: &str,
+    data: &AppState,
+    expected_audience: &str,
+) -> Result<(CustomClaims, Option<i64>), ApiError> {
+    let (claims, issued_at, access_token_expired) = validate_token_with_keys_for_auth_with_iat(
+        original_token,
+        &data.config.jwt_keys,
+        expected_audience,
+    )?;
+    if access_token_expired {
+        Err(ApiError::AccessTokenExpired)
+    } else {
+        Ok((claims, issued_at))
+    }
+}
+
 pub(crate) fn validate_access_token_for_auth(
     original_token: &str,
     data: &AppState,
     expected_audience: &str,
 ) -> Result<(CustomClaims, bool), ApiError> {
+    let (claims, _issued_at, expired) =
+        validate_access_token_for_auth_with_iat(original_token, data, expected_audience)?;
+    Ok((claims, expired))
+}
+
+pub(crate) fn validate_access_token_for_auth_with_iat(
+    original_token: &str,
+    data: &AppState,
+    expected_audience: &str,
+) -> Result<(CustomClaims, Option<i64>, bool), ApiError> {
     if !is_access_token_audience(expected_audience) {
         return Err(ApiError::InvalidJwt);
     }
-    validate_token_with_keys_for_auth(original_token, &data.config.jwt_keys, expected_audience)
+    validate_token_with_keys_for_auth_with_iat(
+        original_token,
+        &data.config.jwt_keys,
+        expected_audience,
+    )
 }
 
 fn validate_token_with_keys(
@@ -1613,8 +1677,8 @@ fn validate_token_with_keys(
     jwt_keys: &JwtKeys,
     expected_audience: &str,
 ) -> Result<CustomClaims, ApiError> {
-    let (claims, access_token_expired) =
-        validate_token_with_keys_for_auth(original_token, jwt_keys, expected_audience)?;
+    let (claims, _issued_at, access_token_expired) =
+        validate_token_with_keys_for_auth_with_iat(original_token, jwt_keys, expected_audience)?;
     if access_token_expired {
         Err(ApiError::AccessTokenExpired)
     } else {
@@ -1629,11 +1693,22 @@ fn is_access_token_audience(audience: &str) -> bool {
     )
 }
 
+#[cfg(test)]
 fn validate_token_with_keys_for_auth(
     original_token: &str,
     jwt_keys: &JwtKeys,
     expected_audience: &str,
 ) -> Result<(CustomClaims, bool), ApiError> {
+    let (claims, _issued_at, expired) =
+        validate_token_with_keys_for_auth_with_iat(original_token, jwt_keys, expected_audience)?;
+    Ok((claims, expired))
+}
+
+fn validate_token_with_keys_for_auth_with_iat(
+    original_token: &str,
+    jwt_keys: &JwtKeys,
+    expected_audience: &str,
+) -> Result<(CustomClaims, Option<i64>, bool), ApiError> {
     // Try ES256K first
     let es256k = Es256k::<Sha256>::new(jwt_keys.secp.clone());
     let public_key = jwt_keys.public_key();
@@ -1693,7 +1768,12 @@ fn validate_token_with_keys_for_auth(
             }
         };
 
-    Ok((token.claims().custom.clone(), access_token_expired))
+    let issued_at = token.claims().issued_at.map(|ts| ts.timestamp());
+    Ok((
+        token.claims().custom.clone(),
+        issued_at,
+        access_token_expired,
+    ))
 }
 
 #[cfg(test)]
@@ -1875,9 +1955,11 @@ mod tests {
         let session_id = SessionId::from_bytes([0x44; 16]);
         let request_id = RequestId::from_bytes([0x55; 16]);
         let now = Utc::now();
+        let issuing_sid = Some(Uuid::from_u128(99));
         let issued = issue_native_handoff_grant_with_keys(
             user_id,
             &auth_context,
+            issuing_sid,
             session_id,
             request_id,
             &trusted_keys,
@@ -1894,7 +1976,7 @@ mod tests {
                 now,
             )
             .unwrap(),
-            (user_id, auth_context)
+            (user_id, auth_context, issuing_sid)
         );
         assert!(validate_native_handoff_grant_with_keys(
             &issued.grant,
@@ -1937,6 +2019,7 @@ mod tests {
         let expired = issue_native_handoff_grant_with_keys(
             Uuid::from_u128(9),
             &auth_context,
+            None,
             session_id,
             request_id,
             &keys,

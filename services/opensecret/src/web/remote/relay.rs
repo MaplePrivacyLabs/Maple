@@ -1,6 +1,10 @@
 //! Stock iroh-relay 1.3 HTTP admission. This service credential is never in a
 //! desktop build. The relay supplies the endpoint identity it authenticated.
-use crate::{db::DBConnection, AppMode, AppState, AwsCredentialManager, Error};
+use crate::{
+    auth_sessions::{SessionBinding, SessionCategory},
+    db::DBConnection,
+    AppMode, AppState, AwsCredentialManager, Error,
+};
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
@@ -10,8 +14,9 @@ use axum::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 use subtle::ConstantTimeEq;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const PURPOSE: &str = "maple-remote-relay-admission-v1";
@@ -110,19 +115,52 @@ pub(crate) fn registered(state: &AppState, endpoint: &str) -> bool {
     if super::public_key(endpoint).is_err() {
         return false;
     }
+    let now = chrono::Utc::now().timestamp();
+    let deployment = state.app_mode.to_string();
+
+    let Ok(host_sessions) = state.db.list_auth_sessions_by_host_public_key(endpoint) else {
+        return false;
+    };
+    let mut any_managed_host_record = false;
+    let mut all_owner_user_ids: HashSet<Uuid> = HashSet::new();
+    let mut active_owner_user_ids: HashSet<Uuid> = HashSet::new();
+    for session_row in host_sessions {
+        let session_binding = SessionBinding {
+            session_id: session_row.session_id,
+            user_id: session_row.user_id,
+            project_id: session_row.project_id,
+            deployment: &deployment,
+            category: SessionCategory::ManagedWorkHost,
+        };
+        if let Ok(record) = session_binding.open(&state.enclave_key, &session_row.ciphertext) {
+            if record.host_public_key.as_deref() == Some(endpoint) {
+                any_managed_host_record = true;
+                all_owner_user_ids.insert(record.user_id);
+                if record.is_active(now) {
+                    active_owner_user_ids.insert(record.user_id);
+                }
+            }
+        }
+    }
+
     let Ok(rows) = state.db.remote_relay_candidates(endpoint) else {
         return false;
     };
     for row in rows {
+        if any_managed_host_record
+            && (!active_owner_user_ids.contains(&row.user_id)
+                || all_owner_user_ids.iter().any(|owner| *owner != row.user_id))
+        {
+            continue;
+        }
         let Ok(user) = state.db.get_user_by_uuid(row.user_id) else {
             continue;
         };
-        let deployment = state.app_mode.to_string();
         let expected = super::binding(&user, &deployment, "device", endpoint);
         if let Ok(device) =
             expected.open::<super::types::RemoteDevice>(&state.enclave_key, &row.ciphertext)
         {
-            if device.endpoint == endpoint && device.expires_at > chrono::Utc::now().timestamp() {
+            if device.endpoint == endpoint && device.expires_at > now {
                 return true;
             }
         }

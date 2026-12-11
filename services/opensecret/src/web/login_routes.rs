@@ -8,10 +8,7 @@ use crate::User;
 use crate::{
     db::DBError,
     email::{send_hello_email, send_verification_email},
-    jwt::{
-        issue_durable_user_tokens, validate_token, AuthContext, NewToken, TokenType,
-        TRANSPORT_V2_USER_REFRESH,
-    },
+    jwt::{issue_durable_user_tokens, AuthContext, NewToken, TokenType, TRANSPORT_V2_USER_REFRESH},
     models::email_verification::NewEmailVerification,
 };
 use crate::{
@@ -411,12 +408,13 @@ pub async fn logout(
         (None, None) => return Err(ApiError::InvalidJwt),
     };
 
-    let claims = validate_token(&token, &data, TRANSPORT_V2_USER_REFRESH)?;
+    let (claims, _issued_at) =
+        crate::jwt::validate_token_with_iat(&token, &data, TRANSPORT_V2_USER_REFRESH)?;
     let user_id = Uuid::parse_str(&claims.sub).map_err(|_| ApiError::InvalidJwt)?;
-    let user = data
-        .get_user(user_id)
-        .await
-        .map_err(|_| ApiError::Unauthorized)?;
+    let user = data.db.get_user_by_uuid(user_id).map_err(|err| match err {
+        DBError::UserNotFound => ApiError::InvalidJwt,
+        _ => ApiError::InternalServerError,
+    })?;
     let auth_context = AuthContext::from_claims(&claims)?;
     if user.project_id != auth_context.project_id {
         return Err(ApiError::InvalidJwt);
@@ -453,7 +451,15 @@ pub async fn logout(
         if matches!(outcome, RevokeSessionOutcome::NotFound) {
             return Err(ApiError::InvalidJwt);
         }
-    } else if !data.config.allow_legacy_stateless_user_tokens {
+    } else if data.config.allow_legacy_stateless_user_tokens {
+        let now = Utc::now().timestamp();
+        let worker = data.clone();
+        let uid = user.uuid;
+        tokio::task::spawn_blocking(move || worker.db.bump_legacy_tokens_revoked_before(uid, now))
+            .await
+            .map_err(|_| ApiError::InternalServerError)?
+            .map_err(|_| ApiError::InternalServerError)?;
+    } else {
         return Err(ApiError::InvalidJwt);
     }
 
@@ -560,19 +566,19 @@ pub async fn refresh_token(
 ) -> Result<Response, ApiError> {
     info!("Refresh token request received");
 
-    let claims = validate_token(
+    let (claims, issued_at) = crate::jwt::validate_token_with_iat(
         &refresh_request.refresh_token,
         &data,
         crate::jwt::TRANSPORT_V2_USER_REFRESH,
     )?;
 
-    // Audience check is now handled by validate_token
+    // Audience check is now handled by validate_token_with_iat
     let user_id = Uuid::parse_str(&claims.sub).map_err(|_| ApiError::InvalidJwt)?;
 
-    let user = data
-        .get_user(user_id)
-        .await
-        .map_err(|_| ApiError::Unauthorized)?;
+    let user = data.db.get_user_by_uuid(user_id).map_err(|err| match err {
+        DBError::UserNotFound => ApiError::InvalidJwt,
+        _ => ApiError::InternalServerError,
+    })?;
 
     let auth_context = AuthContext::from_claims(&claims)?;
     if user.project_id != auth_context.project_id {
@@ -634,6 +640,11 @@ pub async fn refresh_token(
         )?;
         (access, refresh)
     } else if data.config.allow_legacy_stateless_user_tokens {
+        if let Some(cutoff) = user.legacy_tokens_revoked_before {
+            if issued_at.is_none_or(|iat| iat < cutoff) {
+                return Err(ApiError::InvalidJwt);
+            }
+        }
         // Transparently upgrade a legacy stateless user refresh token into a
         // durable auth_sessions row.
         let client_app = ClientApp::from_headers(&headers).map(|app| app.as_str().to_owned());

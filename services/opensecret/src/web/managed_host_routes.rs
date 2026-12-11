@@ -14,10 +14,10 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::{
     auth_sessions::{
-        managed_host_redeem_pop_message, managed_host_refresh_pop_message,
-        new_managed_host_session_record, parse_host_public_key, validate_device_name,
-        verify_managed_host_pop, DurableUserSession, RevocationReason, SessionBinding,
-        SessionCategory, STALE_SESSION_RETENTION_SECS,
+        managed_host_logout_pop_message, managed_host_redeem_pop_message,
+        managed_host_refresh_pop_message, new_managed_host_session_record, parse_host_public_key,
+        validate_device_name, verify_managed_host_pop, DurableUserSession, RevocationReason,
+        SessionBinding, SessionCategory, STALE_SESSION_RETENTION_SECS,
     },
     db::DBError,
     jwt::{
@@ -142,6 +142,26 @@ impl fmt::Debug for ManagedHostRefreshResponse {
     }
 }
 
+#[derive(Clone, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedHostLogoutRequest {
+    pub signature: String,
+}
+
+impl fmt::Debug for ManagedHostLogoutRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ManagedHostLogoutRequest")
+            .field("signature", &"[redacted]")
+            .finish()
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ManagedHostLogoutResponse {
+    pub session_id: Uuid,
+    pub revoked_at: i64,
+}
+
 #[derive(Debug, Serialize)]
 pub struct ManagedHostGrantSummary {
     pub session_id: Uuid,
@@ -171,6 +191,7 @@ pub struct SessionSummary {
     pub session_id: Uuid,
     pub category: &'static str,
     pub is_current: bool,
+    pub is_active: bool,
     pub client_app: Option<String>,
     pub device_name: Option<String>,
     pub host_public_key: Option<String>,
@@ -259,6 +280,13 @@ pub(crate) fn router(app_state: Arc<AppState>) -> Router<()> {
             post(refresh_managed_host).layer(from_fn_with_state(
                 app_state.clone(),
                 decrypt_request::<ManagedHostRefreshRequest>,
+            )),
+        )
+        .route(
+            "/auth/managed-host/logout",
+            post(logout_managed_host).layer(from_fn_with_state(
+                app_state.clone(),
+                decrypt_request::<ManagedHostLogoutRequest>,
             )),
         );
 
@@ -368,6 +396,7 @@ async fn redeem_managed_host(
             )
             .map_err(|err| match err {
                 DBError::AuthSessionCapacity => ApiError::TooManyRequests,
+                DBError::RemoteEnrollmentForbidden => ApiError::Forbidden,
                 DBError::AuthSessionAlreadyExists
                 | DBError::InvalidSessionState
                 | DBError::UserNotFound => ApiError::InvalidJwt,
@@ -466,9 +495,12 @@ async fn refresh_managed_host(
     verify_managed_host_pop(&host_public_key, &pop_message, &request.signature)?;
 
     let user = app_state
-        .get_user(user_id)
-        .await
-        .map_err(|_| ApiError::InvalidJwt)?;
+        .db
+        .get_user_by_uuid(user_id)
+        .map_err(|err| match err {
+            DBError::UserNotFound => ApiError::InvalidJwt,
+            _ => ApiError::InternalServerError,
+        })?;
     if user.project_id != project_id {
         return Err(ApiError::InvalidJwt);
     }
@@ -522,6 +554,109 @@ async fn refresh_managed_host(
         absolute_expires_at,
     };
     encrypt_response(&app_state, &session, &response).await
+}
+
+async fn logout_managed_host(
+    State(app_state): State<Arc<AppState>>,
+    Extension(session): Extension<TransportSession>,
+    Extension(request_id): Extension<RequestId>,
+    credential: Option<Extension<Credential>>,
+    Decrypted(request): Decrypted<ManagedHostLogoutRequest>,
+) -> Result<Response, ApiError> {
+    let refresh_token = credential
+        .map(|Extension(c)| c)
+        .filter(|c| c.kind() == CredentialKind::Resumption)
+        .map(|c| c.value().to_owned())
+        .ok_or(ApiError::InvalidJwt)?;
+
+    let claims = validate_token(
+        &refresh_token,
+        &app_state,
+        TRANSPORT_V2_MANAGED_HOST_REFRESH,
+    )?;
+    if claims.token_format.is_some()
+        || claims.auth_method.is_some()
+        || claims.auth_binding.is_some()
+        || claims.category.as_deref() != Some(SessionCategory::ManagedWorkHost.as_str())
+    {
+        return Err(ApiError::InvalidJwt);
+    }
+
+    let user_id = Uuid::parse_str(&claims.sub).map_err(|_| ApiError::InvalidJwt)?;
+    let project_id = claims.project_id.ok_or(ApiError::InvalidJwt)?;
+    let sid_str = claims.session_id.as_deref().ok_or(ApiError::InvalidJwt)?;
+    let session_id = Uuid::parse_str(sid_str).map_err(|_| ApiError::InvalidJwt)?;
+    let jti_str = claims.token_id.as_deref().ok_or(ApiError::InvalidJwt)?;
+    let presented_jti = Uuid::parse_str(jti_str).map_err(|_| ApiError::InvalidJwt)?;
+    let host_public_key = claims
+        .host_public_key
+        .as_deref()
+        .ok_or(ApiError::InvalidJwt)?
+        .to_owned();
+    if user_id.is_nil()
+        || session_id.is_nil()
+        || presented_jti.is_nil()
+        || session_id.to_string() != sid_str
+        || presented_jti.to_string() != jti_str
+    {
+        return Err(ApiError::InvalidJwt);
+    }
+
+    let pop_message = managed_host_logout_pop_message(
+        &refresh_token,
+        session.session_id(),
+        request_id,
+        &host_public_key,
+    );
+    verify_managed_host_pop(&host_public_key, &pop_message, &request.signature)?;
+
+    let user = app_state
+        .db
+        .get_user_by_uuid(user_id)
+        .map_err(|err| match err {
+            DBError::UserNotFound => ApiError::InvalidJwt,
+            _ => ApiError::InternalServerError,
+        })?;
+    if user.project_id != project_id {
+        return Err(ApiError::InvalidJwt);
+    }
+
+    let now = Utc::now().timestamp();
+    let deployment = app_state.app_mode.to_string();
+    let worker = app_state.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        worker.db.revoke_auth_session(
+            session_id,
+            user.uuid,
+            user.project_id,
+            &deployment,
+            &worker.enclave_key,
+            SessionCategory::ManagedWorkHost,
+            RevocationReason::Logout,
+            now,
+        )
+    })
+    .await
+    .map_err(|_| ApiError::InternalServerError)?
+    .map_err(|err| match err {
+        DBError::InvalidSessionState => ApiError::InvalidJwt,
+        _ => ApiError::InternalServerError,
+    })?;
+
+    let revoked_at = match outcome {
+        RevokeSessionOutcome::Revoked(ts) | RevokeSessionOutcome::AlreadyRevoked(ts) => ts,
+        RevokeSessionOutcome::NotFound => return Err(ApiError::InvalidJwt),
+    };
+
+    encrypt_response(
+        &app_state,
+        &session,
+        &ManagedHostLogoutResponse {
+            session_id,
+            revoked_at,
+        },
+    )
+    .await
 }
 
 async fn list_managed_hosts(
@@ -660,6 +795,7 @@ async fn list_sessions(
                     session_id: record.session_id,
                     category: category.as_str(),
                     is_current: caller_sid == Some(record.session_id),
+                    is_active,
                     client_app: record.client_app,
                     device_name: record.device_name,
                     host_public_key: record.host_public_key,

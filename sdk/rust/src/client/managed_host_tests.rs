@@ -1,9 +1,10 @@
 use super::*;
 use crate::{
     managed_host::{
-        build_managed_host_redeem_pop_message, build_managed_host_refresh_pop_message,
-        verify_managed_host_pop_strict, Ed25519ManagedHostKey, ManagedHostGrantRequest,
-        ManagedHostHandoffGrant, MANAGED_HOST_CATEGORY_WORK,
+        build_managed_host_logout_pop_message, build_managed_host_redeem_pop_message,
+        build_managed_host_refresh_pop_message, verify_managed_host_pop_strict,
+        Ed25519ManagedHostKey, ManagedHostGrantRequest, ManagedHostHandoffGrant,
+        MANAGED_HOST_CATEGORY_WORK,
     },
     transport_v2::client::{SessionResponder, TestV2ServerState},
 };
@@ -638,6 +639,7 @@ async fn controller_list_revoke_and_revoke_other_sessions_round_trip() {
                     "session_id": current_sid,
                     "category": "user",
                     "is_current": true,
+                    "is_active": true,
                     "client_app": "work",
                     "device_name": null,
                     "host_public_key": null,
@@ -652,6 +654,7 @@ async fn controller_list_revoke_and_revoke_other_sessions_round_trip() {
                     "session_id": other_sid,
                     "category": "user",
                     "is_current": false,
+                    "is_active": false,
                     "client_app": "chat",
                     "device_name": null,
                     "host_public_key": null,
@@ -659,8 +662,8 @@ async fn controller_list_revoke_and_revoke_other_sessions_round_trip() {
                     "last_refreshed_at": 1_699_999_500i64,
                     "inactivity_expires_at": 1_702_591_500i64,
                     "absolute_expires_at": null,
-                    "revoked_at": null,
-                    "revocation_reason": null,
+                    "revoked_at": 1_700_000_050i64,
+                    "revocation_reason": "user_revoked_session",
                 }
             ]
         }),
@@ -711,7 +714,10 @@ async fn controller_list_revoke_and_revoke_other_sessions_round_trip() {
     let listed = controller.list_sessions().await.unwrap();
     assert_eq!(listed.sessions.len(), 2);
     assert!(listed.sessions[0].is_current);
+    assert!(listed.sessions[0].is_active);
     assert_eq!(listed.sessions[0].client_app.as_deref(), Some("work"));
+    assert!(!listed.sessions[1].is_current);
+    assert!(!listed.sessions[1].is_active);
     assert_eq!(listed.sessions[1].client_app.as_deref(), Some("chat"));
 
     let revoked = controller.revoke_session(other_sid).await.unwrap();
@@ -742,4 +748,351 @@ async fn controller_list_revoke_and_revoke_other_sessions_round_trip() {
         rev_others_body,
         serde_json::json!({ "include_managed_hosts": true })
     );
+}
+
+#[tokio::test]
+async fn on_tokens_updated_fires_on_proactive_and_explicit_refresh_without_deadlock() {
+    let server = MockServer::start().await;
+    let state = TestV2ServerState::new();
+    let signer = test_signer();
+    let fresh_access_1 = encoded_timing_token(4_102_444_800);
+    let fresh_access_2 = encoded_timing_token(4_102_448_400);
+
+    // 1. Proactive refresh triggered by get_models().
+    state.queue_json_response(
+        200,
+        serde_json::json!({
+            "access_token": fresh_access_1,
+            "refresh_token": "mh-refresh-rotated-1",
+            "inactivity_expires_at": 1_703_000_000i64,
+            "absolute_expires_at": 1_707_776_000i64,
+        }),
+    );
+    state.queue_json_response(
+        200,
+        serde_json::json!({
+            "object": "list",
+            "data": [],
+        }),
+    );
+    // 2. Explicit refresh_token().
+    state.queue_json_response(
+        200,
+        serde_json::json!({
+            "access_token": fresh_access_2,
+            "refresh_token": "mh-refresh-rotated-2",
+            "inactivity_expires_at": 1_703_100_000i64,
+            "absolute_expires_at": 1_707_776_000i64,
+        }),
+    );
+
+    Mock::given(method("POST"))
+        .and(path("/v2/session"))
+        .respond_with(SessionResponder {
+            server_secret: [0x68; 32],
+            state: Some(state.clone()),
+            delay: None,
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v2/request"))
+        .respond_with(state.request_responder())
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    type ObservedTokens = Vec<(String, Option<String>, bool)>;
+
+    let guest = Arc::new(OpenSecretClient::new(server.uri()).unwrap());
+    let persisted: Arc<std::sync::Mutex<ObservedTokens>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let guest_for_cb = Arc::clone(&guest);
+    let persisted_for_cb = Arc::clone(&persisted);
+    guest
+        .set_on_tokens_updated(Arc::new(move |tokens| {
+            // Must not deadlock when inspecting client inside the callback.
+            let is_mh = guest_for_cb.is_managed_host_session().unwrap();
+            let snapshot = guest_for_cb.get_tokens().unwrap().unwrap();
+            assert_eq!(snapshot.access_token, tokens.access_token);
+            let _session_id = guest_for_cb.get_session_id().unwrap();
+            persisted_for_cb.lock().unwrap().push((
+                tokens.access_token,
+                tokens.refresh_token,
+                is_mh,
+            ));
+        }))
+        .unwrap();
+
+    let expired_access = encoded_timing_token(0);
+    guest
+        .set_managed_host_tokens(
+            expired_access.clone(),
+            Some("mh-refresh-initial".to_string()),
+            Arc::clone(&signer) as Arc<dyn ManagedHostPoPSigner>,
+        )
+        .unwrap();
+
+    // Proactive refresh during get_models().
+    let _ = guest.get_models().await.unwrap();
+    // Explicit refresh_token().
+    guest.refresh_token().await.unwrap();
+    // Clear callback and verify subsequent set_tokens does not fire.
+    guest.clear_on_tokens_updated().unwrap();
+    guest
+        .set_tokens("after-clear".to_string(), Some("after-clear-r".to_string()))
+        .unwrap();
+
+    let observed = persisted.lock().unwrap().clone();
+    assert_eq!(
+        observed,
+        vec![
+            (expired_access, Some("mh-refresh-initial".to_string()), true),
+            (
+                fresh_access_1,
+                Some("mh-refresh-rotated-1".to_string()),
+                true
+            ),
+            (
+                fresh_access_2,
+                Some("mh-refresh-rotated-2".to_string()),
+                true
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn clear_tokens_clears_managed_host_tokens_and_signer_preserving_api_key() {
+    let client =
+        OpenSecretClient::new_with_api_key("http://127.0.0.1:1", "keep-api-key".to_string())
+            .unwrap();
+    client
+        .set_managed_host_tokens(
+            "mh-access".to_string(),
+            Some("mh-refresh".to_string()),
+            test_signer() as Arc<dyn ManagedHostPoPSigner>,
+        )
+        .unwrap();
+    assert!(client.is_managed_host_session().unwrap());
+    assert!(client.managed_host_public_key().unwrap().is_some());
+
+    client.clear_tokens().await.unwrap();
+
+    assert!(client.get_tokens().unwrap().is_none());
+    assert!(!client.is_managed_host_session().unwrap());
+    assert_eq!(client.managed_host_public_key().unwrap(), None);
+    // API key is cleared separately via clear_api_key().
+    assert_eq!(
+        client.session_manager.get_api_key().unwrap().as_deref(),
+        Some("keep-api-key")
+    );
+}
+
+#[tokio::test]
+async fn managed_host_logout_signs_logout_pop_and_clears_local_state() {
+    let server = MockServer::start().await;
+    let state = TestV2ServerState::new();
+    let signer = test_signer();
+    let host_pubkey = signer.host_public_key_hex();
+    let session_id = Uuid::new_v4();
+
+    state.queue_json_response(
+        200,
+        serde_json::json!({
+            "session_id": session_id,
+            "revoked_at": 1_703_500_000i64,
+        }),
+    );
+    Mock::given(method("POST"))
+        .and(path("/v2/session"))
+        .respond_with(SessionResponder {
+            server_secret: [0x69; 32],
+            state: Some(state.clone()),
+            delay: None,
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v2/request"))
+        .respond_with(state.request_responder())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let guest = OpenSecretClient::new(server.uri())
+        .unwrap()
+        .with_client_app(crate::ClientApp::Work);
+    guest
+        .set_managed_host_tokens(
+            "mh-access-logout".to_string(),
+            Some("mh-refresh-logout".to_string()),
+            Arc::clone(&signer) as Arc<dyn ManagedHostPoPSigner>,
+        )
+        .unwrap();
+
+    guest.logout().await.unwrap();
+
+    assert!(guest.get_tokens().unwrap().is_none());
+    assert!(!guest.is_managed_host_session().unwrap());
+    assert_eq!(guest.managed_host_public_key().unwrap(), None);
+
+    let logical = state.captured_requests();
+    assert_eq!(logical.len(), 1);
+    assert_eq!(logical[0]["method"], "POST");
+    assert_eq!(logical[0]["target"], "/auth/managed-host/logout");
+    assert_eq!(logical[0]["credential"]["kind"], "resumption");
+    assert_eq!(logical[0]["credential"]["value"], "mh-refresh-logout");
+    assert_eq!(logical[0]["cache_namespace_root"], serde_json::Value::Null);
+    assert!(logical[0]["headers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|h| h["name"] == "x-maple-client-app" && h["value"] == "work"));
+
+    let outer = server.received_requests().await.unwrap();
+    let outer_session_id = outer[1]
+        .headers
+        .get("x-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let captured_request_id = &state.captured_request_ids()[0];
+    let bodies = state.captured_request_bodies();
+    let body_json: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
+    let captured_signature = body_json["signature"].as_str().unwrap();
+
+    let expected_pop = build_managed_host_logout_pop_message(
+        "mh-refresh-logout",
+        outer_session_id,
+        captured_request_id,
+        &host_pubkey,
+    )
+    .unwrap();
+    verify_managed_host_pop_strict(&host_pubkey, &expected_pop, captured_signature).unwrap();
+}
+
+#[tokio::test]
+async fn managed_host_logout_always_clears_local_state_on_401_500_and_recovery_hint() {
+    // Part A: 401 (already revoked) clears local tokens + signer and returns Ok(()).
+    {
+        let server = MockServer::start().await;
+        let state = TestV2ServerState::new();
+        state.queue_json_response(401, serde_json::json!({ "error": "InvalidJwt" }));
+        Mock::given(method("POST"))
+            .and(path("/v2/session"))
+            .respond_with(SessionResponder {
+                server_secret: [0x6a; 32],
+                state: Some(state.clone()),
+                delay: None,
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/request"))
+            .respond_with(state.request_responder())
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let guest = OpenSecretClient::new(server.uri()).unwrap();
+        guest
+            .set_managed_host_tokens(
+                "mh-access".to_string(),
+                Some("mh-refresh".to_string()),
+                test_signer() as Arc<dyn ManagedHostPoPSigner>,
+            )
+            .unwrap();
+
+        guest.logout().await.unwrap();
+        assert!(guest.get_tokens().unwrap().is_none());
+        assert!(!guest.is_managed_host_session().unwrap());
+        assert_eq!(guest.managed_host_public_key().unwrap(), None);
+    }
+
+    // Part B: 500 (unexpected server error) clears local tokens + signer and returns the API error.
+    {
+        let server = MockServer::start().await;
+        let state = TestV2ServerState::new();
+        state.queue_json_response(500, serde_json::json!({ "error": "InternalServerError" }));
+        Mock::given(method("POST"))
+            .and(path("/v2/session"))
+            .respond_with(SessionResponder {
+                server_secret: [0x6b; 32],
+                state: Some(state.clone()),
+                delay: None,
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/request"))
+            .respond_with(state.request_responder())
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let guest = OpenSecretClient::new(server.uri()).unwrap();
+        guest
+            .set_managed_host_tokens(
+                "mh-access".to_string(),
+                Some("mh-refresh".to_string()),
+                test_signer() as Arc<dyn ManagedHostPoPSigner>,
+            )
+            .unwrap();
+
+        let err = guest.logout().await.unwrap_err();
+        assert_eq!(err.api_status(), Some(500));
+        assert!(guest.get_tokens().unwrap().is_none());
+        assert!(!guest.is_managed_host_session().unwrap());
+        assert_eq!(guest.managed_host_public_key().unwrap(), None);
+    }
+
+    // Part C: outer SessionRecoveryHint never auto-replays, retires transport session,
+    // and still clears local tokens + signer.
+    {
+        let server = MockServer::start().await;
+        let state = TestV2ServerState::new();
+        Mock::given(method("POST"))
+            .and(path("/v2/session"))
+            .respond_with(SessionResponder {
+                server_secret: [0x6c; 32],
+                state: Some(state.clone()),
+                delay: None,
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/request"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .insert_header("x-opensecret-error-contract", "1")
+                    .insert_header("x-opensecret-error-code", "session_not_found"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let guest = OpenSecretClient::new(server.uri()).unwrap();
+        guest
+            .set_managed_host_tokens(
+                "mh-access".to_string(),
+                Some("mh-refresh".to_string()),
+                test_signer() as Arc<dyn ManagedHostPoPSigner>,
+            )
+            .unwrap();
+
+        assert!(matches!(
+            guest.logout().await,
+            Err(Error::InvalidResponse(_))
+        ));
+        assert!(guest.get_session_id().unwrap().is_none());
+        assert!(guest.get_tokens().unwrap().is_none());
+        assert!(!guest.is_managed_host_session().unwrap());
+        assert_eq!(guest.managed_host_public_key().unwrap(), None);
+    }
 }

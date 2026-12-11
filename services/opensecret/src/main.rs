@@ -388,6 +388,9 @@ pub enum ApiError {
     #[error("Unauthorized")]
     Unauthorized,
 
+    #[error("Forbidden")]
+    Forbidden,
+
     #[error("Invalid invite code")]
     InvalidInviteCode,
 
@@ -475,6 +478,7 @@ impl IntoResponse for ApiError {
             ApiError::InvalidJwt => StatusCode::UNAUTHORIZED,
             ApiError::AccessTokenExpired => StatusCode::UNAUTHORIZED,
             ApiError::Unauthorized => StatusCode::UNAUTHORIZED,
+            ApiError::Forbidden => StatusCode::FORBIDDEN,
             ApiError::InternalServerError => StatusCode::INTERNAL_SERVER_ERROR,
             ApiError::ServiceUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::BillingCleanupUnavailable => StatusCode::SERVICE_UNAVAILABLE,
@@ -1364,12 +1368,24 @@ impl AppStateBuilder {
             })?;
         let provider_client = Arc::new(provider_client);
 
-        let allow_legacy_stateless_user_tokens = !matches!(
-            optional_env("ALLOW_LEGACY_STATELESS_USER_TOKENS")
-                .as_deref()
-                .map(|v| v.to_ascii_lowercase())
-                .as_deref(),
-            Some("0" | "false" | "no")
+        let raw_legacy_policy = optional_env("ALLOW_LEGACY_STATELESS_USER_TOKENS");
+        let allow_legacy_stateless_user_tokens = match raw_legacy_policy.as_deref() {
+            None => true,
+            Some(raw) => match raw.to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => true,
+                "0" | "false" | "no" | "off" => false,
+                other => {
+                    tracing::warn!(
+                        value = other,
+                        "Unrecognized ALLOW_LEGACY_STATELESS_USER_TOKENS value; defaulting to true"
+                    );
+                    true
+                }
+            },
+        };
+        tracing::info!(
+            allow_legacy_stateless_user_tokens,
+            "Resolved legacy stateless user token policy"
         );
         let config = Config {
             jwt_keys: jwt::JwtKeys::new(jwt_secret)?,
@@ -2068,14 +2084,6 @@ impl AppState {
         }
     }
 
-    async fn get_user(&self, user_uuid: Uuid) -> Result<User, Error> {
-        let user = self
-            .db
-            .get_user_by_uuid(user_uuid)
-            .map_err(|_| Error::UserNotFound)?;
-        Ok(user)
-    }
-
     /// Returns the user's private key, optionally derived using the provided derivation paths.
     ///
     /// # Arguments
@@ -2435,6 +2443,7 @@ impl AppState {
             self.new_password_seed_wrapping_for_user(user, &password_hash, &plaintext_seed)?;
         let new_auth_context = self.password_auth_context_for_user(user, &password_hash)?;
 
+        let deployment = self.app_mode.to_string();
         self.db
             .complete_preserving_password_reset(
                 user,
@@ -2442,6 +2451,8 @@ impl AppState {
                 &recovery_wrap,
                 encrypted_password,
                 new_wrapping,
+                &deployment,
+                &self.enclave_key,
             )
             .map_err(Error::from)?;
 
@@ -2653,12 +2664,15 @@ impl AppState {
             self.new_password_seed_wrapping_for_user(user, &password_hash, &plaintext_seed)?;
         let new_auth_context = self.password_auth_context_for_user(user, &password_hash)?;
 
+        let deployment = self.app_mode.to_string();
         self.db
             .update_user_password_and_seed_wrap(
                 user,
                 expected_password_enc,
                 encrypted_password,
                 new_wrapping,
+                &deployment,
+                &self.enclave_key,
             )
             .map_err(|err| match err {
                 DBError::StaleCredentialState => Error::AuthenticationError,
@@ -3858,7 +3872,6 @@ async fn retrieve_kagi_api_key(
 /// authenticates with the credential the envelope carried.
 fn application_routes(app_state: Arc<AppState>) -> Router<()> {
     let profile_state = app_state.clone();
-    let remote_host_state = app_state.clone();
     let web_tools_state = app_state.clone();
     protected_routes(app_state.clone())
         .merge(
@@ -3876,18 +3889,7 @@ fn application_routes(app_state: Arc<AppState>) -> Router<()> {
                 )
             })),
         )
-        .merge(
-            web::remote::host_safe_router(app_state.clone())
-                .route_layer(from_fn_with_state(app_state.clone(), require_internal))
-                .route_layer(from_fn(move |req, next| {
-                    validate_user_or_managed_host_jwt_for(
-                        remote_host_state.clone(),
-                        ManagedHostCapability::RemoteDeviceList,
-                        req,
-                        next,
-                    )
-                })),
-        )
+        .merge(web::remote::host_safe_router(app_state.clone()))
         .merge(recovery_router(app_state.clone()))
         .merge(login_routes(app_state.clone()))
         .merge(

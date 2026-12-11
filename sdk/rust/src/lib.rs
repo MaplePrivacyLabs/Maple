@@ -30,5 +30,6 @@ pub use release_verification::{
     ReleaseBundleSource, ReleaseVerificationIdentity, ReleaseVerificationOutcome,
     ReleaseVerificationResult, ReleaseVerifier,
 };
+pub use session::TokensUpdatedCallback;
 pub use system_one::*;
 pub use types::*;

@@ -23,6 +23,8 @@ pub struct User {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub project_id: i32,
+    #[serde(default)]
+    pub legacy_tokens_revoked_before: Option<i64>,
 }
 
 impl User {
@@ -129,6 +131,39 @@ impl User {
             .execute(conn)
             .map(|_| ())
             .map_err(UserError::DatabaseError)
+    }
+
+    /// Monotonically advances `users.legacy_tokens_revoked_before` to at least
+    /// `cutoff` inside an existing transaction (acquiring the `users` row lock).
+    pub fn bump_legacy_tokens_revoked_before_in_tx(
+        conn: &mut PgConnection,
+        user_id: Uuid,
+        cutoff: i64,
+    ) -> Result<(), UserError> {
+        let current = users::table
+            .filter(users::uuid.eq(user_id))
+            .select(users::legacy_tokens_revoked_before)
+            .for_update()
+            .first::<Option<i64>>(conn)?;
+        let next = current.map_or(cutoff, |existing| existing.max(cutoff));
+        diesel::update(users::table.filter(users::uuid.eq(user_id)))
+            .set((
+                users::legacy_tokens_revoked_before.eq(Some(next)),
+                users::updated_at.eq(diesel::dsl::now),
+            ))
+            .execute(conn)
+            .map(|_| ())
+            .map_err(UserError::DatabaseError)
+    }
+
+    pub fn bump_legacy_tokens_revoked_before(
+        conn: &mut PgConnection,
+        user_id: Uuid,
+        cutoff: i64,
+    ) -> Result<(), UserError> {
+        conn.transaction(|conn| {
+            Self::bump_legacy_tokens_revoked_before_in_tx(conn, user_id, cutoff)
+        })
     }
 }
 

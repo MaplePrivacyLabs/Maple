@@ -251,10 +251,12 @@ logical gateway-controlled list.
 
 The supported kinds are:
 
-- `bearer`: a V2 user or platform access token, as required by the route;
+- `bearer`: a V2 user, platform, or `managed_work_host` access token, as
+  required by the route;
 - `api_key`: an inference-scoped OpenSecret API key; and
-- `resumption`: a V2 refresh token, accepted by the user or platform refresh
-  route instead of a refresh token in the logical body.
+- `resumption`: a V2 user, platform, or `managed_work_host` refresh token,
+  accepted by the matching refresh or logout route instead of a refresh token in
+  the logical body.
 
 The value is 1 to 16 KiB of visible non-space ASCII. A request that needs no
 identity, including registration, login, and session establishment, uses
@@ -657,9 +659,16 @@ V2 refresh is a separate encrypted logical request to `/refresh` or
 `resumption` credential. A successful response replaces the client's stored V2
 access and refresh tokens.
 
-Refresh currently issues a new signed pair but does not consume or revoke the
-previous stateless refresh token. Do not describe this as one-time refresh-token
-rotation; revocation remains a separate application concern.
+V2 user refresh (`/refresh`) rotates a durable `auth_sessions` (`category = "user"`)
+record without revoking on concurrent multi-tab refreshes, while `POST /logout`,
+`POST /v1/sessions/:session_id/revoke`, `POST /v1/sessions/revoke-others`, and
+password changes/resets revoke durable sessions immediately so unexpired access
+and refresh tokens fail closed. Pre-rollout stateless user tokens (without `sid`)
+are controlled by `ALLOW_LEGACY_STATELESS_USER_TOKENS` (default `true`) and
+fail closed once `users.legacy_tokens_revoked_before` advances past their `iat`
+(on legacy logout, `revoke-others`, or password change/reset). Platform refresh
+(`/platform/refresh`) continues to issue a fresh signed pair without a durable
+session row.
 
 Official clients use the access token's decoded expiry only as a scheduling
 hint. They refresh before sending a new operation when expiry is within 30
@@ -707,15 +716,60 @@ tokens in a deep link:
    `/auth/native-handoff/grant` with that target session ID and request ID.
 3. OpenSecret returns an ES256K-signed compact JWT grant, valid for five
    minutes (with 30 seconds of validation leeway), containing the user's
-   authenticated binding and the exact target session and request IDs. Its
-   claims are readable, so a client treats it as a short-lived capability
-   rather than encrypted data.
+   authenticated binding, optional issuing durable user session ID (`usid`), and
+   the exact target session and request IDs. Its claims are readable, so a
+   client treats it as a short-lived capability rather than encrypted data.
 4. The native client sends `/auth/native-handoff/redeem` under the prearranged
    session and request ID, with the grant in the logical body and no credential
    or cache root.
 5. OpenSecret verifies the grant, its times and audience, the exact transport
-   bindings, current user/project ownership, and the active seed wrap, then
-   returns fresh V2 access and refresh tokens encrypted to the native session.
+   bindings, current user/project ownership, active seed wrap, and (when `usid`
+   is present) that the issuing user session in `auth_sessions` is still active,
+   then returns fresh durable V2 access and refresh tokens encrypted to the
+   native session.
+
+## Managed work host authentication and session management
+
+Remote managed Maple Work hosts receive host-bound `managed_work_host` grants
+rather than ordinary user tokens or user seed-unwrapping credentials:
+
+1. An authenticated durable user session calls `POST /auth/managed-host/grant`
+   with the guest's `target_session_id`, `target_request_id`, lowercase hex
+   Ed25519 `host_public_key`, and optional `device_name`. OpenSecret returns a
+   5-minute signed grant bound to those parameters and the issuing user session.
+2. The guest calls `POST /auth/managed-host/redeem` on the exact target session
+   and request ID with `{ grant, signature }`, proving possession of
+   `host_public_key` over
+   `maple.managed-host.redeem.v1\0<sha256_hex(grant)>\0<target_session_id>\0<target_request_id>\0<host_public_key>`.
+   Redemption verifies the issuing user session is still active, rejects host
+   keys claimed by another account, atomically supersedes any prior active
+   grants for the same `(user_id, host_public_key)` without removing its relay
+   lease, enforces the 64-active-host cap, and inserts a single-use AEAD-sealed
+   `auth_sessions` row (`30d` inactivity / `90d` absolute cap, `1h` max access
+   token lifetime).
+3. Managed hosts refresh via `POST /auth/managed-host/refresh` with
+   `CredentialKind::Resumption` and Ed25519 PoP over
+   `maple.managed-host.refresh.v1\0<sha256_hex(refresh_token)>\0<transport_session_id>\0<transport_request_id>\0<host_public_key>`.
+   Normal rotation records a 60-second single-step crash-recovery grace window
+   (`previous_refresh_jti` / `previous_refresh_grace_until`); any other replay
+   triggers RFC 9700 grant revocation (`refresh_reuse_detected`) and relay lease
+   cleanup.
+4. Managed hosts voluntarily revoke their own grant via
+   `POST /auth/managed-host/logout` with `CredentialKind::Resumption` and
+   Ed25519 PoP over
+   `maple.managed-host.logout.v1\0<sha256_hex(refresh_token)>\0<transport_session_id>\0<transport_request_id>\0<host_public_key>`.
+5. Managed-host access tokens never carry or construct `AuthContext` and are
+   restricted to an explicit capability allowlist (`GET /protected/user`,
+   `/v1/models`, `/v1/models/catalog`, `/v1/chat/completions`, `/v1/embeddings`,
+   `/v1/audio/speech`, `/v1/audio/transcriptions`, web tools, own
+   `POST /v1/remote/devices`, and own `POST /v1/remote/admissions/check`). All
+   user-only routes (including `GET /v1/remote/devices`,
+   `POST /v1/remote/admissions`, `/v1/sessions*`, `/v1/managed-hosts*`,
+   `/v1/responses`, `/v1/systemone`, and `/protected/*` key/account routes)
+   reject managed-host tokens with HTTP `401`.
+6. Users audit and revoke sessions through `GET /v1/sessions`,
+   `POST /v1/sessions/:session_id/revoke`, `POST /v1/sessions/revoke-others`,
+   `GET /v1/managed-hosts`, and `POST /v1/managed-hosts/:session_id/revoke`.
 
 A copied grant cannot be redeemed from a different session or request. The
 session replay set prevents duplicate redemption within the live session.

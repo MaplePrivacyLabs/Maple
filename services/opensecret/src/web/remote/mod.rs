@@ -6,7 +6,7 @@ use types::*;
 
 use axum::{
     extract::State,
-    middleware::from_fn_with_state,
+    middleware::{from_fn, from_fn_with_state},
     response::Response,
     routing::{get, post},
     Extension, Router,
@@ -21,9 +21,13 @@ use uuid::Uuid;
 use crate::{
     auth_sessions::{ManagedHostCapability, ManagedHostContext},
     db::DBError,
+    jwt::{validate_jwt, validate_user_or_managed_host_jwt_for, AuthContext},
     models::{remote_enrollment::Record, users::User},
     remote_enrollment::Binding,
-    web::encryption_middleware::{decrypt_request, encrypt_response, Decrypted, TransportSession},
+    web::{
+        dev_spend_gate::require_internal,
+        encryption_middleware::{decrypt_request, encrypt_response, Decrypted, TransportSession},
+    },
     ApiError, AppState,
 };
 
@@ -33,25 +37,54 @@ const ADMISSION_LEASE: i64 = 120;
 // enforce their original deadline and one attempt after service cleanup.
 const WINDOW_RETENTION: i64 = 24 * 60 * 60;
 
-/// Host-safe remote routes: list peer names/addresses, register own endpoint,
-/// and check admissions targeting own endpoint.
+/// Remote routes shared across user and managed-host callers, with exact
+/// per-method capability boundaries:
+/// - `GET /v1/remote/devices`: strictly user-only (`validate_jwt`)
+/// - `POST /v1/remote/devices`: user or managed host (`RemoteDeviceRegisterOwn`)
+/// - `POST /v1/remote/admissions/check`: user or managed host (`RemoteAdmissionCheckOwn`)
 pub(crate) fn host_safe_router(state: Arc<AppState>) -> Router<()> {
+    let register_state = state.clone();
+    let check_state = state.clone();
     Router::new()
         .route(
             "/v1/remote/devices",
             get(list)
                 .layer(from_fn_with_state(state.clone(), decrypt_request::<()>))
-                .merge(post(register).layer(from_fn_with_state(
-                    state.clone(),
-                    decrypt_request::<RegisterRemoteDevice>,
-                ))),
+                .layer(from_fn_with_state(state.clone(), require_internal))
+                .layer(from_fn_with_state(state.clone(), validate_jwt))
+                .merge(
+                    post(register)
+                        .layer(from_fn_with_state(
+                            state.clone(),
+                            decrypt_request::<RegisterRemoteDevice>,
+                        ))
+                        .layer(from_fn_with_state(state.clone(), require_internal))
+                        .layer(from_fn(move |req, next| {
+                            validate_user_or_managed_host_jwt_for(
+                                register_state.clone(),
+                                ManagedHostCapability::RemoteDeviceRegisterOwn,
+                                req,
+                                next,
+                            )
+                        })),
+                ),
         )
         .route(
             "/v1/remote/admissions/check",
-            post(check).layer(from_fn_with_state(
-                state.clone(),
-                decrypt_request::<CheckRemoteAdmission>,
-            )),
+            post(check)
+                .layer(from_fn_with_state(
+                    state.clone(),
+                    decrypt_request::<CheckRemoteAdmission>,
+                ))
+                .layer(from_fn_with_state(state.clone(), require_internal))
+                .layer(from_fn(move |req, next| {
+                    validate_user_or_managed_host_jwt_for(
+                        check_state.clone(),
+                        ManagedHostCapability::RemoteAdmissionCheckOwn,
+                        req,
+                        next,
+                    )
+                })),
         )
         .with_state(state)
 }
@@ -73,6 +106,8 @@ pub(crate) fn user_only_router(state: Arc<AppState>) -> Router<()> {
 fn db_error(error: DBError) -> ApiError {
     match error {
         DBError::RemoteEnrollmentCapacity => ApiError::TooManyRequests,
+        DBError::RemoteEnrollmentForbidden => ApiError::Forbidden,
+        DBError::InvalidSessionState => ApiError::InvalidJwt,
         _ => ApiError::InternalServerError,
     }
 }
@@ -105,6 +140,7 @@ pub(crate) fn read_record<T: serde::de::DeserializeOwned>(
     .transpose()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn save_record<T: Serialize + serde::de::DeserializeOwned>(
     state: &AppState,
     user: &User,
@@ -113,6 +149,7 @@ fn save_record<T: Serialize + serde::de::DeserializeOwned>(
     nonce: Uuid,
     expires_at: i64,
     value: &T,
+    managed_host_session_id: Option<Uuid>,
 ) -> Result<T, ApiError> {
     let deployment = state.app_mode.to_string();
     let expected = binding(user, &deployment, kind, id);
@@ -121,7 +158,7 @@ fn save_record<T: Serialize + serde::de::DeserializeOwned>(
         .map_err(|_| ApiError::InternalServerError)?;
     let row = state
         .db
-        .put_remote_enrollment(
+        .put_remote_enrollment_guarded(
             Record {
                 user_id: user.uuid,
                 project_id: user.project_id,
@@ -132,6 +169,9 @@ fn save_record<T: Serialize + serde::de::DeserializeOwned>(
                 ciphertext,
             },
             Utc::now().timestamp(),
+            managed_host_session_id,
+            &deployment,
+            &state.enclave_key,
         )
         .map_err(db_error)?;
     expected
@@ -241,10 +281,20 @@ fn prune_old_windows(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn register_inner(
     state: &AppState,
     user: &User,
     request: RegisterRemoteDevice,
+) -> Result<RemoteDevice, ApiError> {
+    register_inner_with_session(state, user, request, None)
+}
+
+pub(crate) fn register_inner_with_session(
+    state: &AppState,
+    user: &User,
+    request: RegisterRemoteDevice,
+    managed_host_session_id: Option<Uuid>,
 ) -> Result<RemoteDevice, ApiError> {
     validate_registration(state, user, &request)?;
     let registration = request.registration;
@@ -267,6 +317,7 @@ pub(crate) fn register_inner(
                 window.id,
                 saved.expires_at,
                 &saved,
+                managed_host_session_id,
             )
         })
         .transpose()?;
@@ -287,6 +338,7 @@ pub(crate) fn register_inner(
         Uuid::new_v4(),
         device.expires_at,
         &device,
+        managed_host_session_id,
     )
 }
 
@@ -297,17 +349,22 @@ async fn register(
     managed_host: Option<Extension<ManagedHostContext>>,
     Decrypted(request): Decrypted<RegisterRemoteDevice>,
 ) -> Result<Response, ApiError> {
-    if let Some(Extension(host)) = managed_host {
+    let managed_host_session_id = if let Some(Extension(host)) = managed_host {
         if !host.allows(ManagedHostCapability::RemoteDeviceRegisterOwn)
             || request.registration.endpoint != host.host_public_key
         {
             return Err(ApiError::InvalidJwt);
         }
-    }
+        Some(host.session_id)
+    } else {
+        None
+    };
     let worker = state.clone();
-    let value = tokio::task::spawn_blocking(move || register_inner(&worker, &user, request))
-        .await
-        .map_err(|_| ApiError::InternalServerError)??;
+    let value = tokio::task::spawn_blocking(move || {
+        register_inner_with_session(&worker, &user, request, managed_host_session_id)
+    })
+    .await
+    .map_err(|_| ApiError::InternalServerError)??;
     encrypt_response(&state, &session, &value).await
 }
 
@@ -315,13 +372,8 @@ async fn list(
     State(state): State<Arc<AppState>>,
     Extension(session): Extension<TransportSession>,
     Extension(user): Extension<User>,
-    managed_host: Option<Extension<ManagedHostContext>>,
+    Extension(_auth_context): Extension<AuthContext>,
 ) -> Result<Response, ApiError> {
-    if let Some(Extension(host)) = managed_host {
-        if !host.allows(ManagedHostCapability::RemoteDeviceList) {
-            return Err(ApiError::InvalidJwt);
-        }
-    }
     let worker = state.clone();
     let devices = tokio::task::spawn_blocking(move || {
         let now = Utc::now().timestamp();
@@ -412,6 +464,7 @@ pub(crate) fn admit_inner(
         Uuid::new_v4(),
         expires_at,
         &record,
+        None,
     )?;
     Ok(RemoteAdmission { handle, expires_at })
 }

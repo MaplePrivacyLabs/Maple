@@ -41,6 +41,7 @@ const REDACTED_DEBUG_TYPES: &[&str] = &[
     "LogoutRequest",
     "ManagedHostAuthResponse",
     "ManagedHostGrantResponse",
+    "ManagedHostLogoutRequest",
     "ManagedHostRedeemRequest",
     "ManagedHostRefreshRequest",
     "ManagedHostRefreshResponse",
@@ -2521,6 +2522,30 @@ fn managed_host_route_denials_and_password_revocation_invariants() {
             "`{user_only_route}` must be mounted strictly inside user_only behind validate_jwt"
         );
     }
+
+    // GET /v1/remote/devices must stay user-only behind validate_jwt, while
+    // openai_auth.rs must fail closed on unknown paths.
+    let remote_source = fs::read_to_string(manifest_dir.join("src/web/remote/mod.rs"))
+        .expect("remote/mod.rs should be readable");
+    let remote_host_router =
+        extract_function_body(&remote_source, "pub(crate) fn host_safe_router");
+    let merge_pos = remote_host_router
+        .find(".merge(")
+        .expect("host_safe_router must split GET and POST on /v1/remote/devices");
+    assert!(
+        remote_host_router[..merge_pos].contains("validate_jwt"),
+        "GET /v1/remote/devices must be gated behind user-only validate_jwt"
+    );
+
+    let openai_auth_source = fs::read_to_string(manifest_dir.join("src/web/openai_auth.rs"))
+        .expect("openai_auth.rs should be readable");
+    let openai_auth_body =
+        extract_function_body(&openai_auth_source, "pub async fn validate_openai_auth");
+    assert!(
+        openai_auth_body.contains("\"/v1/chat/completions\"")
+            && openai_auth_body.contains("_ => return ApiError::InvalidJwt.into_response()"),
+        "validate_openai_auth must enforce an explicit fail-closed path allowlist for managed hosts"
+    );
 
     // All three password-mutation transactions must revoke durable sessions atomically.
     let db_contents =

@@ -3,8 +3,9 @@
 //!
 //! Expected `(session_id, user_id, project_id, deployment, category)` come from
 //! authenticated request context rather than untrusted SQL lookup columns.
-//! Copying or mutating a row in PostgreSQL cannot forge, swap, extend, or
-//! un-revoke a session.
+//! Copying or mutating a row in PostgreSQL cannot forge, swap across
+//! users/projects/deployments/categories, or extend a session; same-row
+//! ciphertext rollback remains a separate PostgreSQL storage-integrity threat.
 
 use chrono::Utc;
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -27,11 +28,13 @@ pub(crate) const STALE_SESSION_RETENTION_SECS: i64 = 90 * 24 * 60 * 60;
 pub(crate) const MANAGED_HOST_INACTIVITY_SECS: i64 = 30 * 24 * 60 * 60;
 pub(crate) const MANAGED_HOST_ABSOLUTE_SECS: i64 = 90 * 24 * 60 * 60;
 pub(crate) const MANAGED_HOST_ACCESS_MAX_SECS: i64 = 60 * 60;
+pub(crate) const MANAGED_HOST_REFRESH_GRACE_SECS: i64 = 60;
 pub(crate) const MAX_DEVICE_NAME_BYTES: usize = 128;
 pub(crate) const MAX_CLIENT_APP_BYTES: usize = 64;
 
 const REDEEM_POP_DOMAIN: &[u8] = b"maple.managed-host.redeem.v1\0";
 const REFRESH_POP_DOMAIN: &[u8] = b"maple.managed-host.refresh.v1\0";
+const LOGOUT_POP_DOMAIN: &[u8] = b"maple.managed-host.logout.v1\0";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -65,7 +68,6 @@ pub enum RevocationReason {
     UserRevokedHost,
     PasswordChanged,
     RefreshReuseDetected,
-    AccountDeleted,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +82,10 @@ pub struct AuthSessionRecord {
     pub host_public_key: Option<String>,
     pub revision: u64,
     pub active_refresh_jti: Uuid,
+    #[serde(default)]
+    pub previous_refresh_jti: Option<Uuid>,
+    #[serde(default)]
+    pub previous_refresh_grace_until: Option<i64>,
     pub approved_at: i64,
     pub last_refreshed_at: i64,
     pub inactivity_expires_at: i64,
@@ -171,7 +177,6 @@ pub enum ManagedHostCapability {
     WebTools,
     UserProfileRead,
     RemoteDeviceRegisterOwn,
-    RemoteDeviceList,
     RemoteAdmissionCheckOwn,
 }
 
@@ -188,7 +193,6 @@ impl ManagedHostPolicy {
                     | ManagedHostCapability::WebTools
                     | ManagedHostCapability::UserProfileRead
                     | ManagedHostCapability::RemoteDeviceRegisterOwn
-                    | ManagedHostCapability::RemoteDeviceList
                     | ManagedHostCapability::RemoteAdmissionCheckOwn
             ),
         }
@@ -314,18 +318,46 @@ pub fn managed_host_refresh_pop_message(
     transport_request_id: RequestId,
     host_public_key: &str,
 ) -> Vec<u8> {
-    let token_hash = sha256_hex(refresh_token);
+    managed_host_pop_message(
+        REFRESH_POP_DOMAIN,
+        refresh_token,
+        transport_session_id,
+        transport_request_id,
+        host_public_key,
+    )
+}
+
+/// Canonical PoP payload for `POST /auth/managed-host/logout`:
+/// `maple.managed-host.logout.v1\0<sha256_hex(refresh_token)>\0<transport_session_id>\0<transport_request_id>\0<host_public_key>`
+pub fn managed_host_logout_pop_message(
+    refresh_token: &str,
+    transport_session_id: SessionId,
+    transport_request_id: RequestId,
+    host_public_key: &str,
+) -> Vec<u8> {
+    managed_host_pop_message(
+        LOGOUT_POP_DOMAIN,
+        refresh_token,
+        transport_session_id,
+        transport_request_id,
+        host_public_key,
+    )
+}
+
+fn managed_host_pop_message(
+    domain: &[u8],
+    token: &str,
+    transport_session_id: SessionId,
+    transport_request_id: RequestId,
+    host_public_key: &str,
+) -> Vec<u8> {
+    let token_hash = sha256_hex(token);
     let sid = transport_session_id.to_string();
     let rid = transport_request_id.to_string();
     let mut message = Vec::with_capacity(
-        REFRESH_POP_DOMAIN.len()
-            + token_hash.len()
-            + sid.len()
-            + rid.len()
-            + host_public_key.len()
-            + 3,
+        domain.len() + token_hash.len() + sid.len() + rid.len() + host_public_key.len() + 3,
     );
-    message.extend_from_slice(REFRESH_POP_DOMAIN);
+    message.extend_from_slice(domain);
     message.extend_from_slice(token_hash.as_bytes());
     message.push(0);
     message.extend_from_slice(sid.as_bytes());
@@ -368,6 +400,8 @@ pub fn new_user_session_record(
         host_public_key: None,
         revision: 0,
         active_refresh_jti: refresh_jti,
+        previous_refresh_jti: None,
+        previous_refresh_grace_until: None,
         approved_at: now,
         last_refreshed_at: now,
         inactivity_expires_at: now.saturating_add(refresh_ttl_secs),
@@ -400,6 +434,8 @@ pub fn new_managed_host_session_record(
         host_public_key: Some(host_public_key),
         revision: 0,
         active_refresh_jti: refresh_jti,
+        previous_refresh_jti: None,
+        previous_refresh_grace_until: None,
         approved_at: now,
         last_refreshed_at: now,
         inactivity_expires_at: now.saturating_add(MANAGED_HOST_INACTIVITY_SECS),
@@ -479,11 +515,62 @@ mod tests {
 
         let redeem_msg = managed_host_redeem_pop_message("grant-token", sid, rid, &host_key);
         let refresh_msg = managed_host_refresh_pop_message("grant-token", sid, rid, &host_key);
+        let logout_msg = managed_host_logout_pop_message("grant-token", sid, rid, &host_key);
         assert_ne!(redeem_msg, refresh_msg);
+        assert_ne!(redeem_msg, logout_msg);
+        assert_ne!(refresh_msg, logout_msg);
 
         let sig = hex::encode(signing.sign(&redeem_msg).to_bytes());
         assert!(verify_managed_host_pop(&host_key, &redeem_msg, &sig).is_ok());
         assert!(verify_managed_host_pop(&host_key, &refresh_msg, &sig).is_err());
+        assert!(verify_managed_host_pop(&host_key, &logout_msg, &sig).is_err());
+    }
+
+    #[test]
+    fn shared_golden_pop_test_vectors_match_sdk() {
+        const EXPECTED_PUBKEY: &str =
+            "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12";
+        const EXPECTED_REDEEM_MSG_HEX: &str = "6d61706c652e6d616e616765642d686f73742e72656465656d2e763100303934663965383034356664623538653163623932653933366666303562303465366434646631323738633866366162303734633765316362626463356630340030313032303330343035303630373038303930613062306330643065306631300031313132313331343135313631373138313931613162316331643165316632300032313532663864313962373931643234343533323432653135663265616236636237636666613762366135656433303039373936306530363938383164623132";
+        const EXPECTED_REDEEM_SIG_HEX: &str = "6757dcaad4e4f68d1b4cd161cedbce16cfb148c60d82e9fc523d1efcec7fe66656061e5df2c6d4f197184cab5c3b27193e499698099e30075b77d9fc85c34a0e";
+        const EXPECTED_REFRESH_MSG_HEX: &str = "6d61706c652e6d616e616765642d686f73742e726566726573682e763100303934663965383034356664623538653163623932653933366666303562303465366434646631323738633866366162303734633765316362626463356630340030313032303330343035303630373038303930613062306330643065306631300031313132313331343135313631373138313931613162316331643165316632300032313532663864313962373931643234343533323432653135663265616236636237636666613762366135656433303039373936306530363938383164623132";
+        const EXPECTED_REFRESH_SIG_HEX: &str = "6bc11089e58a81c8d174425f68333b1c9ecb1467aeae45c881fd09c677df88269f7c317e234d8ce458f0b9deec3b85c5ba3cabd88147ba9047e8a2ecce8e9808";
+        const EXPECTED_LOGOUT_MSG_HEX: &str = "6d61706c652e6d616e616765642d686f73742e6c6f676f75742e763100303934663965383034356664623538653163623932653933366666303562303465366434646631323738633866366162303734633765316362626463356630340030313032303330343035303630373038303930613062306330643065306631300031313132313331343135313631373138313931613162316331643165316632300032313532663864313962373931643234343533323432653135663265616236636237636666613762366135656433303039373936306530363938383164623132";
+        const EXPECTED_LOGOUT_SIG_HEX: &str = "15d60534595c84cc36f9a9194ffe81cbb0546657fef5035eac8bdb361719bc4809a5d05c9ec648991078fdd90bf3f6d65e30e9b0a55caa214194a0bf5f6f5907";
+
+        let signing = SigningKey::from_bytes(&[0x42u8; 32]);
+        let pubkey = hex::encode(signing.verifying_key().as_bytes());
+        assert_eq!(pubkey, EXPECTED_PUBKEY);
+
+        let token = "golden-pop-token-v1";
+        let sid = SessionId::from_bytes([
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+            0x0f, 0x10,
+        ]);
+        let rid = RequestId::from_bytes([
+            0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e,
+            0x1f, 0x20,
+        ]);
+        assert_eq!(sid.to_string(), "0102030405060708090a0b0c0d0e0f10");
+        assert_eq!(rid.to_string(), "1112131415161718191a1b1c1d1e1f20");
+
+        let redeem_msg = managed_host_redeem_pop_message(token, sid, rid, &pubkey);
+        let refresh_msg = managed_host_refresh_pop_message(token, sid, rid, &pubkey);
+        let logout_msg = managed_host_logout_pop_message(token, sid, rid, &pubkey);
+
+        let redeem_sig = hex::encode(signing.sign(&redeem_msg).to_bytes());
+        let refresh_sig = hex::encode(signing.sign(&refresh_msg).to_bytes());
+        let logout_sig = hex::encode(signing.sign(&logout_msg).to_bytes());
+
+        assert_eq!(hex::encode(&redeem_msg), EXPECTED_REDEEM_MSG_HEX);
+        assert_eq!(redeem_sig, EXPECTED_REDEEM_SIG_HEX);
+        assert_eq!(hex::encode(&refresh_msg), EXPECTED_REFRESH_MSG_HEX);
+        assert_eq!(refresh_sig, EXPECTED_REFRESH_SIG_HEX);
+        assert_eq!(hex::encode(&logout_msg), EXPECTED_LOGOUT_MSG_HEX);
+        assert_eq!(logout_sig, EXPECTED_LOGOUT_SIG_HEX);
+
+        assert!(verify_managed_host_pop(&pubkey, &redeem_msg, &redeem_sig).is_ok());
+        assert!(verify_managed_host_pop(&pubkey, &refresh_msg, &refresh_sig).is_ok());
+        assert!(verify_managed_host_pop(&pubkey, &logout_msg, &logout_sig).is_ok());
     }
 
     #[test]
@@ -548,5 +635,7 @@ mod tests {
         let ciphertext = encrypt_aead_v1(&key, &body, &binding.aad()).unwrap();
         let opened = binding.open(&root, &ciphertext).unwrap();
         assert_eq!(opened.client_app, None);
+        assert_eq!(opened.previous_refresh_jti, None);
+        assert_eq!(opened.previous_refresh_grace_until, None);
     }
 }

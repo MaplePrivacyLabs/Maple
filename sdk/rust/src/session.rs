@@ -5,6 +5,27 @@ use std::fmt;
 use std::sync::{Arc, RwLock};
 use zeroize::Zeroizing;
 
+/// Callback invoked whenever a new [`TokenPair`] is committed to
+/// [`SessionManager`] (including silent proactive refreshes).
+///
+/// The callback is always invoked after internal credential locks are
+/// released so callers may safely inspect the client without deadlocking.
+/// Never log raw token values from this callback.
+pub type TokensUpdatedCallback = Arc<dyn Fn(TokenPair) + Send + Sync>;
+
+/// Deferred token-update notification created while holding an internal lock
+/// and fired immediately after all locks are dropped.
+pub(crate) struct PendingTokenNotification {
+    callback: TokensUpdatedCallback,
+    tokens: TokenPair,
+}
+
+impl PendingTokenNotification {
+    pub(crate) fn notify(self) {
+        (self.callback)(self.tokens);
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct CredentialSnapshot {
     pub(crate) tokens: Option<TokenPair>,
@@ -68,6 +89,7 @@ struct CredentialState {
     tokens: Option<TokenPair>,
     api_key: Option<String>,
     managed_host_signer: Option<Arc<dyn ManagedHostPoPSigner>>,
+    on_tokens_updated: Option<TokensUpdatedCallback>,
     generation: u64,
     token_generation: u64,
     api_key_generation: u64,
@@ -85,6 +107,7 @@ impl fmt::Debug for CredentialState {
                     .as_ref()
                     .map(|signer| signer.host_public_key_hex()),
             )
+            .field("has_on_tokens_updated", &self.on_tokens_updated.is_some())
             .field("generation", &self.generation)
             .field("token_generation", &self.token_generation)
             .field("api_key_generation", &self.api_key_generation)
@@ -144,19 +167,55 @@ impl SessionManager {
         Ok(())
     }
 
-    pub fn set_tokens(&self, access_token: String, refresh_token: Option<String>) -> Result<()> {
+    /// Register a callback invoked whenever a new [`TokenPair`] is committed.
+    ///
+    /// Replaces any previously registered callback. The callback runs outside
+    /// internal credential locks so callers may inspect the client safely.
+    pub fn set_on_tokens_updated(&self, callback: TokensUpdatedCallback) -> Result<()> {
         let mut credentials = self.credentials.write().map_err(|e| {
             Error::Authentication(format!("Failed to acquire credentials write lock: {}", e))
         })?;
+        credentials.on_tokens_updated = Some(callback);
+        Ok(())
+    }
 
-        credentials.tokens = Some(TokenPair {
-            access_token,
-            refresh_token,
-        });
-        credentials.managed_host_signer = None;
-        credentials.generation = credentials.generation.wrapping_add(1);
-        credentials.token_generation = credentials.token_generation.wrapping_add(1);
+    /// Remove any previously registered token-update callback.
+    pub fn clear_on_tokens_updated(&self) -> Result<()> {
+        let mut credentials = self.credentials.write().map_err(|e| {
+            Error::Authentication(format!("Failed to acquire credentials write lock: {}", e))
+        })?;
+        credentials.on_tokens_updated = None;
+        Ok(())
+    }
 
+    pub fn set_tokens(&self, access_token: String, refresh_token: Option<String>) -> Result<()> {
+        let notification = {
+            let mut credentials = self.credentials.write().map_err(|e| {
+                Error::Authentication(format!("Failed to acquire credentials write lock: {}", e))
+            })?;
+
+            let tokens = TokenPair {
+                access_token,
+                refresh_token,
+            };
+            let notification =
+                credentials
+                    .on_tokens_updated
+                    .as_ref()
+                    .map(|callback| PendingTokenNotification {
+                        callback: Arc::clone(callback),
+                        tokens: tokens.clone(),
+                    });
+            credentials.tokens = Some(tokens);
+            credentials.managed_host_signer = None;
+            credentials.generation = credentials.generation.wrapping_add(1);
+            credentials.token_generation = credentials.token_generation.wrapping_add(1);
+            notification
+        };
+
+        if let Some(notification) = notification {
+            notification.notify();
+        }
         Ok(())
     }
 
@@ -166,18 +225,33 @@ impl SessionManager {
         refresh_token: Option<String>,
         signer: Arc<dyn ManagedHostPoPSigner>,
     ) -> Result<()> {
-        let mut credentials = self.credentials.write().map_err(|e| {
-            Error::Authentication(format!("Failed to acquire credentials write lock: {}", e))
-        })?;
+        let notification = {
+            let mut credentials = self.credentials.write().map_err(|e| {
+                Error::Authentication(format!("Failed to acquire credentials write lock: {}", e))
+            })?;
 
-        credentials.tokens = Some(TokenPair {
-            access_token,
-            refresh_token,
-        });
-        credentials.managed_host_signer = Some(signer);
-        credentials.generation = credentials.generation.wrapping_add(1);
-        credentials.token_generation = credentials.token_generation.wrapping_add(1);
+            let tokens = TokenPair {
+                access_token,
+                refresh_token,
+            };
+            let notification =
+                credentials
+                    .on_tokens_updated
+                    .as_ref()
+                    .map(|callback| PendingTokenNotification {
+                        callback: Arc::clone(callback),
+                        tokens: tokens.clone(),
+                    });
+            credentials.tokens = Some(tokens);
+            credentials.managed_host_signer = Some(signer);
+            credentials.generation = credentials.generation.wrapping_add(1);
+            credentials.token_generation = credentials.token_generation.wrapping_add(1);
+            notification
+        };
 
+        if let Some(notification) = notification {
+            notification.notify();
+        }
         Ok(())
     }
 
@@ -204,20 +278,36 @@ impl SessionManager {
         access_token: String,
         refresh_token: Option<String>,
     ) -> Result<bool> {
-        let mut credentials = self.credentials.write().map_err(|e| {
-            Error::Authentication(format!("Failed to acquire credentials write lock: {}", e))
-        })?;
+        let notification = {
+            let mut credentials = self.credentials.write().map_err(|e| {
+                Error::Authentication(format!("Failed to acquire credentials write lock: {}", e))
+            })?;
 
-        if credentials.token_generation != expected_token_generation {
-            return Ok(false);
+            if credentials.token_generation != expected_token_generation {
+                return Ok(false);
+            }
+
+            let tokens = TokenPair {
+                access_token,
+                refresh_token,
+            };
+            let notification =
+                credentials
+                    .on_tokens_updated
+                    .as_ref()
+                    .map(|callback| PendingTokenNotification {
+                        callback: Arc::clone(callback),
+                        tokens: tokens.clone(),
+                    });
+            credentials.tokens = Some(tokens);
+            credentials.generation = credentials.generation.wrapping_add(1);
+            credentials.token_generation = credentials.token_generation.wrapping_add(1);
+            notification
+        };
+
+        if let Some(notification) = notification {
+            notification.notify();
         }
-
-        credentials.tokens = Some(TokenPair {
-            access_token,
-            refresh_token,
-        });
-        credentials.generation = credentials.generation.wrapping_add(1);
-        credentials.token_generation = credentials.token_generation.wrapping_add(1);
         Ok(true)
     }
 
@@ -379,12 +469,30 @@ impl SessionManager {
         admit()
     }
 
+    #[cfg(test)]
     pub(crate) fn set_tokens_if_anonymous_generation(
         &self,
         expected_generation: u64,
         access_token: String,
         refresh_token: String,
     ) -> Result<bool> {
+        let (installed, notification) = self.set_tokens_if_anonymous_generation_deferred(
+            expected_generation,
+            access_token,
+            refresh_token,
+        )?;
+        if let Some(notification) = notification {
+            notification.notify();
+        }
+        Ok(installed)
+    }
+
+    pub(crate) fn set_tokens_if_anonymous_generation_deferred(
+        &self,
+        expected_generation: u64,
+        access_token: String,
+        refresh_token: String,
+    ) -> Result<(bool, Option<PendingTokenNotification>)> {
         let mut access_token = Zeroizing::new(access_token);
         let mut refresh_token = Zeroizing::new(refresh_token);
         let mut credentials = self.credentials.write().map_err(|e| {
@@ -395,18 +503,28 @@ impl SessionManager {
             || credentials.api_key.is_some()
             || credentials.managed_host_signer.is_some()
         {
-            return Ok(false);
+            return Ok((false, None));
         }
-        credentials.tokens = Some(TokenPair {
+        let tokens = TokenPair {
             access_token: std::mem::take(&mut *access_token),
             refresh_token: Some(std::mem::take(&mut *refresh_token)),
-        });
+        };
+        let notification =
+            credentials
+                .on_tokens_updated
+                .as_ref()
+                .map(|callback| PendingTokenNotification {
+                    callback: Arc::clone(callback),
+                    tokens: tokens.clone(),
+                });
+        credentials.tokens = Some(tokens);
         credentials.managed_host_signer = None;
         credentials.generation = credentials.generation.wrapping_add(1);
         credentials.token_generation = credentials.token_generation.wrapping_add(1);
-        Ok(true)
+        Ok((true, notification))
     }
 
+    #[cfg(test)]
     pub(crate) fn set_managed_host_tokens_if_anonymous_generation(
         &self,
         expected_generation: u64,
@@ -414,6 +532,26 @@ impl SessionManager {
         refresh_token: String,
         signer: Arc<dyn ManagedHostPoPSigner>,
     ) -> Result<bool> {
+        let (installed, notification) = self
+            .set_managed_host_tokens_if_anonymous_generation_deferred(
+                expected_generation,
+                access_token,
+                refresh_token,
+                signer,
+            )?;
+        if let Some(notification) = notification {
+            notification.notify();
+        }
+        Ok(installed)
+    }
+
+    pub(crate) fn set_managed_host_tokens_if_anonymous_generation_deferred(
+        &self,
+        expected_generation: u64,
+        access_token: String,
+        refresh_token: String,
+        signer: Arc<dyn ManagedHostPoPSigner>,
+    ) -> Result<(bool, Option<PendingTokenNotification>)> {
         let mut access_token = Zeroizing::new(access_token);
         let mut refresh_token = Zeroizing::new(refresh_token);
         let mut credentials = self.credentials.write().map_err(|e| {
@@ -424,16 +562,25 @@ impl SessionManager {
             || credentials.api_key.is_some()
             || credentials.managed_host_signer.is_some()
         {
-            return Ok(false);
+            return Ok((false, None));
         }
-        credentials.tokens = Some(TokenPair {
+        let tokens = TokenPair {
             access_token: std::mem::take(&mut *access_token),
             refresh_token: Some(std::mem::take(&mut *refresh_token)),
-        });
+        };
+        let notification =
+            credentials
+                .on_tokens_updated
+                .as_ref()
+                .map(|callback| PendingTokenNotification {
+                    callback: Arc::clone(callback),
+                    tokens: tokens.clone(),
+                });
+        credentials.tokens = Some(tokens);
         credentials.managed_host_signer = Some(signer);
         credentials.generation = credentials.generation.wrapping_add(1);
         credentials.token_generation = credentials.token_generation.wrapping_add(1);
-        Ok(true)
+        Ok((true, notification))
     }
 
     pub fn get_tokens(&self) -> Result<Option<TokenPair>> {
@@ -467,18 +614,34 @@ impl SessionManager {
     }
 
     pub fn update_access_token(&self, access_token: String) -> Result<()> {
-        let mut credentials = self.credentials.write().map_err(|e| {
-            Error::Authentication(format!("Failed to acquire credentials write lock: {}", e))
-        })?;
+        let notification = {
+            let mut credentials = self.credentials.write().map_err(|e| {
+                Error::Authentication(format!("Failed to acquire credentials write lock: {}", e))
+            })?;
 
-        if let Some(tokens) = credentials.tokens.as_mut() {
-            tokens.access_token = access_token;
-        } else {
-            return Err(Error::Authentication("No tokens to update".to_string()));
+            let updated_tokens = if let Some(tokens) = credentials.tokens.as_mut() {
+                tokens.access_token = access_token;
+                tokens.clone()
+            } else {
+                return Err(Error::Authentication("No tokens to update".to_string()));
+            };
+
+            let notification =
+                credentials
+                    .on_tokens_updated
+                    .as_ref()
+                    .map(|callback| PendingTokenNotification {
+                        callback: Arc::clone(callback),
+                        tokens: updated_tokens,
+                    });
+            credentials.generation = credentials.generation.wrapping_add(1);
+            credentials.token_generation = credentials.token_generation.wrapping_add(1);
+            notification
+        };
+
+        if let Some(notification) = notification {
+            notification.notify();
         }
-
-        credentials.generation = credentials.generation.wrapping_add(1);
-        credentials.token_generation = credentials.token_generation.wrapping_add(1);
         Ok(())
     }
 
@@ -746,5 +909,116 @@ mod tests {
         manager.clear_tokens().unwrap();
         assert!(!manager.is_managed_host_session().unwrap());
         assert_eq!(manager.managed_host_public_key().unwrap(), None);
+    }
+
+    #[test]
+    fn on_tokens_updated_fires_outside_lock_on_every_commit_and_clears() {
+        use crate::managed_host::Ed25519ManagedHostKey;
+        use std::sync::Mutex;
+
+        type ObservedTokens = Vec<(String, Option<String>, bool)>;
+
+        let manager = Arc::new(SessionManager::new());
+        let observed: Arc<Mutex<ObservedTokens>> = Arc::new(Mutex::new(Vec::new()));
+
+        let manager_for_cb = Arc::clone(&manager);
+        let observed_for_cb = Arc::clone(&observed);
+        manager
+            .set_on_tokens_updated(Arc::new(move |tokens| {
+                // Inspecting the manager inside the callback must not deadlock.
+                let is_mh = manager_for_cb.is_managed_host_session().unwrap();
+                let current = manager_for_cb.get_tokens().unwrap().unwrap();
+                assert_eq!(current.access_token, tokens.access_token);
+                assert_eq!(current.refresh_token, tokens.refresh_token);
+                observed_for_cb.lock().unwrap().push((
+                    tokens.access_token,
+                    tokens.refresh_token,
+                    is_mh,
+                ));
+            }))
+            .unwrap();
+
+        let signer: Arc<dyn ManagedHostPoPSigner> =
+            Arc::new(Ed25519ManagedHostKey::from_seed([0x42; 32]).unwrap());
+
+        // 1. Anonymous managed-host handoff install.
+        let anon_gen = manager.anonymous_generation().unwrap();
+        assert!(manager
+            .set_managed_host_tokens_if_anonymous_generation(
+                anon_gen,
+                "mh-a1".to_string(),
+                "mh-r1".to_string(),
+                Arc::clone(&signer),
+            )
+            .unwrap());
+
+        // Stale anonymous generation must not fire.
+        assert!(!manager
+            .set_managed_host_tokens_if_anonymous_generation(
+                anon_gen,
+                "stale".to_string(),
+                "stale".to_string(),
+                Arc::clone(&signer),
+            )
+            .unwrap());
+
+        // 2. Conditional refresh commit (set_tokens_if_generation).
+        let token_gen = manager.get_credential_snapshot().unwrap().token_generation;
+        assert!(manager
+            .set_tokens_if_generation(token_gen, "mh-a2".to_string(), Some("mh-r2".to_string()))
+            .unwrap());
+        // Stale token generation must not fire.
+        assert!(!manager
+            .set_tokens_if_generation(token_gen, "stale".to_string(), Some("stale".to_string()))
+            .unwrap());
+
+        // 3. Direct set_tokens (ordinary user mode).
+        manager
+            .set_tokens("u-a1".to_string(), Some("u-r1".to_string()))
+            .unwrap();
+
+        // 4. Direct set_managed_host_tokens.
+        manager
+            .set_managed_host_tokens("mh-a3".to_string(), Some("mh-r3".to_string()), signer)
+            .unwrap();
+
+        // 5. update_access_token.
+        manager.update_access_token("mh-a4".to_string()).unwrap();
+
+        // 6. clear_tokens must not invoke callback.
+        manager.clear_tokens().unwrap();
+
+        // 7. Re-install via anonymous user handoff.
+        let anon_gen2 = manager.anonymous_generation().unwrap();
+        assert!(manager
+            .set_tokens_if_anonymous_generation(
+                anon_gen2,
+                "u-handoff-a".to_string(),
+                "u-handoff-r".to_string(),
+            )
+            .unwrap());
+
+        // 8. After clearing callback, further commits do not fire.
+        manager.clear_on_tokens_updated().unwrap();
+        manager
+            .set_tokens("u-a2".to_string(), Some("u-r2".to_string()))
+            .unwrap();
+
+        let entries = observed.lock().unwrap().clone();
+        assert_eq!(
+            entries,
+            vec![
+                ("mh-a1".to_string(), Some("mh-r1".to_string()), true),
+                ("mh-a2".to_string(), Some("mh-r2".to_string()), true),
+                ("u-a1".to_string(), Some("u-r1".to_string()), false),
+                ("mh-a3".to_string(), Some("mh-r3".to_string()), true),
+                ("mh-a4".to_string(), Some("mh-r3".to_string()), true),
+                (
+                    "u-handoff-a".to_string(),
+                    Some("u-handoff-r".to_string()),
+                    false
+                ),
+            ]
+        );
     }
 }
