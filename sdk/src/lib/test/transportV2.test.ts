@@ -2,6 +2,7 @@ import { describe, expect, mock, test } from "bun:test";
 import { x25519 } from "@noble/curves/ed25519.js";
 import { bytesToHex, hexToBytes } from "./utils";
 import { mockV3Session } from "../../../test/fixtures/mockV3Session";
+import { deriveTransportV2SessionKeysForTesting } from "../../../test/transportV2TestKeys";
 import { isLocalDevelopmentApiUrl, type AttestationDocument } from "../attestation";
 import { x25519MlKem768 } from "../transportV2/keyExchange";
 import { snapshotPcrConfig, type PcrConfig } from "../pcr";
@@ -12,7 +13,6 @@ import {
   type TransportV2ClientDependencies
 } from "../transportV2/client";
 import {
-  deriveTransportV2SessionKeysForTesting,
   encryptTransportV2Request,
   encryptTransportV2ResponseForTesting,
   type TransportV2SessionKeys
@@ -727,6 +727,7 @@ describe("Transport V2 protocol engine", () => {
     const finish = fixture.dependencies.finishKeyExchange;
     expect(finish).toHaveBeenCalledTimes(1);
     expect(finish.mock.results[0].type).toBe("return");
+    // These records verify the finally block wipes the shared secret and server share.
     expect(finish.mock.results[0].value).toEqual(new Uint8Array(64));
     expect(finish.mock.calls[0][1]).toEqual(new Uint8Array(x25519MlKem768.SERVER_SHARE_BYTES));
     expect(fixture.observe).not.toHaveBeenCalled();

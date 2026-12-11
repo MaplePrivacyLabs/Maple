@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { deriveTransportV2SessionKeysForTesting } from "../../../test/transportV2TestKeys";
 import type { PcrConfig } from "../pcr";
 import {
   createCustomFetchWithDependencies,
@@ -8,7 +9,6 @@ import {
 } from "../ai";
 import { TransportV2Client, type TransportV2ClientOptions } from "../transportV2/client";
 import {
-  deriveTransportV2SessionKeysForTesting,
   encryptTransportV2Request,
   encryptTransportV2ResponseForTesting,
   type TransportV2SessionKeys

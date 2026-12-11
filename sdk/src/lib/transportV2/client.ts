@@ -23,12 +23,16 @@ import {
   v3TranscriptHash,
   type TransportV2SessionKeys
 } from "./crypto";
-import { x25519MlKem768, type X25519MlKem768ClientState } from "./keyExchange";
+import {
+  X25519MLKEM768_NAME,
+  X25519MLKEM768_SERVER_SHARE_BYTES,
+  x25519MlKem768,
+  type X25519MlKem768ClientState
+} from "./keyExchange";
 import {
   CHALLENGE_BYTES,
   TRANSPORT_V3_VERSION,
   TransportV2ProtocolError,
-  X25519MLKEM768_NAME,
   decodeCanonicalBase64,
   encodeCanonicalBase64,
   parseV3ServerHelloBytes,
@@ -323,7 +327,11 @@ export class TransportV2Client {
         throw new TransportV2ProtocolError("Transport v3 attestation public key must be null.");
       }
 
-      const serverHello = parseV3ServerHelloBytes(serverHelloBytes, [X25519MLKEM768_NAME]);
+      const serverHello = parseV3ServerHelloBytes(
+        serverHelloBytes,
+        [X25519MLKEM768_NAME],
+        X25519MLKEM768_SERVER_SHARE_BYTES
+      );
       serverKeyShare = serverHello.keyShare;
       sharedSecret = dependencies.finishKeyExchange(exchangeState, serverKeyShare);
       sessionKeys = await deriveTransportV3SessionKeys(sharedSecret, challenge, transcriptHash);
