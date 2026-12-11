@@ -3664,7 +3664,7 @@ impl ChatScreen {
         self.timeline = timeline.into_iter().map(paging::normalize).collect();
         self.pages.weights.clear();
         self.bound_transcript_window(true);
-        self.turns.rebuild(&self.timeline);
+        self.rebuild_turns();
         self.turn_changes.clear();
         self.timeline_index = self
             .timeline
@@ -6700,16 +6700,21 @@ impl ChatScreen {
                     existing.merge = incoming_merge;
                 }
                 if turn::part(&self.timeline[index]) != part {
-                    self.turns.rebuild(&self.timeline);
+                    self.rebuild_turns();
                     // A changed boundary can merge or split an earlier
                     // header. Remeasure without moving the scroll anchor.
                     self.list_state.remeasure_items(0..self.timeline.len());
-                } else if let Some(lead) = self.turns.update_step(
-                    index,
-                    step_before,
-                    turn::step_info(&self.timeline[index]),
-                ) {
-                    self.list_state.remeasure_items(lead..lead + 1);
+                } else {
+                    if let Some(lead) = self.turns.update_step(
+                        index,
+                        step_before,
+                        turn::step_info(&self.timeline[index]),
+                    ) {
+                        self.list_state.remeasure_items(lead..lead + 1);
+                    }
+                    if let Some(lead) = self.refresh_chunk_summary(index) {
+                        self.list_state.remeasure_items(lead..lead + 1);
+                    }
                 }
                 index
             }
@@ -6726,6 +6731,9 @@ impl ChatScreen {
                 let settled = self.turns.tail_reply().filter(|_| turn::starts_turn(&item));
                 self.turns.push(&item);
                 self.timeline.push(item);
+                // The splice measures a new lead. An existing chunk's lead
+                // is remeasured below, after the row count grows.
+                let _ = self.refresh_chunk_summary(index);
                 self.list_state.splice(index..index, 1);
                 if let Some(reply) = settled {
                     self.list_state.remeasure_items(reply..reply + 1);

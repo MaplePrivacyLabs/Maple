@@ -59,6 +59,8 @@ impl TurnRow {
 pub(super) struct Chunk {
     end: usize,
     icons: Vec<(&'static str, usize)>,
+    /// The newest summarized step and its label, chosen on state changes.
+    latest_summary: Option<(usize, SharedString)>,
     /// How many of the chunk's steps are in each state. A step waiting on
     /// the user, or refused, still counts by its call's own status.
     states: [usize; step::StepState::Denied as usize + 1],
@@ -108,6 +110,12 @@ impl Chunk {
                 self.states[*state as usize] > 0 && (*state != StepState::Running || live)
             })
     }
+
+    pub(super) fn latest_summary(&self) -> Option<SharedString> {
+        self.latest_summary
+            .as_ref()
+            .map(|(_, summary)| summary.clone())
+    }
 }
 
 #[derive(Default)]
@@ -153,6 +161,20 @@ pub(super) fn part(item: &AgentTimelineItem) -> (bool, bool, bool) {
         step,
         !step && !is_tool(item) && super::navigation::timeline_item_is_navigable(item),
     )
+}
+
+fn step_summary(
+    item: &AgentTimelineItem,
+    summaries: &HashMap<String, SharedString>,
+) -> Option<SharedString> {
+    if !is_step(item)
+        || (is_tool(item)
+            && (has_tool_input(item, "todos")
+                || super::transcript::has_external_agent_activity(item)))
+    {
+        return None;
+    }
+    summaries.get(&item.id).cloned()
 }
 
 pub(super) fn step_info(item: &AgentTimelineItem) -> (&'static str, step::StepState) {
@@ -292,6 +314,66 @@ impl Turns {
 
     pub(super) fn end(&self, lead: usize) -> usize {
         self.chunk(lead).map_or(lead + 1, |chunk| chunk.end)
+    }
+
+    /// Fill every folded header from the current timeline after a rebuild.
+    /// This runs on state changes, never while a list row is rendering.
+    pub(super) fn rebuild_summaries(
+        &mut self,
+        timeline: &[AgentTimelineItem],
+        summaries: &HashMap<String, SharedString>,
+    ) {
+        for chunk in self.chunks.values_mut() {
+            chunk.latest_summary = None;
+        }
+        for (index, item) in timeline.iter().enumerate() {
+            let Some(summary) = step_summary(item, summaries) else {
+                continue;
+            };
+            let Some(lead) = self.row(index).lead(index) else {
+                continue;
+            };
+            if let Some(chunk) = self.chunks.get_mut(&lead) {
+                chunk.latest_summary = Some((index, summary));
+            }
+        }
+    }
+
+    /// Refresh the summary choice after one row or its summary changes.
+    /// Timeline order wins over asynchronous answer order. If this row
+    /// becomes ineligible, only its own chunk is rescanned for a fallback.
+    /// Returns the folded lead to remeasure when its label actually changed.
+    pub(super) fn refresh_summary(
+        &mut self,
+        index: usize,
+        timeline: &[AgentTimelineItem],
+        summaries: &HashMap<String, SharedString>,
+    ) -> Option<usize> {
+        let item = timeline.get(index)?;
+        let lead = self.row(index).lead(index)?;
+        let end = self.end(lead).min(timeline.len());
+        let previous = self.chunks.get(&lead)?.latest_summary.clone();
+        let candidate = step_summary(item, summaries);
+        let mut next = previous.clone();
+        match (candidate, previous.as_ref().map(|(index, _)| *index)) {
+            (Some(summary), previous_index) if previous_index.is_none_or(|old| index >= old) => {
+                next = Some((index, summary));
+            }
+            (None, Some(previous_index)) if previous_index == index => {
+                next = (lead..end).rev().find_map(|candidate_index| {
+                    (candidate_index != index)
+                        .then(|| &timeline[candidate_index])
+                        .and_then(|item| step_summary(item, summaries))
+                        .map(|summary| (candidate_index, summary))
+                });
+            }
+            _ => {}
+        }
+        if next == previous {
+            return None;
+        }
+        self.chunks.get_mut(&lead)?.latest_summary = next;
+        Some(lead)
     }
 
     pub(super) fn update_step(
@@ -632,30 +714,37 @@ pub(super) fn render_chunk(
     messages: &MessageCache,
 ) -> Div {
     let label = messages.get("chat-activity-steps", [("count", chunk.count().into())]);
+    let summary = (!open).then(|| chunk.latest_summary()).flatten();
     let state = outcome.or_else(|| chunk.state(live));
-    let status = state.map(|state| {
-        let (key, ink) = match state {
-            step::StepState::Failed => ("chat-status-failed", theme::status_error()),
-            step::StepState::Stopped => ("chat-status-stopped", theme::text_muted()),
-            step::StepState::Waiting => ("chat-status-waiting", theme::accent_ink()),
-            step::StepState::Denied => ("chat-status-denied", theme::text_muted()),
-            _ => ("chat-status-running", theme::text_muted()),
-        };
-        let id = SharedString::from(format!("activity-status-{lead}"));
-        div()
-            .id(id.clone())
-            .debug_selector(move || id.to_string())
-            .role(gpui::Role::Status)
-            .aria_label(tr(key))
-            .text_xs()
-            .text_color(gpui::rgb(ink))
-            .child(gpui::text!(tr(key)))
-    });
+    // A real outcome stays visible; only generic running gives way to the
+    // model's more useful description of the latest available activity.
+    let status = state
+        .filter(|state| summary.is_none() || *state != step::StepState::Running)
+        .map(|state| {
+            let (key, ink) = match state {
+                step::StepState::Failed => ("chat-status-failed", theme::status_error()),
+                step::StepState::Stopped => ("chat-status-stopped", theme::text_muted()),
+                step::StepState::Waiting => ("chat-status-waiting", theme::accent_ink()),
+                step::StepState::Denied => ("chat-status-denied", theme::text_muted()),
+                _ => ("chat-status-running", theme::text_muted()),
+            };
+            let id = SharedString::from(format!("activity-status-{lead}"));
+            div()
+                .flex_none()
+                .id(id.clone())
+                .debug_selector(move || id.to_string())
+                .role(gpui::Role::Status)
+                .aria_label(tr(key))
+                .text_xs()
+                .text_color(gpui::rgb(ink))
+                .child(gpui::text!(tr(key)))
+        });
     let debug = format!("activity-chunk-{lead}");
     let target = chat.clone();
     let key = lead.to_owned();
     div()
         .flex()
+        .w_full()
         .when(!open, |row| row.pb_2())
         .items_start()
         .child(
@@ -664,17 +753,19 @@ pub(super) fn render_chunk(
                 .debug_selector(move || debug.clone())
                 .role(gpui::Role::DisclosureTriangle)
                 .aria_label(label.clone())
+                .when_some(summary.clone(), |row, text| row.aria_description(text))
                 .aria_expanded(open)
                 .tab_index(0)
                 .on_key_down(ChatScreen::sidebar_button_key_down)
                 .focus_visible(widgets::focus_ring)
                 .min_h(px(32.))
+                .min_w_0()
                 .max_w_full()
                 .px_2()
                 .ml(px(-8.))
                 .rounded(theme::RADIUS_SM)
                 .flex()
-                .flex_wrap()
+                .when(summary.is_none(), |row| row.flex_wrap())
                 .items_center()
                 .gap_2p5()
                 .text_sm()
@@ -688,6 +779,7 @@ pub(super) fn render_chunk(
                 .child(
                     div()
                         .w(step::NODE)
+                        .flex_none()
                         .flex()
                         .justify_center()
                         .child(motion::chevron(
@@ -697,15 +789,29 @@ pub(super) fn render_chunk(
                             theme::text_muted(),
                         )),
                 )
-                .child(gpui::text!(label))
+                .child(div().flex_none().child(gpui::text!(label)))
                 .child(
-                    div().flex().gap_1p5().children(
+                    div().flex_none().flex().gap_1p5().children(
                         chunk
                             .icons
                             .iter()
                             .map(|(name, _)| icon(name, px(12.), theme::text_muted())),
                     ),
                 )
+                .when_some(summary, |row, summary| {
+                    let debug = format!("activity-summary-{lead}");
+                    row.child(
+                        div()
+                            .min_w_0()
+                            .max_w(px(440.))
+                            .truncate()
+                            .debug_selector(move || debug.clone())
+                            // The disclosure's aria_description exposes this
+                            // text; raw shaped text supports the same
+                            // truncation path as an expanded tool title.
+                            .child(summary),
+                    )
+                })
                 .children(status)
                 .on_click(move |_, _, cx| {
                     target
@@ -716,6 +822,19 @@ pub(super) fn render_chunk(
 }
 
 impl ChatScreen {
+    /// Rebuild turn boundaries and their folded summary labels together.
+    pub(super) fn rebuild_turns(&mut self) {
+        self.turns.rebuild(&self.timeline);
+        self.turns
+            .rebuild_summaries(&self.timeline, &self.tool_summaries);
+    }
+
+    /// Keep folded headers current when one row or summary changes.
+    pub(super) fn refresh_chunk_summary(&mut self, index: usize) -> Option<usize> {
+        self.turns
+            .refresh_summary(index, &self.timeline, &self.tool_summaries)
+    }
+
     /// Whether the run's line waits in the slot under the transcript:
     /// nothing has come back yet, so no step can carry it.
     pub(super) fn line_in_slot(&self) -> bool {
@@ -1315,6 +1434,79 @@ mod tests {
             turns.chunk(2).unwrap().state(true),
             Some(step::StepState::Running)
         );
+    }
+
+    #[test]
+    fn folded_summaries_follow_step_order_and_recompute_fallbacks() {
+        let step = |id: &str, item_type: &str| AgentTimelineItem {
+            id: id.to_string(),
+            ..item(item_type, None)
+        };
+        let timeline = vec![
+            step("call", "tool"),
+            step("thought", "thinking"),
+            AgentTimelineItem {
+                text: Some("Interim update".into()),
+                ..item("message", Some("assistant"))
+            },
+            step("later", "tool"),
+        ];
+        let mut summaries = HashMap::from([
+            ("call".to_string(), SharedString::from("Read the source")),
+            (
+                "thought".to_string(),
+                SharedString::from("Chose an approach"),
+            ),
+            ("later".to_string(), SharedString::from("Ran the checks")),
+        ]);
+        let mut turns = Turns::default();
+        turns.rebuild(&timeline);
+        turns.rebuild_summaries(&timeline, &summaries);
+        assert_eq!(
+            turns.chunk(0).unwrap().latest_summary().as_deref(),
+            Some("Chose an approach")
+        );
+        assert_eq!(
+            turns.chunk(3).unwrap().latest_summary().as_deref(),
+            Some("Ran the checks")
+        );
+
+        // An older reply cannot replace the newer step's label.
+        summaries.insert("call".into(), SharedString::from("Late older answer"));
+        assert_eq!(turns.refresh_summary(0, &timeline, &summaries), None);
+        assert_eq!(
+            turns.chunk(0).unwrap().latest_summary().as_deref(),
+            Some("Chose an approach")
+        );
+
+        // A final label for the same row does replace its provisional one.
+        summaries.insert("thought".into(), SharedString::from("Final decision"));
+        assert_eq!(turns.refresh_summary(1, &timeline, &summaries), Some(0));
+        assert_eq!(
+            turns.chunk(0).unwrap().latest_summary().as_deref(),
+            Some("Final decision")
+        );
+
+        // Losing that row's summary falls back within this chunk only.
+        summaries.remove("thought");
+        assert_eq!(turns.refresh_summary(1, &timeline, &summaries), Some(0));
+        assert_eq!(
+            turns.chunk(0).unwrap().latest_summary().as_deref(),
+            Some("Late older answer")
+        );
+        assert_eq!(
+            turns.chunk(3).unwrap().latest_summary().as_deref(),
+            Some("Ran the checks")
+        );
+
+        // External agent rows draw their own activity, just as they do
+        // expanded. If that arrives later, fall back to an eligible step.
+        let mut external = timeline.clone();
+        external[3].output = Some(serde_json::json!({"structuredContent": {
+            (maple_agent::agent::EXTERNAL_AGENT_ACTIVITY_KEY): {}
+        }}));
+        assert_eq!(turns.refresh_summary(3, &external, &summaries), Some(3));
+        assert_eq!(turns.chunk(3).unwrap().latest_summary(), None);
     }
 
     #[test]
