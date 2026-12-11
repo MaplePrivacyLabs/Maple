@@ -95,9 +95,9 @@ fn chat_completion_response_start_timeout(is_streaming: bool) -> Duration {
 
 const TTS_BILLING_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 const TTS_PROVIDER_TIMEOUT: Duration = Duration::from_secs(120);
-// A full 300-word chunk with 32 characters per word fits, including separators
-// and final punctuation. Word counts alone cannot bound unbroken text.
-const MAX_TTS_INPUT_CHARS: usize = 10_000;
+// Preserve the existing ceiling. Both shipped clients split by word count,
+// which does not bound the length of a paragraph without whitespace.
+const MAX_TTS_INPUT_CHARS: usize = 100_000;
 const MAX_TTS_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_BOUNDED_PROVIDER_RESPONSE_BYTES: usize = 256 * 1024;
 
@@ -6655,10 +6655,12 @@ mod tests {
 
         // Work can send an entire unbroken paragraph. Count Unicode scalar
         // values so a multibyte language gets the same allowance as ASCII.
-        assert!(validated_tts_payload(json!({"input": "文".repeat(10_000)})).is_ok());
+        assert!(validated_tts_payload(json!({"input": "文".repeat(100_000)})).is_ok());
         // Research splits individual words over 1,000 characters but can still
         // pack several very long words into a single request.
-        for input in ["文".repeat(10_001), vec!["a".repeat(1_000); 10].join(" ")] {
+        let grouped = vec!["a".repeat(1_000); 10].join(" ");
+        assert!(validated_tts_payload(json!({"input": grouped})).is_ok());
+        for input in ["文".repeat(100_001), vec!["a".repeat(1_000); 100].join(" ")] {
             assert!(matches!(
                 validated_tts_payload(json!({"input": input})),
                 Err(ApiError::PayloadTooLarge)

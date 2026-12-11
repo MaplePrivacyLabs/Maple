@@ -64,8 +64,7 @@ not deduct credits. The backend admits 30 speech requests per account in a
 rolling minute, with one active synthesis per account and four per process.
 
 Research and Maple Work prepare sequential chunks of up to 300 words. Each
-request accepts up to 10,000 Unicode characters including spaces. This allows
-300 words averaging 32 characters each plus separators and final punctuation.
+request keeps the existing limit of 100,000 Unicode characters including spaces.
 Work can send long text without spaces. Research splits individual words
 longer than 1,000 characters but may group several long words together.
 Oversized chunks return HTTP 413 before billing or provider dispatch.
