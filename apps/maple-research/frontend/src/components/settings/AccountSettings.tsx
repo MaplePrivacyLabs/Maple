@@ -187,7 +187,7 @@ export function AccountSettings() {
           <SettingsLinkRow
             to="/settings/security"
             title="Security & sessions"
-            description="Manage active sessions, remote computers, and sign-in security."
+            description="Manage active sessions, cloud sandboxes, and sign-in security."
             icon={ShieldCheck}
           />
           <SettingsLinkRow
