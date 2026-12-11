@@ -2406,7 +2406,7 @@ impl LocalBackend {
     ) -> Result<Vec<MapleAccountSession>, HostFailure> {
         let session = self.session_for(user_id).await?;
         session.list_sessions().await.map_err(|error| {
-            session_error_message(error, "Could not load sessions", "sessions-load")
+            sessions_collection_error_message(error, "Could not load sessions", "sessions-load")
         })
     }
 
@@ -2420,7 +2420,7 @@ impl LocalBackend {
             .map_err(|_| HostFailure::new("session-id-invalid", "Invalid session identifier"))?;
         let session = self.session_for(user_id).await?;
         session.revoke_session(parsed).await.map_err(|error| {
-            session_error_message(error, "Could not revoke the session", "session-revoke")
+            revoke_session_error_message(error, "Could not revoke the session", "session-revoke")
         })
     }
 
@@ -2436,7 +2436,7 @@ impl LocalBackend {
             .revoke_other_sessions(include_managed_hosts)
             .await
             .map_err(|error| {
-                session_error_message(
+                sessions_collection_error_message(
                     error,
                     "Could not sign out other devices",
                     "sessions-revoke-others",
@@ -3907,12 +3907,34 @@ pub fn validate_api_key_name_presented(name: &str) -> Result<String, HostFailure
     Ok(name.to_string())
 }
 
-/// Session management errors by status.
-fn session_error_message(error: MapleAccountError, fallback: &str, code: &str) -> HostFailure {
+/// Session management errors for single-session revocation (`404` means that
+/// specific session ID no longer exists or is not owned by the user).
+fn revoke_session_error_message(
+    error: MapleAccountError,
+    fallback: &str,
+    code: &str,
+) -> HostFailure {
     match error {
         MapleAccountError::Status(404) => {
             HostFailure::new("session-missing", "That session no longer exists")
         }
+        other => account_error_message(other, fallback, code),
+    }
+}
+
+/// Session management errors for collection-level routes (`GET /v1/sessions`
+/// and `POST /v1/sessions/revoke-others`), where `404` indicates an older
+/// enclave that does not yet expose session management endpoints.
+fn sessions_collection_error_message(
+    error: MapleAccountError,
+    fallback: &str,
+    code: &str,
+) -> HostFailure {
+    match error {
+        MapleAccountError::Status(404) => HostFailure::new(
+            "sessions-unavailable",
+            "Session management is not available on this server yet.",
+        ),
         other => account_error_message(other, fallback, code),
     }
 }
@@ -5406,21 +5428,35 @@ mod oauth_presentation_tests {
 
     #[test]
     fn session_error_message_maps_not_found_and_unauthorized_cleanly() {
-        let missing = session_error_message(
+        let missing = revoke_session_error_message(
             MapleAccountError::Status(404),
             "Could not revoke the session",
             "session-revoke",
         );
         assert_eq!(missing.code, "session-missing");
 
-        let rejected = session_error_message(
+        let unavailable_list = sessions_collection_error_message(
+            MapleAccountError::Status(404),
+            "Could not load sessions",
+            "sessions-load",
+        );
+        assert_eq!(unavailable_list.code, "sessions-unavailable");
+
+        let unavailable_revoke_others = sessions_collection_error_message(
+            MapleAccountError::Status(404),
+            "Could not sign out other devices",
+            "sessions-revoke-others",
+        );
+        assert_eq!(unavailable_revoke_others.code, "sessions-unavailable");
+
+        let rejected = sessions_collection_error_message(
             MapleAccountError::Unauthorized,
             "Could not load sessions",
             "sessions-load",
         );
         assert_eq!(rejected.code, "account-auth-rejected");
 
-        let server = session_error_message(
+        let server = sessions_collection_error_message(
             MapleAccountError::Status(500),
             "Could not load sessions",
             "sessions-load",

@@ -1,5 +1,17 @@
 import type { RevokeOtherSessionsResponse, SessionCategory, SessionSummary } from "@mapleai/sdk";
 
+export const PRE_ROLLOUT_SESSIONS_DISCLAIMER =
+  'Sessions created before this update don\'t appear individually in this list. Using "Sign out other devices" will still sign them out.';
+
+export const PRE_ROLLOUT_SESSIONS_DISCLAIMER_WITH_PASSWORD =
+  'Sessions created before this update don\'t appear individually in this list. Using "Sign out other devices" or changing your password will still sign them out.';
+
+export function getPreRolloutSessionsDisclaimer(canChangePassword: boolean): string {
+  return canChangePassword
+    ? PRE_ROLLOUT_SESSIONS_DISCLAIMER_WITH_PASSWORD
+    : PRE_ROLLOUT_SESSIONS_DISCLAIMER;
+}
+
 export function effectiveSessionExpiry(session: SessionSummary): number {
   return session.absolute_expires_at !== null
     ? Math.min(session.inactivity_expires_at, session.absolute_expires_at)
@@ -7,6 +19,9 @@ export function effectiveSessionExpiry(session: SessionSummary): number {
 }
 
 export function isSessionActive(session: SessionSummary, nowSecs: number): boolean {
+  if (typeof session.is_active === "boolean") {
+    return session.is_active;
+  }
   return session.revoked_at === null && nowSecs < effectiveSessionExpiry(session);
 }
 
@@ -59,14 +74,14 @@ export function formatClientAppLabel(
     case "proxy":
       return "Maple Proxy";
     case "managed_work_host":
-      return "Remote computer";
+      return "Cloud sandbox";
     default:
-      return session.category === "managed_work_host" ? "Remote computer" : "Maple session";
+      return session.category === "managed_work_host" ? "Cloud sandbox" : "Maple session";
   }
 }
 
 export function formatSessionCategoryLabel(category: SessionCategory): string {
-  return category === "managed_work_host" ? "Remote computer" : "Device";
+  return category === "managed_work_host" ? "Cloud sandbox" : "Device";
 }
 
 export function formatRevocationReason(
@@ -136,7 +151,7 @@ export function formatCalendarDate(unixSecs: number): string {
 
 export function formatRevokeOthersSummary(result: RevokeOtherSessionsResponse): string {
   if (result.revoked_count === 0) {
-    return "No other active sessions needed to be signed out.";
+    return "No other listed active sessions needed to be signed out. Any earlier sessions have been signed out.";
   }
 
   const parts: string[] = [];
@@ -147,7 +162,7 @@ export function formatRevokeOthersSummary(result: RevokeOtherSessionsResponse): 
   }
   if (result.revoked_managed_host_count > 0) {
     parts.push(
-      `revoked ${result.revoked_managed_host_count} ${result.revoked_managed_host_count === 1 ? "remote computer" : "remote computers"}`
+      `revoked ${result.revoked_managed_host_count} ${result.revoked_managed_host_count === 1 ? "cloud sandbox" : "cloud sandboxes"}`
     );
   }
 

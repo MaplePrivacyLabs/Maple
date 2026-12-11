@@ -127,6 +127,8 @@ pub struct MapleAccountSession {
     pub category: String,
     pub is_current: bool,
     #[serde(default)]
+    pub is_active: Option<bool>,
+    #[serde(default)]
     pub client_app: Option<String>,
     #[serde(default)]
     pub device_name: Option<String>,
@@ -149,6 +151,7 @@ impl From<maple_sdk::SessionSummary> for MapleAccountSession {
             session_id: summary.session_id.to_string(),
             category: summary.category,
             is_current: summary.is_current,
+            is_active: Some(summary.is_active),
             client_app: summary.client_app,
             device_name: summary.device_name,
             host_public_key: summary.host_public_key,
@@ -676,11 +679,12 @@ impl MapleApiSession {
         })
     }
 
-    /// Tell the server about the sign-out (`POST /logout`), as the web SDK
-    /// does. The backend does not revoke the refresh token yet; this is so
-    /// it can once it does. The session keeps its credentials object; the
-    /// caller invalidates it afterwards. Callers treat failure as best
-    /// effort: the local sign-out proceeds anyway.
+    /// Tell OpenSecret about the sign-out (`POST /logout` for user sessions,
+    /// `POST /auth/managed-host/logout` for managed hosts) so the server
+    /// durably revokes this session's access and refresh tokens (or advances
+    /// the legacy cutoff for pre-durable tokens). The session keeps its
+    /// credentials object; the caller invalidates it afterwards and treats
+    /// network failure as best effort so local sign-out always proceeds.
     pub async fn logout(&self) -> Result<(), MapleAccountError> {
         let snapshot = self.client_snapshot().await?;
         // No `record_refresh`: the SDK clears its tokens on success, and a

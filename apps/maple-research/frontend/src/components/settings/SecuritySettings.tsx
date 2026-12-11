@@ -158,7 +158,8 @@ export function SecuritySettings() {
           key={`${os.auth.user.user.id}:${sessionsRevision}`}
           api={os}
           disabled={isLoading || recoveryLocked}
-          onSignOut={settingsSignOut?.signOut}
+          canChangePassword={canChangePassword}
+          onSignOut={settingsSignOut?.signOut ?? (() => void os.signOut())}
           isSigningOut={settingsSignOut?.isSigningOut}
         />
       )}

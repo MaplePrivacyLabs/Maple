@@ -9,8 +9,14 @@ as credentials and history; a locked host does not load its identity or start
 remote serving. Changing builds within the same profile does not change identity.
 Losing or erasing this store requires re-pairing; discovery cannot reconstruct
 grants. Earlier application identity files are not imported. Erase does not remove
-the stale peer on another computer; revoke it there. Signing out invalidates
-the account session and closes its remote connections. Same-account sign-in can
+the stale peer on another computer; revoke it there. Signing out or revoking a
+session durably invalidates the OpenSecret session (including unexpired access
+tokens) and closes its remote connections; revoking a managed work host grant
+also removes its OpenSecret relay lease and prevents that host key from
+re-registering or passing relay admission without reauthorization. Managed work
+host grants are scoped to own-endpoint `POST /v1/remote/devices` and
+`POST /v1/remote/admissions/check` (they cannot list `GET /v1/remote/devices`
+or mint pairing admissions). Same-account sign-in can
 reuse persisted grants. Local revocation wins over delayed pairing acknowledgements.
 
 The execution daemon opens a monotonic five-minute window W with eight uniform

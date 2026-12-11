@@ -58,8 +58,11 @@ unless configured; old or unrecognized values remain unattributed.
 
 The SDK sends `x-maple-client-app` inside Transport V2's encrypted logical
 headers. A configured identity replaces conflicting caller-provided values.
-This is client-reported reporting metadata, independent of authentication,
-authorization, pricing, funding pools, and provider selection.
+The backend also records this coarse `client_app` label on durable sessions so
+users can distinguish Maple Research (`chat`), Maple Work (`work`), and Maple
+Proxy (`proxy`) in session audit lists without storing IP addresses, User-Agent
+strings, or geolocation. This is client-reported metadata, independent of
+authentication, authorization, pricing, funding pools, and provider selection.
 
 Roll out backend attribution handling and provider-header filtering before
 enabling client emission. Older backends accept the logical header but may
@@ -224,6 +227,45 @@ Deploy backend callback-selection support and register the URL with the
 provider before selecting a non-default callback. An older backend ignores
 the new field and uses its default; the SDK does not silently retry with a
 different callback. Native Apple sign-in and the Rust SDK are unchanged.
+
+### Durable sessions
+
+Signed-in users can audit and revoke durable sessions across devices and
+managed hosts via the `/v1/sessions` endpoints. Both standalone exports
+(`fetchSessions`, `revokeSession`, `revokeOtherSessions`) and matching methods
+on `useOpenSecret()` (automatically bound to the signed-in user) are available:
+
+```ts
+import { useOpenSecret, type SessionSummary } from "@mapleai/sdk";
+
+const os = useOpenSecret();
+
+// GET /v1/sessions — active and recent (90-day) user and managed-host sessions
+const { sessions } = await os.fetchSessions();
+
+// Prefer server-computed `is_active` when present to avoid local clock skew
+const active = sessions.filter((s: SessionSummary) =>
+  typeof s.is_active === "boolean"
+    ? s.is_active
+    : s.revoked_at === null && Math.floor(Date.now() / 1000) < s.inactivity_expires_at
+);
+
+// POST /v1/sessions/:session_id/revoke — revoke one user or managed-host session
+await os.revokeSession(targetSessionId);
+
+// POST /v1/sessions/revoke-others — sign out all other user sessions (and pre-rollout
+// legacy tokens) while keeping the current session; set `include_managed_hosts: true`
+// to revoke managed-host sessions as well (defaults to `false`)
+await os.revokeOtherSessions({ include_managed_hosts: false });
+```
+
+`SessionSummary` exposes `session_id`, `category` (`"user" | "managed_work_host"`),
+`is_current`, `is_active` (optional boolean for compatibility with older backends;
+prefer it over local timestamp comparisons when defined), `client_app` (populated
+from `clientApp` / `x-maple-client-app` on sign-in, or `"managed_work_host"`),
+`device_name`, `host_public_key`, `approved_at`, `last_refreshed_at`,
+`inactivity_expires_at`, `absolute_expires_at`, `revoked_at`, and
+`revocation_reason`.
 
 ### System One decisions
 

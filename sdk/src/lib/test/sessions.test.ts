@@ -83,6 +83,7 @@ test("fetchSessions calls GET /v1/sessions over Transport V2 and returns active 
         session_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
         category: "user",
         is_current: true,
+        is_active: true,
         client_app: "chat",
         device_name: null,
         host_public_key: null,
@@ -97,6 +98,7 @@ test("fetchSessions calls GET /v1/sessions over Transport V2 and returns active 
         session_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
         category: "managed_work_host",
         is_current: false,
+        is_active: true,
         client_app: "managed_work_host",
         device_name: "Build Box",
         host_public_key: "a".repeat(64),
@@ -111,6 +113,7 @@ test("fetchSessions calls GET /v1/sessions over Transport V2 and returns active 
         session_id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
         category: "user",
         is_current: false,
+        is_active: false,
         client_app: "work",
         device_name: null,
         host_public_key: null,
@@ -137,6 +140,34 @@ test("fetchSessions calls GET /v1/sessions over Transport V2 and returns active 
     credential: { kind: "bearer" },
     body: undefined
   });
+});
+
+test("fetchSessions tolerates older backends that omit is_active on SessionSummary", async () => {
+  installUserCredentials();
+  const payload: SessionListResponse = {
+    sessions: [
+      {
+        session_id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        category: "user",
+        is_current: true,
+        client_app: "chat",
+        device_name: null,
+        host_public_key: null,
+        approved_at: 1_770_000_000,
+        last_refreshed_at: 1_770_003_600,
+        inactivity_expires_at: 1_772_595_600,
+        absolute_expires_at: null,
+        revoked_at: null,
+        revocation_reason: null
+      }
+    ]
+  };
+
+  transportV2Runtime.request = mock(async () => exchange(Response.json(payload)));
+
+  const result = await fetchSessions(userId);
+  expect(result).toEqual(payload);
+  expect(result.sessions[0].is_active).toBeUndefined();
 });
 
 test("fetchSessions requires authentication and rejects mismatched expectedUserId", async () => {

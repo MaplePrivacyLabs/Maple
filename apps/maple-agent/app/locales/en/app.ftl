@@ -2570,6 +2570,7 @@ runtime-error-session-revoke-connection = Could not revoke the session. Check yo
 runtime-error-sessions-revoke-others-status = Could not sign out other devices. Try again.
 runtime-error-sessions-revoke-others-connection = Could not sign out other devices. Check your connection and try again.
 runtime-error-session-missing = That session no longer exists.
+runtime-error-sessions-unavailable = Session management is not available on this server yet.
 runtime-error-session-id-invalid = Invalid session identifier.
 
 settings-sessions-title = Sessions & Devices
@@ -2577,16 +2578,17 @@ settings-sessions-refresh = Refresh
 settings-sessions-refreshing = Refreshing…
 settings-sessions-loading = Loading sessions…
 settings-sessions-empty = No active sessions found.
-settings-sessions-prerollout-note = Sessions created before durable sessions rolled out won't appear here until they refresh or expire (up to 30 days). Changing your password still signs out all older sessions immediately.
+settings-sessions-prerollout-note = Sessions created before durable sessions rolled out won't appear individually here, but "Sign out other devices" still signs them out immediately.
 settings-sessions-auth-expired = This session is no longer active. Sign out and sign in again to continue.
+settings-sessions-sign-in-again = Sign in again
 settings-sessions-current-badge = Current session
 settings-sessions-client-chat = Maple Research
 settings-sessions-client-work = Maple Work
 settings-sessions-client-proxy = Maple Proxy
-settings-sessions-client-managed-host = Remote computer
+settings-sessions-client-managed-host = Cloud sandbox
 settings-sessions-client-unknown = Maple session
 settings-sessions-category-device = Device
-settings-sessions-category-managed-host = Remote computer
+settings-sessions-category-managed-host = Cloud sandbox
 # $date is a formatted calendar date.
 settings-sessions-signed-in-on = Signed in { $date }
 # $date is a formatted calendar date.
@@ -2596,12 +2598,14 @@ settings-sessions-expires-on = Expires { $date }
 # $date is a formatted calendar date.
 settings-sessions-ended-on = Ended { $date }
 settings-sessions-revoke = Revoke
+settings-sessions-confirm-revoke = Confirm revoke
 settings-sessions-revoking = Revoking…
 settings-sessions-revoked-one = Session revoked.
 settings-sessions-revoke-others-title = Sign out other devices
-settings-sessions-revoke-others-subtitle = End every other active session while keeping this device signed in.
-settings-sessions-include-managed-hosts = Also revoke remote computers
+settings-sessions-revoke-others-subtitle = Sign out all other signed-in Maple apps and paired personal computers while keeping this device signed in. Cloud sandboxes keep running unless you check the box below.
+settings-sessions-include-managed-hosts = Also revoke cloud sandboxes
 settings-sessions-revoke-others = Sign out other devices
+settings-sessions-confirm-revoke-others = Confirm sign out
 settings-sessions-revoking-others = Signing out…
 settings-sessions-revoked-none = No other active sessions to sign out.
 # $count is the number of sessions that were signed out.

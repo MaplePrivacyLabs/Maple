@@ -3650,6 +3650,8 @@ export type SessionSummary = {
   session_id: string;
   category: SessionCategory;
   is_current: boolean;
+  /** Server-computed liveness; prefer over local clock comparisons when present. */
+  is_active?: boolean;
   client_app: string | null;
   device_name: string | null;
   host_public_key: string | null;

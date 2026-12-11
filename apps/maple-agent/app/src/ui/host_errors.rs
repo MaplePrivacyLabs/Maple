@@ -229,6 +229,7 @@ pub(crate) fn failure_text(failure: &HostFailure) -> UiText {
         "sessions-revoke-others-status" => "runtime-error-sessions-revoke-others-status",
         "sessions-revoke-others-connection" => "runtime-error-sessions-revoke-others-connection",
         "session-missing" => "runtime-error-session-missing",
+        "sessions-unavailable" => "runtime-error-sessions-unavailable",
         "session-id-invalid" => "runtime-error-session-id-invalid",
         "account-current-required" => "runtime-error-account-current-required",
         "account-current-wrong" => "runtime-error-account-current-wrong",
