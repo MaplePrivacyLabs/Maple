@@ -56,7 +56,7 @@ use axum::{
 };
 use bigdecimal::BigDecimal;
 use chrono::Utc;
-use futures::StreamExt;
+use futures_util::StreamExt;
 use reqwest::Method;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -2339,7 +2339,7 @@ async fn proxy_openai(
 }
 
 fn chat_completion_sse_response(
-    stream: impl futures::Stream<Item = Result<Event, Infallible>> + Send + 'static,
+    stream: impl futures_util::Stream<Item = Result<Event, Infallible>> + Send + 'static,
     keepalive_interval: Duration,
 ) -> Response {
     Sse::new(stream)
@@ -4272,7 +4272,7 @@ async fn collect_bounded_provider_response_body<S>(
     limit_bytes: usize,
 ) -> Result<Vec<u8>, BoundedProviderResponseBodyError>
 where
-    S: futures::Stream<Item = Result<bytes::Bytes, String>> + Unpin,
+    S: futures_util::Stream<Item = Result<bytes::Bytes, String>> + Unpin,
 {
     let mut body = Vec::new();
 
@@ -4545,7 +4545,7 @@ mod tests {
 
     #[tokio::test]
     async fn bounded_provider_response_body_accepts_exact_limit_across_chunks() {
-        let body_stream = futures::stream::iter([
+        let body_stream = futures_util::stream::iter([
             Ok::<_, String>(bytes::Bytes::from_static(b"abcd")),
             Ok(bytes::Bytes::from_static(b"ef")),
         ]);
@@ -4559,7 +4559,7 @@ mod tests {
 
     #[tokio::test]
     async fn bounded_provider_response_body_rejects_before_appending_over_limit_chunk() {
-        let body_stream = futures::stream::iter([
+        let body_stream = futures_util::stream::iter([
             Ok::<_, String>(bytes::Bytes::from_static(b"abcd")),
             Ok(bytes::Bytes::from_static(b"efg")),
         ]);
@@ -4912,7 +4912,7 @@ mod tests {
 
         let result = timeout(
             Duration::from_millis(5),
-            await_attempt_result(terminal_guard, futures::future::pending::<()>()),
+            await_attempt_result(terminal_guard, futures_util::future::pending::<()>()),
         )
         .await;
 
@@ -5141,7 +5141,7 @@ mod tests {
 
     #[tokio::test]
     async fn bounded_provider_response_body_maps_stream_errors_without_content() {
-        let body_stream = futures::stream::iter([
+        let body_stream = futures_util::stream::iter([
             Ok::<_, String>(bytes::Bytes::from_static(b"abcd")),
             Err("sensitive transport detail".to_string()),
         ]);
@@ -5481,7 +5481,8 @@ mod tests {
         let app = Router::new().route(
             "/v1/chat/completions",
             post(|| async {
-                let pending = futures::stream::pending::<Result<bytes::Bytes, std::io::Error>>();
+                let pending =
+                    futures_util::stream::pending::<Result<bytes::Bytes, std::io::Error>>();
                 axum::http::Response::builder()
                     .status(axum::http::StatusCode::TOO_MANY_REQUESTS)
                     .header(header::RETRY_AFTER, "23")
@@ -5525,8 +5526,9 @@ mod tests {
                     post(move || {
                         counter.fetch_add(1, Ordering::SeqCst);
                         async move {
-                            let pending =
-                                futures::stream::pending::<Result<bytes::Bytes, std::io::Error>>();
+                            let pending = futures_util::stream::pending::<
+                                Result<bytes::Bytes, std::io::Error>,
+                            >();
                             axum::http::Response::builder()
                                 .status(status)
                                 .header(header::RETRY_AFTER, "23")
@@ -6266,7 +6268,7 @@ mod tests {
 
         let event = sse_data_event(&plaintext);
         let response =
-            Sse::new(futures::stream::iter([Ok::<Event, Infallible>(event)])).into_response();
+            Sse::new(futures_util::stream::iter([Ok::<Event, Infallible>(event)])).into_response();
         let body = to_bytes(response.into_body(), 4096)
             .await
             .expect("serialize SSE event");
@@ -6384,7 +6386,8 @@ mod tests {
         let app = Router::new().route(
             "/v1/chat/completions",
             post(|| async {
-                let pending = futures::stream::pending::<Result<bytes::Bytes, std::io::Error>>();
+                let pending =
+                    futures_util::stream::pending::<Result<bytes::Bytes, std::io::Error>>();
                 axum::http::Response::builder()
                     .status(axum::http::StatusCode::OK)
                     .header(header::CONTENT_TYPE, "text/event-stream")
@@ -6440,7 +6443,8 @@ mod tests {
         let app = Router::new().route(
             "/v1/chat/completions",
             post(|| async {
-                let pending = futures::stream::pending::<Result<bytes::Bytes, std::io::Error>>();
+                let pending =
+                    futures_util::stream::pending::<Result<bytes::Bytes, std::io::Error>>();
                 axum::http::Response::builder()
                     .status(axum::http::StatusCode::OK)
                     .header(header::CONTENT_TYPE, "text/event-stream")

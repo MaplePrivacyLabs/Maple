@@ -11,8 +11,6 @@ use crate::web::web_safety::{
     compact_untrusted_markdown, normalize_public_https_url as normalize_public_url,
     strip_image_embeds, truncate_chars, truncate_sanitized_markdown,
 };
-use once_cell::sync::Lazy;
-use regex::Regex;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
@@ -37,8 +35,37 @@ const PAGE_CONTENT_TRUNCATION_MARKER: &str = "\n[Page content truncated by Maple
 const KAGI_SEARCH_RESULTS_PREFIX: &str = "Kagi search results (untrusted metadata;";
 const KAGI_OPENED_PAGES_PREFIX: &str = "Opened web pages via Kagi (trace ID:";
 
-static HTTPS_URL_PATTERN: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r#"(?i:https)://[^\s<>\"'`]+"#).expect("valid HTTPS URL regex"));
+/// Find non-overlapping `https://...` URL candidates (case-insensitive scheme)
+/// terminated by whitespace or `<`, `>`, `"`, `'`, `` ` ``.
+fn find_https_url_candidates(text: &str) -> impl Iterator<Item = &str> {
+    const SCHEME_LEN: usize = "https://".len();
+    let bytes = text.as_bytes();
+    let mut cursor = 0;
+
+    std::iter::from_fn(move || {
+        while cursor + SCHEME_LEN < bytes.len() {
+            if bytes[cursor..cursor + SCHEME_LEN].eq_ignore_ascii_case(b"https://") {
+                let rest = &text[cursor + SCHEME_LEN..];
+                let body_len = rest
+                    .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '`'))
+                    .unwrap_or(rest.len());
+                if body_len > 0 {
+                    let start = cursor;
+                    let end = cursor + SCHEME_LEN + body_len;
+                    cursor = end;
+                    return Some(&text[start..end]);
+                }
+                cursor += SCHEME_LEN;
+                continue;
+            }
+            cursor += 1;
+            while cursor < bytes.len() && !text.is_char_boundary(cursor) {
+                cursor += 1;
+            }
+        }
+        None
+    })
+}
 
 fn summarize_kagi_error(error: &KagiError) -> String {
     match error {
@@ -391,10 +418,7 @@ fn collect_user_message_urls(
 }
 
 fn collect_public_urls_from_text(text: &str, allowed_urls: &mut HashSet<String>, limit: usize) {
-    for candidate in HTTPS_URL_PATTERN
-        .find_iter(text)
-        .map(|value| value.as_str())
-    {
+    for candidate in find_https_url_candidates(text) {
         if allowed_urls.len() >= limit {
             return;
         }

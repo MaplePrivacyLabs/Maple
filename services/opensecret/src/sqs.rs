@@ -1,7 +1,8 @@
 use crate::aws_credentials::AwsCredentialManager;
-use aws_sdk_sqs::{config::Credentials, Client as SqsClient};
-use backoff::SystemClock;
-use backoff::{exponential::ExponentialBackoff, future::retry, Error as BackoffError};
+use aws_sdk_sqs::{
+    config::{Credentials, Region},
+    Client as SqsClient,
+};
 use bigdecimal::BigDecimal;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -267,7 +268,7 @@ impl SqsEventPublisher {
         } else {
             debug!("Using default AWS credential chain");
             let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
-                .region(aws_types::region::Region::new(self.region.clone()))
+                .region(Region::new(self.region.clone()))
                 .load()
                 .await;
             let client = SqsClient::new(&config);
@@ -284,7 +285,7 @@ impl SqsEventPublisher {
         );
 
         let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
-            .region(aws_types::region::Region::new(self.region.clone()))
+            .region(Region::new(self.region.clone()))
             .credentials_provider(aws_creds)
             .load()
             .await;
@@ -302,35 +303,46 @@ impl SqsEventPublisher {
 
         info!("Publishing event {} for user {}", event_id, user_id);
 
-        let backoff = ExponentialBackoff::<SystemClock> {
-            initial_interval: Duration::from_millis(INITIAL_INTERVAL_MS),
-            max_interval: Duration::from_millis(MAX_INTERVAL_MS),
-            multiplier: 2.0,
-            max_elapsed_time: Some(Duration::from_secs(MAX_ELAPSED_TIME_SECS)),
-            ..ExponentialBackoff::default()
-        };
+        let started_at = Instant::now();
+        let max_elapsed = Duration::from_secs(MAX_ELAPSED_TIME_SECS);
+        let mut current_interval_ms = INITIAL_INTERVAL_MS;
 
-        let result = retry(backoff, || async {
-            let client = match self.get_or_create_client().await {
-                Ok(client) => client,
-                Err(e) => return Err(BackoffError::transient(e)),
-            };
+        let result = loop {
+            let attempt: Result<(), (SqsError, bool)> = async {
+                let client = self.get_or_create_client().await.map_err(|e| (e, true))?;
 
-            let message_body = serde_json::to_string(&event)
-                .map_err(|e| BackoffError::permanent(SqsError::Serialization(e)))?;
+                let message_body = serde_json::to_string(&event)
+                    .map_err(|e| (SqsError::Serialization(e), false))?;
 
-            match client
-                .send_message()
-                .queue_url(&self.queue_url)
-                .message_body(&message_body)
-                .send()
-                .await
-            {
-                Ok(_) => Ok(()),
-                Err(e) => Err(BackoffError::transient(SqsError::AwsSdk(e.to_string()))),
+                client
+                    .send_message()
+                    .queue_url(&self.queue_url)
+                    .message_body(&message_body)
+                    .send()
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| (SqsError::AwsSdk(e.to_string()), true))
             }
-        })
-        .await;
+            .await;
+
+            match attempt {
+                Ok(()) => break Ok(()),
+                Err((err, false)) => break Err(err),
+                Err((err, true)) => {
+                    if started_at.elapsed() >= max_elapsed {
+                        break Err(err);
+                    }
+                    // Apply +/-50% uniform jitter matching ExponentialBackoff::default().
+                    let rand_bits = u64::from_le_bytes(crate::encrypt::generate_random::<8>());
+                    let unit = (rand_bits as f64) / (u64::MAX as f64);
+                    let jitter_factor = 0.5 + unit;
+                    let delay_ms = ((current_interval_ms as f64) * jitter_factor).round() as u64;
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    current_interval_ms =
+                        current_interval_ms.saturating_mul(2).min(MAX_INTERVAL_MS);
+                }
+            }
+        };
 
         match result {
             Ok(_) => {

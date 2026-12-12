@@ -9,7 +9,7 @@ use crate::provider_client::{ProviderClient, ProviderRequest, ProviderRequestErr
 use crate::proxy_config::ProxyConfig;
 use axum::http::StatusCode;
 use base64::{engine::general_purpose, Engine};
-use futures::StreamExt;
+use futures_util::StreamExt;
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::Value;
@@ -980,10 +980,10 @@ mod tests {
     async fn bounds_stalled_response_body_and_never_replays_post() {
         async fn stalled(State(calls): State<Arc<AtomicUsize>>) -> Response<Body> {
             calls.fetch_add(1, Ordering::SeqCst);
-            let body = futures::stream::once(async {
+            let body = futures_util::stream::once(async {
                 Ok::<_, std::io::Error>(Bytes::from_static(b"{\"text\":"))
             })
-            .chain(futures::stream::pending());
+            .chain(futures_util::stream::pending());
             Response::new(Body::from_stream(body))
         }
         let calls = Arc::new(AtomicUsize::new(0));

@@ -1,14 +1,13 @@
 use aes_gcm::{
-    aead::{Aead as GcmAead, KeyInit as GcmKeyInit, Payload},
+    aead::{
+        generic_array::{typenum, GenericArray},
+        Aead as GcmAead, KeyInit as GcmKeyInit, Payload,
+    },
     Aes256Gcm, Nonce as GcmNonce,
 };
 use aes_siv::{Aes256SivAead, Nonce as SivNonce};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use generic_array::typenum;
-use generic_array::GenericArray;
 use hkdf::Hkdf;
-use rand_core::RngCore;
-use secp256k1::rand::rngs::OsRng;
 use secp256k1::SecretKey;
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256, Sha512};
@@ -538,9 +537,7 @@ pub async fn generate_random_enclave<const LENGTH: usize>(
         .expect("should generate random bytes")
     } else {
         // Use OS random if aws_credential_manager is None
-        let mut nonce = [0u8; LENGTH];
-        OsRng.fill_bytes(&mut nonce);
-        nonce.to_vec()
+        generate_random::<LENGTH>().to_vec()
     };
     nonce.try_into().expect("Length mismatch")
 }

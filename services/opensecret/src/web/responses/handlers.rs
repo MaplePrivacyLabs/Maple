@@ -84,7 +84,7 @@ use axum::{
     Extension, Router,
 };
 use chrono::Utc;
-use futures::{FutureExt, Stream};
+use futures_util::{FutureExt, Stream};
 use secp256k1::SecretKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -2475,7 +2475,7 @@ mod tests {
             },
         );
         tokio::pin!(fanout);
-        assert!(futures::poll!(fanout.as_mut()).is_pending());
+        assert!(futures_util::poll!(fanout.as_mut()).is_pending());
         assert!(rx_storage.try_recv().is_err());
         drop(rx_client);
         fanout
@@ -2626,7 +2626,7 @@ mod tests {
         );
         tokio::pin!(forwarder);
 
-        assert!(futures::poll!(forwarder.as_mut()).is_pending());
+        assert!(futures_util::poll!(forwarder.as_mut()).is_pending());
         assert!(rx_client.try_recv().is_err());
         assert!(timeout(Duration::from_millis(25), forwarder.as_mut())
             .await
@@ -2671,7 +2671,7 @@ mod tests {
                 || Ok(Vec::new()),
             );
             tokio::pin!(forwarder);
-            assert!(futures::poll!(forwarder.as_mut()).is_pending());
+            assert!(futures_util::poll!(forwarder.as_mut()).is_pending());
             assert!(!observation.has_recorded_outcome());
             tx_ack
                 .send(Ok(Some(ResponseTerminal::Failed(
@@ -2714,7 +2714,7 @@ mod tests {
                 || Ok(Vec::new()),
             );
             tokio::pin!(forwarder);
-            assert!(futures::poll!(forwarder.as_mut()).is_pending());
+            assert!(futures_util::poll!(forwarder.as_mut()).is_pending());
 
             assert!(matches!(
                 rx_client.try_recv(),
@@ -2799,7 +2799,7 @@ mod tests {
                 },
             );
             tokio::pin!(forwarder);
-            assert!(futures::poll!(forwarder.as_mut()).is_pending());
+            assert!(futures_util::poll!(forwarder.as_mut()).is_pending());
             assert_eq!(reads.load(Ordering::SeqCst), 0);
             tx_ack.send(Ok(Some(terminal.clone()))).unwrap();
 
@@ -2828,7 +2828,7 @@ mod tests {
                 assert_eq!(ids, expected_ids);
             };
             timeout(Duration::from_secs(1), async {
-                futures::join!(forwarder, consume);
+                futures_util::join!(forwarder, consume);
             })
             .await
             .unwrap();
@@ -4039,16 +4039,16 @@ mod tests {
     #[tokio::test]
     async fn streamed_preparation_waits_until_both_lifecycle_frames_are_yielded() {
         use axum::response::sse::Event;
-        use futures::StreamExt;
+        use futures_util::StreamExt;
 
         let (start, mut started) = oneshot::channel();
-        let frames = futures::stream::iter([
+        let frames = futures_util::stream::iter([
             Ok(Event::default().event(EVENT_RESPONSE_CREATED).data("{}")),
             Ok(Event::default()
                 .event(EVENT_RESPONSE_IN_PROGRESS)
                 .data("{}")),
         ])
-        .chain(futures::stream::pending());
+        .chain(futures_util::stream::pending());
         let mut stream = Box::pin(super::start_preparation_after_open(frames, Some(start)));
         assert!(matches!(
             started.try_recv(),
@@ -4066,7 +4066,7 @@ mod tests {
         ));
         // Polling beyond the yielded admission frames enables paid work, while
         // the carrier can already send keepalives during the pending body.
-        assert!(futures::poll!(Box::pin(stream.next())).is_pending());
+        assert!(futures_util::poll!(Box::pin(stream.next())).is_pending());
         assert_eq!(started.await, Ok(()));
     }
 
@@ -4076,7 +4076,7 @@ mod tests {
 
         let (start, started) = oneshot::channel();
         let stream = super::start_preparation_after_open(
-            futures::stream::pending::<Result<Event, ApiError>>(),
+            futures_util::stream::pending::<Result<Event, ApiError>>(),
             Some(start),
         );
         let registry = crate::web::responses::ResponseExecutionRegistry::default();
@@ -5642,7 +5642,7 @@ async fn describe_images(
     let fallback_policy = RetryNonTerminalImageDescriptionFallbackPolicy;
 
     let outcomes =
-        futures::future::join_all(images.iter().enumerate().map(|(image_index, image)| {
+        futures_util::future::join_all(images.iter().enumerate().map(|(image_index, image)| {
             let executor = &executor;
             let fallback_policy = &fallback_policy;
             async move {
@@ -9284,8 +9284,8 @@ where
     S: Stream<Item = Result<Event, ApiError>> + Send + 'static,
 {
     async_stream::stream! {
-        use futures::StreamExt;
-        futures::pin_mut!(event_stream);
+        use futures_util::StreamExt;
+        futures_util::pin_mut!(event_stream);
         let mut lifecycle_frames = 0;
         while let Some(event) = event_stream.next().await {
             yield event;
@@ -9328,7 +9328,7 @@ where
 // an application-body failure for the Transport V2 gateway to authenticate.
 #[cfg(test)]
 pub(crate) fn responses_sse_body_failure_for_test() -> Response {
-    responses_sse_response(futures::stream::iter([
+    responses_sse_response(futures_util::stream::iter([
         Ok(Event::default()
             .event("response.created")
             .data(r#"{"type":"response.created"}"#)),

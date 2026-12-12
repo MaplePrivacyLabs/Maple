@@ -100,11 +100,7 @@ async fn db_oauth_callback_selection() {
         },
         AppMode, AppStateBuilder,
     };
-    use openssl::{
-        ec::{EcGroup, EcKey},
-        nid::Nid,
-        pkey::PKey,
-    };
+    use aws_lc_rs::signature::{EcdsaKeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
 
     let database_url = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL")
         .expect("this test requires the disposable database harness");
@@ -169,9 +165,16 @@ async fn db_oauth_callback_selection() {
 
     // Apple builds a JWT during initiation. Generate a throwaway signing key,
     // matching apple_signin's existing unit fixture, without any Apple account.
-    let curve = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
-    let apple_key = PKey::from_ec_key(EcKey::generate(&curve).unwrap()).unwrap();
-    let apple_secret = STANDARD.encode(apple_key.private_key_to_pem_pkcs8().unwrap());
+    let apple_key = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+    let apple_pkcs8 = apple_key.to_pkcs8v1().unwrap();
+    let encoded_der = STANDARD.encode(apple_pkcs8.as_ref());
+    let mut apple_pem = String::from("-----BEGIN PRIVATE KEY-----\n");
+    for chunk in encoded_der.as_bytes().chunks(64) {
+        apple_pem.push_str(std::str::from_utf8(chunk).unwrap());
+        apple_pem.push('\n');
+    }
+    apple_pem.push_str("-----END PRIVATE KEY-----\n");
+    let apple_secret = STANDARD.encode(apple_pem.as_bytes());
     let secret_key = secp256k1::SecretKey::from_slice(&enclave_key).unwrap();
     for (name, value) in [
         (PROJECT_GITHUB_OAUTH_SECRET, "github-fixture-secret"),

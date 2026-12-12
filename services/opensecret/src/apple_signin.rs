@@ -401,44 +401,61 @@ pub fn generate_apple_client_secret(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-    use openssl::{
-        ec::{EcGroup, EcKey},
-        nid::Nid,
-        pkey::PKey,
-        rsa::Rsa,
+    use aws_lc_rs::{
+        encoding::{AsDer, Pkcs8V1Der, PublicKeyX509Der},
+        rsa,
+        signature::{EcdsaKeyPair, KeyPair as _, ECDSA_P256_SHA256_FIXED_SIGNING},
+    };
+    use base64::{
+        engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+        Engine as _,
     };
 
+    fn der_to_pem(label: &str, der: &[u8]) -> String {
+        let encoded = STANDARD.encode(der);
+        let mut pem = format!("-----BEGIN {label}-----\n");
+        for chunk in encoded.as_bytes().chunks(64) {
+            pem.push_str(std::str::from_utf8(chunk).expect("base64 is valid UTF-8"));
+            pem.push('\n');
+        }
+        pem.push_str(&format!("-----END {label}-----\n"));
+        pem
+    }
+
     fn generate_test_ec_keypair_pems() -> (String, String) {
-        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).expect("EC curve should exist");
-        let ec_key = EcKey::generate(&group).expect("EC key should generate");
-        let pkey = PKey::from_ec_key(ec_key).expect("EC key should convert to PKey");
+        let key_pair = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING)
+            .expect("EC key should generate");
+        let private_der = key_pair.to_pkcs8v1().expect("private key should serialize");
+        let public_der: PublicKeyX509Der<'static> = key_pair
+            .public_key()
+            .as_der()
+            .expect("public key should serialize");
 
-        let private_pem = String::from_utf8(
-            pkey.private_key_to_pem_pkcs8()
-                .expect("private key should serialize"),
+        (
+            der_to_pem("PRIVATE KEY", private_der.as_ref()),
+            der_to_pem("PUBLIC KEY", public_der.as_ref()),
         )
-        .expect("private key PEM should be UTF-8");
-
-        let public_pem = String::from_utf8(
-            pkey.public_key_to_pem()
-                .expect("public key should serialize"),
-        )
-        .expect("public key PEM should be UTF-8");
-
-        (private_pem, public_pem)
     }
 
     fn generate_test_rsa_key_material() -> (String, String, String) {
-        let rsa = Rsa::generate(2048).expect("RSA key should generate");
-        let private_pem = String::from_utf8(
-            rsa.private_key_to_pem()
-                .expect("private key should serialize"),
-        )
-        .expect("private key PEM should be UTF-8");
+        let key_pair =
+            rsa::KeyPair::generate(rsa::KeySize::Rsa2048).expect("RSA key should generate");
+        let private_der: Pkcs8V1Der<'static> =
+            key_pair.as_der().expect("private key should serialize");
+        let private_pem = der_to_pem("PRIVATE KEY", private_der.as_ref());
 
-        let modulus = URL_SAFE_NO_PAD.encode(rsa.n().to_vec());
-        let exponent = URL_SAFE_NO_PAD.encode(rsa.e().to_vec());
+        let modulus = URL_SAFE_NO_PAD.encode(
+            key_pair
+                .public_key()
+                .modulus()
+                .big_endian_without_leading_zero(),
+        );
+        let exponent = URL_SAFE_NO_PAD.encode(
+            key_pair
+                .public_key()
+                .exponent()
+                .big_endian_without_leading_zero(),
+        );
 
         (private_pem, modulus, exponent)
     }

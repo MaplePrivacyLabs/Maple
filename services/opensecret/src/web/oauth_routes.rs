@@ -844,15 +844,10 @@ pub async fn oauth_callback(
         (token, Some(id_token))
     } else {
         // For other providers, use the standard OAuth client
-        crate::http_client::install_crypto_provider().map_err(|_| {
-            error!("Failed to configure Rustls aws-lc-rs crypto provider");
-            ApiError::InternalServerError
-        })?;
-        let http_client = oauth2::reqwest::ClientBuilder::new()
-            .use_rustls_tls()
+        let http_client = crate::http_client::client_builder()
             // OAuth token endpoints must not follow redirects: doing so could
             // send client credentials to an attacker-controlled destination.
-            .redirect(oauth2::reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| {
                 error!("Failed to build OAuth HTTP client: {:?}", e);
@@ -862,24 +857,45 @@ pub async fn oauth_callback(
         let exchange = oauth_client
             .exchange_code(AuthorizationCode::new(callback_request.code.clone()))
             .set_pkce_verifier(pkce_verifier.ok_or(ApiError::InternalServerError)?);
-        let token = exchange.request_async(&http_client).await.map_err(|e| {
-            match &e {
-                // The raw body may hold tokens; log only where parsing failed.
-                RequestTokenError::Parse(parse_error, body) => error!(
-                    "Failed to parse {} token response at {}: {} (response_bytes={})",
-                    provider_name,
-                    parse_error.path(),
-                    JsonErrorSummary(parse_error.inner()),
-                    body.len()
-                ),
-                RequestTokenError::Request(request_error) => error!(
-                    "Failed to exchange code for access token: {:?}",
-                    request_error
-                ),
-                _ => error!("Failed to exchange code for access token: {}", e),
-            }
-            ApiError::InternalServerError
-        })?;
+        let token = exchange
+            .request_async(&|request: oauth2::HttpRequest| {
+                let http_client = http_client.clone();
+                async move {
+                    let method = request.method().clone();
+                    let url = request.uri().to_string();
+                    let mut builder = http_client.request(method, url);
+                    for (name, value) in request.headers() {
+                        builder = builder.header(name, value);
+                    }
+                    let response = builder.body(request.into_body()).send().await?;
+                    let status = response.status();
+                    let headers = response.headers().clone();
+                    let body = response.bytes().await?.to_vec();
+                    let mut http_response = oauth2::http::Response::new(body);
+                    *http_response.status_mut() = status;
+                    *http_response.headers_mut() = headers;
+                    Ok::<oauth2::HttpResponse, reqwest::Error>(http_response)
+                }
+            })
+            .await
+            .map_err(|e| {
+                match &e {
+                    // The raw body may hold tokens; log only where parsing failed.
+                    RequestTokenError::Parse(parse_error, body) => error!(
+                        "Failed to parse {} token response at {}: {} (response_bytes={})",
+                        provider_name,
+                        parse_error.path(),
+                        JsonErrorSummary(parse_error.inner()),
+                        body.len()
+                    ),
+                    RequestTokenError::Request(request_error) => error!(
+                        "Failed to exchange code for access token: {:?}",
+                        request_error
+                    ),
+                    _ => error!("Failed to exchange code for access token: {}", e),
+                }
+                ApiError::InternalServerError
+            })?;
 
         // No ID token for non-Apple providers
         (token, None)

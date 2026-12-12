@@ -3922,9 +3922,57 @@ fn public_routes(
         .merge(transport_v2_gateway.router())
 }
 
+/// Minimal `.env` loader replacing the unmaintained `dotenv` crate.
+/// Searches from the current working directory upward for a `.env` file and
+/// populates variables that are not already set in the process environment.
+fn load_dotenv() {
+    let Ok(mut dir) = std::env::current_dir() else {
+        return;
+    };
+    let env_path = loop {
+        let candidate = dir.join(".env");
+        if candidate.is_file() {
+            break candidate;
+        }
+        if !dir.pop() {
+            return;
+        }
+    };
+    let Ok(contents) = std::fs::read_to_string(env_path) else {
+        return;
+    };
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").map_or(line, str::trim_start);
+        let Some((key, raw_val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty() || std::env::var_os(key).is_some() {
+            continue;
+        }
+        let val = raw_val.trim();
+        let parsed = if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
+            val[1..val.len() - 1]
+                .replace("\\n", "\n")
+                .replace("\\r", "\r")
+                .replace("\\\"", "\"")
+                .replace("\\\\", "\\")
+        } else if val.len() >= 2 && val.starts_with('\'') && val.ends_with('\'') {
+            val[1..val.len() - 1].to_owned()
+        } else {
+            val.split(" #").next().unwrap_or(val).trim_end().to_owned()
+        };
+        std::env::set_var(key, parsed);
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Error> {
-    dotenv::dotenv().ok();
+    load_dotenv();
     http_client::install_crypto_provider().map_err(|_| Error::CryptoProvider)?;
 
     let app_mode = std::env::var("APP_MODE")

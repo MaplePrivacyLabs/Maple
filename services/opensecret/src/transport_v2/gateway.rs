@@ -20,7 +20,7 @@ use axum::{
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use futures::Stream;
+use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 use tower::ServiceExt;
@@ -805,7 +805,7 @@ fn stream_body(stream: impl Stream<Item = Result<Bytes, io::Error>> + Send + 'st
 mod tests {
     use super::*;
     use axum::routing::any;
-    use futures::stream;
+    use futures_util::stream;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use crate::provider_cache::CacheNamespaceRoot;

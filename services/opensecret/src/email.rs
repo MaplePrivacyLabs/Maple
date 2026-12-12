@@ -4,10 +4,105 @@ use crate::AppMode;
 use crate::DBError;
 use crate::PROJECT_RESEND_API_KEY;
 use chrono::{Duration, Utc};
-use resend_rs::types::CreateEmailBaseOptions;
-use resend_rs::{Resend, Result};
+use std::sync::LazyLock;
 use tracing::error;
 use uuid::Uuid;
+
+const DEFAULT_RESEND_BASE_URL: &str = "https://api.resend.com";
+static RESEND_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(crate::http_client::client);
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct CreateEmailBaseOptions {
+    from: String,
+    to: Vec<String>,
+    subject: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    html: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply_to: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scheduled_at: Option<String>,
+}
+
+impl CreateEmailBaseOptions {
+    fn new(
+        from: impl Into<String>,
+        to: impl IntoIterator<Item = impl Into<String>>,
+        subject: impl Into<String>,
+    ) -> Self {
+        Self {
+            from: from.into(),
+            to: to.into_iter().map(Into::into).collect(),
+            subject: subject.into(),
+            html: None,
+            reply_to: None,
+            scheduled_at: None,
+        }
+    }
+
+    fn with_html(mut self, html: &str) -> Self {
+        self.html = Some(html.to_owned());
+        self
+    }
+
+    fn with_reply(mut self, address: &str) -> Self {
+        self.reply_to
+            .get_or_insert_with(Vec::new)
+            .push(address.to_owned());
+        self
+    }
+
+    fn with_scheduled_at(mut self, scheduled_at: &str) -> Self {
+        self.scheduled_at = Some(scheduled_at.to_owned());
+        self
+    }
+}
+
+struct Resend {
+    emails: ResendEmails,
+}
+
+struct ResendEmails {
+    api_key: zeroize::Zeroizing<String>,
+    base_url: String,
+}
+
+impl Resend {
+    fn new(api_key: &str) -> Self {
+        let base_url = std::env::var("RESEND_BASE_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_RESEND_BASE_URL.to_string());
+        Self {
+            emails: ResendEmails {
+                api_key: zeroize::Zeroizing::new(api_key.to_owned()),
+                base_url: base_url.trim_end_matches('/').to_owned(),
+            },
+        }
+    }
+}
+
+impl ResendEmails {
+    async fn send(&self, email: CreateEmailBaseOptions) -> Result<(), String> {
+        let url = format!("{}/emails", self.base_url);
+        let response = RESEND_HTTP_CLIENT
+            .post(&url)
+            .bearer_auth(self.api_key.as_str())
+            .json(&email)
+            .send()
+            .await
+            .map_err(|e| format!("Resend HTTP request failed: {e}"))?;
+
+        if !response.status().is_success() {
+            return Err(format!(
+                "Resend API returned HTTP {}",
+                response.status().as_u16()
+            ));
+        }
+
+        Ok(())
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum EmailError {
@@ -1099,9 +1194,9 @@ pub async fn send_account_deletion_confirmation_email(
 mod tests {
     use super::{
         account_message, account_reply_to, maple_templates, sender, with_account_reply_to,
-        AccountEmail, AccountMessage, PasswordResetRecovery, RecoveryCodeEvent,
+        AccountEmail, AccountMessage, CreateEmailBaseOptions, PasswordResetRecovery,
+        RecoveryCodeEvent,
     };
-    use resend_rs::types::CreateEmailBaseOptions;
 
     const VERIFY_CODE: &str = "3f6c2d1e-8b4a-4c7e-9f21-5a0d7b6e4c19";
     const VERIFY_URL: &str = "https://maple.ai/verify-email/3f6c2d1e-8b4a-4c7e-9f21-5a0d7b6e4c19";
