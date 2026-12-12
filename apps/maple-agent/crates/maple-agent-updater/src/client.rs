@@ -4,7 +4,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use fs2::FileExt;
 use futures_util::StreamExt;
 use reqwest::{StatusCode, header};
 use semver::Version;
@@ -250,7 +249,8 @@ impl Updater {
             .join("payloads")
             .join(format!("{}.lock", artifact.sha256));
         let lock = state::open_private(&lock_path, false)?;
-        FileExt::try_lock_exclusive(&lock).context("another process is downloading this update")?;
+        lock.try_lock()
+            .context("another process is downloading this update")?;
         let payload_path = self.state.payload_path(&artifact.sha256, false);
         if verify_payload(&payload_path, artifact).await.is_ok() {
             self.state.save_prepared(&release)?;
@@ -468,7 +468,7 @@ impl Updater {
                 .join("payloads")
                 .join(format!("{}.lock", artifact.sha256));
             let lock = state::open_private(&lock_path, false)?;
-            if FileExt::try_lock_exclusive(&lock).is_err() {
+            if lock.try_lock().is_err() {
                 return Ok(());
             }
             if self.state.prepared()?.as_ref().is_some_and(|current| {

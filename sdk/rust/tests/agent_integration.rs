@@ -1,6 +1,6 @@
 mod common;
 
-use futures::StreamExt;
+use futures_util::StreamExt;
 use maple_sdk::{
     AgentItemsListParams, AgentSseEvent, ConversationItem, CreateSubagentRequest,
     ListSubagentsParams, OpenSecretClient, Result,

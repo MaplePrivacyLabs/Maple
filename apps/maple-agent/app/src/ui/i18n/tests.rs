@@ -1,7 +1,6 @@
 use super::*;
 use fluent_bundle::{FluentArgs, FluentBundle, FluentResource};
 use fluent_syntax::{ast, ast::Entry, parser, serializer};
-use fluent_templates::Loader;
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -23,7 +22,7 @@ fn locale_resolution_accepts_os_spellings_and_falls_back_safely() {
         Some("../../en"),
         Some(""),
     ] {
-        assert_eq!(resolve(locale), ENGLISH);
+        assert_eq!(resolve(locale), *ENGLISH);
     }
     for locale in ["de", "de-DE", "de-AT", "de-CH", "de_DE.UTF-8", "de_DE@euro"] {
         assert_eq!(resolve(Some(locale)), langid!("de"));
@@ -40,7 +39,7 @@ fn locale_resolution_accepts_os_spellings_and_falls_back_safely() {
 fn spanish_preference_formats_existing_surfaces_and_initializes_once() {
     let _localization = TestLocalizationGuard::enable();
     ACTIVE.with_borrow_mut(|state| {
-        state.locale = ENGLISH;
+        state.locale = ENGLISH.clone();
         state.loaded = false;
         state.messages.clear();
     });
@@ -66,7 +65,7 @@ fn spanish_preference_formats_existing_surfaces_and_initializes_once() {
     initialize_saved_preference(Some("en"));
     assert_eq!(tr("settings-language").as_ref(), "Idioma");
     ACTIVE.with_borrow_mut(|state| {
-        state.locale = ENGLISH;
+        state.locale = ENGLISH.clone();
         state.loaded = false;
         state.messages.clear();
         state.system_label = None;
@@ -127,7 +126,7 @@ fn saved_preference_is_loaded_once_and_plain_labels_are_cached() {
     initialize_saved_preference(Some("en-US"));
     assert_eq!(tr("update-confirmation-later").as_ref(), "Later");
     ACTIVE.with_borrow_mut(|state| {
-        assert_eq!(state.locale, ENGLISH);
+        assert_eq!(state.locale, *ENGLISH);
         assert_eq!(state.messages.len(), 1);
         // A cached label remains usable even if a catalog cannot be queried.
         state
@@ -140,7 +139,7 @@ fn saved_preference_is_loaded_once_and_plain_labels_are_cached() {
     assert_eq!(tr("update-confirmation-later").as_ref(), "cached");
     ACTIVE.with_borrow_mut(|state| {
         state.messages.clear();
-        state.locale = ENGLISH;
+        state.locale = ENGLISH.clone();
     });
 }
 
@@ -513,12 +512,21 @@ fn converted_modules_do_not_reintroduce_inline_labels() {
     );
 }
 
-fluent_templates::static_loader! {
-    static PARTIAL = {
-        locales: "./tests/fixtures/i18n",
-        fallback_language: "en",
-    };
-}
+static PARTIAL: LazyLock<StaticCatalog> = LazyLock::new(|| {
+    StaticCatalog::new(
+        &[
+            (
+                "en",
+                include_str!("../../../tests/fixtures/i18n/en/app.ftl"),
+            ),
+            (
+                "fr",
+                include_str!("../../../tests/fixtures/i18n/fr/app.ftl"),
+            ),
+        ],
+        true,
+    )
+});
 
 #[test]
 fn partial_catalog_falls_back_per_message_including_format_errors() {
@@ -1214,7 +1222,7 @@ fn cleared_store_returns_to_system_then_hydrates_next_store() {
     let _guard = TestLocalizationGuard::enable();
     apply_preference(Some("es"));
     clear_saved_preference();
-    assert_eq!(current_locale(), ENGLISH);
+    assert_eq!(current_locale(), *ENGLISH);
     initialize_saved_preference(Some("es"));
     assert_eq!(current_locale(), langid!("es"));
 }

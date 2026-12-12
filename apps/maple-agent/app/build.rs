@@ -59,6 +59,7 @@ fn main() {
     )
     .expect("write public build metadata");
 
+    #[cfg(windows)]
     if target_os == "windows" {
         println!("cargo:rerun-if-changed=packaging/windows.rc");
         println!("cargo:rerun-if-changed=packaging/maple-agent.ico");

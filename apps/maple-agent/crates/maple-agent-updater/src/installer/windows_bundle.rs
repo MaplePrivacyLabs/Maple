@@ -1298,7 +1298,7 @@ fn recover_completed_manual_intent(root: &Path, current: &Bundle) -> Result<()> 
     }
     let recovery = (|| -> Result<()> {
         let lock = open_install_lock(root)?;
-        lock.try_lock_exclusive().map_err(|_| InstallError::Busy)?;
+        lock.try_lock().map_err(|_| InstallError::Busy)?;
         let intent: ManualIntent =
             serde_json::from_slice(&read_bounded(&root.join(MANUAL_INTENT), DESCRIPTOR_LIMIT)?)
                 .map_err(|_| InstallError::Invalid("Windows recovery intent"))?;
@@ -1802,14 +1802,9 @@ fn prepare_admitted_windows_installation(
     windows_fs::private_directory(root)?;
     let root = root.canonicalize()?;
     let lock = open_install_lock(&root)?;
-    lock.try_lock_exclusive().map_err(|error| {
-        if error.kind() == io::ErrorKind::WouldBlock
-            || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
-        {
-            InstallError::Busy
-        } else {
-            error.into()
-        }
+    lock.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => InstallError::Busy,
+        std::fs::TryLockError::Error(error) => error.into(),
     })?;
     // Recheck after acquiring the lock: an updater may have committed while
     // this installer was performing its read-only admission checks.
@@ -2037,14 +2032,9 @@ fn activate_windows_installation_with_lock(
             None
         } else {
             let lock = open_install_lock(root)?;
-            lock.try_lock_exclusive().map_err(|error| {
-                if error.kind() == io::ErrorKind::WouldBlock
-                    || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
-                {
-                    InstallError::Busy
-                } else {
-                    error.into()
-                }
+            lock.try_lock().map_err(|error| match error {
+                std::fs::TryLockError::WouldBlock => InstallError::Busy,
+                std::fs::TryLockError::Error(error) => error.into(),
             })?;
             Some(lock)
         };
@@ -2125,7 +2115,7 @@ pub fn cleanup_windows_installation(executable: &Path, profile: &str) -> Result<
         }
         authenticode::verify_or_unsigned_detailed(&executable, profile == "dev")?;
         let lock = open_install_lock(root)?;
-        lock.try_lock_exclusive().map_err(|_| InstallError::Busy)?;
+        lock.try_lock().map_err(|_| InstallError::Busy)?;
         let owner = installer_owner()?;
         if root.join(MANUAL_INTENT).try_exists()? {
             let intent: ManualIntent =

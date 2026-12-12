@@ -25,40 +25,29 @@ serde = { version = "1.0", features = ["derive"] }
 log = "0.4"
 tauri = { version = "2.12.4", features = [] }
 tauri-plugin-log = "2.10.1"
-# Maple publishes raw Windows installers and Linux AppImages, so it does not
-# need the updater's legacy ZIP / AppImage.tar.gz handlers or their ZIP dependency.
-tauri-plugin-updater = { version = "2.14.0", default-features = false, features = ["rustls-tls"] }
-tauri-plugin = "2.7.2"
 # Keep Android deep links on the last known-working plugin behavior.
 # tauri-plugin-deep-link 2.4.9 added Android-side config filtering that drops
 # our existing cloud.opensecret.maple:// OAuth callback before Rust receives it.
 tauri-plugin-deep-link = "=2.4.7"
-# single-instance 2.4.1+ needs deep-link >= 2.4.8, so it stays on the newest release
-# that resolves with the deep-link pin above.
-tauri-plugin-single-instance = { version = "=2.4.0", features = ["deep-link"] }
 tauri-plugin-opener = "2.7.2"
 tauri-plugin-os = "2.4.0"
-tauri-plugin-sign-in-with-apple = "1.0.2"
 tokio = { version = "1.0", features = ["fs", "io-util", "net", "sync", "rt-multi-thread", "macros", "time"] }
-once_cell = "1.18.0"
-tauri-plugin-fs = "2.7.1"
 anyhow = "1.0"
 pdf_oxide = { version = "=0.3.74", git = "https://github.com/OpenSecretCloud/pdf_oxide.git", rev = "2bc9246782fe874a97e57e348acc7a9eaa27ca4d", features = ["ocr-ort", "rendering"] }
 # Keep the pre-1.0 Word parser exact-pinned. office_oxide is already in the
 # PDFOxide graph; Maple adds strict DOC/DOCX container and semantic guards.
 office_oxide = { version = "=0.1.15", default-features = false }
 # Maple canonicalizes legacy CFB containers before office_oxide sees them.
-cfb = "=0.10.0"
+cfb = "=0.14.0"
 quick-xml = "=0.41.0"
 zip = { version = "=9.0.5", default-features = false, features = ["deflate"] }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+image = { version = "0.25", default-features = false }
 base64 = "0.22"
-reqwest = { version = "0.13", features = ["stream"] }
+reqwest = "0.13"
 rustls = { version = "0.23.27", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
-futures-util = "0.3"
 sha2 = "0.10"
-rand = "0.8.6"
-maple-sdk = { path = "../../../../sdk/rust" }
+getrandom = "0.4"
+maple-sdk = { path = "../../../../sdk/rust", default-features = false }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "android"))'.dependencies]
 # PDF OCR uses Maple's explicitly packaged ONNX Runtime. The loader policy
@@ -66,8 +55,14 @@ maple-sdk = { path = "../../../../sdk/rust" }
 ort = { version = "=2.0.0-rc.11", default-features = false, features = ["std", "ndarray", "load-dynamic"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
+# Maple publishes raw Windows installers and Linux AppImages, so it does not
+# need the updater's legacy ZIP / AppImage.tar.gz handlers or their ZIP dependency.
+tauri-plugin-updater = { version = "2.14.0", default-features = false, features = ["rustls-tls"] }
+# single-instance 2.4.1+ needs deep-link >= 2.4.8, so it stays on the newest release
+# that resolves with the deep-link pin above.
+tauri-plugin-single-instance = { version = "=2.4.0", features = ["deep-link"] }
 tauri-plugin-dialog = "2.8.4"
-maple-proxy = { version = "0.5.0", path = "../../../../proxy" }
+maple-proxy = { version = "0.5.0", path = "../../../../proxy", default-features = false }
 axum = "0.8"
 tower-http = { version = "0.6", features = ["cors"] }
 tempfile = "3"
@@ -80,6 +75,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 
 [target.'cfg(target_os = "ios")'.dependencies]
 objc2 = "0.6"
+tauri-plugin-sign-in-with-apple = "1.0.2"
 tauri-plugin-iap = { path = "plugins/tauri-plugin-iap" }
 # We build ONNX Runtime 1.23.2 from source for iOS (see scripts/build-ios-onnxruntime.sh)
 # We disable download-binaries and copy-dylibs since we link our own xcframework
@@ -88,7 +84,6 @@ tauri-plugin-iap = { path = "plugins/tauri-plugin-iap" }
 ort = { version = "=2.0.0-rc.11", default-features = false, features = ["std", "ndarray"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-openssl = { version = "0.10.80", default-features = false, features = ["vendored"] }
 webpki-roots = "1"
 
 [target.'cfg(target_os = "windows")'.dependencies]

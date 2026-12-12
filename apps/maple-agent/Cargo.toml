@@ -20,17 +20,17 @@ tokio-util = { version = "0.7", features = ["codec", "compat", "io"] }
 anyhow = "1.0"
 async-trait = "0.1"
 futures-util = "0.3"
-once_cell = "1.18.0"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 http = "1"
 reqwest = { version = "0.13", features = ["stream"] }
 rustls = { version = "0.23.27", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 # One SQLCipher build provides both unkeyed SQLite and opt-in password stores.
-rusqlite = { version = "=0.40.2", features = ["bundled-sqlcipher", "functions", "hooks", "limits"] }
+rusqlite = { version = "=0.40.2", default-features = false, features = ["cache", "bundled-sqlcipher", "functions", "hooks", "limits"] }
 libsqlite3-sys = { version = "=0.38.2", features = ["bundled-sqlcipher-openssl4"] }
 zeroize = { version = "1.9", features = ["alloc", "serde"] }
 # Shared monorepo crates retain their independent package names and versions.
-maple-sdk = { path = "../../sdk/rust" }
-maple-proxy = { version = "0.5.0", path = "../../proxy" }
+maple-sdk = { path = "../../sdk/rust", default-features = false }
+maple-proxy = { version = "0.5.0", path = "../../proxy", default-features = false }
 
 [profile.dev]
 # Unoptimized workspace crates overflow a test thread's stack on Windows.

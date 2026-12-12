@@ -7,27 +7,6 @@
   "permissions": [
     "core:default",
     "deep-link:default",
-    "fs:default",
-    {
-      "identifier": "fs:allow-read-file",
-      "allow": [{ "path": "$APPCONFIG/**" }, { "path": "$HOME/.config/maple/**" }]
-    },
-    {
-      "identifier": "fs:allow-write-file",
-      "allow": [{ "path": "$APPCONFIG/**" }, { "path": "$HOME/.config/maple/**" }]
-    },
-    {
-      "identifier": "fs:allow-create",
-      "allow": [{ "path": "$APPCONFIG/**" }, { "path": "$HOME/.config/maple/**" }]
-    },
-    {
-      "identifier": "fs:allow-exists",
-      "allow": [{ "path": "$APPCONFIG/**" }, { "path": "$HOME/.config/maple/**" }]
-    },
-    {
-      "identifier": "fs:allow-mkdir",
-      "allow": [{ "path": "$APPCONFIG" }, { "path": "$HOME/.config/maple" }]
-    },
     {
       "identifier": "opener:allow-open-url",
       "allow": [
@@ -56,7 +35,6 @@
           "url": "https://*"
         }
       ]
-    },
-    "sign-in-with-apple:default"
+    }
   ]
 }

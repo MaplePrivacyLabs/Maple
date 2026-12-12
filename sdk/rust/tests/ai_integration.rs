@@ -1,7 +1,7 @@
 mod common;
 
 use base64::{engine::general_purpose, Engine as _};
-use futures::StreamExt;
+use futures_util::StreamExt;
 use maple_sdk::{
     ChatCompletionRequest, ChatMessage, EmbeddingInput, EmbeddingRequest, Error, Function,
     OpenSecretClient, Result, Tool,

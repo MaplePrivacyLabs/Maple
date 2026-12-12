@@ -332,7 +332,7 @@ pub(super) fn document_dir() -> Option<PathBuf> {
 /// documents folder is canonicalized the way every project root is, so a
 /// plain comparison matches the root the runtime stores for it.
 pub fn maple_project_container_path() -> Option<PathBuf> {
-    static CONTAINER: once_cell::sync::OnceCell<Option<PathBuf>> = once_cell::sync::OnceCell::new();
+    static CONTAINER: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     CONTAINER
         .get_or_init(|| {
             let documents = document_dir()?;

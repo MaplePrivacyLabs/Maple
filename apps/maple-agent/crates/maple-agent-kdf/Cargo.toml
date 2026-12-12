@@ -10,5 +10,5 @@ publish = false
 workspace = true
 
 [dependencies]
-argon2 = { version = "=0.6.0", features = ["parallel", "zeroize"] }
+argon2 = { version = "=0.6.0", default-features = false, features = ["parallel", "zeroize"] }
 zeroize = { workspace = true }

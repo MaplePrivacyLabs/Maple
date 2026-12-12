@@ -719,8 +719,8 @@ fn exit_host_error(command: &HostCommand, error: &str) -> ! {
         HostCommand::Serve => "serve",
         HostCommand::Stop => "stop",
     };
-    // env_logger's Pipe target writes and flushes each record synchronously,
-    // and TeeWriter also flushes ERROR records. process::exit skips destructors.
+    // AppLogger writes and flushes each record synchronously, and TeeWriter
+    // also flushes ERROR records. process::exit skips destructors.
     log::error!(
         "Maple host {operation} failed: {}",
         host_error_summary(error)
@@ -986,24 +986,31 @@ fn init_logging(output: LogOutput) {
         .ok();
     const DEFAULT_FILTER: &str =
         "info,iroh=warn,iroh_relay=warn,noq=warn,noq_proto=warn,netwatch=warn,tracing::span=warn";
-    let mut builder = match output {
-        LogOutput::FileAndStderr => env_logger::Builder::from_env(
-            env_logger::Env::default().default_filter_or(DEFAULT_FILTER),
-        ),
-        LogOutput::FileOnly => {
-            let mut builder = env_logger::Builder::new();
-            builder.parse_filters(DEFAULT_FILTER);
-            builder
-        }
+    let filter_spec = match output {
+        LogOutput::FileAndStderr => std::env::var("RUST_LOG")
+            .ok()
+            .filter(|spec| !spec.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_FILTER.to_owned()),
+        LogOutput::FileOnly => DEFAULT_FILTER.to_owned(),
     };
+    let filter = LogFilter::parse(&filter_spec);
+    let max_level = filter.max_level();
     let stderr = output == LogOutput::FileAndStderr;
-    if let Some(file) = file {
-        builder.target(env_logger::Target::Pipe(Box::new(TeeWriter {
+    let sink = match file {
+        Some(file) => LogSink::Tee(TeeWriter {
             file: std::io::BufWriter::with_capacity(16 * 1024, file),
             stderr: stderr.then(std::io::stderr),
-        })));
+        }),
+        None if stderr => LogSink::Stderr(std::io::stderr()),
+        None => LogSink::Discard,
+    };
+    let logger = Box::leak(Box::new(AppLogger {
+        filter,
+        sink: std::sync::Mutex::new(sink),
+    }));
+    if log::set_logger(logger).is_ok() {
+        log::set_max_level(max_level);
     }
-    builder.init();
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         log::error!("panic: {info}");
@@ -1015,6 +1022,121 @@ fn init_logging(output: LogOutput) {
         system_info::os_description(),
         log_file.display()
     );
+}
+
+struct LogFilter {
+    default: log::LevelFilter,
+    directives: Vec<(String, log::LevelFilter)>,
+}
+
+impl LogFilter {
+    fn parse(spec: &str) -> Self {
+        let mut default = log::LevelFilter::Error;
+        let mut directives = Vec::new();
+        for raw in spec.split(',') {
+            let entry = raw.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            if let Some((target, level)) = entry.split_once('=') {
+                let target = target.trim();
+                if !target.is_empty()
+                    && let Ok(level) = level.trim().parse::<log::LevelFilter>()
+                {
+                    directives.push((target.to_owned(), level));
+                }
+            } else if let Ok(level) = entry.parse::<log::LevelFilter>() {
+                default = level;
+            } else {
+                directives.push((entry.to_owned(), log::LevelFilter::Trace));
+            }
+        }
+        Self {
+            default,
+            directives,
+        }
+    }
+
+    fn max_level(&self) -> log::LevelFilter {
+        self.directives
+            .iter()
+            .map(|(_, level)| *level)
+            .fold(self.default, std::cmp::max)
+    }
+
+    fn enabled(&self, target: &str, level: log::Level) -> bool {
+        let mut best: Option<(usize, log::LevelFilter)> = None;
+        for (prefix, directive_level) in &self.directives {
+            let matches = target == prefix
+                || target
+                    .strip_prefix(prefix.as_str())
+                    .is_some_and(|rest| rest.starts_with("::"));
+            if matches && best.is_none_or(|(len, _)| prefix.len() >= len) {
+                best = Some((prefix.len(), *directive_level));
+            }
+        }
+        let allowed = best.map_or(self.default, |(_, allowed)| allowed);
+        level <= allowed
+    }
+}
+
+enum LogSink {
+    Tee(TeeWriter),
+    Stderr(std::io::Stderr),
+    Discard,
+}
+
+impl std::io::Write for LogSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tee(writer) => writer.write(buf),
+            Self::Stderr(stderr) => stderr.write(buf),
+            Self::Discard => Ok(buf.len()),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Tee(writer) => writer.flush(),
+            Self::Stderr(stderr) => stderr.flush(),
+            Self::Discard => Ok(()),
+        }
+    }
+}
+
+struct AppLogger {
+    filter: LogFilter,
+    sink: std::sync::Mutex<LogSink>,
+}
+
+impl log::Log for AppLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        self.filter.enabled(metadata.target(), metadata.level())
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        use std::io::Write;
+        let timestamp = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
+        let line = format!(
+            "[{timestamp} {:<5} {}] {}\n",
+            record.level(),
+            record.target(),
+            record.args()
+        );
+        if let Ok(mut sink) = self.sink.lock() {
+            let _ = sink.write_all(line.as_bytes());
+        }
+    }
+
+    fn flush(&self) {
+        use std::io::Write;
+        if let Ok(mut sink) = self.sink.lock() {
+            let _ = sink.flush();
+        }
+    }
 }
 
 /// Buffered file sink plus stderr. Warnings and errors flush the file at
@@ -1054,6 +1176,32 @@ mod tests {
     fn parse(args: &[&str]) -> Result<Option<Mode>, clap::Error> {
         super::parse_cli(std::iter::once("maple-agent").chain(args.iter().copied()))
             .map(|cli| cli.mode)
+    }
+
+    #[test]
+    fn log_filter_parses_default_and_module_prefix_directives() {
+        let filter = super::LogFilter::parse(
+            "info,iroh=warn,iroh_relay=warn,maple_agent::store=debug,tracing::span=off",
+        );
+        assert_eq!(filter.max_level(), log::LevelFilter::Debug);
+        assert!(filter.enabled("maple_agent", log::Level::Info));
+        assert!(!filter.enabled("maple_agent", log::Level::Debug));
+        assert!(filter.enabled("maple_agent::store", log::Level::Debug));
+        assert!(filter.enabled("maple_agent::store::gc", log::Level::Debug));
+        assert!(!filter.enabled("maple_agent::store_other", log::Level::Debug));
+        assert!(!filter.enabled("iroh", log::Level::Info));
+        assert!(!filter.enabled("iroh::endpoint", log::Level::Info));
+        assert!(filter.enabled("iroh::endpoint", log::Level::Warn));
+        // Prefix boundary: `iroh` must not match `iroh_other`.
+        assert!(filter.enabled("iroh_other", log::Level::Info));
+        assert!(!filter.enabled("iroh_relay::http", log::Level::Info));
+        assert!(!filter.enabled("tracing::span", log::Level::Error));
+
+        // Bare module filter without default level defaults to Error elsewhere.
+        let scoped = super::LogFilter::parse("maple_agent=debug,invalid=notalevel");
+        assert!(scoped.enabled("maple_agent::ui", log::Level::Debug));
+        assert!(scoped.enabled("other", log::Level::Error));
+        assert!(!scoped.enabled("other", log::Level::Warn));
     }
 
     #[test]

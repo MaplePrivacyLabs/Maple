@@ -18,15 +18,16 @@ minisign-verify = "=0.2.4"
 semver = "1"
 sha2 = "0.10"
 hex = "0.4"
-time = { version = "0.3", features = ["parsing"] }
+chrono = { workspace = true }
 url = { version = "2", features = ["serde"] }
-fs2 = "0.4"
 tempfile = "3"
-libc = "0.2"
 thiserror = "2"
-tar = "0.4"
+tar = { version = "0.4", default-features = false }
 flate2 = "1"
 plist = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "=0.61.3", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell"] }
@@ -34,8 +35,9 @@ windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Secu
 
 [dev-dependencies]
 base64 = "0.22"
-blake2 = "0.10"
+blake2 = "0.11"
 ed25519-dalek = "3"
+time = { version = "0.3", features = ["parsing"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows = { version = "=0.61.3", features = ["Win32_UI_WindowsAndMessaging"] }

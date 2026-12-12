@@ -676,7 +676,7 @@ pub struct ChatScreen {
     host_recovery: HostRecovery,
     notice: Option<UiText>,
     messages: MessageCache,
-    locale: fluent_templates::LanguageIdentifier,
+    locale: unic_langid::LanguageIdentifier,
     booting: bool,
     /// Task being opened whose snapshot has not landed yet, so the pane
     /// can say so instead of showing the previous task.

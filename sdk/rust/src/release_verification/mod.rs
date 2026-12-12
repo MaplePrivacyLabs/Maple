@@ -11,8 +11,8 @@ use bundle::{
     verify_release_bundle, MeasurementTuple, ReleasePolicy, ReleaseVerificationEvidence,
     VerificationFailure, MAX_BUNDLE_BYTES,
 };
-use futures::future::{BoxFuture, Shared, WeakShared};
-use futures::{FutureExt, StreamExt};
+use futures_util::future::{BoxFuture, Shared, WeakShared};
+use futures_util::{FutureExt, StreamExt};
 use reqwest::{Client, StatusCode, Url};
 use sigstore_trust_root::TrustedRoot;
 use sigstore_types::DerPublicKey;
@@ -442,7 +442,7 @@ struct ReleaseVerifierState {
 impl ReleaseVerifierState {
     fn new(environment: Pcr0Environment) -> Result<Self, String> {
         let http = Client::builder()
-            .use_preconfigured_tls(crate::tls::http2_client_config())
+            .tls_backend_preconfigured(crate::tls::http2_client_config())
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| "cannot construct release verification HTTP client".to_owned())?;

@@ -1,12 +1,10 @@
-use futures_util::StreamExt;
-use once_cell::sync::{Lazy, OnceCell};
 use pdf_oxide::ocr::{OcrConfig, OcrEngine};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -43,8 +41,8 @@ const MODEL_FILES: &[ModelFile] = &[
     },
 ];
 
-static OCR_ENGINE: OnceCell<Arc<OcrEngine>> = OnceCell::new();
-static OCR_SETUP_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
+static OCR_ENGINE: OnceLock<Arc<OcrEngine>> = OnceLock::new();
+static OCR_SETUP_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Clone, Serialize)]
 struct OcrDownloadProgress {
@@ -171,7 +169,7 @@ async fn download_model(
 
     log::info!("Downloading pinned OCR model {}", model.name);
     let result = async {
-        let response = client
+        let mut response = client
             .get(model.url)
             .send()
             .await
@@ -194,12 +192,14 @@ async fn download_model(
 
         let mut file = File::create(&temp_path)
             .map_err(|e| format!("Failed to create {}: {e}", model.name))?;
-        let mut stream = response.bytes_stream();
         let mut downloaded = 0_u64;
         let mut hasher = Sha256::new();
 
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| format!("Download failed for {}: {e}", model.name))?;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| format!("Download failed for {}: {e}", model.name))?
+        {
             downloaded = downloaded
                 .checked_add(chunk.len() as u64)
                 .ok_or_else(|| format!("Download size overflow for {}", model.name))?;

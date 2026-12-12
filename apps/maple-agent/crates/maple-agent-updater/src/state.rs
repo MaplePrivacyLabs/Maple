@@ -7,7 +7,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use fs2::FileExt;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
@@ -132,7 +131,8 @@ impl StateStore {
         operation: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
         let lock = open_private(&self.root.join("state.lock"), false)?;
-        FileExt::try_lock_exclusive(&lock).context("another update transaction is in progress")?;
+        lock.try_lock()
+            .context("another update transaction is in progress")?;
         let bytes = read_bounded(&self.root.join("state.json"), MAX_STATE_BYTES)?
             .context("prepared update state is missing")?;
         let record: Record = serde_json::from_slice(&bytes).context("invalid updater state")?;
@@ -179,7 +179,8 @@ impl StateStore {
         let lock = open_private(&self.root.join("state.lock"), false)?;
         // A commit may retain this lock while replacing an application. Other
         // async callers fail busy rather than blocking a Tokio worker thread.
-        FileExt::try_lock_exclusive(&lock).context("another update transaction is in progress")?;
+        lock.try_lock()
+            .context("another update transaction is in progress")?;
         let path = self.root.join("state.json");
         let mut rebound = false;
         let mut record = match read_bounded(&path, MAX_STATE_BYTES)? {
@@ -242,7 +243,7 @@ impl StateStore {
             }
             sync_directory(&self.root)?;
         }
-        FileExt::unlock(&lock)?;
+        lock.unlock()?;
         Ok(result)
     }
 }

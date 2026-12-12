@@ -29,14 +29,30 @@ path = "src/lib.rs"
 [[bin]]
 name = "maple-proxy"
 path = "src/main.rs"
+required-features = ["cli"]
+
+[[example]]
+name = "library_usage"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+cli = [
+    "dep:clap",
+    "dep:dotenvy",
+    "dep:tracing-subscriber",
+    "tokio/macros",
+    "tokio/net",
+    "tokio/rt-multi-thread",
+]
 
 [dependencies]
 # Keep the SDK requirement compatible with the embedding application's pin.
-maple-sdk = "5.0.0"
+maple-sdk = { version = "5.0.0", default-features = false }
 
 # Web server
-axum = { version = "0.8.4", features = ["http2", "macros"] }
-tokio = { version = "1.47", features = ["net", "rt-multi-thread", "macros", "sync", "time"] }
+axum = { version = "0.8.4", features = ["http2"] }
+tokio = { version = "1.47", default-features = false, features = ["sync", "time"] }
 tower = { version = "0.5.2", features = ["util"] }
 tower-http = { version = "0.6.6", features = ["cors", "trace"] }
 
@@ -45,16 +61,16 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
 # Streaming support
-futures = "0.3"
-async-stream = "0.3"
+futures-core = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["std", "alloc"] }
 
-# Configuration and environment
-clap = { version = "4.5", features = ["derive", "env"] }
-dotenvy = "0.15"
+# Configuration and environment (CLI only)
+clap = { version = "4.5", features = ["derive", "env"], optional = true }
+dotenvy = { version = "0.15", optional = true }
 
 # Utilities
-tracing = "0.1"
-tracing-subscriber = { version = "0.3.20", features = ["env-filter"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.20", features = ["env-filter"], optional = true }
 anyhow = "1.0.103"
 
 # HTTP types and headers
@@ -62,7 +78,7 @@ http = "1.0"
 
 [dev-dependencies]
 axum-test = "18.0.1"
-tokio = { version = "1.47", features = ["test-util"] }
+tokio = { version = "1.47", features = ["macros", "net", "rt-multi-thread", "test-util"] }
 
 # Maple's own consumers build the in-tree SDK (docs/sdk-publishing.md, consumer
 # version policy). A patch applies only to this workspace root; applications

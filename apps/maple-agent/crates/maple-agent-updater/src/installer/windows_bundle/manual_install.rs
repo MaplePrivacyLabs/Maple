@@ -286,14 +286,9 @@ fn profile_lock(profile: &str) -> Result<ProfileLock> {
         .join("Maple Work Installer Locks");
     windows_fs::private_directory(&directory)?;
     let lock = windows_fs::open_private(&directory.join(format!("{profile}.lock")), false)?;
-    lock.try_lock_exclusive().map_err(|error| {
-        if error.kind() == io::ErrorKind::WouldBlock
-            || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
-        {
-            InstallError::Busy
-        } else {
-            error.into()
-        }
+    lock.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => InstallError::Busy,
+        std::fs::TryLockError::Error(error) => error.into(),
     })?;
     let namespace = windows_fs::pin_directory(&directory)?;
     windows_fs::validate_path_binding(&directory.join(format!("{profile}.lock")), &lock)?;
