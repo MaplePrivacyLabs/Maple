@@ -177,8 +177,8 @@ fn update_terminal_response_status(
         Ok(true) => Ok(Some(requested)),
         Ok(false) => {
             debug!(
-                "Storage: skipped setting response {} ({}) to {:?} after {}; response was no longer in_progress",
-                response_id, response_uuid, status, reason
+                ?status,
+                reason, "Storage: skipped status update because response was no longer in_progress"
             );
             match db.get_response_by_uuid_and_user(response_uuid, user_id) {
                 Ok(response) => match response.status {
@@ -198,10 +198,7 @@ fn update_terminal_response_status(
                     )),
                 },
                 Err(DBError::ResponsesError(ResponsesError::ResponseNotFound)) => {
-                    debug!(
-                        "Response {} ({}) was deleted before terminal persistence completed",
-                        response_id, response_uuid
-                    );
+                    debug!("Response was deleted before terminal persistence completed");
                     Ok(None)
                 }
                 Err(e) => {
@@ -735,10 +732,7 @@ async fn persist_terminal_until_authoritative(
             ),
             Err(cleanup_error) => match db.get_response_by_uuid_and_user(response_uuid, user_id) {
                 Err(DBError::ResponsesError(ResponsesError::ResponseNotFound)) => {
-                    debug!(
-                        "Response {} ({}) was deleted while pending item cleanup was retrying",
-                        response_id, response_uuid
-                    );
+                    debug!("Response was deleted while pending item cleanup was retrying");
                     Ok(None)
                 }
                 Ok(_) => Err(cleanup_error),
@@ -826,9 +820,8 @@ pub async fn storage_task(
                 finish_reason,
             } => {
                 debug!(
-                    "Storage: message done {} with finish_reason={}",
-                    item_id,
-                    crate::log_redaction::finish_reason(&finish_reason)
+                    finish_reason = crate::log_redaction::finish_reason(&finish_reason),
+                    "Storage: message done"
                 );
                 let (created_at, content) = {
                     let pending = pending_messages.entry(item_id).or_default();
@@ -899,10 +892,7 @@ pub async fn storage_task(
             }
             StorageMessage::ReasoningDone { item_id } => {
                 let reasoning_finalize_started = Instant::now();
-                debug!(
-                    "Storage: finalizing reasoning item {} for response {}",
-                    item_id, response_id
-                );
+                debug!("Storage: finalizing reasoning item");
                 let content = {
                     let pending = pending_reasoning.entry(item_id).or_default();
                     pending.completed = true;
@@ -923,10 +913,8 @@ pub async fn storage_task(
                 } else {
                     pending_reasoning.remove(&item_id);
                     debug!(
-                        "Storage: finalized reasoning item {} for response {} in {} ms",
-                        item_id,
-                        response_id,
-                        reasoning_finalize_started.elapsed().as_millis()
+                        elapsed_ms = reasoning_finalize_started.elapsed().as_millis(),
+                        "Storage: finalized reasoning item"
                     );
                 }
             }
@@ -982,10 +970,7 @@ pub async fn storage_task(
             } => {
                 let tool_name = crate::log_redaction::tool(&name);
                 let tool_call_persist_started = Instant::now();
-                debug!(
-                    "Storage: persisting tool_call {} ({}) for response {}",
-                    tool_call_id, tool_name, response_id
-                );
+                debug!(tool_name, "Storage: persisting tool_call");
                 let created_at = allocate_created_at(&mut next_item_created_at);
                 pending_tool_calls.insert(
                     tool_call_id,
@@ -1012,11 +997,9 @@ pub async fn storage_task(
                 .await
                 {
                     Ok(()) => debug!(
-                        "Storage: persisted tool_call {} ({}) for response {} in {} ms",
-                        tool_call_id,
                         tool_name,
-                        response_id,
-                        tool_call_persist_started.elapsed().as_millis()
+                        elapsed_ms = tool_call_persist_started.elapsed().as_millis(),
+                        "Storage: persisted tool_call"
                     ),
                     Err(e) => {
                         error!(
@@ -1040,10 +1023,7 @@ pub async fn storage_task(
                 output,
             } => {
                 let tool_output_persist_started = Instant::now();
-                debug!(
-                    "Storage: persisting tool_output {} for tool_call {} on response {}",
-                    tool_output_id, tool_call_id, response_id
-                );
+                debug!("Storage: persisting tool_output");
                 let created_at = allocate_created_at(&mut next_item_created_at);
                 if let Some(pending) = pending_tool_calls.get_mut(&tool_call_id) {
                     pending.output_id = tool_output_id;
@@ -1066,11 +1046,8 @@ pub async fn storage_task(
                     Ok(()) => {
                         pending_tool_calls.remove(&tool_call_id);
                         debug!(
-                            "Storage: persisted tool_output {} for tool_call {} on response {} in {} ms",
-                            tool_output_id,
-                            tool_call_id,
-                            response_id,
-                            tool_output_persist_started.elapsed().as_millis()
+                            elapsed_ms = tool_output_persist_started.elapsed().as_millis(),
+                            "Storage: persisted tool_output"
                         );
                         if let Some(ack) = &tool_ack {
                             let _ = ack.send(Ok(())).await;

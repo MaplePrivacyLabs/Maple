@@ -11,7 +11,7 @@ use crate::inference::{
 };
 use crate::inference_planning::{RoutePlan, RoutePlanningError};
 use crate::model_config::{
-    model_catalog_response, openai_models_response, ModelAliasTargets, ModelPlan,
+    model_catalog_response, openai_models_response, ModelAliasTargets, ModelPlan, ReasoningEffort,
 };
 use crate::models::token_usage::NewTokenUsage;
 use crate::models::users::User;
@@ -198,6 +198,334 @@ pub(crate) async fn authorize_completion_caller(
         cache_policy,
         billing_access,
     })
+}
+
+#[derive(Clone, Default)]
+struct CompletionRequestLogMetadata {
+    body_bytes: usize,
+    top_level_keys: usize,
+    stream: Option<bool>,
+    stream_options_include_usage: Option<bool>,
+    max_tokens_present: bool,
+    max_tokens_is_null: bool,
+    max_tokens: Option<i64>,
+    temperature: Option<f64>,
+    top_p: Option<f64>,
+    tool_choice_kind: Option<&'static str>,
+    parallel_tool_calls: Option<bool>,
+    tools_count: usize,
+    tools_json_bytes: usize,
+    include_reasoning: Option<bool>,
+    chat_template_enable_thinking: Option<bool>,
+    /// The caller's `reasoning_effort`, reduced to the known enum (or
+    /// `invalid`) so the log never carries free text.
+    reasoning_effort: Option<&'static str>,
+    messages_json_bytes: usize,
+    messages: MessageLogMetadata,
+}
+
+impl std::fmt::Debug for CompletionRequestLogMetadata {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompletionRequestLogMetadata")
+            .field("body_bytes", &self.body_bytes)
+            .field("top_level_keys", &self.top_level_keys)
+            .field("stream", &self.stream)
+            .field(
+                "stream_options_include_usage",
+                &self.stream_options_include_usage,
+            )
+            .field("max_tokens_present", &self.max_tokens_present)
+            .field("max_tokens_is_null", &self.max_tokens_is_null)
+            .field("max_tokens", &self.max_tokens)
+            .field("temperature", &self.temperature)
+            .field("top_p", &self.top_p)
+            .field("tool_choice_kind", &self.tool_choice_kind)
+            .field("parallel_tool_calls", &self.parallel_tool_calls)
+            .field("tools_count", &self.tools_count)
+            .field("tools_json_bytes", &self.tools_json_bytes)
+            .field("include_reasoning", &self.include_reasoning)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field(
+                "chat_template_enable_thinking",
+                &self.chat_template_enable_thinking,
+            )
+            .field("messages_json_bytes", &self.messages_json_bytes)
+            .field("messages", &self.messages)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct MessageLogMetadata {
+    total: usize,
+    role_system: usize,
+    role_user: usize,
+    role_assistant: usize,
+    role_tool: usize,
+    role_other: usize,
+    missing_role: usize,
+    content_string: usize,
+    content_array: usize,
+    content_null: usize,
+    content_missing: usize,
+    content_other: usize,
+    empty_string_content: usize,
+    text_parts: usize,
+    image_parts: usize,
+    image_data_url_parts: usize,
+    image_remote_url_parts: usize,
+    image_other_url_parts: usize,
+    file_parts: usize,
+    unknown_parts: usize,
+    assistant_tool_call_messages: usize,
+    assistant_tool_calls: usize,
+    tool_call_args_total_bytes: usize,
+    tool_call_args_max_bytes: usize,
+    tool_calls_missing_id: usize,
+    tool_calls_duplicate_id: usize,
+    tool_calls_missing_function: usize,
+    tool_calls_missing_arguments: usize,
+    tool_messages_missing_tool_call_id: usize,
+    tool_messages_matched_tool_call_id: usize,
+    tool_messages_unmatched_tool_call_id: usize,
+    total_message_json_bytes: usize,
+    max_message_json_bytes: usize,
+    total_content_json_bytes: usize,
+    max_content_json_bytes: usize,
+}
+
+impl CompletionRequestLogMetadata {
+    fn from_body(body: &Value, body_bytes: usize) -> Self {
+        let tools = body.get("tools");
+        let messages = body.get("messages");
+
+        Self {
+            body_bytes,
+            top_level_keys: body.as_object().map(|obj| obj.len()).unwrap_or_default(),
+            stream: body.get("stream").and_then(Value::as_bool),
+            stream_options_include_usage: body
+                .get("stream_options")
+                .and_then(|opts| opts.get("include_usage"))
+                .and_then(Value::as_bool),
+            max_tokens_present: body.get("max_tokens").is_some(),
+            max_tokens_is_null: body.get("max_tokens").is_some_and(Value::is_null),
+            max_tokens: body.get("max_tokens").and_then(Value::as_i64),
+            temperature: body.get("temperature").and_then(Value::as_f64),
+            top_p: body.get("top_p").and_then(Value::as_f64),
+            tool_choice_kind: body.get("tool_choice").map(value_kind),
+            parallel_tool_calls: body.get("parallel_tool_calls").and_then(Value::as_bool),
+            tools_count: tools
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or_default(),
+            tools_json_bytes: tools.map(json_value_len).unwrap_or_default(),
+            include_reasoning: body.get("include_reasoning").and_then(Value::as_bool),
+            chat_template_enable_thinking: body
+                .get("chat_template_kwargs")
+                .and_then(|kwargs| kwargs.get("enable_thinking"))
+                .and_then(Value::as_bool),
+            reasoning_effort: body
+                .get(CHAT_REASONING_EFFORT_PARAM)
+                .filter(|value| !value.is_null())
+                .map(|value| {
+                    value
+                        .as_str()
+                        .and_then(ReasoningEffort::parse)
+                        .map_or("invalid", ReasoningEffort::as_str)
+                }),
+            messages_json_bytes: messages.map(json_value_len).unwrap_or_default(),
+            messages: MessageLogMetadata::from_messages(messages.and_then(Value::as_array)),
+        }
+    }
+}
+
+impl MessageLogMetadata {
+    fn from_messages(messages: Option<&Vec<Value>>) -> Self {
+        let mut metadata = Self::default();
+        let mut tool_call_ids = HashSet::new();
+        let mut tool_message_ids = Vec::new();
+
+        let Some(messages) = messages else {
+            return metadata;
+        };
+
+        metadata.total = messages.len();
+
+        for message in messages {
+            let message_json_bytes = json_value_len(message);
+            metadata.total_message_json_bytes += message_json_bytes;
+            metadata.max_message_json_bytes =
+                metadata.max_message_json_bytes.max(message_json_bytes);
+
+            match message.get("role").and_then(Value::as_str) {
+                Some("system") => metadata.role_system += 1,
+                Some("user") => metadata.role_user += 1,
+                Some("assistant") => metadata.role_assistant += 1,
+                Some("tool") => metadata.role_tool += 1,
+                Some(_) => metadata.role_other += 1,
+                None => metadata.missing_role += 1,
+            }
+
+            metadata.record_content(message.get("content"));
+            metadata.record_assistant_tool_calls(message.get("tool_calls"), &mut tool_call_ids);
+
+            if message.get("role").and_then(Value::as_str) == Some("tool") {
+                if let Some(tool_call_id) = message.get("tool_call_id").and_then(Value::as_str) {
+                    tool_message_ids.push(tool_call_id);
+                } else {
+                    metadata.tool_messages_missing_tool_call_id += 1;
+                }
+            }
+        }
+
+        for tool_message_id in tool_message_ids {
+            if tool_call_ids.contains(tool_message_id) {
+                metadata.tool_messages_matched_tool_call_id += 1;
+            } else {
+                metadata.tool_messages_unmatched_tool_call_id += 1;
+            }
+        }
+
+        metadata
+    }
+
+    fn record_content(&mut self, content: Option<&Value>) {
+        let Some(content) = content else {
+            self.content_missing += 1;
+            return;
+        };
+
+        let content_json_bytes = json_value_len(content);
+        self.total_content_json_bytes += content_json_bytes;
+        self.max_content_json_bytes = self.max_content_json_bytes.max(content_json_bytes);
+
+        match content {
+            Value::Null => self.content_null += 1,
+            Value::String(text) => {
+                self.content_string += 1;
+                if text.is_empty() {
+                    self.empty_string_content += 1;
+                }
+            }
+            Value::Array(parts) => {
+                self.content_array += 1;
+                for part in parts {
+                    self.record_content_part(part);
+                }
+            }
+            _ => self.content_other += 1,
+        }
+    }
+
+    fn record_content_part(&mut self, part: &Value) {
+        match part.get("type").and_then(Value::as_str) {
+            Some("text") | Some("input_text") => self.text_parts += 1,
+            _ if is_image_part(part) => {
+                self.image_parts += 1;
+                match image_part_url(part) {
+                    Some(url) if url.starts_with("data:") => self.image_data_url_parts += 1,
+                    Some(url) if url.starts_with("http://") || url.starts_with("https://") => {
+                        self.image_remote_url_parts += 1;
+                    }
+                    Some(_) => self.image_other_url_parts += 1,
+                    None => self.image_other_url_parts += 1,
+                }
+            }
+            Some("file") | Some("input_file") => self.file_parts += 1,
+            _ => self.unknown_parts += 1,
+        }
+    }
+
+    fn record_assistant_tool_calls<'a>(
+        &mut self,
+        tool_calls: Option<&'a Value>,
+        tool_call_ids: &mut HashSet<&'a str>,
+    ) {
+        let Some(tool_calls) = tool_calls.and_then(Value::as_array) else {
+            return;
+        };
+
+        if !tool_calls.is_empty() {
+            self.assistant_tool_call_messages += 1;
+        }
+
+        for tool_call in tool_calls {
+            self.assistant_tool_calls += 1;
+
+            match tool_call.get("id").and_then(Value::as_str) {
+                Some(id) => {
+                    if !tool_call_ids.insert(id) {
+                        self.tool_calls_duplicate_id += 1;
+                    }
+                }
+                None => self.tool_calls_missing_id += 1,
+            }
+
+            let Some(function) = tool_call.get("function") else {
+                self.tool_calls_missing_function += 1;
+                self.tool_calls_missing_arguments += 1;
+                continue;
+            };
+
+            match function.get("arguments") {
+                Some(Value::String(arguments)) => {
+                    let argument_bytes = arguments.len();
+                    self.tool_call_args_total_bytes += argument_bytes;
+                    self.tool_call_args_max_bytes =
+                        self.tool_call_args_max_bytes.max(argument_bytes);
+                }
+                Some(arguments) => {
+                    let argument_bytes = json_value_len(arguments);
+                    self.tool_call_args_total_bytes += argument_bytes;
+                    self.tool_call_args_max_bytes =
+                        self.tool_call_args_max_bytes.max(argument_bytes);
+                }
+                None => self.tool_calls_missing_arguments += 1,
+            }
+        }
+    }
+}
+
+fn value_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn json_value_len(value: &Value) -> usize {
+    // Count encoded bytes without allocating another copy of messages or images.
+    #[derive(Default)]
+    struct Size(usize);
+
+    impl std::io::Write for Size {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut size = Size::default();
+    serde_json::to_writer(&mut size, value).map_or(0, |_| size.0)
+}
+
+fn image_part_url(part: &Value) -> Option<&str> {
+    part.get("image_url")
+        .and_then(|image| {
+            image
+                .get("url")
+                .and_then(Value::as_str)
+                .or_else(|| image.as_str())
+        })
+        .or_else(|| part.get("image").and_then(Value::as_str))
 }
 
 const VOXTRAL_TTS_MODEL: &str = "voxtral-tts";
@@ -851,10 +1179,7 @@ fn log_attempt_terminal(
 ) {
     let attempt = terminal.attempt();
     debug!(
-        "Inference shadow health observation: request_id={}, execution_id={}, attempt_id={}, policy_version={}, mode={:?}, route_provider={}, route_model={}, signal={:?}, capacity_pool={:?}, snapshot={:?}, mutated={}",
-        attempt.request_id,
-        attempt.execution_id,
-        attempt.attempt_id,
+        "Inference shadow health observation: policy_version={}, mode={:?}, route_provider={}, route_model={}, signal={:?}, capacity_pool={:?}, snapshot={:?}, mutated={}",
         shadow_report.policy_version,
         shadow_report.mode,
         shadow_report.route.provider.as_str(),
@@ -1900,11 +2225,8 @@ async fn proxy_openai(
     };
 
     debug!(
-        "Received completion stream: request_id={}, execution_id={}, attempt_id={}, provider={}, streaming={}",
-        completion.metadata.attempt.request_id,
-        completion.metadata.attempt.execution_id,
-        completion.metadata.attempt.attempt_id,
-        completion.metadata.provider_name,
+        "Received completion stream: provider={}, streaming={}",
+        completion.metadata.attempt.route.provider.family_name(),
         completion.metadata.is_streaming
     );
 
@@ -2034,8 +2356,7 @@ fn retain_active_route_after_shadow_observation(
 
     match &comparison {
         ShadowRouteComparison::Match { .. } => debug!(
-            "Shadow route matched active route: request_id={}, public_model={}, policy_version={}, candidate_scope={:?}, comparison={:?}",
-            intent.request_id,
+            "Shadow route matched active route: public_model={}, policy_version={}, candidate_scope={:?}, comparison={:?}",
             intent.public_model_id,
             policy_version,
             candidate_scope,
@@ -2048,8 +2369,7 @@ fn retain_active_route_after_shadow_observation(
             ) =>
         {
             debug!(
-                "GLM canary found every configured same-model route open: request_id={}, public_model={}, policy_version={}, candidate_scope={:?}",
-                intent.request_id,
+                "GLM canary found every configured same-model route open: public_model={}, policy_version={}, candidate_scope={:?}",
                 intent.public_model_id,
                 policy_version,
                 candidate_scope
@@ -2060,8 +2380,7 @@ fn retain_active_route_after_shadow_observation(
                 && intent.public_model_id == crate::model_config::GLM_5_3_MODEL_ID =>
         {
             debug!(
-            "Health-aware route differed from the baseline plan; retaining the active route: request_id={}, public_model={}, policy_version={}, candidate_scope={:?}, comparison={:?}",
-            intent.request_id,
+            "Health-aware route differed from the baseline plan; retaining the active route: public_model={}, policy_version={}, candidate_scope={:?}, comparison={:?}",
             intent.public_model_id,
             policy_version,
             candidate_scope,
@@ -2083,18 +2402,24 @@ fn retain_active_route_after_shadow_observation(
 
 fn provider_routing_api_error(error: ProviderRoutingError) -> ApiError {
     match error {
-        ProviderRoutingError::UnsupportedModel(_) => {
-            error!("Unsupported completion model requested");
+        ProviderRoutingError::UnsupportedModel(model) => {
+            error!(
+                "Unsupported completion model requested: {}",
+                crate::log_redaction::model(&model)
+            );
             ApiError::BadRequest
         }
-        ProviderRoutingError::NoEligibleRoute(_) => {
-            error!("No eligible provider route for completion model");
+        ProviderRoutingError::NoEligibleRoute(model) => {
+            error!(
+                "No eligible provider route for completion model: {}",
+                crate::log_redaction::model(&model)
+            );
             ApiError::InternalServerError
         }
         ProviderRoutingError::CapacityUnavailable { model, retry_after } => {
             debug!(
                 "All configured same-model routes are temporarily unavailable: public_model={}, retry_after_seconds={}",
-                model,
+                crate::log_redaction::model(&model),
                 retry_after.as_secs()
             );
             ApiError::InferenceCapacity {
@@ -2155,8 +2480,7 @@ pub(crate) async fn prepare_completion_request(
             })
             .collect::<Vec<_>>();
         debug!(
-            "Shadow route health remained observational: request_id={}, public_model={}, routing_policy_version={}, candidate_health={:?}",
-            intent.request_id,
+            "Shadow route health remained observational: public_model={}, routing_policy_version={}, candidate_health={:?}",
             intent.public_model_id,
             plan.policy_version,
             candidate_health
@@ -2170,8 +2494,7 @@ pub(crate) async fn prepare_completion_request(
     )?;
 
     debug!(
-        "Pinned inference route: request_id={}, routing_mode=V2, selection_mode={:?}, auto={}, surface={:?}, workload={:?}, requested_model={}, preferred_model={}, public_model={}, auto_model_reason={:?}, provider={}, provider_model={}, bucket={:?}, source={:?}",
-        intent.request_id,
+        "Pinned inference route: routing_mode=V2, selection_mode={:?}, auto={}, surface={:?}, workload={:?}, requested_model={}, preferred_model={}, public_model={}, auto_model_reason={:?}, provider={}, provider_model={}, bucket={:?}, source={:?}",
         intent.selection_mode,
         intent.selection_mode.is_auto(),
         intent.surface,
@@ -2242,8 +2565,8 @@ fn claim_finalized_completion_turn(
             retry_after,
         } => {
             debug!(
-                "Pinned inference route unavailable before send: request_id={}, provider={}, provider_model={}, reason={:?}",
-                pinned.intent.request_id,
+                "Pinned inference route unavailable before send: public_model={}, provider={}, provider_model={}, reason={:?}",
+                crate::log_redaction::model(pinned.public_model_id()),
                 route.provider.as_str(),
                 route.provider_model_id,
                 reason
@@ -2277,8 +2600,7 @@ fn claim_completion_turn(
                 retry_after,
             } => {
                 debug!(
-                    "Inference route lost half-open claim before send: request_id={}, provider={}, provider_model={}, reason={:?}",
-                    pinned.intent.request_id,
+                    "Inference route lost half-open claim before send: provider={}, provider_model={}, reason={:?}",
                     route.provider.as_str(),
                     route.provider_model_id,
                     reason
@@ -2752,6 +3074,13 @@ async fn get_chat_completion_response_with_options(
                 });
             }
         };
+        debug!(
+            "Completion request metadata before provider call: provider={}, model={}, metadata={:?}",
+            proxy_config.provider_name,
+            selected_route.provider_model_id,
+            CompletionRequestLogMetadata::from_body(&request_body_value, request_body_json.len())
+        );
+
         log_selected_inference_route(pinned, &attempt);
         terminal_guard.set_stage(AttemptStage::AwaitingResponse);
         let ProviderSendTrace {
@@ -3234,6 +3563,32 @@ fn find_sse_frame_boundary(buffer: &[u8]) -> Option<(usize, usize)> {
     }
 }
 
+fn usage_model_label(model: &str) -> &str {
+    if EMBEDDING_MODELS.contains(&model) {
+        model
+    } else {
+        crate::log_redaction::model(model)
+    }
+}
+
+fn log_completion_usage(
+    model: &str,
+    provider_name: &str,
+    usage: &CompletionUsage,
+    total_cost: &BigDecimal,
+) {
+    info!(
+        "Chat completion usage: model={}, provider={}, prompt_tokens={}, cached_prompt_tokens={}, completion_tokens={}, total_tokens={}, estimated_cost={}",
+        usage_model_label(model),
+        provider_name,
+        usage.prompt_tokens,
+        usage.cached_prompt_tokens.unwrap_or(0),
+        usage.completion_tokens,
+        i64::from(usage.prompt_tokens) + i64::from(usage.completion_tokens),
+        total_cost
+    );
+}
+
 /// Internal billing function. Its only callers are this module and the System One
 /// handler (`web::system_one`), which publishes usage through it for every upstream
 /// request; keep billing confined to those two call sites.
@@ -3257,6 +3612,13 @@ pub(crate) async fn publish_usage_event_internal(
         BigDecimal::from_str("0.0000053").unwrap() * BigDecimal::from(usage.completion_tokens);
     let total_cost = input_cost + output_cost;
 
+    log_completion_usage(
+        &billing_context.model_name,
+        provider_name,
+        &usage,
+        &total_cost,
+    );
+
     // Spawn background task for DB + SQS
     let state_clone = state.clone();
     let user_id = user.uuid;
@@ -3276,15 +3638,31 @@ pub(crate) async fn publish_usage_event_internal(
             error!("Failed to save token usage: {:?}", e);
         }
 
+        let cached_input_tokens = usage.cached_prompt_tokens;
+
         // Post event to SQS if configured
         if let Some(publisher) = &state_clone.sqs_publisher {
             let event =
                 build_usage_event(user_id, usage, total_cost, provider_name, &billing_context);
 
+            debug!(
+                "Prepared SQS usage event: provider={}, model={}, input_tokens={}, output_tokens={}, cached_input_tokens={:?}",
+                event.provider_name,
+                usage_model_label(&event.model_name),
+                event.input_tokens,
+                event.output_tokens,
+                event.cached_input_tokens
+            );
+
             match publisher.publish_event(event).await {
                 Ok(_) => debug!("published usage event successfully"),
                 Err(e) => error!("error publishing usage event: {e}"),
             }
+        } else {
+            debug!(
+                "SQS publisher not configured; usage event would include cached_input_tokens={:?}",
+                cached_input_tokens
+            );
         }
     });
 }
@@ -3636,16 +4014,23 @@ async fn proxy_transcription(
         .get_or_init(AudioAdmission::transcription)
         .try_acquire(user.uuid)?;
     let prepared = transcription::prepare(request).map_err(ApiError::Transcription)?;
+    let file_bytes = prepared.file_size();
+    let audio_seconds = prepared.audio_seconds();
     let provider = state
         .proxy_router
         .continuum_proxy()
         .ok_or(ApiError::ServiceUnavailable)?;
+    let started = std::time::Instant::now();
     let response = transcription::execute(&state.provider_client, &provider, prepared)
         .await
         .map_err(ApiError::Transcription)?;
     info!(
         provider = "continuum",
         model = transcription::MODEL,
+        file_bytes,
+        audio_seconds,
+        billed_seconds = response["usage"]["seconds"].as_f64(),
+        elapsed_ms = started.elapsed().as_millis(),
         "Included transcription completed"
     );
 
@@ -3658,7 +4043,10 @@ async fn ensure_paid_tts_access(
     account: Uuid,
     auth_method: AuthMethod,
 ) -> Result<(), ApiError> {
-    let billing = billing.ok_or(ApiError::ServiceUnavailable)?;
+    let billing = billing.ok_or_else(|| {
+        warn!("TTS requested while the billing client is unavailable");
+        ApiError::ServiceUnavailable
+    })?;
     // API credits alone do not confer a subscription, nor does a paid
     // subscription grant permission to use an exhausted pool.
     let access = timeout(
@@ -3666,9 +4054,19 @@ async fn ensure_paid_tts_access(
         billing.chat_access(account, auth_method == AuthMethod::ApiKey),
     )
     .await
-    .map_err(|_| ApiError::ServiceUnavailable)?
-    .map_err(|_| ApiError::ServiceUnavailable)?;
+    .map_err(|_| {
+        warn!(
+            timeout_seconds = TTS_BILLING_CHECK_TIMEOUT.as_secs(),
+            "TTS billing entitlement check timed out"
+        );
+        ApiError::ServiceUnavailable
+    })?
+    .map_err(|_| {
+        warn!("TTS billing entitlement check failed");
+        ApiError::ServiceUnavailable
+    })?;
     if !access.is_paid() || !access.can_use() {
+        warn!(access = "FreeOrExhausted", "Denied paid TTS access");
         return Err(ApiError::UsageLimitReached);
     }
     Ok(())
@@ -3680,7 +4078,9 @@ async fn proxy_tts(
     axum::Extension(auth_method): axum::Extension<AuthMethod>,
     Decrypted(tts_request): Decrypted<TTSRequest>,
 ) -> Result<Response, ApiError> {
-    tts_request.validate()?;
+    tts_request.validate().inspect_err(|_| {
+        warn!("Rejected invalid TTS request");
+    })?;
     ensure_paid_tts_access(state.billing_client.as_ref(), user.uuid, auth_method).await?;
 
     static ADMISSION: OnceLock<AudioAdmission> = OnceLock::new();
@@ -3688,9 +4088,11 @@ async fn proxy_tts(
         .get_or_init(AudioAdmission::tts)
         .try_acquire(user.uuid)?;
     let proxy_config = state.proxy_router.get_tinfoil_proxy();
-    let request_body =
-        serde_json::to_vec(&tts_request).map_err(|_| ApiError::InternalServerError)?;
-    let response = timeout(TTS_PROVIDER_TIMEOUT, async {
+    let request_body = serde_json::to_vec(&tts_request).map_err(|_| {
+        error!("Failed to serialize TTS request");
+        ApiError::InternalServerError
+    })?;
+    timeout(TTS_PROVIDER_TIMEOUT, async {
         let res = state
             .provider_client
             .send(
@@ -3700,21 +4102,27 @@ async fn proxy_tts(
                     .body(request_body),
             )
             .await
-            .map_err(ApiError::from)?;
+            .map_err(|error| {
+                error!("Failed to create TTS request");
+                ApiError::from(error)
+            })?;
         tts_provider_response(res).await
     })
     .await
     .map_err(|_| {
-        error!("TTS provider request timed out");
+        error!(
+            model = VOXTRAL_TTS_MODEL,
+            timeout_seconds = TTS_PROVIDER_TIMEOUT.as_secs(),
+            "TTS provider request timed out"
+        );
         ApiError::InternalServerError
-    })??;
-    info!(model = VOXTRAL_TTS_MODEL, "TTS response completed");
-    Ok(response)
+    })?
 }
 
 async fn tts_provider_response(res: ProviderResponse) -> Result<Response, ApiError> {
     if !res.is_success() {
         error!(
+            model = VOXTRAL_TTS_MODEL,
             status = res.status_code(),
             "TTS provider returned a non-success status"
         );
@@ -3730,12 +4138,27 @@ async fn tts_provider_response(res: ProviderResponse) -> Result<Response, ApiErr
             error!(%error, "Failed to read bounded TTS response");
             ApiError::InternalServerError
         })?;
-    // Preserve native audio and the provider's existing JSON response
-    // contract without parsing or logging a second copy of the body.
-    Response::builder()
+    // The provider can return JSON under an audio content type. Inspect the
+    // bounded bytes without copying the payload or emitting any of its fields.
+    let response_bytes = body.len();
+    let is_json = serde_json::from_slice::<&serde_json::value::RawValue>(&body).is_ok();
+    let response = Response::builder()
         .header(header::CONTENT_TYPE, content_type)
         .body(Body::from(body))
-        .map_err(|_| ApiError::InternalServerError)
+        .map_err(|_| ApiError::InternalServerError)?;
+    if is_json {
+        warn!(
+            model = VOXTRAL_TTS_MODEL,
+            response_bytes, "TTS provider returned a successful JSON response"
+        );
+    } else {
+        info!(
+            model = VOXTRAL_TTS_MODEL,
+            audio_bytes = response_bytes,
+            "TTS synthesis succeeded"
+        );
+    }
+    Ok(response)
 }
 
 async fn proxy_embeddings(
@@ -4020,6 +4443,57 @@ mod tests {
         tracing::subscriber::with_default(subscriber, f);
         let bytes = logs.0.lock().unwrap().clone();
         String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn completion_usage_logs_counts_and_estimate_without_unknown_labels() {
+        let usage = CompletionUsage {
+            prompt_tokens: i32::MAX,
+            cached_prompt_tokens: Some(10),
+            completion_tokens: 5,
+        };
+        let logged = capture_info_logs(|| {
+            log_completion_usage("gpt-oss-120b", "tinfoil", &usage, &BigDecimal::from(2));
+            log_completion_usage("private-model", "tinfoil", &usage, &BigDecimal::from(2));
+        });
+        assert!(logged.contains("Chat completion usage: model=gpt-oss-120b, provider=tinfoil"));
+        assert!(logged.contains("prompt_tokens=2147483647, cached_prompt_tokens=10"));
+        assert!(logged.contains("completion_tokens=5, total_tokens=2147483652, estimated_cost=2"));
+        assert!(logged.contains("model=unknown"));
+        assert!(!logged.contains("private-model"));
+        assert_eq!(
+            usage_model_label(DEFAULT_EMBEDDING_MODEL),
+            DEFAULT_EMBEDDING_MODEL
+        );
+    }
+
+    #[test]
+    fn completion_request_metadata_reports_shape_without_content_or_identifiers() {
+        let body = json!({
+            "reasoning_effort": "private-effort",
+            "messages": [
+                {"role": "user", "content": "private-text"},
+                {"role": "assistant", "tool_calls": [{
+                    "id": "private-id",
+                    "function": {"arguments": "private-args", "name": "private-name"}
+                }]},
+                {"role": "tool", "tool_call_id": "private-id", "content": "private-data"}
+            ],
+            "tools": [{"name": "private-tool"}]
+        });
+        let metadata = CompletionRequestLogMetadata::from_body(&body, json_value_len(&body));
+        assert_eq!(
+            metadata.body_bytes,
+            serde_json::to_vec(&body).unwrap().len()
+        );
+        assert_eq!(metadata.messages.total, 3);
+        assert_eq!(metadata.messages.tool_messages_matched_tool_call_id, 1);
+        assert_eq!(metadata.messages.tool_call_args_total_bytes, 12);
+        assert_eq!(metadata.tools_count, 1);
+        assert_eq!(metadata.reasoning_effort, Some("invalid"));
+        let logged = format!("{metadata:?}");
+        assert!(logged.contains("tools_count: 1"));
+        assert!(!logged.contains("private-"));
     }
 
     #[test]
@@ -6736,6 +7210,47 @@ mod tests {
                 .unwrap()
                 .into(),
         )
+    }
+
+    #[tokio::test]
+    async fn tts_success_logs_distinguish_json_from_audio_even_when_mislabeled() {
+        for (mime, body, is_json) in [
+            (
+                "audio/wav",
+                br#" {"error":"private-json"} "#.as_slice(),
+                true,
+            ),
+            ("application/json", b"RIFF\0private-audio".as_slice(), false),
+        ] {
+            let upstream = ProviderResponse::Tinfoil(
+                axum::http::Response::builder()
+                    .header(header::CONTENT_TYPE, mime)
+                    .body(reqwest::Body::from(body))
+                    .unwrap()
+                    .into(),
+            );
+            let (response, logs) =
+                crate::log_redaction::capture_info_logs(tts_provider_response(upstream)).await;
+            let response = response.unwrap();
+            assert_eq!(response.headers()[header::CONTENT_TYPE], mime);
+            let returned = axum::body::to_bytes(response.into_body(), MAX_TTS_RESPONSE_BYTES)
+                .await
+                .unwrap();
+            assert_eq!(returned.as_ref(), body);
+            assert_eq!(logs.contains("TTS synthesis succeeded"), !is_json);
+            assert_eq!(
+                logs.contains("TTS provider returned a successful JSON response"),
+                is_json
+            );
+            assert!(!logs.contains("private-"));
+            assert!(!logs.contains(mime));
+            let size_field = if is_json {
+                "response_bytes"
+            } else {
+                "audio_bytes"
+            };
+            assert!(logs.contains(&format!("{size_field}={}", body.len())));
+        }
     }
 
     #[tokio::test]

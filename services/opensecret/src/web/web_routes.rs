@@ -432,7 +432,7 @@ async fn execute_search(
         }
     }
 
-    info!("Completed web search");
+    info!(result_count = results.len(), "Completed web search");
     Ok(WebSearchResponse { trace_id, results })
 }
 
@@ -654,7 +654,11 @@ fn format_extract_response(urls: &[String], response: ExtractResponse) -> WebExt
         })
         .collect::<Vec<_>>();
 
-    info!("Completed web extraction");
+    info!(
+        page_count = pages.len(),
+        failed_page_count = pages.iter().filter(|page| page.error.is_some()).count(),
+        "Completed web extraction"
+    );
     WebExtractResponse { trace_id, pages }
 }
 
@@ -856,7 +860,13 @@ mod tests {
             }),
         })
         .unwrap();
-        let response = execute_search(&client, options).await.unwrap();
+        let (response, logs) =
+            crate::log_redaction::capture_info_logs(execute_search(&client, options)).await;
+        let response = response.unwrap();
+        assert!(logs.contains("Completed web search result_count=2"));
+        assert!(!logs.contains("search-trace"));
+        assert!(!logs.contains("rust release"));
+        assert!(!logs.contains("example.com"));
 
         assert_eq!(response.trace_id.as_deref(), Some("search-trace"));
         assert_eq!(response.results.len(), 2);
@@ -920,7 +930,13 @@ mod tests {
             timeout: Some(2.5),
         })
         .unwrap();
-        let response = execute_extract(&client, urls, timeout).await.unwrap();
+        let (response, logs) =
+            crate::log_redaction::capture_info_logs(execute_extract(&client, urls, timeout)).await;
+        let response = response.unwrap();
+        assert!(logs.contains("Completed web extraction page_count=2 failed_page_count=1"));
+        assert!(!logs.contains("extract-trace"));
+        assert!(!logs.contains("private provider diagnostic"));
+        assert!(!logs.contains("example.com"));
 
         assert_eq!(response.trace_id.as_deref(), Some("extract-trace"));
         assert_eq!(response.pages[0].url, "https://example.com/one");

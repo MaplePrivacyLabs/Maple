@@ -34,9 +34,9 @@ end-to-end exactly-once execution guarantee.
   oversized response, provider failure, and timeout have stable sanitized errors.
   An empty response is not a successful transcript.
 
-Completion logs identify the provider and model. Omit user identifiers, exact
-sizes and durations, audio, transcripts, filenames, prompts, credentials and
-arbitrary provider diagnostics.
+Completion logs report provider, model, upload bytes, known duration, billed
+seconds when available and elapsed time. They omit user identifiers, audio,
+transcripts, filenames, prompts, credentials and provider diagnostics.
 
 ## Existing-client limits
 
@@ -82,3 +82,8 @@ provider options, before sending the request.
 The backend reads at most 32 MiB per synthesis before returning audio or JSON
 through Transport V2. The provider send and response read share a 120-second
 deadline. An oversized response fails without returning partial audio.
+
+A successful provider response can contain JSON even with an audio header.
+The diagnostic checks the bounded body for valid JSON, logs a warning for
+JSON and treats other bodies as presumed audio. It forwards the original
+bytes and content type. Neither marker verifies playback.

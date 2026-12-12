@@ -238,6 +238,7 @@ impl OsFlagsClient {
         let keys = [key];
         let resp = self.get_user_flags(user_uuid, Some(&keys)).await?;
         let value = resp.flags.get(key).copied();
+        tracing::debug!(enabled = ?value, "os-flags bool flag evaluated");
         Ok(value)
     }
 }

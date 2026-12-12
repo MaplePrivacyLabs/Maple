@@ -208,16 +208,20 @@ impl TransportV2Gateway {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            match self.sessions.purge_expired(Instant::now()) {
-                Ok(removed) if removed > 0 => {
-                    tracing::debug!(removed, "purged expired transport-v2 sessions");
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::error!(?error, "failed to purge expired transport-v2 sessions");
-                }
-            }
+            purge_expired_sessions(&self.sessions, Instant::now());
             self.request_state.diagnostics.emit_aggregate();
+        }
+    }
+}
+
+fn purge_expired_sessions(sessions: &SessionStore, now: Instant) {
+    match sessions.purge_expired(now) {
+        Ok(removed) if removed > 0 => {
+            tracing::info!(removed, "purged expired transport-v2 sessions");
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::error!(?error, "failed to purge expired transport-v2 sessions");
         }
     }
 }
@@ -1288,6 +1292,24 @@ mod tests {
             .unwrap();
         assert_outer_rejection(response, StatusCode::BAD_REQUEST, Some("session_not_found"));
         assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn maintenance_reports_only_nonempty_purge_counts_at_info() {
+        let sessions = SessionStore::new(NonZeroUsize::new(2).unwrap());
+        let test = test_session(10);
+        sessions.insert(Arc::clone(&test.server)).unwrap();
+        let now = test.server.expires_at();
+        let (_, logs) = crate::log_redaction::capture_info_logs(async {
+            purge_expired_sessions(&sessions, now);
+            purge_expired_sessions(&sessions, now);
+        })
+        .await;
+        assert_eq!(logs.lines().count(), 1, "{logs}");
+        assert!(
+            logs.contains("purged expired transport-v2 sessions removed=1"),
+            "{logs}"
+        );
     }
 
     #[tokio::test]

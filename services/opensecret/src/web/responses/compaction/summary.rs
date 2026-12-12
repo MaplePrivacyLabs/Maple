@@ -86,6 +86,7 @@ pub(super) struct SummaryResponseMetadata {
     choices: usize,
     finish: &'static str,
     content_kind: &'static str,
+    content_bytes: usize,
     required_headings_present: u16,
     required_heading_occurrences: usize,
     required_headings_ordered: bool,
@@ -148,6 +149,7 @@ pub(super) fn response_metadata(body: &Value) -> SummaryResponseMetadata {
             None => "missing",
             Some(_) => "other",
         },
+        content_bytes: text.len(),
         required_headings_present: present,
         required_heading_occurrences: headings.len(),
         required_headings_ordered: headings.len() == REQUIRED_HEADINGS.len()

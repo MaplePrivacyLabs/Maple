@@ -166,6 +166,7 @@ impl AppleJwtVerifier {
             ApiError::InvalidJwt
         })?;
 
+        debug!("Validating Apple JWT");
         // Get the matching public key
         let decoding_key = self.get_key_for_kid(&kid).await?;
 

@@ -1048,11 +1048,7 @@ fi
 
 # Start the opensecret
 log "Starting opensecret..."
-if [ "$APP_MODE" = prod ]; then
-    : "${RUST_LOG:=warn,opensecret=info}"
-else
-    : "${RUST_LOG:=info,opensecret=debug}"
-fi
+: "${RUST_LOG:=info,opensecret=debug}"
 RUST_LOG_STYLE=never RUST_LOG="$RUST_LOG" APP_MODE="$APP_MODE" OPENAI_API_BASE="$OPENAI_API_BASE" TINFOIL_API_KEY="$tinfoil_proxy_api_key" MAPLE_INFERENCE_API_KEY="${MAPLE_INFERENCE_API_KEY:-}" /app/opensecret &
 
 # Wait for the opensecret to start

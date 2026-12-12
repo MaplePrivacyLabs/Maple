@@ -6,6 +6,24 @@ const REQUEST_TIME_SCAN_ROOTS: &[&str] = &["src/main.rs", "src/web"];
 /// Logs leave the enclave from every module, not only request handlers.
 const LOG_SCAN_ROOTS: &[&str] = &["src"];
 
+// Do not expose per-request identifiers by enabling the production DEBUG
+// filter. The existing INFO inference markers have a separate contract.
+const DEBUG_IDENTIFIERS: &[&str] = &[
+    "request_id",
+    "execution_id",
+    "attempt_id",
+    "response_id",
+    "response_uuid",
+    "user_id",
+    "user_uuid",
+    "conversation_id",
+    "conversation_uuid",
+    "tool_call_id",
+    "tool_output_id",
+    "trace_id",
+    "session_id",
+];
+
 const SENSITIVE_LOG_IDENTIFIERS: &[&str] = &[
     "session_key",
     "refresh_token",
@@ -350,6 +368,25 @@ fn example(request: Request, session_key: [u8; 32], alphanumeric_code: String) {
             .any(|finding| finding.contains("Generated session key")),
         "expected the legacy exact message to remain forbidden"
     );
+}
+
+#[test]
+fn debug_logging_drops_identifiers_but_preserves_counts_and_inference_info() {
+    let source = r#"
+fn example() {
+    debug!(%response_uuid, "started");
+    tracing::debug!("executing tool {tool_call_id}");
+    tracing::event!(Level::DEBUG, request_id, "sent");
+    debug!(removed, "purged expired transport-v2 sessions");
+    debug!(tool_messages_missing_tool_call_id = 1, "request shape");
+    info!(request_id, "Inference attempt completed");
+}
+"#;
+    let findings = collect_sensitive_log_findings("example.rs", source);
+    assert_eq!(findings.len(), 3, "{findings:#?}");
+    for name in ["response_uuid", "tool_call_id", "request_id"] {
+        assert!(findings.iter().any(|finding| finding.contains(name)));
+    }
 }
 
 #[test]
@@ -1297,8 +1334,14 @@ impl<'ast> Visit<'ast> for SensitiveLogVisitor<'_> {
 
         if LOG_MACROS.contains(&macro_name.as_str()) {
             let body = log_macro.tokens.to_string();
+            let debug_fields = match macro_name.as_str() {
+                "debug" | "debug_span" => DEBUG_IDENTIFIERS,
+                "event" | "span" if contains_identifier(&body, "DEBUG") => DEBUG_IDENTIFIERS,
+                _ => &[],
+            };
             let mut sensitive_references = SENSITIVE_LOG_IDENTIFIERS
                 .iter()
+                .chain(debug_fields)
                 .filter(|identifier| contains_identifier(&body, identifier))
                 .map(|identifier| format!("identifier `{identifier}`"))
                 .collect::<Vec<_>>();

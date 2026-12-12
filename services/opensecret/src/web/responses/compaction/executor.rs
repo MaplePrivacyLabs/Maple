@@ -429,20 +429,20 @@ impl SummaryExecutor<'_> {
                 // Keep only the independent untrusted byte bound.
                 if next.len() > MAX_SUMMARY_TEXT_BYTES {
                     tracing::warn!(event = "responses.compaction.helper_rejected", %response_id,
-                        reason = "output_byte_limit",
+                        reason = "output_byte_limit", output_bytes = next.len(),
                         output_byte_limit = MAX_SUMMARY_TEXT_BYTES,
                         "Compaction summary response exceeded its byte limit");
                     return Err(SummaryExecutionError::InvalidSummary);
                 }
                 if !summary_fits_next_helper_input(&next, policy) {
                     tracing::warn!(event = "responses.compaction.helper_rejected", %response_id,
-                        reason = "next_helper_input_limit",
+                        reason = "next_helper_input_limit", output_bytes = next.len(),
                         input_budget = policy.summary_input_budget,
                         "Compaction summary cannot fit a later helper input");
                     return Err(SummaryExecutionError::InvalidSummary);
                 }
                 tracing::info!(event = "responses.compaction.helper_call_completed", %response_id,
-                    elapsed_ms,
+                    output_bytes = next.len(), elapsed_ms,
                     metadata = ?summary::response_metadata(&response),
                     "Compaction summary provider call completed");
                 Ok(next)
@@ -1074,7 +1074,7 @@ mod tests {
         assert!(text.contains("responses.compaction.helper_rejected"));
         assert!(text.contains("incomplete_response"));
         assert!(!text.contains("user_id="));
-        assert!(!text.contains("content_bytes"));
+        assert!(text.contains("content_bytes: 29"));
         assert!(text.contains(&response_id.to_string()));
         assert!(text.contains("elapsed_ms=42"));
         assert!(text.contains("finish: \"other\""));
