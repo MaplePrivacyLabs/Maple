@@ -62,7 +62,7 @@ tauri-plugin-updater = { version = "2.14.0", default-features = false, features 
 # that resolves with the deep-link pin above.
 tauri-plugin-single-instance = { version = "=2.4.0", features = ["deep-link"] }
 tauri-plugin-dialog = "2.8.4"
-maple-proxy = { version = "0.5.0", path = "../../../../proxy", default-features = false }
+maple-proxy = { version = "0.6.0", path = "../../../../proxy", default-features = false }
 axum = "0.8"
 tower-http = { version = "0.6", features = ["cors"] }
 tempfile = "3"

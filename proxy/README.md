@@ -48,7 +48,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-maple-proxy = "0.5.1"
+maple-proxy = "0.6.0"
 ```
 
 After a stable Maple Release, the container publisher queues the proxy crate
@@ -57,9 +57,9 @@ the crate source still matches `master`. Publication requires approval.
 Proxy versions before `0.4.0` use Transport V1, which the hosted backend no
 longer serves, so they cannot connect.
 
-This checkout prepares proxy `0.5.1`, including `POST /v1/systemone` introduced
+This checkout prepares proxy `0.6.0`, including `POST /v1/systemone` introduced
 in `0.4.2`, with a compatible registry requirement for `maple-sdk`
-starting at `5.0.0`. The standalone proxy, Research desktop and Maple Work
+starting at `5.1.0`. The standalone proxy, Research desktop and Maple Work
 all use `[patch.crates-io]` to resolve it to `sdk/rust` in this repository.
 External applications can select a compatible published SDK. Keep the host
 and proxy on one SDK source/version because their public APIs exchange SDK
