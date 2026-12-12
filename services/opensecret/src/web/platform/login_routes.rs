@@ -153,10 +153,12 @@ pub fn router(app_state: Arc<AppState>) -> Router<()> {
         )
         .route(
             "/platform/register",
-            post(register_platform_user).layer(from_fn_with_state(
-                app_state.clone(),
-                decrypt_request::<PlatformRegisterRequest>,
-            )),
+            super::access::local_provisioning_post(&app_state.app_mode, || {
+                post(register_platform_user).layer(from_fn_with_state(
+                    app_state.clone(),
+                    decrypt_request::<PlatformRegisterRequest>,
+                ))
+            }),
         )
         .route(
             "/platform/refresh",

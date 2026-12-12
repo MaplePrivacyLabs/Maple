@@ -35,10 +35,12 @@ pub fn router(app_state: Arc<AppState>) -> Router {
         // Project routes
         .route(
             "/platform/orgs/:org_id/projects",
-            post(create_project).layer(from_fn_with_state(
-                app_state.clone(),
-                decrypt_request::<CreateProjectRequest>,
-            )),
+            super::access::local_provisioning_post(&app_state.app_mode, || {
+                post(create_project).layer(from_fn_with_state(
+                    app_state.clone(),
+                    decrypt_request::<CreateProjectRequest>,
+                ))
+            }),
         )
         .route(
             "/platform/orgs/:org_id/projects",
@@ -664,10 +666,7 @@ async fn get_oauth_settings(
     let project = readable_project(&data, &platform_user, org_id, project_id)?;
 
     // Get OAuth settings
-    let settings = data
-        .db
-        .get_project_oauth_settings(project.id)?
-        .unwrap_or_default();
+    let settings = data.project_oauth_settings(project.id)?.unwrap_or_default();
 
     encrypt_response(&data, &session_id, &settings).await
 }

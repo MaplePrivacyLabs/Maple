@@ -124,7 +124,6 @@ const DESTRUCTIVE_RESET_REQUIRED_TABLES: &[&str] = &[
     "push_devices",
     "memory_blocks",
     "user_preferences",
-    "user_kv",
     "user_instructions",
     "conversation_projects",
     "conversation_summaries",

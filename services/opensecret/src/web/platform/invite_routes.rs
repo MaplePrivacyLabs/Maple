@@ -26,10 +26,12 @@ pub fn router(app_state: Arc<AppState>) -> Router {
     Router::new()
         .route(
             "/platform/orgs/:org_id/invites",
-            post(create_invite).layer(from_fn_with_state(
-                app_state.clone(),
-                decrypt_request::<CreateInviteRequest>,
-            )),
+            super::access::local_provisioning_post(&app_state.app_mode, || {
+                post(create_invite).layer(from_fn_with_state(
+                    app_state.clone(),
+                    decrypt_request::<CreateInviteRequest>,
+                ))
+            }),
         )
         .route(
             "/platform/orgs/:org_id/invites",
@@ -46,7 +48,10 @@ pub fn router(app_state: Arc<AppState>) -> Router {
         )
         .route(
             "/platform/accept_invite/:code",
-            post(accept_invite).layer(from_fn_with_state(app_state.clone(), decrypt_request::<()>)),
+            super::access::local_provisioning_post(&app_state.app_mode, || {
+                post(accept_invite)
+                    .layer(from_fn_with_state(app_state.clone(), decrypt_request::<()>))
+            }),
         )
         .with_state(app_state)
 }

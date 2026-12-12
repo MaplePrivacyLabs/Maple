@@ -1035,6 +1035,7 @@ mod default_log_filter_tests {
 #[derive(Clone)]
 pub struct AppState {
     hosted: Option<hosted::MapleProject>,
+    hosted_oauth: Option<Arc<hosted::HostedOAuth>>,
     app_mode: AppMode,
     db: Arc<dyn DBConnection + Send + Sync>,
     config: Config,
@@ -1473,6 +1474,7 @@ impl AppStateBuilder {
 
         Ok(AppState {
             hosted: hosted::MapleProject::resolve(&app_mode, db.as_ref())?,
+            hosted_oauth: None,
             app_mode,
             db,
             config,
@@ -3969,7 +3971,7 @@ async fn main() -> Result<(), Error> {
     let remote_relay_token =
         web::remote::relay::load_token(&app_mode, aws_credential_manager.clone(), db.clone())
             .await?;
-    let app_state = AppStateBuilder::default()
+    let mut app_state = AppStateBuilder::default()
         .rate_limits(web::rate_limit::RateLimits::from_env().map_err(Error::BuilderError)?)
         .app_mode(app_mode.clone())
         .db(db)
@@ -3992,6 +3994,9 @@ async fn main() -> Result<(), Error> {
         .await?;
     tracing::info!("App state created, app_mode: {:?}", app_mode);
 
+    if app_state.app_mode != AppMode::Local {
+        app_state.pin_hosted_settings()?;
+    }
     let app_state = Arc::new(app_state);
 
     if app_state.app_mode == AppMode::Local {
@@ -4003,8 +4008,6 @@ async fn main() -> Result<(), Error> {
             optional_env("GOOGLE_CLIENT_ID"),
         )
         .await?;
-    } else {
-        app_state.discover_hosted_settings()?;
     }
 
     let cors = CorsLayer::new()

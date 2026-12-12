@@ -6,12 +6,28 @@ use crate::{models::platform_users::PlatformUser, ApiError, AppMode, AppState, D
 use axum::{
     extract::{MatchedPath, Request, State},
     http::Method,
-    middleware::Next,
+    middleware::{from_fn, Next},
     response::Response,
+    routing::{post, MethodRouter},
     Extension,
 };
 use std::sync::Arc;
 use uuid::Uuid;
+
+/// Provisioning is available only to the standalone Local development server.
+/// Keep the route shape and existing JWT / 404 behavior on the enclave without
+/// mounting a handler that can consume an invite or create a tenant or account.
+pub(super) fn local_provisioning_post(
+    mode: &AppMode,
+    local: impl FnOnce() -> MethodRouter<Arc<AppState>>,
+) -> MethodRouter<Arc<AppState>> {
+    if mode == &AppMode::Local {
+        return local();
+    }
+    post(|| async { ApiError::NotFound }).layer(from_fn(
+        crate::web::encryption_middleware::decrypt_request::<()>,
+    ))
+}
 
 fn public_route(method: &Method, path: &str) -> bool {
     method == Method::POST
@@ -125,6 +141,24 @@ pub(super) fn organizations(state: &AppState, user: Uuid) -> Result<Vec<OrgRespo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_local_builds_platform_provisioning_handlers() {
+        for mode in [
+            AppMode::Dev,
+            AppMode::Prod,
+            AppMode::Preview,
+            AppMode::Custom("custom".into()),
+            AppMode::Local,
+        ] {
+            let mut built = false;
+            let _ = local_provisioning_post(&mode, || {
+                built = true;
+                post(|| async {})
+            });
+            assert_eq!(built, mode == AppMode::Local);
+        }
+    }
 
     #[test]
     fn platform_allowlist_separates_public_and_owner_routes_and_rejects_unknowns() {

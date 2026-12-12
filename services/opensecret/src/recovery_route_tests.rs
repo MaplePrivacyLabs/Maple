@@ -7,7 +7,7 @@ use crate::{
         oauth::NewUserOAuthConnection,
         org_projects::{NewOrgProject, OrgProject},
         password_reset::{NewPasswordResetRequest, PasswordResetRequest},
-        schema::{password_reset_requests, user_kv},
+        schema::{password_reset_requests, user_instructions},
         user_seed_wrappings::{NewUserSeedWrapping, UserSeedWrapping},
         users::NewUser,
     },
@@ -1558,35 +1558,36 @@ async fn enroll_recovery_over_authenticated_seed(
     code.display().to_string()
 }
 
-/// A user-private data row that the destructive reset deletes and the
-/// preserving reset must leave untouched. The KV API is retired, but the
-/// destructive reset still clears `user_kv`, so the raw table is the marker.
-fn insert_kv_marker(app_state: &AppState, user: &crate::models::users::User) -> i64 {
+/// Destructive reset deletes this user-private row. Preserving reset keeps it.
+fn insert_private_marker(app_state: &AppState, user: &crate::models::users::User) -> i64 {
     let conn = &mut app_state
         .db
         .get_pool()
         .get()
         .expect("test database connection should be available");
-    diesel::insert_into(user_kv::table)
+    diesel::insert_into(user_instructions::table)
         .values((
-            user_kv::user_id.eq(user.uuid),
-            user_kv::key_enc.eq(b"recovery-preserve-marker".to_vec()),
-            user_kv::value_enc.eq(b"preserve-marker-value".to_vec()),
+            user_instructions::uuid.eq(Uuid::new_v4()),
+            user_instructions::user_id.eq(user.uuid),
+            user_instructions::name_enc.eq(Some(b"recovery-preserve-marker".to_vec())),
+            user_instructions::prompt_enc.eq(b"preserve-marker-value".to_vec()),
+            user_instructions::prompt_tokens.eq(1),
+            user_instructions::is_default.eq(false),
         ))
-        .returning(user_kv::id)
+        .returning(user_instructions::id)
         .get_result(conn)
         .expect("marker row should insert")
 }
 
-fn kv_marker_exists(app_state: &AppState, user_id: Uuid, marker_id: i64) -> bool {
+fn private_marker_exists(app_state: &AppState, user_id: Uuid, marker_id: i64) -> bool {
     let conn = &mut app_state
         .db
         .get_pool()
         .get()
         .expect("test database connection should be available");
-    user_kv::table
-        .filter(user_kv::id.eq(marker_id))
-        .filter(user_kv::user_id.eq(user_id))
+    user_instructions::table
+        .filter(user_instructions::id.eq(marker_id))
+        .filter(user_instructions::user_id.eq(user_id))
         .count()
         .get_result::<i64>(conn)
         .expect("marker lookup should work")
@@ -1690,7 +1691,7 @@ async fn password_reset_v2_rejects_invalid_passwords_without_consuming_proof_or_
         let seed_before = app_state
             .decrypt_seed_for_auth_context(&fixture.user, &fixture.auth_context)
             .unwrap();
-        let marker = insert_kv_marker(app_state, &fixture.user);
+        let marker = insert_private_marker(app_state, &fixture.user);
         let code = enroll_recovery_over_authenticated_seed(
             app_state,
             &fixture.user,
@@ -1755,7 +1756,7 @@ async fn password_reset_v2_rejects_invalid_passwords_without_consuming_proof_or_
                 wrap_after.recovery_last_used_at,
                 wrap_before.recovery_last_used_at
             );
-            assert!(kv_marker_exists(app_state, fixture.user.uuid, marker));
+            assert!(private_marker_exists(app_state, fixture.user.uuid, marker));
         }
 
         assert!(app_state
@@ -1792,7 +1793,7 @@ async fn password_reset_v2_rejects_invalid_passwords_without_consuming_proof_or_
             "the chosen reset mode must retain its seed-preservation semantics"
         );
         assert_eq!(
-            kv_marker_exists(app_state, fixture.user.uuid, marker),
+            private_marker_exists(app_state, fixture.user.uuid, marker),
             preserving
         );
         assert_eq!(
@@ -1820,7 +1821,7 @@ async fn password_reset_v2_preserving_completion_preserves_seed_wrap_and_encrypt
         .expect("authenticated seed should open before the reset");
     let (oauth_context, api_key_id) =
         linked_credentials_fixture(app_state, &fixture.user, &seed_before);
-    let marker = insert_kv_marker(app_state, &fixture.user);
+    let marker = insert_private_marker(app_state, &fixture.user);
     let code_display =
         enroll_recovery_over_authenticated_seed(app_state, &fixture.user, &fixture.auth_context)
             .await;
@@ -1939,7 +1940,7 @@ async fn password_reset_v2_preserving_completion_preserves_seed_wrap_and_encrypt
 
     // Existing seed-key-encrypted data is untouched by a preserving reset.
     assert!(
-        kv_marker_exists(app_state, fixture.user.uuid, marker),
+        private_marker_exists(app_state, fixture.user.uuid, marker),
         "preserving reset must not delete user-private data"
     );
 
@@ -2159,7 +2160,7 @@ async fn password_reset_v2_destructive_completion_reuses_destructive_behavior_wi
         .expect("authenticated seed should open before the reset");
     let (oauth_context, api_key_id) =
         linked_credentials_fixture(app_state, &fixture.user, &seed_before);
-    let marker = insert_kv_marker(app_state, &fixture.user);
+    let marker = insert_private_marker(app_state, &fixture.user);
     // Recovery is enrolled, so destructive completion must remove it and
     // create no replacement.
     enroll_recovery_over_authenticated_seed(app_state, &fixture.user, &fixture.auth_context).await;
@@ -2254,7 +2255,7 @@ async fn password_reset_v2_destructive_completion_reuses_destructive_behavior_wi
         "destructive reset must delete the enrolled recovery wrap"
     );
     assert!(
-        !kv_marker_exists(app_state, fixture.user.uuid, marker),
+        !private_marker_exists(app_state, fixture.user.uuid, marker),
         "destructive reset must delete user-private data"
     );
     assert!(reset_request_by_id(app_state, selected.id).is_reset);
@@ -2791,7 +2792,7 @@ async fn legacy_password_reset_confirm_retains_destructive_contract_without_reco
     let seed_before = app_state
         .decrypt_seed_for_auth_context(&fixture.user, &fixture.auth_context)
         .expect("authenticated seed should open before the reset");
-    let marker = insert_kv_marker(app_state, &fixture.user);
+    let marker = insert_private_marker(app_state, &fixture.user);
     // Recovery is enrolled, so the destructive reset must remove it and
     // create no replacement.
     enroll_recovery_over_authenticated_seed(app_state, &fixture.user, &fixture.auth_context).await;
@@ -2864,7 +2865,7 @@ async fn legacy_password_reset_confirm_retains_destructive_contract_without_reco
         "destructive reset must delete the enrolled recovery wrap"
     );
     assert!(
-        !kv_marker_exists(app_state, fixture.user.uuid, marker),
+        !private_marker_exists(app_state, fixture.user.uuid, marker),
         "destructive reset must delete user-private data"
     );
     assert!(
