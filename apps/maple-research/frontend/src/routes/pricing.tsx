@@ -48,6 +48,8 @@ import { usePricingPortal } from "@/billing/usePricingPortal";
 // File type constants for upload features
 const SUPPORTED_IMAGE_FORMATS = [".jpg", ".png", ".webp"];
 const SUPPORTED_DOCUMENT_FORMATS = [".pdf", ".doc", ".docx", ".txt", ".md"];
+// Mirrors the billing server's 20% Bitcoin yearly window (ends 2027-01-01 08:00 UTC); billing decides the actual charge.
+const BITCOIN_YEARLY_PROMO_END_MS = 1_798_790_400_000;
 const pricingPageClassName =
   "min-h-dvh bg-[#e2e2e2] py-12 pt-10 text-[#221a18] dark:bg-background dark:text-foreground sm:pt-14";
 
@@ -1022,7 +1024,8 @@ function LegacyPricingPage() {
                 // Determine active discount percentage
                 const promoDiscountPercent = discount?.active ? discount.percent_off : 0;
                 const promoDurationMonths = discount?.active ? discount.duration_months : undefined;
-                const bitcoinYearlyDiscountPercent = 10;
+                const bitcoinYearlyDiscountPercent =
+                  Date.now() < BITCOIN_YEARLY_PROMO_END_MS ? 20 : 10;
 
                 // Use promo discount if active, otherwise fall back to Bitcoin yearly discount
                 const effectiveDiscountPercent =
