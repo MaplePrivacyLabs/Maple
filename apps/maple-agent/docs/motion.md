@@ -58,6 +58,10 @@ that spring takes to come to rest from a standstill.
 | `TOGGLE` | 150 ms | ease-out cubic | 230 ms | switches, checkboxes, chevrons, icon swaps, status changes |
 | `ENTER` | 180 ms | ease-out quint | 270 ms | live transcript rows, notices and cards above the composer, dialogs |
 | `PANEL` | 200 ms | ease-out cubic | 320 ms | sidebar, composer expand and shrink |
+| `FLOAT` | 280 ms | ease-out expo | 420 ms | controls floating over the transcript coming in: the date chip, the jump button and its count |
+| `FLOAT_OUT` | 180 ms | ease-out expo | 270 ms | the same controls leaving: quicker and half as far |
+| `ATTENTION` | 600 ms | ease-out quint | 900 ms | a flourish that draws the eye to a change in place: the jump button's count brightening and its halo |
+| `glide(distance)` | 260–420 ms | ease-out quint | 390–630 ms | the transcript scrolling itself to the end, by distance (`GLIDE` is the longest) |
 | `resize(distance)` | 120–200 ms | ease-out cubic | 190–320 ms | text fields growing and shrinking with their text, by distance |
 
 `DAMPING_RATIO` sets how every spring is damped. At 1 a spring is the
@@ -105,6 +109,12 @@ and a plain title.
 | Sidebar collapse | width eases, `PANEL` | same, reversed |
 | Task status in the sidebar, project folders | indicators and folder icons cross-fade, `TOGGLE` | same |
 | A running task in the sidebar | grey dot breathes, `RUNNING_BREATH` (2.4 s); on dark a soft band crosses the title, then rests, `RUNNING_SHINE` (4.8 s) | stops at once when the run ends |
+| Date chip over the transcript's top edge, while scrolling back, or loading older history away from the end | fades and settles from 6 px above, `FLOAT`; its words follow the scroll at once | fades and drifts 3 px up, `FLOAT_OUT`, 1.2 s after scrolling stops or 0.4 s after reading down |
+| Jump button over the transcript's bottom edge, while scrolled up | fades and settles from 6 px below, `FLOAT` | fades and drifts 3 px down, `FLOAT_OUT`, also as a click starts its glide |
+| Jump button opening to say what happened below (Maple working, new replies, a failed run) | width leads, `FLOAT`, and the words fade in over its second half; the round button's mark cross-fades, `TOGGLE`; a soft red halo once as it turns to a failure, `ATTENTION` | the words fade over the first half of the width closing, then the mark returns; new replies announce once, later ones only tick the count; Maple working is said once per run |
+| Jump button's count | one badge slides between the round button's corner and the open chip's lead, `FLOAT`, its ring fading inside the chip; its number morphs and the badge brightens when it changes, `ATTENTION` | fades, `FLOAT_OUT` |
+| Hover or keyboard focus on the jump button | the pointer opens it after 60 ms, so a passing pointer does not; focus opens it at once | closes 220 ms after the pointer or focus leaves |
+| Jump to latest | the last stretch glides, at most 0.6 of the view, `glide(distance)`; anything else that moves the list (a wheel, a press, keys, the scrollbar) takes over; while the latest page reloads instead, the button shows a spinner and says Loading history; with reduced motion it lands at once | — |
 
 The turn's line stays informational and keeps one clock for the whole turn.
 Each activity chunk has its own disclosure; folding one leaves the other
