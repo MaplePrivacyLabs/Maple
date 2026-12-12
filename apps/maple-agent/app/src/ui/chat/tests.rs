@@ -17331,6 +17331,78 @@ mod state_tests {
             });
         }
 
+        /// A steer sent while the run works stays on screen, in the bubble
+        /// its row will replace, until the agent takes it at its next
+        /// step: it never vanishes between the send and that row.
+        #[gpui::test]
+        fn message_sent_during_a_run_stays_until_its_row_lands(cx: &mut TestAppContext) {
+            use maple_agent::agent::AgentRunEvent;
+            let (chat, cx) = chat_window(cx, |this, _| {
+                this.selected_session = Some("s1".into());
+                this.replace_timeline(vec![user_item("old", "earlier")]);
+                this.active_runs.insert("s1".into(), "run-1".into());
+                this.steer_active_run_messages = true;
+            });
+            chat.update(cx, |this, cx| {
+                let composer = this.composer.clone().unwrap();
+                composer.update(cx, |input, cx| input.set_text("also check the logs", cx));
+                this.send_inner(cx);
+                assert!(this.composer_text(cx).unwrap().is_empty());
+                let (id, preview) = this.sending_previews.iter().next().unwrap();
+                assert!(preview.body_visible(), "the bubble shows at once");
+                let id = id.clone();
+                // The host admits it into the run that is working.
+                this.acknowledge_send_preview(&id, "run-1");
+                assert!(this.sending_previews[&id].body_visible());
+            });
+            redraw_chat(&chat, cx);
+            assert!(cx.debug_bounds("pending-send-body").is_some());
+            chat.update(cx, |this, cx| {
+                // The run's own step, before the agent takes the message.
+                this.handle_run_event(
+                    "s1",
+                    "run-1",
+                    AgentRunEvent::TimelineItem(item("tool", "tool", None)),
+                    cx,
+                );
+                assert!(
+                    this.has_send_feedback(),
+                    "a step of the run does not retire the waiting message"
+                );
+                this.handle_run_event(
+                    "s1",
+                    "run-1",
+                    AgentRunEvent::TimelineItem(user_item("sent", "also check the logs")),
+                    cx,
+                );
+                assert!(this.sending_previews.is_empty(), "its row took over");
+            });
+            redraw_chat(&chat, cx);
+            assert!(cx.debug_bounds("pending-send-body").is_none());
+        }
+
+        /// A run that stopped while the app was disconnected put the steer
+        /// back in the queue; recovery must not leave its bubble behind.
+        #[gpui::test]
+        fn a_steer_whose_run_ended_offline_leaves_no_bubble(cx: &mut TestAppContext) {
+            let chat = screen(cx);
+            chat.update(cx, |this, _| {
+                this.selected_session = Some("s1".into());
+                this.active_runs.insert("s1".into(), "run-1".into());
+                let mut steer = sending::SendPreview::new(Some("s1".into()), "also this", &[])
+                    .capture_timeline(&this.timeline)
+                    .after_current_step();
+                steer.prepare_ack_for_test("run-1");
+                this.sending_previews.insert("steer".into(), steer);
+                this.retire_orphaned_steer_previews();
+                assert!(this.has_send_feedback(), "its run still works");
+
+                this.active_runs.remove("s1");
+                this.retire_orphaned_steer_previews();
+                assert!(this.sending_previews.is_empty());
+            });
+        }
+
         #[gpui::test]
         fn queued_or_steering_admission_needs_no_new_user_row(cx: &mut TestAppContext) {
             let chat = screen(cx);

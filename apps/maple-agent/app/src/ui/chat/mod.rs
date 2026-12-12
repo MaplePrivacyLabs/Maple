@@ -5776,7 +5776,12 @@ impl ChatScreen {
         };
         self.sending_previews.insert(
             send_id.clone(),
-            if run_active || request.queue_id.is_some() {
+            // A steer has nowhere else to show while the run works, so its
+            // bubble stays where its row will land. Other sends during a
+            // run become chips in the queue above the composer.
+            if request.steer && request.queue_id.is_none() {
+                preview.after_current_step()
+            } else if run_active || request.queue_id.is_some() {
                 preview.status_only()
             } else {
                 preview
@@ -7127,6 +7132,7 @@ impl ChatScreen {
                         }
                         this.refresh_sessions(cx);
                         this.replay_after_reconnect(events, cx);
+                        this.retire_orphaned_steer_previews();
                         this.host_recovery.unavailable = false;
                         this.runtime_error_reason = None;
                         this.runtime_error = None;
