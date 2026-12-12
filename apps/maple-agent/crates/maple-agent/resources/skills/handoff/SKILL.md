@@ -23,6 +23,7 @@ metadata:
    independent work. Maple reports questions and completion. Do not poll.
 5. Reply with `agent_send` using the same `provider` and `agent_id`. Ask the
    user only about decisions that require their input.
-6. On completion, call `agent_status` once. Inspect the changes yourself,
-   check for refused actions and verify the acceptance criteria. Use
-   `agent_send` for any follow-up.
+6. Use the returned result or Maple's completion message. Call `agent_status`
+   only to recheck state if needed. Inspect the changes yourself, check for
+   refused actions and verify the acceptance criteria. Use `agent_send` for
+   any follow-up.
