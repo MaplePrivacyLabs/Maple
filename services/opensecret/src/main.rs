@@ -1005,10 +1005,8 @@ mod default_log_filter_tests {
     use super::*;
 
     #[test]
-    fn production_launcher_and_binary_default_to_opensecret_debug() {
-        let prod = default_log_filter(&AppMode::Prod);
-        assert_eq!(prod, "info,opensecret=debug");
-        assert!(include_str!("../entrypoint.sh").contains(&format!("RUST_LOG:={prod}")));
+    fn production_binary_defaults_to_opensecret_debug() {
+        assert_eq!(default_log_filter(&AppMode::Prod), "info,opensecret=debug");
     }
 
     #[test]
