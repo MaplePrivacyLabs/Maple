@@ -25,34 +25,29 @@ separate choices; publishing does not update application dependencies.
 
 ## Consumer version policy
 
-Maple's client apps build the in-tree SDK and stay there; do not pin them to a
-published version (decided 2026-11-03). The Research frontend takes
-`@mapleai/sdk` from `file:../../../sdk`, and frontend preparation builds it.
-`proxy`, `apps/maple-agent` and the Research native shell take `maple-sdk` from
-`sdk/rust` through a `path` dependency plus a root `[patch.crates-io]` entry (so
-the embedded proxy's registry requirement resolves to the same source) and commit
-the resulting lockfiles. SDK changes are usable in this repository as soon as they
-merge, and an SDK change selects Research's checks in CI. Publication serves
-external SDK users and does not gate in-repo consumers. A local package version
-does not freeze its source, so read the monorepo commit, not the SDK version, to
-identify what a client shipped.
+Record the monorepo commit for in-tree consumers. The package version alone
+cannot identify what shipped. Publication is independent of these builds.
 
-The reusable proxy library keeps a compatible SDK requirement so an external
-embedding application can choose a published version. Auth is the one exception:
-it is deployed separately and
-[pins an exact published version](pages-deployments.md), upgraded only through
-its own manifest and lockfile. An SDK publication does not automatically upgrade
-it, and an older published pin is not a reason to block an unrelated client
-release.
+- Research's frontend builds `@mapleai/sdk` from `file:../../../sdk` during
+  frontend preparation.
+- Work and native Research use a direct path to `sdk/rust` with the SDK's
+  default `push` feature disabled. The desktop apps embed the local proxy
+  with its default `cli` feature disabled.
+- The proxy declares a compatible registry dependency on `maple-sdk` with
+  defaults off. The standalone proxy, Work and native Research each use
+  `[patch.crates-io]` at their Cargo root to resolve it to `sdk/rust`.
+  Keep each lockfile in sync. External consumers can use the published crate.
 
-Research and Auth resolve transitive `zod` dependencies to `4.6.7` for
+[Auth](pages-deployments.md) deploys separately and pins an exact published
+SDK version. Upgrade its manifest and lockfile explicitly. An older Auth pin
+does not block an unrelated client release.
+
+Research and Auth pin transitive `zod` to `4.6.7` for
 [GHSA-mrhx-c7xc-m3w5](https://github.com/advisories/GHSA-mrhx-c7xc-m3w5).
-This removes Zod 3 from their installed dependency graphs, but older published
-`@mapleai/sdk` versions also embed Zod 3 in their JavaScript bundles. A
-consumer resolution cannot replace that embedded code. A clean Bun audit
-therefore proves only the resolved graph; complete remediation requires
-rebuilding and publishing the SDK with the patched dependency, then updating
-Auth's pin.
+The in-tree SDK no longer imports Zod directly. Older published SDK bundles
+can still contain Zod 3. A Bun audit of the consumer graph cannot check
+bundled code. To remove it from Auth, verify and publish the rebuilt SDK,
+then upgrade Auth's pin.
 
 Before releasing a client, proxy, or CLI, inspect what that consumer will
 actually ship. For Research's frontend, confirm the `@mapleai/sdk` entry in both
@@ -197,11 +192,13 @@ proxy version instead of publishing a crate the release did not ship. The two
 crates serialize separately, so a proxy run waiting for approval does not hold
 back an SDK publication.
 
-To start it by hand, for example to retry:
+For a manual dry run, set `proxy_version` to the proxy version from the
+intended stable release. Verify the two conditions above first. This checks
+the package without retrying publication.
 
 ```sh
 gh workflow run sdk-publish-rust.yml --repo MaplePrivacyLabs/Maple --ref master \
-  --raw-field package=maple-proxy --raw-field version=0.5.1 \
+  --raw-field package=maple-proxy --raw-field "version=${proxy_version:?}" \
   --raw-field mode=trusted --raw-field dry_run=true
 ```
 

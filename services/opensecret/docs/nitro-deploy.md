@@ -313,6 +313,11 @@ email configuration as described in [the hosted startup checks](development-cont
 A missing or inconsistent required setting stops startup. Provision configuration
 before deployment. The hosted process does not seed or repair it.
 
+For [legacy key-value retirement](account-deletion.md#retiring-the-legacy-key-value-table),
+verify the new enclave on every origin in the target environment before the
+separately authorized migration. Older images still need `user_kv` during
+destructive password resets.
+
 The named Nix outputs are the only supported OpenSecret application EIF build
 path. The parent-instance credential requester and logging containers described
 later in this guide are operational services, not EIF build inputs.
@@ -1788,9 +1793,18 @@ Add a policy to your EC2's IAM role with this info:
 }
 ```
 
-## Resend key
+## Hosted OAuth and email
 
-After the DB is initialized, we need to store the resend api key encrypted to the enclave KMS key.
+Dev and Prod compile public OAuth settings into the enclave. Startup verifies
+the Google, GitHub and Apple credentials in `org_project_secrets` against
+environment-specific pins. Follow [hosted configuration](oauth-callbacks.md#hosted-configuration)
+for callback changes and credential rotation.
+
+### Resend key
+
+The following entry configures the enclave-level key. Hosted startup also
+requires a separate [project Resend credential](development-contracts.md#hosted-startup-and-compatibility)
+whose encrypted envelope matches the environment's pin.
 
 ```sh
 echo -n "API_KEY" | base64 -w 0
@@ -1809,89 +1823,7 @@ INSERT INTO enclave_secrets (key, value)
 VALUES ('resend_api_key', decode('your_base64_string', 'base64'));
 ```
 
-## Github oauth info
-
-After the DB is initialized, we need to store the github secret key encrypted to the enclave KMS key.
-
-### Github secret
-
-```sh
-echo -n "GITHUB_SECRET" | base64 -w 0
-```
-
-Take that output and encrypt to the KMS key, from a machine that has encrypt access to the key:
-
-```sh
-aws kms encrypt --key-id "KEY_ARN" --plaintext "BASE64_KEY" --query CiphertextBlob --output text
-```
-
-Take that encrypted base64 and insert it into the `enclave_secrets` table with key as `github_client_secret` and value as the base64.
-
-```sql
-INSERT INTO enclave_secrets (key, value)
-VALUES ('github_client_secret', decode('your_base64_string', 'base64'));
-```
-
-### Github client id
-
-```sh
-echo -n "GITHUB_CLIENT_ID" | base64 -w 0
-```
-
-Take that output and encrypt to the KMS key, from a machine that has encrypt access to the key:
-
-```sh
-aws kms encrypt --key-id "KEY_ARN" --plaintext "BASE64_KEY" --query CiphertextBlob --output text
-```
-
-Take that encrypted base64 and insert it into the `enclave_secrets` table with key as `github_client_id` and value as the base64.
-
-```sql
-INSERT INTO enclave_secrets (key, value)
-VALUES ('github_client_id', decode('your_base64_string', 'base64'));
-```
-
-## Google oauth info
-
-After the DB is initialized, we need to store the google secret key encrypted to the enclave KMS key.
-
-### Google secret
-
-```sh
-echo -n "GOOGLE_SECRET" | base64 -w 0
-```
-
-Take that output and encrypt to the KMS key, from a machine that has encrypt access to the key:
-
-```sh
-aws kms encrypt --key-id "KEY_ARN" --plaintext "BASE64_KEY" --query CiphertextBlob --output text
-```
-
-Take that encrypted base64 and insert it into the `enclave_secrets` table with key as `google_client_secret` and value as the base64.
-
-```sql
-INSERT INTO enclave_secrets (key, value)
-VALUES ('google_client_secret', decode('your_base64_string', 'base64'));
-```
-
-### Google client id
-
-```sh
-echo -n "GOOGLE_CLIENT_ID" | base64 -w 0
-```
-
-Take that output and encrypt to the KMS key, from a machine that has encrypt access to the key:
-
-```sh
-aws kms encrypt --key-id "KEY_ARN" --plaintext "BASE64_KEY" --query CiphertextBlob --output text
-```
-
-Take that encrypted base64 and insert it into the `enclave_secrets` table with key as `google_client_id` and value as the base64.
-
-```sql
-INSERT INTO enclave_secrets (key, value)
-VALUES ('google_client_id', decode('your_base64_string', 'base64'));
-```
+## Other enclave settings
 
 ### SQS Queue URL
 
@@ -1907,11 +1839,11 @@ Take that output and encrypt to the KMS key, from a machine that has encrypt acc
 aws kms encrypt --key-id "KEY_ARN" --plaintext "BASE64_URL" --query CiphertextBlob --output text
 ```
 
-Take that encrypted base64 and insert it into the `enclave_secrets` table with key as `sqs_queue_ai_events_url` and value as the base64.
+Store the encrypted URL under the exact key the events publisher reads.
 
 ```sql
 INSERT INTO enclave_secrets (key, value)
-VALUES ('sqs_queue_ai_events_url', decode('your_base64_string', 'base64'));
+VALUES ('sqs_queue_maple_events_url', decode('your_base64_string', 'base64'));
 ```
 
 #### SQS Permissions
@@ -1938,7 +1870,7 @@ Add this policy to your EC2's IAM role to allow SQS access:
 
 Replace `YOUR_ACCOUNT_ID` with your AWS account ID and adjust the queue name pattern if needed.
 
-#### Billing API Key
+### Billing API Key
 
 ```sh
 echo -n "BILLING_API_KEY" | base64 -w 0
@@ -1957,7 +1889,7 @@ INSERT INTO enclave_secrets (key, value)
 VALUES ('billing_api_key', decode('your_base64_string', 'base64'));
 ```
 
-#### Billing Server URL
+### Billing Server URL
 
 ```sh
 echo -n "BILLING_SERVER_URL" | base64 -w 0
@@ -1976,7 +1908,7 @@ INSERT INTO enclave_secrets (key, value)
 VALUES ('billing_server_url', decode('your_base64_string', 'base64'));
 ```
 
-#### Kagi API Key
+### Kagi API Key
 
 After the DB is initialized, we need to store the Kagi Search API key encrypted to the enclave KMS key.
 
@@ -1997,7 +1929,7 @@ INSERT INTO enclave_secrets (key, value)
 VALUES ('kagi_api_key', decode('your_base64_string', 'base64'));
 ```
 
-#### os-flags API Key
+### os-flags API Key
 
 After the DB is initialized, we need to store the os-flags API key encrypted to the enclave KMS key.
 
@@ -2018,7 +1950,7 @@ INSERT INTO enclave_secrets (key, value)
 VALUES ('os_flags_api_key', decode('your_base64_string', 'base64'));
 ```
 
-#### os-flags Base URL (optional)
+### os-flags Base URL (optional)
 
 If you want to override the default os-flags base URL, store it (encrypted) under the `os_flags_base_url` key. If omitted, the server will default to:
 - `https://flags.opensecret.cloud` for prod
@@ -2060,7 +1992,7 @@ Take that value and insert into SecretsManager with the appropriate name:
 - `opensecret_dev_database_url` for dev environment
 - `opensecret_prod_database_url` for prod environment
 
-#### Continuum API Key
+### Continuum API Key
 Need to store the continuum api string encrypted to the enclave.
 
 ```sh
@@ -2077,7 +2009,7 @@ Take that value and insert into SecretsManager with the appropriate name:
 - `continuum_proxy_dev_api_key` for dev environment
 - `continuum_proxy_prod_api_key` for prod environment
 
-#### Tinfoil API Key
+### Tinfoil API Key
 
 Store the Tinfoil API key encrypted to the enclave. The existing
 `tinfoil_proxy_*` secret names remain unchanged for deployment compatibility,

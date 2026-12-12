@@ -112,9 +112,8 @@ The client uses the backend's transport-v2 crypto/envelope primitives with local
 mock attestation and transcript checks. It does not verify Nitro certificates
 or exercise SDK/GUI integration. Production attestation/PCRs, external provider
 delivery, deployed rate limits, and production log hygiene require separate
-evidence. The migration down/up check runs before recovery enrollment; it does
-not establish populated rollback safety, since the down migration rejects
-existing recovery rows.
+evidence. The private cluster redoes only the latest migration before
+recovery enrollment. This does not prove rollback with populated recovery rows.
 
 ## Logging
 

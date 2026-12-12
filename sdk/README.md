@@ -210,15 +210,18 @@ await os.initiateGitHubAuth(inviteCode, `${window.location.origin}/auth/github/c
 await os.initiateAppleAuth(inviteCode, `${window.location.origin}/auth/apple/callback`);
 ```
 
-The SDK forwards a supplied URL unchanged as `redirect_url`; an omitted
-argument keeps the existing request shape. The backend validates exact
-membership in that project's provider settings. Its platform settings types
-also expose `additional_redirect_urls?: string[] | null`: when the provider
-object is supplied, omission or `null` preserves the list and `[]` clears it.
-See the [backend contract](https://github.com/MaplePrivacyLabs/Maple/blob/master/services/opensecret/docs/oauth-callbacks.md).
+The SDK forwards a supplied URL unchanged as `redirect_url`. An omitted
+argument preserves the request shape. The backend requires an exact match.
 
-Deploy backend callback-selection support and register the URL with the
-provider before selecting a non-default callback. An older backend ignores
+- Local platform settings accept `additional_redirect_urls?: string[] | null`.
+  When supplying the provider object, omit the field or use `null` to keep
+  the list. Use `[]` to clear it.
+- Dev and Prod compile the [callback list](https://github.com/MaplePrivacyLabs/Maple/blob/master/services/opensecret/docs/oauth-callbacks.md#hosted-configuration)
+  into the enclave. Changes require a release. Hosted OAuth settings are
+  read-only.
+
+Register the URL with the provider and verify backend support before
+selecting a non-default callback. An older backend ignores
 the new field and uses its default; the SDK does not silently retry with a
 different callback. Native Apple sign-in and the Rust SDK are unchanged.
 

@@ -141,11 +141,11 @@ localize native OAuth. The Dev auth-origin parser requires canonical HTTPS;
 setting it to a loopback HTTP URL is not a supported local OAuth setup.
 
 Research web keeps its built-in auth and explicitly selects its current origin's
-`/auth/<provider>/callback`. Register that exact URL with the provider and in the
-backend's callback allowlist before deploying on another hostname; unregistered
-previews or localhost fail at initiation instead of falling back to another
-origin. Existing backend defaults stay unchanged. Changing the native entry does
-not move web sign-in or redirect older installed clients. The independent
+`/auth/<provider>/callback`. Register that exact URL with the provider and
+allow it in the backend. Changing the [hosted callback list](../services/opensecret/docs/oauth-callbacks.md#hosted-configuration)
+requires an enclave release. Unregistered previews or localhost fail at
+initiation. Changing the native entry leaves web sign-in and older installed
+clients on their existing routes. The independent
 [Auth app](../apps/maple-auth/README.md) has its own SDK pin, configuration,
 routes, and publisher. Follow source and the applicable component guide for
 actual callback support rather than inferring it from a hostname.

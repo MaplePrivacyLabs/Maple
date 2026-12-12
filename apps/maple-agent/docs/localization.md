@@ -42,10 +42,9 @@ there is no separate plaintext preference.
 
 ## Adding UI text
 
-Catalogs live in `app/locales/{locale}/app.ftl`. `fluent-templates` embeds them
-at compile time; there is no runtime catalog directory or disk access. The
-existing Nix fileset includes `app/`; `build.rs` tracks the catalog directory,
-including additions/removals. `fluent-bundle` supplies typed argument values.
+[CATALOGS](../app/src/ui/i18n.rs) embeds each `app/locales/{locale}/app.ftl`
+with `include_str!`. The Nix fileset includes `app/`, and `build.rs` tracks
+the catalog directory. `fluent-bundle` supplies typed argument values.
 
 - Use stable module-prefixed message IDs, such as `update-confirmation-title`.
 - Use `ui::i18n::tr("message-id")` for plain labels. Each resolved label is cached
@@ -98,10 +97,10 @@ do not count. The record cannot tell whether anyone translated anything, so
 reviewers should expect each changed revision line to come with a changed
 translation.
 
-A partial catalog can fall back safely at runtime, but it is not enabled or
-shipped until completeness checks pass. To add a language, add its complete
-catalog and native `language-name`, register it in `i18n::LANGUAGES`, then run
-`just translations-reviewed <locale>`.
+To add a language, supply the complete catalog and native `language-name`.
+Register it in both `CATALOGS` and `LANGUAGES`, include it in the
+[parameterized formatting test](../app/src/ui/i18n/tests.rs), then run
+`just translations-reviewed <locale>` after reviewing the translations.
 Validate layout, font fallback, bidi marks, and platform-native language
 metadata before production enablement. Spanish currently has Linux preview
 evidence only; macOS/Windows runtime checks remain separate. The macOS bundle
