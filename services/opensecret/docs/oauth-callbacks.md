@@ -5,6 +5,32 @@ contract lets browser clients on different origins finish sign-in on the
 origin that started it. It does not change the default callback or require
 existing clients to send a new field.
 
+## Hosted configuration
+
+Both hosted modes use a snapshot verified before serving requests. Web
+authorization, callback exchange, Apple web and native audience checks, and
+the platform settings read use that same snapshot. Changes to database
+rows cannot replace it. Local integration tests retain dynamic settings.
+
+The release pin is SHA-256 over the following bytes in order.
+
+1. ASCII `opensecret-maple-oauth-v1` and one zero byte.
+2. Compact UTF-8 JSON of `[mode, [org_id, org_uuid, project_id, project_uuid, client_id], settings]`.
+   Use lowercase `dev` or `prod` and the Rust `OAuthSettings` serialization
+   order. Sort additional callback and Apple native audience lists and omit
+   empty lists for hashing. Keep the default URL separate and preserve
+   exact strings. The typed settings include all enable flags, provider
+   client IDs, Apple team ID and key ID.
+3. The three 32-byte `pin_v1` digests in Google, GitHub, Apple order,
+   decoded from hex. Google and GitHub hash the provider-specific prefix
+   `opensecret-oauth-pin-v1:<provider>:` followed by the client secret bytes.
+   Apple hashes the P-256 public key in DER SubjectPublicKeyInfo format.
+
+Check the synthetic digest vector when changing serialization. For a planned
+rotation, prepare a reviewed release with the approved values and coordinate
+the database change before booting a replacement. A previous image will
+require its matching configuration if restarted. Never publish raw keys.
+
 ## Provider settings
 
 The encrypted route

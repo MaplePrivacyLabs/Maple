@@ -27,6 +27,30 @@ Billing mirror cleanup is a separate concern. Self-serve account deletion
 (`confirm_account_deletion`) calls billing synchronously before deleting the
 OpenSecret user; operator incident removals handle billing cleanup separately.
 
+## Retiring the legacy key-value table
+
+Migration `20261212000001` permanently removes `public.user_kv` and its
+trigger function. Wait until the new enclave is ready for the target
+environment and the drop is the only pending migration. Run
+`diesel migration run` against Dev immediately before the Dev upgrade.
+Leave Prod untouched until the Prod upgrade is ready, then repeat there.
+Verify both objects are gone and start that environment's rollout immediately.
+
+Between the drop and the last origin switching over, destructive password
+resets on older images fail and roll back because they still issue a delete
+against the removed table. The new image skips that delete. Normal account
+deletion uses the user foreign-key cascade and does not issue that query.
+
+```sql
+SELECT to_regclass('public.user_kv') IS NULL AS table_removed,
+       to_regprocedure('public.update_user_kv_updated_at()') IS NULL AS function_removed;
+```
+
+A lock timeout or dependent object aborts the transaction. Resolve the cause
+before retrying. If rolling back to an older image, revert this migration
+to restore destructive resets. The down migration restores the empty schema,
+including the foreign key, indexes and trigger. It cannot restore deleted rows.
+
 ## Applying the concurrent index migrations safely
 
 OpenSecret service startup does **not** run Diesel schema migrations

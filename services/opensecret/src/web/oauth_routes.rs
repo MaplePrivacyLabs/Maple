@@ -286,8 +286,7 @@ async fn get_project_oauth_client(
 ) -> Result<BasicClient, ApiError> {
     // Get project OAuth settings
     let oauth_settings = app_state
-        .db
-        .get_project_oauth_settings(project_id)?
+        .project_oauth_settings(project_id)?
         .ok_or_else(|| {
             error!("OAuth settings not found for project");
             ApiError::BadRequest
@@ -298,23 +297,13 @@ async fn get_project_oauth_client(
         "github" => {
             let enabled = oauth_settings.github_oauth_enabled;
             let settings = oauth_settings.github_oauth_settings;
-            let secret = app_state
-                .db
-                .get_org_project_secret_by_key_name_and_project(
-                    PROJECT_GITHUB_OAUTH_SECRET,
-                    project_id,
-                )?;
+            let secret = app_state.project_oauth_secret(PROJECT_GITHUB_OAUTH_SECRET, project_id)?;
             (enabled, settings, secret)
         }
         "google" => {
             let enabled = oauth_settings.google_oauth_enabled;
             let settings = oauth_settings.google_oauth_settings;
-            let secret = app_state
-                .db
-                .get_org_project_secret_by_key_name_and_project(
-                    PROJECT_GOOGLE_OAUTH_SECRET,
-                    project_id,
-                )?;
+            let secret = app_state.project_oauth_secret(PROJECT_GOOGLE_OAUTH_SECRET, project_id)?;
             (enabled, settings, secret)
         }
         "apple" => {
@@ -330,12 +319,7 @@ async fn get_project_oauth_client(
                 }
             }
 
-            let secret = app_state
-                .db
-                .get_org_project_secret_by_key_name_and_project(
-                    PROJECT_APPLE_OAUTH_SECRET,
-                    project_id,
-                )?;
+            let secret = app_state.project_oauth_secret(PROJECT_APPLE_OAUTH_SECRET, project_id)?;
 
             // Convert AppleOAuthSettings to OAuthProviderSettings for the tuple
             let standard_settings = apple_settings.as_ref().map(|apple| OAuthProviderSettings {
@@ -666,8 +650,7 @@ pub async fn oauth_callback(
         // We need to regenerate the JWT here
         // First get the project OAuth settings again
         let oauth_settings = app_state
-            .db
-            .get_project_oauth_settings(project.id)?
+            .project_oauth_settings(project.id)?
             .ok_or_else(|| {
                 error!("OAuth settings not found for project");
                 ApiError::BadRequest
@@ -684,8 +667,7 @@ pub async fn oauth_callback(
 
         // Decrypt the private key again
         let secret = app_state
-            .db
-            .get_org_project_secret_by_key_name_and_project(PROJECT_APPLE_OAUTH_SECRET, project.id)?
+            .project_oauth_secret(PROJECT_APPLE_OAUTH_SECRET, project.id)?
             .ok_or_else(|| {
                 error!("Apple OAuth secret not found");
                 ApiError::BadRequest
@@ -931,13 +913,13 @@ pub async fn oauth_callback(
             })?;
 
             // Get project OAuth settings first
-            let oauth_settings = app_state
-                .db
-                .get_project_oauth_settings(project.id)?
-                .ok_or_else(|| {
-                    error!("OAuth settings not found for project");
-                    ApiError::BadRequest
-                })?;
+            let oauth_settings =
+                app_state
+                    .project_oauth_settings(project.id)?
+                    .ok_or_else(|| {
+                        error!("OAuth settings not found for project");
+                        ApiError::BadRequest
+                    })?;
 
             // Get Apple client ID from project OAuth settings
             let mut client_id = oauth_settings
@@ -1394,8 +1376,7 @@ pub async fn handle_apple_native_signin(
 
     // Get project OAuth settings
     let oauth_settings = app_state
-        .db
-        .get_project_oauth_settings(project.id)?
+        .project_oauth_settings(project.id)?
         .ok_or_else(|| {
             error!("OAuth settings not found for project");
             ApiError::BadRequest

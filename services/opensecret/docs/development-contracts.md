@@ -287,11 +287,17 @@ refresh, profile, reading existing encrypted data, and billing with both a
 Free and a Pro account before rollout. The disposable database tests also
 exercise the hosted router with the same signing key and pre-existing wraps.
 
-Hosted startup validates the approved Resend sender and complete verification
-base URL. It reads the project's OAuth settings and decrypts each enabled
-provider's stored credential once for discovery. Missing or invalid credentials
-for enabled providers stop startup. Disabled providers are skipped before
-credential lookup and produce no fingerprint, even if an old row remains.
+Hosted startup checks the exact Resend provider, sender and verification URL.
+Before sending account mail it also checks the SHA-256 of the stored project
+Resend credential envelope. Replacing or re-encrypting that key requires a
+new pin. A mismatch prevents mail preparation without blocking startup.
+
+Dev and Prod have separate OAuth pins in `src/hosted.rs`. Each pin binds the
+OpenSecret and Maple row identities, public client ID, provider settings and
+three credential fingerprints. A missing or mismatched configuration stops
+startup before the listener opens. The server retains the verified settings
+and encrypted credentials for the lifetime of that process. See
+[OAuth callbacks](oauth-callbacks.md#hosted-configuration) for the hash inputs.
 
 Record each fingerprint event (environment, project, provider, `source` and
 `pin_v1`) alongside the deployment's Git revision and enclave measurement.
@@ -299,7 +305,12 @@ The Nix build computes `source` as the SHA-256 digest of the filtered server
 source's store basename. This keeps unrelated commits from changing the image
 measurement and avoids embedding a Nix reference to the source tree. The
 package build rejects the filtered source as a runtime dependency. A non-Nix
-build reports `local-build`. Discovery does not enforce a pin.
+build reports `local-build`. Only a successful check emits the fingerprints.
+
+Only Local mounts the handlers that register platform users, create
+organizations or projects, or issue and accept invitations. Hosted modes
+keep their existing denials, even with a valid code. Ordinary Maple user
+registration and login are independent of platform registration.
 
 Only a verified Maple organization owner can use the hosted platform account,
 read bounded metadata or update the approved email settings. Public platform
