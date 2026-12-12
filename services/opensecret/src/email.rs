@@ -10,7 +10,21 @@ use tracing::error;
 use uuid::Uuid;
 
 const DEFAULT_RESEND_BASE_URL: &str = "https://api.resend.com";
-static RESEND_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(crate::http_client::client);
+const RESEND_USER_AGENT: &str = concat!("opensecret/", env!("CARGO_PKG_VERSION"));
+static RESEND_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    crate::http_client::client_builder()
+        .user_agent(RESEND_USER_AGENT)
+        // Never follow redirects on the Resend API so Bearer credentials cannot
+        // be forwarded to an unexpected host.
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("Resend HTTP client should build")
+});
+
+#[derive(serde::Deserialize)]
+struct SendEmailResponse {
+    id: String,
+}
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct CreateEmailBaseOptions {
@@ -74,6 +88,11 @@ impl Resend {
             .ok()
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_RESEND_BASE_URL.to_string());
+        Self::with_base_url(api_key, base_url)
+    }
+
+    fn with_base_url(api_key: &str, base_url: impl Into<String>) -> Self {
+        let base_url = base_url.into();
         Self {
             emails: ResendEmails {
                 api_key: zeroize::Zeroizing::new(api_key.to_owned()),
@@ -84,7 +103,7 @@ impl Resend {
 }
 
 impl ResendEmails {
-    async fn send(&self, email: CreateEmailBaseOptions) -> Result<(), String> {
+    async fn send(&self, email: CreateEmailBaseOptions) -> Result<String, String> {
         let url = format!("{}/emails", self.base_url);
         let response = RESEND_HTTP_CLIENT
             .post(&url)
@@ -92,7 +111,7 @@ impl ResendEmails {
             .json(&email)
             .send()
             .await
-            .map_err(|e| format!("Resend HTTP request failed: {e}"))?;
+            .map_err(|_| "Resend HTTP request failed".to_string())?;
 
         if !response.status().is_success() {
             return Err(format!(
@@ -101,7 +120,15 @@ impl ResendEmails {
             ));
         }
 
-        Ok(())
+        let ack: SendEmailResponse = response
+            .json()
+            .await
+            .map_err(|_| "Resend API returned malformed acknowledgment".to_string())?;
+        if ack.id.trim().is_empty() {
+            return Err("Resend API returned empty email id".to_string());
+        }
+
+        Ok(ack.id)
     }
 }
 
@@ -1634,5 +1661,182 @@ mod tests {
             "EvilBcc xyz a <hi@acme.test>"
         );
         assert_eq!(sender("<>", "hi@acme.test"), "hi@acme.test");
+    }
+
+    async fn spawn_mock_resend(router: axum::Router) -> String {
+        let _ = crate::http_client::install_crypto_provider();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn resend_client_sends_required_user_agent_auth_and_validates_id() {
+        use axum::{
+            extract::State,
+            http::{header, HeaderMap, StatusCode},
+            routing::post,
+            Json, Router,
+        };
+        use std::sync::{Arc, Mutex};
+
+        type CapturedRequest = Arc<Mutex<Option<(String, String, serde_json::Value)>>>;
+        let captured: CapturedRequest = Arc::new(Mutex::new(None));
+        let app = Router::new()
+            .route(
+                "/emails",
+                post(
+                    |State(captured): State<CapturedRequest>,
+                     headers: HeaderMap,
+                     Json(body): Json<serde_json::Value>| async move {
+                        let Some(ua) = headers
+                            .get(header::USER_AGENT)
+                            .and_then(|v| v.to_str().ok())
+                            .filter(|v| !v.trim().is_empty())
+                        else {
+                            return (
+                                StatusCode::FORBIDDEN,
+                                Json(serde_json::json!({"message": "Missing User-Agent"})),
+                            );
+                        };
+                        let auth = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_owned();
+                        *captured.lock().unwrap() = Some((ua.to_owned(), auth, body));
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({"id": "re_test_123"})),
+                        )
+                    },
+                ),
+            )
+            .with_state(captured.clone());
+
+        let base_url = spawn_mock_resend(app).await;
+        let client = super::Resend::with_base_url("re_secret_key", base_url);
+        let email = CreateEmailBaseOptions::new(
+            "Maple <hello@email.maple.ai>",
+            ["user@example.test"],
+            "Verify your email",
+        )
+        .with_html("<p>Code: 123456</p>")
+        .with_reply("support@maple.ai")
+        .with_scheduled_at("2026-10-08T19:15:00Z");
+
+        let id = client.emails.send(email).await.unwrap();
+        assert_eq!(id, "re_test_123");
+
+        let (ua, auth, payload) = captured.lock().unwrap().take().unwrap();
+        assert_eq!(ua, super::RESEND_USER_AGENT);
+        assert_eq!(auth, "Bearer re_secret_key");
+        assert_eq!(payload["from"], "Maple <hello@email.maple.ai>");
+        assert_eq!(payload["to"], serde_json::json!(["user@example.test"]));
+        assert_eq!(payload["subject"], "Verify your email");
+        assert_eq!(payload["html"], "<p>Code: 123456</p>");
+        assert_eq!(payload["reply_to"], serde_json::json!(["support@maple.ai"]));
+        assert_eq!(payload["scheduled_at"], "2026-10-08T19:15:00Z");
+    }
+
+    #[tokio::test]
+    async fn resend_client_rejects_malformed_acks_errors_and_redirects() {
+        use axum::{
+            http::{header, StatusCode},
+            routing::post,
+            Router,
+        };
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        for (name, body) in [
+            ("empty body", ""),
+            ("invalid json", "not-json"),
+            ("missing id", "{}"),
+            ("blank id", r#"{"id":"   "}"#),
+        ] {
+            let body = body.to_owned();
+            let app = Router::new().route(
+                "/emails",
+                post(move || {
+                    let body = body.clone();
+                    async move { (StatusCode::OK, body) }
+                }),
+            );
+            let base_url = spawn_mock_resend(app).await;
+            let client = super::Resend::with_base_url("re_secret_key", base_url);
+            let err = client
+                .emails
+                .send(CreateEmailBaseOptions::new(
+                    "Maple <hello@email.maple.ai>",
+                    ["private-user@example.test"],
+                    "Test",
+                ))
+                .await
+                .unwrap_err();
+            assert!(
+                !err.contains("private-user@example.test"),
+                "{name}: error leaked recipient: {err}"
+            );
+        }
+
+        // HTTP 403 must fail without leaking provider response body or recipient.
+        let forbidden_app = Router::new().route(
+            "/emails",
+            post(|| async { (StatusCode::FORBIDDEN, "provider-secret-detail") }),
+        );
+        let forbidden_url = spawn_mock_resend(forbidden_app).await;
+        let err = super::Resend::with_base_url("re_secret_key", forbidden_url)
+            .emails
+            .send(CreateEmailBaseOptions::new(
+                "Maple <hello@email.maple.ai>",
+                ["private-user@example.test"],
+                "Test",
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err, "Resend API returned HTTP 403");
+
+        // Redirects must not be followed (protects Bearer credentials).
+        let redirect_target_hit = Arc::new(AtomicBool::new(false));
+        let hit_clone = redirect_target_hit.clone();
+        let redirect_app = Router::new()
+            .route(
+                "/emails",
+                post(|| async {
+                    (
+                        StatusCode::TEMPORARY_REDIRECT,
+                        [(header::LOCATION, "/redirected")],
+                        "",
+                    )
+                }),
+            )
+            .route(
+                "/redirected",
+                post(move || {
+                    let hit = hit_clone.clone();
+                    async move {
+                        hit.store(true, Ordering::SeqCst);
+                        (StatusCode::OK, r#"{"id":"re_stolen"}"#)
+                    }
+                }),
+            );
+        let redirect_url = spawn_mock_resend(redirect_app).await;
+        let err = super::Resend::with_base_url("re_secret_key", redirect_url)
+            .emails
+            .send(CreateEmailBaseOptions::new(
+                "Maple <hello@email.maple.ai>",
+                ["user@example.test"],
+                "Test",
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err, "Resend API returned HTTP 307");
+        assert!(!redirect_target_hit.load(Ordering::SeqCst));
     }
 }

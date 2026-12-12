@@ -329,15 +329,22 @@ impl SqsEventPublisher {
                 Ok(()) => break Ok(()),
                 Err((err, false)) => break Err(err),
                 Err((err, true)) => {
+                    // Apply +/-50% uniform jitter matching ExponentialBackoff::default(),
+                    // and reject any wait that would exceed the total retry budget.
+                    let rand_bits = u64::from_le_bytes(crate::encrypt::generate_random::<8>());
+                    let unit = (rand_bits as f64) / (u64::MAX as f64);
+                    let Some(delay) = next_retry_delay(
+                        started_at.elapsed(),
+                        max_elapsed,
+                        current_interval_ms,
+                        unit,
+                    ) else {
+                        break Err(err);
+                    };
+                    tokio::time::sleep(delay).await;
                     if started_at.elapsed() >= max_elapsed {
                         break Err(err);
                     }
-                    // Apply +/-50% uniform jitter matching ExponentialBackoff::default().
-                    let rand_bits = u64::from_le_bytes(crate::encrypt::generate_random::<8>());
-                    let unit = (rand_bits as f64) / (u64::MAX as f64);
-                    let jitter_factor = 0.5 + unit;
-                    let delay_ms = ((current_interval_ms as f64) * jitter_factor).round() as u64;
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     current_interval_ms =
                         current_interval_ms.saturating_mul(2).min(MAX_INTERVAL_MS);
                 }
@@ -362,5 +369,54 @@ impl SqsEventPublisher {
                 ))
             }
         }
+    }
+}
+
+fn next_retry_delay(
+    elapsed: Duration,
+    max_elapsed: Duration,
+    current_interval_ms: u64,
+    jitter_unit: f64,
+) -> Option<Duration> {
+    if elapsed >= max_elapsed {
+        return None;
+    }
+    let jitter_factor = 0.5 + jitter_unit.clamp(0.0, 1.0);
+    let delay_ms = ((current_interval_ms as f64) * jitter_factor).round() as u64;
+    let delay = Duration::from_millis(delay_ms);
+    if elapsed.saturating_add(delay) > max_elapsed {
+        return None;
+    }
+    Some(delay)
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn retry_delay_respects_jitter_and_total_budget() {
+        let budget = Duration::from_secs(MAX_ELAPSED_TIME_SECS);
+        // Jitter bounds: 0.5x to 1.5x of interval.
+        assert_eq!(
+            next_retry_delay(Duration::ZERO, budget, 1_000, 0.0),
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(
+            next_retry_delay(Duration::ZERO, budget, 1_000, 1.0),
+            Some(Duration::from_millis(1_500))
+        );
+        // A wait that fits inside the 120s budget is allowed.
+        assert_eq!(
+            next_retry_delay(Duration::from_secs(115), budget, 4_000, 0.5),
+            Some(Duration::from_secs(4))
+        );
+        // A wait that would cross the 120s budget (e.g. 119s + 10s = 129s) is rejected.
+        assert_eq!(
+            next_retry_delay(Duration::from_secs(119), budget, 10_000, 0.5),
+            None
+        );
+        // Already at or past budget always stops immediately.
+        assert_eq!(next_retry_delay(budget, budget, 100, 0.0), None);
     }
 }

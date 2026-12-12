@@ -61,6 +61,7 @@ validator = { version = "0.20.0", features = ["derive"] }
 subtle = "2.6.1"
 zeroize = { version = "1.8", features = ["derive", "serde"] }
 tiktoken-rs = "0.12.1"
+dotenvy = "0.15.7"
 pulldown-cmark = { version = "0.13.6", default-features = false }
 pulldown-cmark-to-cmark = "22.0.0"
 tinfoil = { git = "https://github.com/tinfoilsh/tinfoil-rs", tag = "v0.3.0", default-features = false }
