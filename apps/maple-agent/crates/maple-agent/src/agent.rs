@@ -72,6 +72,7 @@ pub use surface::{
     AGENT_SURFACE_INACTIVE_ERROR, AgentSurfaceAccess, AgentSurfaceLease, AgentSurfaceSession,
 };
 pub use tasks::NOTHING_TO_COMPACT_ERROR;
+pub(crate) use tool_settings::{TOOLS_SETTING, memory_scope_enabled};
 
 /// Run one cell in this build's bundled CPython, unpacking it first where it
 /// travels inside the executable, and return the interpreter's version and

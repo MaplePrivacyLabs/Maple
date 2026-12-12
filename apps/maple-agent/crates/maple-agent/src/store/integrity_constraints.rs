@@ -80,6 +80,15 @@ const CONSTRAINTS: &[Constraints] = &[
         ],
     },
     Constraints {
+        table: "memories",
+        finding: IntegrityTable::Memories,
+        removed: None,
+        checks: &[
+            (6, "(account_id IS NULL) <> (task_id IS NULL)"),
+            (6, "length(CAST(body AS BLOB)) BETWEEN 1 AND 8192"),
+        ],
+    },
+    Constraints {
         table: "tasks",
         finding: IntegrityTable::Tasks,
         removed: None,

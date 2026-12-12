@@ -843,6 +843,7 @@ impl AgentRuntime {
         // the loaded sessions, so a session built during a change has it.
         let switches = tool_switches(&self.host.paths, &self.user_id);
         let python_on = switches.enabled(ToolSwitch::Python);
+        let memory = tools::memory_tools(&self.store, &row.id, &self.lifetime, &switches);
         let mut tools = tools::task_tools(tools::TaskToolsFor {
             session_id: row.id.clone(),
             kind: TaskKind::Desktop,
@@ -863,6 +864,7 @@ impl AgentRuntime {
         options.tool_options = tools.options;
         options.builtin_tools = Some(tools.builtin);
         options.tools = tools.maple;
+        options.tools.extend(memory);
         options.extensions.push(tools.extension);
         let agents = TaskProviders::default();
         // One gate judges the task's own calls and what its agents ask to do.
