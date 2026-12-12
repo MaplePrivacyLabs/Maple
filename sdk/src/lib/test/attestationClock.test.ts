@@ -1,5 +1,5 @@
 import { afterEach, expect, setSystemTime, test } from "bun:test";
-import { decode, encode } from "@stablelib/base64";
+import { decode, encode } from "../base64";
 import * as cbor from "cbor2";
 import { X509Certificate } from "@peculiar/x509";
 import { authenticate, parseDocumentData, parseDocumentPayload } from "../attestation";

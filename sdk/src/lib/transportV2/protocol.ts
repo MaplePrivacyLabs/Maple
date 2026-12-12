@@ -1,4 +1,4 @@
-import { decode, encode } from "@stablelib/base64";
+import { decode, encode } from "../base64";
 
 export const TRANSPORT_V2_VERSION = 2 as const;
 export const SESSION_ID_BYTES = 16;

@@ -1,4 +1,4 @@
-import { decodeURLSafe, encode, encodeURLSafe } from "@stablelib/base64";
+import { decodeURLSafe, encode, encodeURLSafe } from "./base64";
 import {
   authenticatedApiCall,
   authenticatedApiCallWithAuthority,
@@ -6,7 +6,6 @@ import {
   encryptedApiCall,
   openAiAuthenticatedApiCall
 } from "./encryptedApi";
-import type { Model } from "openai/resources/models.js";
 import { Pcr0ValidationError, snapshotPcrConfig, type PcrConfig } from "./pcr";
 import { AttestationClockSkewError } from "./attestationClock";
 import {
@@ -1534,6 +1533,29 @@ export type ModelReasoningMetadata = {
   /** How the model exposes reasoning effort; absent for models that never reason. */
   reasoning?: ModelReasoning;
 };
+
+/**
+ * Describes an OpenAI-compatible model offering returned by `/v1/models`.
+ * Structurally identical to OpenAI's `Model` type without requiring `openai` at runtime.
+ */
+export interface Model {
+  /**
+   * The model identifier, which can be referenced in the API endpoints.
+   */
+  id: string;
+  /**
+   * The Unix timestamp (in seconds) when the model was created.
+   */
+  created: number;
+  /**
+   * The object type, which is always "model".
+   */
+  object: "model";
+  /**
+   * The organization that owns the model.
+   */
+  owned_by: string;
+}
 
 /** An entry of `/v1/models`: OpenAI's model object plus Maple's metadata. */
 export type ModelListItem = Model & ModelReasoningMetadata;

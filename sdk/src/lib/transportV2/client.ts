@@ -1,4 +1,4 @@
-import nacl from "tweetnacl";
+import { x25519 } from "@noble/curves/ed25519.js";
 import awsRootCertDer from "../../assets/aws_root.der";
 import {
   authenticateBytes,
@@ -192,7 +192,7 @@ export async function verifyTransportV2AttestationDocumentWithDependencies(
 
 const defaultDependencies: TransportV2ClientDependencies = {
   randomBytes: (length) => globalThis.crypto.getRandomValues(new Uint8Array(length)),
-  generateKeyPair: () => nacl.box.keyPair(),
+  generateKeyPair: () => x25519.keygen(),
   verifyDocument: verifyTransportV2AttestationDocumentWithDependencies
 };
 
@@ -361,7 +361,11 @@ export class TransportV2Client {
       if (serverPublicKey.byteLength !== X25519_KEY_BYTES) {
         throw new TransportV2ProtocolError("Transport v2 attested server key is invalid.");
       }
-      sharedSecret = nacl.scalarMult(keyPair.secretKey, serverPublicKey);
+      try {
+        sharedSecret = x25519.getSharedSecret(keyPair.secretKey, serverPublicKey);
+      } catch {
+        throw new TransportV2ProtocolError("Transport v2 X25519 exchange is non-contributory.");
+      }
       sessionKeys = await deriveTransportV2SessionKeys(sharedSecret, {
         challenge,
         clientPublicKey: keyPair.publicKey,

@@ -28,7 +28,7 @@ import {
 } from "lucide-react";
 import RecordRTC from "recordrtc";
 import { useQueryClient } from "@tanstack/react-query";
-import { v4 as uuidv4 } from "uuid";
+import { uuidv4 } from "@/utils/uuid";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Sidebar, SidebarToggle } from "@/components/Sidebar";
@@ -576,7 +576,10 @@ function normalizeToolOutputItem(item: unknown): ToolOutputItem | null {
       type: "tool_output",
       ...(typeof responseId === "string" && { response_id: responseId }),
       call_id: toolOutput.call_id,
-      output: toolOutput.output,
+      output:
+        typeof toolOutput.output === "string"
+          ? toolOutput.output
+          : JSON.stringify(toolOutput.output ?? ""),
       status: toolOutput.status
     };
   }

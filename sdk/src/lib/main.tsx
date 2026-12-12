@@ -3,7 +3,7 @@ import React, { createContext, useState, useEffect, useRef } from "react";
 import * as api from "./api";
 import { createCustomFetch } from "./ai";
 import type { ClientApp } from "./clientApp";
-import type { Model } from "openai/resources/models.js";
+import type { Model } from "./api";
 import { authenticate } from "./attestation";
 import {
   parseAttestationForView,

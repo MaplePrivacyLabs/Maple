@@ -1,5 +1,4 @@
 import { defineConfig } from "vite";
-import react from "@vitejs/plugin-react";
 import path from "path";
 import fs from "fs";
 import dts from "vite-plugin-dts";
@@ -28,8 +27,10 @@ function derPlugin() {
 
 // https://vite.dev/config/
 export default defineConfig({
+  esbuild: {
+    jsx: "automatic"
+  },
   plugins: [
-    react(),
     derPlugin(),
     dts({
       rollupTypes: true,

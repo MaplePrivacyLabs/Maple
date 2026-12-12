@@ -1,4 +1,4 @@
-import { encode } from "@stablelib/base64";
+import { encode } from "./base64";
 import { type AttestationDocument } from "./attestation";
 import awsRootCertDer from "../assets/aws_root.der";
 import { X509Certificate } from "@peculiar/x509";
@@ -70,7 +70,7 @@ export async function parseAttestationForView(
 
   // Parse certificates - cabundle first, then leaf certificate
   const certificates = [...cabundle, document.certificate].map((certBytes) => {
-    const cert = new X509Certificate(certBytes);
+    const cert = new X509Certificate(certBytes as BufferSource);
     return {
       subject: cert.subject,
       notBefore: cert.notBefore.toLocaleString(),
@@ -84,7 +84,7 @@ export async function parseAttestationForView(
   const decoder = new TextDecoder();
 
   // Calculate cert0 hash
-  const cert0 = new X509Certificate(cabundle[0]);
+  const cert0 = new X509Certificate(cabundle[0] as BufferSource);
   const cert0hash = await calculateCertHash(cert0.rawData);
 
   return {

@@ -1,29 +1,28 @@
 import { X509Certificate, X509ChainBuilder } from "@peculiar/x509";
-import { decode, encode } from "@stablelib/base64";
 import * as cbor from "cbor2";
-import { z } from "zod";
 import { fetchAttestationDocument, getApiUrl } from "./api";
 import awsRootCertDer from "../assets/aws_root.der";
 import { AttestationClockSkewError, isValidAtDeviceTime } from "./attestationClock";
+import { decode, encode } from "./base64";
 
 // Assert that the root cert is not empty
 if (!awsRootCertDer || awsRootCertDer.length === 0) {
   throw new Error("AWS root certificate is empty or not loaded correctly");
 }
 
-const AttestationDocumentSchema = z.object({
-  module_id: z.string().min(1),
-  digest: z.literal("SHA384"),
-  timestamp: z.number().min(1677721600),
-  pcrs: z.map(z.number(), z.instanceof(Uint8Array)),
-  certificate: z.instanceof(Uint8Array),
-  cabundle: z.array(z.instanceof(Uint8Array)),
-  public_key: z.nullable(z.instanceof(Uint8Array)),
-  user_data: z.nullable(z.instanceof(Uint8Array)),
-  nonce: z.nullable(z.instanceof(Uint8Array))
-});
+const MIN_ATTESTATION_TIMESTAMP = 1677721600;
 
-export type AttestationDocument = z.infer<typeof AttestationDocumentSchema>;
+export type AttestationDocument = {
+  module_id: string;
+  digest: "SHA384";
+  timestamp: number;
+  pcrs: Map<number, Uint8Array>;
+  certificate: Uint8Array;
+  cabundle: Uint8Array[];
+  public_key: Uint8Array | null;
+  user_data: Uint8Array | null;
+  nonce: Uint8Array | null;
+};
 
 // Result shape of the providers' `getAttestation`. Transport V2 never exposes a
 // traffic key, so `sessionKey` is always null; the field stays for consumers
@@ -33,14 +32,107 @@ export interface Attestation {
   sessionId: string | null;
 }
 
-const ParsedAttestationDocumentSchema = z.object({
-  protected: z.instanceof(Uint8Array),
+type ParsedAttestationDocument = {
+  protected: Uint8Array;
   // There's an "unprotected" header in the CBOR, but we never use it
-  payload: z.instanceof(Uint8Array),
-  signature: z.instanceof(Uint8Array)
-});
+  payload: Uint8Array;
+  signature: Uint8Array;
+};
 
-type ParsedAttestationDocument = z.infer<typeof ParsedAttestationDocumentSchema>;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function isNullableUint8Array(value: unknown): value is Uint8Array | null {
+  return value === null || value instanceof Uint8Array;
+}
+
+function parseAttestationDocument(value: unknown): AttestationDocument {
+  if (!isRecord(value)) {
+    throw new Error("Attestation document payload must be an object.");
+  }
+  const {
+    module_id,
+    digest,
+    timestamp,
+    pcrs,
+    certificate,
+    cabundle,
+    public_key,
+    user_data,
+    nonce
+  } = value;
+
+  if (typeof module_id !== "string" || module_id.length < 1) {
+    throw new Error("Invalid attestation document module_id.");
+  }
+  if (digest !== "SHA384") {
+    throw new Error("Invalid attestation document digest.");
+  }
+  if (!isFiniteNumber(timestamp) || timestamp < MIN_ATTESTATION_TIMESTAMP) {
+    throw new Error("Invalid attestation document timestamp.");
+  }
+  if (!(pcrs instanceof Map)) {
+    throw new Error("Invalid attestation document pcrs.");
+  }
+  const validatedPcrs = new Map<number, Uint8Array>();
+  for (const [index, pcrValue] of pcrs.entries()) {
+    if (!isFiniteNumber(index) || !(pcrValue instanceof Uint8Array)) {
+      throw new Error("Invalid attestation document PCR entry.");
+    }
+    validatedPcrs.set(index, pcrValue);
+  }
+  if (!(certificate instanceof Uint8Array)) {
+    throw new Error("Invalid attestation document certificate.");
+  }
+  if (!Array.isArray(cabundle) || !cabundle.every((item) => item instanceof Uint8Array)) {
+    throw new Error("Invalid attestation document cabundle.");
+  }
+  if (!isNullableUint8Array(public_key)) {
+    throw new Error("Invalid attestation document public_key.");
+  }
+  if (!isNullableUint8Array(user_data)) {
+    throw new Error("Invalid attestation document user_data.");
+  }
+  if (!isNullableUint8Array(nonce)) {
+    throw new Error("Invalid attestation document nonce.");
+  }
+
+  return {
+    module_id,
+    digest,
+    timestamp,
+    pcrs: validatedPcrs,
+    certificate,
+    cabundle: [...cabundle],
+    public_key,
+    user_data,
+    nonce
+  };
+}
+
+function parseParsedAttestationDocument(
+  protectedHeader: unknown,
+  payload: unknown,
+  signature: unknown
+): ParsedAttestationDocument {
+  if (
+    !(protectedHeader instanceof Uint8Array) ||
+    !(payload instanceof Uint8Array) ||
+    !(signature instanceof Uint8Array)
+  ) {
+    throw new Error("COSE_Sign1 fields must be Uint8Arrays.");
+  }
+  return {
+    protected: protectedHeader,
+    payload,
+    signature
+  };
+}
 
 export async function parseDocumentData(
   attestationDocumentBase64: string
@@ -50,7 +142,10 @@ export async function parseDocumentData(
       throw new Error("Attestation document is empty.");
     }
     const attestationDocumentBuffer = decode(attestationDocumentBase64);
-    const cborAttestationDocument: Uint8Array[] = cbor.decode(attestationDocumentBuffer);
+    const cborAttestationDocument: unknown = cbor.decode(attestationDocumentBuffer);
+    if (!Array.isArray(cborAttestationDocument)) {
+      throw new Error("Attestation document CBOR is not an array.");
+    }
     const protectedHeader = cborAttestationDocument[0];
 
     // There's an "unprotected" header in the CBOR, but we never use it
@@ -60,14 +155,7 @@ export async function parseDocumentData(
     const payload = cborAttestationDocument[2];
     const signature = cborAttestationDocument[3];
 
-    // Zod will make sure these are all Uint8Arrays
-    // TODO: validate length?
-    const zodParsed = ParsedAttestationDocumentSchema.parse({
-      protected: protectedHeader,
-      payload,
-      signature
-    });
-    return zodParsed;
+    return parseParsedAttestationDocument(protectedHeader, payload, signature);
   } catch (error) {
     console.error("Error parsing document data:", error);
     throw new Error("Failed to parse document data.");
@@ -78,8 +166,7 @@ export async function parseDocumentData(
 export async function parseDocumentPayload(payload: Uint8Array): Promise<AttestationDocument> {
   try {
     const documentData = cbor.decode(payload);
-    const zodParsed = AttestationDocumentSchema.parse(documentData);
-    return zodParsed;
+    return parseAttestationDocument(documentData);
   } catch (error) {
     console.error("Error parsing document payload:", error);
     throw new Error("Failed to parse document payload.");
@@ -113,7 +200,7 @@ async function verifySignature(
     const signatureBytes = createSigStructure(documentData.protected, documentData.payload);
 
     // Hash the COSE_Sign1 with SHA-384 for debugging (crypto subtle will hash it as well);
-    const hashBuffer = await crypto.subtle.digest("SHA-384", signatureBytes);
+    const hashBuffer = await crypto.subtle.digest("SHA-384", signatureBytes as BufferSource);
 
     console.log("SIGNATURE STRUCTURE DIGEST:");
     console.log(encode(new Uint8Array(hashBuffer)));
@@ -126,8 +213,8 @@ async function verifySignature(
         hash: "SHA-384"
       },
       publicKey,
-      documentData.signature,
-      signatureBytes
+      documentData.signature as BufferSource,
+      signatureBytes as BufferSource
     );
 
     return verified;
@@ -244,12 +331,12 @@ async function authenticateWithNonceBytes(
 
     // Add the cabundle to the certs array... rust does this in reverse but it doesn't seem to matter
     for (let i = 0; i < document.cabundle.length; i++) {
-      const cert = new X509Certificate(document.cabundle[i]);
+      const cert = new X509Certificate(document.cabundle[i] as BufferSource);
       certs.push(cert);
     }
 
     // Add the document's cert as the "leaf" cert (the one that we're verifying)
-    const leafCert = new X509Certificate(document.certificate);
+    const leafCert = new X509Certificate(document.certificate as BufferSource);
 
     const chain = new X509ChainBuilder({
       certificates: certs
@@ -299,11 +386,18 @@ async function authenticateWithNonceBytes(
 }
 
 // For localhost we get a fake document and we only need the public key
-const FakeAttestationDocumentSchema = z.object({
-  public_key: z.nullable(z.instanceof(Uint8Array))
-});
+type FakeAttestationDocument = {
+  public_key: Uint8Array | null;
+};
 
-type FakeAttestationDocument = z.infer<typeof FakeAttestationDocumentSchema>;
+function parseFakeAttestationDocument(value: unknown): FakeAttestationDocument {
+  if (!isRecord(value) || !isNullableUint8Array(value.public_key)) {
+    throw new Error("Invalid fake attestation document payload.");
+  }
+  return {
+    public_key: value.public_key
+  };
+}
 
 const LOCAL_DEVELOPMENT_API_HOSTS = new Set(["127.0.0.1", "localhost", "0.0.0.0", "[::1]"]);
 
@@ -320,11 +414,16 @@ async function fakeAuthenticate(
   attestationDocumentBase64: string
 ): Promise<FakeAttestationDocument> {
   const attestationDocumentBuffer = decode(attestationDocumentBase64);
-  const cborAttestationDocument: Uint8Array[] = cbor.decode(attestationDocumentBuffer);
+  const cborAttestationDocument: unknown = cbor.decode(attestationDocumentBuffer);
+  if (
+    !Array.isArray(cborAttestationDocument) ||
+    !(cborAttestationDocument[2] instanceof Uint8Array)
+  ) {
+    throw new Error("Invalid fake attestation document CBOR.");
+  }
   const payload = cborAttestationDocument[2];
   const payloadDecoded = cbor.decode(payload);
-  const zodParsed = await FakeAttestationDocumentSchema.parse(payloadDecoded);
-  return zodParsed;
+  return parseFakeAttestationDocument(payloadDecoded);
 }
 
 // Fetches and verifies the public attestation document for `nonce`. Nothing in
