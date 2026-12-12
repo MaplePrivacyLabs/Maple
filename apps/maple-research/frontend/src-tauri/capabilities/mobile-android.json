@@ -10,44 +10,6 @@
     "core:default",
     "core:event:default",
     "deep-link:default",
-    "fs:default",
-    {
-      "identifier": "fs:allow-read-file",
-      "allow": [
-        { "path": "$APPDATA/**" },
-        { "path": "$CACHE/**" },
-        { "path": "$DOCUMENT/**" }
-      ]
-    },
-    {
-      "identifier": "fs:allow-write-file",
-      "allow": [
-        { "path": "$APPDATA/**" },
-        { "path": "$CACHE/**" }
-      ]
-    },
-    {
-      "identifier": "fs:allow-create",
-      "allow": [
-        { "path": "$APPDATA/**" },
-        { "path": "$CACHE/**" }
-      ]
-    },
-    {
-      "identifier": "fs:allow-exists",
-      "allow": [
-        { "path": "$APPDATA/**" },
-        { "path": "$CACHE/**" },
-        { "path": "$DOCUMENT/**" }
-      ]
-    },
-    {
-      "identifier": "fs:allow-mkdir",
-      "allow": [
-        { "path": "$APPDATA" },
-        { "path": "$CACHE" }
-      ]
-    },
     {
       "identifier": "opener:allow-open-url",
       "allow": [

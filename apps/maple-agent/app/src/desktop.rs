@@ -243,7 +243,7 @@ struct MapleApp {
     /// Created once; re-creating it per render leaked an entity per frame.
     titlebar: Entity<TitleBar>,
     plan_check: PlanCheck,
-    native_locale: Option<fluent_templates::LanguageIdentifier>,
+    native_locale: Option<unic_langid::LanguageIdentifier>,
     native_messages: ui::i18n::MessageCache,
 }
 

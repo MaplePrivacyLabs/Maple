@@ -12,7 +12,6 @@ use std::{
 };
 
 use flate2::read::MultiGzDecoder;
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -415,7 +414,7 @@ impl Drop for InstallLock {
         // exec may retain that description even though the descriptor has
         // CLOEXEC. End this guard's authority explicitly rather than waiting
         // for an inherited descriptor's last close.
-        let _ = FileExt::unlock(&self._file);
+        let _ = self._file.unlock();
     }
 }
 
@@ -512,18 +511,9 @@ pub fn acquire_install_lock(installed: &Path) -> Result<InstallLock> {
         validate_destination(installed)?;
     }
     let file = open_install_lock(installed)?;
-    file.try_lock_exclusive().map_err(|e| {
-        // fs2 reports native lock errors. On Windows ERROR_LOCK_VIOLATION
-        // is not classified as WouldBlock by std::io, unlike Unix flock.
-        let native_contended = fs2::lock_contended_error().raw_os_error();
-        let contended = e
-            .raw_os_error()
-            .is_some_and(|code| Some(code) == native_contended);
-        if e.kind() == io::ErrorKind::WouldBlock || contended {
-            InstallError::Busy
-        } else {
-            destination_error(e)
-        }
+    file.try_lock().map_err(|e| match e {
+        std::fs::TryLockError::WouldBlock => InstallError::Busy,
+        std::fs::TryLockError::Error(e) => destination_error(e),
     })?;
     validate_install_lock_path(installed, &file)?;
     #[cfg(windows)]
@@ -1029,11 +1019,20 @@ fn destination_error(error: io::Error) -> InstallError {
 }
 
 fn permission_error(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::PermissionDenied
-        || matches!(
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        matches!(
             error.raw_os_error(),
             Some(libc::EACCES | libc::EROFS | libc::EPERM)
         )
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 
 fn validate_staging(installed: &Path, root: &Path) -> Result<()> {
@@ -2430,12 +2429,12 @@ mod tests {
         // A different account opens this same shared inode read-only. flock
         // still grants exclusive locks on that descriptor, on macOS and Linux.
         let read_only = OpenOptions::new().read(true).open(&path).unwrap();
-        FileExt::try_lock_exclusive(&read_only).unwrap();
+        read_only.try_lock().unwrap();
         assert!(matches!(
             acquire_install_lock(&installed),
             Err(InstallError::Busy)
         ));
-        FileExt::unlock(&read_only).unwrap();
+        read_only.unlock().unwrap();
         drop(read_only);
         assert!(acquire_install_lock(&installed).is_ok());
     }
@@ -2478,7 +2477,7 @@ mod tests {
         original
             .set_permissions(fs::Permissions::from_mode(0o600))
             .unwrap();
-        FileExt::try_lock_exclusive(&original).unwrap();
+        original.try_lock().unwrap();
         let inode = original.metadata().unwrap().ino();
         assert!(matches!(
             acquire_install_lock(&installed),
@@ -2490,7 +2489,7 @@ mod tests {
         // This fixture is a raw File, not an InstallLock guard. Explicitly
         // release it before close, including when concurrent native commands
         // temporarily inherited its open description before their exec.
-        FileExt::unlock(&original).unwrap();
+        original.unlock().unwrap();
         drop(original);
         acquire_install_lock(&installed).expect("the released migrated lock can be reacquired");
     }
@@ -2522,15 +2521,21 @@ mod tests {
 
     #[test]
     fn permission_failures_require_manual_installation_without_hiding_busy_or_integrity_errors() {
+        #[cfg(unix)]
         for code in [libc::EACCES, libc::EPERM, libc::EROFS] {
             assert!(
                 InstallError::Io(io::Error::from_raw_os_error(code)).requires_manual_installation()
             );
         }
+        assert!(
+            InstallError::Io(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+                .requires_manual_installation()
+        );
         assert!(InstallError::NotifyOnly("manual").requires_manual_installation());
         assert!(!InstallError::Busy.requires_manual_installation());
         assert!(!InstallError::CodeSignature.requires_manual_installation());
         assert!(!InstallError::Invalid("changed payload").requires_manual_installation());
+        #[cfg(unix)]
         assert!(
             !InstallError::Io(io::Error::from_raw_os_error(libc::ENOSPC))
                 .requires_manual_installation()

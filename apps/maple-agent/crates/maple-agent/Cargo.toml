@@ -26,14 +26,12 @@ tokio-util = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 futures-util = { workspace = true }
-once_cell = { workspace = true }
 http = { workspace = true }
 reqwest = { workspace = true }
 bytes = "1"
 base64 = "0.22"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+chrono = { workspace = true }
 dirs = "6"
-httpdate = "1"
 icu_properties = "2.1.1"
 agent-client-protocol = { version = "=5.4.0", optional = true, default-features = false, features = ["unstable_end_turn_token_usage", "unstable_mcp_over_acp"] }
 rand = "0.8.6"
@@ -42,14 +40,13 @@ libsqlite3-sys = { workspace = true }
 chacha20poly1305 = { version = "=0.11.0", features = ["zeroize"] }
 zeroize = { workspace = true }
 unicode-normalization = "0.1"
-zxcvbn = "=3.1.1"
+zxcvbn = { version = "=3.1.1", default-features = false }
 # Keep the existing compatible locked compression release for store payloads.
 zstd = "0.13.3"
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.10"
 tempfile = "3"
 maple-sdk = { workspace = true }
-maple-proxy = { workspace = true }
 pulldown-cmark = { version = "0.13.6", default-features = false }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 # MCP clients for the account's servers: stdio pipes Maple spawns itself, and streamable HTTP.

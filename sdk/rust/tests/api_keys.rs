@@ -56,12 +56,19 @@ async fn setup_test_client() -> Result<OpenSecretClient> {
     Ok(client)
 }
 
+fn unix_timestamp_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
 #[tokio::test]
 async fn test_create_list_delete_api_key() -> Result<()> {
     let client = setup_test_client().await?;
 
     // Create a new API key
-    let key_name = format!("Test Key {}", chrono::Utc::now().timestamp());
+    let key_name = format!("Test Key {}", unix_timestamp_secs());
     let created_key = client.create_api_key(key_name.clone()).await?;
 
     assert_eq!(created_key.name, key_name);
@@ -100,7 +107,7 @@ async fn test_api_key_authentication() -> Result<()> {
     client.perform_attestation_handshake().await?;
     client.login(email, password, client_id).await?;
 
-    let key_name = format!("Test API Key {}", chrono::Utc::now().timestamp());
+    let key_name = format!("Test API Key {}", unix_timestamp_secs());
     let created_key = client.create_api_key(key_name.clone()).await?;
     let api_key = created_key.key.clone();
     let api_key_name = created_key.name.clone();
@@ -133,7 +140,7 @@ async fn test_streaming_chat_with_api_key() -> Result<()> {
         return Ok(());
     }
 
-    use futures::StreamExt;
+    use futures_util::StreamExt;
     use maple_sdk::{ChatCompletionRequest, ChatMessage};
 
     let (api_url, email, password, client_id) = get_test_config();
@@ -143,7 +150,7 @@ async fn test_streaming_chat_with_api_key() -> Result<()> {
     client.perform_attestation_handshake().await?;
     client.login(email, password, client_id).await?;
 
-    let key_name = format!("Test Stream Key {}", chrono::Utc::now().timestamp());
+    let key_name = format!("Test Stream Key {}", unix_timestamp_secs());
     let created_key = client.create_api_key(key_name.clone()).await?;
     let api_key = created_key.key.clone();
     let api_key_name = created_key.name.clone();
@@ -215,7 +222,7 @@ async fn test_multiple_api_keys() -> Result<()> {
 
     // Create multiple keys
     for i in 0..3 {
-        let key_name = format!("Test Key {} - {}", i, chrono::Utc::now().timestamp());
+        let key_name = format!("Test Key {} - {}", i, unix_timestamp_secs());
         let created_key = client.create_api_key(key_name.clone()).await?;
         key_names.push(created_key.name);
     }

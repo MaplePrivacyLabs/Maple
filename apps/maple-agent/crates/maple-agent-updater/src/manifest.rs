@@ -4,7 +4,6 @@ use anyhow::{Context, Result, bail, ensure};
 use minisign_verify::{PublicKey, Signature};
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use url::Url;
 
 pub const MAX_ENVELOPE_BYTES: usize = 128 * 1024;
@@ -280,10 +279,10 @@ pub fn validate_manifest(manifest: &Manifest) -> Result<()> {
         lowercase_hex(&manifest.source_sha, 40),
         "invalid update source SHA"
     );
-    let published =
-        OffsetDateTime::parse(&manifest.pub_date, &Rfc3339).context("invalid publication time")?;
+    let published = chrono::DateTime::parse_from_rfc3339(&manifest.pub_date)
+        .context("invalid publication time")?;
     ensure!(
-        manifest.pub_date.ends_with('Z') && published.offset().is_utc(),
+        manifest.pub_date.ends_with('Z') && published.offset().local_minus_utc() == 0,
         "publication time must be UTC"
     );
     ensure!(

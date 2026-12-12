@@ -653,7 +653,7 @@ impl Render for SidebarDrag {
 }
 
 pub(super) struct Sidebar {
-    locale: fluent_templates::LanguageIdentifier,
+    locale: unic_langid::LanguageIdentifier,
     messages: MessageCache,
     pages: SidebarPages,
     group_pages: ComputerPages,

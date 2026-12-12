@@ -267,7 +267,6 @@ pub fn run() {
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_os::init())
-        .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(native_oauth::NativeOAuthState::new())
         .manage(native_transport_root::TransportRootState::new())
@@ -512,7 +511,6 @@ pub fn run() {
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_os::init())
-        .plugin(tauri_plugin_fs::init())
         .manage(native_oauth::NativeOAuthState::new())
         .manage(native_transport_root::TransportRootState::new());
 
@@ -547,8 +545,7 @@ pub fn run() {
             });
 
             Ok(())
-        })
-        .plugin(tauri_plugin_updater::Builder::new().build());
+        });
 
     // iOS-specific configuration
     #[cfg(all(not(desktop), target_os = "ios"))]
@@ -577,8 +574,7 @@ pub fn run() {
             });
 
             Ok(())
-        })
-        .plugin(tauri_plugin_updater::Builder::new().build());
+        });
 
     #[cfg(desktop)]
     app.build(tauri::generate_context!())
@@ -592,8 +588,6 @@ pub fn run() {
 
 // Create a global variable to track if an update is already prepared and notified
 #[cfg(desktop)]
-use once_cell::sync::Lazy;
-#[cfg(desktop)]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(desktop)]
 use std::sync::{Arc, Mutex};
@@ -603,10 +597,9 @@ static EXIT_WAIT_STARTED: AtomicBool = AtomicBool::new(false);
 #[cfg(desktop)]
 static EXIT_WAIT_COMPLETE: AtomicBool = AtomicBool::new(false);
 #[cfg(desktop)]
-static UPDATE_CHECK_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
+static UPDATE_CHECK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 #[cfg(desktop)]
-static UPDATE_INSTALL_LOCK: Lazy<tokio::sync::Mutex<()>> =
-    Lazy::new(|| tokio::sync::Mutex::new(()));
+static UPDATE_INSTALL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A downloaded and signature-verified update that waits for the user to
 /// approve the install.
@@ -627,8 +620,7 @@ enum PreparedUpdateState {
 }
 
 #[cfg(desktop)]
-static PREPARED_UPDATE: Lazy<Mutex<PreparedUpdateState>> =
-    Lazy::new(|| Mutex::new(PreparedUpdateState::None));
+static PREPARED_UPDATE: Mutex<PreparedUpdateState> = Mutex::new(PreparedUpdateState::None);
 
 #[cfg(desktop)]
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -3,7 +3,6 @@ use std::{fmt, str::FromStr};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue, Method, Uri};
-use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize, Serializer};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -25,9 +24,7 @@ pub(super) struct RequestId([u8; REQUEST_ID_BYTES]);
 impl RequestId {
     pub(super) fn random() -> Result<Self> {
         let mut bytes = [0; REQUEST_ID_BYTES];
-        OsRng
-            .try_fill_bytes(&mut bytes)
-            .map_err(|_| TransportV2Error::RandomnessUnavailable)?;
+        getrandom::fill(&mut bytes).map_err(|_| TransportV2Error::RandomnessUnavailable)?;
         Ok(Self(bytes))
     }
 

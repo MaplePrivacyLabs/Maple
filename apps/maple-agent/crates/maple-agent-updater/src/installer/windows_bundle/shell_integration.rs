@@ -264,7 +264,7 @@ fn wait_completed_installer(root: &Path, profile: &str) -> Result<()> {
 
 fn mutation_lock(root: &Path) -> Result<File> {
     let lock = open_install_lock(root)?;
-    lock.try_lock_exclusive().map_err(|_| InstallError::Busy)?;
+    lock.try_lock().map_err(|_| InstallError::Busy)?;
     if root.join(MANUAL_INTENT).try_exists()? || root.join(UNINSTALL_INTENT).try_exists()? {
         return Err(InstallError::Busy);
     }
@@ -739,7 +739,7 @@ mod tests {
         write(&sentinel, b"unchanged shell metadata");
         let owner = mutation_lock(&root).unwrap();
         assert!(matches!(mutation_lock(&root), Err(InstallError::Busy)));
-        fs2::FileExt::unlock(&owner).unwrap();
+        owner.unlock().unwrap();
         drop(owner);
         for name in [MANUAL_INTENT, UNINSTALL_INTENT] {
             // Any journal fences cosmetics, independent of live/completed or

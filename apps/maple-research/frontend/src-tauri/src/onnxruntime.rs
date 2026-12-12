@@ -1,8 +1,8 @@
-use once_cell::sync::Lazy;
 #[cfg(not(target_os = "ios"))]
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
-static ORT_ENVIRONMENT: Lazy<Result<(), String>> = Lazy::new(initialize);
+static ORT_ENVIRONMENT: LazyLock<Result<(), String>> = LazyLock::new(initialize);
 
 /// Initializes Maple's ONNX Runtime environment before OCR creates a session.
 /// Dynamic targets use the explicitly packaged runtime; iOS keeps its existing

@@ -1,3 +1,4 @@
+#[cfg(feature = "cli")]
 use clap::Parser;
 use maple_sdk::{ClientApp, Pcr0Environment, TransportV2CacheNamespaceRoot};
 use serde::Serialize;
@@ -7,46 +8,62 @@ pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 300;
 // Leave room for the backend's 300s provider-idle error to reach the client.
 pub const DEFAULT_STREAM_IDLE_TIMEOUT_SECS: u64 = 360;
 
-#[derive(Parser, Debug, Clone)]
-#[command(name = "maple-proxy")]
-#[command(about = "Lightweight OpenAI-compatible proxy server for Maple/OpenSecret")]
-#[command(version)]
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "cli", derive(Parser))]
+#[cfg_attr(feature = "cli", command(name = "maple-proxy"))]
+#[cfg_attr(
+    feature = "cli",
+    command(about = "Lightweight OpenAI-compatible proxy server for Maple/OpenSecret")
+)]
+#[cfg_attr(feature = "cli", command(version))]
 pub struct Config {
     /// Application attribution for encrypted inference requests.
     ///
     /// The standalone CLI identifies itself as Proxy. Library hosts should set
     /// their own application with `with_client_app`; `Config::new` leaves it
     /// unspecified rather than attributing every embedded relay to Proxy.
-    #[arg(skip = Some(ClientApp::Proxy))]
+    #[cfg_attr(feature = "cli", arg(skip = Some(ClientApp::Proxy)))]
     pub client_app: Option<ClientApp>,
 
     /// Host to bind the server to
-    #[arg(long, env = "MAPLE_HOST", default_value = "127.0.0.1")]
+    #[cfg_attr(
+        feature = "cli",
+        arg(long, env = "MAPLE_HOST", default_value = "127.0.0.1")
+    )]
     pub host: String,
 
     /// Port to bind the server to
-    #[arg(short, long, env = "MAPLE_PORT", default_value = "8080")]
+    #[cfg_attr(
+        feature = "cli",
+        arg(short, long, env = "MAPLE_PORT", default_value = "8080")
+    )]
     pub port: u16,
 
     /// OpenSecret/Maple backend URL
-    #[arg(
-        long,
-        env = "MAPLE_BACKEND_URL",
-        default_value = "https://enclave.trymaple.ai"
+    #[cfg_attr(
+        feature = "cli",
+        arg(
+            long,
+            env = "MAPLE_BACKEND_URL",
+            default_value = "https://enclave.trymaple.ai"
+        )
     )]
     pub backend_url: String,
 
     /// PCR0 trust-root environment for backend attestation
-    #[arg(
-        long,
-        env = "MAPLE_PCR0_ENVIRONMENT",
-        default_value = "production",
-        value_parser = parse_pcr0_environment
+    #[cfg_attr(
+        feature = "cli",
+        arg(
+            long,
+            env = "MAPLE_PCR0_ENVIRONMENT",
+            default_value = "production",
+            value_parser = parse_pcr0_environment
+        )
     )]
     pub pcr0_environment: Pcr0Environment,
 
     /// Default API key for Maple/OpenSecret (can be overridden by client Authorization header)
-    #[arg(long, env = "MAPLE_API_KEY")]
+    #[cfg_attr(feature = "cli", arg(long, env = "MAPLE_API_KEY"))]
     pub default_api_key: Option<String>,
 
     /// Stable client secret used to namespace provider cache entries.
@@ -54,36 +71,45 @@ pub struct Config {
     /// This must be a canonical padded base64 encoding of exactly 32 bytes.
     /// When omitted, the proxy generates a process-lifetime value and cache
     /// continuity is lost when the process restarts.
-    #[arg(
-        long,
-        env = "MAPLE_CACHE_NAMESPACE_ROOT",
-        value_parser = parse_cache_namespace_root
+    #[cfg_attr(
+        feature = "cli",
+        arg(
+            long,
+            env = "MAPLE_CACHE_NAMESPACE_ROOT",
+            value_parser = parse_cache_namespace_root
+        )
     )]
     pub cache_namespace_root: Option<TransportV2CacheNamespaceRoot>,
 
     /// Enable debug logging
-    #[arg(short, long, env = "MAPLE_DEBUG")]
+    #[cfg_attr(feature = "cli", arg(short, long, env = "MAPLE_DEBUG"))]
     pub debug: bool,
 
     /// Enable CORS for all origins (useful for web clients)
-    #[arg(long, env = "MAPLE_ENABLE_CORS")]
+    #[cfg_attr(feature = "cli", arg(long, env = "MAPLE_ENABLE_CORS"))]
     pub enable_cors: bool,
 
     /// Timeout for backend request setup and non-streaming responses, in seconds
-    #[arg(
-        long,
-        env = "MAPLE_REQUEST_TIMEOUT_SECS",
-        default_value_t = DEFAULT_REQUEST_TIMEOUT_SECS,
-        value_parser = clap::value_parser!(u64).range(1..)
+    #[cfg_attr(
+        feature = "cli",
+        arg(
+            long,
+            env = "MAPLE_REQUEST_TIMEOUT_SECS",
+            default_value_t = DEFAULT_REQUEST_TIMEOUT_SECS,
+            value_parser = clap::value_parser!(u64).range(1..)
+        )
     )]
     pub request_timeout_secs: u64,
 
     /// Maximum time to wait between streaming response chunks, in seconds
-    #[arg(
-        long,
-        env = "MAPLE_STREAM_IDLE_TIMEOUT_SECS",
-        default_value_t = DEFAULT_STREAM_IDLE_TIMEOUT_SECS,
-        value_parser = clap::value_parser!(u64).range(1..)
+    #[cfg_attr(
+        feature = "cli",
+        arg(
+            long,
+            env = "MAPLE_STREAM_IDLE_TIMEOUT_SECS",
+            default_value_t = DEFAULT_STREAM_IDLE_TIMEOUT_SECS,
+            value_parser = clap::value_parser!(u64).range(1..)
+        )
     )]
     pub stream_idle_timeout_secs: u64,
 }
@@ -95,6 +121,7 @@ impl Config {
             .map_err(|e| anyhow::anyhow!("Invalid socket address '{}': {}", addr, e))
     }
 
+    #[cfg(feature = "cli")]
     pub fn load() -> Self {
         // Load from .env file if it exists
         let _ = dotenvy::dotenv();
@@ -182,6 +209,7 @@ impl Config {
     }
 }
 
+#[cfg(feature = "cli")]
 fn parse_pcr0_environment(value: &str) -> Result<Pcr0Environment, String> {
     match value {
         "production" => Ok(Pcr0Environment::Production),
@@ -190,6 +218,7 @@ fn parse_pcr0_environment(value: &str) -> Result<Pcr0Environment, String> {
     }
 }
 
+#[cfg(feature = "cli")]
 fn parse_cache_namespace_root(value: &str) -> Result<TransportV2CacheNamespaceRoot, String> {
     TransportV2CacheNamespaceRoot::from_base64(value).map_err(|_| {
         "cache namespace root must be canonical padded base64 for exactly 32 bytes".to_string()
@@ -234,12 +263,16 @@ impl OpenAIError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "cli")]
     use clap::{error::ErrorKind, Parser};
+    #[cfg(feature = "cli")]
     use std::sync::Mutex;
 
+    #[cfg(feature = "cli")]
     static PCR0_ENVIRONMENT_LOCK: Mutex<()> = Mutex::new(());
     const CACHE_NAMESPACE_ROOT_BASE64: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
+    #[cfg(feature = "cli")]
     fn with_pcr0_environment_env<T>(value: Option<&str>, run: impl FnOnce() -> T) -> T {
         let _guard = PCR0_ENVIRONMENT_LOCK.lock().unwrap();
         let previous = std::env::var_os("MAPLE_PCR0_ENVIRONMENT");
@@ -286,10 +319,7 @@ mod tests {
     }
 
     #[test]
-    fn standalone_cli_identifies_proxy_and_library_hosts_can_select_their_app() {
-        let standalone = Config::try_parse_from(["maple-proxy"]).unwrap();
-        assert_eq!(standalone.client_app, Some(ClientApp::Proxy));
-
+    fn library_hosts_can_select_their_app() {
         for host_app in [ClientApp::Chat, ClientApp::Work] {
             let embedded = Config::new("127.0.0.1".into(), 0, "http://localhost:3000".into())
                 .with_client_app(host_app);
@@ -297,6 +327,14 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "cli")]
+    #[test]
+    fn standalone_cli_identifies_proxy() {
+        let standalone = Config::try_parse_from(["maple-proxy"]).unwrap();
+        assert_eq!(standalone.client_app, Some(ClientApp::Proxy));
+    }
+
+    #[cfg(feature = "cli")]
     #[test]
     fn pcr0_environment_defaults_to_production_for_cli() {
         let config =
@@ -305,6 +343,7 @@ mod tests {
         assert_eq!(config.pcr0_environment, Pcr0Environment::Production);
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn pcr0_environment_accepts_explicit_development_cli_value() {
         let config =
@@ -325,6 +364,7 @@ mod tests {
         assert_eq!(config.pcr0_environment, Pcr0Environment::Development);
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn pcr0_environment_accepts_explicit_development_env_value() {
         let config = with_pcr0_environment_env(Some("development"), || {
@@ -334,6 +374,7 @@ mod tests {
         assert_eq!(config.pcr0_environment, Pcr0Environment::Development);
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn pcr0_environment_rejects_unknown_values() {
         let error =
@@ -342,6 +383,7 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::ValueValidation);
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn cache_namespace_root_accepts_canonical_padded_base64() {
         let config = Config::try_parse_from([
@@ -357,6 +399,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn cache_namespace_root_rejects_noncanonical_base64() {
         let unpadded = CACHE_NAMESPACE_ROOT_BASE64.trim_end_matches('=');
@@ -411,6 +454,7 @@ mod tests {
         assert_eq!(config.stream_idle_timeout(), Duration::from_secs(15));
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn timeout_cli_values_must_be_positive() {
         let request_timeout_error =
