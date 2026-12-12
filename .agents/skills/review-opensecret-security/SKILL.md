@@ -5,59 +5,35 @@ description: Review backend trust boundaries, encryption, identity, provider acc
 
 # Review OpenSecret security
 
-Review the current source and diff as evidence. This skill defines a method; it
-does not catalogue current findings. Default to read-only review and implement
-changes only when the user asks.
-
-Read both the monorepo-root guide and `services/opensecret/AGENTS.md`. Backend
-source and documentation paths below are relative to `services/opensecret/`;
-Git comparison commands apply to the whole monorepo. Run backend validation
-commands from the component through its pinned Nix shell.
+Review source and diffs read-only unless asked to implement changes.
+Read the [root guide](../../../AGENTS.md) and [backend guide](../../../services/opensecret/AGENTS.md).
+Backend paths are relative to `services/opensecret/`. Use its pinned shell
+for backend checks.
 
 ## Establish the comparison
 
-1. Read `AGENTS.md`, relevant source, tests, migrations, and public docs.
-2. Confirm the revision, intended base, worktree state, and submodule revisions.
-   Do not rewrite user work to manufacture a clean comparison.
-3. Inspect committed, staged, unstaged, untracked, generated, lockfile,
-   workflow, Nix, environment, migration, and submodule changes. For an
-   `origin/master` comparison, include:
+Confirm the intended base, revision, submodules and local work. For a PR
+against `origin/master` inspect the committed diff and any staged, unstaged
+and untracked changes from the monorepo root.
 
-   ```sh
-   git status --short --branch
-   git diff origin/master...HEAD --
-   git diff --cached --
-   git diff --
-   git ls-files --others --exclude-standard
-   git submodule status
-   git diff --check origin/master...HEAD --
-   git diff --cached --check
-   git diff --check
-   ```
+```sh
+git status --short --branch --untracked-files=all
+git submodule status
+git diff origin/master...HEAD --
+git diff --cached --
+git diff --
+git diff --check origin/master...HEAD --
+git diff --cached --check
+git diff --check
+```
 
-4. Trace each changed value from input through authority, decryption,
-   persistence, external calls, response encryption, errors, and logs.
+Include relevant ignored inputs, generated files, migrations, CI, Nix and
+lockfiles without exposing secrets. Trace each changed value through authority,
+decryption, persistence, external calls, response encryption, errors and logs.
 
-Classify each observation as introduced, worsened or newly relied upon,
-pre-existing baseline, unrelated, or indeterminate. Only introduced or
-materially worsened/newly relied-upon behavior determines a scoped diff verdict.
-Mention baseline behavior only when needed to explain the change; keep it
-task-local and non-blocking unless the change depends on it, expands it, or the
-user requested a repository-wide audit. Mark a verdict provisional when the
-comparison base is uncertain.
-
-## Label the evidence
-
-- **source-confirmed**: the reviewed revision directly establishes the claim.
-- **test-confirmed**: a named test exercised it in this run.
-- **build-confirmed**: a named reproducible build or artifact check passed.
-- **live-confirmed**: the named deployed or external environment was exercised.
-- **inferred**: the claim follows from stated evidence and assumptions.
-- **unverified**: the required source, system, or environment was not inspected.
-
-Local source and tests do not establish live database transport, provider
-behavior, billing decisions, logging policy, IAM/KMS policy, PCR trust, artifact
-identity, or which revision serves an environment.
+Base the diff verdict on issues the change introduces, materially worsens
+or newly relies on. Label baseline issues separately and include them only
+when relevant or requested. Mark uncertain comparisons provisional.
 
 ## Map the boundary
 
@@ -119,52 +95,28 @@ contract procedure rather than duplicating it here.
 
 ## Match claims to proof and authority
 
-Keep the evidence ladder separate:
-
-1. Rust tests establish local implementation behavior.
-2. Nix checks establish reviewed source/build invariants.
-3. An EIF build plus comparison with a reviewed PCR reference establishes an
-   artifact measurement.
-4. Inspection of live KMS/IAM, client trust policy, deployed EIF, parent
-   services, and runtime smoke establishes deployment behavior.
-
-Load `$validate-opensecret` and run the tiers reached by the diff. Report local,
-database, provider, client, build/artifact, and live evidence separately.
+Label each claim **source-confirmed**, **test-confirmed**, **build-confirmed**,
+**live-confirmed**, **inferred** or **unverified**. Name the evidence and
+assumptions. Use `$validate-opensecret` for affected tiers. Rust tests show
+local behavior, Nix checks cover build inputs, and EIF comparison establishes
+measurements. Claims about deployed code, KMS/IAM, parent services, provider
+behavior or client trust require evidence from the actual environment.
 
 ### Check EIF approval and cache boundaries
 
-Local artifact builds and read-only PCR comparison are validation when in
-scope. Root backend CI also checks Rust, Nix and SDK compatibility. Review
-the [approval rules](../../../services/opensecret/docs/nitro-deploy.md#ci-approval-checks)
+For build, CI or trust changes, follow the [approval rules](../../../services/opensecret/docs/nitro-deploy.md#ci-approval-checks)
 and [cache policy](../../../services/opensecret/docs/nitro-deploy.md#binary-caches-and-cold-run-validation).
+Check that `scripts/ci/plan.py` and `ci.yml` agree on `os-eif` eligibility.
+Distinguish candidate measurements from approval comparisons. Verify event,
+ref, head repository and cache provenance for jobs with OIDC access. Missing
+head metadata and forks must never qualify for trusted writes.
 
-- **Candidates.** Keep `ci.yml`'s `os-eif` job guard aligned with
-  `scripts/ci/plan.py`. Only same-repository PRs to `master` without approval
-  edits can build dev/prod candidates. Measured inputs or the `ci:eif` label
-  select this job. A mismatch is informational. Ordinary backend PRs can
-  pass without updating approvals.
-- **Comparisons.** `opensecret-eif.yml` compares PRs that edit approved PCR
-  JSON and enforces a match for each edited environment. It also compares
-  relevant `master` pushes and manual runs. Preserve the pending-approval
-  notice and built PCRs on `master` mismatch. A manual run outside `master`
-  fails on mismatch. Build and comparison errors always fail.
-- **Cache trust.** EIF comparisons on `master` and same-repository PRs,
-  plus `os-eif` candidates, get OIDC for FlakeHub writes. Check
-  event, ref, cache provenance and exact PR head-repository equality. Forks,
-  missing head-repository metadata and manual runs outside `master` use
-  GitHub's branch-scoped cache without OIDC. Cache access grants no signing,
-  approval, release or deployment authority.
-
-A match alone cannot establish publication or deployment. Check
-[PCR compatibility](../../../services/opensecret/docs/pcr-compatibility.md)
-and the [statement workflow](../../../services/opensecret/docs/release-statements.md).
-The legacy format still ships in Maple. Publish an approval in the retired
-repository only when deploying a build that still serves Transport V1.
-
-Inspect recipes for side effects. Require explicit authorization for PCR
-reference/history changes, signing, KMS/IAM changes, shared or remote migrations,
-artifact transfer, enclave or remote-service lifecycle, secret writes, staging,
-deployment or release actions.
+Check [PCR compatibility](../../../services/opensecret/docs/pcr-compatibility.md)
+and [signed statements](../../../services/opensecret/docs/release-statements.md)
+separately. A match grants no release authority. Inspect recipe side effects.
+Require explicit authorization for PCR or history edits, signing, KMS/IAM
+changes, shared or remote migrations, artifact transfer, enclave or remote service
+lifecycle, secret writes, staging, deployment and releases.
 
 ## Report the review
 

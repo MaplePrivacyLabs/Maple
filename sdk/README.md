@@ -302,10 +302,8 @@ fixtures described below.
 Integration tests read the variables documented in `.env.example`. The monorepo
 `os-sdk-e2e` lane ([`opensecret-sdk-e2e.sh`](https://github.com/MaplePrivacyLabs/Maple/blob/master/scripts/ci/opensecret-sdk-e2e.sh))
 tests both SDKs against the in-tree backend. CI supplies a fresh database.
-Running it locally migrates and seeds PostgreSQL on `127.0.0.1:5432` before
-the disposable helper runs. It also uses API port 3000. Require an
-[isolated host](https://github.com/MaplePrivacyLabs/Maple/blob/master/docs/ci.md#sdk-integration-needs-an-isolated-host) with an
-exclusively owned disposable database and both ports or use isolated CI.
+Use CI unless you have an [isolated host](https://github.com/MaplePrivacyLabs/Maple/blob/master/docs/ci.md#sdk-integration-needs-an-isolated-host).
+The script overrides your database URL and writes to a fixed local database.
 
 Tests that spend model/provider capacity are opt-in with `RUN_LIVE_AI=1` and
 are not part of the deterministic pull-request gate. Backend contract changes

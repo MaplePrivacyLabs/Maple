@@ -88,10 +88,9 @@ installers again.
 
 Research and [Maple Work](../../apps/maple-agent/docs/updates.md) share
 [`updates-production`](../../docs/app-signing-environments.md). Keep its
-reviewer and master-only policy. For a waiting run, verify the exact pending
-environment, source, stable version and release authority. Report pending
-approval separately from a failed publish. Never change environment settings
-to unblock a run.
+reviewer and master-only policy. Follow the [Research approval checks](../../.agents/skills/release-maple/references/publication.md#approve-research-publication)
+for the exact pending run. Report a pending approval separately from a failed
+publish. Never change environment settings to unblock a run.
 
 For an authorized retry, inspect older pending runs and dispatch this publisher
 from master for the current successful release. Leave the core Release and its

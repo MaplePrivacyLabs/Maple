@@ -145,27 +145,28 @@ validates without publishing or requesting environment approval. If you use
 one, review the actual publish run's commit and artifact too: `master` may
 have changed between runs.
 
-For the CLI, these commands from `sdk/` dispatch dry runs:
+From `sdk/` on a clean, current `master`, enter the pinned SDK shell
+(`nix develop --no-update-lock-file`). Choose the [recipe](../sdk/justfile)
+for the package you want to validate. A trusted dry run requires a committed,
+unpublished version newer than the registry’s latest stable version.
 
 ```sh
-just publish-npm 3.5.2
-just publish-cargo 3.6.2
+# npm dry run
+version="$(jq -er '.version' package.json)" &&
+  just publish-npm "$version" trusted true
 ```
-
-The recipes accept `VERSION MODE DRY_RUN`. To publish an approved version, use
-`just publish-npm VERSION trusted false` or
-`just publish-cargo VERSION trusted false`. They only call GitHub; no registry
-credentials or package publication run on the local machine.
-
-The equivalent GitHub CLI dispatch is:
 
 ```sh
-gh workflow run sdk-publish-npm.yml --repo MaplePrivacyLabs/Maple --ref master \
-  --raw-field version=3.5.2 --raw-field mode=trusted --raw-field dry_run=true
-
-gh workflow run sdk-publish-rust.yml --repo MaplePrivacyLabs/Maple --ref master \
-  --raw-field version=3.6.2 --raw-field mode=trusted --raw-field dry_run=true
+# Rust SDK dry run
+version="$(cargo metadata --locked --no-deps --format-version 1 --manifest-path rust/Cargo.toml |
+  jq -er '.packages[] | select(.name == "maple-sdk") | .version')" &&
+  just publish-cargo "$version" trusted true
 ```
+
+The recipes accept `VERSION MODE DRY_RUN`. Only for an authorized publication,
+use `just publish-npm VERSION trusted false` or
+`just publish-cargo VERSION trusted false`. Registry credentials and
+publication stay in GitHub Actions.
 
 GitHub also exposes the same workflow inputs through its workflow-dispatch API.
 See [manually running a workflow](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow).

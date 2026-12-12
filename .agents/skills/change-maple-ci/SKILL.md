@@ -188,9 +188,8 @@ job (for `nix` or `windows`, open the row named after the lane).
 
 ## Production boundary
 
-CI decides whether a change is safe to merge; it never releases, signs,
-publishes or deploys. That work belongs to the release owner and the guides
-below, and each step needs the owner's explicit go.
+A green `ci-ok` grants no release authority. Follow the owner’s
+[release request](../../../AGENTS.md#release-authority) and the product guide.
 
 - Check `unrelated_path` in the release skill's `scripts/ci_evidence.py`
   before reusing Research evidence. Changes outside its narrow allowlist
@@ -202,7 +201,8 @@ below, and each step needs the owner's explicit go.
 - CodeQL is outside `ci-ok`; the release preflight needs its newest finished
   scan to be green.
 - An `agent-desktop-build.yml` dispatch or re-run, a signed build or any
-  publisher is a production action. Ask the release owner before running one.
+  publisher is a production action. Ask only if the requested scope
+  leaves that action unauthorized or unclear.
 
 Read [`$release-maple`](../release-maple/SKILL.md),
 [contracts](../../../docs/repository-workflows.md#contracts),

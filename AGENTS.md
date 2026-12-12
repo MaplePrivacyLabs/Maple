@@ -1,12 +1,9 @@
 # Maple development
 
-Check the branch, diff and owning source and tests. Preserve unrelated work and
-history. Never switch or rewrite a dirty checkout. Resolve conflicting examples
-against the current implementation.
-
-If an enclosing workspace guide assigns ports, services or generated environment
-files, use its launcher, shell guards and lifecycle. A Cargo or Bun workspace
-alone doesn’t imply managed services.
+Check the branch, diff, owning source and tests. Preserve unrelated work and
+history. Never switch or rewrite a dirty checkout. Resolve stale examples
+against the implementation. If an enclosing workspace guide assigns ports,
+services or generated files, use its launcher, shell guards and lifecycle.
 
 ## Find the owner
 
@@ -37,10 +34,10 @@ Choose a [development environment](docs/development-environments.md).
 - Hosted Dev fits small frontend changes with a valid Dev account. For OAuth
   or native handoff changes, test the real hosted callback path separately.
   Prod requires explicit authority.
-- Verify the effective API, project, browser auth, billing, flags and account.
-- Work’s `just agent-dev` (root) and `just run` (Work) call `host stop` on
-  the selected profile. Check ownership or use a
-  [temporary profile](apps/maple-agent/README.md#launch-with-a-temporary-profile).
+- Verify the [client’s effective configuration](docs/development-environments.md#verify-the-effective-client-configuration)
+  and account. A local API can still use hosted browser auth and flags.
+- Before `just agent-dev` or Work’s `just run`, [check host ownership](apps/maple-agent/README.md#check-host-ownership).
+  Both stop the selected profile’s running tasks.
 
 OpenSecret owns authorization, encrypted persistence, model policy, provider
 routing and usage. Validate at privileged boundaries. Preserve account isolation,
@@ -51,12 +48,12 @@ clients.
 
 ## Verify the result
 
-Use `$validate-maple` or `$validate-opensecret` for relevant evidence. For trust
-changes use `$review-maple-security` on clients and the proxy, or
-`$review-opensecret-security` on the backend. Identify commands, results, actual
-runtime and gaps. Verify database ownership before tests. The `os-sdk-e2e` lane
-writes to local PostgreSQL on 5432 and uses API port 3000. Run it only in a
-dedicated disposable environment.
+Choose checks with `$validate-maple` or `$validate-opensecret`. For trust
+changes use `$review-maple-security` on clients and the proxy or
+`$review-opensecret-security` on the backend. Report commands, results,
+runtime and gaps. [Identify the database](services/opensecret/docs/dev-shell.md#verify-the-local-database)
+before writes. Leave [`os-sdk-e2e`](docs/ci.md#sdk-integration-needs-an-isolated-host)
+to isolated CI on a shared machine.
 
 Load `$change-maple-ci` to change, trigger or debug CI. Use [the planner and
 labels](docs/ci.md) and run selected lanes safely before pushing. Keep `ci-ok` as
@@ -75,10 +72,22 @@ docs, workflows, CI scripts, release configuration and flake changes.
 
 ## Release authority
 
-A master push can start signed builds and TestFlight uploads. A GitHub Release
-starts publication. Signing, publishing, store uploads and live changes need
-explicit authority. Use `$release-maple` for Research and the Work updates guide
-for Work. Keep [PCR comparison](services/opensecret/docs/pcr-compatibility.md),
+Master pushes can start signed builds and TestFlight uploads. A GitHub Release
+starts publication. Use `$release-maple` for Research and [Work updates](apps/maple-agent/docs/updates.md)
+for Work. Verification alone authorizes no writes.
+
+A request to release a specific product version includes these steps.
+
+- Approve `updates-production` and, for Research, `pages-production` when
+  enabled. First verify the publisher, triggering run, source SHA, version,
+  environment and reviewer eligibility. Stop on any mismatch.
+- After verifying publication, open one PR for that product’s next patch
+  unless a newer version or bump PR is already pending. Leave it for review.
+
+Other gates, merges, store submissions and unrelated live changes need separate
+authority. Keep [PCR comparison](services/opensecret/docs/pcr-compatibility.md),
 [approval](services/opensecret/docs/release-statements.md) and deployment
-separate. Never update approvals to clear PR checks. Keep private procedures
-outside this public repository. Update the owning guide when changing a workflow.
+separate. Never update approvals to clear PR checks.
+
+Keep private procedures outside this public repository. Update the owning
+guide when changing a workflow.

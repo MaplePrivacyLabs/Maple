@@ -85,7 +85,10 @@ a change could break something only those builds reveal, for example:
 
 - `ci:windows` for path, filesystem, process or terminal code that behaves differently on Windows;
 - `ci:package` for changes to packaging or release scripts, the flakes or toolchains, or what ships in a bundle (assets, resources, entitlements, updater metadata);
-- `ci:ios` or `ci:android` for Research changes that reach native mobile code or mobile-only plugins;
+- `ci:ios` or `ci:android` for Research changes that could break that mobile build.
+  Shared Rust code under `src-tauri/src/` and `src-tauri/Cargo.lock` alone
+  do not select iOS. Add `ci:ios` when those changes affect iOS compilation,
+  linking or plugin behavior.
 - `ci:full` for toolchain, lockfile-wide or other risky cross-cutting changes before merge.
 
 Add the label, then push or use **Re-run all jobs**: `plan` reads labels when
@@ -120,11 +123,18 @@ of the lanes your staged files select.
 
 ### SDK integration needs an isolated host
 
-`os-sdk-e2e` overrides the database URL. It migrates and seeds PostgreSQL
-on `127.0.0.1:5432` before the disposable helper runs, uses API port 3000
-and updates verification records. Inspect `scripts/ci/opensecret-sdk-e2e.sh`.
-Run only with an exclusively owned disposable database and both ports under
-your control. Otherwise use isolated CI and report the local gap.
+Prefer the `os-sdk-e2e` PR check. CI supplies a fresh PostgreSQL service
+for the TypeScript and Rust SDKs. The [lane script](../scripts/ci/opensecret-sdk-e2e.sh)
+overrides `DATABASE_URL` and uses standalone OpenSecret’s default database
+and credentials. It migrates and seeds `opensecret` on `127.0.0.1:5432`
+**before** the disposable test helper runs, then uses API port 3000 and
+updates a test account’s verification records. A separate checkout or
+workspace port allocation does not isolate these connections.
+
+Run locally only on a host with a disposable database and exclusive use of
+both ports. For ordinary SDK checks use `just lane sdk-ts` or
+`just lane sdk-rust`. For migration tests alone use the
+[disposable database helper](../.agents/skills/validate-opensecret/references/checks.md#tier-2-prove-migrations-and-database-backed-tests).
 
 ## Add or change a lane
 

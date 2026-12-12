@@ -31,13 +31,11 @@ checks and packaging labels. Run individual lanes with root `just lane <id>`.
 
 ## Launch the exact workspace
 
-Work does not load dotenv files. Preserve the workspace manager's generated
-environment and launcher rules. **Check ownership before launching** because
-`just run` stops the selected profile's host and tasks first. For metadata,
-invoke the exact binary with `--build-info` directly. Check runtime overrides
+Work does not load dotenv files. Use the workspace manager’s generated
+environment and [check host ownership](../../../apps/maple-agent/README.md#check-host-ownership).
+Run the binary directly with `--build-info` for compiled defaults. Verify
+[runtime overrides](../../../apps/maple-agent/README.md#configuration)
 separately, including `MAPLE_FLAGS_URL` for explicitly local flags.
-See [configuration](../../../apps/maple-agent/README.md#configuration) and
-[temporary profiles](../../../apps/maple-agent/README.md#launch-with-a-temporary-profile).
 
 For macOS identity checks, source the managed environment before entering
 Work's shell, run `just debug-app` and launch the exact printed bundle.
@@ -60,14 +58,11 @@ environment setup with Codex tests. The `claude_native_*` tests use a fake CLI.
 
 ## Security and publication
 
-Apply `$review-maple-security`'s method to GPUI source. Its Tauri file list
-belongs to Research. Validate account isolation, tool execution, MCP/ACP
-inputs, persistence and process ownership at the layer implementing the
-effect. A source import or login screen proves neither authenticated chat nor
-containment.
+Use the [Work security checklist](../review-maple-security/references/client-checks.md#review-maple-work)
+for account isolation, tool execution, MCP/ACP inputs, persistence and process
+ownership. Verify each control at the layer that enforces it.
 
 For packages see [desktop builds](../../../apps/maple-agent/docs/desktop-builds.md).
 Only packaged Prod checks Work's signed platform feeds. For Work releases
 follow [Work updates](../../../apps/maple-agent/docs/updates.md#releasing).
-Require owner authorization, verify the source SHA and pending
-`updates-production` approval, and preserve the installed-client wire contract.
+Preserve the installed-client wire contract.

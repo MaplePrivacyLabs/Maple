@@ -1,6 +1,6 @@
 ---
 name: validate-maple
-description: Choose CI lanes and runtime checks for Research, Auth, Work, SDKs and the proxy.
+description: Run tests, choose CI lanes and verify runtime behavior for Research, Auth, Work, SDKs and the proxy.
 ---
 
 # Validate Maple

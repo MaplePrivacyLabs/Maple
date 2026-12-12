@@ -24,26 +24,30 @@ blocked rather than substituting hosted billing and calling it Local proof.
 
 ## Verify the effective client configuration
 
-Record public configuration only; never print environment dumps or credentials:
+Compare the running client with the selected environment. Record only
+public values and the account class. Keep tokens, user data and full URLs
+with query strings out of logs.
 
-- Actual OpenSecret API origin and client/project ID.
-- Trust/attestation policy and selected SDK source/version.
-- Login method, browser auth origin, and native callback identity when used.
-- Billing/flags API origins only when the changed behavior uses them.
-- Exact app/build/runtime and disposable account class.
-
-Inspect the values the running/building client consumes, not only a shell
-variable or an example file. Different clients have separate configuration.
-Research uses `apps/maple-research/frontend/.env.local` in its development
-runtime. Maple Work does not load dotenv. A new client needs its own
-configuration adapter.
+- **Research.** Trace the active Vite mode and environment through
+  [the client config](../apps/maple-research/frontend/src/config/openSecretClientConfig.ts).
+  Check `VITE_OPEN_SECRET_API_URL`, the resolved client ID (including its
+  fallback) and PCR environment. For a browser smoke, compare request origins
+  in the Network panel with the intended API, billing and flags services.
+- **Work.** Run the exact binary with `--build-info` for compiled defaults,
+  then check [the selected profile and launcher overrides](../apps/maple-agent/README.md#configuration).
+  Work ignores dotenv files. Packaged profiles ignore service overrides.
+- **Sign-in.** Confirm the account belongs to the selected project. For
+  OAuth, check the actual browser origin and callback identity against the
+  [intended handoff](#hosted-dev-and-intentional-oauth-checks).
+- Record the build and [resolved SDK](sdk-publishing.md#consumer-version-policy).
+  A new client needs its own configuration adapter.
 
 For ordinary development, preserve the client's configured flags service.
 Unpackaged Work defaults to production flags unless built for development
 PCRs or given `MAPLE_FLAGS_URL`. To test a local policy, explicitly include
 the local flags service, verify the effective URL for every affected consumer
 and use linked billing for plan-dependent results. A forced flag can bypass
-the service entirely. Packaged Work ignores runtime overrides. See
+the service entirely. See
 [Work profiles](../apps/maple-agent/docs/release-profiles.md).
 
 A debug build or iOS simulator can still use hosted services. Research's PR

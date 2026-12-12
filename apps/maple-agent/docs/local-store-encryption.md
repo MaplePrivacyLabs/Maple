@@ -141,6 +141,8 @@ stdin handle directly into locked, wiping key memory, bypassing std's global
 buffered stdin. Completed Stop also cancels and reaps the child.
 Native Windows abrupt-parent qualification remains pending.
 
+## Integrity checks and versioned predicates
+
 Full integrity checks keep the database connection read-only. Alongside SQLite
 structure, SQLCipher authentication and foreign-key checks, the checker scans
 the supported schema's application-owned `CHECK` predicates: SQLite's read-only

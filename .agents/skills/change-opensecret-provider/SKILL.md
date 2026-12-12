@@ -94,6 +94,12 @@ and the no-downgrade rule. A new standard provider needs an explicit endpoint,
 authentication, confidentiality, and error policy; an OpenAI-shaped API alone
 does not establish those properties.
 
+For each new upstream hostname, trace enclave egress from the host mapping
+and VSOCK forwarder in [entrypoint.sh](../../../services/opensecret/entrypoint.sh)
+to the matching parent-side proxy. See the [Tinfoil example](../../../services/opensecret/docs/nitro-deploy.md#vsock-tinfoil-proxies).
+Confirm the operator has provisioned the route and any required credentials
+for the target environment before rollout. Local tests cannot prove either.
+
 Classify custom provider bases and credential forwarding from parsed current
 configuration, not string intuition. Cover exact approved hosts and adversarial
 hostnames when changing URL or credential behavior.

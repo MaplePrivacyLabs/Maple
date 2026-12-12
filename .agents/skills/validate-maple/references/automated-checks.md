@@ -32,9 +32,8 @@ Before launching, confirm the target profile and active host or use a
 
 Use `just lane sdk-ts` or `just lane sdk-rust` and check the
 [consumer’s resolved dependency](../../develop-opensecret-sdk/SKILL.md).
-For backend integration use `$validate-opensecret`. Leave `os-sdk-e2e` to CI
-unless you have a dedicated disposable environment. It migrates and seeds
-PostgreSQL on port 5432 and uses API port 3000.
+For backend integration use `$validate-opensecret` and check
+[`os-sdk-e2e` in isolated CI](../../../../docs/ci.md#sdk-integration-needs-an-isolated-host).
 
 ### Standalone hosted Auth
 

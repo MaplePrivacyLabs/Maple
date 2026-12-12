@@ -10,8 +10,12 @@ receiver. Keep any evidence free of user content and credentials.
   actual profile and account scope. Exercise lock, reopen and account switch.
   Look for stale access to history, attachments or running tasks.
 - [Remote access](../../../../apps/maple-agent/docs/remote-access.md) — trace
-  pairing and commands to the selected host. Verify revocation and reconnect
-  cannot restore an old grant or direct a task to the wrong computer.
+  pairing and commands to the selected host. Check [controller authority](../../../../apps/maple-agent/docs/remote-security.md)
+  after reconnect or account switch. A revoked grant must stay invalid.
+- [Custom MCP servers](../../../../apps/maple-agent/README.md#custom-mcp-servers) —
+  check which servers each task starts. Verify remote settings return only
+  secret names and presence flags. A remote command or URL change must
+  require replacing or clearing saved values.
 - [Permissions](../../../../apps/maple-agent/docs/permissions.md) and
   [external agents](../../../../apps/maple-agent/docs/external-agents.md) —
   trace who approves a tool call and what the process can actually reach.

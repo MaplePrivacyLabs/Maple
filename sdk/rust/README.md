@@ -416,12 +416,11 @@ Clippy, library-test, and rustdoc gates are in the
 [SDK development instructions](https://github.com/MaplePrivacyLabs/Maple/blob/master/sdk/README.md#rust-sdk) and CI's `sdk-rust` lane
 (`just lane sdk-rust` from the repository root).
 
-CI's `os-sdk-e2e` lane tests against the same checkout's OpenSecret backend.
-Use isolated CI or an [isolated host](https://github.com/MaplePrivacyLabs/Maple/blob/master/docs/ci.md#sdk-integration-needs-an-isolated-host)
-with exclusive use of API port 3000 and a disposable PostgreSQL instance.
-[`opensecret-sdk-e2e.sh`](https://github.com/MaplePrivacyLabs/Maple/blob/master/scripts/ci/opensecret-sdk-e2e.sh) migrates and
-seeds `127.0.0.1:5432` **before** its disposable database helper runs.
-Use the endpoint, project UUID and disposable identities from that setup.
+CI’s [`os-sdk-e2e` lane](https://github.com/MaplePrivacyLabs/Maple/blob/master/docs/ci.md#sdk-integration-needs-an-isolated-host)
+uses the same checkout’s OpenSecret backend. Leave it to isolated CI unless
+you own a disposable host. The [script](https://github.com/MaplePrivacyLabs/Maple/blob/master/scripts/ci/opensecret-sdk-e2e.sh)
+overrides the database URL. Use its endpoint, project UUID and disposable
+identities together.
 
 The test helpers read variables documented in [`.env.example`](https://github.com/MaplePrivacyLabs/Maple/blob/master/sdk/rust/.env.example).
 Several also load `../.env.local` when run from `sdk/rust/`, with `.env`

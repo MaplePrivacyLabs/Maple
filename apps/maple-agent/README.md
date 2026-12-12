@@ -437,15 +437,6 @@ just build                      # debug binary in target/debug
 just release                    # local release build only in this directory
 ```
 
-**Check profile ownership before launching.** `just run`, root `just agent-dev`
-and launchers that delegate to them call `host stop` before forwarding any
-arguments, including `acp`, `proxy` and `--build-info`. This stops the
-[profile's host](docs/local-host.md) and its tasks even with clients attached.
-Use them only when authorized to restart that profile. To start or join a
-compatible host without stopping it, run the exact executable directly in
-the selected environment, e.g. `./target/debug/maple-agent` for desktop
-or `./target/debug/maple-agent acp` for an editor.
-
 For hosted Dev and Prod packages, see [desktop builds](docs/desktop-builds.md)
 and [build profiles](docs/release-profiles.md). See [Work updates](docs/updates.md)
 for the separate release dispatch and publication gate.
@@ -490,6 +481,31 @@ not copy `MAPLE_FORCE_FEATURE_FLAGS`.
 This preserves isolation when Finder or a GUI driver launches the bundle without
 the shell environment. Update checks are disabled and inherited proxy keys are
 cleared. No other environment values or credentials are copied into the bundle.
+
+### Check host ownership
+
+`just run`, root `just agent-dev` and wrappers that delegate to them run
+`host stop` first, even for `acp`, `proxy` or `--build-info`. This stops
+all tasks in the selected profile, including other clients’ work. Only use
+these launchers when authorized to restart that profile.
+
+Resolve [local data](#file-locations) for the active build channel and XDG
+roots. On macOS or Linux, set `local_data` to that directory, including the
+profile name. Inspect the [ownership lock](docs/local-host.md#lifetime-and-isolation)
+and the executable of the process holding it.
+
+```sh
+lsof -nP "${local_data:?}/store-v1/owner.lock"
+# After identifying the host PID
+ps -p "${pid:?}" -o user=,pid=,comm=
+# Linux truncates comm. Check the full executable path too.
+if [ "$(uname -s)" = Linux ]; then readlink "/proc/$pid/exe"; fi
+```
+
+Match the process to the expected OS user, executable and workspace. Empty
+output alone cannot establish ownership. When unsure, use a fresh profile.
+To start or join a compatible host without stopping it, run the binary
+directly, e.g. `./target/debug/maple-agent` or `./target/debug/maple-agent acp`.
 
 ### Launch with a temporary profile
 

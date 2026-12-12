@@ -50,10 +50,8 @@ does not prove user-key data conversion or live OAuth providers.
 - Health is liveness only. Protected API proof uses the SDK/encrypted client
   with route-appropriate auth, not plaintext HTTP. Local baseline accounts
   use supported encrypted password/fixture paths.
-- Inspect each consumer manifest/lock for the actual SDK source/version. The
-  root `os-sdk-e2e` lane writes to PostgreSQL on 5432 and uses API port 3000.
-  Require [isolated resources](../../../docs/ci.md#sdk-integration-needs-an-isolated-host)
-  or use isolated CI. It checks the two in-tree SDKs only.
+- Inspect each consumer manifest and lockfile. The [`os-sdk-e2e` lane](../../../docs/ci.md#sdk-integration-needs-an-isolated-host)
+  exercises only the two in-tree SDKs. Use isolated CI for this lane.
 - Live provider probes require explicit scope for credentials, network/cost,
   and named provider; default tests do not establish live availability.
 - Ordinary PRs do not require new PCR approvals. Distinguish EIF build failure

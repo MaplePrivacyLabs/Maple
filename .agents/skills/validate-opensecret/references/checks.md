@@ -139,11 +139,9 @@ the corresponding Maple application client:
 
 Verify the [SDK consumer policy](../../../../docs/sdk-publishing.md#consumer-version-policy)
 against each manifest and lockfile. Research and Work build in-tree SDKs.
-Hosted Auth pins a published version. The `os-sdk-e2e` lane checks both SDKs
-against the same checkout, independently of application and provider flows.
-It migrates and seeds PostgreSQL on 5432 before running the disposable helper
-and uses API port 3000. [Require exclusive disposable resources](../../../../docs/ci.md#sdk-integration-needs-an-isolated-host)
-or use isolated CI. Test affected web and native clients separately.
+Hosted Auth pins a published version. Use the [isolated `os-sdk-e2e` check](../../../../docs/ci.md#sdk-integration-needs-an-isolated-host)
+for both in-tree SDKs against this checkout. Test affected web and native
+clients and provider flows separately.
 
 Configure billing or feature-flag API URLs/keys only when their public backend
 outcome is in scope. Treat them as external HTTP dependencies and test the

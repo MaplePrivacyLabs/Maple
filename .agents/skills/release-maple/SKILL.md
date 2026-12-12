@@ -5,50 +5,53 @@ description: Prepare, publish or verify Maple Research (Chat) releases, signed a
 
 # Release Maple Research
 
-For Maple Work (`apps/maple-agent`), use
-[Agent updates](../../../apps/maple-agent/docs/updates.md) instead of this
-Chat/GitHub Release procedure. Work releases are workflow dispatches that
-publish signed update feeds, with a required `updates-production` approval.
-
-Treat every release step as a production action. Do not use this workflow for
-routine validation. Before a write, state the exact repository, version, tag,
-commit, external effect, and authority provided by the user.
+For Work releases use [Work updates](../../../apps/maple-agent/docs/updates.md).
+Treat Research releases as production actions. Before writing, state the
+repository, version, tag, commit, effect and user authorization.
 
 ## Check authority and effects
 
-Read [triggers and downstream effects](references/triggers.md) before any
-release write. Eligible master pushes can sign packages and upload to
-TestFlight. GitHub Release creation starts release builds, then separate
-updater, Pages and proxy workflows. Keep Research's GitHub latest identity.
-Never create a separate proxy release or tag. Store actions are independent.
+Read [release triggers](references/triggers.md). Eligible master pushes can
+sign builds and upload to TestFlight. A GitHub Release starts builds followed
+by separate updater, Pages and proxy publishers. Keep Research as the latest
+GitHub Release. Never create a proxy release or tag.
 
-Generate canonical asset URLs and preserve the legacy updater fallback in
-installed clients. For recovery, follow the updater publisher's exact-tag
-checks and keep old-owner metadata retired.
+Under [release authority](../../../AGENTS.md#release-authority), a request to
+release a specific Research version includes its verified `updates-production`
+and enabled `pages-production` approvals and opening the next patch PR. Merges,
+other approvals, retries, store actions and rollbacks need separate authority.
+Verification alone authorizes no writes.
+
+Use canonical asset URLs and preserve the updater fallback in installed
+clients. For recovery use the publisher's exact-tag checks. Keep old-owner
+metadata retired.
 
 ## Prepare the version
 
-1. Prepare the bump on a clean focused branch based on current `origin/master`;
-   do not switch another worktree to `master` or force its owning worktree off
-   that branch. Compare the checked-in version with the latest release:
+1. Compare a clean checkout at current `origin/master` with the latest
+   release. Inspect pending Research version changes in open PRs.
 
    ```bash
+   set -euo pipefail
    git fetch origin master
-   git merge-base --is-ancestor origin/master HEAD
+   test "$(git rev-parse HEAD)" = "$(git rev-parse origin/master)" || exit 1
+   gh api --paginate 'repos/MaplePrivacyLabs/Maple/pulls?base=master&state=open' \
+     --jq '.[] | [.number, .title, .head.ref] | @tsv'
    current_version="$(nix develop --no-update-lock-file .#ci -c just get-version | tail -n 1)"
    released_version="$(gh api repos/MaplePrivacyLabs/Maple/releases/latest --jq '.tag_name | ltrimstr("v")')"
    printf 'current=%s released=%s\n' "$current_version" "$released_version"
    ```
 
 2. Compare as semantic versions. If the checked-in version trails the
-   published release, stop and reconcile the source. Keep a newer pending
-   version unless the user explicitly replaces it. If versions match, use
-   the requested version or bump level. Choose patch only when delegated
-   the choice. The target must be newer than the published release.
+   published release, stop and reconcile the source. Preserve a newer pending
+   version unless explicitly superseded. If its bump PR is still open, follow
+   that PR through review instead of creating a duplicate. When versions
+   match, use the requested version or increment. Choose patch if delegated.
+   The release target must be newer than the published version.
 3. **If the target already matches the pending version, skip all bump helpers
    and the bump PR.** Even updating to the same version increments Android's
    version code. Continue at step 6.
-4. Otherwise use exactly one helper on the focused branch. For an explicit
+4. Otherwise use exactly one helper on a fresh focused branch. For an explicit
    target, substitute the approved version below. For a delegated increment,
    replace `update-version X.Y.Z` with `bump-patch`, `bump-minor` or
    `bump-major` as chosen above.
@@ -58,8 +61,8 @@ checks and keep old-owner metadata retired.
    ```
 
 5. Review all manifest, Apple project, Android version-code, and
-   `apps/maple-research/frontend/src-tauri/Cargo.lock` changes. Run the applicable Maple validation
-   gates and submit the isolated bump through normal review when authorized.
+   `apps/maple-research/frontend/src-tauri/Cargo.lock` changes. Run applicable
+   validation, then submit the isolated bump for review when authorized.
    Do not use root `just release VERSION`. It stages all changes, commits and
    tags locally. Work's component `just release` is a local build.
 6. Use a clean, authorized release checkout on current `master` after any
@@ -82,22 +85,24 @@ previous_tag="$(printf '%s' "$preflight" | jq -r .previous_tag)"
 head_sha="$(printf '%s' "$preflight" | jq -r .head_sha)"
 ```
 
-The script requires a clean current `master`, exact manifest version parity, a
-newer version and unused tag, and successful executed master CI jobs.
-CodeQL must not be red: the newest finished CodeQL run (master push, nightly or
-manual) on the release commit or an ancestor must have succeeded. A scan still
-running does not block the release. If the newest finished scan failed, fix it
-or re-run CodeQL from master before preflight. Other workflows still require
-master-push evidence. Research test/build evidence may
-come from an ancestor only when the complete Git tree diff contains exclusively
-paths accepted by [`unrelated_path`](scripts/ci_evidence.py). Even a
-component README may invalidate reuse. Unknown paths and changes to Research, SDK, proxy, shared scripts,
-workflows, or Nix require fresh evidence. Skipped builds never count as build
-proof; the helper searches a bounded workflow history and rejects newer failures,
-pending runs, missing jobs, changed inputs, and non-ancestors. The returned
-`ci_evidence` records each actual run, tested SHA, and whether it was reused.
-Preflight also rechecks master after collecting evidence. Stop on any failure; correct it through the normal reviewed process.
-Never overwrite or move a release tag.
+Preflight needs clean current `master`, matching manifests, a newer version,
+an unused tag and successful CI. It rechecks master after collecting evidence.
+Stop on failure. Never move or overwrite a release tag.
+
+- **CodeQL.** The latest finished scan on master or an ancestor must pass.
+  Push, nightly and manual scans qualify. An unfinished scan does not block.
+  Resolve failures before preflight.
+- **Other workflows.** Check `ci_evidence` for executed master-push jobs,
+  tested SHAs and reuse. Skipped jobs provide no evidence. Reusing an
+  ancestor requires the entire tree diff to pass
+  [`unrelated_path`](scripts/ci_evidence.py). Even a component README can
+  invalidate evidence without triggering fresh builds.
+- **Missing evidence.** Check the named run and diff its SHA against master.
+  A dispatch or a rerun of an incompatible SHA cannot fill the gap.
+  [Tell the release owner](../change-maple-ci/references/debugging.md#release-adjacent-signals)
+  which jobs are missing. Coordinate the next reviewed Research change
+  that triggers them, then rerun preflight on the new master and recheck
+  release scope. Never repeat a version bump to generate evidence.
 
 Review the [SDK consumer version policy](../../../docs/sdk-publishing.md#consumer-version-policy)
 for the clients being released. Confirm the frontend's manifest/lockfile still
@@ -108,30 +113,13 @@ publishing the SDK first.
 Publishing changed SDK source requires a new registry version; neither an app
 release nor an in-tree edit replaces an already published package.
 
-Bundled PCR roots are a local fast path: on a miss, the SDK verifies the signed
-history for the selected environment. Newly signed approvals can therefore
-support a new EIF without a client bundle refresh. Refreshing bundles can avoid
-that fetch and improve compatibility when fetching is unavailable; it is not
-another signing or enclave authorization step. Keep the canonical and legacy
-signed histories intact under the
-[PCR compatibility procedure](../../../services/opensecret/docs/pcr-compatibility.md).
-Check the SDK bundled by each app as well as app-provided roots. Pruning
-app roots does not revoke approvals in signed history.
-
-When preparing an enclave trust or PCR rotation change, review both browser
-consumers' embedded fallbacks against the approved development and production
-histories: `apps/maple-research/frontend/src/config/openSecretClientConfig.ts`
-and `apps/maple-auth/src/config/openSecretClientConfig.ts`. Assess each affected
-app's combined app-provided and bundled SDK coverage when signed-history fetching
-is unavailable, preserving development/production separation. Record whether
-the intended measurements are covered locally or rely on signed-history fetching;
-refresh only for the intended offline compatibility target. Record affected
-artifacts and any pending rollout
-in the handoff. Auth owns a separate SDK pin and publisher: refreshing Research
-does not update Auth, and an Auth publication remains a separately authorized
-operation under [the Pages guide](../../../docs/pages-deployments.md#independent-auth-site).
-This is a compatibility review of each consumer, not a requirement to keep their
-lists byte-identical or release them together.
+For trust changes, follow the [SDK and browser fallback review](../../../docs/sdk-publishing.md#rolling-an-sdk-fix-out-to-clients)
+for Research and Auth separately. Record which measurements rely on signed
+history, which work offline and any pending rollout. Changing bundled roots
+does not grant or revoke approvals. Preserve the
+[signed histories](../../../services/opensecret/docs/pcr-compatibility.md).
+[Auth publication](../../../docs/pages-deployments.md#independent-auth-site)
+requires separate authority.
 
 Record the proxy version and inspect its own runtime inputs since `previous_tag`:
 
@@ -190,20 +178,32 @@ release and workflow resolve to `head_sha`.
 Follow [publication and verification](references/publication.md) through
 the exact Release run, downloaded artifacts, signatures, proxy archives,
 updater bytes and installer redirects. Record GHCR and crates.io separately.
-A pending `updates-production` reviewer, a paused Pages publisher and a
-failed build require different responses. Never rerun the core release to
-repair a downstream publisher.
+Approve only the [matching production jobs](references/publication.md#approve-research-publication).
+Never rerun the core release to repair a downstream publisher.
 
 For an explicitly requested [store or billing handoff](references/store-handoff.md),
 verify the source, exact signed artifact, build number, destination and
 rollout scope. Use existing authority only for the specified actions. Ask
 before additional uploads, submissions, gate changes or rollout decisions.
 
+## Open the next patch PR
+
+For a release request, once the release, live updater and enabled Pages
+publication are verified, open one version-only PR for the next Research
+patch. Paused Pages can stay paused. Repeat [step 1](#prepare-the-version)
+on fresh `origin/master`. If the release changed, stop. If a newer version
+is committed or proposed, report it and skip the bump.
+
+Only when the version on master still equals the release, use a fresh
+branch and run `just bump-patch` once in the root `.#ci` shell. Review and
+validate as in step 5. Recheck master and pending PRs before opening yours.
+Leave it unmerged.
+
 ## Report
 
 Report the Maple version, proxy version, tag, exact commit, release URL, main
 workflow URL and attempt count, application and four-proxy-archive verification
 results, any required-workflow retry and supporting evidence, authorized
-store/API actions, and every boundary that remains unverified. State crates.io
-and GHCR status separately. Separate repository release completion from store distribution and
-live application availability.
+store/API actions and unverified boundaries. Include the next patch PR or
+why it was skipped. Report crates.io, GHCR, store distribution and live
+application availability separately.

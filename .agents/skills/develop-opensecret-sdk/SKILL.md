@@ -60,10 +60,6 @@ nix develop --no-update-lock-file -c bun run build
 For tests without service fixtures, use the credential-free selection in
 `scripts/ci/build-sdk-publish.sh`. An unfiltered `bun test` also collects
 integration tests requiring a configured backend and test identities.
-The full `os-sdk-e2e` lane migrates and seeds PostgreSQL on 5432 before
-its disposable helper runs. It also uses port 3000. Require
-[exclusive disposable resources](../../../docs/ci.md#sdk-integration-needs-an-isolated-host)
-or leave the lane to isolated CI.
 
 For Rust work:
 
@@ -85,8 +81,9 @@ The repository pre-commit hook runs `sdk/.githooks/pre-commit` in this shell
 when SDK files are staged: the Rust format, Clippy, `--lib` tests, and docs,
 and the TypeScript format, build, and top-level unit tests. It never runs the
 integration suites or cargo-deny.
-For backend, authentication or encrypted protocol changes, verify `os-sdk-e2e`
-for both SDKs against the same checkout and run applicable backend checks.
+For backend, authentication or encrypted protocol changes, check both SDKs
+in [isolated `os-sdk-e2e` CI](../../../docs/ci.md#sdk-integration-needs-an-isolated-host)
+and run applicable backend checks. This lane writes to a fixed database.
 
 Provider-spending tests remain opt-in through `RUN_LIVE_AI=1` and require
 explicit credential, egress, and cost authorization. Both SDKs use signed-PCR

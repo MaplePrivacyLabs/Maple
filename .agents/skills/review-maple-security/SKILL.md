@@ -22,7 +22,7 @@ and sandbox enforcement answer different questions.
 | --- | --- |
 | [Research](../../../apps/maple-research/AGENTS.md) | Trace web state through SDK calls or Tauri IPC. Check command registration and plugin capabilities independently. See [native checks](references/client-checks.md#review-tauri-and-native-authority). |
 | [Hosted Auth](../../../apps/maple-auth/AGENTS.md) | Verify the independent published SDK pin, browser origin, pending login, grant destination, replay rejection and safe errors. Include the receiving native client for handoff changes. |
-| [Work](../../../apps/maple-agent/AGENTS.md) | Trace GPUI or ACP through host and runtime. Check [profile storage, remote authority and tool permissions](references/client-checks.md#review-maple-work). |
+| [Work](../../../apps/maple-agent/AGENTS.md) | Trace GPUI or ACP through host and runtime. Check [profile storage, remote authority, MCP and tool permissions](references/client-checks.md#review-maple-work). |
 | [SDKs](../../../docs/sdk-publishing.md#consumer-version-policy) | Resolve the actual client dependency. Review [endpoint and attestation policy](references/client-checks.md#review-endpoints-and-attested-transport) separately for browser and Rust transports. |
 | [Proxy](../../../proxy/README.md) | Trace the reusable relay and each affected host. Check [listener exposure, CORS, credentials and lifecycle](references/client-checks.md#review-the-local-openai-proxy). |
 
