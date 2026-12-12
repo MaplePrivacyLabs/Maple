@@ -317,81 +317,25 @@ The named Nix outputs are the only supported OpenSecret application EIF build
 path. The parent-instance credential requester and logging containers described
 later in this guide are operational services, not EIF build inputs.
 
-### Building and Deploying with Nix (Recommended)
+### Local EIF and PCR comparison
 
-The recommended way to build and deploy the enclave is using Nix, which provides reproducible builds:
+On Linux ARM64, use the [CI comparison script](../../../scripts/ci/check_opensecret_eif.sh)
+to build `eif-dev` or `eif-prod` and compare its measurements with the
+corresponding checked-in snapshot. From `services/opensecret/`, choose
+`dev` or `prod`.
 
-1. Nix builds the fixed-source Nitro helper closure automatically. To inspect
-   it independently on Linux ARM:
-```bash
-just build-nitro-bins
+```sh
+bash ../../scripts/ci/check_opensecret_eif.sh dev
 ```
 
-2. Build the EIF for your target environment:
-```bash
-# For development
-nix build --no-update-lock-file '.?submodules=1#eif-dev'
+Exit 0 means a match, 3 means a measurement mismatch, and other nonzero
+statuses indicate errors. The script leaves approvals unchanged. The legacy
+`eif-preview` target produces an unsupported mode that
+[the entrypoint](../entrypoint.sh) and [hosted policy](../src/hosted.rs) reject.
 
-# For production
-nix build --no-update-lock-file '.?submodules=1#eif-prod'
-
-# For preview
-nix build --no-update-lock-file '.?submodules=1#eif-preview'
-```
-
-This will create a symlink `result` pointing to the built EIF file.
-
-3. Copy the EIF to your AWS parent instance:
-```bash
-# For development
-just scp-eif-to-aws-dev
-
-# For production
-just scp-eif-to-aws-prod
-
-# For preview
-just scp-eif-to-aws-preview
-```
-
-4. Deploy the EIF:
-```bash
-# For development
-just deploy-dev-nix
-
-# For production
-just deploy-prod-nix
-
-# For preview
-just deploy-preview-nix
-```
-
-The deployment process will:
-1. Build the EIF
-2. Copy it to the AWS parent instance
-3. Prompt you to review the PCR values
-4. After confirmation, terminate any existing enclave
-5. Run the new enclave
-6. Restart the socat proxy
-
-### PCR Value Management
-
-The Nix build process generates PCR (Platform Configuration Register) values that are used by AWS KMS for attestation. You can:
-
-1. Copy PCR values to a reference file:
-```bash
-just copy-pcr-dev    # For development
-just copy-pcr-prod   # For production
-just copy-pcr-preview # For preview
-```
-
-2. Verify PCR values match the reference:
-```bash
-just verify-pcr-dev    # For development
-just verify-pcr-prod   # For production
-just verify-pcr-preview # For preview
-```
-
-This ensures the build is reproducible and matches the expected configuration.
+For an authorized rollout, follow the [release handoff](#deployment-handoff-from-a-release-run)
+and [current operator entrypoints](#current-operator-entrypoints). Legacy local
+copy and deploy recipes bypass that handoff.
 
 ## Setup SSL
 
@@ -1113,7 +1057,7 @@ sudo vim /etc/nitro_enclaves/vsock-proxy.yaml
 
 Add one of these lines depending on your environment:
 ```
-- {address: flags-dev.opensecret.cloud, port: 443}  # for dev/preview/custom environments
+- {address: flags-dev.opensecret.cloud, port: 443}  # for dev
 - {address: flags.opensecret.cloud, port: 443}      # for prod environment
 ```
 
@@ -1753,9 +1697,7 @@ sudo systemctl restart vsock-tinfoil-router-inf10.service
 
 You need to create an AWS KMS key that the enclave can encrypt/decrypt things to. Name it according to your environment:
 - `open-secret-dev-enclave` for dev environment
-- `open-secret-preview1-enclave` for preview environment
 - `open-secret-prod-enclave` for prod environment
-- `open-secret-{env_name}-enclave` for custom environments (replace `{env_name}` with your ENV_NAME)
 
 Here is an example policy, replace with your values:
 
@@ -2116,7 +2058,6 @@ aws kms encrypt --key-id "KEY_ARN" --plaintext "BASE64_KEY" --query CiphertextBl
 
 Take that value and insert into SecretsManager with the appropriate name:
 - `opensecret_dev_database_url` for dev environment
-- `opensecret_preview1_database_url` for preview environment
 - `opensecret_prod_database_url` for prod environment
 
 #### Continuum API Key
@@ -2134,7 +2075,6 @@ aws kms encrypt --key-id "KEY_ARN" --plaintext "BASE64_KEY" --query CiphertextBl
 
 Take that value and insert into SecretsManager with the appropriate name:
 - `continuum_proxy_dev_api_key` for dev environment
-- `continuum_proxy_preview1_api_key` for preview environment
 - `continuum_proxy_prod_api_key` for prod environment
 
 #### Tinfoil API Key
@@ -2155,7 +2095,6 @@ aws kms encrypt --key-id "KEY_ARN" --plaintext "BASE64_KEY" --query CiphertextBl
 
 Take that value and insert into SecretsManager with the appropriate name:
 - `tinfoil_proxy_dev_api_key` for dev environment
-- `tinfoil_proxy_preview1_api_key` for preview environment
 - `tinfoil_proxy_prod_api_key` for prod environment
 
 ## Credential Requester
@@ -2174,12 +2113,9 @@ The ec2 role will need a new inline policy to request secrets from Secrets Manag
 			"Resource": [
 				"arn:aws:secretsmanager:us-east-2:XXX:secret:continuum_proxy_dev_api_key-XXX",
 				"arn:aws:secretsmanager:us-east-2:XXX:secret:opensecret_dev_database_url-XXX",
-				"arn:aws:secretsmanager:us-east-2:XXX:secret:continuum_proxy_preview1_api_key-XXX",
-				"arn:aws:secretsmanager:us-east-2:XXX:secret:opensecret_preview1_database_url-XXX",
 				"arn:aws:secretsmanager:us-east-2:XXX:secret:continuum_proxy_prod_api_key-XXX",
 				"arn:aws:secretsmanager:us-east-2:XXX:secret:opensecret_prod_database_url-XXX",
 				"arn:aws:secretsmanager:us-east-2:XXX:secret:tinfoil_proxy_dev_api_key-XXX",
-				"arn:aws:secretsmanager:us-east-2:XXX:secret:tinfoil_proxy_preview1_api_key-XXX",
 				"arn:aws:secretsmanager:us-east-2:XXX:secret:tinfoil_proxy_prod_api_key-XXX"
 			]
 		}
@@ -2267,7 +2203,8 @@ docker run -d --restart always --name enclave-logging \
   enclave-logging:latest
 ```
 
-Replace `enclave-dev` and `enclave-logs-dev` with appropriate names for your development environment. For preview, use `enclave-preview` and `enclave-logs-preview`. For production, use `enclave-prod` and `enclave-logs-prod`.
+For production, replace `enclave-dev` and `enclave-logs-dev` with `enclave-prod`
+and `enclave-logs-prod`.
 
 ### Setting up CloudWatch in AWS Console
 

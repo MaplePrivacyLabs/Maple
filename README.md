@@ -45,7 +45,7 @@ just install
 just                    # List recipes
 just dev                # Research web development
 just desktop-dev        # Research Tauri desktop application
-just agent-dev          # GPUI Agent app, using its own pinned component shell
+just agent-dev          # Work stops the selected profile’s host first. Check ownership.
 ```
 
 `./setup-hooks.sh` enables the pre-commit hook, which runs the format, lint,

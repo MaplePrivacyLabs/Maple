@@ -21,16 +21,13 @@ and tests.
   `scripts/ci/lanes.py` — TypeScript, Rust, and supply-chain validation for
   this directory, run by the root `ci.yml` workflow.
 
-Maple's own Rust consumers (`proxy`, `apps/maple-agent`, the Research native
-shell) build the in-tree Rust SDK through `path` dependencies, so SDK changes
-are usable in this repository as soon as they merge; publication serves
-external users. TypeScript consumers may use a `file:` dependency the same
-way or pin a published version. The consumer's manifest and lockfile
-determine what it builds.
-Research uses the Rust SDK on desktop and mobile for native authentication;
-the embedded proxy remains desktop-only. See the
-[consumer version policy](../docs/sdk-publishing.md#consumer-version-policy)
-for switching sources and preparing client releases.
+Research native clients, Maple Work and the standalone proxy build `sdk/rust`.
+Each Cargo root patches the proxy's compatible registry requirement to that
+path so each desktop host and its embedded proxy share one SDK. Research
+also uses the Rust SDK for mobile authentication without the proxy.
+The Research frontend builds the in-tree TypeScript SDK via `file:` while
+Maple Auth pins a published package. See the
+[consumer version policy](https://github.com/MaplePrivacyLabs/Maple/blob/master/docs/sdk-publishing.md#consumer-version-policy).
 
 ## Client application attribution
 
@@ -88,11 +85,11 @@ again. Native authentication and hosted OAuth callbacks must use the matching
 V2 flows; updating only one side of that handoff is insufficient.
 
 The TypeScript SDK, Rust SDK, and Maple app are published independently.
-[`package.json`](package.json) and [`rust/Cargo.toml`](rust/Cargo.toml) declare
-the in-tree SDK versions; each consumer's manifest and lockfile declare the
-version and source it actually builds. Editing SDK source does not change a
-registry-pinned consumer; use local links when validating an SDK change with
-that consumer. See the [publishing guide](../docs/sdk-publishing.md).
+[`package.json`](https://github.com/MaplePrivacyLabs/Maple/blob/master/sdk/package.json) and
+[`rust/Cargo.toml`](https://github.com/MaplePrivacyLabs/Maple/blob/master/sdk/rust/Cargo.toml)
+declare the in-tree SDK versions. Check each consumer's manifest and lockfile
+for the actual source and test registry-pinned consumers against their
+selected package. See the [publishing guide](https://github.com/MaplePrivacyLabs/Maple/blob/master/docs/sdk-publishing.md).
 
 ## Security model
 
@@ -218,7 +215,7 @@ argument keeps the existing request shape. The backend validates exact
 membership in that project's provider settings. Its platform settings types
 also expose `additional_redirect_urls?: string[] | null`: when the provider
 object is supplied, omission or `null` preserves the list and `[]` clears it.
-See the [backend contract](../services/opensecret/docs/oauth-callbacks.md).
+See the [backend contract](https://github.com/MaplePrivacyLabs/Maple/blob/master/services/opensecret/docs/oauth-callbacks.md).
 
 Deploy backend callback-selection support and register the URL with the
 provider before selecting a non-default callback. An older backend ignores
@@ -297,17 +294,17 @@ bun run build
 ```
 
 For tests without a configured backend, use the credential-free selection in
-[`build-sdk-publish.sh`](../scripts/ci/build-sdk-publish.sh), which CI runs as
+[`build-sdk-publish.sh`](https://github.com/MaplePrivacyLabs/Maple/blob/master/scripts/ci/build-sdk-publish.sh), which CI runs as
 the `sdk-ts` lane (`just lane sdk-ts` from the repository root).
 An unfiltered `bun test` also collects integration tests and requires the
 fixtures described below.
 
 Integration tests read the variables documented in `.env.example`. The monorepo
-`os-sdk-e2e` lane ([`opensecret-sdk-e2e.sh`](../scripts/ci/opensecret-sdk-e2e.sh))
+`os-sdk-e2e` lane ([`opensecret-sdk-e2e.sh`](https://github.com/MaplePrivacyLabs/Maple/blob/master/scripts/ci/opensecret-sdk-e2e.sh))
 tests both SDKs against the in-tree backend. CI supplies a fresh database.
 Running it locally migrates and seeds PostgreSQL on `127.0.0.1:5432` before
 the disposable helper runs. It also uses API port 3000. Require an
-[isolated host](../docs/ci.md#sdk-integration-needs-an-isolated-host) with an
+[isolated host](https://github.com/MaplePrivacyLabs/Maple/blob/master/docs/ci.md#sdk-integration-needs-an-isolated-host) with an
 exclusively owned disposable database and both ports or use isolated CI.
 
 Tests that spend model/provider capacity are opt-in with `RUN_LIVE_AI=1` and
@@ -321,10 +318,10 @@ production and `pcrDevHistory.json` for development. The existing verification
 key, custom history URL overrides, and redirect rejection are unchanged.
 Embedded roots are versioned with each shipped SDK: editing or pruning in-tree
 roots does not replace the roots in published packages. SDKs before 4.0 read the
-`OpenSecretCloud/opensecret` URLs instead. That copy is retired and receives no
-new approvals: those SDKs speak only Transport V1, which the backend no longer
-serves. See the
-[signed PCR procedure](../services/opensecret/docs/pcr-compatibility.md).
+`OpenSecretCloud/opensecret` URLs instead. Leave the retired copy untouched
+unless deploying a build that still serves Transport V1. In that case, publish
+its approval there too following the
+[signed PCR procedure](https://github.com/MaplePrivacyLabs/Maple/blob/master/services/opensecret/docs/pcr-compatibility.md).
 
 Inspect the publishable npm artifact with:
 
@@ -342,7 +339,7 @@ Publishing runs in GitHub Actions. To dispatch validation from `sdk/`, replace
 just publish-npm VERSION
 ```
 
-This defaults to a dry run. See the [SDK publishing guide](../docs/sdk-publishing.md)
+This defaults to a dry run. See the [SDK publishing guide](https://github.com/MaplePrivacyLabs/Maple/blob/master/docs/sdk-publishing.md)
 for the protected publish action and the one-time registry setup.
 
 ## Rust SDK
@@ -356,7 +353,7 @@ maple-sdk = "=4.0.0"
 ```
 
 Import the primary entry point with `use maple_sdk::OpenSecretClient`.
-See [`rust/README.md`](rust/README.md) for native
+See [`rust/README.md`](https://github.com/MaplePrivacyLabs/Maple/blob/master/sdk/rust/README.md) for native
 client examples and transport details.
 
 Run the Rust validation from the `sdk/` directory:
@@ -374,8 +371,8 @@ nix develop --no-update-lock-file -c bash -c '
 
 These library checks do not require a backend or account credentials.
 Integration tests use explicit backend fixtures and are separate from this
-default validation path; see [Rust testing](rust/README.md#testing) and
-[`opensecret-sdk-e2e.sh`](../scripts/ci/opensecret-sdk-e2e.sh).
+default validation path; see [Rust testing](https://github.com/MaplePrivacyLabs/Maple/blob/master/sdk/rust/README.md#testing) and
+[`opensecret-sdk-e2e.sh`](https://github.com/MaplePrivacyLabs/Maple/blob/master/scripts/ci/opensecret-sdk-e2e.sh).
 
 To dispatch validation from `sdk/`, replace `VERSION` with the exact Rust
 version committed in `rust/Cargo.toml` on `master`:
@@ -387,7 +384,7 @@ just publish-cargo VERSION
 This defaults to a dry run. Both recipes only dispatch GitHub Actions; they do
 not build or publish packages locally. Each SDK has its own workflow and
 version, independent of Maple application releases. Follow the
-[SDK publishing guide](../docs/sdk-publishing.md) to publish.
+[SDK publishing guide](https://github.com/MaplePrivacyLabs/Maple/blob/master/docs/sdk-publishing.md) to publish.
 
 ## Change discipline
 

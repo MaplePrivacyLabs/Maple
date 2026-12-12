@@ -69,6 +69,9 @@ off networking. The lane uses an ordinary shallow checkout and no submodules.
 | Nightly | `ci.yml` runs its nightly lanes on the master tip, Rust advisories, packaging rehearsals and the Agent's native Windows suites included, which also refreshes their caches. `nightly.yml` runs the Bun advisories and the SQLCipher provider suite on every OS. Failures and [quarantined lanes](#quarantine) open or update one `ci-nightly` issue, whose report waits up to two hours for `ci.yml`'s run to finish; a green night closes it. CodeQL also runs nightly, and `agent-desktop-build.yml` builds the Agent Dev packages for every platform, Windows ARM64 included, and signs the macOS and Windows ones; the `ci-nightly` issue covers neither of these. The crons say 04:17 (`ci.yml`), 05:28 (CodeQL), 05:47 (`nightly.yml`) and 10:37 UTC (Agent Dev), but GitHub starts scheduled runs hours late, so nothing may depend on exact times. |
 | On demand | PR labels (below), or a `ci.yml` dispatch with comma-separated lane ids or `all`. Dispatch runs never save caches. `os-eif` cannot be dispatched: an id that is not a dispatch lane, a typo included, makes the run fall back to every dispatch lane. |
 
+**Never dispatch `ci.yml` on a branch with an open PR.** Its `ci-ok` can
+satisfy the required check on the PR head. Use [labels](#labels) instead.
+
 `master` requires `ci-ok` and auto-merge is on. Branches need not be up to
 date, so master's own push run is the check for conflicts between pull
 requests that each passed alone.

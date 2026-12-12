@@ -34,10 +34,10 @@ python3 scripts/ci/plan.py explain --base origin/master --head HEAD
 4. **Never put `[skip ci]` or similar in a commit message or PR title.** Why:
    master plans each push from the previous commit, so a skipped commit is
    never checked.
-5. **Lanes never save a cache on a PR, and master runs are never
-   cancelled.** Why: a PR can rewrite its own YAML, and a cancelled master
-   commit is never verified. The EIF jobs' branch-scoped exceptions are in
-   [design](references/design.md#pull-requests-never-save-caches).
+5. **Never cancel master runs or expand PR cache writes.** A cancelled
+   master commit goes unverified. PR authors can change the workflow.
+   The [EIF exceptions](references/design.md#pull-requests-never-save-caches)
+   allow branch-scoped Actions caches and same-repository FlakeHub writes.
 6. **A lane saves only into its own runner vendor's cache store, and `ci.yml`
    never writes a key a release restores.** Why: Blacksmith and GitHub cannot
    read each other's caches, and releases restore their keys by prefix.

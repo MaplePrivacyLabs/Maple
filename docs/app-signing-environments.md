@@ -61,8 +61,8 @@ recovery requires the same successful release proof. See
 [Research recovery](../services/updates/README.md#approval-and-recovery) and
 [Work publication](../apps/maple-agent/docs/updates.md).
 
-The Work publisher serializes jobs in `agent-updates-production`. It checks
-the live version for equality before uploading. Confirm the candidate is
+The Work publisher uses the `agent-updates-production` concurrency group
+to serialize jobs. It checks the live version for equality before uploading. Confirm the candidate is
 newer and unused before dispatch. The pinned BWS action uses
 `AGENT_UPDATES_BWS_ACCESS_TOKEN` and Work-specific item IDs to supply the
 publication step. Step-scoped outputs do not narrow the credential's grants

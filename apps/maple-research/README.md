@@ -192,9 +192,12 @@ WEBKIT_DISABLE_DMABUF_RENDERER=1 \
 DISPLAY=:0 ./apps/maple-research/frontend/src-tauri/target/debug/maple
 ```
 
-Apple development uses the pinned Apple shell and repository recipes:
+On macOS, use the pinned Apple shell and repository recipes from the root.
+See [iOS build troubleshooting](docs/troubleshooting-ios-build.md) for setup
+issues and [Apple billing](docs/apple-billing-client.md) for purchases and account deletion.
 
 ```bash
+nix develop --no-update-lock-file .#apple
 just ios-build-onnxruntime
 just ios-dev
 just ios-dev-sim 'iPhone 16 Pro'

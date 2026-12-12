@@ -4,7 +4,8 @@ Run these commands from `services/opensecret/` in the Maple monorepo. The
 component retains its own `flake.nix`, `flake.lock`, and Rust toolchain.
 
 In a managed checkout, use the owner's environment and lifecycle. For pure
-checks, enter the CI shell with local hooks disabled.
+checks, use `#ci`. The three guards are defensive here and disable stateful
+hooks if you switch to the default shell.
 
 ```sh
 OPENSECRET_DEV_POSTGRES=0 OPENSECRET_DEV_ENV=0 OPENSECRET_DEV_CONTAINERS=0 \
@@ -34,10 +35,33 @@ It has no database startup, `.env` creation, container configuration, or secret
 resolution hooks. Commands run inside the shell may still write to services.
 See [SDK integration requirements](../../../docs/ci.md#sdk-integration-needs-an-isolated-host).
 
-For concurrent live checkouts, choose distinct `PGDATA`, `PGSOCKETS`, `PGPORT`,
-`DATABASE_URL`, and backend bind addresses. Verify the database identity before
-running migrations or destructive tests; never assume that a responding port
-belongs to the current checkout.
+## Verify the local database
+
+In managed checkouts, use the owner's database identity and lifecycle.
+For concurrent standalone checkouts, choose distinct `PGDATA`, `PGSOCKETS`,
+`PGPORT`, `DATABASE_URL` and backend bind addresses.
+
+Before local startup or `just diesel-migration-run-local`, compare the
+effective `DATABASE_URL` (host, port, role and database) with the intended
+local target. Check for an exported override as well as the component's
+`.env`. Keep the URL private. For a standalone TCP cluster, confirm `PGDATA`
+belongs to this checkout. Use `lsof` to match its PostgreSQL process to
+the loopback listener.
+
+```sh
+pg_ctl status -D "${PGDATA:?}" >/dev/null &&
+  lsof -nP -a -p "$(head -n 1 "$PGDATA/postmaster.pid")" -iTCP:"${PGPORT:?}" -sTCP:LISTEN
+```
+
+Proceed only if the listener matches the URL and the role and database belong
+to this checkout. A successful `pg_isready` alone cannot establish ownership.
+
+For destructive tests use the [disposable database helper](../../../.agents/skills/validate-opensecret/references/checks.md#tier-2-prove-migrations-and-database-backed-tests).
+It sets and checks the test targets. Tamper tests use
+`AEAD_TAMPER_TEST_DATABASE_URL`. Recovery database tests use
+`RECOVERY_TEST_DATABASE_URL` with the tamper URL as fallback. The separate
+smoke below uses `RECOVERY_SMOKE_DATABASE_URL`. Checking `DATABASE_URL`
+alone leaves those targets unverified.
 
 ## Recovery credential smoke
 

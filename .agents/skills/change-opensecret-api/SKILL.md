@@ -11,8 +11,7 @@ changes it.
 
 Read the monorepo-root `AGENTS.md` and `services/opensecret/AGENTS.md`. Backend
 source paths below are relative to `services/opensecret/`; run backend commands
-there through its pinned Nix shell. Consumer paths in the coordination section
-are relative to the monorepo root.
+there through its pinned Nix shell. Client paths use the monorepo root.
 
 Normative rules in this skill govern new or changed code; they do not certify
 untouched paths. Re-confirm current behavior from source and tests. If an
@@ -28,7 +27,7 @@ Derive the route from current router assembly in `src/main.rs` and its module in
 2. decryption and typed or extensible request validation;
 3. authorization, storage, provider, and usage side effects;
 4. status, headers, body or SSE projection, and error mapping;
-5. focused tests, released SDK support, and pinned Maple consumers.
+5. focused tests, released SDK support, and affected Maple consumers.
 
 Use router assembly as the authority for outer authentication and the route
 module as the authority for inner session/decryption middleware. Use
@@ -96,13 +95,18 @@ at those points.
 
 ## Coordinate clients
 
-Use the same checkout. Verify the [SDK consumer policy](../../../docs/sdk-publishing.md#consumer-version-policy)
-against each affected manifest and lockfile. Test published pins separately
-from in-tree source. Report a client you cannot exercise as unverified.
+Verify the [SDK consumer policy](../../../docs/sdk-publishing.md#consumer-version-policy)
+against affected manifests and lockfiles in the same checkout.
 
-Research uses Responses/Conversations through the TypeScript SDK. Maple
-Work uses chat completions through Rust. For shared changes trace request
-construction, provider handoff, persistence and usage in each protocol.
+- `apps/maple-research/frontend/` uses Responses and Conversations through the
+  in-tree TypeScript SDK. Its native shell also uses the in-tree Rust SDK.
+- `apps/maple-agent/` (Maple Work) uses chat completions through Rust.
+  It and `proxy/` resolve the in-tree Rust SDK. Check the proxy's registry
+  requirement separately for external embedders.
+- `apps/maple-auth/` pins a published TypeScript SDK. Test that pin separately.
+
+For shared changes trace request construction, provider handoff, persistence
+and usage in both protocols. Report unexercised clients as unverified.
 
 Update SDK types, custom-fetch adaptation, native
 transport allowlists, call sites, mocks, and fixtures only where the contract
@@ -114,8 +118,8 @@ capability/version gate when either direction cannot interoperate.
 
 Run focused owning-module tests while iterating, then load
 `$validate-opensecret` for the complete gate. Exercise protected contracts
-through a pinned encrypted client, not plaintext `curl`, and cover each auth
-mode the change affects. Include the applicable Maple browser or native path
+through the affected encrypted client. Plaintext `curl` cannot exercise them.
+Cover each affected auth mode and the applicable Maple browser or native path
 for a client-facing change.
 
 Label evidence precisely: unit contract, encrypted SDK call, provider-backed

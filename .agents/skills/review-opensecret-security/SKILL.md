@@ -131,31 +131,40 @@ Keep the evidence ladder separate:
 Load `$validate-opensecret` and run the tiers reached by the diff. Report local,
 database, provider, client, build/artifact, and live evidence separately.
 
+### Check EIF approval and cache boundaries
+
 Local artifact builds and read-only PCR comparison are validation when in
-scope. Root backend CI validates Rust, Nix checks, and SDK compatibility.
-`ci.yml`'s `os-eif` lane builds dev/prod EIF candidates for same-repository
-PRs to `master` and reports whether approval is needed, without failing on a
-mismatch. `opensecret-eif.yml` compares dev/prod EIF measurements on explicit
-approved-PCR JSON edits in PRs, relevant master changes, and manual runs. Do
-not require ordinary backend PRs to update approvals. A master mismatch is a
-pending-approval notice with the built PCRs; do not hide it or turn it into a
-pass without that notice. Master push/manual runs, same-repository PR
-comparisons and the `os-eif` candidate receive OIDC for FlakeHub caching; fork
-PRs and non-master manual refs use GitHub's branch-scoped cache without OIDC.
-Review event/ref guards and the PR head-repository equality check, including
-missing metadata, cache provenance, and default-branch versus PR cache scope.
-For `os-eif`, the planner's candidate rule in `scripts/ci/plan.py` and the
-job's `if:` in `ci.yml` must agree. Same-repository PR code is intentionally
-trusted to write FlakeHub. Cache writes never authorize approval changes,
-signing, EIF releases, or deployment. A passing comparison proves neither deployment nor publication.
-Check [PCR compatibility](../../../services/opensecret/docs/pcr-compatibility.md)
+scope. Root backend CI also checks Rust, Nix and SDK compatibility. Review
+the [approval rules](../../../services/opensecret/docs/nitro-deploy.md#ci-approval-checks)
+and [cache policy](../../../services/opensecret/docs/nitro-deploy.md#binary-caches-and-cold-run-validation).
+
+- **Candidates.** Keep `ci.yml`'s `os-eif` job guard aligned with
+  `scripts/ci/plan.py`. Only same-repository PRs to `master` without approval
+  edits can build dev/prod candidates. Measured inputs or the `ci:eif` label
+  select this job. A mismatch is informational. Ordinary backend PRs can
+  pass without updating approvals.
+- **Comparisons.** `opensecret-eif.yml` compares PRs that edit approved PCR
+  JSON and enforces a match for each edited environment. It also compares
+  relevant `master` pushes and manual runs. Preserve the pending-approval
+  notice and built PCRs on `master` mismatch. A manual run outside `master`
+  fails on mismatch. Build and comparison errors always fail.
+- **Cache trust.** EIF comparisons on `master` and same-repository PRs,
+  plus `os-eif` candidates, get OIDC for FlakeHub writes. Check
+  event, ref, cache provenance and exact PR head-repository equality. Forks,
+  missing head-repository metadata and manual runs outside `master` use
+  GitHub's branch-scoped cache without OIDC. Cache access grants no signing,
+  approval, release or deployment authority.
+
+A match alone cannot establish publication or deployment. Check
+[PCR compatibility](../../../services/opensecret/docs/pcr-compatibility.md)
 and the [statement workflow](../../../services/opensecret/docs/release-statements.md).
-The legacy format still ships in Maple. The retired repository only receives
-new approvals for builds still serving V1. Require explicit authorization for PCR reference/history
-mutation, signing, KMS/IAM changes, shared or remote migrations, artifact
-transfer, enclave or remote-service lifecycle, secret writes, staging,
-deployment, or release actions. Inspect recipes before deciding whether they
-are read-only.
+The legacy format still ships in Maple. Publish an approval in the retired
+repository only when deploying a build that still serves Transport V1.
+
+Inspect recipes for side effects. Require explicit authorization for PCR
+reference/history changes, signing, KMS/IAM changes, shared or remote migrations,
+artifact transfer, enclave or remote-service lifecycle, secret writes, staging,
+deployment or release actions.
 
 ## Report the review
 

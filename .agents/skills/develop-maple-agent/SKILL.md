@@ -36,7 +36,8 @@ environment and launcher rules. **Check ownership before launching** because
 `just run` stops the selected profile's host and tasks first. For metadata,
 invoke the exact binary with `--build-info` directly. Check runtime overrides
 separately, including `MAPLE_FLAGS_URL` for explicitly local flags.
-See [configuration](../../../apps/maple-agent/README.md#configuration).
+See [configuration](../../../apps/maple-agent/README.md#configuration) and
+[temporary profiles](../../../apps/maple-agent/README.md#launch-with-a-temporary-profile).
 
 For macOS identity checks, source the managed environment before entering
 Work's shell, run `just debug-app` and launch the exact printed bundle.

@@ -4,6 +4,20 @@ Use the sections relevant to the change. File paths in the examples refer
 to Research unless otherwise marked. Check both the caller and the privileged
 receiver. Keep any evidence free of user content and credentials.
 
+## Review Maple Work
+
+- [Local store](../../../../apps/maple-agent/docs/local-store.md) — check the
+  actual profile and account scope. Exercise lock, reopen and account switch.
+  Look for stale access to history, attachments or running tasks.
+- [Remote access](../../../../apps/maple-agent/docs/remote-access.md) — trace
+  pairing and commands to the selected host. Verify revocation and reconnect
+  cannot restore an old grant or direct a task to the wrong computer.
+- [Permissions](../../../../apps/maple-agent/docs/permissions.md) and
+  [external agents](../../../../apps/maple-agent/docs/external-agents.md) —
+  trace who approves a tool call and what the process can actually reach.
+  Test denial, cancellation and late replies. A no-edit prompt or an approval
+  setting does not enforce a sandbox.
+
 ## Review Authentication and Account Lifecycles
 
 Inspect these source areas when authentication, user state, logout, deletion, or account switching is relevant:

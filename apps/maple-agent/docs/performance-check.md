@@ -1,17 +1,22 @@
 # Performance check
 
 For a runtime performance comparison, use the same machine before and after
-the change. Run in `apps/maple-agent` in the component Nix shell with an
-isolated profile, a private log destination and an authorized test account.
-See [build and run](../README.md#build-and-run). This check is optional.
+the change. Run this optional check in `apps/maple-agent` in the component
+Nix shell with an authorized test account and a
+[temporary profile](../README.md#launch-with-a-temporary-profile).
 
-1. Build the release binary and start it with startup logging:
+1. Run `just release`. Before launching, confirm the
+   [service configuration](../README.md#configuration). This example uses
+   private storage on macOS or Linux. In a fresh managed workspace, load
+   `env/maple-agent.sh` and omit the line setting both XDG variables below.
 
    ```sh
-   just release
-   log=$(mktemp)
-   RUST_LOG=warn,maple_agent=debug target/release/maple-agent 2>"$log" &
-   pid=$!
+   profile=$(mktemp -d /tmp/maple-perf.XXXXXXXX) && {
+     log="$profile/startup.log"
+     XDG_CONFIG_HOME="$profile/config" XDG_DATA_HOME="$profile/data" \
+       RUST_LOG=warn,maple_agent=debug ./target/release/maple-agent 2>"$log" &
+     pid=$!
+   }
    ```
 
    Once the window is open, `grep 'startup: window open' "$log"` gives

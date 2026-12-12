@@ -51,20 +51,20 @@ Add to your `Cargo.toml`:
 maple-proxy = "0.5.1"
 ```
 
-A Maple release that changes the proxy version queues the crate for crates.io,
-and it is published once that run is approved, so the registry can lag this
-checkout; check [crates.io](https://crates.io/crates/maple-proxy) for the
-versions it holds.
+After a stable Maple Release, the container publisher queues the proxy crate
+if [crates.io](https://crates.io/crates/maple-proxy) lacks that version and
+the crate source still matches `master`. Publication requires approval.
 Proxy versions before `0.4.0` use Transport V1, which the hosted backend no
 longer serves, so they cannot connect.
 
 This checkout prepares proxy `0.5.1`, including `POST /v1/systemone` introduced
 in `0.4.2`, with a compatible registry requirement for `maple-sdk`
-starting at `5.0.0`. The standalone binary's lockfile selects its
-SDK version; an embedding application selects its own. Keep the host and proxy
-on one SDK source/version because their public APIs exchange SDK types. Local
-SDK links remain supported during development. See the
-[SDK consumer version policy](../docs/sdk-publishing.md#consumer-version-policy).
+starting at `5.0.0`. The standalone proxy, Research desktop and Maple Work
+all use `[patch.crates-io]` to resolve it to `sdk/rust` in this repository.
+External applications can select a compatible published SDK. Keep the host
+and proxy on one SDK source/version because their public APIs exchange SDK
+types. See the
+[SDK consumer version policy](https://github.com/MaplePrivacyLabs/Maple/blob/master/docs/sdk-publishing.md#consumer-version-policy).
 Publishing the SDK does not publish the proxy crate or release the Maple app.
 
 ### Application attribution
@@ -127,7 +127,7 @@ best-effort behavior does not guarantee cross-session at-most-once execution.
 Response decryption/framing failures, network failures, timeouts, partial
 streams, generic `400`/`503`, redirects, and application errors do not trigger
 resends. There is no V1 fallback or plaintext credential resend. See the
-[Rust SDK retry limits](../sdk/rust/README.md#session-recovery-and-retry-limits).
+[Rust SDK retry limits](https://github.com/MaplePrivacyLabs/Maple/blob/master/sdk/rust/README.md#session-recovery-and-retry-limits).
 
 `MAPLE_CACHE_NAMESPACE_ROOT` is a client-side secret used to keep Tinfoil
 provider-cache entries stable across proxy restarts. Generate it once with
@@ -297,12 +297,8 @@ per call). Rejections keep the backend's status and
 `system_one_too_many_questions`, or `system_one_unknown_field` naming a
 misspelled key.
 
-This route needs the inference allowlist entry added in `maple-sdk` 4.1.0.
-`Cargo.toml` builds the in-tree SDK through a `[patch.crates-io]` entry, as do
-the Maple desktop apps that embed this proxy, so proxies built from this
-repository serve the route; a `maple-proxy` built against a published
-`maple-sdk` older than 4.1.0 rejects it. See the consumer version policy in
-`docs/sdk-publishing.md`.
+The in-tree SDK includes the inference allowlist entry added in `maple-sdk`
+4.1.0. Older proxy builds linked to SDK versions below 4.1.0 reject this route.
 
 ### Using as a Library
 
@@ -637,13 +633,11 @@ personal access token. Bootstrap refuses an already-readable package; ordinary
 retries handle existing packages. If both inputs are enabled, diagnostics takes
 precedence and nothing is uploaded.
 
-`proxy/Cargo.lock`, `sdk/rust/Cargo.lock`, and
-`apps/maple-research/frontend/src-tauri/Cargo.lock` remain separate lockfiles. Runtime dependency
-changes must keep the selected SDK sources and affected locks coherent; one
-consumer's SDK upgrade does not require upgrading the others. Docker builds
-must use the Maple repository root as context so both `proxy/` and `sdk/rust/`
-are available. GitHub Release archives, crates.io, and GHCR are three separate
-publication paths; completing one does not update the others.
+The SDK, proxy, Research native shell and Work keep separate Cargo lockfiles.
+Update every affected lockfile when changing their shared SDK dependencies.
+Use the Maple repository root as Docker build context so both `proxy/` and
+`sdk/rust/` are available. Check GitHub Release archives, crates.io and GHCR
+publication separately.
 
 **Local Development (Justfile)**
 ```bash

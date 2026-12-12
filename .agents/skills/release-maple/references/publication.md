@@ -1,20 +1,23 @@
 # Research publication and verification
 
 Use this from [Release Maple Research](../SKILL.md) after publication or
-for an authorized verification or recovery. Establish the exact `tag` and
-`head_sha` from the reviewed release. Verify the matching run before using
-its ID. Approval, retry, upload and rollback each need release authority.
+for an authorized verification or recovery. Set `tag`, `head_sha` and the
+separate `proxy_version` from the reviewed release. Run the checks from the
+repository root in Bash and stop on errors. Approval, retry, upload and
+rollback each need release authority.
 
 ## Monitor release CI
 
-Find and watch the new `Release` run:
+Select the `Release` run whose `headBranch` equals `$tag` and `headSha`
+equals `$head_sha`. Set `release_run_id` to its `databaseId` before watching
+or retrying it.
 
 ```bash
 gh run list --repo MaplePrivacyLabs/Maple --workflow Release --event release \
   --commit "$head_sha" --limit 10 \
-  --json databaseId,displayTitle,headSha,status,conclusion,url
+  --json databaseId,displayTitle,headBranch,headSha,status,conclusion,url
 
-gh run watch RELEASE_RUN_ID \
+gh run watch "$release_run_id" \
   --repo MaplePrivacyLabs/Maple --exit-status --compact
 ```
 
@@ -44,14 +47,10 @@ Identify the updater run by its validated release tag and source, and the Pages
 run by its production job's validated source SHA. Do not filter either by the
 workflow checkout SHA; preview publication uses the same Pages workflow name.
 
-Also inspect the independent proxy-container publisher. It should either prove
-the expected immutable proxy version, public AMD64/ARM64 manifest, image labels,
-build digests, linked provenance descriptors, and aliases; publish a missing
-eligible version; or explicitly skip the unbackfilled `0.3.3` baseline.
-Its `crate` job reports whether it started the crates.io publisher; that
-separate `Publish Rust SDK` run waits for `sdk-crates` approval.
-Only retry an eligible publisher with explicit authority. Never create a
-proxy tag or Release and never rerun the core Release to repair it:
+Check the proxy publisher's plan. It skips stale releases and the missing
+`0.3.3` baseline, publishes eligible missing versions and verifies existing
+exact tags while reconciling aliases. Only retry with explicit authority.
+Never create a proxy tag or Release.
 
 ```bash
 gh run list --repo MaplePrivacyLabs/Maple --workflow 'Publish proxy container' \
@@ -59,22 +58,27 @@ gh run list --repo MaplePrivacyLabs/Maple --workflow 'Publish proxy container' \
   --json databaseId,status,conclusion,headSha,createdAt,url
 ```
 
-The updater workflow must publish the original verified `latest.json` and its
-matching Research installer catalog before reporting distribution current.
-Its public check proves byte-identical Tauri metadata and all six GET/HEAD
-installer redirects; marketing follows the stable URLs without a redeploy.
-Treat incomplete assets, provenance failures and blocked download routes as
-publication failures, not reasons to alter updater metadata or weaken checks.
+Check the `crate` job for a separate `Publish Rust SDK` dispatch. Report
+crates.io as updated only after `sdk-crates` approval and registry confirmation.
+
 A waiting `updates-production` job needs reviewer approval. Confirm the
 pending environment, source, version and authority before acting. Report the
 wait separately from a failure. See [updater recovery](../../../../services/updates/README.md#approval-and-recovery).
 
-Check `MAPLE_PAGES_PRODUCTION_ENABLED`. When absent or false, report Pages as
-paused and skip the production ref comparison. Do not enable it as recovery.
-When enabled, track the `production` job through any `pages-production`
-approval, upload of the verified release artifact, canonical deployment check
-and non-forced ref update. A waiting approval is pending. A successful job
-does not prove browser login or chat.
+Read the production flag without printing other repository variables.
+
+```bash
+pages_flag="$(gh api --paginate repos/MaplePrivacyLabs/Maple/actions/variables \
+  --jq '.variables[] | select(.name == "MAPLE_PAGES_PRODUCTION_ENABLED") | {value}')" || exit 1
+printf '%s\n' "${pages_flag:-absent}"
+```
+
+A denied or failed read leaves the flag unknown. For an absent or false
+flag, report Pages as paused and skip the production ref comparison.
+Do not enable it as recovery. When enabled, track the `production` job
+through any `pages-production` approval, upload of the verified release
+artifact, canonical deployment check and non-forced ref update. A successful
+job does not prove browser login or chat.
 
 Confirm the production ref after that release's publication:
 
@@ -101,13 +105,13 @@ Release or rerun the core release merely to repair Pages.
 On failure, read the failed logs before acting:
 
 ```bash
-gh run view RELEASE_RUN_ID --repo MaplePrivacyLabs/Maple --log-failed
+gh run view "$release_run_id" --repo MaplePrivacyLabs/Maple --log-failed
 ```
 
 Retry only a terminal failure proven to be transient infrastructure trouble:
 
 ```bash
-gh run rerun RELEASE_RUN_ID --repo MaplePrivacyLabs/Maple --failed
+gh run rerun "$release_run_id" --repo MaplePrivacyLabs/Maple --failed
 ```
 
 Do not classify version/proof mismatches, deterministic builds, signing
@@ -116,45 +120,60 @@ or recreate a published release without separate explicit direction.
 
 ## Verify the release
 
-Verify the published release and its assets:
+Use the reviewed checkout at `$head_sha` and its pinned updater public key.
+Download into a fresh directory. Check updater signatures against the
+metadata and sidecars, then the four archives against their manifest. Verify
+GitHub attestations for the proxy archives and manifest independently.
 
 ```bash
 gh release view "$tag" --repo MaplePrivacyLabs/Maple \
   --json tagName,name,isDraft,isPrerelease,publishedAt,targetCommitish,url,assets
 
-mkdir -p artifacts
-gh release download "$tag" --repo MaplePrivacyLabs/Maple --dir artifacts
+artifacts="$(mktemp -d)"
+gh release download "$tag" --repo MaplePrivacyLabs/Maple --dir "$artifacts"
 nix develop --no-update-lock-file .#ci -c \
-  ./scripts/ci/verify-release-artifacts.sh artifacts proxy
+  env -u MAPLE_TAURI_UPDATER_PUBLIC_KEY -u MAPLE_TAURI_UPDATER_PUBLIC_KEY_PATH \
+  ./scripts/ci/verify-release-artifacts.sh "$artifacts" latest-json proxy
+for file in "$artifacts"/maple-proxy-*; do
+  gh attestation verify "$file" --repo MaplePrivacyLabs/Maple \
+    --signer-workflow MaplePrivacyLabs/Maple/.github/workflows/release.yml \
+    --source-ref "refs/tags/$tag" --source-digest "$head_sha" || exit 1
+done
 ```
 
-Confirm the release contains all four stable proxy archives and
-`maple-proxy-release-final.sha256`, and that their attestations and the
-published-asset verification job succeeded. Report the embedded proxy version
-separately from the Maple application version. Do not report crates.io as
-updated unless its protected publisher run was approved and its registry
-confirmation succeeded. Report GHCR as published only after its sibling workflow and anonymous
-manifest verification succeed; otherwise report the unchanged-version skip or
-failure separately.
-
-Verify that the hosted updater serves the same metadata as the GitHub Release:
+For GHCR publication or reconciliation, check the exact tag anonymously.
+Compare `manifest_digest` and `image_revision` with the publisher’s job
+summary. Use that job for new build digests and alias checks. An existing
+image can come from an earlier commit with identical runtime inputs. A denied
+read leaves publication unverified.
 
 ```bash
-updater_dir="$(mktemp -d)"
-version="${tag#v}"
-
-gh release download "$tag" --repo MaplePrivacyLabs/Maple \
-  --pattern latest.json --dir "$updater_dir/release"
-curl --fail --silent --show-error --location --max-time 20 \
-  https://updates.trymaple.ai/latest.json >"$updater_dir/hosted.json"
-
-jq -e --arg version "$version" '.version == $version' \
-  "$updater_dir/hosted.json" "$updater_dir/release/latest.json"
-cmp "$updater_dir/hosted.json" "$updater_dir/release/latest.json"
+./scripts/ci/inspect-proxy-container-manifest.sh ghcr.io \
+  mapleprivacylabs/maple-proxy "$proxy_version" "$proxy_version" \
+  https://github.com/MaplePrivacyLabs/Maple
 ```
 
-Do not report updater publication complete from workflow status alone: require
-the public endpoint to return the intended version and content.
+For the current stable release, rebuild the expected installer catalog locally
+from the matching release, successful run and downloaded `latest.json`.
+`verify-live` checks byte-identical public metadata and the GET and HEAD
+redirects for all six installers, including targets and cache headers.
+
+```bash
+gh api repos/MaplePrivacyLabs/Maple/releases/latest > "$artifacts/release.json"
+jq -e --arg tag "$tag" '.tag_name == $tag and .draft == false and .prerelease == false' \
+  "$artifacts/release.json" >/dev/null || exit 1
+resolved_sha="$(gh api "repos/MaplePrivacyLabs/Maple/commits/$tag" --jq .sha)" || exit 1
+[[ "$resolved_sha" == "$head_sha" ]] || exit 1
+gh api "repos/MaplePrivacyLabs/Maple/actions/runs/$release_run_id" \
+  --jq '{workflow_runs: [.]}' > "$artifacts/runs.json"
+nix develop --no-update-lock-file .#ci -c bash -ec '
+  cd services/updates
+  bun run prepare:installers prepare "$1/release.json" "$1/latest.json" \
+    "$1/runs.json" "$2" "$1/installers.json"
+  bun run prepare:installers verify-live https://updates.trymaple.ai \
+    "$1/installers.json" "$1/latest.json"
+' -- "$artifacts" "$head_sha"
+```
 
 Do not call the core repository release complete while its required `Release`
 workflow is queued or running. Report updater publication and Pages production

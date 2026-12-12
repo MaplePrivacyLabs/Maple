@@ -17,9 +17,10 @@ package boundaries remain independently versioned and publishable:
 - Maple's browser client consumes the in-tree `file:../../../sdk` package; its
   checks run on SDK changes. Do not pin it to a published version.
 - `apps/maple-auth` pins an exact published version on purpose and upgrades alone.
-- Research native clients, Maple Agent, and `proxy/` select their Rust SDK
-  through their own manifests and lockfiles. Research uses the Rust SDK for
-  native OAuth on desktop and mobile; its embedded proxy is desktop-only.
+- Research native clients, Maple Work and the standalone proxy build `sdk/rust`.
+  Each Cargo root patches the proxy's registry dependency to the in-tree SDK.
+  Research uses native OAuth on desktop and mobile and embeds the proxy only
+  on desktop.
 
 Follow the [consumer version policy](../../../docs/sdk-publishing.md#consumer-version-policy).
 To ship an SDK change to clients, follow the
@@ -90,10 +91,10 @@ for both SDKs against the same checkout and run applicable backend checks.
 Provider-spending tests remain opt-in through `RUN_LIVE_AI=1` and require
 explicit credential, egress, and cost authorization. Both SDKs use signed-PCR
 histories under `MaplePrivacyLabs/Maple/master/services/opensecret/`, with the
-existing verification key and separate development/production policies. Keep the retired repository unchanged except for the
+existing verification key and separate development/production policies.
+Keep the retired repository unchanged except for the
 [Transport V1 case](../../../services/opensecret/docs/pcr-compatibility.md#the-legacy-copy-is-retired).
-Source changes do not publish SDKs or update installed
-clients.
+Source changes do not publish SDKs or update installed clients.
 
 Before handoff, inspect package boundaries as applicable:
 

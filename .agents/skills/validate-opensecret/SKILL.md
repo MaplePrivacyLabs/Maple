@@ -32,7 +32,10 @@ Rust CI has no DB service and does not run ignored tests. Never blanket-run
 `cargo test --locked -- --ignored`: it mixes disposable DB mutation and
 credentialed live-provider tests. Use the guarded
 [disposable DB helper](scripts/disposable_db_tests.sh) for the selected suites;
-read its procedure before invoking it.
+read its procedure before invoking it. For recovery changes, see the
+[encrypted recovery smoke](../../../services/opensecret/docs/dev-shell.md#recovery-credential-smoke)
+(`bash scripts/test-recovery-flow.sh`). It uses a private local cluster by
+default, with mock attestation and a reset-code fixture.
 
 For migrations, prove empty-database upgrade and the latest down/up when
 appropriate. Data conversions also need representative pre-change rows,

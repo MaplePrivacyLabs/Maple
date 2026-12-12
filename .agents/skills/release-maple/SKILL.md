@@ -22,11 +22,9 @@ TestFlight. GitHub Release creation starts release builds, then separate
 updater, Pages and proxy workflows. Keep Research's GitHub latest identity.
 Never create a separate proxy release or tag. Store actions are independent.
 
-Before creating a new release, verify that `repo.meta.json` identifies
-`MaplePrivacyLabs/Maple` as the canonical repository. Normal releases generate
-canonical asset URLs; preserve the legacy updater fallback compiled into
-installed clients. Do not republish old-owner metadata to repair a current
-release: follow the updater publisher's exact-tag verification and recovery path.
+Generate canonical asset URLs and preserve the legacy updater fallback in
+installed clients. For recovery, follow the updater publisher's exact-tag
+checks and keep old-owner metadata retired.
 
 ## Prepare the version
 
@@ -71,9 +69,12 @@ release: follow the updater publisher's exact-tag verification and recovery path
 
 ## Run preflight
 
-Run the bundled fail-closed preflight from the repository root:
+Check the asset URL owner separately from the preflight's remote check.
+Run both from the repository root.
 
 ```bash
+jq -e '.github.owner == "MaplePrivacyLabs" and .github.repository == "Maple"' \
+  repo.meta.json >/dev/null || exit 1
 preflight="$(.agents/skills/release-maple/scripts/preflight.sh)" || exit 1
 printf '%s\n' "$preflight" | jq .
 tag="$(printf '%s' "$preflight" | jq -r .tag)"
@@ -136,21 +137,19 @@ Record the proxy version and inspect its own runtime inputs since `previous_tag`
 
 ```bash
 proxy_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' proxy/Cargo.toml | head -n 1)"
-git diff --name-only "$previous_tag".."$head_sha" -- proxy
+git diff --name-only "$previous_tag".."$head_sha" -- proxy sdk/rust
 printf 'proxy_version=%s\n' "$proxy_version"
 ```
 
-Inspect the proxy's manifest and lockfile at both revisions. Include changes
-under `sdk/rust` in its runtime comparison when either revision uses that local
-SDK. With registry dependencies at both revisions, compare the selected SDK
-versions/checksums in `proxy/Cargo.lock`; unrelated `sdk/rust` edits are not
-proxy runtime changes. The embedding app's SDK selection is separate from the
-standalone proxy's lockfile.
+Inspect both revisions of `proxy/Cargo.toml` and `proxy/Cargo.lock`.
+Use the publisher's [runtime comparison](../../../scripts/ci/proxy_runtime_diff.py)
+to distinguish container inputs from docs and tests. It includes Rust SDK
+runtime inputs when either standalone lockfile uses the in-tree SDK. Desktop
+hosts currently use the same source with separate lockfiles.
 
-If consumed runtime inputs changed without a proxy version change, stop and
-make the version decision explicit before publishing. A normal Maple Release
-always builds the checked-in proxy version, but that does not implicitly
-authorize a crates.io or GHCR publish.
+If runtime inputs changed without a proxy version change, stop and resolve
+the version before releasing. Confirm authority for the automatic GHCR
+publisher and possible crates.io dispatch. Crate approval is separate.
 
 Preview GitHub's generated notes:
 

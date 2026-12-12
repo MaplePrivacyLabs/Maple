@@ -10,23 +10,21 @@ under `proxy/`. Read the repository-root `AGENTS.md`, `proxy/README.md`,
 affected source and tests, and the root
 `.github/workflows/proxy-*.yml` files relevant to the change.
 
-The source is part of Maple but keeps distinct public package and runtime
-boundaries:
+`proxy/` builds the `maple-proxy` library and standalone binary.
 
-- `proxy/` builds the `maple-proxy` crate and binary.
-- `proxy/Cargo.toml` uses a compatible `maple-sdk` registry requirement;
-  `proxy/Cargo.lock` selects the standalone binary's version. Local SDK links
-  are also supported during active development.
-- Research desktop and Maple Agent consume the in-tree proxy library and
-  choose their SDK versions independently in their own Cargo manifests/locks.
-  iOS and Android do not compile Research's proxy.
+- The standalone binary, Research desktop and Maple Work all build `sdk/rust`.
+  Each Cargo root patches the proxy's compatible `maple-sdk` registry
+  requirement to that path. Keep each host and its embedded proxy on one SDK
+  source/version. Preserve the compatible range for external embedders.
+- Research on iOS and Android does not compile the proxy.
 - `apps/maple-research/frontend/src-tauri/src/proxy.rs` owns Maple's account-scoped listener,
   configuration, key storage, and lifecycle around the library. Do not move
   that application behavior into the reusable crate incidentally.
 
-Follow the [SDK consumer version policy](../../../docs/sdk-publishing.md#consumer-version-policy).
-Keep the embedded proxy and its host on the same SDK source/version; avoid
-exact-pinning the reusable library in a way that forces all hosts to upgrade.
+For the standalone binary, run the [locked metadata check](../../../docs/sdk-publishing.md#consumer-version-policy)
+in the proxy shell with `--manifest-path proxy/Cargo.toml` from the repository
+root. Expect one `maple-sdk` with null `source` and the `sdk/rust/Cargo.toml`
+manifest. Research and Work need their own checks.
 
 Do not commit, push, open a PR, publish, tag, release, or change live
 infrastructure unless the user authorizes that action.
@@ -112,9 +110,9 @@ ships through a normal Maple patch release.
 
 The crate reaches crates.io through `sdk-publish-rust.yml` with
 `package=maple-proxy` and the protected `sdk-crates` environment, never from a
-local `cargo publish`. After a stable Maple Release, `proxy-publish.yml` starts
-that publisher for the release's proxy version when crates.io lacks it; the run
-still waits for approval. Follow
+local `cargo publish`. Once the container is verified, `proxy-publish.yml`
+starts that publisher if crates.io lacks the version and the crate source
+still matches `master`. The run waits for approval. See
 [Proxy crate](../../../docs/sdk-publishing.md#proxy-crate). To inspect the exact
 package locally:
 
@@ -124,16 +122,15 @@ cargo package --locked --manifest-path proxy/Cargo.toml
 
 If the proxy references a new `maple-sdk` version, publish that SDK crate
 first. Do not publish either crate from Maple's application Release workflow.
-CI's proxy container lanes build without pushing. After a successful stable Maple
-Release, `.github/workflows/proxy-publish.yml` independently compares that
-release's proxy version with the previous stable Maple Release. Unchanged
-versions skip, including the unbackfilled 0.3.3 baseline. A strictly newer,
-previously unpublished version automatically publishes Linux AMD64/ARM64 to
-`ghcr.io/mapleprivacylabs/maple-proxy` with exact, minor, major, and `latest`
-tags. The workflow is serialized, rejects rollback and stale releases, verifies
-the public manifest, and supports manual retry from `master`. The transferred Maple repository uses its `GITHUB_TOKEN` to publish in
-`MaplePrivacyLabs`; the new package must be public and grant Maple Actions write
-access. Existing old-namespace images remain available but receive no updates. Treat any namespace, trigger, version policy, or package-access change
+CI's proxy container lanes build without pushing. After a stable Maple Release,
+`proxy-publish.yml` publishes eligible missing versions to
+`ghcr.io/mapleprivacylabs/maple-proxy` (Linux AMD64/ARM64), even when the
+version is unchanged. It skips the missing `0.3.3` baseline. For an existing
+exact tag it verifies the public image and reconciles minor, major and `latest`
+aliases without rebuilding. It skips stale releases and rejects rollbacks
+or changed runtime inputs without a bump. Retry only the publisher from `master`.
+See [release triggers](../release-maple/references/triggers.md) for package setup.
+Treat any namespace, trigger, version policy or package-access change
 as a separate production-authority decision.
 
 ## Report

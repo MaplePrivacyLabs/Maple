@@ -28,9 +28,9 @@ OPENSECRET_DEV_POSTGRES=0 OPENSECRET_DEV_ENV=0 OPENSECRET_DEV_CONTAINERS=0 \
 For standalone setup only, read the [shell controls](docs/dev-shell.md)
 before entering without the guards. The default shell can reuse any answering
 PostgreSQL listener, start a cluster, create `.env` or configure Linux container
-state. Verify the listener and database belong to this checkout before running
-`just diesel-migration-run-local`. Use separate state and ports for concurrent
-checkouts.
+state. [Verify the local database](docs/dev-shell.md#verify-the-local-database)
+before `just diesel-migration-run-local`. Use separate state and ports for
+concurrent checkouts.
 
 Backend startup does not run Diesel schema migrations;
 `src/migrations.rs` is separate application-data migration logic.
@@ -93,9 +93,10 @@ separately.
 
 ## Nitro builds and deployment
 
-The supported EIF outputs are `eif-dev`, `eif-preview`, and `eif-prod`, built
-with the repository's Nix flake on the appropriate Linux/ARM environment. Build,
-PCR comparison, deployment, and live trust verification are distinct evidence.
+For hosted deployments, build `eif-dev` or `eif-prod` on Linux ARM64. The
+flake still exposes `eif-preview`, but the [enclave entrypoint](entrypoint.sh)
+rejects preview at startup. Build, PCR comparison, deployment, and live trust
+verification are distinct evidence.
 
 The monorepo-root [`ci.yml`](../../.github/workflows/ci.yml) validates Rust,
 the component Nix checks and dependency policy, and exercises both SDKs against

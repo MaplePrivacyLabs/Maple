@@ -39,7 +39,7 @@ inventories:
 
 Trace the changed public model or capability through every affected layer and
 its tests. Historical parity notes can explain intent, but current source and
-pinned consumers define the contract.
+the affected clients define the contract.
 
 ## Preserve the public contract
 
@@ -133,9 +133,9 @@ partial or unterminated response unless the owning contract explicitly defines
 that outcome. Review Responses multi-turn aggregation so a tool loop does not
 duplicate usage.
 
-Audio, transcription, and embeddings have independent payload, provider,
-limit, and retry policies in `src/web/openai.rs` and
-`src/web/audio_utils.rs`; do not generalize chat behavior to them.
+Check speech and embedding policies in `src/web/openai.rs`. For transcription,
+also follow `src/web/transcription.rs`. Each has its own payload, provider,
+limit and retry rules.
 
 ## Keep web content untrusted
 
@@ -152,6 +152,10 @@ Run focused model, routing, transport, route, usage, or web-safety tests while
 iterating, then load `$validate-opensecret`. Live provider probes require
 explicit credential, egress, and cost authorization; keep raw evidence outside
 the repository and redact it.
+
+Use the [Router V2 logging guide](../../../services/opensecret/docs/dev-shell.md#logging)
+to correlate selections with attempt outcomes. INFO omits ordinary primary
+and weighted selections, so include DEBUG when tracing those paths.
 
 Use `docs/tinfoil-rust-sdk-parity.md` for the named Tinfoil live boundary. A
 provider-direct probe, encrypted OpenSecret SDK smoke, and Maple smoke prove

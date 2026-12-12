@@ -47,15 +47,16 @@ lockfile, and warning policy.
 ## Tier 2: prove migrations and database-backed tests
 
 For persistence changes that do not add a migration, run the bundled helper
-from the backend component. It disables the default shell hooks, creates an
-isolated loopback PostgreSQL cluster and database, verifies their identity and
-empty schema, runs the full migration chain, discovers the selected ignored-test
-counts, runs each subset serially with visible output, fails on a skip or count
-mismatch, and cleans only its guarded temporary data directory:
+from the backend component in the same `#ci` shell as `os-sdk-e2e`.
+The helper creates an isolated loopback PostgreSQL cluster and database,
+verifies their identity and empty schema, and runs the full migration chain.
+It discovers the selected ignored-test counts, runs each subset serially with
+visible output, fails on a skip or count mismatch, and cleans only its guarded
+temporary data directory.
 
 ```sh
 OPENSECRET_DEV_POSTGRES=0 OPENSECRET_DEV_ENV=0 OPENSECRET_DEV_CONTAINERS=0 \
-  nix develop --no-update-lock-file '.?submodules=1' -c bash \
+  nix develop --no-update-lock-file '.?submodules=1#ci' -c bash \
   ../../.agents/skills/validate-opensecret/scripts/disposable_db_tests.sh
 ```
 
@@ -67,7 +68,7 @@ lifecycle, newest first:
 
 ```sh
 OPENSECRET_DEV_POSTGRES=0 OPENSECRET_DEV_ENV=0 OPENSECRET_DEV_CONTAINERS=0 \
-  nix develop --no-update-lock-file '.?submodules=1' -c bash \
+  nix develop --no-update-lock-file '.?submodules=1#ci' -c bash \
   ../../.agents/skills/validate-opensecret/scripts/disposable_db_tests.sh --redo-latest 2
 ```
 

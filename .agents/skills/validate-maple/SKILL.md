@@ -1,13 +1,13 @@
 ---
 name: validate-maple
-description: Choose and run client checks, platform builds and runtime smoke for Research, Auth, Work and proxy.
+description: Choose CI lanes and runtime checks for Research, Auth, Work, SDKs and the proxy.
 ---
 
 # Validate Maple
 
-Read root and owning component `AGENTS.md`, the diff/source/tests, and the
-workflow/script that owns each check. Classify by changed behavior, not just
-path: frontend code may cross native IPC even when CI selects web-only.
+Read the root and component guides, diff and tests. Start with the
+[CI plan](references/automated-checks.md#select-checks). Include boundaries
+the paths miss, such as frontend changes that exercise native IPC.
 
 ## Choose the environment and evidence
 
@@ -18,12 +18,13 @@ intentionally use hosted Dev with a valid Dev account/login. Keep effective
 API/project, auth route, account, and dependent services in the selected environment.
 A debug build, simulator, or package does not prove Local.
 
-Use the union of checks for changed boundaries; add relevant lower-level
-checks rather than blindly running unrelated platforms or live services.
+Combine checks for all affected boundaries.
 
 | Changed boundary | Evidence before handoff |
 | --- | --- |
-| Prose/inert metadata | Verify consumed result, paths/links/examples/claims; run `just lane repo` for all docs, workflows, CI scripts, Nix and release configuration |
+| Docs, workflows, CI scripts, Nix or release configuration | Run `just lane repo` and check links, examples and claims. Exercise prompts shipped to users. |
+| Work tasks or host | [Work checks](references/automated-checks.md#maple-work), including the affected desktop, remote, ACP or provider scenario |
+| SDK or dependency wiring | [SDK lanes](references/automated-checks.md#sdks) and evidence from the affected consumer |
 | Isolated frontend | Focused then complete frontend checks, PR web build, browser smoke of changed states/accessibility |
 | API/account/persistence/stream | Applicable frontend gates plus configured client/backend smoke: relevant login/logout/account switch, failure, cancel, reload/history |
 | Native IPC/proxy/device effects | Applicable Rust gates, affected platform build, exact-app user action through native result and representative rejection |
@@ -48,14 +49,10 @@ a checked-in React-to-IPC harness, manual exact-app smoke is required. Read
 - `$validate-opensecret`: backend, disposable DB, and in-tree SDK compatibility.
 - `$review-maple-security`: trust-boundary change or security review.
 
-Use pinned Nix environments and preserve generated configuration/process
-ownership. CI scripts may reinstall dependencies and hide dotenv; inspect
-effects before using them concurrently with a dev runtime. Hooks are fast
-component-selected checks, not integration/packaging proof. Research Rust
-CI/hook runs tests (hook also formatting), without Clippy; strict
-`just rust-lint` is an optional separate diagnostic.
+Use pinned Nix environments and preserve generated configuration and process
+ownership. Hooks cover selected components. They skip integration and packaging.
 
-PR builds deliberately replace local endpoints with fixed hosted Dev profiles.
+Research PR builds deliberately replace local endpoints with hosted Dev profiles.
 For configured Local smoke use the owning development runtime, supported
 local password/account fixture, and verified effective configuration. Native
 OAuth requires an intentional hosted/provider scenario; local API selection

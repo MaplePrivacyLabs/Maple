@@ -16,7 +16,13 @@ crates/maple-agent/   Maple's transport-neutral agent runtime. Runs tasks on
                       the pi-* crates, and owns the Maple provider over the
                       Maple Rust SDK, account-scoped task storage, Maple's
                       tools, and the ACP server.
+crates/maple-agent-kdf/
+                      Argon2id scratch memory for the encrypted store.
+crates/maple-agent-updater/
+                      Signed update discovery, download and installation.
 crates/maple-billing/ HTTP client for the Maple billing API.
+crates/maple-code-mode/
+                      Bundled CPython workers for tasks.
 crates/pi-ai/         Model messages, streaming events and an OpenAI-compatible
                       provider, after Pi's pi-ai package.
 crates/pi-agent-core/ The agent loop with tools, hooks and message queues, after
@@ -26,10 +32,9 @@ crates/pi-coding-agent/
                       prompt templates, the extension API, the built-in tools
                       and the agent session, after Pi's coding-agent core. The
                       pi-* crates have no Maple dependencies.
-docs/                 Theme spec measured from the Tauri app.
-scripts/              One maintainer helper: screenshot.py takes a desktop
-                      screenshot through the xdg portal on GNOME Wayland.
-                      Nothing in the build or the app uses it.
+crates/store-bench/   Local store benchmarks.
+docs/                 Architecture, UI, testing and release guides.
+scripts/              Build, packaging and verification tools.
 ```
 
 The Pi crates' embedding adaptations and upstream review process are recorded
@@ -192,9 +197,9 @@ agent runtime; its desktop Agent page points users to Maple Work.
 - Billing status from the Maple billing API.
 - Desktop notifications when a task finishes or asks a question while the
   window is not focused.
-- Signed updates for packaged Prod: background download and Restart to Update;
-  read-only installations offer a verified manual download.
-  Nothing is downloaded or installed by the app.
+- Packaged Prod downloads [signed updates](#update-and-release-boundary)
+  in the background by default. Choose **Restart to Update** to install.
+  Read-only installations offer a manual download link instead.
 - Window size and maximized state persist between launches.
 
 ### Integrations preview
@@ -311,6 +316,12 @@ explicit off. Disabling Codex in Settings blocks a saved selection. See
 [delegation skills](docs/external-agents.md#skills) for what Maple installs.
 Codex needs version 0.143 or newer.
 
+#### Grok Build and Antigravity
+
+Settings > Integrations also supports Grok Build (`grok`) and Antigravity
+(`agy`). Both use [ACP](docs/external-agents.md#how-acp-agents-are-driven)
+and route approval requests through the task's permission mode.
+
 ### Composer Vim preview
 
 Turn on **Vim mode in composer** in General settings. The composer opens in
@@ -394,6 +405,24 @@ missing entries keep their shipped key and `null` disables that exact binding
 slot. Maple validates the complete candidate map before replacing the live one,
 so a malformed override cannot leave ordinary text editing half-installed.
 
+### Desktop remote access
+
+See [remote access](docs/remote-access.md) for pairing, host selection, recovery,
+local-only account controls and the separate infrastructure/native trial gates.
+Remote access is off by default. Unpackaged builds require explicit relay
+configuration.
+
+### Feedback
+
+The quiet **Send feedback** button at the bottom of the expanded sidebar opens
+an anonymous form. The [client](app/src/feedback.rs) sends a random submission
+ID, category, message, app version, platform and build profile to the shared
+`/v1/feedback` service. Dev and Prod use the same endpoint. No credential,
+account, conversation, logs or attachments are added. Failed submissions retain
+the draft. An unchanged retry reuses its ID to avoid duplicate rows. Shift+Enter
+adds a line. Escape or Cancel closes the form when no submission is in flight.
+Feedback is conventional Cloudflare-hosted storage; avoid sensitive content.
+
 ## Build and run
 
 Use this component’s pinned Nix environment on macOS or Linux. Commands here
@@ -461,6 +490,24 @@ not copy `MAPLE_FORCE_FEATURE_FLAGS`.
 This preserves isolation when Finder or a GUI driver launches the bundle without
 the shell environment. Update checks are disabled and inherited proxy keys are
 cleared. No other environment values or credentials are copied into the bundle.
+
+### Launch with a temporary profile
+
+In a fresh managed workspace, load `env/maple-agent.sh` and keep both XDG
+roots. For a standalone debug build on macOS or Linux, first
+[configure the intended services](#configuration) in the component shell.
+The following example isolates local state and host ownership. It leaves
+the default production API and billing endpoints in place unless overridden.
+
+```sh
+profile=$(mktemp -d /tmp/maple-work.XXXXXXXX) && {
+  XDG_CONFIG_HOME="$profile/config" XDG_DATA_HOME="$profile/data" \
+    ./target/debug/maple-agent
+}
+```
+
+Check proxy ports and external CLI accounts separately. Keep `$profile`
+private and remove it only after its host exits.
 
 ### Nix
 
@@ -829,22 +876,3 @@ are replaced by root monorepo CI.
 ## License
 
 MIT. See `LICENSE`.
-
-## Desktop remote access
-
-See [remote access](docs/remote-access.md) for pairing, host selection, recovery,
-local-only account controls and the separate infrastructure/native trial gates.
-Remote access is off by default; the initial development configuration has no
-implicit public-relay fallback.
-
-### Feedback
-
-The quiet **Send feedback** button at the bottom of the expanded sidebar opens
-an anonymous form. It sends only the chosen category, message, app version,
-platform and build profile to the shared `/v1/feedback` service. Dev and Prod
-use the same endpoint. No account, conversation, logs or attachments are added.
-The Rust client is owned by this product (`app/src/feedback.rs`); it has no
-submission credential. Failed submissions retain the draft, and an unchanged
-retry reuses its random submission ID to avoid duplicate rows. Shift+Enter adds
-a line; Escape or Cancel closes the form when no submission is in flight.
-Feedback is conventional Cloudflare-hosted storage; avoid sensitive content.

@@ -19,8 +19,8 @@ metadata:
    Include the task and context, files to inspect, current state, prior
    attempts, decisions, allowed changes, exclusions and acceptance tests.
 4. Call `agent_start` with `provider` and the briefing as `prompt`. Use
-   `background: true` unless the user is waiting on the result. Continue
-   independent work. Maple reports questions and completion. Do not poll.
+   `background: true` if you have independent work to continue. Otherwise,
+   wait for the result. Maple reports questions and completion. Do not poll.
 5. Reply with `agent_send` using the same `provider` and `agent_id`. Ask the
    user only about decisions that require their input.
 6. Use the returned result or Maple's completion message. Call `agent_status`

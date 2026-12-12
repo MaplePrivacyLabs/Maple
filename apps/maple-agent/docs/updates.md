@@ -36,17 +36,26 @@ publication or approval authority.
    pointers to R2 via `services/agent-updates/publish.py`. Published releases
    are immutable. This workflow creates no tag or GitHub Release.
 
-3. Monitor the run. After platform builds succeed, **Publish Maple Work update**
+3. Match **Release Maple Work** to the approved SHA and dispatch time. If
+   the run ID is unclear, check the run URL and initiator before proceeding.
+
+   ```sh
+   gh run list --repo MaplePrivacyLabs/Maple --workflow agent-desktop-build.yml \
+     --branch master --event workflow_dispatch --limit 5 \
+     --json databaseId,displayTitle,headSha,createdAt,url
+   ```
+
+   Set `run_id` to that run's `databaseId` in both shells.
+   After platform builds succeed, **Publish Maple Work update**
    waits for a required reviewer on `updates-production`. Report a pending
    approval separately from a build failure. `gh run watch` keeps running at
    the gate, so inspect the pending deployment from a second shell.
 
    ```sh
-   run_id=123456789
    # Shell 1: low-noise monitoring. It will not exit at the approval gate.
    gh run watch "$run_id" --repo MaplePrivacyLabs/Maple --interval 30 --exit-status --compact
 
-   # Shell 2: set run_id to the same ID and inspect the pending deployment.
+   # Shell 2: inspect the pending deployment.
    gh run view "$run_id" --repo MaplePrivacyLabs/Maple \
      --json workflowName,event,headBranch,headSha,status,jobs
    gh api "repos/MaplePrivacyLabs/Maple/actions/runs/$run_id/pending_deployments" \

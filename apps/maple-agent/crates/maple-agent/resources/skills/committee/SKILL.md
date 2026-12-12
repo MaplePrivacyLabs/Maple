@@ -13,10 +13,11 @@ metadata:
    approval requests automatically. Neither approval settings nor a prompt
    guarantee read-only access. If the task requires enforced isolation,
    verify it independently before delegating.
-2. Honor requested choices. By default, choose two or three different
-   providers. If only one qualifies, compare its review with your own
-   analysis. If none qualify, give your own analysis. Disclose any gaps.
-   Call `list_agent_models` before specifying a `model` or `effort`.
+2. Honor requested reviewers and settings. By default, choose two or three
+   different providers. If only one qualifies, start two independent reviews
+   with it, varying models or effort when supported. Check `list_agent_models`
+   before specifying a `model` or `effort`. If none qualify, give your own
+   analysis. Disclose any gaps.
 3. Write one briefing with the question, relevant files, constraints and
    expected answer. End with "This is analysis only. Do NOT edit, create,
    or delete any files."

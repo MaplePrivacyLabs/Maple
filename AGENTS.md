@@ -1,10 +1,12 @@
 # Maple development
 
 Check the branch, diff and owning source and tests. Preserve unrelated work and
-history. Never switch or rewrite a dirty checkout. Follow any workspace manager’s
-guide, shell guards and lifecycle for generated files, databases, ports and
-processes. Resolve conflicting historical examples against the current
-implementation.
+history. Never switch or rewrite a dirty checkout. Resolve conflicting examples
+against the current implementation.
+
+If an enclosing workspace guide assigns ports, services or generated environment
+files, use its launcher, shell guards and lifecycle. A Cargo or Bun workspace
+alone doesn’t imply managed services.
 
 ## Find the owner
 
@@ -27,13 +29,18 @@ directory. Use component `just clean-local` where available. Raw Cargo cleanup c
 wipe shared intermediates. Inspect generator output and keep changes visible to
 Git.
 
-Follow [development environments](docs/development-environments.md). Use linked
-Local services for backend changes, substantial features, integration, backend
-logs and billing. Hosted Dev fits scoped frontend or provider checks. Use a valid
-Dev account there. Prod requires explicit authority. Confirm the
-actual API, project, browser auth, billing, flags and account. Use encrypted
-password fixtures for routine Local sign-in. Verify native OAuth separately.
-Work’s launcher can stop active tasks in its profile. Check ownership first.
+Choose a [development environment](docs/development-environments.md).
+
+- Use linked Local services for backend changes, substantial features,
+  integration, backend logs and billing. Use encrypted password fixtures for
+  routine Local sign-in.
+- Hosted Dev fits small frontend changes with a valid Dev account. For OAuth
+  or native handoff changes, test the real hosted callback path separately.
+  Prod requires explicit authority.
+- Verify the effective API, project, browser auth, billing, flags and account.
+- Work’s `just agent-dev` (root) and `just run` (Work) call `host stop` on
+  the selected profile. Check ownership or use a
+  [temporary profile](apps/maple-agent/README.md#launch-with-a-temporary-profile).
 
 OpenSecret owns authorization, encrypted persistence, model policy, provider
 routing and usage. Validate at privileged boundaries. Preserve account isolation,
@@ -56,8 +63,9 @@ labels](docs/ci.md) and run selected lanes safely before pushing. Keep `ci-ok` a
 the single required check and unlabelled PRs well under ten minutes, subject to
 the documented exceptions. Use `ci:*` labels for platform and packaging risks the
 paths miss. Add checks through `scripts/ci/lanes.py` with a `test_plan.py` case.
-Avoid side workflows, bespoke guards and text assertions. Never skip CI, cancel
-master runs, weaken release gates or introduce PR cache writes.
+Avoid new PR workflows, one-off guard scripts and tests that match prose.
+Never skip CI, cancel master runs or weaken release gates. Keep PR cache
+writes limited to the [EIF exceptions](docs/repository-workflows.md#caches).
 
 ## Pre-commit hook
 

@@ -34,10 +34,13 @@ and `.env.sample`/startup source. On Linux x86_64, build and run Continuum with
 the [x86_64 proxy recipe](../../../services/opensecret/docs/local-linux-x86_64-proxy.md).
 When state is externally owned, use its
 commands and generated configuration instead of recreating standalone defaults.
-Run `just diesel-migration-run-local` against the identified local DB before
-backend startup. `src/migrations.rs` is application-data logic, not Diesel.
-For schema work create a new reversible migration with the owning recipe and
-regenerate `src/models/schema.rs`; do not rewrite deployed history.
+For standalone setup, [verify the local database](../../../services/opensecret/docs/dev-shell.md#verify-the-local-database)
+before `just diesel-migration-run-local` and backend startup.
+`src/migrations.rs` handles application data separately.
+
+For schema changes, use `just diesel-migration-generate <name>` and write
+reversible up/down SQL. Apply it locally and review the regenerated
+`src/models/schema.rs`. Preserve deployed migration history.
 
 Provider credentials are resolved by explicit service-owned SecretSpec check/
 run recipes; reuse the supported keyring login and never copy values into

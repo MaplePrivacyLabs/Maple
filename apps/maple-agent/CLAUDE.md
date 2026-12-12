@@ -48,7 +48,7 @@ including root `just agent-dev`, run `host stop` first, even for ACP, proxy or
 `--build-info`. This stops all tasks for that profile, including attached
 clients' work. Only use them when a restart is intended and authorized.
 For metadata or to join a host, use the exact binary directly in the selected
-environment. See [build and run](README.md#build-and-run).
+environment. For a fresh host, see [temporary profiles](README.md#launch-with-a-temporary-profile).
 
 Preserve managed config/data roots, bundle identity and shared proxy port
 reservation. Run only one proxy on the port. Stop only your own process,
@@ -56,15 +56,16 @@ via its terminal or recorded PID after verifying the full executable path.
 
 ## Local store
 
-Production stores are opened only by the authoritative host and its bounded
-read-only integrity-check child. Desktop and ACP use host APIs. Keep raw SQLite
-handles inside `crates/maple-agent/src/store/`. Never keep a read transaction
-across an await, IPC write or UI frame. Use `BEGIN IMMEDIATE` for writes and
-Durable commits for authoritative data. Append migrations and preserve released
-schema steps. Bump `TIMELINE_FORMAT` when item builders change and test
-plain/keyed parity. Use the fresh `store-v1/` only. Never import, read as
-fallback or clean up previous app data. General Markdown instruction resources
-are the exception. See [local storage](docs/local-store.md) for backup rules.
+- Only the authoritative host and its bounded read-only integrity-check child
+  open production stores. Desktop and ACP use host APIs. Keep raw SQLite
+  handles inside `crates/maple-agent/src/store/`.
+- Never hold a read transaction across an await, IPC write or UI frame.
+  Use `BEGIN IMMEDIATE` for writes and Durable commits for authoritative data.
+- Append migrations and preserve released schema steps. Bump `TIMELINE_FORMAT`
+  when item builders change and test plain/keyed parity.
+- Use only the fresh `store-v1/`. Never import, use as fallback or clean up
+  previous app data. General Markdown instruction resources are the exception.
+  See [local storage](docs/local-store.md) for backup rules.
 
 ## Logs and freezes
 
