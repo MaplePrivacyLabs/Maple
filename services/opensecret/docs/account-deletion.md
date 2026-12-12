@@ -30,16 +30,22 @@ OpenSecret user; operator incident removals handle billing cleanup separately.
 ## Retiring the legacy key-value table
 
 Migration `20261212000001` permanently removes `public.user_kv` and its
-trigger function. Wait until the new enclave is ready for the target
-environment and the drop is the only pending migration. Run
-`diesel migration run` against Dev immediately before the Dev upgrade.
-Leave Prod untouched until the Prod upgrade is ready, then repeat there.
-Verify both objects are gone and start that environment's rollout immediately.
+trigger function. Because OpenSecret startup does not run Diesel migrations
+and the new image no longer references `public.user_kv`, **deploy and verify
+the new enclave first**, then drop the table:
 
-Between the drop and the last origin switching over, destructive password
-resets on older images fail and roll back because they still issue a delete
-against the removed table. The new image skips that delete. Normal account
-deletion uses the user foreign-key cascade and does not issue that query.
+1. Roll out the new enclave to Dev and verify boot and smoke checks on all
+   origins.
+2. Confirm `20261212000001` is the only pending migration and run
+   `diesel migration run` against Dev. Verify both objects are gone.
+3. Leave Prod untouched until the Prod upgrade is deployed and verified on all
+   origins, then repeat the migration and verification for Prod.
+
+Upgrading first avoids any window where older origins fail destructive password
+resets against a missing table, and keeps rollback clean if the new image fails
+startup verification. Once all origins are on the new image, dropping the table
+removes all legacy `user_kv` rows immediately. Normal account deletion uses the
+user foreign-key cascade and does not query `user_kv`.
 
 ```sql
 SELECT to_regclass('public.user_kv') IS NULL AS table_removed,
@@ -47,9 +53,10 @@ SELECT to_regclass('public.user_kv') IS NULL AS table_removed,
 ```
 
 A lock timeout or dependent object aborts the transaction. Resolve the cause
-before retrying. If rolling back to an older image, revert this migration
-to restore destructive resets. The down migration restores the empty schema,
-including the foreign key, indexes and trigger. It cannot restore deleted rows.
+before retrying. If rolling back to an older image after running the drop,
+revert this migration to restore destructive resets. The down migration
+restores the empty schema, including the foreign key, indexes and trigger. It
+cannot restore deleted rows.
 
 ## Applying the concurrent index migrations safely
 

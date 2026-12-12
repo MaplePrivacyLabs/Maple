@@ -287,10 +287,12 @@ refresh, profile, reading existing encrypted data, and billing with both a
 Free and a Pro account before rollout. The disposable database tests also
 exercise the hosted router with the same signing key and pre-existing wraps.
 
-Hosted startup checks the exact Resend provider, sender and verification URL.
-Before sending account mail it also checks the SHA-256 of the stored project
-Resend credential envelope. Replacing or re-encrypting that key requires a
-new pin. A mismatch prevents mail preparation without blocking startup.
+Hosted startup checks the exact Resend provider, sender and verification URL,
+and verifies that the stored project Resend credential matches the
+environment-specific envelope SHA-256 and decrypts cleanly. A missing,
+corrupt or mismatched Resend credential stops startup before the listener
+opens, and mail preparation rechecks the envelope hash before every send.
+Replacing or re-encrypting that key requires a new pin.
 
 `src/hosted.rs` defines public OAuth settings explicitly for Dev and Prod.
 Hosted modes ignore the database OAuth settings row. Startup verifies the

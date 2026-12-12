@@ -60,10 +60,12 @@ async fn db_hosted_boot_uses_migrated_identity_and_never_reseeds_missing_setting
         },
         web::platform::common::{
             PROJECT_APPLE_OAUTH_SECRET, PROJECT_GITHUB_OAUTH_SECRET, PROJECT_GOOGLE_OAUTH_SECRET,
+            PROJECT_RESEND_API_KEY,
         },
         AppStateBuilder,
     };
     use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use sha2::{Digest, Sha256};
     use tokio::sync::RwLock;
 
     // A fresh migration provides the public client ID and its parent project
@@ -149,12 +151,24 @@ async fn db_hosted_boot_uses_migrated_identity_and_never_reseeds_missing_setting
             crate::hosted::oauth_pin("github", b"synthetic-github").unwrap(),
             crate::hosted::oauth_pin("apple", apple.as_bytes()).unwrap(),
         ];
+        let resend_encrypted = encrypt_with_key(&key, b"re_synthetic_key").await;
+        let resend_pin: [u8; 32] = Sha256::digest(&resend_encrypted).into();
+        let mail_missing = state.pin_fixture(pins, resend_pin).unwrap_err();
+        assert!(mail_missing.to_string().contains("Resend"));
+        let new_resend =
+            NewOrgProjectSecret::new(project.id, PROJECT_RESEND_API_KEY.into(), resend_encrypted);
+        let resend_row = diesel::insert_into(org_project_secrets::table)
+            .values(&new_resend)
+            .returning((org_project_secrets::id, org_project_secrets::updated_at))
+            .get_result::<(i32, chrono::DateTime<chrono::Utc>)>(conn)
+            .unwrap();
+        rows.push((resend_row, new_resend.secret_enc));
         for (name, secret) in [
             (PROJECT_GOOGLE_OAUTH_SECRET, "synthetic-google".to_string()),
             (PROJECT_GITHUB_OAUTH_SECRET, "synthetic-github".to_string()),
             (PROJECT_APPLE_OAUTH_SECRET, apple),
         ] {
-            assert!(state.pin_fixture(pins).is_err());
+            assert!(state.pin_fixture(pins, resend_pin).is_err());
             assert!(db
                 .get_org_project_secret_by_key_name_and_project(name, project.id)
                 .unwrap()
@@ -174,16 +188,21 @@ async fn db_hosted_boot_uses_migrated_identity_and_never_reseeds_missing_setting
         assert!(state
             .project_oauth_secret(PROJECT_GOOGLE_OAUTH_SECRET, project.id)
             .is_err());
+        let mut wrong_resend = resend_pin;
+        wrong_resend[0] ^= 1;
+        let mail_error = state.pin_fixture(pins, wrong_resend).unwrap_err();
+        assert!(mail_error.to_string().contains("Resend"));
+        assert!(state.project_oauth_settings(project.id).is_err());
         for (slot, provider) in ["google", "github", "apple"].into_iter().enumerate() {
             let mut wrong = pins;
             wrong[slot][0] ^= 1;
-            let error = state.pin_fixture(wrong).unwrap_err();
+            let error = state.pin_fixture(wrong, resend_pin).unwrap_err();
             assert!(error.to_string().contains(provider));
             assert!(state.project_oauth_settings(project.id).is_err());
         }
         // The database contains different public client IDs and callback URLs.
         // A hosted boot must use the compiled values even before any row is removed.
-        state.pin_fixture(pins).unwrap();
+        state.pin_fixture(pins, resend_pin).unwrap();
         let active = state.project_oauth_settings(project.id).unwrap().unwrap();
         assert_ne!(serde_json::to_value(&active).unwrap(), oauth.settings);
         let google = active.google_oauth_settings.as_ref().unwrap();

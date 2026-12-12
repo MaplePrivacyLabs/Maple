@@ -11,6 +11,7 @@ use crate::{
     },
     web::platform::common::{
         PROJECT_APPLE_OAUTH_SECRET, PROJECT_GITHUB_OAUTH_SECRET, PROJECT_GOOGLE_OAUTH_SECRET,
+        PROJECT_RESEND_API_KEY,
     },
     ApiError, AppMode, AppState, Error,
 };
@@ -137,31 +138,66 @@ impl AppState {
     }
 
     #[cfg(test)]
-    pub(crate) fn pin_fixture(&mut self, pins: [[u8; 32]; 3]) -> Result<(), Error> {
+    pub(crate) fn pin_fixture(
+        &mut self,
+        pins: [[u8; 32]; 3],
+        resend_envelope: [u8; 32],
+    ) -> Result<(), Error> {
         let [google, github, apple] = pins.map(hex::encode);
+        let resend = hex::encode(resend_envelope);
         self.install_oauth(HostedPins {
             identity_sha256: &self.hosted.unwrap().identity_pin(&self.app_mode),
             google_secret_sha256: &google,
             github_secret_sha256: &github,
             apple_public_key_sha256: &apple,
-            ..hosted_pins(&self.app_mode)?
+            resend_envelope_sha256: &resend,
         })
     }
 
     fn install_oauth(&mut self, pins: HostedPins<'_>) -> Result<(), Error> {
         let project = self.hosted.ok_or_else(invalid_config)?;
         if project.identity_pin(&self.app_mode) != pins.identity_sha256 {
-            return Err(invalid_config());
+            return Err(Error::BuilderError(
+                "Hosted Maple organization or project identity mismatch".into(),
+            ));
         }
         let settings = hosted_oauth_settings(&self.app_mode)?;
         let email = self
             .db
             .get_project_email_settings(project.project_id)?
-            .ok_or_else(invalid_config)?;
-        crate::email::validate_email_settings(&self.app_mode, &email)
-            .map_err(|_| invalid_config())?;
-        let key =
-            secp256k1::SecretKey::from_slice(&self.enclave_key).map_err(|_| invalid_config())?;
+            .ok_or_else(|| Error::BuilderError("Hosted Maple email settings missing".into()))?;
+        crate::email::validate_email_settings(&self.app_mode, &email).map_err(|_| {
+            Error::BuilderError(
+                "Hosted Maple email settings do not match environment policy".into(),
+            )
+        })?;
+        let key = secp256k1::SecretKey::from_slice(&self.enclave_key)
+            .map_err(|_| Error::BuilderError("Hosted enclave key is invalid".into()))?;
+        let mail_row = self
+            .db
+            .get_org_project_secret_by_key_name_and_project(
+                PROJECT_RESEND_API_KEY,
+                project.project_id,
+            )?
+            .filter(|row| {
+                row.project_id == project.project_id && row.key_name == PROJECT_RESEND_API_KEY
+            })
+            .ok_or_else(|| Error::BuilderError("Hosted Resend mail credential missing".into()))?;
+        if hex::encode(Sha256::digest(&mail_row.secret_enc)) != pins.resend_envelope_sha256 {
+            return Err(Error::BuilderError(
+                "Hosted Resend mail credential fingerprint mismatch".into(),
+            ));
+        }
+        let mail_raw = Zeroizing::new(
+            crate::encrypt::decrypt_with_key(&key, &mail_row.secret_enc).map_err(|_| {
+                Error::BuilderError("Hosted Resend mail credential could not be decrypted".into())
+            })?,
+        );
+        if mail_raw.is_empty() || std::str::from_utf8(&mail_raw).is_err() {
+            return Err(Error::BuilderError(
+                "Hosted Resend mail credential is invalid".into(),
+            ));
+        }
         let providers = [
             (
                 "google",
@@ -185,10 +221,15 @@ impl AppState {
                 .db
                 .get_org_project_secret_by_key_name_and_project(name, project.project_id)?
                 .filter(|row| row.project_id == project.project_id && row.key_name == name)
-                .ok_or_else(invalid_config)?;
+                .ok_or_else(|| {
+                    Error::BuilderError(format!("Hosted {provider} OAuth credential missing"))
+                })?;
             let raw = Zeroizing::new(
-                crate::encrypt::decrypt_with_key(&key, &row.secret_enc)
-                    .map_err(|_| invalid_config())?,
+                crate::encrypt::decrypt_with_key(&key, &row.secret_enc).map_err(|_| {
+                    Error::BuilderError(format!(
+                        "Hosted {provider} OAuth credential could not be decrypted"
+                    ))
+                })?,
             );
             if hex::encode(oauth_pin(provider, &raw)?) != expected {
                 return Err(Error::BuilderError(format!(
@@ -282,7 +323,7 @@ fn hosted_pins(mode: &AppMode) -> Result<HostedPins<'static>, Error> {
     }
 }
 
-// This check is independent of OAuth and runs only when preparing mail.
+// Startup verifies this envelope hash and decryptability; mail preparation rechecks before send.
 pub(crate) fn approved_mail_key(mode: &AppMode, encrypted: &[u8]) -> bool {
     *mode == AppMode::Local
         || hosted_pins(mode)
