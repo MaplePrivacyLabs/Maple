@@ -1,6 +1,6 @@
 ---
 name: advisor
-description: Ask an external agent ({agents}) for read-only analysis or review of code, a plan, or a problem, without letting it change anything. Use when the user wants a review, an audit, or advice from another model.
+description: Ask one external agent ({agents}) for analysis without edits. Its configured permissions still apply.
 metadata:
   maple: external-agents
   argument-hint: "<what to review or ask about>"
@@ -8,21 +8,19 @@ metadata:
 
 # Ask an advisor
 
-An advisor reads and reasons; it never changes the project. Use it for a
-code review, a design check, a bug hunt, or a second opinion on a plan.
-
-## Steps
-
-1. Call `list_agent_providers`. If no provider is usable, tell the user and
-   do the review yourself. If the user asked for a specific model or effort,
-   call `list_agent_models` for that provider to get the exact IDs.
-2. Write a self-contained briefing: the question, the files to read, the
-   constraints, and the shape of answer you want. End it with:
-   "This is analysis only. Do NOT edit, create, or delete any files."
-3. Call `agent_start` with `provider` and the briefing. Use blocking mode
-   when the user is waiting on the answer; use `background: true` when you
-   have other work to do first.
-4. When the result arrives, read it critically. Verify claims against the
-   code before you pass them on, and say which points you checked.
-5. For follow-up questions, call `agent_send` with the same `agent_id` so
-   the advisor keeps its context.
+1. Call `list_agent_providers` and check availability and approvals. Maple
+   automatically accepts some providers' approval requests. A no-edit prompt
+   cannot prevent writes. If required isolation cannot be verified, keep the
+   review local and explain which outside review you could not obtain.
+2. Use `list_agent_models` before specifying a `model` or `effort`. Use
+   provider defaults when neither is requested. If the requested reviewer
+   is unavailable, disclose that and give your own analysis.
+3. Brief the advisor on the question, relevant files, constraints and desired
+   answer. End with "This is analysis only. Do NOT edit, create, or delete
+   any files."
+4. Call `agent_start` with `provider` and the briefing as `prompt`. Use
+   `background: true` if you have other work. Maple reports completion.
+   Do not poll. Send answers or follow-ups with `agent_send` using the same
+   `provider` and `agent_id`.
+5. Verify claims against the code, check for unexpected changes and tell
+   the user what you checked.

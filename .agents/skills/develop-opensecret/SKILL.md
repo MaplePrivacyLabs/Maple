@@ -1,6 +1,6 @@
 ---
 name: develop-opensecret
-description: Set up and implement the OpenSecret backend using its pinned component shell, isolated local state, SQL migrations, provider stack, and owned API/provider contracts.
+description: Develop the OpenSecret Rust backend, including local setup, migrations and database ownership.
 ---
 
 # Develop OpenSecret
@@ -17,19 +17,15 @@ From the monorepo root, initialize the public dependency before builds/tests:
 ```sh
 git submodule update --init --recursive -- services/opensecret/privatemode-public
 cd services/opensecret
-OPENSECRET_DEV_CONTAINERS=0 nix develop --no-update-lock-file '.?submodules=1'
+OPENSECRET_DEV_POSTGRES=0 OPENSECRET_DEV_ENV=0 OPENSECRET_DEV_CONTAINERS=0 \
+  nix develop --no-update-lock-file '.?submodules=1'
 ```
 
-This is one Rust package. `nitro-toolkit/` is tracked backend source, not a
-submodule. The shell can reuse/start PostgreSQL, create missing `.env`, and
-change Linux container state. Read [shell controls](../../../services/opensecret/docs/dev-shell.md)
-before pure checks or concurrent startup. Keep private local state ignored;
-never aim local migrations/tests at shared or remote databases.
-
-For pure checks disable all hooks with `OPENSECRET_DEV_POSTGRES=0`,
-`OPENSECRET_DEV_ENV=0`, and `OPENSECRET_DEV_CONTAINERS=0` before `nix develop`.
-The pre-commit hook does this for backend formatting/Clippy/tests; database,
-client, Nix/build, EIF and PCR evidence are separate.
+These guards prevent PostgreSQL reuse or startup, `.env` creation and
+Linux container setup. For pure CI checks use `'.?submodules=1#ci'`.
+See [shell controls](../../../services/opensecret/docs/dev-shell.md)
+before standalone startup. Confirm database ownership separately.
+`nitro-toolkit/` is tracked source.
 
 ## Prepare and run the local stack
 

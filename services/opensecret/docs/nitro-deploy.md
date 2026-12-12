@@ -27,11 +27,10 @@ an EIF candidate without signing. Dispatch it on `master` with the environment
 with that successful run's ID. Its single protected job signs both approvals,
 publishes the bundle and pushes the legacy review branch. Production uses
 `pcr-signing-prod` and refuses to run until its signing identity is configured.
-Create and protect that environment before committing the filled identity;
-GitHub creates an unprotected environment if a workflow names one that is absent.
-After moving to the separate signing environments, remove the retired
-`pcr-signing` environment and revoke its old BWS machine token.
-See [release statements](release-statements.md) for setup and rollback handling.
+Verify the selected environment exists and has its reviewer protections
+before dispatch. GitHub can create an unprotected environment for a missing
+name. Any environment migration or credential retirement requires separate
+authorization. See [release statements](release-statements.md).
 
 1. The `build` job runs on the trusted ARM64 runner with FlakeHub cache, builds
    the EIF, copies `image.eif` and `pcr.json` into a workflow artifact named
@@ -106,15 +105,13 @@ environments; outside `master`, a mismatch fails.
 If a PR's changed files cannot be determined, routing fails explicitly instead
 of treating missing information as an approval edit.
 
-Signed-history validation remains available through the lightweight
-monorepo-root `pcr-compatibility` Nix check and the manual publication procedure.
-There is no standalone backend dev-shell job for it. Neither a matching EIF nor
-green CI verifies both public publication locations, live KMS policy, or the
-running enclave, and neither authorizes deployment. Builds use normal Nix
-cache semantics; this is measurement parity, not a forced independent rebuild.
-The approval checks never update references or handle signing keys; only the
-reviewer-gated release workflow above does, and it publishes a review branch
-rather than writing to `master`.
+Use the root `pcr-compatibility` Nix check for signed history. See
+[PCR compatibility](pcr-compatibility.md) for the legacy files in Maple and
+the limited V1 exception for the retired repository. Preserve existing
+history. CI measures normal Nix builds and cannot prove publication, KMS
+state or live enclave identity. Only the protected statement job signs
+approvals and publishes the bundle and review branch. It does not write
+directly to `master`.
 
 ### Binary caches and cold-run validation
 

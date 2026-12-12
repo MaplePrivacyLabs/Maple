@@ -1,8 +1,7 @@
 # Maple Rust SDK
 
-This source lives under Maple's `sdk/rust/` directory. Research desktop,
-Maple Agent, and the proxy select published versions independently; local links
-remain supported for development. See the
+Research desktop, Maple Work and the standalone proxy build this in-tree SDK.
+For dependency resolution and external releases, see the
 [consumer version policy](../../docs/sdk-publishing.md#consumer-version-policy).
 
 Maple Rust SDK for the OpenSecret backend: secure AI APIs, encrypted sessions, and Nitro attestation.

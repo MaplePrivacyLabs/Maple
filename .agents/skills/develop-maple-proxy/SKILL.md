@@ -1,6 +1,6 @@
 ---
 name: develop-maple-proxy
-description: Develop and review the maple-proxy Rust crate, binary, container, and OpenAI-compatible HTTP behavior under Maple's proxy directory. Use for proxy APIs, configuration, authentication, CORS, attested OpenSecret transport, tests, container builds, package versions, or an explicitly authorized crates.io or GHCR publishing handoff; use develop-maple for the Tauri lifecycle wrapper alone.
+description: Develop, test or publish the maple-proxy crate, standalone relay or container. Research owns its Tauri wrapper.
 ---
 
 # Develop Maple Proxy

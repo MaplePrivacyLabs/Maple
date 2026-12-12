@@ -1,6 +1,6 @@
 ---
 name: change-maple-ci
-description: Change, trigger or debug Maple's GitHub Actions CI - the ci.yml lane planner (scripts/ci/plan.py, lanes.py), the required ci-ok check, ci:* labels, re-runs, runners, caches, the hook and guard tests. Use it to add or change a lane or workflow, to get platform, packaging or EIF evidence on a PR, or to explain why a check ran, did not run, failed or was slow. Releases and signing belong to release-maple.
+description: Change, select, trigger or debug Maple CI lanes, labels, runners, caches, hooks and workflow checks.
 ---
 
 # Change Maple CI
@@ -67,81 +67,27 @@ python3 scripts/ci/plan.py explain --base origin/master --head HEAD
 
 The reasons in full are in [design](references/design.md).
 
-## How CI works
+## Select and trigger checks
 
-Every `ci.yml` run has three stages:
+Use [CI](../../../docs/ci.md#how-lanes-are-chosen) for event selection, fallback
+rules and [labels](../../../docs/ci.md#labels). Inspect `plan` for the actual
+selection, then `ci-ok` for the verdict, including [quarantine](../../../docs/ci.md#quarantine).
+A green PR does not cover independent workflows or the nightly suites.
 
-1. **`plan`** (`plan.py github`) diffs the change, matches each path against
-   `lanes.py`, adds lanes for the PR's labels, and lists each with its reason
-   in the job summary.
-2. **Lanes** run in the generic `nix` and `windows` matrices through
-   `plan.py run <id>`. A lane that needs services, OIDC, artifacts or another
-   workflow's cache gets a special job named after it.
-3. **`ci-ok`** (`plan.py verdict`), the only required check, passes when every
-   selected lane succeeded and nothing unselected failed.
+Test assumptions against the planner, one path at a time. A top-level guide
+can be inert while SDK documentation selects integration tests, a skill
+script selects `repo` or a bundled skill selects Work builds.
 
-Selection rules:
+```sh
+for file in AGENTS.md sdk/rust/README.md .agents/skills/release-maple/scripts/ci_evidence.py; do
+  printf '%s\n' "$file" | python3 scripts/ci/plan.py explain
+done
+```
 
-- A PR is judged on its own diff from the merge base. Each layer of a stack
-  gets its own `ci-ok`.
-- Root and component-level docs, READMEs and hooks, and `.agents/**`, are
-  inert: they select no lane but what the OpenSecret selector routes. Deeper
-  files can be build inputs, so a README inside a crate selects its lanes.
-- A path that no lane owns selects every lane, label-only builds included. So
-  does a diff the planner cannot compute (a new branch or a force-push).
-- Editing `ci.yml`, `.github/actions/**`, `plan.py` or `lanes.py` selects
-  every gate lane, whatever its `pr_paths`. It never selects `gate=False`
-  lanes.
-- A selection error fails a PR's `plan`; master, nightly and dispatch runs
-  select every lane instead.
-
-Typical PR selections (confirm with `explain`):
-
-| Change | Lanes |
-| --- | --- |
-| Agent source | `agent-lint`, `agent-test` (Linux), `agent-macos`, `agent-windows` (Clippy). Warm `ci-ok` in about 4-6 minutes; `agent-macos` or `agent-test` usually finishes last |
-| Agent `Cargo.lock` or `Cargo.toml` | Those four, plus `agent-windows-updater`, `agent-supply-chain`, `agent-provider` |
-| Agent packaging or installer scripts | Only the four; packaging needs `ci:package` |
-| Research frontend; Research `src-tauri` | `research-web`; `research-rust` |
-| TypeScript SDK | `sdk-ts`, `os-sdk-e2e` |
-| Rust SDK source | The four Agent lanes, `sdk-rust`, `proxy`, `research-rust`, `os-sdk-e2e` |
-| OpenSecret source | `os-rust`, `os-sdk-e2e`, `os-flake-check`, and `os-eif` on a candidate PR |
-| `ci.yml`, `plan.py`, `lanes.py`, `.github/actions/**` | Every gate lane |
-| Root or component docs, `.agents/**` | Nothing |
-
-| Trigger | What runs |
-| --- | --- |
-| Pull request | Lanes selected by paths and labels. A new push cancels the superseded run. A few advisory workflows also run on matching paths ([CI](../../../docs/ci.md)); they are not part of `ci-ok`. |
-| Merge | Auto-merge is on. There is no merge queue and no up-to-date rule (`ci.yml` already handles `merge_group` if a queue is ever enabled). The master push run catches semantic conflicts. |
-| Master push | `ci.yml` runs the push lanes, adding `agent-full-linux` and `agent-full-macos` for Agent changes. The Research and Auth PR lanes do not run here; their master workflows cover them. The run is never cancelled and saves caches. Also: signed builds (Agent: Prod only), release-evidence workflows and CodeQL. |
-| Nightly | `ci.yml` nightly lanes: `agent-full-*`, packaging rehearsals, `deps-*` advisories, cache refresh. CodeQL. `nightly.yml`: Bun audits, the SQLCipher provider suite on three OSes, and the single `ci-nightly` issue, whose report waits up to two hours for `ci.yml`'s run. Agent Dev desktop builds, which the issue does not cover. The crons say 04:17, 05:28, 05:47 and 10:37 UTC, but GitHub starts scheduled runs hours late (often 5-7 hours): never rely on exact times or order. |
-| Dispatch | `ci.yml` with lane ids ([below](#dispatch-ciyml)). |
-
-## Trigger what you need
-
-### Labels
-
-Most PRs need no label. A label adds lanes to that PR's plan. The `labels=`
-fields in `lanes.py` are authoritative.
-
-| Label | Adds | Use when |
-| --- | --- | --- |
-| `ci:windows` | The native updater tests and full Windows suite (Windows Clippy already runs on every Agent PR) | Path, filesystem, process or terminal code behaves differently on Windows |
-| `ci:package` | Unsigned Agent packages (native Windows ARM64 included) and Research desktop bundles on all three OSes, plus the Research Dev macOS app | Packaging or release scripts, flakes, toolchains, or bundled assets, entitlements or updater metadata change. Also a gpui/zed revision bump, an Xcode pin change or an edit to the Metal Toolchain actions: PR lanes build gpui with runtime shaders, and only the macOS rehearsal compiles them before master's signed build |
-| `ci:ios`, `ci:android` | The Research iOS simulator or Android build | Research changes reach native mobile code or mobile-only plugins that their paths do not select |
-| `ci:research-dev-macos` | The unsigned Research Dev app | Research Dev OAuth profile work |
-| `ci:eif` | Dev and prod OpenSecret EIF candidates (`os-eif`) | The selector misses a measured input. Works only on a same-repository PR to `master` that edits no PCR approval |
-| `ci:scan` | The vulnerability scan of the OpenSecret parent helper images (`os-helpers-scan`), which otherwise runs only nightly | A change to a helper image's Dockerfile or requirements |
-| `ci:full` | Every PR lane except `os-eif` and `os-helpers-scan`, the full Agent suites included | Toolchain, lockfile-wide or risky cross-cutting changes before merge |
-
-- Adding a label starts nothing: `plan` reads labels when it runs. Push, or
-  use **Re-run all jobs**, which GitHub offers only on a finished run: cancel
-  a running PR run first. With auto-merge on, a run planned before the label
-  can still pass `ci-ok` and merge the PR without the labelled lanes.
-- **Re-run failed jobs** reuses the earlier `plan`: old lanes, labels and
-  quarantine.
-- Labelled builds take well over 10 minutes, and every push re-runs them
-  while the label stays. Remove it once you have the evidence.
+Add a label before the next push or **Re-run all jobs** on a finished PR run.
+Labels alone start nothing. **Re-run failed jobs** keeps the earlier plan,
+labels and quarantine. Check the new plan before relying on auto-merge.
+Remove costly labels after obtaining the evidence.
 
 ### Dispatch `ci.yml`
 
@@ -214,8 +160,10 @@ just lane <id>    # each selected lane this OS can run
 just lane repo    # every root flake check, for .github, scripts/ci, flake, hook or doc edits
 ```
 
-- Docs and skills are inert, so a docs-only PR runs no docs check. After
-  editing them, run `just lane repo` yourself.
+- Run `just lane repo` locally for all docs and skill edits, even if the
+  planner skips it. Check [local prerequisites](references/changing-ci.md#run-lanes-locally)
+  first. Leave `os-sdk-e2e` to isolated CI unless you own a disposable database
+  and both fixed ports.
 - `explain` also reads paths from stdin. It ignores labels and quarantine,
   has no schedule or dispatch event, and lists `os-eif` for any EIF input
   without the same-repository and base-`master` checks.
@@ -244,13 +192,13 @@ CI decides whether a change is safe to merge; it never releases, signs,
 publishes or deploys. That work belongs to the release owner and the guides
 below, and each step needs the owner's explicit go.
 
-- A master change to any path outside `ci_evidence.unrelated_path` (anything
-  but `apps/maple-agent/`, `docs/`, `.agents/` and root `AGENTS.md`) makes
-  older Research evidence unusable. A release gets fresh evidence from its
-  version-bump push, so never merge such a change between a bump and its
-  release; tell the release owner.
-- Files below a component's root, READMEs included, are build inputs: on
-  master they can start signed Agent or Research builds.
+- Check `unrelated_path` in the release skill's `scripts/ci_evidence.py`
+  before reusing Research evidence. Changes outside its narrow allowlist
+  require fresh evidence. Keep them out of the interval between a bump and
+  its release and alert the release owner.
+- Review master build selectors separately from the PR plan and Research
+  evidence reuse. A nested README or bundled skill can start a signed build.
+  Check `scripts/ci/change_detection.py` and `plan.py only agent-desktop`.
 - CodeQL is outside `ci-ok`; the release preflight needs its newest finished
   scan to be green.
 - An `agent-desktop-build.yml` dispatch or re-run, a signed build or any

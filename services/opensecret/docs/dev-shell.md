@@ -3,11 +3,18 @@
 Run these commands from `services/opensecret/` in the Maple monorepo. The
 component retains its own `flake.nix`, `flake.lock`, and Rust toolchain.
 
-`nix develop` provides the pinned toolchain and manages optional local state.
-Before starting a cluster, its hook checks `localhost:$PGPORT`; if a server
-responds, that listener is reused even when it does not belong to this
-checkout. Otherwise the hook initializes or starts `$PGDATA`. It creates `.env`
-from `.env.sample` only when `.env` is absent.
+In a managed checkout, use the owner's environment and lifecycle. For pure
+checks, enter the CI shell with local hooks disabled.
+
+```sh
+OPENSECRET_DEV_POSTGRES=0 OPENSECRET_DEV_ENV=0 OPENSECRET_DEV_CONTAINERS=0 \
+  nix develop --no-update-lock-file '.?submodules=1#ci' -c cargo fmt --all -- --check
+```
+
+For the full development toolchain, keep all three guards and omit `#ci`.
+Without guards the default shell reuses **any** responding PostgreSQL server
+on `localhost:$PGPORT` or starts `$PGDATA`. It can create a missing `.env`
+from `.env.sample` and change Linux container configuration.
 
 ## Shell-hook controls
 
@@ -20,20 +27,12 @@ from `.env.sample` only when `.env` is absent.
 | `OPENSECRET_DEV_DATABASE_URL` | Set the database URL written into a newly generated `.env`. |
 | `OPENSECRET_BIND_ADDR` | Select the backend listener instead of `127.0.0.1:3000`. |
 
-For a pure check, disable every stateful hook and avoid changing the lockfile:
-
-```sh
-OPENSECRET_DEV_POSTGRES=0 OPENSECRET_DEV_ENV=0 OPENSECRET_DEV_CONTAINERS=0 \
-  nix develop --no-write-lock-file '.?submodules=1' -c cargo fmt --all -- --check
-```
-
 Backend Rust CI and SDK integration use `'.?submodules=1#ci'`. This shell keeps
 the same pinned Rust compiler and native build environment, PostgreSQL/Diesel
 tools, and Python, without local container, credential, editor, or proxy tools.
 It has no database startup, `.env` creation, container configuration, or secret
-resolution hooks. SDK integration still owns its PostgreSQL service, migrations,
-disposable OAuth/database suites, and encrypted SDK tests. The default shell
-continues to provide the local development environment above.
+resolution hooks. Commands run inside the shell may still write to services.
+See [SDK integration requirements](../../../docs/ci.md#sdk-integration-needs-an-isolated-host).
 
 For concurrent live checkouts, choose distinct `PGDATA`, `PGSOCKETS`, `PGPORT`,
 `DATABASE_URL`, and backend bind addresses. Verify the database identity before

@@ -1,8 +1,9 @@
 # CI
 
 `.github/workflows/ci.yml` runs every required pull-request check. Its one
-verdict, `ci-ok`, is the only required status check: it passes when every lane
-the planner selected succeeded, and an unselected lane may only be skipped.
+verdict, `ci-ok`, is the only required status check. Selected lanes must
+succeed except for [quarantined failures](#quarantine), which produce a
+warning. Jobs with no selected lanes may succeed or skip.
 `auth-pages-ci.yml` and `proxy-rust.yml` also run on matching pull requests,
 and `opensecret-eif.yml` and `pages-preview-build.yml` on matching pull
 requests to `master`; they are advisory and not part of `ci-ok`. Signed
@@ -21,8 +22,10 @@ and timeout. `scripts/ci/plan.py` (the `plan` job) selects lanes from the diff:
   `before..after`. (`ci.yml` also handles a merge-queue group, by its base and
   head, but the repository has no merge queue.) Without a usable diff, such
   as a new branch or a force-push, every lane runs.
-- Docs, guides and component hooks select no lane but those the OpenSecret
-  selector routes them to (below). A path that no lane owns selects every
+- Check the exact path even for docs. Root `AGENTS.md` alone selects no lane,
+  `sdk/rust/README.md` selects `os-sdk-e2e`, and customer-facing Work skills
+  under the runtime crate select Work checks.
+  A path that no lane owns selects every
   lane, the label-only builds included. Editing `ci.yml`, the planner or
   `.github/actions/` selects every gate lane, but not the slow builds that
   run only by label.
@@ -103,15 +106,22 @@ lane's command in its pinned Nix shell, exactly as `ci.yml` does. macOS lanes
 need macOS and use its selected Xcode (CI pins it with
 `scripts/ci/select-xcode.py`; only the packaging rehearsal also needs its Metal
 Toolchain), Windows lanes need Windows with the toolchain
-from `.github/actions/setup-agent-windows`, `os-sdk-e2e` needs PostgreSQL on
-`127.0.0.1:5432` with the credentials in `scripts/ci/opensecret-sdk-e2e.sh`,
+from `.github/actions/setup-agent-windows`.
+
 `os-helpers` needs Docker that builds `linux/arm64`, and `os-eif` needs Linux
 on ARM64 and `EIF_MODE=dev` or `prod`. Before pushing a workflow, CI-script,
 flake or documentation change, run `just lane repo` (every root flake check):
-docs select no lane, so a docs-only pull request does not run the check that
-docs name only existing workflows. The
+the planner may omit `repo` even when documentation changes. The
 [pre-commit hook](repository-workflows.md#pre-commit-hook) runs the fast part
 of the lanes your staged files select.
+
+### SDK integration needs an isolated host
+
+`os-sdk-e2e` overrides the database URL. It migrates and seeds PostgreSQL
+on `127.0.0.1:5432` before the disposable helper runs, uses API port 3000
+and updates verification records. Inspect `scripts/ci/opensecret-sdk-e2e.sh`.
+Run only with an exclusively owned disposable database and both ports under
+your control. Otherwise use isolated CI and report the local gap.
 
 ## Add or change a lane
 

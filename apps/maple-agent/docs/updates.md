@@ -1,4 +1,4 @@
-# Agent updates
+# Maple Work updates
 
 Packaged Prod builds check a signed feed per platform; Dev and unpackaged builds
 have no updater. `MAPLE_DISABLE_UPDATE_CHECK=1` disables checks.
@@ -16,61 +16,76 @@ keep routing `/agent/stable/*` and `/download/agent/stable/*` to the Agent Worke
 
 ## Releasing
 
-1. Merge a PR that bumps `[workspace.package] version` in `apps/maple-agent/Cargo.toml`
-   (and `Cargo.lock`).
-2. Run the release:
+A release publishes to production. Obtain the owner's authorization for the
+source, version and notes before dispatch. A build or PR request grants no
+publication or approval authority.
+
+1. Confirm `master` contains the intended new `[workspace.package]` version in
+   `apps/maple-agent/Cargo.toml` and matching `Cargo.lock`. If needed, land a
+   version bump through normal PR review. Check the exact source SHA and that
+   the version exceeds the live version.
+2. Dispatch the release from that `master` revision.
 
    ```sh
    gh workflow run agent-desktop-build.yml --repo MaplePrivacyLabs/Maple --ref master \
      -f release=true -f notes="What changed"
    ```
 
-That run builds and signs Prod for every platform, then its `publish` job
-signs the four manifests and uploads the packages, the per-version manifests and
-the four feed pointers to R2 (`services/agent-updates/publish.py`). The
-`updates-production` environment holds the bucket and signing credentials. The
-publish job refuses a version that is already live: release paths are cached as
-immutable, so bump the version and release again instead. This workflow publishes
-the update feeds; it does not create a Git tag or GitHub Release.
+   The run builds Prod for all platforms. The `publish` job signs four
+   manifests and uploads the packages, versioned manifests and four feed
+   pointers to R2 via `services/agent-updates/publish.py`. Published releases
+   are immutable. This workflow creates no tag or GitHub Release.
 
-3. Monitor the run and approve its publication. The dispatch prints the run URL.
-   After the platform builds succeed, `Publish Maple Work update` can sit in
-   `waiting` for a required reviewer on `updates-production`; this is the
-   approval gate, not a hung build. Agents should avoid `gh run watch`'s default
-   three-second redraw over a long build. Use a longer interval. The watch stays
-   active at the approval gate, so inspect the pending deployment from another
-   shell once the publish job shows `waiting`:
+3. Monitor the run. After platform builds succeed, **Publish Maple Work update**
+   waits for a required reviewer on `updates-production`. Report a pending
+   approval separately from a build failure. `gh run watch` keeps running at
+   the gate, so inspect the pending deployment from a second shell.
 
    ```sh
    run_id=123456789
    # Shell 1: low-noise monitoring. It will not exit at the approval gate.
    gh run watch "$run_id" --repo MaplePrivacyLabs/Maple --interval 30 --exit-status --compact
 
-   # Shell 2: inspect the run and its pending deployment.
+   # Shell 2: set run_id to the same ID and inspect the pending deployment.
    gh run view "$run_id" --repo MaplePrivacyLabs/Maple \
-     --json headSha,status,jobs
+     --json workflowName,event,headBranch,headSha,status,jobs
    gh api "repos/MaplePrivacyLabs/Maple/actions/runs/$run_id/pending_deployments" \
      --jq '.[] | {environment: .environment.name, can_approve: .current_user_can_approve}'
    ```
 
-   Approve only after confirming the run's `headSha`, version and release notes
-   are the release the owner authorized:
+   Verify this is the release dispatch on `master` and confirm its exact
+   source, version and notes match the owner's authorization. Only an
+   authorized reviewer with permission to approve this publication should
+   continue. Set `expected_sha` to the full approved commit and `version` to
+   the approved version. Stop on a mismatch, missing approval rights or
+   unexpected pending deployments. Keep the environment protection in place.
 
    ```sh
-   environment_id="$(gh api "repos/MaplePrivacyLabs/Maple/actions/runs/$run_id/pending_deployments" \
-     --jq '.[0].environment.id')"
-   gh api --method POST \
-     "repos/MaplePrivacyLabs/Maple/actions/runs/$run_id/pending_deployments" \
-     -F "environment_ids[]=$environment_id" \
-     -f state=approved \
-     -f comment='Authorized Maple Work X.Y.Z release from COMMIT'
+   (
+     set -eu
+     : "${run_id:?}" "${expected_sha:?}" "${version:?}"
+     repo=MaplePrivacyLabs/Maple
+     endpoint="repos/$repo/actions/runs/$run_id/pending_deployments"
+     run="$(gh run view "$run_id" --repo "$repo" --json workflowName,event,headBranch,headSha)"
+     printf '%s\n' "$run" | jq -e --arg sha "$expected_sha" '
+         .workflowName == "Maple Agent Desktop Builds" and
+         .event == "workflow_dispatch" and .headBranch == "master" and .headSha == $sha'
+     pending="$(gh api "$endpoint")"
+     environment_id="$(printf '%s\n' "$pending" | jq -er '
+       select(length == 1)[] |
+       select(.environment.name == "updates-production" and .current_user_can_approve == true) |
+       .environment.id | numbers')"
+     : "${environment_id:?}"
+     gh api --method POST "$endpoint" -F "environment_ids[]=$environment_id" \
+       -f state=approved -f comment="Authorized Maple Work $version release from $expected_sha"
+   )
    ```
 
-   The publish job then signs and uploads the packages, manifests and feed
-   pointers. Wait for the whole run to finish successfully.
+   Wait for the whole run to finish successfully.
 
 4. Verify all four feeds report the new version, the run's build number and the
-   exact source commit, then check the download redirects and artifacts:
+   exact source commit. Check the [download redirects and artifacts](../../../services/agent-updates/README.md#routes)
+   against the signed sizes and hashes.
 
    ```sh
    for url in \

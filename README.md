@@ -12,7 +12,7 @@ not change the shipped Maple application identity.
 | --- | --- |
 | [`apps/maple-research/`](apps/maple-research/README.md) | React/Vite frontend and Tauri desktop/mobile application, app documentation, and distribution configuration |
 | [`apps/maple-auth/`](apps/maple-auth/README.md) | Independent hosted V2 native sign-in, with its own package, configuration, and Pages publisher |
-| [`apps/maple-agent/`](apps/maple-agent/README.md) | GPUI desktop-v2 prototype, ACP agent, and CLI proxy; independent from the shipped Research app |
+| [`apps/maple-agent/`](apps/maple-agent/README.md) | Maple Work desktop app (GPUI), ACP agent and CLI proxy |
 | [`sdk/`](sdk/README.md) | Independently published Maple TypeScript/React and Rust SDKs |
 | [`proxy/`](proxy/README.md) | Standalone OpenAI-compatible proxy, also consumed by desktop Maple |
 | [`services/updates/`](services/updates/README.md) | Desktop updater, Research installer redirects, and verified release publishing |
@@ -23,8 +23,8 @@ not change the shipped Maple application identity.
 The backend import is recorded in
 [the backend migration note](docs/opensecret-import.md). The original
 [OpenSecret repository](https://github.com/OpenSecretCloud/opensecret) stays
-public as history; its signed PCR copy is retired and gets no new approvals
-([signed PCR files](services/opensecret/docs/pcr-compatibility.md)).
+public as history. Its signed PCR copy is retired except for
+[builds still serving Transport V1](services/opensecret/docs/pcr-compatibility.md#the-legacy-copy-is-retired).
 The GPUI import history
 and upstream follow-up branches are recorded in
 [the Agent migration note](docs/maple-agent-import.md).
@@ -58,8 +58,8 @@ Preserve existing configuration and externally managed workspace resources.
 All `VITE_*` values are public client configuration and must never contain secrets.
 Root `justfile`, `flake.nix`, `.agents/`, and CI scripts remain shared entry points;
 use each component's guide for its direct Bun or Cargo commands.
-Consumers select their SDK versions independently. Published pins are the
-default, with local links available for development; follow the
+Research and Work use the in-tree SDKs. Hosted Auth pins an exact published
+version. See the
 [SDK consumer version policy](docs/sdk-publishing.md#consumer-version-policy).
 OpenSecret retains its own pinned Nix shell and Rust package: enter
 `services/opensecret/` before running its commands, and follow its

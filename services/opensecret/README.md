@@ -14,40 +14,38 @@ deployed environment.
 
 ## Local quick start
 
-The component's own Nix flake pins the Rust toolchain, PostgreSQL, Diesel,
-native libraries, and provider dependencies. Run the following setup from the
-monorepo root; subsequent backend commands run from `services/opensecret/`.
-
-Before running migrations, confirm that the PostgreSQL listener and database
-belong to this checkout. The development shell may reuse any listener answering
-on its configured port; use distinct state and ports for concurrent checkouts.
-It may also start `.pgdata` and create `.env` from `.env.sample`. On Linux,
-container setup changes user-level state unless disabled. See
-[`docs/dev-shell.md`](docs/dev-shell.md) for controls.
+Initialize the submodule from the monorepo root. Then work in the backend
+component. For managed checkouts, keep the owner's wiring and lifecycle.
+Disable stateful hooks before entering the shell.
 
 ```sh
 git submodule update --init --recursive -- services/opensecret/privatemode-public
 cd services/opensecret
-OPENSECRET_DEV_CONTAINERS=0 nix develop --no-update-lock-file '.?submodules=1'
-just diesel-migration-run-local
+OPENSECRET_DEV_POSTGRES=0 OPENSECRET_DEV_ENV=0 OPENSECRET_DEV_CONTAINERS=0 \
+  nix develop --no-update-lock-file '.?submodules=1'
 ```
+
+For standalone setup only, read the [shell controls](docs/dev-shell.md)
+before entering without the guards. The default shell can reuse any answering
+PostgreSQL listener, start a cluster, create `.env` or configure Linux container
+state. Verify the listener and database belong to this checkout before running
+`just diesel-migration-run-local`. Use separate state and ports for concurrent
+checkouts.
 
 Backend startup does not run Diesel schema migrations;
 `src/migrations.rs` is separate application-data migration logic.
 
 ### Provider credentials and macOS stack
 
-Tinfoil runs in-process; there is no local Tinfoil sidecar. For protected
-credential files, the native Continuum proxy, process topology, and Maple
-wiring, follow [`docs/local-macos-stack.md`](docs/local-macos-stack.md).
+Tinfoil runs in-process. For the native Continuum proxy, provider secrets
+and client wiring, follow [local macOS setup](docs/local-macos-stack.md).
 
 ## Configuration and API boundary
 
-`.env.sample` is the supported local-development starting point; current
-startup source is authoritative. Keep real credentials in ignored files or
-protected environment variables. Billing and feature flags are optional
-external HTTP APIs whose administrative credentials remain in the backend;
-their server implementations are not part of this repository setup.
+Use `.env.sample` for standalone local state. Preserve any managed environment.
+Keep provider keys out of files and shell hooks. Resolve them through the
+component's explicit SecretSpec check/run recipes. Billing and flags are
+external HTTP services. Keep their administrative credentials in the backend.
 
 Protected routes require an attested Transport V2 session. “OpenAI-shaped” describes decrypted payloads, not a plaintext
 OpenAI-compatible wire endpoint. Use an OpenSecret SDK or Maple for
@@ -76,12 +74,12 @@ services:
 
 ```sh
 OPENSECRET_DEV_POSTGRES=0 OPENSECRET_DEV_ENV=0 OPENSECRET_DEV_CONTAINERS=0 \
-  nix develop --no-write-lock-file '.?submodules=1' -c cargo fmt --all -- --check
+  nix develop --no-update-lock-file '.?submodules=1#ci' -c cargo fmt --all -- --check
 OPENSECRET_DEV_POSTGRES=0 OPENSECRET_DEV_ENV=0 OPENSECRET_DEV_CONTAINERS=0 \
-  nix develop --no-write-lock-file '.?submodules=1' -c env RUSTFLAGS='-D warnings' \
+  nix develop --no-update-lock-file '.?submodules=1#ci' -c env RUSTFLAGS='-D warnings' \
   cargo clippy --locked --all-targets --all-features -- -D warnings
 OPENSECRET_DEV_POSTGRES=0 OPENSECRET_DEV_ENV=0 OPENSECRET_DEV_CONTAINERS=0 \
-  nix develop --no-write-lock-file '.?submodules=1' -c env RUSTFLAGS='-D warnings' \
+  nix develop --no-update-lock-file '.?submodules=1#ci' -c env RUSTFLAGS='-D warnings' \
   cargo test --locked --all-features
 ```
 
@@ -112,8 +110,8 @@ The PCR files retain their existing names and signed format. Follow
 [`docs/pcr-compatibility.md`](docs/pcr-compatibility.md) to validate and verify
 them. Maple SDKs read the signed histories under
 `MaplePrivacyLabs/Maple/master/services/opensecret/`. The copy in
-`OpenSecretCloud/opensecret` is retired: only Transport V1 clients read it, and
-it receives no new approvals.
+`OpenSecretCloud/opensecret` is retired. Leave it unchanged except when deploying
+a build that still serves [Transport V1](docs/pcr-compatibility.md#the-legacy-copy-is-retired).
 
 See [`docs/nitro-deploy.md`](docs/nitro-deploy.md) for operator procedures.
 Changing PCR references or KMS policy, copying artifacts, starting or stopping

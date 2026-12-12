@@ -116,7 +116,7 @@ A component check or image build is not runtime evidence.
 just lane repo
 ```
 
-This runs every root flake check (`nix flake check`): pinned tool versions, GitHub Actions syntax and policy, CI scripts, release contracts and metadata. Run it for changes to `flake.nix`, `flake.lock`, workflows, CI scripts, release configuration, or docs that name workflows. It is not a substitute for product tests.
+This runs every root flake check (`nix flake check`): pinned tool versions, GitHub Actions syntax and policy, CI scripts, release contracts and metadata. Run it for changes to `flake.nix`, `flake.lock`, workflows, CI scripts, release configuration, or any documentation. It is not a substitute for product tests.
 
 Do not cite the pre-commit hook as complete proof: it runs only the format, lint, type-check, and unit-test lanes for the components whose files are staged, and never the integration suites, cargo-deny, `nix flake check`, or packaging.
 

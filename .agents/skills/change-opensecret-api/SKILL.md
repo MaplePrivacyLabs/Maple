@@ -1,6 +1,6 @@
 ---
 name: change-opensecret-api
-description: Change or review OpenSecret HTTP contracts and their SDK or Maple consumers. Use for routes, authentication context, attested encrypted requests or responses, OpenAI-shaped payloads, Responses or conversation persistence, errors, SSE streaming, cancellation, or cross-client compatibility.
+description: Change OpenSecret HTTP, auth, encrypted requests, Responses, conversations or streaming contracts across clients.
 ---
 
 # Change the OpenSecret API
@@ -94,27 +94,16 @@ test the disconnect points affected by the change, and claim background
 continuation only after source and tests establish independent task ownership
 at those points.
 
-## Coordinate pinned consumers
+## Coordinate clients
 
-Use the same Maple checkout: SDK source lives under `sdk/`, Research consumers
-under `apps/maple-research/frontend/`, and the GPUI prototype under
-`apps/maple-agent/`. Search from the monorepo root without hiding errors and
-follow each component's guide and applicable skills. If an affected consumer
-cannot be exercised, report compatibility as unverified rather than falling
-back to the retired standalone SDK repository or claiming there are no consumers.
+Use the same checkout. Verify the [SDK consumer policy](../../../docs/sdk-publishing.md#consumer-version-policy)
+against each affected manifest and lockfile. Test published pins separately
+from in-tree source. Report a client you cannot exercise as unverified.
 
-Research uses Responses/Conversations through the TypeScript client, while
-Maple Agent (`apps/maple-agent/`) uses chat completions through the Rust
-client. A semantic change intended for both is two protocol integrations,
-not one shared wire-field edit. Trace request construction, provider handoff,
-persistence, and usage in each affected path.
+Research uses Responses/Conversations through the TypeScript SDK. Maple
+Work uses chat completions through Rust. For shared changes trace request
+construction, provider handoff, persistence and usage in each protocol.
 
-Use the SDK source and application dependency resolutions recorded by the
-selected Maple revision. The frontend's `package.json` and `bun.lock`, and each
-Rust consumer's Cargo manifest and lockfile, select a published SDK or local
-source. Follow the [SDK consumer version policy](../../../docs/sdk-publishing.md#consumer-version-policy).
-Validate SDK source changes separately from consumers pinned to a published
-version; update only the consumers intended to adopt the changed contract.
 Update SDK types, custom-fetch adaptation, native
 transport allowlists, call sites, mocks, and fixtures only where the contract
 reaches them. Test old-client/new-server and new-client/old-server behavior.

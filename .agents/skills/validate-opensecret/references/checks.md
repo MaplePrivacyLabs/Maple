@@ -11,7 +11,7 @@ Disable stateful shell hooks for pure checks. For example:
 
 ```sh
 OPENSECRET_DEV_POSTGRES=0 OPENSECRET_DEV_ENV=0 OPENSECRET_DEV_CONTAINERS=0 \
-  nix develop --no-write-lock-file '.?submodules=1' -c \
+  nix develop --no-update-lock-file '.?submodules=1' -c \
   cargo test --locked --all-features provider_client::tests
 ```
 
@@ -28,14 +28,14 @@ monorepo root) through the pinned, side-effect-disabled component Nix environmen
 git -C ../.. submodule update --init --recursive -- services/opensecret/privatemode-public
 
 OPENSECRET_DEV_POSTGRES=0 OPENSECRET_DEV_ENV=0 OPENSECRET_DEV_CONTAINERS=0 \
-  nix develop --no-write-lock-file '.?submodules=1#ci' -c cargo fmt --all -- --check
+  nix develop --no-update-lock-file '.?submodules=1#ci' -c cargo fmt --all -- --check
 
 OPENSECRET_DEV_POSTGRES=0 OPENSECRET_DEV_ENV=0 OPENSECRET_DEV_CONTAINERS=0 \
-  nix develop --no-write-lock-file '.?submodules=1#ci' -c env RUSTFLAGS='-D warnings' \
+  nix develop --no-update-lock-file '.?submodules=1#ci' -c env RUSTFLAGS='-D warnings' \
   cargo clippy --locked --all-targets --all-features -- -D warnings
 
 OPENSECRET_DEV_POSTGRES=0 OPENSECRET_DEV_ENV=0 OPENSECRET_DEV_CONTAINERS=0 \
-  nix develop --no-write-lock-file '.?submodules=1#ci' -c env RUSTFLAGS='-D warnings' \
+  nix develop --no-update-lock-file '.?submodules=1#ci' -c env RUSTFLAGS='-D warnings' \
   cargo test --locked --all-features
 ```
 
@@ -55,7 +55,7 @@ mismatch, and cleans only its guarded temporary data directory:
 
 ```sh
 OPENSECRET_DEV_POSTGRES=0 OPENSECRET_DEV_ENV=0 OPENSECRET_DEV_CONTAINERS=0 \
-  nix develop --no-write-lock-file '.?submodules=1' -c bash \
+  nix develop --no-update-lock-file '.?submodules=1' -c bash \
   ../../.agents/skills/validate-opensecret/scripts/disposable_db_tests.sh
 ```
 
@@ -67,7 +67,7 @@ lifecycle, newest first:
 
 ```sh
 OPENSECRET_DEV_POSTGRES=0 OPENSECRET_DEV_ENV=0 OPENSECRET_DEV_CONTAINERS=0 \
-  nix develop --no-write-lock-file '.?submodules=1' -c bash \
+  nix develop --no-update-lock-file '.?submodules=1' -c bash \
   ../../.agents/skills/validate-opensecret/scripts/disposable_db_tests.sh --redo-latest 2
 ```
 
@@ -100,7 +100,7 @@ source and run:
 
 ```sh
 OPENSECRET_DEV_POSTGRES=0 OPENSECRET_DEV_ENV=0 OPENSECRET_DEV_CONTAINERS=0 \
-  nix develop --no-write-lock-file '.?submodules=1' -c cargo test --locked --all-features \
+  nix develop --no-update-lock-file '.?submodules=1' -c cargo test --locked --all-features \
   provider_client::tests::live_tinfoil_models_and_completions_match_the_legacy_api_contract \
   -- --ignored --exact
 ```
@@ -112,7 +112,8 @@ borrowing another provider's result.
 
 ## Tier 4: smoke the encrypted application
 
-Health probes are preliminary only:
+Probe the verified origin from the workspace. This example assumes a
+standalone backend on its default port.
 
 ```sh
 curl --fail --silent --show-error http://127.0.0.1:3000/health-check
@@ -135,16 +136,13 @@ the corresponding Maple application client:
    usage when promised, and one terminal condition.
 5. Inspect bounded logs for accidental sensitive content.
 
-Follow the matching SDK and application validation skills. Each consumer's
-manifest and lockfile select its SDK version and source; published pins are
-the default, with local links supported under the
-[consumer version policy](../../../../docs/sdk-publishing.md#consumer-version-policy).
-Verify that selection before using an application build as evidence for an SDK
-source edit. The root `os-sdk-e2e` lane (`scripts/ci/opensecret-sdk-e2e.sh`)
-runs both in-tree SDKs against the backend in the same checkout with disposable
-PostgreSQL and loopback configuration. That deterministic gate does not prove an application or live
-provider flow. Test browser Research and affected native paths independently;
-an unavailable client runtime leaves that layer unverified.
+Verify the [SDK consumer policy](../../../../docs/sdk-publishing.md#consumer-version-policy)
+against each manifest and lockfile. Research and Work build in-tree SDKs.
+Hosted Auth pins a published version. The `os-sdk-e2e` lane checks both SDKs
+against the same checkout, independently of application and provider flows.
+It migrates and seeds PostgreSQL on 5432 before running the disposable helper
+and uses API port 3000. [Require exclusive disposable resources](../../../../docs/ci.md#sdk-integration-needs-an-isolated-host)
+or use isolated CI. Test affected web and native clients separately.
 
 Configure billing or feature-flag API URLs/keys only when their public backend
 outcome is in scope. Treat them as external HTTP dependencies and test the
@@ -155,32 +153,18 @@ changed success, denial, timeout, and unavailable behavior.
 For current-host flake or packaging changes:
 
 ```sh
-nix flake show --all-systems --no-write-lock-file '.?submodules=1'
-nix flake check --no-write-lock-file --print-build-logs '.?submodules=1'
-nix build --no-link --no-write-lock-file '.?submodules=1#default'
+nix flake show --all-systems --no-update-lock-file '.?submodules=1'
+nix flake check --no-update-lock-file --print-build-logs '.?submodules=1'
+nix build --no-link --no-update-lock-file '.?submodules=1#default'
 ```
 
-PCR reference/history updates remain operator-controlled release work.
-Read-only EIF construction and PCR comparison are validation when in scope.
-Root backend CI runs the component flake checks but does not build the
-default package. `ci.yml`'s `os-eif` lane builds dev/prod EIF candidates for
-same-repository PRs to `master` that change measured inputs (or carry
-`ci:eif`) without editing approvals; it reports PCR0 and whether approval is
-needed, and never fails on a mismatch. `opensecret-eif.yml` builds dev/prod
-and compares generated measurements on PRs that explicitly edit the four
-approved PCR JSON files, relevant backend/TEE or approval changes to master,
-and manual runs. Ordinary backend PRs do not require new PCR approvals. A PR
-fails on a mismatch only in an environment whose approval files it edits; a
-master mismatch passes with a notice and the built PCRs, meaning the revision
-awaits approval. The check script exits 3 for a mismatch and with another
-non-zero status for a build failure. This repository's CI signs only in the
-reviewer-gated `OpenSecret EIF release` (Production) and
-`OpenSecret Dev release statement` (Dev) workflows, never creates GitHub
-Releases, and never deploys the TEE service.
-Ordinary pull-request completion does not update PCR references.
-Do not copy or sign values just to clear a validation failure; distinguish an
-EIF build failure from a PCR mismatch. Use `docs/pcr-compatibility.md` for the
-offline signed-history validation and manual legacy-publication procedure.
+Compare candidate measurements without editing approvals. A mismatch can
+indicate pending approval. Distinguish it from a build failure using the
+[CI approval checks](../../../../services/opensecret/docs/nitro-deploy.md#ci-approval-checks).
+`opensecret-eif-release.yml` builds and attests a candidate. Only an
+authorized, environment-specific [release statement](../../../../services/opensecret/docs/release-statements.md)
+workflow signs and publishes approvals. Follow [PCR compatibility](../../../../services/opensecret/docs/pcr-compatibility.md)
+for signed history. Deployment requires separate authorization.
 
 For EIF cache/workflow changes, follow
 `docs/nitro-deploy.md#binary-caches-and-cold-run-validation`: preserve
@@ -192,9 +176,7 @@ cold-build duration; master does not guarantee a warm cache for forks.
 Local store hits and skipped PR jobs cannot establish hosted cache performance
 or cross-organization access.
 
-Immediately before an authorized dev or prod publish/deployment, use the
-supported Linux/ARM64 release builder and the operator runbook in
-`docs/nitro-deploy.md` to build the exact target, review its measurements, and
-deliberately update and verify the appropriate references and history. PCR
-mutation, signing, artifact transfer, KMS changes, enclave lifecycle, staging,
-and deployment require explicit authorization.
+Follow the [operator runbook](../../../../services/opensecret/docs/nitro-deploy.md)
+for authorized release work on the supported Linux/ARM64 builder. PCR
+mutation, signing, artifact transfer, KMS changes, enclave lifecycle, staging
+and deployment each require explicit authority.

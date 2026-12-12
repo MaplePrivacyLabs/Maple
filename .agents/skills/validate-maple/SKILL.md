@@ -1,6 +1,6 @@
 ---
 name: validate-maple
-description: Select and run Maple component checks, platform builds, and exact-runtime smoke evidence for the changed behavior. Use for requested validation or when implementation crosses API/account, Tauri IPC, auth, persistence, mobile, or packaging boundaries.
+description: Choose and run client checks, platform builds and runtime smoke for Research, Auth, Work and proxy.
 ---
 
 # Validate Maple
@@ -23,12 +23,12 @@ checks rather than blindly running unrelated platforms or live services.
 
 | Changed boundary | Evidence before handoff |
 | --- | --- |
-| Prose/inert metadata | Verify consumed result, paths/links/examples/claims; flake checks for workflow/Nix/release configuration |
+| Prose/inert metadata | Verify consumed result, paths/links/examples/claims; run `just lane repo` for all docs, workflows, CI scripts, Nix and release configuration |
 | Isolated frontend | Focused then complete frontend checks, PR web build, browser smoke of changed states/accessibility |
 | API/account/persistence/stream | Applicable frontend gates plus configured client/backend smoke: relevant login/logout/account switch, failure, cancel, reload/history |
 | Native IPC/proxy/device effects | Applicable Rust gates, affected platform build, exact-app user action through native result and representative rejection |
 | Mobile/lifecycle/deep links/payments | Affected simulator/device runtime in addition to compilation; exercise changed permission/background/return-link paths |
-| Release/signing/distribution | Required platform/artifact evidence; publication only through `$release-maple` with explicit authority |
+| Release/signing/distribution | Required platform/artifact evidence; explicit authority and the owning release guide (Research uses `$release-maple`) |
 
 For privileged Tauri commands, verify every target's registration/`cfg`, typed
 bridge, caller, native validation, plugins and capabilities. A registered
@@ -64,10 +64,7 @@ attestation when account setup or networking blocks runtime proof.
 
 ## Report what was proved
 
-Record commit/dirty state, exact commands/platform/results, build profile,
-effective API/auth/project and dependent endpoints, runtime path/bundle ID and
-listener ownership, account/data scope, observed scenarios, and unverified
-layers. Separate automated, artifact, runtime, integration, and blocked evidence.
-An unsigned package is not a release; a browser is not native proof; a unit or
-build pass is not end-to-end evidence. Cleanup targets only resources created
-by this task through their owning lifecycle.
+Report the revision, commands, results and relevant gaps. For runtime checks,
+identify the build, executable or bundle, listener ownership, effective origins
+and account scope. Distinguish browser, native, integration and deployment
+evidence. Clean up only resources created by this task through their owner.

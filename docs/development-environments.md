@@ -1,8 +1,8 @@
 # Development environments and authentication
 
 Choose the environment for the task before setup, implementation, or smoke
-testing. Keep the chosen environment through API, client/project ID, auth origin,
-account, billing/flags, and runtime configuration.
+testing. Verify the API, identity, account and dependent services separately.
+A local API can coexist with hosted feature flags or browser authentication.
 
 | Environment | Use | Required setup/evidence |
 | --- | --- | --- |
@@ -35,8 +35,16 @@ Record public configuration only; never print environment dumps or credentials:
 Inspect the values the running/building client consumes, not only a shell
 variable or an example file. Different clients have separate configuration.
 Research uses `apps/maple-research/frontend/.env.local` in its development
-runtime; the GPUI Agent does not load dotenv. A new client must define its own
-configuration adapter rather than assuming either contract applies.
+runtime. Maple Work does not load dotenv. A new client needs its own
+configuration adapter.
+
+For ordinary development, preserve the client's configured flags service.
+Unpackaged Work defaults to production flags unless built for development
+PCRs or given `MAPLE_FLAGS_URL`. To test a local policy, explicitly include
+the local flags service, verify the effective URL for every affected consumer
+and use linked billing for plan-dependent results. A forced flag can bypass
+the service entirely. Packaged Work ignores runtime overrides. See
+[Work profiles](../apps/maple-agent/docs/release-profiles.md).
 
 A debug build or iOS simulator can still use hosted services. Research's PR
 packaging scripts deliberately ignore local dotenv and compile hosted Dev

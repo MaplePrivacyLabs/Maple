@@ -28,7 +28,7 @@ proxy-wide salt to the launch command. See the
 ```sh
 git -C ../.. submodule update --init --recursive -- services/opensecret/privatemode-public
 OPENSECRET_DEV_POSTGRES=0 OPENSECRET_DEV_ENV=0 OPENSECRET_DEV_CONTAINERS=0 \
-  nix develop --no-write-lock-file '.?submodules=1' -c just build-local-proxies-macos
+  nix develop --no-update-lock-file '.?submodules=1' -c just build-local-proxies-macos
 ```
 
 The component's `secretspec.toml` declares required keys and process scopes.
@@ -97,7 +97,7 @@ Terminal 1:
 
 ```sh
 OPENSECRET_DEV_POSTGRES=0 OPENSECRET_DEV_ENV=0 OPENSECRET_DEV_CONTAINERS=0 \
-  nix develop --no-write-lock-file '.?submodules=1' -c just run-continuum-proxy-macos
+  nix develop --no-update-lock-file '.?submodules=1' -c just run-continuum-proxy-macos
 ```
 
 Terminal 2:

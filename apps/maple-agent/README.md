@@ -1,9 +1,8 @@
-# Maple Work (GPUI prototype)
+# Maple Work (GPUI)
 
-Maple’s desktop-v2 prototype lives in `apps/maple-agent/` in this monorepo.
-Its Cargo package is `maple-agent-app` and its executable is `maple-agent`. It rebuilds Maple Agent Mode in
-[gpui](https://crates.io/crates/gpui) on top of the Maple agent runtime
-ported from the Tauri app.
+Maple Work is the desktop app in `apps/maple-agent/`, built with
+[GPUI](https://crates.io/crates/gpui). Its Cargo package is `maple-agent-app`
+and its executable is `maple-agent`.
 
 The same binary also runs as an Agent Client Protocol (ACP) agent and as an
 OpenAI-compatible proxy. See "Command line" below.
@@ -107,24 +106,19 @@ agent runtime; its desktop Agent page points users to Maple Work.
 - Slash commands in the composer: `/btw` asks a side question the task
   never sees, plus `/compact`, `/new`, `/pin`, `/model`, and `/help`.
   Skills and prompt templates appear in the same list.
-- Instructions and skills, as in Pi: `AGENTS.md` (or `CLAUDE.md`) files
-  from the project folder and the folders above it, `~/.agents/AGENTS.md`,
-  and the account's own. Skills come from the account, `~/.agents/skills`,
-  `~/.claude/skills` and `~/.config/agents/skills`, and in a trusted
-  project from `.maple/skills`, `.agents/skills`, `.claude/skills` and
-  `.goose/skills`; the model sees each skill's description and reads the
-  skill when a task needs it. Prompt templates come from the account's
-  `prompts` folder and a trusted project's `.maple/prompts`.
+- [Instructions, skills and prompts](#instructions-skills-and-prompts).
+  The model sees skill descriptions and loads individual skills as needed.
 - The task's latest todo list stays pinned above the composer.
 - External agents: a task can hand work to Codex, Claude Code, Grok Build, or
   Antigravity installed on this computer with the `agent_start`, `agent_send`,
   `agent_status`, `agent_cancel`, `list_agent_providers`, and `list_agent_models`
-  tools, once the provider is enabled
-  under Settings > Integrations. Each agent runs in the project with its own
-  account, context, and sandbox settings; Maple accepts its approval
-  requests, and its questions still come to you through Maple's question
-  card. Its progress streams into the tool call's row, and its row above
-  the composer shows how long it has worked, with a Stop button. A
+  tools while the provider is enabled in Settings and selected on the task.
+  Each agent runs in the project with its own account and context. Maple accepts
+  Codex and Claude Code approval requests automatically. Grok Build and
+  Antigravity requests go through the task's permission gate. Agent questions
+  go to the calling model, which can ask you through Maple's question
+  card. Agent progress streams into the tool call's row. The row above
+  the composer shows elapsed time and a Stop button. A
   background agent keeps its row after the turn ends, and Maple tells the
   task when it finishes, with a bounded result the model reads after the
   running turn or in a turn Maple starts. Three skills, `/handoff`, `/committee`,
@@ -298,12 +292,12 @@ servers are offered the task's folder as a root.
 #### Claude Code
 
 Settings > Integrations lists Claude Code (`claude`) alongside Codex, with the
-same per-task selection, streamed activity, question cards, and Stop control.
+same per-task selection, streamed activity, question handling and Stop control.
 Install the Claude Code CLI on the app's PATH and sign in using
 `claude auth login`. Maple uses a Rust transport adapted from Goose's Claude
 Code provider. The CLI is the only external runtime dependency. The integration
-is off by default. Enable it in Settings to show it in the composer, then
-select it for the tasks that should use it. See
+starts off. Once enabled in Settings, it starts selected in new desktop tasks.
+Each task can opt out. See
 [external agents](docs/external-agents.md#how-claude-code-is-driven).
 
 #### Codex
@@ -311,14 +305,11 @@ select it for the tasks that should use it. See
 Settings > Integrations also lists the Codex CLI when `codex` is on the PATH
 (the login shell's PATH on macOS). The card shows the installed version and
 whether Codex is signed in; Maple never runs Codex's sign-in itself. The
-toggle is off by default. Enabling it makes Codex available in the composer
-alongside CUA and custom MCP servers. Each task must select Codex explicitly;
-that choice survives relaunches but only applies while Settings enables Codex.
-Selecting it gives that task the external-agent tools. Enabling it in Settings
-installs the `handoff`, `committee`, and `advisor` skills into the
-account's skills folder; disabling removes only the files Maple
-wrote. Codex needs version 0.143 or newer. See
-[`docs/external-agents.md`](docs/external-agents.md).
+toggle starts off. New desktop tasks start with Codex selected when enabled
+in Settings. Existing tasks retain their choices across relaunches, including
+explicit off. Disabling Codex in Settings blocks a saved selection. See
+[delegation skills](docs/external-agents.md#skills) for what Maple installs.
+Codex needs version 0.143 or newer.
 
 ### Composer Vim preview
 
@@ -405,26 +396,33 @@ so a malformed override cannot leave ordinary text editing half-installed.
 
 ## Build and run
 
-Use this component’s pinned Nix environment on macOS or Linux. Commands in
-this README run from the component directory unless stated otherwise:
+Use this component’s pinned Nix environment on macOS or Linux. Commands here
+run from the component directory unless stated otherwise. In managed
+workspaces, load the generated environment before entering the shell.
 
 ```sh
 cd apps/maple-agent              # from the Maple repository root
 nix develop --no-update-lock-file
 just build                      # debug binary in target/debug
-just run                        # desktop app
-just release                    # local release build only
+./target/debug/maple-agent --build-info
+just release                    # local release build only in this directory
 ```
 
-For hosted Dev and Prod packages, see [desktop builds](docs/desktop-builds.md)
-and [build profiles](docs/release-profiles.md). The desktop build workflow
-builds signed Prod packages on `master` pushes that change Agent inputs, Dev
-packages nightly, and both on a manual dispatch from `master`; macOS packages
-use Developer ID signing and notarization, and Linux packages are portable
-user-local tar bundles.
+**Check profile ownership before launching.** `just run`, root `just agent-dev`
+and launchers that delegate to them call `host stop` before forwarding any
+arguments, including `acp`, `proxy` and `--build-info`. This stops the
+[profile's host](docs/local-host.md) and its tasks even with clients attached.
+Use them only when authorized to restart that profile. To start or join a
+compatible host without stopping it, run the exact executable directly in
+the selected environment, e.g. `./target/debug/maple-agent` for desktop
+or `./target/debug/maple-agent acp` for an editor.
 
-The root also offers `just agent-check`, `just agent-build`, and
-`just agent-dev`. Native development on macOS requires full Xcode at
+For hosted Dev and Prod packages, see [desktop builds](docs/desktop-builds.md)
+and [build profiles](docs/release-profiles.md). See [Work updates](docs/updates.md)
+for the separate release dispatch and publication gate.
+
+The root also offers `just agent-check` and `just agent-build`. Native
+development on macOS requires full Xcode at
 `/Applications/Xcode.app`; Linux libraries come from Nix. Windows has no Nix:
 `.github/actions/setup-agent-windows` pins the Rust version that the
 component's `flake.lock` resolves, and the `agent-lint` lane fails if the two
@@ -434,13 +432,11 @@ needs native Windows Perl (for example Strawberry Perl), rather than MSYS
 Perl. NASM enables the provider's assembly path when available; its build
 supports a no-assembly fallback.
 
-For an OpenSecret managed workspace, run its `bin/maple-agent` launcher
-instead of launching the binary directly. It sources private
-`env/maple-agent.sh`, selects the workspace’s local or hosted backend and
-billing configuration, and isolates config/data under
-`state/maple-agent/{config,data}`. The launcher clears inherited API keys and
-disables update discovery. Agent and the standalone proxy share one reserved
-proxy port: choose one process to own it.
+In a managed workspace, follow its launcher instructions. Load the workspace
+root's `env/maple-agent.sh` for direct launches to preserve the selected backend,
+billing, config/data roots and proxy reservation. Keep inherited API keys
+cleared and update checks disabled. Work and the standalone proxy share one
+reserved port. Run only one proxy on it.
 
 On macOS, use `just debug-app` when testing features that depend on privacy
 permissions. It stages the debug binary in a stable, development-only `.app`
@@ -459,7 +455,9 @@ a dotted development bundle identifier; the managed Agent environment sets
 a unique workspace identity. Source that environment before `just debug-app`
 and launch the exact generated bundle. Stop only the process you started.
 For the managed Agent identity, packaging records only the workspace's public
-service configuration and both XDG roots in the local bundle's `LSEnvironment`.
+service configuration (including an explicit `MAPLE_FLAGS_URL`) and both
+absolute XDG roots in the local bundle's `LSEnvironment`. The bundle does
+not copy `MAPLE_FORCE_FEATURE_FLAGS`.
 This preserves isolation when Finder or a GUI driver launches the bundle without
 the shell environment. Update checks are disabled and inherited proxy keys are
 cleared. No other environment values or credentials are copied into the bundle.
@@ -524,11 +522,11 @@ performance check; the dev profile is `opt-level = 1`.
 The pinned shell includes `just`. Run `just` to list component recipes:
 
 ```sh
-just ci          # all the checks that CI runs
+just ci          # local format, lint, build and test gate
 just debug-app   # stable macOS debug app for privacy-permission testing
 just release     # release binary in target/release
 just dist        # release binary copied to dist/ with a SHA-256
-just run         # debug build with debug logs
+just run         # stops this profile's host and tasks before desktop startup
 just clean-local # this checkout's Cargo artifacts only (keeps the shared cache)
 ```
 
@@ -544,6 +542,7 @@ maple-agent unlock          Unlock the local store using a hidden TTY prompt.
 maple-agent usage [--json]  Show plan usage and credit balances.
 maple-agent host stop       Stop this profile's host and its running tasks.
 maple-agent --version       Print the version.
+maple-agent --build-info    Print the compiled profile and build metadata.
 ```
 
 Any other argument is an error with exit status 2; an unrecognized command
@@ -683,11 +682,22 @@ and Prod bake their service endpoints, client ID, PCR trust, state namespace,
 and updater trust at compile time; service overrides are
 ignored. See [build profiles](docs/release-profiles.md).
 
+`--build-info` describes compiled defaults. Check the actual runtime environment
+separately. Work does not load dotenv files. Local API and billing overrides
+leave two destinations independent.
+
+- Flags intentionally default to the production service, or the Dev service
+  when compiled with `VITE_OPEN_SECRET_PCR_ENVIRONMENT=development`. For
+  explicit local flag testing, set `MAPLE_FLAGS_URL` to the local service
+  and leave the keys under test out of `MAPLE_FORCE_FEATURE_FLAGS`.
+- Browser pricing, checkout and portal returns use the compiled `web_url`
+  (`https://app.maple.ai` for unpackaged builds) even with a local billing API.
+
 | Variable | Purpose | Default |
 | --- | --- | --- |
 | `MAPLE_API_URL` | OpenSecret backend. Use `http://127.0.0.1:3000` for a local dev backend. | `https://enclave.trymaple.ai` |
 | `MAPLE_BILLING_API_URL` | Maple billing API. | `https://billing.opensecret.cloud` |
-| `MAPLE_FLAGS_URL` | OpenSecret feature flag service. | `https://flags.opensecret.cloud` (`flags-dev` for the Dev profile) |
+| `MAPLE_FLAGS_URL` | OpenSecret feature flag service. | `https://flags.opensecret.cloud` (`flags-dev` with development PCR) |
 | `MAPLE_FORCE_FEATURE_FLAGS` | Comma-separated flag keys to turn on without the flag service, such as `usage_page`. | unset |
 | `MAPLE_CLIENT_ID` | OpenSecret client id (UUID). | Maple's id |
 | `MAPLE_MODEL` | Model to select at start. | Runtime default |
@@ -700,6 +710,22 @@ Settings → General → Language offers System, English, Español, Deutsch and 
 Language changes apply immediately and are saved locally. The system locale is
 used before the local store is unlocked. See [localization](docs/localization.md)
 for coverage and platform validation requirements.
+
+### Instructions, skills and prompts
+
+Work reads `~/.agents/AGENTS.md`, account instructions, then instructions
+from the filesystem root down to the task's working directory, even for
+untrusted projects. Per directory the first readable match wins in this
+order — `AGENTS.override.md`, `AGENTS.md`, `AGENTS.MD`, `CLAUDE.md`,
+`CLAUDE.MD`. A nested linked worktree can shadow the main checkout's file.
+See [context lookup](crates/pi-coding-agent/src/resources.rs).
+
+Work loads account skills and templates plus `~/.agents/skills`,
+`~/.claude/skills` and `~/.config/agents/skills` independently of
+project trust. A trusted project adds `.maple/skills`, `.goose/skills`,
+`.claude/skills`, `.maple/prompts` and project prompt files. Trusted
+`.agents/skills` lookup also walks up from the working directory through
+the repository root. See [Work resources](crates/maple-agent/src/agent/resources.rs).
 
 ### File locations
 
@@ -716,13 +742,15 @@ unpackaged builds. Packaged Dev and Prod use `maple-agent-dev` and
 
 | Path | Content |
 | --- | --- |
-| `<local data>/store-v1/db/maple.db` | Account-scoped tasks, full source history, derived timeline, attachments, settings, credentials, MCP secrets, receipts and remote identities/grants. |
+| `<local data>/store-v1/db/maple.db` | Account-scoped tasks, full source history, derived timeline, attachment metadata, settings, credentials, MCP secrets, receipts and remote identities/grants. |
 | `<local data>/store-v1/db/maple.db-wal`, `maple.db-shm` | SQLite WAL and coordination files, when present. |
 | `<local data>/store-v1/db/keys.json`, `keys.backup.json` | Matching wrapped data-key copies in password mode. |
 | `<local data>/store-v1/db/generation.json` | Current store generation identity. |
 | `<local data>/store-v1/owner.lock` | Authoritative lifetime ownership lock. |
+| `<local data>/store-v1/attachments/` | Plaintext copies of session-owned files and images. |
+| `<local data>/draft-attachments/` | Temporary plaintext copies for desktop drafts. |
 | `<local data>/store-v1/logs/maple-agent.log` | Plaintext diagnostics, including panic logging. |
-| `<local data>/store-v1/resources/` | Newly generated delegation instruction Markdown, skills and prompts. |
+| `<local data>/store-v1/resources/accounts/<scope>/skills/` | [Generated delegation skills](docs/external-agents.md#skills). |
 | `<config>/agent/accounts/<scope>/AGENTS.md`, `skills/`, `prompts/`, `SYSTEM.md` | General account instruction resources; project/workspace instructions retain their existing lookup behavior. |
 
 `<scope>` is the SHA-256 of the account's user id. General instruction files
@@ -733,8 +761,8 @@ identity files are neither read nor migrated, renamed or deleted. The previous
 
 Use a local filesystem and keep the store private to the OS user. Plain mode
 uses OS permissions; password mode additionally encrypts the current database
-and WAL. Logs, instruction files and earlier copies remain outside that
-protection. For stopped-host backup/restore steps, erase semantics, supported
+and WAL. Attachment files, logs, instruction files and earlier copies remain
+outside that protection. For stopped-host backup/restore steps, erase semantics,
 filesystem boundaries and release qualification, see [local storage](docs/local-store.md).
 
 ## Tests
@@ -764,52 +792,35 @@ the full local format, lint, build and test gate; `just release` separately
 validates the optimized binary. PR jobs have no signing or publishing
 credentials. See the root agent guide for shared checks.
 
-Two by-hand checks complement the automated ones: the
-[scenario checklist](docs/scenario-checklist.md), one scenario per feature
-with the results of each run, and the
-[performance check](docs/performance-check.md), a quick release-build sanity
-check.
+Select relevant manual checks from the [scenario checklist](docs/scenario-checklist.md).
+Use the [performance check](docs/performance-check.md) for optimized builds.
 
 ## Update and release boundary
 
-Packaged Prod updates support macOS, Linux and Windows through separate signed
-platform feeds. Windows also provides a signed per-user manual installer;
-see [desktop builds](docs/desktop-builds.md).
+Only packaged Prod checks [Work's signed platform feeds](docs/updates.md).
+The compiled URL and primary/backup keys are fixed. An empty-key profile makes
+no update requests. Clients verify product, channel, version, target, size and
+SHA-256 before staging. Downloads default on. Installation requires **Restart
+to Update**, fresh feed validation and profile-host shutdown. Read-only
+installations offer a manual download. Before invitations, rehearse signed
+updates to installed builds on each supported platform. On Linux x86_64 check
+atomic exchange of the user-local bundle and relaunch through AppRun.
 
-Packaged Prod builds use the independent signed Agent update feed. Dev and
-unpackaged/MDE builds do not check a production updater. The Prod profile pins
-the update URL and reviewed primary/backup public keys; inherited environment
-variables cannot replace them. Packaged Prod builds check the compiled platform
-feed; publication is a separate protected operation. Invitations require the
-signed installed-update rehearsal for each supported platform.
-An empty-key profile still reports that updates are not configured and makes no
-update requests.
-
-Updates authenticate product, channel, version, target, byte size and SHA-256
-before staging. Automatic downloads default on; installation requires the
-explicit Restart to Update action, fresh feed revalidation and profile-host
-shutdown. Read-only installations offer a manual download. Linux x86_64 uses
-a user-local directory bundle, with atomic directory exchange and relaunch
-through its AppRun entrypoint. Its packaged update gate must be independently
-validated. See [updater development and activation](docs/updates.md).
-
-The [desktop build workflow](docs/desktop-builds.md) provides Actions artifacts
-without creating releases or advancing update feeds. Agent publication uses
-its own R2 bucket and workflow, with no GitHub Release or tag creation and no
-Research Worker/feed changes. Production activation and release publication
-require their own authorization. Local
-`just release` and `just dist` only build local files.
+[Desktop builds](docs/desktop-builds.md) produce Prod packages on qualifying
+`master` pushes, Dev nightly and both on ordinary manual dispatch. Only an
+authorized `release=true` dispatch from `master` builds Prod for every platform
+and publishes all four feed pointers through `updates-production`. It creates
+no Git tag or GitHub Release and leaves Research feeds untouched. Production
+activation and release publication each require explicit authorization.
+In `apps/maple-agent`, `just release` and `just dist` only build local files.
 
 ## Shared dependencies and provenance
 
-The workspace manifest and lockfile independently select a published
-`maple-sdk` version; the former SDK fork patch is removed. The component still
-consumes `maple-proxy` at `../../proxy`. Local SDK links to `../../sdk/rust`
-remain supported for development under the
-[SDK consumer version policy](../../docs/sdk-publishing.md#consumer-version-policy).
-Keep Agent and its embedded proxy on one resolved SDK source/version. The Nix
-source fileset includes the local SDK source and attestation assets so local
-links work too; a registry-pinned build uses its locked registry package.
+Work consumes `../../proxy` and `../../sdk/rust` in-tree. Keep the workspace's
+path dependency, `[patch.crates-io]` and lockfile aligned so Work and its
+embedded proxy resolve one `maple-sdk`. The Linux Nix source fileset includes
+the SDK sources and attestation assets. See
+[SDK consumer policy](../../docs/sdk-publishing.md#consumer-version-policy).
 
 See [import provenance and follow-up work](../../docs/maple-agent-import.md).
 This component preserves the original GPUI history; its old nested workflows

@@ -304,9 +304,11 @@ fixtures described below.
 
 Integration tests read the variables documented in `.env.example`. The monorepo
 `os-sdk-e2e` lane ([`opensecret-sdk-e2e.sh`](../scripts/ci/opensecret-sdk-e2e.sh))
-migrates disposable PostgreSQL, starts the in-tree `services/opensecret/` backend from
-the same checkout on loopback, and creates disposable SDK fixtures. It does
-not depend on the hosted development service or stored test-account credentials.
+tests both SDKs against the in-tree backend. CI supplies a fresh database.
+Running it locally migrates and seeds PostgreSQL on `127.0.0.1:5432` before
+the disposable helper runs. It also uses API port 3000. Require an
+[isolated host](../docs/ci.md#sdk-integration-needs-an-isolated-host) with an
+exclusively owned disposable database and both ports or use isolated CI.
 
 Tests that spend model/provider capacity are opt-in with `RUN_LIVE_AI=1` and
 are not part of the deterministic pull-request gate. Backend contract changes

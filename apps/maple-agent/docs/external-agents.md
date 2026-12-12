@@ -54,27 +54,33 @@ asks to approve goes through the task's permission gate (see
 
 ## Skills
 
-Enabling the integration installs three skills into
-`<config>/agent/accounts/<scope>/skills/`:
+With any external agent enabled, Work installs three skills in
+`<local data>/store-v1/resources/accounts/<scope>/skills/`.
+See [file locations](../README.md#file-locations) for the profile roots.
 
-- `/handoff` writes a self-contained briefing and starts an agent in the
-  background.
-- `/committee` starts several agents on one question with different models
-  or efforts, adds the task's own analysis, and compares.
-- `/advisor` asks for read-only analysis with "do not edit files" appended.
+- `/handoff` delegates a bounded implementation task.
+- `/committee` compares several independent reviews with the caller's analysis.
+- `/advisor` requests analysis from one reviewer.
 
-Disabling removes the files Maple wrote and nothing else. A user's own skill
-of the same name is left alone. The files are reconciled at every runtime
-start so an upgrade that changed them takes effect.
+The review skills ask for no edits. `agent_start` has no read-only switch.
+Configured permissions and [provider approval behavior](#approvals) still
+apply. When a guaranteed no-write boundary is required, use only a provider
+with verified isolation or keep the review local.
+
+Work reconciles these files on runtime startup and removes its marked files
+when all external agents are disabled. It leaves unmarked user skills alone.
+Keep personal skills in the [general instruction locations](../README.md#instructions-skills-and-prompts).
 
 ## How Codex is driven
 
 Maple runs `codex app-server` as a child process, one per Codex thread,
 and speaks its JSON-RPC protocol over stdio. Codex uses the user's own
 sign-in and `~/.codex` configuration, including its `sandbox_mode` and
-`approval_policy`. Maple sends only the prompt, the working directory, and
-one feature flag, `features.default_mode_request_user_input`, so Codex can
-ask questions outside plan mode.
+`approval_policy`. Maple sends the working directory, prompt and
+`features.default_mode_request_user_input` to enable questions outside plan
+mode. A thread can specify a model, and turns can specify a model and effort.
+Use `list_agent_models` for the installed IDs and supported efforts. Leave
+these options unset to use the provider's configured defaults.
 
 Maple does not change what Codex may do; Codex's sandbox does that. When
 Codex asks to run a command or change a file, Maple sends `accept` without
@@ -386,7 +392,7 @@ and interrupt a turn, reply). A new protocol is a `Transport` variant in the
 catalog module and its arm of `AgentClient`; the host does not change. An
 agent that speaks ACP needs no new transport: its entry sets `transport` to
 `acp` and gives its `acp` settings and off switches. Every desktop task's Pi session has
-the five tools; each run declares them to the model only while the task may
+the six tools. Each run declares them to the model only while the task may
 use a provider, and the tools reject calls for any other provider. Keep
 listing filtered by that same selection when more adapters are added.
 
@@ -402,7 +408,7 @@ Build 1.0.92 and Antigravity 1.5.17 sent in recorded runs. The fixtures re-execu
 Rust test binary through CLI shims on a private search PATH. They cover
 streamed activity, accepted approvals, questions, resumption,
 provider/session isolation, errors, and process-group cancellation. Live
-inference and platform packaging remain separate checks: the ignored
+inference requires separate authorization and a disposable project. The ignored
 `external_agents::tests::acp_live` drives the installed ACP agents with real
 prompts on their own accounts when run by hand with
 `MAPLE_LIVE_ACP=grok,antigravity` and `--ignored --nocapture`:

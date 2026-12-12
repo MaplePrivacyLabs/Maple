@@ -1,6 +1,6 @@
 ---
 name: validate-opensecret
-description: Select and run backend Rust, disposable database, encrypted client, provider, Nix, and EIF/PCR evidence matching an OpenSecret change. Use before backend handoff or to assess API, provider, persistence, security, build, or deployment validation claims.
+description: Validate OpenSecret with Rust tests, disposable databases, encrypted clients, provider checks or EIF/PCR comparisons.
 ---
 
 # Validate OpenSecret
@@ -18,7 +18,7 @@ ports, database state, accounts, and process ownership. Read the shared
 
 | Change | Checks |
 | --- | --- |
-| Documentation | Verify changed paths, commands, variables, links, and claims |
+| Documentation | Verify paths, commands, variables, links and claims. Run root `just lane repo` |
 | Rust behavior/dependency | Focused tests, then exact Rust CI (Tier 1) |
 | Auth/encryption/persistence/migration | Tier 1 plus disposable migrated DB/security suites (Tier 2) when state is involved |
 | HTTP/middleware/SSE/Responses/client contract | Tier 1 plus encrypted client smoke (Tier 4), including affected SDK/app paths |
@@ -48,8 +48,9 @@ does not prove user-key data conversion or live OAuth providers.
   with route-appropriate auth, not plaintext HTTP. Local baseline accounts
   use supported encrypted password/fixture paths.
 - Inspect each consumer manifest/lock for the actual SDK source/version. The
-  root in-tree SDK integration tests both SDKs against this backend; it does
-  not prove an application, published SDK, or live provider.
+  root `os-sdk-e2e` lane writes to PostgreSQL on 5432 and uses API port 3000.
+  Require [isolated resources](../../../docs/ci.md#sdk-integration-needs-an-isolated-host)
+  or use isolated CI. It checks the two in-tree SDKs only.
 - Live provider probes require explicit scope for credentials, network/cost,
   and named provider; default tests do not establish live availability.
 - Ordinary PRs do not require new PCR approvals. Distinguish EIF build failure
@@ -63,8 +64,6 @@ does not prove user-key data conversion or live OAuth providers.
 
 ## Handoff
 
-Report commit/dirty state, host, exact commands/results and pass/ignored/skip
-counts, disposable DB lifecycle, selected API/account/integrations, runtime
-scenarios, and unverified boundaries. Label unit/static, disposable DB,
-encrypted full stack, provider, Linux/Nitro/PCR, and deployed evidence
-separately. Failed/skipped/interrupted/partial checks remain exactly that.
+Report the revision, relevant commands, results and gaps. Include test counts
+and skips, disposable DB lifecycle, runtime scope and provider or artifact
+identity when applicable. Distinguish local tests from deployed evidence.

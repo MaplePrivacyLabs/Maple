@@ -1,6 +1,6 @@
 ---
 name: review-opensecret-security
-description: Review security-sensitive OpenSecret changes and claims. Use when a diff reaches attestation, encrypted sessions, authentication or OAuth, key ownership, encrypted persistence, provider or web trust, external billing or flag APIs, secrets, logs, Nitro/KMS/PCR evidence, or another boundary where source, artifact, and deployed-environment claims must be separated.
+description: Review backend trust boundaries, encryption, identity, provider access, logged data and Nitro, KMS or PCR claims.
 ---
 
 # Review OpenSecret security
@@ -147,10 +147,11 @@ missing metadata, cache provenance, and default-branch versus PR cache scope.
 For `os-eif`, the planner's candidate rule in `scripts/ci/plan.py` and the
 job's `if:` in `ci.yml` must agree. Same-repository PR code is intentionally
 trusted to write FlakeHub. Cache writes never authorize approval changes,
-signing, EIF releases, or deployment. A passing comparison is not live
-deployment evidence or proof that both public PCR locations are synchronized.
-Use `docs/pcr-compatibility.md` for manual signed-PCR validation and legacy
-publication. Require explicit authorization for PCR reference/history
+signing, EIF releases, or deployment. A passing comparison proves neither deployment nor publication.
+Check [PCR compatibility](../../../services/opensecret/docs/pcr-compatibility.md)
+and the [statement workflow](../../../services/opensecret/docs/release-statements.md).
+The legacy format still ships in Maple. The retired repository only receives
+new approvals for builds still serving V1. Require explicit authorization for PCR reference/history
 mutation, signing, KMS/IAM changes, shared or remote migrations, artifact
 transfer, enclave or remote-service lifecycle, secret writes, staging,
 deployment, or release actions. Inspect recipes before deciding whether they

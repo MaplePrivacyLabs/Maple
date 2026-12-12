@@ -48,10 +48,10 @@ installer kinds. It accepts only the canonical repository, same stable tag,
 expected Research filenames, positive asset identities/sizes, and SHA-256
 digests. Agent Dev/Prod builds and SDK releases do not populate these routes.
 
-## Automatic publication
+## Publication
 
-`Publish updater metadata` runs after a successful stable Maple `Release` run.
-No marketing rebuild or additional release button is needed. The workflow:
+`Publish updater metadata` starts after a successful stable Research `Release`.
+Publication waits for `updates-production` approval. The workflow has five steps.
 
 1. Checks out trusted `master`, resolves the current stable tag to its commit,
    and proves a completed successful `release.yml` run for that exact
@@ -84,36 +84,25 @@ metadata and HEAD checks are not a replacement for the core Release workflow's
 build/signature/artifact verification. The publisher does not download the large
 installers again.
 
-## Initial cutover and recovery
+## Approval and recovery
 
-Merge this Worker and publisher before switching marketing links. Inspect and
-cancel obsolete queued or waiting publisher runs before changing approval rules
-or dispatching the new publisher: an old run can still execute its old workflow.
-An authorized operator must then configure `updates-production` for automatic publishing:
-retain its master-only branch policy and environment secrets, and remove its
-required-reviewer gate if one is still configured. The workflow's successful
-release check is the publication gate; an environment reviewer would otherwise
-add an approval to each release.
+Research and [Maple Work](../../apps/maple-agent/docs/updates.md) share
+[`updates-production`](../../docs/app-signing-environments.md). Keep its
+reviewer and master-only policy. For a waiting run, verify the exact pending
+environment, source, stable version and release authority. Report pending
+approval separately from a failed publish. Never change environment settings
+to unblock a run.
 
-Dispatch `Publish updater metadata` from master once to publish the existing
-current stable release, after verifying its successful Release run. This does
-not rebuild installers or create a release. Confirm its public verification,
-browser downloads, and ordinary curl GET/HEAD redirects for all six routes
-before merging marketing's stable links. CI uses an explicit verification User
-Agent, so its success alone does not establish parity with other clients. If
-probes are blocked by Cloudflare edge policy, inspect the existing updater
-exception and extend it only to these exact GET/HEAD paths when necessary,
-preserving the existing `/latest.json` rule. Routine future releases are
-automatic.
+For an authorized retry, inspect older pending runs and dispatch this publisher
+from master for the current successful release. Leave the core Release and its
+assets intact. Confirm the public metadata, browser downloads and ordinary
+GET/HEAD redirects for all six routes. CI uses a specific User Agent, so
+check edge-policy differences if ordinary downloads fail.
 
-To repair a failed publisher, dispatch this sibling workflow for the current
-successful release; do not rerun core Release or create another release merely
-to repair downloads. For an intentional rollback, restore a previously verified
-Worker version and its bundled assets together. Existing versioned GitHub assets
-must remain available. Stop conflicting pending publishers before rollback so
-they cannot immediately replace the restored bundle. Rolling back discovery does not downgrade already
-installed clients. Legacy GitHub `/releases/latest` consumers remain supported;
-future Agent publishing must preserve Research's release identity separately.
+For an authorized rollback, first resolve conflicting pending publishes, then
+restore a verified Worker version and its bundled assets together. Preserve
+versioned GitHub assets and legacy `/releases/latest` discovery. Installed
+clients keep their current versions.
 
 ## Development
 
