@@ -150,8 +150,8 @@ function sessionStorageOrUndefined(): Storage | undefined {
 
 function continuationStorageKey(apiUrl: string, provider: TransportV2OAuthProvider): string {
   const scope = encodeCanonicalBase64(utf8(`${apiUrl}\n${provider}`))
-    .replaceAll("+", "-")
-    .replaceAll("/", "_")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
     .replace(/=+$/u, "");
   return `${OAUTH_CONTINUATION_PREFIX}${scope}`;
 }

@@ -2,7 +2,7 @@ import { expect, test, beforeEach } from "bun:test";
 import { getPlatformApiUrl, platformLogin, platformRegister, platformMe } from "../../platformApi";
 import "../platform-api-url-loader";
 import * as platformApi from "../../platformApi";
-import { encode } from "@stablelib/base64";
+import { encode } from "../../base64";
 import { installTransportV2Credentials, readTransportV2Credentials } from "../../transportV2/auth";
 
 const TEST_DEVELOPER_EMAIL = process.env.VITE_TEST_DEVELOPER_EMAIL;

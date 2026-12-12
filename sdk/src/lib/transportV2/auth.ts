@@ -1,4 +1,4 @@
-import { decodeURLSafe, encodeURLSafe } from "@stablelib/base64";
+import { decodeURLSafe, encodeURLSafe } from "../base64";
 import { decodeCanonicalBase64, encodeCanonicalBase64 } from "./protocol";
 
 const STORAGE_PREFIX = "opensecret:transport-v2:auth:v1:";

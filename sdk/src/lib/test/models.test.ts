@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, mock, test } from "bun:test";
-import { encodeURLSafe } from "@stablelib/base64";
+import { encodeURLSafe } from "../base64";
 import type { PcrConfig } from "../pcr";
 import { fetchModelCatalog, fetchModels, getApiPcrConfig, getApiUrl, setApiUrl } from "../api";
 import { clearTransportV2Credentials, installTransportV2Credentials } from "../transportV2/auth";

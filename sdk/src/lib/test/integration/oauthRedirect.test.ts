@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { encode } from "@stablelib/base64";
+import { encode } from "../../base64";
 import {
   getApiPcrConfig,
   getApiUrl,

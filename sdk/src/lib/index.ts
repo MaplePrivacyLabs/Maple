@@ -166,8 +166,8 @@ export {
   type RequestNotDispatchedMarker
 } from "./ai";
 
-// Re-export Model type from OpenAI for convenience
-export type { Model } from "openai/resources/models.js";
+// Export OpenAI-compatible Model type
+export type { Model } from "./api";
 
 // Export API configuration
 export { apiConfig, type ApiContext, type ApiEndpoint } from "./apiConfig";

@@ -11,10 +11,9 @@ import { Google } from "@/components/icons/Google";
 import { Apple } from "@/components/icons/Apple";
 import { AuthMain } from "@/components/AuthMain";
 import { invoke } from "@tauri-apps/api/core";
-import { v4 as uuidv4 } from "uuid";
+import { uuidv4 } from "@/utils/uuid";
 import type { AppleCredential } from "@/types/apple-sign-in";
-import { sha256 } from "@noble/hashes/sha256";
-import { bytesToHex } from "@noble/hashes/utils";
+import { sha256Hex } from "@/utils/sha256";
 import { AppleAuthProvider } from "@/components/AppleAuthProvider";
 import { getBillingService } from "@/billing/billingService";
 import { isIOS, isTauri } from "@/utils/platform";
@@ -295,7 +294,7 @@ function SignupPage() {
 
           // SHA-256 hash the nonce before sending to Apple
           // Apple requires the nonce to be hashed with SHA-256
-          const hashedNonce = bytesToHex(sha256(new TextEncoder().encode(rawNonce)));
+          const hashedNonce = await sha256Hex(rawNonce);
 
           // Invoke the Apple Sign in plugin
           // This will show the native Apple authentication UI

@@ -374,7 +374,7 @@ export class TransportV2Session {
             "x-opensecret-routing-key": this.#routingKey,
             "x-session-id": this.#keys.sessionId
           },
-          body,
+          body: body as BodyInit,
           credentials: "omit",
           redirect: "error"
         }

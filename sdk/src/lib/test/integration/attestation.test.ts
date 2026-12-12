@@ -5,7 +5,7 @@ import {
   parseDocumentData,
   parseDocumentPayload
 } from "../../attestation";
-import { encode } from "@stablelib/base64";
+import { encode } from "../../base64";
 import {
   NITRO_ATTESTATION_DOCUMENT_2024 as HARDCODED_TEST_ATTESTATION_DOCUMENT,
   NITRO_ATTESTATION_DOCUMENT_2024_MODULE_ID as EXPECTED_MODULE_ID
