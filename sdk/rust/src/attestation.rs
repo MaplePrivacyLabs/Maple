@@ -863,7 +863,7 @@ pub fn create_mock_attestation_document(nonce: &str) -> Result<String> {
 
     let doc = AttestationDocument {
         module_id: "mock-module".to_string(),
-        timestamp: chrono::Utc::now().timestamp() as u64,
+        timestamp: current_time_ms() / 1000,
         digest: "SHA384".to_string(),
         pcrs,
         certificate: vec![0u8; 256],    // Mock certificate

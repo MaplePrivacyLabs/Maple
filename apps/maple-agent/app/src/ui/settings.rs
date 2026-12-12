@@ -275,7 +275,7 @@ fn option_id(menu: SettingMenu, index: usize) -> gpui::SharedString {
 }
 
 pub struct SettingsScreen {
-    locale: fluent_templates::LanguageIdentifier,
+    locale: unic_langid::LanguageIdentifier,
     messages: super::i18n::MessageCache,
     /// Backend-call bridges retained for thread-affinity; see
     /// [`crate::ui::task::call`].

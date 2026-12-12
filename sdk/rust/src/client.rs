@@ -16,10 +16,10 @@ use base64::{
     Engine,
 };
 use bytes::{Bytes, BytesMut};
-use futures::{Stream, StreamExt};
+use futures_core::Stream;
+use futures_util::{stream, StreamExt};
 use http::{header, HeaderMap as HttpHeaderMap, Request as HttpRequest, Response as HttpResponse};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
-use rand_core::{OsRng, RngCore};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     fmt,
@@ -222,8 +222,7 @@ pub struct TransportV2CacheNamespaceRoot([u8; 32]);
 impl TransportV2CacheNamespaceRoot {
     pub fn generate() -> Result<Self> {
         let mut bytes = [0_u8; 32];
-        OsRng
-            .try_fill_bytes(&mut bytes)
+        getrandom::fill(&mut bytes)
             .map_err(|_| Error::Encryption("Secure randomness was unavailable".to_string()))?;
         Ok(Self(bytes))
     }
@@ -650,41 +649,55 @@ fn retire_transport_session_after_stream_failure(retirement: &Option<SessionReti
 }
 
 fn response_body_from_events(
-    mut events: ResponseEventStream,
+    events: ResponseEventStream,
     retirement: Option<SessionRetirement>,
 ) -> OpenSecretResponseBody {
-    Box::pin(async_stream::try_stream! {
-        while let Some(event) = events.next().await {
-            let event = match event {
-                Ok(event) => event,
-                Err(error) => {
+    Box::pin(stream::unfold(
+        (events, retirement, false),
+        |(mut events, retirement, done)| async move {
+            if done {
+                return None;
+            }
+            match events.next().await {
+                Some(Ok(ResponseEvent::Chunk(bytes))) => {
+                    Some((Ok(bytes), (events, retirement, false)))
+                }
+                Some(Ok(ResponseEvent::End)) => None,
+                Some(Ok(ResponseEvent::Error { code })) => Some((
+                    Err(Error::InvalidResponse(format!(
+                        "Transport V2 response stream failed ({code})"
+                    ))),
+                    (events, retirement, true),
+                )),
+                Some(Ok(ResponseEvent::Start { .. })) => {
+                    retire_transport_session_after_stream_failure(&retirement);
+                    Some((
+                        Err(Error::InvalidResponse(
+                            "Transport V2 response contained more than one start record"
+                                .to_string(),
+                        )),
+                        (events, retirement, true),
+                    ))
+                }
+                Some(Err(error)) => {
                     if should_retire_transport_session(&error) {
                         retire_transport_session_after_stream_failure(&retirement);
                     }
-                    Err(transport_error(error))?
+                    Some((Err(transport_error(error)), (events, retirement, true)))
                 }
-            };
-            match event {
-                ResponseEvent::Chunk(bytes) => yield bytes,
-                ResponseEvent::End => return,
-                ResponseEvent::Error { code } => {
-                    Err(Error::InvalidResponse(format!(
-                        "Transport V2 response stream failed ({code})"
-                    )))?;
-                }
-                ResponseEvent::Start { .. } => {
+                None => {
                     retire_transport_session_after_stream_failure(&retirement);
-                    Err(Error::InvalidResponse(
-                        "Transport V2 response contained more than one start record".to_string(),
-                    ))?;
+                    Some((
+                        Err(Error::InvalidResponse(
+                            "Transport V2 response ended without authenticated finality"
+                                .to_string(),
+                        )),
+                        (events, retirement, true),
+                    ))
                 }
             }
-        }
-        retire_transport_session_after_stream_failure(&retirement);
-        Err(Error::InvalidResponse(
-            "Transport V2 response ended without authenticated finality".to_string(),
-        ))?;
-    })
+        },
+    ))
 }
 
 async fn response_from_events(
@@ -2703,10 +2716,8 @@ impl OpenSecretClient {
     pub async fn create_chat_completion_stream(
         &self,
         request: ChatCompletionRequest,
-    ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<ChatCompletionChunk>> + Send>>>
-    {
+    ) -> Result<std::pin::Pin<Box<dyn Stream<Item = Result<ChatCompletionChunk>> + Send>>> {
         use eventsource_stream::Eventsource;
-        use futures::StreamExt;
 
         let request = build_chat_completion_stream_request(request)?;
         let response = self.send_inference_request(request).await?;
@@ -2769,9 +2780,8 @@ impl OpenSecretClient {
         &self,
         endpoint: String,
         input: &str,
-    ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<AgentSseEvent>> + Send>>> {
+    ) -> Result<std::pin::Pin<Box<dyn Stream<Item = Result<AgentSseEvent>> + Send>>> {
         use eventsource_stream::Eventsource;
-        use futures::StreamExt;
 
         let request = AgentChatRequest {
             input: input.to_string(),
@@ -2882,7 +2892,7 @@ impl OpenSecretClient {
     pub async fn agent_chat(
         &self,
         input: &str,
-    ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<AgentSseEvent>> + Send>>> {
+    ) -> Result<std::pin::Pin<Box<dyn Stream<Item = Result<AgentSseEvent>> + Send>>> {
         self.agent_chat_stream("/v1/agent/chat".to_string(), input)
             .await
     }
@@ -2917,7 +2927,7 @@ impl OpenSecretClient {
         &self,
         id: Uuid,
         input: &str,
-    ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<AgentSseEvent>> + Send>>> {
+    ) -> Result<std::pin::Pin<Box<dyn Stream<Item = Result<AgentSseEvent>> + Send>>> {
         self.agent_chat_stream(format!("/v1/agent/subagents/{}/chat", id), input)
             .await
     }
@@ -2988,7 +2998,6 @@ impl OpenSecretClient {
 mod tests {
     use super::*;
     use crate::transport_v2::client::{SessionResponder, TestV2ServerState};
-    use futures::stream;
     use wiremock::{
         matchers::{method, path},
         Mock, MockServer, ResponseTemplate,

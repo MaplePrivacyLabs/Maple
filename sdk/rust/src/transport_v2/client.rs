@@ -1,5 +1,6 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
+    future::Future,
     net::IpAddr,
     pin::Pin,
     str::FromStr,
@@ -9,8 +10,8 @@ use std::{
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use bytes::{Bytes, BytesMut};
-use futures::{Future, Stream, StreamExt};
-use rand_core::{OsRng, RngCore};
+use futures_core::Stream;
+use futures_util::{stream, StreamExt};
 use reqwest::{header, redirect::Policy, Client, Url};
 use serde::{Deserialize, Serialize};
 use x25519_dalek::{EphemeralSecret, PublicKey};
@@ -49,7 +50,7 @@ pub(crate) type ResponseEventStream =
 #[cfg(test)]
 type AttestationVerifierForTest = dyn Fn(&str, &[u8]) -> Result<AttestationDocument> + Send + Sync;
 #[cfg(test)]
-type ReleaseObserverForTest = dyn Fn(AttestationDocument) -> futures::future::BoxFuture<'static, ReleaseVerificationResult>
+type ReleaseObserverForTest = dyn Fn(AttestationDocument) -> futures_util::future::BoxFuture<'static, ReleaseVerificationResult>
     + Send
     + Sync;
 
@@ -266,7 +267,7 @@ impl TransportV2Client {
         }
         let (base_url, use_mock_attestation) = canonical_base_url(base_url)?;
         let client = Client::builder()
-            .use_preconfigured_tls(crate::tls::http2_client_config())
+            .tls_backend_preconfigured(crate::tls::http2_client_config())
             .redirect(Policy::none())
             .retry(reqwest::retry::never())
             .build()
@@ -523,17 +524,43 @@ impl TransportV2Client {
             return Err(TransportV2Error::UntrustedOuterResponse);
         }
 
-        let mut source = response.bytes_stream();
-        let mut decoder = ResponseDecoder::new(sealed.response_opener);
-        let stream = async_stream::try_stream! {
-            while let Some(chunk) = source.next().await {
-                let chunk = chunk.map_err(TransportV2Error::Http)?;
-                for event in decoder.push(&chunk)? {
-                    yield event;
+        let source = response.bytes_stream();
+        let decoder = ResponseDecoder::new(sealed.response_opener);
+        let stream = stream::unfold(
+            (source, decoder, VecDeque::new(), false),
+            |(mut source, mut decoder, mut pending, done)| async move {
+                if let Some(event) = pending.pop_front() {
+                    return Some((Ok(event), (source, decoder, pending, done)));
                 }
-            }
-            yield decoder.finish()?;
-        };
+                if done {
+                    return None;
+                }
+                loop {
+                    match source.next().await {
+                        Some(Ok(chunk)) => match decoder.push(&chunk) {
+                            Ok(events) => {
+                                pending.extend(events);
+                                if let Some(event) = pending.pop_front() {
+                                    return Some((Ok(event), (source, decoder, pending, false)));
+                                }
+                            }
+                            Err(error) => {
+                                return Some((Err(error), (source, decoder, pending, true)));
+                            }
+                        },
+                        Some(Err(error)) => {
+                            return Some((
+                                Err(TransportV2Error::Http(error)),
+                                (source, decoder, pending, true),
+                            ));
+                        }
+                        None => {
+                            return Some((decoder.finish(), (source, decoder, pending, true)));
+                        }
+                    }
+                }
+            },
+        );
         Ok(Box::pin(stream))
     }
 }
@@ -554,9 +581,7 @@ async fn verify_attested_pcr0(
 
 fn fresh_challenge() -> Result<[u8; HANDSHAKE_CHALLENGE_BYTES]> {
     let mut randomness = Zeroizing::new([0_u8; HANDSHAKE_CHALLENGE_BYTES]);
-    OsRng
-        .try_fill_bytes(&mut *randomness)
-        .map_err(|_| TransportV2Error::RandomnessUnavailable)?;
+    getrandom::fill(&mut *randomness).map_err(|_| TransportV2Error::RandomnessUnavailable)?;
     Ok(*randomness)
 }
 
@@ -1783,7 +1808,7 @@ mod tests {
             async move {
                 let _cancel_on_drop = signal;
                 observer_started.notify_one();
-                futures::future::pending::<()>().await;
+                std::future::pending::<()>().await;
                 completed.store(true, Ordering::Release);
                 verified_observer_result()
             }

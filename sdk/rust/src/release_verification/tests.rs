@@ -15,8 +15,8 @@ use super::{
 };
 use crate::attestation::AttestationDocument;
 use crate::pcr::Pcr0Environment;
-use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use futures_util::future::BoxFuture;
 use reqwest::Url;
 use serde_json::{Map, Value};
 use sigstore_trust_root::{SigstoreInstance, TrustedRoot, TufBootstrap, TufConfig};
@@ -135,17 +135,18 @@ impl StubRootRefresher {
     }
 }
 
-#[async_trait]
 impl RootRefresher for StubRootRefresher {
-    async fn refresh(&self) -> Result<TrustedRoot, ()> {
-        let call_index = self.calls.fetch_add(1, Ordering::SeqCst);
-        if call_index == 0 {
-            if let Some(gate) = &self.gate {
-                gate.started.notify_one();
-                gate.resume.notified().await;
+    fn refresh(&self) -> BoxFuture<'_, Result<TrustedRoot, ()>> {
+        Box::pin(async move {
+            let call_index = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call_index == 0 {
+                if let Some(gate) = &self.gate {
+                    gate.started.notify_one();
+                    gate.resume.notified().await;
+                }
             }
-        }
-        self.result.lock().map_err(|_| ())?.clone()
+            self.result.lock().map_err(|_| ())?.clone()
+        })
     }
 }
 
@@ -1909,8 +1910,8 @@ fn dropping_every_waiter_cancels_the_shared_observation() {
         let document = document();
         let mut first = Box::pin(verifier.observe(&document));
         let mut second = Box::pin(other_client_verifier.observe(&document));
-        assert!(futures::poll!(first.as_mut()).is_pending());
-        assert!(futures::poll!(second.as_mut()).is_pending());
+        assert!(futures_util::poll!(first.as_mut()).is_pending());
+        assert!(futures_util::poll!(second.as_mut()).is_pending());
         assert_eq!(verifier.flight_waiters(&document), 2);
 
         drop(first);

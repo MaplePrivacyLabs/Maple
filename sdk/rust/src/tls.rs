@@ -18,7 +18,7 @@ fn base_client_config(alpn_protocols: Vec<Vec<u8>>) -> ClientConfig {
     config
 }
 
-/// TLS configuration for `reqwest 0.12` clients with HTTP/2 enabled.
+/// TLS configuration for `reqwest 0.13` clients with HTTP/2 enabled.
 pub(crate) fn http2_client_config() -> ClientConfig {
     base_client_config(vec![b"h2".to_vec(), b"http/1.1".to_vec()])
 }
@@ -71,9 +71,9 @@ mod tests {
         );
 
         reqwest::Client::builder()
-            .use_preconfigured_tls(http2_client_config())
+            .tls_backend_preconfigured(http2_client_config())
             .build()
-            .expect("reqwest 0.12 client should build with preconfigured TLS");
+            .expect("reqwest 0.13 client should build with preconfigured TLS");
         TransportV2Client::new(
             "https://enclave.trymaple.ai".to_string(),
             Pcr0TrustPolicy::official(),

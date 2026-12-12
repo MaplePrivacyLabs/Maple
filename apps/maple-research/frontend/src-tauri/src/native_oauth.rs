@@ -4,7 +4,6 @@ use maple_sdk::{
     ClientApp, LoginResponse, NativeOAuthHandoffGrant, OpenSecretClient,
     PreparedNativeOAuthHandoff, TransportV2CacheNamespaceRoot,
 };
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Instant};
 use tauri::State;
@@ -196,9 +195,7 @@ impl NativeOAuthState {
 
 fn new_attempt_id() -> Result<String, String> {
     let mut bytes = [0_u8; 16];
-    rand::thread_rng()
-        .try_fill_bytes(&mut bytes)
-        .map_err(|_| "Secure randomness is unavailable".to_string())?;
+    getrandom::fill(&mut bytes).map_err(|_| "Secure randomness is unavailable".to_string())?;
     if bytes.iter().all(|byte| *byte == 0) {
         return Err("Secure randomness returned an invalid value".to_string());
     }

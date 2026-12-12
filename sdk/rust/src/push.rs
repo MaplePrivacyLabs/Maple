@@ -301,4 +301,10 @@ mod tests {
             matches!(error, Error::InvalidResponse(message) if message.contains("Unsupported push preview payload version"))
         );
     }
+
+    #[test]
+    fn aes_gcm_cipher_implements_zeroize_on_drop() {
+        fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<Aes256Gcm>();
+    }
 }

@@ -3,19 +3,77 @@
 //! locale; parameterized messages should be formatted when their state changes.
 use std::{cell::RefCell, collections::HashMap, sync::LazyLock};
 
-use fluent_bundle::FluentValue;
-use fluent_templates::{LanguageIdentifier, langid};
+use fluent_bundle::{FluentArgs, FluentResource, FluentValue, concurrent::FluentBundle};
 use gpui::SharedString;
+use unic_langid::LanguageIdentifier;
 
-fluent_templates::static_loader! {
-    static CATALOGS = {
-        locales: "./locales",
-        fallback_language: "en",
-        customise: |bundle| bundle.set_use_isolating(false),
-    };
+struct StaticCatalog {
+    bundles: HashMap<LanguageIdentifier, FluentBundle<FluentResource>>,
 }
 
-const ENGLISH: LanguageIdentifier = langid!("en");
+impl StaticCatalog {
+    fn new(entries: &[(&str, &str)], use_isolating: bool) -> Self {
+        let mut bundles = HashMap::with_capacity(entries.len());
+        for (tag, source) in entries {
+            let locale: LanguageIdentifier = tag.parse().expect("valid static locale");
+            let mut bundle = FluentBundle::new_concurrent(vec![locale.clone()]);
+            bundle.set_use_isolating(use_isolating);
+            let resource =
+                FluentResource::try_new((*source).to_owned()).unwrap_or_else(|(res, _)| res);
+            let _ = bundle.add_resource(resource);
+            bundles.insert(locale, bundle);
+        }
+        Self { bundles }
+    }
+
+    #[cfg(test)]
+    fn locales(&self) -> impl Iterator<Item = &LanguageIdentifier> {
+        self.bundles.keys()
+    }
+
+    fn lookup_single_language(
+        &self,
+        locale: &LanguageIdentifier,
+        key: &str,
+        args: &HashMap<&str, FluentValue<'_>>,
+    ) -> Option<String> {
+        let bundle = self.bundles.get(locale)?;
+        let pattern = bundle.get_message(key)?.value()?;
+        let fluent_args = (!args.is_empty()).then(|| {
+            let mut fluent_args = FluentArgs::with_capacity(args.len());
+            for (name, value) in args {
+                fluent_args.set(*name, value.clone());
+            }
+            fluent_args
+        });
+        let mut errors = Vec::new();
+        let value = bundle.format_pattern(pattern, fluent_args.as_ref(), &mut errors);
+        errors.is_empty().then(|| value.into_owned())
+    }
+}
+
+static CATALOGS: LazyLock<StaticCatalog> = LazyLock::new(|| {
+    StaticCatalog::new(
+        &[
+            ("en", include_str!("../../locales/en/app.ftl")),
+            ("es", include_str!("../../locales/es/app.ftl")),
+            ("de", include_str!("../../locales/de/app.ftl")),
+            ("ko", include_str!("../../locales/ko/app.ftl")),
+        ],
+        false,
+    )
+});
+
+static ENGLISH: LazyLock<LanguageIdentifier> =
+    LazyLock::new(|| "en".parse().expect("valid English locale"));
+
+#[cfg(test)]
+macro_rules! langid {
+    ($tag:literal) => {
+        $tag.parse::<unic_langid::LanguageIdentifier>()
+            .expect("valid static language identifier")
+    };
+}
 
 /// Isolate locale state between UI tests without changing process environment.
 #[cfg(test)]
@@ -30,7 +88,7 @@ impl TestLocalizationGuard {
 impl Drop for TestLocalizationGuard {
     fn drop(&mut self) {
         ACTIVE.with_borrow_mut(|state| {
-            state.locale = ENGLISH;
+            state.locale = ENGLISH.clone();
             state.loaded = false;
             state.messages.clear();
             state.system_label = None;
@@ -63,7 +121,7 @@ static SYSTEM: LazyLock<LanguageIdentifier> = LazyLock::new(|| {
     // English assertions must not depend on the machine running the suite.
     #[cfg(test)]
     {
-        ENGLISH
+        ENGLISH.clone()
     }
     #[cfg(not(test))]
     {
@@ -91,7 +149,7 @@ fn resolve(requested: Option<&str>) -> LanguageIdentifier {
 
 fn resolve_enabled(requested: Option<&str>, enabled: &[Option<&str>]) -> LanguageIdentifier {
     let Some(requested) = requested else {
-        return ENGLISH;
+        return ENGLISH.clone();
     };
     // Accept POSIX locale spellings as well as BCP-47 from platform APIs.
     let normalized = requested
@@ -100,7 +158,7 @@ fn resolve_enabled(requested: Option<&str>, enabled: &[Option<&str>]) -> Languag
         .unwrap_or_default()
         .replace('_', "-");
     let Ok(mut locale) = normalized.parse::<LanguageIdentifier>() else {
-        return ENGLISH;
+        return ENGLISH.clone();
     };
     loop {
         let tag = locale.to_string();
@@ -114,7 +172,7 @@ fn resolve_enabled(requested: Option<&str>, enabled: &[Option<&str>]) -> Languag
         } else if locale.script.is_some() {
             locale.script = None;
         } else {
-            return ENGLISH;
+            return ENGLISH.clone();
         }
     }
 }
@@ -435,20 +493,20 @@ fn lookup(locale: &LanguageIdentifier, key: &str, args: &HashMap<&str, FluentVal
 }
 
 fn lookup_from(
-    catalogs: &fluent_templates::StaticLoader,
+    catalogs: &StaticCatalog,
     locale: &LanguageIdentifier,
     key: &str,
     args: &HashMap<&str, FluentValue<'_>>,
 ) -> String {
-    if let Ok(value) = catalogs.lookup_single_language(locale, key, Some(args))
+    if let Some(value) = catalogs.lookup_single_language(locale, key, args)
         && !value.trim().is_empty()
     {
         return value;
     }
     // Do not log arguments or resolver errors: they can contain user content.
     log::warn!("Localization fallback for key {key} in locale {locale}");
-    if *locale != ENGLISH
-        && let Ok(value) = catalogs.lookup_single_language(&ENGLISH, key, Some(args))
+    if *locale != *ENGLISH
+        && let Some(value) = catalogs.lookup_single_language(&ENGLISH, key, args)
         && !value.trim().is_empty()
     {
         return value;
