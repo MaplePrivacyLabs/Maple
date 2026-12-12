@@ -61,7 +61,8 @@ See [file locations](../README.md#file-locations) for the profile roots.
 - `/handoff` delegates a bounded implementation task.
 - `/committee` compares independent reviews with the caller's analysis.
   With only one eligible provider, it defaults to two independent reviews
-  from that provider, varying models or effort when supported.
+  from that provider, varying models or effort when supported. The
+  [four-agent limit](#limits) includes finished agents.
 - `/advisor` requests analysis from one reviewer.
 
 The review skills ask for no edits. `agent_start` has no read-only switch.

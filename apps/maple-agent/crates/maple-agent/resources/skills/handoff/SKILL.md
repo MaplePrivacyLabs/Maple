@@ -1,6 +1,6 @@
 ---
 name: handoff
-description: Delegate a bounded implementation task to an external coding agent ({agents}) with its own context and permissions.
+description: Use when the user asks to delegate implementation or hand off a task to an external coding agent ({agents}).
 metadata:
   maple: external-agents
   argument-hint: "<what to hand off>"
@@ -18,12 +18,12 @@ metadata:
 3. Write a self-contained briefing. The agent cannot see this conversation.
    Include the task and context, files to inspect, current state, prior
    attempts, decisions, allowed changes, exclusions and acceptance tests.
-4. Call `agent_start` with `provider` and the briefing as `prompt`. Use
-   `background: true` if you have independent work to continue. Otherwise,
-   wait for the result. Maple reports questions and completion. Do not poll.
-5. Reply with `agent_send` using the same `provider` and `agent_id`. Ask the
-   user only about decisions that require their input.
-6. Use the returned result or Maple's completion message. Call `agent_status`
-   only to recheck state if needed. Inspect the changes yourself, check for
-   refused actions and verify the acceptance criteria. Use `agent_send` for
-   any follow-up.
+4. Call `agent_start` with `provider`, the briefing as `prompt` and
+   `background: true` unless the user wants a blocking call. Background
+   work can take minutes. Continue independent work, then end this turn
+   if the result is pending. Maple delivers questions and results. Do not poll.
+5. For answers or follow-ups use `agent_send` with the same `provider`
+   and `agent_id`. Pass `background: true` again to stay in the background.
+   Ask the user only about decisions that require their input.
+6. Use the returned result or Maple's completion message. Inspect changes,
+   check for refused actions and verify the acceptance criteria yourself.

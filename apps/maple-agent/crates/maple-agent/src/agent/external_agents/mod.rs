@@ -709,7 +709,7 @@ impl ExternalAgentRegistry {
             let session = sessions.entry(call.session_id.clone()).or_default();
             if session.agents.len() >= MAX_AGENTS_PER_SESSION {
                 return Err(format!(
-                    "This task already has {MAX_AGENTS_PER_SESSION} external agents. Reuse one with {AGENT_SEND_TOOL} or wait for one to finish."
+                    "This task already has {MAX_AGENTS_PER_SESSION} external agents. Finished agents still count. Reuse a suitable agent with {AGENT_SEND_TOOL}."
                 ));
             }
             let agent_id = format!(

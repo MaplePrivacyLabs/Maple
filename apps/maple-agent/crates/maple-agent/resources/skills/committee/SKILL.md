@@ -8,11 +8,11 @@ metadata:
 
 # Convene a committee
 
-1. Call `list_agent_providers`. For ordinary reviews, use an available
-   provider with the no-edit instruction below. Maple accepts some providers'
-   approval requests automatically. Neither approval settings nor a prompt
-   guarantee read-only access. If the task requires enforced isolation,
-   verify it independently before delegating.
+1. Call `list_agent_providers`. For ordinary reviews, proceed with the
+   no-edit instruction below. Maple automatically accepts some providers'
+   approval requests. The tools cannot verify a read-only sandbox. If
+   enforced isolation is required and hasn't already been established,
+   explain the limitation and review locally.
 2. Honor requested reviewers and settings. By default, choose two or three
    different providers. If only one qualifies, start two independent reviews
    with it, varying models or effort when supported. Check `list_agent_models`
@@ -22,11 +22,13 @@ metadata:
    expected answer. End with "This is analysis only. Do NOT edit, create,
    or delete any files."
 4. Call `agent_start` for each reviewer with its `provider`, the same
-   `prompt` and `background: true`. Keep reviews independent and do your
-   own analysis. Answer questions with `agent_send` using the corresponding
-   `provider` and `agent_id`. Ask the user only for decisions they must make.
-5. Wait for every review to finish or fail. Use Maple's completion messages.
-   Do not poll. Use `agent_status` only to recheck state if needed. Inspect
-   any changes and verify claims against the code. Attribute each view,
-   explain disagreements and flag missing or unverified opinions when
-   giving your recommendation.
+   `prompt` and `background: true`. Keep reviews independent. Each task
+   has four external agent slots, including finished agents. If full,
+   disclose the shortfall and work with the reviews you could launch.
+5. Do your own analysis. Answer questions with `agent_send` using the
+   corresponding `provider`, `agent_id` and `background: true`. Ask the
+   user only for decisions they must make.
+6. If any reviews are pending, end this turn. Maple delivers each result.
+   Do not poll. Once all launched reviews finish or fail, inspect changes
+   and verify claims against the code. Attribute each view, explain
+   disagreements and flag missing opinions when giving your recommendation.
