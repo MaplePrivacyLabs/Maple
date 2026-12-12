@@ -496,6 +496,7 @@ mod tests {
     }
 
     async fn serve_test_app(app: Router) -> (String, tokio::task::JoinHandle<()>) {
+        crate::install_rustls_crypto_provider();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });

@@ -38,6 +38,9 @@ required-features = ["cli"]
 [features]
 default = ["cli"]
 cli = [
+    "axum/http1",
+    "axum/http2",
+    "axum/tokio",
     "dep:clap",
     "dep:dotenvy",
     "dep:tracing-subscriber",
@@ -51,7 +54,7 @@ cli = [
 maple-sdk = { version = "5.0.0", default-features = false }
 
 # Web server
-axum = { version = "0.8.4", features = ["http2"] }
+axum = { version = "0.8.4", default-features = false, features = ["json", "original-uri", "tracing"] }
 tokio = { version = "1.47", default-features = false, features = ["sync", "time"] }
 tower = { version = "0.5.2", features = ["util"] }
 tower-http = { version = "0.6.6", features = ["cors", "trace"] }
@@ -65,7 +68,7 @@ futures-core = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["std", "alloc"] }
 
 # Configuration and environment (CLI only)
-clap = { version = "4.5", features = ["derive", "env"], optional = true }
+clap = { version = "4.5", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context"], optional = true }
 dotenvy = { version = "0.15", optional = true }
 
 # Utilities
@@ -77,7 +80,6 @@ anyhow = "1.0.103"
 http = "1.0"
 
 [dev-dependencies]
-axum-test = "18.0.1"
 tokio = { version = "1.47", features = ["macros", "net", "rt-multi-thread", "test-util"] }
 
 # Maple's own consumers build the in-tree SDK (docs/sdk-publishing.md, consumer

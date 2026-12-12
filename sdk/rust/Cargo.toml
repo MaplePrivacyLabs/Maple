@@ -46,6 +46,10 @@ zeroize = { version = "1.8", features = ["derive"] }
 
 # Enclave release approval and public Sigstore evidence. The three upstream
 # crates are pinned to the same release so their APIs and error types agree.
+# Keep `rustls` (not `rustls-no-provider`) on 0.18.0: `sigstore-trust-root`'s
+# `TufClient::build_updater` unconditionally calls `HttpRepository::new` before
+# applying `.with_http_client(...)`, which builds a default `reqwest::Client`
+# that panics under `rustls-no-provider` when no global CryptoProvider is set.
 sigstore-types = { version = "=0.18.0", default-features = false }
 sigstore-trust-root = { version = "=0.18.0", default-features = false, features = ["tuf", "rustls", "aws-lc-rs"] }
 sigstore-verify = { version = "=0.18.0", default-features = false, features = ["rustls", "aws-lc-rs"] }
