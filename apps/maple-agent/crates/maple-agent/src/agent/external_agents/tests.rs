@@ -501,6 +501,20 @@ fn fake_codex_app_server() {
                     );
                     continue;
                 }
+                if mode == "big-output" {
+                    let body = format!(
+                        "HEAD_MARKER_ALPHA\n{}\nMIDDLE_NEEDLE_4242\n{}\nTAIL_MARKER_OMEGA",
+                        "section-a payload line for spill test\n".repeat(900),
+                        "section-b payload line for spill test\n".repeat(900),
+                    );
+                    send(
+                        json!({ "method": "item/completed", "params": { "threadId": "thread-1", "item": { "id": "msg-big", "type": "agentMessage", "text": body } } }),
+                    );
+                    send(
+                        json!({ "method": "turn/completed", "params": { "threadId": "thread-1", "turn": { "id": "turn-1", "status": "completed" } } }),
+                    );
+                    continue;
+                }
                 if mode == "slow" {
                     for line in lines.by_ref().map_while(Result::ok) {
                         let Ok(message) = serde_json::from_str::<Value>(&line) else {

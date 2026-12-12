@@ -690,6 +690,22 @@ impl Activity {
                                         .unwrap_or_default(),
                                 }))
                             }
+                            "Read" => events.push(AgentEvent::ItemCompleted(AgentItem::Other {
+                                id: id.into(),
+                                kind: "read".into(),
+                            })),
+                            "Glob" | "Grep" => {
+                                events.push(AgentEvent::ItemCompleted(AgentItem::Other {
+                                    id: id.into(),
+                                    kind: "search".into(),
+                                }))
+                            }
+                            "WebFetch" | "WebSearch" => {
+                                events.push(AgentEvent::ItemCompleted(AgentItem::Other {
+                                    id: id.into(),
+                                    kind: "fetch".into(),
+                                }))
+                            }
                             _ => {}
                         }
                     }
