@@ -2602,6 +2602,7 @@ impl DBConnection for PostgresConnection {
     ) -> Result<(), DBError> {
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
 
+        debug!("Deleting user and marking deletion request as complete");
         // Run both operations in a transaction to ensure atomicity
         conn.transaction(|tx| {
             // First mark the deletion request as complete

@@ -401,6 +401,9 @@ impl ResponseContextObservation {
             legacy_source_observed = metrics.legacy_source_observed,
             legacy_fetched_rows = metrics.legacy_fetched_rows,
             legacy_fetch_batches = metrics.legacy_fetch_batches,
+            legacy_fetched_bytes = metrics.legacy_fetched_bytes,
+            legacy_max_batch_bytes = metrics.legacy_max_batch_bytes,
+            legacy_projected_bytes = metrics.legacy_projected_bytes,
             "Responses context execution finished"
         );
     }
@@ -520,6 +523,7 @@ mod tests {
     #[test]
     fn observation_clones_emit_one_decision_and_one_authoritative_outcome() {
         let metrics = Arc::new(ContextMetrics::default());
+        metrics.legacy_source_loaded(3, 2, 130, 95, 250);
         let logs = telemetry::capture_logs(|| {
             let observation = observation(ContextPolicy::compaction(), metrics);
             let clone = observation.clone();
@@ -545,7 +549,9 @@ mod tests {
         );
         assert!(logs.contains("context_mode=\"compaction\""));
         assert!(!logs.contains("user_uuid") && !logs.contains("conversation_uuid"));
-        assert!(!logs.contains("_bytes="));
+        assert!(logs.contains("legacy_fetched_bytes=130"));
+        assert!(logs.contains("legacy_max_batch_bytes=95"));
+        assert!(logs.contains("legacy_projected_bytes=250"));
         assert!(logs.contains("outcome=\"failed\""));
         assert!(logs.contains("accepted=true"));
         assert!(logs.contains("initial_model=\"gpt-oss-120b\""));

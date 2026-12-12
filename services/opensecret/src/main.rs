@@ -952,12 +952,16 @@ fn optional_env(name: &str) -> Option<String> {
 /// `sg_backend` default matched no events, so local `cargo run` was silent.
 const DEFAULT_RUST_LOG_FILTER: &str = "opensecret=debug";
 
+fn default_log_filter(app_mode: &AppMode) -> &'static str {
+    match app_mode {
+        AppMode::Prod => "info,opensecret=debug",
+        _ => DEFAULT_RUST_LOG_FILTER,
+    }
+}
+
 fn init_tracing(app_mode: &AppMode) -> Result<(), Error> {
     let filter = EnvFilter::new(
-        std::env::var("RUST_LOG").unwrap_or_else(|_| match app_mode {
-            AppMode::Prod => "warn,opensecret=info".to_string(),
-            _ => DEFAULT_RUST_LOG_FILTER.to_string(),
-        }),
+        std::env::var("RUST_LOG").unwrap_or_else(|_| default_log_filter(app_mode).to_owned()),
     );
     let fmt = tracing_subscriber::fmt::layer().with_ansi(false);
     if matches!(app_mode, AppMode::Local) {
@@ -999,6 +1003,11 @@ mod optional_env_tests {
 #[cfg(test)]
 mod default_log_filter_tests {
     use super::*;
+
+    #[test]
+    fn production_binary_defaults_to_opensecret_debug() {
+        assert_eq!(default_log_filter(&AppMode::Prod), "info,opensecret=debug");
+    }
 
     #[test]
     fn default_filter_targets_the_opensecret_crate() {
@@ -2425,6 +2434,7 @@ impl AppState {
         // The public response is the same for every address, including when
         // the account's issuance budget is exhausted.
         let Some(user) = self.db.get_platform_user_by_email(&email)? else {
+            debug!("Password reset requested for nonexistent platform user");
             return Ok(alphanumeric_code);
         };
         if user.password_enc.is_none()

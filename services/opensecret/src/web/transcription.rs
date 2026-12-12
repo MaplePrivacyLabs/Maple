@@ -142,6 +142,16 @@ pub(crate) struct PreparedTranscription {
     temperature: Option<f64>,
 }
 
+impl PreparedTranscription {
+    pub(crate) fn audio_seconds(&self) -> Option<f64> {
+        self.audio_seconds
+    }
+
+    pub(crate) fn file_size(&self) -> usize {
+        self.audio.len()
+    }
+}
+
 #[derive(Clone, Copy)]
 struct AudioFormat {
     content_type: &'static str,

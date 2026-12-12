@@ -1439,7 +1439,10 @@ pub async fn enroll_recovery(
     data.db
         .insert_recovery_wrap_if_absent(&user, wrapping)
         .map_err(|e| {
-            debug!("Recovery enrollment insert rejected: {:?}", e);
+            debug!(
+                stale_credential = matches!(e, DBError::StaleCredentialState),
+                "Recovery enrollment insert rejected"
+            );
             match e {
                 DBError::StaleCredentialState => ApiError::Conflict,
                 _ => ApiError::InternalServerError,
@@ -1494,7 +1497,10 @@ pub async fn rotate_recovery(
     data.db
         .replace_recovery_wrap_if_unchanged(&user, &old_wrap, replacement)
         .map_err(|e| {
-            debug!("Recovery rotation CAS rejected: {:?}", e);
+            debug!(
+                stale_credential = matches!(e, DBError::StaleCredentialState),
+                "Recovery rotation CAS rejected"
+            );
             match e {
                 DBError::StaleCredentialState => ApiError::Conflict,
                 _ => ApiError::InternalServerError,

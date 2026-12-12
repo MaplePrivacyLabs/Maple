@@ -46,6 +46,39 @@ impl fmt::Display for JsonErrorSummary<'_> {
     }
 }
 
+/// Capture an operation's logs only while its future is being polled.
+#[cfg(test)]
+pub(crate) async fn capture_info_logs<F: std::future::Future>(future: F) -> (F::Output, String) {
+    use std::sync::{Arc, Mutex};
+    use tracing::instrument::WithSubscriber;
+
+    #[derive(Clone, Default)]
+    struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let logs = Buffer::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let result = future.with_subscriber(subscriber).await;
+    let bytes = logs.0.lock().unwrap().clone();
+    (result, String::from_utf8(bytes).unwrap())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

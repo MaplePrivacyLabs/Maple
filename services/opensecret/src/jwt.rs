@@ -324,6 +324,7 @@ impl NewToken {
         let token_string = Es256k::<Sha256>::new(app_state.config.jwt_keys.secp.clone())
             .token(&header, &claims, &app_state.config.jwt_keys.signing_key)
             .map_err(|_| ApiError::InternalServerError)?;
+        tracing::debug!("Successfully created token");
 
         Ok(Self {
             token: token_string,
@@ -367,6 +368,7 @@ impl NewToken {
             auth_binding: None,
         };
         auth_context.apply_to_claims(&mut custom_claims);
+        tracing::debug!("Creating new v2 user token");
 
         let now = Utc::now();
         let iat = now - Duration::minutes(1);

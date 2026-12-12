@@ -72,6 +72,7 @@ impl SourceLoader {
         uncovered: &HashSet<ContextItemKey>,
     ) {
         let previous_rows = self.items.len();
+        let previous_bytes = self.cached_bytes;
         let scope = Scope::from(source);
         if self.scope != Some(scope) {
             self.items.clear();
@@ -83,6 +84,7 @@ impl SourceLoader {
                     event = "responses.compaction.source_cache_invalidated",
                     reason = "scope_changed",
                     invalidated_rows = previous_rows,
+                    invalidated_bytes = previous_bytes,
                     "Responses source cache invalidated"
                 );
             }
@@ -107,7 +109,9 @@ impl SourceLoader {
                 event = "responses.compaction.source_cache_invalidated",
                 reason = "covered_missing_or_changed",
                 invalidated_rows = previous_rows.saturating_sub(self.items.len()),
+                invalidated_bytes = previous_bytes.saturating_sub(self.cached_bytes),
                 cached_rows = self.items.len(),
+                cached_bytes = self.cached_bytes,
                 "Responses source cache entries invalidated"
             );
         }
@@ -157,7 +161,9 @@ impl SourceLoader {
                 cache_hits = stats.cache_hits,
                 fetch_batches = stats.fetch_batches,
                 fetched_rows = stats.fetched_rows,
+                fetched_bytes = stats.fetched_bytes,
                 cached_rows = self.items.len(),
+                cached_bytes = self.cached_bytes,
                 elapsed_ms = telemetry::elapsed_ms(started),
                 "Responses source payload load completed"
             ),
@@ -168,6 +174,7 @@ impl SourceLoader {
                 cache_hits = stats.cache_hits,
                 fetch_batches = stats.fetch_batches,
                 fetched_rows = stats.fetched_rows,
+                fetched_bytes = stats.fetched_bytes,
                 elapsed_ms = telemetry::elapsed_ms(started),
                 "Responses source payload load failed"
             ),

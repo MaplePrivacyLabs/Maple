@@ -326,6 +326,7 @@ async fn get_project_oauth_client(
             if let Some(ref mut settings) = apple_settings {
                 if !settings.client_id.ends_with(".services") {
                     settings.client_id = format!("{}.services", settings.client_id);
+                    debug!("Modified Apple client ID for OAuth client");
                 }
             }
 
@@ -586,6 +587,7 @@ pub async fn oauth_callback(
     Extension(session_id): Extension<TransportSession>,
     provider_name: &str,
 ) -> Result<Response, ApiError> {
+    debug!("Received OAuth callback code and state");
     // Decode and parse the state
     let state_json = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(&callback_request.state)
@@ -626,6 +628,7 @@ pub async fn oauth_callback(
     };
 
     // Get project (we can trust the client_id now since we validated it against our stored state)
+    debug!("Resolving project from validated OAuth state");
     let project = app_state
         .get_org_project_by_client_id(state.client_id)
         .map_err(|_| {
@@ -643,6 +646,7 @@ pub async fn oauth_callback(
     .await?;
 
     // Exchange the code for an access token
+    debug!("Exchanging authorization code for access token with provider: {provider_name}");
     // Return both the token and the ID token for Apple
     let (token, apple_id_token): (
         StandardTokenResponse<EmptyExtraTokenFields, BasicTokenType>,
@@ -854,6 +858,7 @@ pub async fn oauth_callback(
         (token, None)
     };
 
+    debug!("Successfully obtained {provider_name} token");
     let access_token = token.access_token().secret().to_string();
 
     // Fetch user information and find or create the user
@@ -947,6 +952,7 @@ pub async fn oauth_callback(
             // This is because Apple requires Services ID for web flow, not App ID
             if !client_id.ends_with(".services") {
                 client_id = format!("{}.services", client_id);
+                debug!("Modified Apple client ID for web flow");
             }
 
             // For Apple, we need to extract the ID token from the token exchange response
@@ -1016,6 +1022,7 @@ async fn fetch_github_user(
     let client = crate::http_client::client();
     let user_url = &github_provider.user_info_url;
 
+    debug!("Sending request to GitHub API");
     let response = client
         .get(user_url)
         .header("Authorization", format!("token {}", access_token))
@@ -1054,6 +1061,7 @@ async fn fetch_github_user(
     // sign in without an email; new accounts require a verified address.
     github_user.email = None;
     let emails_url = "https://api.github.com/user/emails";
+    debug!("Fetching GitHub user emails");
     let emails_response = match client
         .get(emails_url)
         .header("Authorization", format!("token {}", access_token))
@@ -1130,6 +1138,7 @@ async fn fetch_google_user(
     let client = crate::http_client::client();
     let user_url = &google_provider.user_info_url;
 
+    debug!("Sending request to Google API");
     let response = client
         .get(user_url)
         .header(AUTHORIZATION, format!("Bearer {}", access_token))
