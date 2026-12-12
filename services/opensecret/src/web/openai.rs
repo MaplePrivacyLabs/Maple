@@ -59,12 +59,12 @@ use chrono::Utc;
 use futures::StreamExt;
 use reqwest::Method;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
@@ -3429,21 +3429,31 @@ async fn proxy_model_catalog(
 }
 
 const TRANSCRIPTION_BILLING_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_CONCURRENT_PER_AUDIO_ROUTE: usize = 4;
 
 /// Speech and transcription each have an independent pool. Hold capacity from
 /// provider send through response collection. Cancellation releases both the
 /// account and global slot without leaving a waiting queue.
 struct AudioAdmission {
-    accounts: Mutex<HashSet<Uuid>>,
-    permits: Arc<Semaphore>,
+    accounts: Mutex<HashMap<Uuid, usize>>,
+    per_account: usize,
+    per_process: usize,
 }
 
 impl AudioAdmission {
-    fn new() -> Self {
+    fn transcription() -> Self {
         Self {
-            accounts: Mutex::new(HashSet::new()),
-            permits: Arc::new(Semaphore::new(MAX_CONCURRENT_PER_AUDIO_ROUTE)),
+            accounts: Mutex::default(),
+            per_account: 1,
+            per_process: 4,
+        }
+    }
+
+    fn tts() -> Self {
+        // Switching messages in Work can leave an earlier synthesis in flight.
+        Self {
+            accounts: Mutex::default(),
+            per_account: 4,
+            per_process: 16,
         }
     }
 
@@ -3452,19 +3462,18 @@ impl AudioAdmission {
             .accounts
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if accounts.contains(&account) {
+        if accounts.get(&account).copied().unwrap_or_default() >= self.per_account {
             return Err(ApiError::TooManyRequests);
         }
-        let permit = self
-            .permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| ApiError::ServiceUnavailable)?;
-        accounts.insert(account);
+        // At most 16 active accounts. Both limits use the same locked counts
+        // so releasing a permit restores account and process capacity together.
+        if accounts.values().sum::<usize>() >= self.per_process {
+            return Err(ApiError::ServiceUnavailable);
+        }
+        *accounts.entry(account).or_default() += 1;
         Ok(AudioPermit {
             admission: self,
             account,
-            _permit: permit,
         })
     }
 }
@@ -3472,16 +3481,21 @@ impl AudioAdmission {
 struct AudioPermit<'a> {
     admission: &'a AudioAdmission,
     account: Uuid,
-    _permit: OwnedSemaphorePermit,
 }
 
 impl Drop for AudioPermit<'_> {
     fn drop(&mut self) {
-        self.admission
+        let mut accounts = self
+            .admission
             .accounts
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(&self.account);
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(active) = accounts.get_mut(&self.account) {
+            *active -= 1;
+            if *active == 0 {
+                accounts.remove(&self.account);
+            }
+        }
     }
 }
 
@@ -3541,37 +3555,40 @@ mod transcription_access_tests {
     }
 
     #[test]
-    fn admission_bounds_accounts_and_global_work_and_releases_on_drop() {
-        let admission = AudioAdmission::new();
-        let first_account = Uuid::new_v4();
-        let first = admission.try_acquire(first_account).expect("first account");
-        assert!(matches!(
-            admission.try_acquire(first_account),
-            Err(ApiError::TooManyRequests)
-        ));
-        let others = (1..MAX_CONCURRENT_PER_AUDIO_ROUTE)
-            .map(|_| {
-                admission
-                    .try_acquire(Uuid::new_v4())
-                    .expect("available capacity")
-            })
-            .collect::<Vec<_>>();
-        assert!(matches!(
-            admission.try_acquire(Uuid::new_v4()),
-            Err(ApiError::ServiceUnavailable)
-        ));
-        drop(first);
-        let again = admission
-            .try_acquire(first_account)
-            .expect("released account and capacity");
-        drop((again, others));
-        assert!(admission.accounts.lock().unwrap().is_empty());
+    fn audio_admission_enforces_each_routes_account_and_process_limits() {
+        for (admission, per_account, per_process) in [
+            (AudioAdmission::tts(), 4, 16),
+            (AudioAdmission::transcription(), 1, 4),
+        ] {
+            let account = Uuid::new_v4();
+            let mut active = (0..per_account)
+                .map(|_| admission.try_acquire(account).unwrap())
+                .collect::<Vec<_>>();
+            assert!(matches!(
+                admission.try_acquire(account),
+                Err(ApiError::TooManyRequests)
+            ));
+            active.extend(
+                (per_account..per_process).map(|_| admission.try_acquire(Uuid::new_v4()).unwrap()),
+            );
+            assert!(matches!(
+                admission.try_acquire(Uuid::new_v4()),
+                Err(ApiError::ServiceUnavailable)
+            ));
+            drop(active.remove(0));
+            active.push(admission.try_acquire(account).unwrap());
+            drop(active);
+            assert!(admission.accounts.lock().unwrap().is_empty());
+        }
     }
 
     #[tokio::test]
-    async fn cancelling_work_releases_account_and_capacity() {
-        let admission = Arc::new(AudioAdmission::new());
+    async fn cancelling_one_synthesis_releases_only_its_own_slot() {
+        let admission = Arc::new(AudioAdmission::tts());
         let account = Uuid::new_v4();
+        let _playing = (0..3)
+            .map(|_| admission.try_acquire(account).unwrap())
+            .collect::<Vec<_>>();
         let owned = admission.clone();
         let (started, ready) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
@@ -3580,9 +3597,17 @@ mod transcription_access_tests {
             std::future::pending::<()>().await;
         });
         ready.await.expect("work started");
+        assert!(matches!(
+            admission.try_acquire(account),
+            Err(ApiError::TooManyRequests)
+        ));
         task.abort();
         assert!(task.await.expect_err("aborted").is_cancelled());
-        assert!(admission.try_acquire(account).is_ok());
+        let _replacement = admission.try_acquire(account).unwrap();
+        assert!(matches!(
+            admission.try_acquire(account),
+            Err(ApiError::TooManyRequests)
+        ));
     }
 }
 
@@ -3608,7 +3633,7 @@ async fn proxy_transcription(
 
     static ADMISSION: OnceLock<AudioAdmission> = OnceLock::new();
     let _permit = ADMISSION
-        .get_or_init(AudioAdmission::new)
+        .get_or_init(AudioAdmission::transcription)
         .try_acquire(user.uuid)?;
     let prepared = transcription::prepare(request).map_err(ApiError::Transcription)?;
     let provider = state
@@ -3660,7 +3685,7 @@ async fn proxy_tts(
 
     static ADMISSION: OnceLock<AudioAdmission> = OnceLock::new();
     let _permit = ADMISSION
-        .get_or_init(AudioAdmission::new)
+        .get_or_init(AudioAdmission::tts)
         .try_acquire(user.uuid)?;
     let proxy_config = state.proxy_router.get_tinfoil_proxy();
     let request_body =

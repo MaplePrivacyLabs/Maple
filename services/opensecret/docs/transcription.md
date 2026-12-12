@@ -60,8 +60,12 @@ timeout alone does not increase an upstream gateway's deadline.
 
 `POST /v1/audio/speech` checks the paid plan and current usage permission for
 the caller’s JWT or API key. A billing outage fails closed. This check does
-not deduct credits. The backend admits 30 speech requests per account in a
-rolling minute, with one active synthesis per account and four per process.
+not deduct credits. Each backend process admits 60 speech requests per account
+in a rolling minute. Up to four syntheses can run at once per account and 16
+per process. This lets a new message start while an earlier synthesis finishes
+after the user switches messages. The backend returns HTTP 429 when the account
+reaches either limit and HTTP 503 when the process has no free speech slots.
+Transcription uses separate limits.
 
 Research and Maple Work prepare sequential chunks of up to 300 words. Each
 request keeps the existing limit of 100,000 Unicode characters including spaces.

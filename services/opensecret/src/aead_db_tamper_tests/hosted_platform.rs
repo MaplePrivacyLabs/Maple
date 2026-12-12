@@ -119,6 +119,47 @@ async fn db_hosted_boot_uses_migrated_identity_and_never_reseeds_missing_setting
             redirect_url: format!("https://example.test/callback/{name}"),
             ..Default::default()
         };
+        let apple_settings = AppleOAuthSettings {
+            client_id: "com.example.fixture".into(),
+            redirect_url: "https://example.test/callback/apple".into(),
+            team_id: Some("TEAM123456".into()),
+            key_id: Some("KEY1234567".into()),
+            ..Default::default()
+        };
+        let key = secp256k1::SecretKey::from_slice(&state.enclave_key).unwrap();
+
+        // A leftover encrypted placeholder must only block boot when Apple is enabled.
+        let stale = NewOrgProjectSecret::new(
+            project.id,
+            PROJECT_APPLE_OAUTH_SECRET.into(),
+            encrypt_with_key(&key, STANDARD.encode("invalid PEM").as_bytes()).await,
+        );
+        let stale_id = diesel::insert_into(org_project_secrets::table)
+            .values(&stale)
+            .returning(org_project_secrets::id)
+            .get_result::<i32>(conn)
+            .unwrap();
+        for enabled in [false, true] {
+            let setting = NewProjectSetting::new_oauth_settings(
+                project.id,
+                OAuthSettings {
+                    apple_oauth_enabled: enabled,
+                    apple_oauth_settings: Some(apple_settings.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .insert(conn)
+            .unwrap();
+            assert_eq!(state.discover_hosted_settings().is_ok(), !enabled);
+            diesel::delete(project_settings::table.find(setting.id))
+                .execute(conn)
+                .unwrap();
+        }
+        diesel::delete(org_project_secrets::table.find(stale_id))
+            .execute(conn)
+            .unwrap();
+
         let oauth = NewProjectSetting::new_oauth_settings(
             project.id,
             OAuthSettings {
@@ -127,13 +168,7 @@ async fn db_hosted_boot_uses_migrated_identity_and_never_reseeds_missing_setting
                 apple_oauth_enabled: true,
                 google_oauth_settings: Some(provider("google")),
                 github_oauth_settings: Some(provider("github")),
-                apple_oauth_settings: Some(AppleOAuthSettings {
-                    client_id: "com.example.fixture".into(),
-                    redirect_url: "https://example.test/callback/apple".into(),
-                    team_id: Some("TEAM123456".into()),
-                    key_id: Some("KEY1234567".into()),
-                    ..Default::default()
-                }),
+                apple_oauth_settings: Some(apple_settings),
             },
         )
         .unwrap()
@@ -141,7 +176,6 @@ async fn db_hosted_boot_uses_migrated_identity_and_never_reseeds_missing_setting
         .unwrap();
 
         let (apple, _) = crate::apple_signin::generate_test_ec_keypair_pems();
-        let key = secp256k1::SecretKey::from_slice(&state.enclave_key).unwrap();
         let mut rows = Vec::new();
         for (name, secret) in [
             (PROJECT_GOOGLE_OAUTH_SECRET, "synthetic-google".to_string()),

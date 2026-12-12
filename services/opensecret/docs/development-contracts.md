@@ -288,14 +288,18 @@ Free and a Pro account before rollout. The disposable database tests also
 exercise the hosted router with the same signing key and pre-existing wraps.
 
 Hosted startup validates the approved Resend sender and complete verification
-base URL, reads existing project settings and decrypts each configured OAuth
-credential once for discovery. An enabled provider needs its stored credential.
-Each fingerprint event has an environment, project, provider, filtered Nix
-source identity and `pin_v1`. Record the event alongside the deployment's Git
-revision and enclave measurement. Source identity covers the server build
-inputs selected by the flake. Do not embed the monorepo HEAD in the image,
-since unrelated commits would then change its measurement. A non-Nix build
-reports `local-build`. Discovery does not enforce a pin.
+base URL. It reads the project's OAuth settings and decrypts each enabled
+provider's stored credential once for discovery. Missing or invalid credentials
+for enabled providers stop startup. Disabled providers are skipped before
+credential lookup and produce no fingerprint, even if an old row remains.
+
+Record each fingerprint event (environment, project, provider, `source` and
+`pin_v1`) alongside the deployment's Git revision and enclave measurement.
+The Nix build computes `source` as the SHA-256 digest of the filtered server
+source's store basename. This keeps unrelated commits from changing the image
+measurement and avoids embedding a Nix reference to the source tree. The
+package build rejects the filtered source as a runtime dependency. A non-Nix
+build reports `local-build`. Discovery does not enforce a pin.
 
 Only a verified Maple organization owner can use the hosted platform account,
 read bounded metadata or update the approved email settings. Public platform

@@ -150,15 +150,14 @@ impl AppState {
                 oauth.apple_oauth_enabled,
             ),
         ] {
-            let Some(secret) = self
+            // A disabled provider can retain credentials from an earlier setup.
+            if !enabled {
+                continue;
+            }
+            let secret = self
                 .db
                 .get_org_project_secret_by_key_name_and_project(name, project.project_id)?
-            else {
-                if enabled {
-                    return Err(invalid_config());
-                }
-                continue;
-            };
+                .ok_or_else(invalid_config)?;
             let raw = Zeroizing::new(
                 crate::encrypt::decrypt_with_key(&key, &secret.secret_enc)
                     .map_err(|_| invalid_config())?,
