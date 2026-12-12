@@ -1524,7 +1524,6 @@ chat-folder-shown = 표시된 폴더: { $path }
 chat-full-output = 전체 출력 보기
 chat-conversation = 대화
 chat-history-loading = 기록 불러오는 중…
-chat-history-newer = 최신 메시지 불러오기
 chat-jump-latest = 최신으로 이동
 chat-image-unavailable = 이미지를 사용할 수 없음
 chat-background = 백그라운드

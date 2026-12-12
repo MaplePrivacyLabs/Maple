@@ -36,6 +36,9 @@ pub(super) struct TranscriptPages {
     /// The row count older history was last requested for near the top.
     /// Leaving the top rearms it, so a failure is not retried every frame.
     pub top_load: Option<usize>,
+    /// The same for newer history near the bottom of a window that
+    /// dropped its newest rows.
+    pub bottom_load: Option<usize>,
     /// The host had to omit or shorten some of the live overlay in its page.
     pub snapshot_partial: bool,
     /// Highest host revision skipped because the UI held an older window.
@@ -227,7 +230,7 @@ impl ChatScreen {
         if self.pages.loading
             || (older && !self.pages.before)
             || (!older && !self.pages.after)
-            || (older && self.list_state.is_scrollbar_dragging())
+            || self.list_state.is_scrollbar_dragging()
         {
             return;
         }
@@ -295,8 +298,12 @@ impl ChatScreen {
         // A reset clears GPUI's frozen drag height while the scrollbar
         // still holds its original thumb coordinates. Drop the reply and
         // rearm prefetch instead; mouse-up renders and fetches it again.
-        if older && self.list_state.is_scrollbar_dragging() {
-            self.pages.top_load = None;
+        if self.list_state.is_scrollbar_dragging() {
+            if older {
+                self.pages.top_load = None;
+            } else {
+                self.pages.bottom_load = None;
+            }
             return;
         }
         if self.pages.epoch != Some(page.rows_epoch) {
@@ -319,7 +326,11 @@ impl ChatScreen {
         }
         let recover_at_tail =
             !older && !self.pages.after && self.pages.has_missed_live() && following_tail;
-        let anchor = self.history_page_anchor(recover_at_tail);
+        let anchor = self.history_page_anchor(recover_at_tail).or_else(|| {
+            (!older && !recover_at_tail)
+                .then(|| self.first_row_on_screen())
+                .flatten()
+        });
         let known: HashSet<_> = self.timeline.iter().map(|item| item.id.as_str()).collect();
         items.retain(|item| !known.contains(item.id.as_str()));
         if older {
@@ -350,6 +361,23 @@ impl ChatScreen {
         } else {
             self.scroll_anchor()
         }
+    }
+
+    /// At its end the list names no row to hold, so a page appended there
+    /// would carry the reader past every row it adds. Hold the first row on
+    /// screen instead, as a turn opening its steps does.
+    fn first_row_on_screen(&self) -> Option<(String, ListOffset)> {
+        let (first, _, into) = self.painted_rows.get()?;
+        let item = self.timeline.get(first)?;
+        // In a window shorter than the viewport the first row starts below
+        // its top; hold it at the top rather than letting the list follow.
+        Some((
+            item.id.clone(),
+            ListOffset {
+                item_ix: first,
+                offset_in_item: into.max(gpui::px(0.)),
+            },
+        ))
     }
 
     pub(super) fn scroll_anchor(&self) -> Option<(String, ListOffset)> {
@@ -830,6 +858,78 @@ mod tests {
                 assert!(!chat.list_state.is_following_tail());
                 assert!(!chat.reload_pending, "no recovery before the live tail");
             }
+        });
+    }
+
+    /// At the very end the list names no row (its scroll top is past the
+    /// last one), which is where the bottom of a trimmed window loads its
+    /// next page. The first row on screen holds the reader instead.
+    #[gpui::test]
+    fn a_forward_page_at_the_list_end_holds_the_first_row_on_screen(cx: &mut gpui::TestAppContext) {
+        let chat = chat_with_task(cx);
+        chat.update(cx, |chat, cx| {
+            chat.replace_timeline(vec![stored(100, "Next row to read")]);
+            chat.pages.epoch = Some(0);
+            chat.pages.after = true;
+            chat.list_state.set_follow_mode(gpui::FollowMode::Tail);
+            assert!(chat.list_state.is_following_tail());
+            assert!(chat.scroll_anchor().is_none(), "the end names no row");
+            chat.painted_rows.set(Some((0, 1, gpui::px(23.))));
+
+            chat.apply_history_page(false, "task", history_page(101, Some("more")), cx);
+
+            assert_eq!(chat.timeline.len(), 2);
+            assert_eq!(
+                chat.list_state.logical_scroll_top(),
+                ListOffset {
+                    item_ix: 0,
+                    offset_in_item: gpui::px(23.),
+                },
+                "the page must not carry the reader past its rows"
+            );
+            assert!(!chat.list_state.is_following_tail());
+        });
+    }
+
+    #[gpui::test]
+    fn a_forward_page_in_a_short_window_holds_its_first_row(cx: &mut gpui::TestAppContext) {
+        let chat = chat_with_task(cx);
+        chat.update(cx, |chat, cx| {
+            chat.replace_timeline(vec![stored(100, "Next row to read")]);
+            chat.pages.epoch = Some(0);
+            chat.pages.after = true;
+            chat.list_state.set_follow_mode(gpui::FollowMode::Tail);
+            // Bottom-aligned and shorter than the viewport: the row starts
+            // below the top.
+            chat.painted_rows.set(Some((0, 1, gpui::px(-120.))));
+
+            chat.apply_history_page(false, "task", history_page(101, Some("more")), cx);
+
+            assert_eq!(
+                chat.list_state.logical_scroll_top(),
+                ListOffset {
+                    item_ix: 0,
+                    offset_in_item: gpui::px(0.),
+                }
+            );
+            assert!(!chat.list_state.is_following_tail());
+        });
+    }
+
+    #[gpui::test]
+    fn a_newer_page_landing_mid_drag_is_retried_after_release(cx: &mut gpui::TestAppContext) {
+        let chat = chat_with_task(cx);
+        chat.update(cx, |chat, cx| {
+            chat.replace_timeline(vec![stored(100, "Current")]);
+            chat.pages.epoch = Some(0);
+            chat.pages.after = true;
+            chat.pages.bottom_load = Some(1);
+            chat.list_state.scrollbar_drag_started();
+
+            chat.apply_history_page(false, "task", history_page(101, Some("more")), cx);
+
+            assert_eq!(chat.timeline.len(), 1, "the drag's list is untouched");
+            assert_eq!(chat.pages.bottom_load, None, "mouse-up asks again");
         });
     }
 
