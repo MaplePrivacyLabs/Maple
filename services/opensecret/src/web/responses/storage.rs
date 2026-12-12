@@ -146,8 +146,16 @@ fn create_assistant_message_if_missing(
                 created_at,
             })
             .map(|_| ())
-            .map_err(|e| format!("Failed to create assistant message: {:?}", e)),
-        Err(e) => Err(format!("Failed to look up assistant message: {:?}", e)),
+            .map_err(|e| {
+                format!(
+                    "Failed to create assistant message: {}",
+                    super::compaction::telemetry::db_error_category(&e)
+                )
+            }),
+        Err(e) => Err(format!(
+            "Failed to look up assistant message: {}",
+            super::compaction::telemetry::db_error_category(&e)
+        )),
     }
 }
 
@@ -199,7 +207,10 @@ fn update_terminal_response_status(
                 Err(e) => {
                     error!(
                         "Failed to read authoritative response {} ({}) status after {}: {:?}",
-                        response_id, response_uuid, reason, e
+                        response_id,
+                        response_uuid,
+                        reason,
+                        super::compaction::telemetry::db_error_category(&e)
                     );
                     Err("Failed to read authoritative terminal response status".to_string())
                 }
@@ -208,7 +219,11 @@ fn update_terminal_response_status(
         Err(e) => {
             error!(
                 "Failed to update response {} ({}) status to {:?} after {}: {:?}",
-                response_id, response_uuid, status, reason, e
+                response_id,
+                response_uuid,
+                status,
+                reason,
+                super::compaction::telemetry::db_error_category(&e)
             );
             Err("Failed to persist terminal response status".to_string())
         }
@@ -237,7 +252,12 @@ async fn finalize_assistant_message(
         finish_reason,
     )
     .map(|_| ())
-    .map_err(|e| format!("Failed to update assistant message: {:?}", e))
+    .map_err(|e| {
+        format!(
+            "Failed to update assistant message: {}",
+            super::compaction::telemetry::db_error_category(&e)
+        )
+    })
 }
 
 fn create_reasoning_item_if_missing(
@@ -264,8 +284,16 @@ fn create_reasoning_item_if_missing(
                 created_at,
             })
             .map(|_| ())
-            .map_err(|e| format!("Failed to create reasoning item: {:?}", e)),
-        Err(e) => Err(format!("Failed to look up reasoning item: {:?}", e)),
+            .map_err(|e| {
+                format!(
+                    "Failed to create reasoning item: {}",
+                    super::compaction::telemetry::db_error_category(&e)
+                )
+            }),
+        Err(e) => Err(format!(
+            "Failed to look up reasoning item: {}",
+            super::compaction::telemetry::db_error_category(&e)
+        )),
     }
 }
 
@@ -289,7 +317,12 @@ async fn finalize_reasoning_item(
         status.to_string(),
     )
     .map(|_| ())
-    .map_err(|e| format!("Failed to update reasoning item: {:?}", e))
+    .map_err(|e| {
+        format!(
+            "Failed to update reasoning item: {}",
+            super::compaction::telemetry::db_error_category(&e)
+        )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -304,8 +337,12 @@ async fn persist_tool_call(
     arguments: serde_json::Value,
     created_at: chrono::DateTime<chrono::Utc>,
 ) -> Result<(), String> {
-    let arguments_json = serde_json::to_string(&arguments)
-        .map_err(|e| format!("Failed to serialize tool arguments: {:?}", e))?;
+    let arguments_json = serde_json::to_string(&arguments).map_err(|e| {
+        format!(
+            "Failed to serialize tool arguments: {}",
+            crate::log_redaction::JsonErrorSummary(&e)
+        )
+    })?;
     let arguments_enc = encrypt_with_key(user_key, arguments_json.as_bytes()).await;
 
     db.create_tool_call(NewToolCall {
@@ -320,7 +357,12 @@ async fn persist_tool_call(
         created_at,
     })
     .map(|_| ())
-    .map_err(|e| format!("Failed to persist tool_call: {:?}", e))
+    .map_err(|e| {
+        format!(
+            "Failed to persist tool_call: {}",
+            super::compaction::telemetry::db_error_category(&e)
+        )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -351,7 +393,10 @@ async fn persist_tool_call_if_missing(
             )
             .await
         }
-        Err(e) => Err(format!("Failed to look up tool_call: {:?}", e)),
+        Err(e) => Err(format!(
+            "Failed to look up tool_call: {}",
+            super::compaction::telemetry::db_error_category(&e)
+        )),
     }
 }
 
@@ -369,7 +414,12 @@ async fn persist_tool_output(
 ) -> Result<(), String> {
     let tool_call_fk = db
         .get_tool_call_by_uuid(tool_call_id, user_id)
-        .map_err(|e| format!("Tool call not found in database: {:?}", e))?
+        .map_err(|e| {
+            format!(
+                "Tool call not found in database: {}",
+                super::compaction::telemetry::db_error_category(&e)
+            )
+        })?
         .id;
     let output_enc = encrypt_with_key(user_key, output.as_bytes()).await;
 
@@ -386,7 +436,12 @@ async fn persist_tool_output(
         created_at,
     })
     .map(|_| ())
-    .map_err(|e| format!("Failed to persist tool_output: {:?}", e))
+    .map_err(|e| {
+        format!(
+            "Failed to persist tool_output: {}",
+            super::compaction::telemetry::db_error_category(&e)
+        )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -417,7 +472,10 @@ async fn persist_tool_output_if_missing(
             )
             .await
         }
-        Err(e) => Err(format!("Failed to look up tool_output: {:?}", e)),
+        Err(e) => Err(format!(
+            "Failed to look up tool_output: {}",
+            super::compaction::telemetry::db_error_category(&e)
+        )),
     }
 }
 
@@ -687,7 +745,7 @@ async fn persist_terminal_until_authoritative(
                 Err(e) => {
                     warn!(
                         "Failed to verify response existence after cleanup error: response_uuid={}, error={:?}",
-                        response_uuid, e
+                        response_uuid, super::compaction::telemetry::db_error_category(&e)
                     );
                     Err(cleanup_error)
                 }
@@ -769,7 +827,8 @@ pub async fn storage_task(
             } => {
                 debug!(
                     "Storage: message done {} with finish_reason={}",
-                    item_id, finish_reason
+                    item_id,
+                    crate::log_redaction::finish_reason(&finish_reason)
                 );
                 let (created_at, content) = {
                     let pending = pending_messages.entry(item_id).or_default();
@@ -921,7 +980,7 @@ pub async fn storage_task(
                 name,
                 arguments,
             } => {
-                let tool_name = name.clone();
+                let tool_name = crate::log_redaction::tool(&name);
                 let tool_call_persist_started = Instant::now();
                 debug!(
                     "Storage: persisting tool_call {} ({}) for response {}",

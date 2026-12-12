@@ -2,7 +2,7 @@ use crate::{
     models::{
         org_memberships::OrgRole,
         org_project_secrets::NewOrgProjectSecret,
-        org_projects::NewOrgProject,
+        org_projects::{NewOrgProject, OrgProject},
         platform_users::PlatformUser,
         project_settings::{EmailSettings, OAuthSettings},
     },
@@ -147,10 +147,7 @@ async fn create_project(
         .is_some()
     {
         // Project with this name already exists
-        error!(
-            "Project with name '{}' already exists in this organization",
-            &create_request.name
-        );
+        error!("Project name already in use in this organization");
         return Err(ApiError::BadRequest);
     }
 
@@ -178,6 +175,40 @@ async fn create_project(
     encrypt_response(&data, &session_id, &response).await
 }
 
+/// All retained project reads pass through the same scope check. Hosted
+/// identifiers are checked before querying arbitrary organizations/projects.
+fn readable_project(
+    state: &AppState,
+    user: &PlatformUser,
+    org_uuid: Uuid,
+    project_uuid: Uuid,
+) -> Result<OrgProject, ApiError> {
+    let org_id = if let Some(maple) = state.hosted {
+        if org_uuid != maple.org_uuid || project_uuid != maple.project_uuid {
+            return Err(ApiError::NotFound);
+        }
+        maple.org_id
+    } else {
+        let org = state
+            .db
+            .get_org_by_uuid(org_uuid)
+            .map_err(|_| ApiError::NotFound)?;
+        state
+            .db
+            .get_org_membership_by_platform_user_and_org(user.uuid, org.id)
+            .map_err(|_| ApiError::Unauthorized)?;
+        org.id
+    };
+    let project = state
+        .db
+        .get_org_project_by_uuid(project_uuid)
+        .map_err(|_| ApiError::NotFound)?;
+    if project.org_id != org_id || state.hosted.is_some_and(|maple| !maple.matches(&project)) {
+        return Err(ApiError::NotFound);
+    }
+    Ok(project)
+}
+
 async fn list_projects(
     State(data): State<Arc<AppState>>,
     Extension(platform_user): Extension<PlatformUser>,
@@ -186,23 +217,23 @@ async fn list_projects(
 ) -> Result<Response, ApiError> {
     debug!("Listing projects");
 
-    // Get org by UUID
-    let org = data
-        .db
-        .get_org_by_uuid(org_id)
-        .map_err(|_| ApiError::NotFound)?;
-
-    // Verify user has any role in the org
-    let _membership = data
-        .db
-        .get_org_membership_by_platform_user_and_org(platform_user.uuid, org.id)
-        .map_err(|_| ApiError::Unauthorized)?;
-
-    // Get all projects
-    let projects = data.db.get_all_org_projects_for_org(org.id).map_err(|e| {
-        error!("Failed to get projects: {:?}", e);
-        ApiError::InternalServerError
-    })?;
+    let projects = if let Some(maple) = data.hosted {
+        vec![readable_project(
+            &data,
+            &platform_user,
+            org_id,
+            maple.project_uuid,
+        )?]
+    } else {
+        let org = data
+            .db
+            .get_org_by_uuid(org_id)
+            .map_err(|_| ApiError::NotFound)?;
+        data.db
+            .get_org_membership_by_platform_user_and_org(platform_user.uuid, org.id)
+            .map_err(|_| ApiError::Unauthorized)?;
+        data.db.get_all_org_projects_for_org(org.id)?
+    };
 
     let response: Vec<ProjectResponse> = projects
         .into_iter()
@@ -270,10 +301,7 @@ async fn update_project(
                 .is_some()
         {
             // Project with this name already exists
-            error!(
-                "Project with name '{}' already exists in this organization",
-                &name
-            );
+            error!("Project name already in use in this organization");
             return Err(ApiError::BadRequest);
         }
         updated_project.name = name;
@@ -310,28 +338,7 @@ async fn get_project(
 ) -> Result<Response, ApiError> {
     debug!("Getting project");
 
-    // Get org and project by UUID
-    let org = data
-        .db
-        .get_org_by_uuid(org_id)
-        .map_err(|_| ApiError::NotFound)?;
-
-    // Verify user has any role in the org (read access is allowed for all roles)
-    let _membership = data
-        .db
-        .get_org_membership_by_platform_user_and_org(platform_user.uuid, org.id)
-        .map_err(|_| ApiError::Unauthorized)?;
-
-    let project = data
-        .db
-        .get_org_project_by_uuid(project_id)
-        .map_err(|_| ApiError::NotFound)?;
-
-    // Ensure project belongs to org
-    if project.org_id != org.id {
-        error!("Project does not belong to organization");
-        return Err(ApiError::NotFound);
-    }
+    let project = readable_project(&data, &platform_user, org_id, project_id)?;
 
     // Return the project response
     let response = ProjectResponse {
@@ -481,37 +488,17 @@ async fn list_secrets(
 ) -> Result<Response, ApiError> {
     debug!("Listing project secrets");
 
-    // Get org and project by UUID
-    let org = data
-        .db
-        .get_org_by_uuid(org_id)
-        .map_err(|_| ApiError::NotFound)?;
+    let project = readable_project(&data, &platform_user, org_id, project_id)?;
 
-    let project = data.db.get_org_project_by_uuid(project_id).map_err(|_| {
-        error!("Project not found");
-        ApiError::NotFound
-    })?;
-
-    // Ensure project belongs to org
-    if project.org_id != org.id {
-        error!("Project does not belong to organization");
-        return Err(ApiError::NotFound);
-    }
-
-    // Verify user has any role in the org
-    let _membership = data
-        .db
-        .get_org_membership_by_platform_user_and_org(platform_user.uuid, org.id)
-        .map_err(|_| ApiError::Unauthorized)?;
-
-    // Get all secrets for the project
+    const HOSTED_KEYS: &[&str] = &[
+        super::common::PROJECT_RESEND_API_KEY,
+        super::common::PROJECT_GITHUB_OAUTH_SECRET,
+        super::common::PROJECT_GOOGLE_OAUTH_SECRET,
+        super::common::PROJECT_APPLE_OAUTH_SECRET,
+    ];
     let secrets = data
         .db
-        .get_all_org_project_secrets_for_project(project.id)
-        .map_err(|e| {
-            error!("Failed to get project secrets: {:?}", e);
-            ApiError::InternalServerError
-        })?;
+        .project_secret_metadata(project.id, data.hosted.map(|_| HOSTED_KEYS))?;
 
     let response: Vec<SecretResponse> = secrets
         .into_iter()
@@ -595,28 +582,7 @@ async fn get_email_settings(
 ) -> Result<Response, ApiError> {
     debug!("Getting project email settings");
 
-    // Get org and project by UUID
-    let org = data
-        .db
-        .get_org_by_uuid(org_id)
-        .map_err(|_| ApiError::NotFound)?;
-
-    let project = data.db.get_org_project_by_uuid(project_id).map_err(|_| {
-        error!("Project not found");
-        ApiError::NotFound
-    })?;
-
-    // Ensure project belongs to org
-    if project.org_id != org.id {
-        error!("Project does not belong to organization");
-        return Err(ApiError::NotFound);
-    }
-
-    // Verify user has any role in the org
-    let _membership = data
-        .db
-        .get_org_membership_by_platform_user_and_org(platform_user.uuid, org.id)
-        .map_err(|_| ApiError::Unauthorized)?;
+    let project = readable_project(&data, &platform_user, org_id, project_id)?;
 
     // Get email settings
     let settings = data
@@ -645,49 +611,42 @@ async fn update_email_settings(
         return Err(ApiError::BadRequest);
     }
 
-    // Get org and project by UUID
-    let org = data
-        .db
-        .get_org_by_uuid(org_id)
-        .map_err(|_| ApiError::NotFound)?;
-
-    let project = data.db.get_org_project_by_uuid(project_id).map_err(|_| {
-        error!("Project not found");
-        ApiError::NotFound
-    })?;
-
-    // Ensure project belongs to org
-    if project.org_id != org.id {
-        error!("Project does not belong to organization");
-        return Err(ApiError::NotFound);
-    }
-
-    // Verify user has admin or owner role
-    let membership = data
-        .db
-        .get_org_membership_by_platform_user_and_org(platform_user.uuid, org.id)
-        .map_err(|_| ApiError::Unauthorized)?;
-
-    let role: OrgRole = membership.role.into();
-    if !matches!(role, OrgRole::Owner | OrgRole::Admin) {
-        return Err(ApiError::Unauthorized);
-    }
-
-    // Create email settings
     let email_settings = EmailSettings {
         provider: update_request.provider,
         send_from: update_request.send_from,
         email_verification_url: update_request.email_verification_url,
     };
+    crate::email::validate_email_settings(&data.app_mode, &email_settings)
+        .map_err(|_| ApiError::BadRequest)?;
 
-    // Update settings and get the result back
-    let settings = data
-        .db
-        .update_project_email_settings(project.id, email_settings)?;
+    let settings = if let Some(maple) = data.hosted {
+        if org_id != maple.org_uuid || project_id != maple.project_uuid {
+            return Err(ApiError::NotFound);
+        }
+        // Recheck authorization under lock, not only in the route middleware.
+        data.db
+            .update_hosted_email_settings(platform_user.uuid, &maple, email_settings)
+            .map_err(|err| match err {
+                crate::DBError::OrgProjectNotFound => ApiError::NotFound,
+                crate::DBError::OrgMembershipNotFound => ApiError::Unauthorized,
+                _ => ApiError::InternalServerError,
+            })?
+    } else {
+        let project = readable_project(&data, &platform_user, org_id, project_id)?;
+        let membership = data
+            .db
+            .get_org_membership_by_platform_user_and_org(platform_user.uuid, project.org_id)
+            .map_err(|_| ApiError::Unauthorized)?;
+        if !matches!(membership.get_role(), OrgRole::Owner | OrgRole::Admin) {
+            return Err(ApiError::Unauthorized);
+        }
+        data.db
+            .update_project_email_settings(project.id, email_settings)?
+    };
 
     // Get the updated settings from the database to return
-    let updated_settings = settings.get_email_settings().map_err(|e| {
-        error!("Failed to parse updated email settings: {:?}", e);
+    let updated_settings = settings.get_email_settings().map_err(|_| {
+        error!("Failed to parse updated email settings");
         ApiError::InternalServerError
     })?;
 
@@ -702,28 +661,7 @@ async fn get_oauth_settings(
 ) -> Result<Response, ApiError> {
     debug!("Getting project OAuth settings");
 
-    // Get org and project by UUID
-    let org = data
-        .db
-        .get_org_by_uuid(org_id)
-        .map_err(|_| ApiError::NotFound)?;
-
-    let project = data.db.get_org_project_by_uuid(project_id).map_err(|_| {
-        error!("Project not found");
-        ApiError::NotFound
-    })?;
-
-    // Ensure project belongs to org
-    if project.org_id != org.id {
-        error!("Project does not belong to organization");
-        return Err(ApiError::NotFound);
-    }
-
-    // Verify user has any role in the org
-    let _membership = data
-        .db
-        .get_org_membership_by_platform_user_and_org(platform_user.uuid, org.id)
-        .map_err(|_| ApiError::Unauthorized)?;
+    let project = readable_project(&data, &platform_user, org_id, project_id)?;
 
     // Get OAuth settings
     let settings = data
@@ -810,8 +748,8 @@ async fn update_oauth_settings(
         .update_project_oauth_settings(project.id, oauth_settings)?;
 
     // Get the updated settings from the database to return
-    let updated_settings = settings.get_oauth_settings().map_err(|e| {
-        error!("Failed to parse updated oauth settings: {:?}", e);
+    let updated_settings = settings.get_oauth_settings().map_err(|_| {
+        error!("Failed to parse updated oauth settings");
         ApiError::InternalServerError
     })?;
 

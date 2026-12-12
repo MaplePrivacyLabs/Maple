@@ -188,6 +188,10 @@ pub fn router(app_state: Arc<AppState>) -> Router<()> {
                 decrypt_request::<PlatformPasswordResetConfirmPayload>,
             )),
         )
+        .route_layer(from_fn_with_state(
+            app_state.clone(),
+            super::access::public_access,
+        ))
         .with_state(app_state)
 }
 
@@ -240,6 +244,9 @@ async fn login_internal_platform(
         .await
     {
         Ok(Some(platform_user)) => {
+            if !super::is_owner_or_local(&data, platform_user.uuid)? {
+                return Err(ApiError::InvalidUsernameOrPassword);
+            }
             // Generate tokens
             let access_token = NewToken::new_for_platform_user(
                 &platform_user,
@@ -379,6 +386,29 @@ pub async fn register_platform_user(
     result
 }
 
+fn platform_refresh_user(
+    data: &AppState,
+    token: &str,
+) -> Result<crate::models::platform_users::PlatformUser, ApiError> {
+    let claims =
+        crate::jwt::validate_token(token, data, crate::jwt::TRANSPORT_V2_PLATFORM_REFRESH)?;
+    let id = Uuid::parse_str(&claims.sub).map_err(|_| ApiError::InvalidJwt)?;
+    let user = data
+        .db
+        .get_platform_user_by_uuid(id)
+        .map_err(|error| match error {
+            crate::DBError::PlatformUserNotFound => ApiError::InvalidJwt,
+            _ => ApiError::InternalServerError,
+        })?;
+    if data.app_mode != crate::AppMode::Local {
+        data.rate_limits.platform_requests.check(user.uuid)?;
+        if !super::is_owner_or_local(data, user.uuid)? {
+            return Err(ApiError::Unauthorized);
+        }
+    }
+    Ok(user)
+}
+
 pub async fn refresh_platform_token(
     State(data): State<Arc<AppState>>,
     Decrypted(refresh_request): Decrypted<PlatformRefreshRequest>,
@@ -390,15 +420,7 @@ pub async fn refresh_platform_token(
         return Err(ApiError::BadRequest);
     }
 
-    let claims = crate::jwt::validate_token(
-        &refresh_request.refresh_token,
-        &data,
-        crate::jwt::TRANSPORT_V2_PLATFORM_REFRESH,
-    )?;
-    let platform_user_id = Uuid::parse_str(&claims.sub).map_err(|_| ApiError::InvalidJwt)?;
-
-    // Verify platform user still exists
-    let platform_user = data.db.get_platform_user_by_uuid(platform_user_id)?;
+    let platform_user = platform_refresh_user(&data, &refresh_request.refresh_token)?;
 
     // Generate new tokens
     let new_access_token =
@@ -424,7 +446,7 @@ pub async fn verify_platform_email(
     let verification = match data.db.get_platform_email_verification_by_code(code) {
         Ok(verification) => verification,
         Err(crate::db::DBError::PlatformEmailVerificationNotFound) => {
-            error!("Platform email verification code not found: {}", code);
+            error!("Platform email verification code not found");
             return Err(ApiError::BadRequest);
         }
         Err(e) => {
@@ -443,10 +465,7 @@ pub async fn verify_platform_email(
 
     // Check if verification is expired
     if verification.expires_at < Utc::now() {
-        error!(
-            "verification is expired for user: {}",
-            verification.platform_user_id
-        );
+        error!("Platform email verification expired");
         return Err(ApiError::BadRequest);
     }
 
@@ -472,8 +491,11 @@ pub async fn logout_platform_user(
 ) -> Result<Response, ApiError> {
     info!("Platform logout request received");
 
-    // TODO: Implement token invalidation logic here when needed
-    drop(logout_request.refresh_token);
+    // Authenticate the existing SDK logout payload. Durable revocation is
+    // separate from this route-access restriction.
+    if data.app_mode != crate::AppMode::Local {
+        platform_refresh_user(&data, &logout_request.refresh_token)?;
+    }
     let response = json!({ "message": "Logged out successfully" });
     let result = encrypt_response(&data, &session_id, &response).await;
     result
@@ -490,53 +512,13 @@ pub async fn platform_password_reset_request(
         return Err(ApiError::BadRequest);
     }
 
-    // Check if user exists and is not an OAuth-only user
-    match data.db.get_platform_user_by_email(&payload.email) {
-        Ok(Some(user)) => {
-            if user.password_enc.is_none() {
-                error!("OAuth-only platform user attempted to reset password");
-                // Still return success to not leak information about the account
-                let response = json!({
-                    "message": "If an account with that email exists, we have sent a password reset link."
-                });
-                return encrypt_response(&data, &session_id, &response).await;
-            }
-            // Past the account's budget, answer exactly as usual but create
-            // no further request and send no further email. This also bounds
-            // how many reset codes can be live for one account.
-            if data
-                .rate_limits
-                .platform_password_reset_request
-                .check(user.uuid)
-                .is_err()
-            {
-                let response = json!({
-                    "message": "If an account with that email exists, we have sent a password reset link."
-                });
-                return encrypt_response(&data, &session_id, &response).await;
-            }
-        }
-        Ok(None) => {
-            // User doesn't exist, but we don't want to leak this information
-            let response = json!({
-                "message": "If an account with that email exists, we have sent a password reset link."
-            });
-            return encrypt_response(&data, &session_id, &response).await;
-        }
-        Err(e) => {
-            error!("Error in platform password reset request: {:?}", e);
-            return Err(ApiError::InternalServerError);
-        }
-    }
-
-    // Process the password reset request
-    let _ = data
-        .create_platform_password_reset_request(payload.email.clone(), payload.hashed_secret)
+    if data
+        .create_platform_password_reset_request(payload.email, payload.hashed_secret)
         .await
-        .map_err(|e| {
-            error!("Error in create_platform_password_reset_request: {:?}", e);
-            // We don't expose this error to the user
-        });
+        .is_err()
+    {
+        error!("Could not create platform password reset request");
+    }
 
     let response = json!({
         "message": "If an account with that email exists, we have sent a password reset link."
@@ -556,25 +538,8 @@ pub async fn platform_password_reset_confirm(
         return Err(ApiError::BadRequest);
     }
 
-    // Check if user exists and is not an OAuth-only user
-    match data.db.get_platform_user_by_email(&payload.email) {
-        Ok(Some(user)) => {
-            if user.password_enc.is_none() {
-                error!("OAuth-only platform user attempted to reset password");
-                return Err(ApiError::InvalidUsernameOrPassword);
-            }
-        }
-        Ok(None) => {
-            error!("Platform user not found in password reset confirm");
-            return Err(ApiError::InvalidUsernameOrPassword);
-        }
-        Err(e) => {
-            error!("Error in platform password reset confirm: {:?}", e);
-            return Err(ApiError::InternalServerError);
-        }
-    }
-
-    // Proceed with password reset confirmation
+    // Missing accounts, ineligible users and wrong proofs have the same
+    // response. Only a secret bound to a live request can consume its limit.
     data.confirm_platform_password_reset(
         payload.email,
         payload.alphanumeric_code,

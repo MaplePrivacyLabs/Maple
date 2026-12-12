@@ -12,7 +12,7 @@ use crate::models::oauth::{
 use crate::models::org_memberships::NewOrgMembership;
 use crate::models::org_memberships::{OrgMembership, OrgMembershipError, OrgMembershipWithUser};
 use crate::models::org_project_secrets::{
-    NewOrgProjectSecret, OrgProjectSecret, OrgProjectSecretError,
+    NewOrgProjectSecret, OrgProjectSecret, OrgProjectSecretError, SecretMetadata,
 };
 use crate::models::org_projects::{NewOrgProject, OrgProject, OrgProjectError};
 use crate::models::orgs::{NewOrg, Org, OrgError};
@@ -395,10 +395,11 @@ pub trait DBConnection {
         key_name: &str,
         project_id: i32,
     ) -> Result<Option<OrgProjectSecret>, DBError>;
-    fn get_all_org_project_secrets_for_project(
+    fn project_secret_metadata(
         &self,
         project_id: i32,
-    ) -> Result<Vec<OrgProjectSecret>, DBError>;
+        keys: Option<&[&str]>,
+    ) -> Result<Vec<SecretMetadata>, DBError>;
     fn update_org_project_secret(&self, secret: &OrgProjectSecret) -> Result<(), DBError>;
     fn delete_org_project_secret(&self, secret: &OrgProjectSecret) -> Result<(), DBError>;
 
@@ -420,6 +421,8 @@ pub trait DBConnection {
     fn create_platform_user(&self, new_user: NewPlatformUser) -> Result<PlatformUser, DBError>;
     fn get_platform_user_by_id(&self, id: i32) -> Result<PlatformUser, DBError>;
     fn get_platform_user_by_uuid(&self, uuid: Uuid) -> Result<PlatformUser, DBError>;
+    fn is_verified_platform_owner(&self, user: Uuid, org_id: i32) -> Result<bool, DBError>;
+    fn platform_organizations(&self, user: Uuid, org_id: Option<i32>) -> Result<Vec<Org>, DBError>;
     fn get_platform_user_by_email(&self, email: &str) -> Result<Option<PlatformUser>, DBError>;
     fn update_platform_user(&self, user: &PlatformUser) -> Result<(), DBError>;
     fn update_platform_user_password(
@@ -502,6 +505,13 @@ pub trait DBConnection {
         settings: EmailSettings,
     ) -> Result<ProjectSetting, DBError>;
 
+    fn update_hosted_email_settings(
+        &self,
+        user: Uuid,
+        maple: &crate::hosted::MapleProject,
+        settings: EmailSettings,
+    ) -> Result<ProjectSetting, DBError>;
+
     fn get_project_oauth_settings(&self, project_id: i32)
         -> Result<Option<OAuthSettings>, DBError>;
 
@@ -565,10 +575,13 @@ pub trait DBConnection {
         hashed_secret: &str,
     ) -> Result<bool, DBError>;
 
-    fn mark_platform_password_reset_as_complete(
+    fn complete_platform_password_reset(
         &self,
+        user: &PlatformUser,
         request: &PlatformPasswordResetRequest,
-    ) -> Result<(), DBError>;
+        password_enc: Vec<u8>,
+        owner_org: Option<i32>,
+    ) -> Result<bool, DBError>;
 
     // User API key methods
     fn create_user_api_key(&self, new_key: NewUserApiKey) -> Result<UserApiKey, DBError>;
@@ -1750,16 +1763,13 @@ impl DBConnection for PostgresConnection {
         result
     }
 
-    fn get_all_org_project_secrets_for_project(
+    fn project_secret_metadata(
         &self,
         project_id: i32,
-    ) -> Result<Vec<OrgProjectSecret>, DBError> {
+        keys: Option<&[&str]>,
+    ) -> Result<Vec<SecretMetadata>, DBError> {
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
-        let result = OrgProjectSecret::get_all_for_project(conn, project_id).map_err(DBError::from);
-        if let Err(ref e) = result {
-            error!("Failed to get all org project secrets for project: {:?}", e);
-        }
-        result
+        OrgProjectSecret::metadata_for_project(conn, project_id, keys).map_err(DBError::from)
     }
 
     fn update_org_project_secret(&self, secret: &OrgProjectSecret) -> Result<(), DBError> {
@@ -1874,6 +1884,25 @@ impl DBConnection for PostgresConnection {
             error!("Failed to get platform user by ID: {:?}", e);
         }
         result
+    }
+
+    fn is_verified_platform_owner(&self, user: Uuid, org_id: i32) -> Result<bool, DBError> {
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        PlatformUser::verified_owner(conn, user, org_id).map_err(DBError::from)
+    }
+
+    fn platform_organizations(&self, user: Uuid, org_id: Option<i32>) -> Result<Vec<Org>, DBError> {
+        use crate::models::schema::{org_memberships, orgs};
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        let mut query = org_memberships::table
+            .inner_join(orgs::table)
+            .filter(org_memberships::platform_user_id.eq(user))
+            .select(orgs::all_columns)
+            .into_boxed();
+        if let Some(org_id) = org_id {
+            query = query.filter(orgs::id.eq(org_id)).limit(1);
+        }
+        query.load(conn).map_err(DBError::from)
     }
 
     fn get_platform_user_by_uuid(&self, uuid: Uuid) -> Result<PlatformUser, DBError> {
@@ -2178,17 +2207,43 @@ impl DBConnection for PostgresConnection {
         let new_settings = NewProjectSetting::new_email_settings(project_id, settings)?;
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
 
-        // Check if settings exist
-        if let Some(mut existing) =
-            ProjectSetting::get_by_project_and_category(conn, project_id, SettingCategory::Email)?
-        {
-            existing.settings = new_settings.settings;
-            existing.update(conn)?;
-            Ok(existing)
-        } else {
-            // Create new settings
-            new_settings.insert(conn).map_err(DBError::from)
-        }
+        new_settings.upsert_email(conn).map_err(DBError::from)
+    }
+
+    fn update_hosted_email_settings(
+        &self,
+        user: Uuid,
+        maple: &crate::hosted::MapleProject,
+        settings: EmailSettings,
+    ) -> Result<ProjectSetting, DBError> {
+        use crate::models::schema::{org_projects, orgs};
+        use diesel::OptionalExtension;
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        let new_settings = NewProjectSetting::new_email_settings(maple.project_id, settings)?;
+        conn.transaction(|conn| {
+            // Serialize on the parent even before the first email row exists.
+            let project = orgs::table
+                .inner_join(org_projects::table)
+                .filter(orgs::id.eq(maple.org_id))
+                .filter(orgs::uuid.eq(maple.org_uuid))
+                .filter(orgs::name.eq("OpenSecret"))
+                .filter(org_projects::name.eq("Maple"))
+                .filter(org_projects::id.eq(maple.project_id))
+                .filter(org_projects::uuid.eq(maple.project_uuid))
+                .filter(org_projects::client_id.eq(maple.client_id))
+                .filter(org_projects::status.eq("active"))
+                .select(org_projects::id)
+                .for_update()
+                .first::<i32>(conn)
+                .optional()?;
+            if project.is_none() {
+                return Err(DBError::OrgProjectNotFound);
+            }
+            if !PlatformUser::verified_owner(conn, user, maple.org_id)? {
+                return Err(DBError::OrgMembershipNotFound);
+            }
+            Ok(new_settings.upsert_email(conn)?)
+        })
     }
 
     fn get_project_oauth_settings(
@@ -2377,19 +2432,44 @@ impl DBConnection for PostgresConnection {
         result
     }
 
-    fn mark_platform_password_reset_as_complete(
+    fn complete_platform_password_reset(
         &self,
+        user: &PlatformUser,
         request: &PlatformPasswordResetRequest,
-    ) -> Result<(), DBError> {
+        password_enc: Vec<u8>,
+        owner_org: Option<i32>,
+    ) -> Result<bool, DBError> {
+        use crate::models::schema::platform_users;
+        use diesel::OptionalExtension;
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
-        let result = request.mark_as_reset(conn).map_err(DBError::from);
-        if let Err(ref e) = result {
-            error!(
-                "Failed to mark platform password reset request as complete: {:?}",
-                e
-            );
-        }
-        result
+        conn.transaction(|conn| {
+            // Sibling codes contend on the same account, not different code rows.
+            let current = platform_users::table
+                .filter(platform_users::uuid.eq(user.uuid))
+                .for_update()
+                .first::<PlatformUser>(conn)
+                .optional()?;
+            let Some(current) = current else {
+                return Ok(false);
+            };
+            if request.platform_user_id != user.uuid
+                || current.password_enc.is_none()
+                || current.password_enc != user.password_enc
+                || current.email != user.email
+            {
+                return Ok(false);
+            }
+            if let Some(org_id) = owner_org {
+                if !PlatformUser::verified_owner(conn, user.uuid, org_id)? {
+                    return Ok(false);
+                }
+            }
+            if !request.consume_with_siblings(conn)? {
+                return Ok(false);
+            }
+            current.update_password(conn, password_enc)?;
+            Ok(true)
+        })
     }
 
     // Platform invite code implementations
@@ -2520,10 +2600,6 @@ impl DBConnection for PostgresConnection {
         user: &User,
         deletion_request: &AccountDeletionRequest,
     ) -> Result<(), DBError> {
-        debug!(
-            "Deleting user and marking deletion request as complete for user: {}",
-            user.uuid
-        );
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
 
         // Run both operations in a transaction to ensure atomicity

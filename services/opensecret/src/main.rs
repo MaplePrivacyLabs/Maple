@@ -99,6 +99,7 @@ mod email;
 #[cfg(test)]
 mod email_verification_route_tests;
 mod encrypt;
+mod hosted;
 mod http_client;
 mod inference;
 mod inference_planning;
@@ -152,10 +153,6 @@ const OPENAI_API_KEY_NAME: &str = "openai_api_key";
 const JWT_SECRET_KEY_NAME: &str = "jwt_secret";
 
 // General secret key names
-const GITHUB_CLIENT_ID_NAME: &str = "github_client_id";
-const GITHUB_CLIENT_SECRET_NAME: &str = "github_client_secret";
-const GOOGLE_CLIENT_ID_NAME: &str = "google_client_id";
-const GOOGLE_CLIENT_SECRET_NAME: &str = "google_client_secret";
 const RESEND_API_KEY_NAME: &str = "resend_api_key";
 
 const BILLING_API_KEY_NAME: &str = "billing_api_key";
@@ -437,6 +434,9 @@ pub enum ApiError {
     #[error("This environment is limited to internal accounts")]
     InternalAccountRequired,
 
+    #[error("A paid plan is required for remote access")]
+    RemotePlanRequired,
+
     #[error("Verify your email before using this feature")]
     EmailVerificationRequired,
 
@@ -504,7 +504,9 @@ impl IntoResponse for ApiError {
             ApiError::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             ApiError::TooManyRequests => StatusCode::TOO_MANY_REQUESTS,
             ApiError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
-            ApiError::InternalAccountRequired => StatusCode::FORBIDDEN,
+            ApiError::RemotePlanRequired | ApiError::InternalAccountRequired => {
+                StatusCode::FORBIDDEN
+            }
             ApiError::EmailVerificationRequired => StatusCode::FORBIDDEN,
         };
         // Preserve the legacy flat fields while making these application
@@ -952,7 +954,10 @@ const DEFAULT_RUST_LOG_FILTER: &str = "opensecret=debug";
 
 fn init_tracing(app_mode: &AppMode) -> Result<(), Error> {
     let filter = EnvFilter::new(
-        std::env::var("RUST_LOG").unwrap_or_else(|_| DEFAULT_RUST_LOG_FILTER.to_string()),
+        std::env::var("RUST_LOG").unwrap_or_else(|_| match app_mode {
+            AppMode::Prod => "warn,opensecret=info".to_string(),
+            _ => DEFAULT_RUST_LOG_FILTER.to_string(),
+        }),
     );
     let fmt = tracing_subscriber::fmt::layer().with_ansi(false);
     if matches!(app_mode, AppMode::Local) {
@@ -1020,6 +1025,7 @@ mod default_log_filter_tests {
 
 #[derive(Clone)]
 pub struct AppState {
+    hosted: Option<hosted::MapleProject>,
     app_mode: AppMode,
     db: Arc<dyn DBConnection + Send + Sync>,
     config: Config,
@@ -1159,10 +1165,6 @@ pub struct AppStateBuilder {
     tinfoil_api_base: Option<String>,
     jwt_secret: Option<Vec<u8>>,
     resend_api_key: Option<String>,
-    github_client_secret: Option<String>,
-    github_client_id: Option<String>,
-    google_client_secret: Option<String>,
-    google_client_id: Option<String>,
     apple_client_secret: Option<String>,
     apple_client_id: Option<String>,
     sqs_queue_maple_events_url: Option<String>,
@@ -1240,26 +1242,6 @@ impl AppStateBuilder {
 
     pub fn resend_api_key(mut self, resend_api_key: Option<String>) -> Self {
         self.resend_api_key = resend_api_key;
-        self
-    }
-
-    pub fn github_client_secret(mut self, github_client_secret: Option<String>) -> Self {
-        self.github_client_secret = github_client_secret;
-        self
-    }
-
-    pub fn github_client_id(mut self, github_client_id: Option<String>) -> Self {
-        self.github_client_id = github_client_id;
-        self
-    }
-
-    pub fn google_client_secret(mut self, google_client_secret: Option<String>) -> Self {
-        self.google_client_secret = google_client_secret;
-        self
-    }
-
-    pub fn google_client_id(mut self, google_client_id: Option<String>) -> Self {
-        self.google_client_id = google_client_id;
         self
     }
 
@@ -1481,6 +1463,7 @@ impl AppStateBuilder {
         };
 
         Ok(AppState {
+            hosted: hosted::MapleProject::resolve(&app_mode, db.as_ref())?,
             app_mode,
             db,
             config,
@@ -1516,11 +1499,8 @@ impl AppState {
 
         match client.is_enabled(user_uuid, flag_key).await {
             Ok(enabled) => enabled,
-            Err(e) => {
-                warn!(
-                    "os-flags check failed (user_uuid={}, flag_key={}): {}",
-                    user_uuid, flag_key, e
-                );
+            Err(_) => {
+                warn!("os-flags check failed");
                 false
             }
         }
@@ -1545,18 +1525,12 @@ impl AppState {
         .await
         {
             Ok(Ok(access)) => Some(access),
-            Ok(Err(e)) => {
-                warn!(
-                    "billing access check failed (user_uuid={}): {}; using free model access",
-                    user_uuid, e
-                );
+            Ok(Err(_)) => {
+                warn!("Billing access check failed, using free model access");
                 None
             }
             Err(_) => {
-                warn!(
-                    "billing access check timed out after {}s (user_uuid={}); using free model access",
-                    BILLING_ACCESS_TIMEOUT_SECS, user_uuid
-                );
+                warn!("Billing access check timed out, using free model access");
                 None
             }
         }
@@ -1938,17 +1912,7 @@ impl AppState {
     }
 
     async fn register_user(&self, creds: RegisterCredentials) -> Result<User, Error> {
-        // Get project by client_id
-        let project = self
-            .db
-            .get_org_project_by_client_id(creds.client_id)
-            .map_err(|e| {
-                error!(
-                    "Database error during client_id ({:?}) lookup: {:?}",
-                    creds.client_id, e
-                );
-                DBError::OrgProjectNotFound
-            })?;
+        let project = self.get_org_project_by_client_id(creds.client_id)?;
 
         // First check if user exists - only if email is provided
         if let Some(email) = &creds.email {
@@ -1993,7 +1957,7 @@ impl AppState {
             user_seed_words.as_bytes(),
         )?;
 
-        tracing::info!("Registered new user: {}", user.uuid);
+        tracing::info!("Registered new user");
 
         Ok(user)
     }
@@ -2058,14 +2022,6 @@ impl AppState {
         }
     }
 
-    async fn get_user(&self, user_uuid: Uuid) -> Result<User, Error> {
-        let user = self
-            .db
-            .get_user_by_uuid(user_uuid)
-            .map_err(|_| Error::UserNotFound)?;
-        Ok(user)
-    }
-
     /// Returns the user's private key, optionally derived using the provided derivation paths.
     ///
     /// # Arguments
@@ -2086,13 +2042,16 @@ impl AppState {
     ) -> Result<SecretKey, Error> {
         let plaintext_seed = self.decrypt_seed_for_auth_context(user, auth_context)?;
 
-        let user_secret_key = plaintext_user_seed_to_key(
-            &plaintext_seed,
-            derivation_path,
-            seed_phrase_derivation_path,
-        )?;
-
-        Ok(user_secret_key)
+        // Ordinary storage access keeps the identical root-only derivation.
+        if derivation_path.is_none() && seed_phrase_derivation_path.is_none() {
+            return plaintext_user_seed_to_key(&plaintext_seed, None, None);
+        }
+        let path = derivation_path.map(str::to_owned);
+        let seed_path = seed_phrase_derivation_path.map(str::to_owned);
+        task::spawn_blocking(move || {
+            plaintext_user_seed_to_key(&plaintext_seed, path.as_deref(), seed_path.as_deref())
+        })
+        .await?
     }
 
     /// Sign a message with the user's private key, using the specified algorithm
@@ -2117,7 +2076,7 @@ impl AppState {
         let result = message_signing::sign_message(&user_secret_key, message_bytes, algorithm);
 
         if result.is_err() {
-            error!("Failed to sign message for user: {}", user.uuid);
+            error!("Failed to sign message");
         }
 
         result
@@ -2463,66 +2422,47 @@ impl AppState {
         hashed_secret: String,
     ) -> Result<String, Error> {
         let alphanumeric_code = generate_alphanumeric_code();
-
-        // Check if the platform user exists
-        match self.db.get_platform_user_by_email(&email) {
-            Ok(Some(platform_user)) => {
-                // Only proceed with email if user has a password
-                if platform_user.password_enc.is_some() {
-                    // User exists, proceed with the actual reset request
-                    let secret_key = SecretKey::from_slice(&self.enclave_key)
-                        .map_err(|e| Error::EncryptionError(e.to_string()))?;
-                    let encrypted_code =
-                        encrypt_key_deterministic(&secret_key, alphanumeric_code.as_bytes());
-
-                    let new_request = match NewPlatformPasswordResetRequest::new(
-                        platform_user.uuid,
-                        hashed_secret,
-                        encrypted_code,
-                        24, // 24 hours expiration
-                    ) {
-                        Ok(req) => req,
-                        Err(e) => {
-                            return Err(Error::EncryptionError(format!(
-                                "Invalid expiration hours: {}",
-                                e
-                            )))
-                        }
-                    };
-
-                    self.db
-                        .create_platform_password_reset_request(new_request)?;
-
-                    // Send the actual email in the background
-                    let app_state = self.clone();
-                    let user_email = email.clone();
-                    let code = alphanumeric_code.clone();
-                    spawn(async move {
-                        if let Err(e) = send_platform_password_reset_email(
-                            &app_state,
-                            app_state.resend_api_key.clone(),
-                            user_email,
-                            code,
-                        )
-                        .await
-                        {
-                            error!("Failed to send platform password reset email: {:?}", e);
-                        }
-                    });
-                }
-            }
-            Ok(None) => {
-                // User doesn't exist, but we don't want to reveal this information
-                // So we'll just log it and return as if everything was successful
-                debug!("Password reset requested for nonexistent platform user");
-            }
-            Err(e) => {
-                // For other errors, we should still log them but not expose them to the user
-                error!("Error during platform password reset request: {:?}", e);
-            }
+        // The public response is the same for every address, including when
+        // the account's issuance budget is exhausted.
+        let Some(user) = self.db.get_platform_user_by_email(&email)? else {
+            return Ok(alphanumeric_code);
+        };
+        if user.password_enc.is_none()
+            || !web::platform::is_owner_or_local(self, user.uuid)?
+            || self
+                .rate_limits
+                .platform_password_reset_request
+                .check(user.uuid)
+                .is_err()
+        {
+            return Ok(alphanumeric_code);
         }
 
-        // Always return the generated code, even if we didn't actually create a request
+        let secret_key = SecretKey::from_slice(&self.enclave_key)
+            .map_err(|e| Error::EncryptionError(e.to_string()))?;
+        let encrypted_code = encrypt_key_deterministic(&secret_key, alphanumeric_code.as_bytes());
+        let new_request =
+            NewPlatformPasswordResetRequest::new(user.uuid, hashed_secret, encrypted_code, 24)
+                .map_err(DBError::from)?;
+        self.db
+            .create_platform_password_reset_request(new_request)?;
+
+        // Lookup is case-insensitive. Deliver only to the stored address.
+        let app_state = self.clone();
+        let code = alphanumeric_code.clone();
+        spawn(async move {
+            if send_platform_password_reset_email(
+                &app_state,
+                app_state.resend_api_key.clone(),
+                user.email,
+                code,
+            )
+            .await
+            .is_err()
+            {
+                error!("Failed to send platform password reset email");
+            }
+        });
         Ok(alphanumeric_code)
     }
 
@@ -2533,11 +2473,17 @@ impl AppState {
         plaintext_secret: String,
         new_password: String,
     ) -> Result<(), Error> {
-        let platform_user = match self.db.get_platform_user_by_email(&email) {
-            Ok(Some(user)) => user,
-            Ok(None) => return Err(Error::UserNotFound),
-            Err(_) => return Err(Error::UserNotFound),
-        };
+        web::password_policy::validate_password(&new_password)
+            .map_err(|_| Error::InvalidPasswordResetRequest)?;
+        let platform_user = self
+            .db
+            .get_platform_user_by_email(&email)?
+            .ok_or(Error::InvalidPasswordResetRequest)?;
+        if platform_user.password_enc.is_none()
+            || !web::platform::is_owner_or_local(self, platform_user.uuid)?
+        {
+            return Err(Error::InvalidPasswordResetRequest);
+        }
 
         let hashed_plaintext = generate_reset_hash(plaintext_secret);
         Self::admit_password_reset_attempt(
@@ -2564,66 +2510,43 @@ impl AppState {
                 encrypted_code,
             )?;
 
-        if let Some(reset_request) = reset_request {
-            if reset_request.is_expired() {
-                warn!(
-                    "Platform password reset expired for user: {}",
-                    platform_user.uuid
-                );
-                return Err(Error::PasswordResetExpired);
-            }
-
-            // Compare the hashed values using constant-time comparison
-            if hashed_plaintext
-                .as_bytes()
-                .ct_eq(reset_request.hashed_secret.as_bytes())
-                .into()
-            {
-                // Password verification succeeded, continue with reset
-                // Hash the new password
-                let password_hash = password_auth::generate_hash(new_password.clone());
-
-                // Encrypt the hashed password
-                let secret_key = SecretKey::from_slice(&self.enclave_key)
-                    .map_err(|e| Error::EncryptionError(e.to_string()))?;
-                let encrypted_password =
-                    encrypt_with_key(&secret_key, password_hash.as_bytes()).await;
-
-                // Update the platform user's password
-                self.db
-                    .update_platform_user_password(&platform_user, encrypted_password)?;
-                self.db
-                    .mark_platform_password_reset_as_complete(&reset_request)?;
-
-                // Send confirmation email in the background
-                let user_email = platform_user.email.clone();
-                let app_state = self.clone();
-                spawn(async move {
-                    if let Err(e) = send_platform_password_reset_confirmation_email(
-                        &app_state,
-                        app_state.resend_api_key.clone(),
-                        user_email,
-                    )
-                    .await
-                    {
-                        error!(
-                            "Failed to send platform password reset confirmation email: {:?}",
-                            e
-                        );
-                    }
-                });
-
-                Ok(())
-            } else {
-                warn!(
-                    "Password verification failed for platform user {}. Hashes do not match.",
-                    platform_user.uuid
-                );
-                Err(Error::InvalidPasswordResetSecret)
-            }
-        } else {
-            Err(Error::InvalidPasswordResetRequest)
+        let reset_request = reset_request.ok_or(Error::InvalidPasswordResetRequest)?;
+        if reset_request.is_expired() {
+            return Err(Error::PasswordResetExpired);
         }
+        if !bool::from(
+            hashed_plaintext
+                .as_bytes()
+                .ct_eq(reset_request.hashed_secret.as_bytes()),
+        ) {
+            return Err(Error::InvalidPasswordResetSecret);
+        }
+        let password_hash =
+            task::spawn_blocking(move || password_auth::generate_hash(new_password)).await?;
+        let encrypted_password = encrypt_with_key(&secret_key, password_hash.as_bytes()).await;
+        if !self.db.complete_platform_password_reset(
+            &platform_user,
+            &reset_request,
+            encrypted_password,
+            self.hosted.map(|maple| maple.org_id),
+        )? {
+            return Err(Error::InvalidPasswordResetRequest);
+        }
+
+        let app_state = self.clone();
+        spawn(async move {
+            if send_platform_password_reset_confirmation_email(
+                &app_state,
+                app_state.resend_api_key.clone(),
+                platform_user.email,
+            )
+            .await
+            .is_err()
+            {
+                error!("Failed to send platform password reset confirmation email");
+            }
+        });
+        Ok(())
     }
 
     async fn update_user_password_and_seed_wrap(
@@ -2739,10 +2662,7 @@ impl AppState {
             Err(DBError::UserNotFound) => {
                 // User doesn't exist, but we don't want to reveal this information
                 // So we'll just log it and return as if everything was successful
-                debug!(
-                    "Account deletion requested for non-existent user: {}",
-                    user_id
-                );
+                debug!("Account deletion requested for missing account");
             }
             Err(e) => {
                 // For other errors, we should still log them but not expose them to the user
@@ -2784,7 +2704,7 @@ impl AppState {
             // this check serves as an additional validation and converts
             // the model-specific error to an application-level error
             if let Err(AccountDeletionError::RequestExpired) = deletion_request.is_expired() {
-                warn!("Account deletion request expired for user: {}", user.uuid);
+                warn!("Account deletion request expired");
                 return Err(Error::AccountDeletionExpired);
             }
 
@@ -2802,7 +2722,7 @@ impl AppState {
                 // Billing owns provider mapping, already-cancelled, and no-plan logic.
                 if let Some(billing) = &self.billing_client {
                     if let Err(error) = billing.prepare_account_deletion(user_id).await {
-                        warn!(%user_id, reason = %error, "Billing cleanup blocked account deletion");
+                        warn!(reason = %error, "Billing cleanup blocked account deletion");
                         return Err(Error::BillingCleanupUnavailable);
                     }
                 }
@@ -2827,10 +2747,7 @@ impl AppState {
 
                 Ok(())
             } else {
-                warn!(
-                    "Secret verification failed for user {}. Hashes do not match.",
-                    user.uuid
-                );
+                warn!("Secret verification failed");
                 Err(Error::InvalidAccountDeletionSecret)
             }
         } else {
@@ -2843,20 +2760,21 @@ impl AppState {
         email: &str,
         password: String,
     ) -> Result<Option<PlatformUser>, Error> {
-        // Get the platform user
-        let platform_user = match self.db.get_platform_user_by_email(email)? {
-            Some(user) => user,
-            None => {
-                warn!("Could not find platform user by provided login identifier");
-                return Ok(None);
+        let Some(platform_user) = self
+            .db
+            .get_platform_user_by_email(email)?
+            .filter(|user| user.password_enc.is_some())
+        else {
+            // Hosted login has a single bounded admission budget. Make a
+            // missing verifier cost the same hash work as a bad password.
+            if self.app_mode != AppMode::Local {
+                task::spawn_blocking(move || {
+                    let _ = password_auth::generate_hash(password);
+                })
+                .await?;
             }
-        };
-
-        // Check if this is an OAuth-only user (no password)
-        if platform_user.password_enc.is_none() {
-            error!("OAuth-only platform user attempted password login");
             return Ok(None);
-        }
+        };
 
         let secret_key = SecretKey::from_slice(&self.enclave_key.clone())
             .map_err(|e| Error::EncryptionError(e.to_string()))?;
@@ -3471,174 +3389,6 @@ async fn retrieve_resend_api_key(
     }
 }
 
-async fn retrieve_github_client_id(
-    aws_credential_manager: Arc<tokio::sync::RwLock<Option<AwsCredentialManager>>>,
-    db: Arc<dyn DBConnection + Send + Sync>,
-) -> Result<Option<String>, Error> {
-    let creds = aws_credential_manager
-        .read()
-        .await
-        .clone()
-        .expect("non-local mode should have creds")
-        .get_credentials()
-        .await
-        .expect("non-local mode should have creds");
-
-    // check if the key already exists in the db
-    let existing_key = db.get_enclave_secret_by_key(GITHUB_CLIENT_ID_NAME)?;
-
-    if let Some(ref encrypted_key) = existing_key {
-        // Convert the stored bytes back to base64
-        let base64_encrypted_key = general_purpose::STANDARD.encode(&encrypted_key.value);
-
-        debug!("trying to decrypt base64 encrypted GitHub client ID");
-
-        // Decrypt the existing key
-        let decrypted_bytes = decrypt_with_kms(
-            &creds.region,
-            &creds.access_key_id,
-            &creds.secret_access_key,
-            &creds.token,
-            &base64_encrypted_key,
-        )
-        .map_err(|e| Error::EncryptionError(e.to_string()))?;
-
-        // Convert the decrypted bytes to a UTF-8 string
-        String::from_utf8(decrypted_bytes)
-            .map_err(|e| Error::EncryptionError(format!("Failed to decode UTF-8: {}", e)))
-            .map(Some)
-    } else {
-        tracing::info!("GitHub client ID not found in the database");
-        Ok(None)
-    }
-}
-
-async fn retrieve_github_client_secret(
-    aws_credential_manager: Arc<tokio::sync::RwLock<Option<AwsCredentialManager>>>,
-    db: Arc<dyn DBConnection + Send + Sync>,
-) -> Result<Option<String>, Error> {
-    let creds = aws_credential_manager
-        .read()
-        .await
-        .clone()
-        .expect("non-local mode should have creds")
-        .get_credentials()
-        .await
-        .expect("non-local mode should have creds");
-
-    // check if the key already exists in the db
-    let existing_key = db.get_enclave_secret_by_key(GITHUB_CLIENT_SECRET_NAME)?;
-
-    if let Some(ref encrypted_key) = existing_key {
-        // Convert the stored bytes back to base64
-        let base64_encrypted_key = general_purpose::STANDARD.encode(&encrypted_key.value);
-
-        debug!("trying to decrypt base64 encrypted GitHub client secret");
-
-        // Decrypt the existing key
-        let decrypted_bytes = decrypt_with_kms(
-            &creds.region,
-            &creds.access_key_id,
-            &creds.secret_access_key,
-            &creds.token,
-            &base64_encrypted_key,
-        )
-        .map_err(|e| Error::EncryptionError(e.to_string()))?;
-
-        // Convert the decrypted bytes to a UTF-8 string
-        String::from_utf8(decrypted_bytes)
-            .map_err(|e| Error::EncryptionError(format!("Failed to decode UTF-8: {}", e)))
-            .map(Some)
-    } else {
-        tracing::info!("GitHub client secret not found in the database");
-        Ok(None)
-    }
-}
-
-async fn retrieve_google_client_secret(
-    aws_credential_manager: Arc<tokio::sync::RwLock<Option<AwsCredentialManager>>>,
-    db: Arc<dyn DBConnection + Send + Sync>,
-) -> Result<Option<String>, Error> {
-    let creds = aws_credential_manager
-        .read()
-        .await
-        .clone()
-        .expect("non-local mode should have creds")
-        .get_credentials()
-        .await
-        .expect("non-local mode should have creds");
-
-    // check if the key already exists in the db
-    let existing_key = db.get_enclave_secret_by_key(GOOGLE_CLIENT_SECRET_NAME)?;
-
-    if let Some(ref encrypted_key) = existing_key {
-        // Convert the stored bytes back to base64
-        let base64_encrypted_key = general_purpose::STANDARD.encode(&encrypted_key.value);
-
-        debug!("trying to decrypt base64 encrypted Google client secret");
-
-        // Decrypt the existing key
-        let decrypted_bytes = decrypt_with_kms(
-            &creds.region,
-            &creds.access_key_id,
-            &creds.secret_access_key,
-            &creds.token,
-            &base64_encrypted_key,
-        )
-        .map_err(|e| Error::EncryptionError(e.to_string()))?;
-
-        // Convert the decrypted bytes to a UTF-8 string
-        String::from_utf8(decrypted_bytes)
-            .map_err(|e| Error::EncryptionError(format!("Failed to decode UTF-8: {}", e)))
-            .map(Some)
-    } else {
-        tracing::info!("Google client secret not found in the database");
-        Ok(None)
-    }
-}
-
-async fn retrieve_google_client_id(
-    aws_credential_manager: Arc<tokio::sync::RwLock<Option<AwsCredentialManager>>>,
-    db: Arc<dyn DBConnection + Send + Sync>,
-) -> Result<Option<String>, Error> {
-    let creds = aws_credential_manager
-        .read()
-        .await
-        .clone()
-        .expect("non-local mode should have creds")
-        .get_credentials()
-        .await
-        .expect("non-local mode should have creds");
-
-    // check if the key already exists in the db
-    let existing_key = db.get_enclave_secret_by_key(GOOGLE_CLIENT_ID_NAME)?;
-
-    if let Some(ref encrypted_key) = existing_key {
-        // Convert the stored bytes back to base64
-        let base64_encrypted_key = general_purpose::STANDARD.encode(&encrypted_key.value);
-
-        debug!("trying to decrypt base64 encrypted Google client ID");
-
-        // Decrypt the existing key
-        let decrypted_bytes = decrypt_with_kms(
-            &creds.region,
-            &creds.access_key_id,
-            &creds.secret_access_key,
-            &creds.token,
-            &base64_encrypted_key,
-        )
-        .map_err(|e| Error::EncryptionError(e.to_string()))?;
-
-        // Convert the decrypted bytes to a UTF-8 string
-        String::from_utf8(decrypted_bytes)
-            .map_err(|e| Error::EncryptionError(format!("Failed to decode UTF-8: {}", e)))
-            .map(Some)
-    } else {
-        tracing::info!("Google client ID not found in the database");
-        Ok(None)
-    }
-}
-
 pub fn generate_reset_hash(password: String) -> String {
     let mut hasher = Sha256::new();
     hasher.update(password.as_bytes());
@@ -3928,9 +3678,10 @@ async fn main() -> Result<(), Error> {
     http_client::install_crypto_provider().map_err(|_| Error::CryptoProvider)?;
 
     let app_mode = std::env::var("APP_MODE")
-        .unwrap_or_else(|_| "local".to_string())
+        .map_err(|_| Error::BuilderError("APP_MODE is required".into()))?
         .parse::<AppMode>()
-        .expect("Invalid APP_MODE");
+        .map_err(|_| Error::BuilderError("Invalid APP_MODE".into()))?;
+    hosted::check_mode(&app_mode)?;
 
     init_tracing(&app_mode)?;
     info!(app_mode = %app_mode, "OpenSecret logging initialized");
@@ -4122,30 +3873,6 @@ async fn main() -> Result<(), Error> {
         optional_env("RESEND_API_KEY")
     };
 
-    let github_client_secret = if app_mode != AppMode::Local {
-        retrieve_github_client_secret(aws_credential_manager.clone(), db.clone()).await?
-    } else {
-        optional_env("GITHUB_CLIENT_SECRET")
-    };
-
-    let github_client_id = if app_mode != AppMode::Local {
-        retrieve_github_client_id(aws_credential_manager.clone(), db.clone()).await?
-    } else {
-        optional_env("GITHUB_CLIENT_ID")
-    };
-
-    let google_client_secret = if app_mode != AppMode::Local {
-        retrieve_google_client_secret(aws_credential_manager.clone(), db.clone()).await?
-    } else {
-        optional_env("GOOGLE_CLIENT_SECRET")
-    };
-
-    let google_client_id = if app_mode != AppMode::Local {
-        retrieve_google_client_id(aws_credential_manager.clone(), db.clone()).await?
-    } else {
-        optional_env("GOOGLE_CLIENT_ID")
-    };
-
     let sqs_queue_maple_events_url = if app_mode != AppMode::Local {
         // Get from database if in enclave mode
         if let Some(ref encrypted_url) =
@@ -4244,10 +3971,6 @@ async fn main() -> Result<(), Error> {
         .maple_inference_api_key(optional_env("MAPLE_INFERENCE_API_KEY"))
         .jwt_secret(jwt_secret)
         .resend_api_key(resend_api_key)
-        .github_client_secret(github_client_secret.clone())
-        .github_client_id(github_client_id.clone())
-        .google_client_secret(google_client_secret.clone())
-        .google_client_id(google_client_id.clone())
         .sqs_queue_maple_events_url(sqs_queue_maple_events_url)
         .billing_api_key(billing_api_key)
         .billing_server_url(billing_server_url)
@@ -4261,15 +3984,18 @@ async fn main() -> Result<(), Error> {
 
     let app_state = Arc::new(app_state);
 
-    // Run migrations before starting the server
-    migrations::run_migrations(
-        &app_state,
-        github_client_secret.clone(),
-        google_client_secret.clone(),
-        github_client_id.clone(),
-        google_client_id.clone(),
-    )
-    .await?;
+    if app_state.app_mode == AppMode::Local {
+        migrations::run_migrations(
+            &app_state,
+            optional_env("GITHUB_CLIENT_SECRET"),
+            optional_env("GOOGLE_CLIENT_SECRET"),
+            optional_env("GITHUB_CLIENT_ID"),
+            optional_env("GOOGLE_CLIENT_ID"),
+        )
+        .await?;
+    } else {
+        app_state.discover_hosted_settings()?;
+    }
 
     let cors = CorsLayer::new()
         // allow all method types

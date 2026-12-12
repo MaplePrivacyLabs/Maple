@@ -38,6 +38,10 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, RwLock};
 use uuid::Uuid;
 
+mod hosted_auth;
+mod hosted_platform;
+mod remote_access;
+
 fn test_credential(label: &str) -> &'static str {
     Box::leak(format!("aead-test-credential-{label}").into_boxed_str())
 }
@@ -2720,7 +2724,10 @@ async fn db_remote_enrollment_rejects_cross_account_row_swaps_and_replayed_windo
         execution: b.endpoint.clone(),
         window: fresh,
     };
-    assert!(crate::web::remote::relay::registered(&state, &a.endpoint));
+    assert_eq!(
+        crate::web::remote::relay::registered_owner(&state, &a.endpoint).map(|(user, _)| user.uuid),
+        Some(alice.uuid)
+    );
     assert!(admit_inner(&state, &alice, request()).is_ok());
     assert!(admit_inner(&state, &bob, request()).is_err());
     let mut forged = init(&alice, &a_key, None);
@@ -2752,7 +2759,7 @@ async fn db_remote_enrollment_rejects_cross_account_row_swaps_and_replayed_windo
         .put_remote_enrollment(swapped, Utc::now().timestamp())
         .unwrap();
     assert!(read_record::<RemoteDevice>(&state, &alice, "device", &a.endpoint).is_err());
-    assert!(!crate::web::remote::relay::registered(&state, &a.endpoint));
+    assert!(crate::web::remote::relay::registered_owner(&state, &a.endpoint).is_none());
     // A valid admission ciphertext cannot become another account's permit.
     let admission_row = state
         .db

@@ -222,7 +222,9 @@ impl Fixture {
     async fn proof(&mut self, client: &Client) -> Value {
         use crate::models::schema::password_reset_requests as r;
         let secret = Uuid::new_v4().to_string();
-        let code = Uuid::new_v4().simple().to_string();
+        // The persisted MAC binds the issued uppercase code. A lowercase
+        // UUID would never match the normalized value submitted over HTTP.
+        let code = crate::generate_alphanumeric_code();
         let hash = crate::generate_reset_hash(secret.clone());
         client
             .call(

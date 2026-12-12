@@ -42,25 +42,14 @@ static HTTPS_URL_PATTERN: Lazy<Regex> =
 
 fn summarize_kagi_error(error: &KagiError) -> String {
     match error {
-        KagiError::Api {
-            status, trace_id, ..
-        } => format!(
-            "api_status={} trace_id={}",
-            status.as_u16(),
-            sanitize_trace_id(trace_id)
-        ),
+        KagiError::Api { status, .. } => format!("api_status={}", status.as_u16()),
         KagiError::Request { source, .. } if source.is_timeout() => "request_timeout".to_string(),
         KagiError::Request { source, .. } if source.is_connect() => "request_connect".to_string(),
         KagiError::Request { source, .. } if source.is_decode() => "request_decode".to_string(),
         KagiError::Request { source, .. } if source.is_request() => "request_error".to_string(),
         KagiError::Request { .. } => "request_other".to_string(),
-        KagiError::ResponseTooLarge { trace_id, .. } => format!(
-            "response_too_large trace_id={}",
-            sanitize_trace_id(trace_id)
-        ),
-        KagiError::InvalidResponse { trace_id, .. } => {
-            format!("invalid_response trace_id={}", sanitize_trace_id(trace_id))
-        }
+        KagiError::ResponseTooLarge { .. } => "response_too_large".into(),
+        KagiError::InvalidResponse { .. } => "invalid_response".into(),
         KagiError::InvalidApiKey => "invalid_api_key".to_string(),
         KagiError::InvalidQuery => "invalid_query".to_string(),
         KagiError::InvalidSearchParameter { .. } => "invalid_parameter".to_string(),
@@ -99,7 +88,6 @@ async fn execute_kagi_search(
 
     debug!(
         elapsed_ms = started.elapsed().as_millis(),
-        trace_id = response.meta.trace.as_deref().unwrap_or("unavailable"),
         "Finished Kagi search request"
     );
 
@@ -263,7 +251,6 @@ async fn execute_kagi_open_urls(
     debug!(
         elapsed_ms = started.elapsed().as_millis(),
         url_count = urls.len(),
-        trace_id = response.meta.trace.as_deref().unwrap_or("unavailable"),
         "Finished Kagi extract request"
     );
 
@@ -675,7 +662,10 @@ pub async fn execute_tool(
     kagi_client: Option<&Arc<KagiClient>>,
     kagi_allowed_urls: &mut HashSet<String>,
 ) -> Result<String, String> {
-    debug!(tool_name, "Executing tool");
+    debug!(
+        tool = crate::log_redaction::tool(tool_name),
+        "Executing tool"
+    );
 
     match tool_name {
         "web_search" => {
@@ -693,7 +683,10 @@ pub async fn execute_tool(
             execute_kagi_open_urls(arguments, client, kagi_allowed_urls).await
         }
         _ => {
-            error!(tool_name, "Unknown tool requested");
+            error!(
+                tool = crate::log_redaction::tool(tool_name),
+                "Unknown tool requested"
+            );
             Err(format!("Tool '{tool_name}' is unavailable"))
         }
     }

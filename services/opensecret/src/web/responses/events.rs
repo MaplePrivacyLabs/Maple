@@ -72,8 +72,8 @@ impl<'a> SseEventEmitter<'a> {
                         self.sequence_number += 1;
                         event
                     }
-                    Err(e) => {
-                        error!("Failed to encrypt {} event: {:?}", event_type, e);
+                    Err(_) => {
+                        error!("Failed to encrypt Responses event");
                         Event::default()
                             .event("error")
                             .data(ERROR_DATA_ENCRYPTION_FAILED)
@@ -81,7 +81,10 @@ impl<'a> SseEventEmitter<'a> {
                 }
             }
             Err(e) => {
-                error!("Failed to serialize {}: {:?}", event_type, e);
+                error!(
+                    "Failed to serialize Responses event: {}",
+                    crate::log_redaction::JsonErrorSummary(&e)
+                );
                 Event::default()
                     .event("error")
                     .data(ERROR_DATA_SERIALIZATION_FAILED)
@@ -98,8 +101,8 @@ impl<'a> SseEventEmitter<'a> {
             Ok(json) => {
                 match encrypt_event(self.state, &self.transport_session, event_type, &json).await {
                     Ok(event) => event,
-                    Err(e) => {
-                        error!("Failed to encrypt {} event: {:?}", event_type, e);
+                    Err(_) => {
+                        error!("Failed to encrypt Responses event");
                         Event::default()
                             .event("error")
                             .data(ERROR_DATA_ENCRYPTION_FAILED)
@@ -107,7 +110,10 @@ impl<'a> SseEventEmitter<'a> {
                 }
             }
             Err(e) => {
-                error!("Failed to serialize {}: {:?}", event_type, e);
+                error!(
+                    "Failed to serialize Responses event: {}",
+                    crate::log_redaction::JsonErrorSummary(&e)
+                );
                 Event::default()
                     .event("error")
                     .data(ERROR_DATA_SERIALIZATION_FAILED)

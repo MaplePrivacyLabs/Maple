@@ -133,6 +133,16 @@ the shared JWT/API-key cooldown, independent-account and read access, and waits
 for actual cooldown recovery. Keep fixture credentials in private environment
 inputs, never in command arguments or logs.
 
+#### Catalog, web and remote access
+
+The authenticated model catalog (`GET /v1/models/catalog`) has its own 60
+requests per account per rolling minute. Its existing access policy remains
+unchanged. Direct `POST /v1/web/search` and `POST /v1/web/extract` requests
+share another 60 per account per rolling minute. Neither bucket consumes
+inference capacity. See [audio limits](transcription.md) and
+[remote enrollment and relay admission](remote-enrollment.md) for their
+independent budgets and eligibility checks.
+
 #### Password reset
 
 User (`/password-reset/*`) and platform (`/platform/password-reset/*`) accounts
@@ -257,6 +267,47 @@ upstream. Request compatibility alone does not establish that privacy boundary.
   Reasoning text reaches clients in `reasoning` only; a provider's deprecated
   `reasoning_content` copy is folded into it at the response boundary.
   Re-verify the table live whenever a provider changes its engine build.
+
+## Hosted startup and compatibility
+
+Set `APP_MODE` explicitly. Only the host binary in `local` mode supports
+project bootstrap, general platform administration and the six protected
+key export, signing and encryption routes. Hosted Dev and Prod require the
+existing active Maple client and its OpenSecret organization. Confirm the
+deployment has the expected project, a verified owner, and working OAuth
+and email configuration before switching images. Existing users keep their
+stored seed wraps and signed sessions. The server checks project membership
+on authentication and refresh. A missing account returns 401. An unavailable
+account lookup returns 503 so clients can retain their saved credentials.
+
+Hosted billing tokens use ES256K and the exact origin for that environment,
+`https://billing-dev.opensecret.cloud` or `https://billing.opensecret.cloud`.
+Keep the Maple client ID as the authorized party. Test a saved session,
+refresh, profile, reading existing encrypted data, and billing with both a
+Free and a Pro account before rollout. The disposable database tests also
+exercise the hosted router with the same signing key and pre-existing wraps.
+
+Hosted startup validates the approved Resend sender and complete verification
+base URL. It reads the project's OAuth settings and decrypts each enabled
+provider's stored credential once for discovery. Missing or invalid credentials
+for enabled providers stop startup. Disabled providers are skipped before
+credential lookup and produce no fingerprint, even if an old row remains.
+
+Record each fingerprint event (environment, project, provider, `source` and
+`pin_v1`) alongside the deployment's Git revision and enclave measurement.
+The Nix build computes `source` as the SHA-256 digest of the filtered server
+source's store basename. This keeps unrelated commits from changing the image
+measurement and avoids embedding a Nix reference to the source tree. The
+package build rejects the filtered source as a runtime dependency. A non-Nix
+build reports `local-build`. Discovery does not enforce a pin.
+
+Only a verified Maple organization owner can use the hosted platform account,
+read bounded metadata or update the approved email settings. Public platform
+routes share 120 requests per minute per process, including a separate 20
+logins per minute limit. Authenticated operations have a 120 per minute
+account limit. The existing password reset limits still apply. Test the
+owner login, a denied write, recovery, and a verification link in Dev. Plan
+any future credential changes through a reviewed enclave release.
 
 ## Persistence and migrations
 

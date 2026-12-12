@@ -23,8 +23,9 @@ end-to-end exactly-once execution guarantee.
 - Supported compressed containers remain bounded passthrough inputs. Their
   decoding and duration are provider-owned; an over-duration response is rejected
   after processing and may already have incurred provider cost.
-- At most one active transcription per user and four per backend process. There
-  is no unbounded waiting queue. Cancellation releases admission.
+- A backend process admits 30 transcription requests per account in a rolling
+  minute. At most one transcription per account and four per process may run
+  concurrently. Cancellation releases admission. Speech uses a separate budget.
 - Billing lookup has a five-second deadline and fails closed when unavailable.
 - The complete provider send and response read share a 120-second deadline.
   Responses are limited to 1 MiB and require a nonempty text string and validated
@@ -33,9 +34,9 @@ end-to-end exactly-once execution guarantee.
   oversized response, provider failure, and timeout have stable sanitized errors.
   An empty response is not a successful transcript.
 
-The provider/model, audio size, duration, elapsed time, and returned billed seconds
-(when supplied) are safe operational metadata. Audio, transcripts, filenames,
-prompts, credentials, and arbitrary provider diagnostics must not enter logs.
+Completion logs identify the provider and model. Omit user identifiers, exact
+sizes and durations, audio, transcripts, filenames, prompts, credentials and
+arbitrary provider diagnostics.
 
 ## Existing-client limits
 
@@ -54,3 +55,30 @@ Local API/provider tests do not establish hosted edge timeouts, Nitro/PCR identi
 or recovery after app closure or loss of the downstream response. Validate the
 actual hosted request deadline separately before rollout; increasing the enclave
 timeout alone does not increase an upstream gateway's deadline.
+
+## Read Aloud
+
+`POST /v1/audio/speech` checks the paid plan and current usage permission for
+the caller’s JWT or API key. A billing outage fails closed. This check does
+not deduct credits. Each backend process admits 60 speech requests per account
+in a rolling minute. Up to four syntheses can run at once per account and 16
+per process. This lets a new message start while an earlier synthesis finishes
+after the user switches messages. The backend returns HTTP 429 when the account
+reaches either limit and HTTP 503 when the process has no free speech slots.
+Transcription uses separate limits.
+
+Research and Maple Work prepare sequential chunks of up to 300 words. Each
+request keeps the existing limit of 100,000 Unicode characters including spaces.
+Work can send long text without spaces. Research splits individual words
+longer than 1,000 characters but may group several long words together.
+Oversized chunks return HTTP 413 before billing or provider dispatch.
+
+The endpoint accepts the `voxtral-tts` model, a short voice preset identifier,
+and optional speed from 0.5 through 2.0. SDK callers can
+also specify `response_format` as `wav`, `mp3`, `opus`, `aac`, `flac` or `pcm`.
+OpenSecret rejects unknown fields, including voice samples and arbitrary
+provider options, before sending the request.
+
+The backend reads at most 32 MiB per synthesis before returning audio or JSON
+through Transport V2. The provider send and response read share a 120-second
+deadline. An oversized response fails without returning partial audio.

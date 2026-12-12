@@ -55,10 +55,6 @@ pub async fn encrypt_with_key(encryption_key: &SecretKey, bytes: &[u8]) -> Vec<u
 
 pub fn decrypt_with_key(encryption_key: &SecretKey, bytes: &[u8]) -> Result<Vec<u8>, EncryptError> {
     if bytes.len() < 12 {
-        tracing::error!(
-            "Decrypt failed: Input too short (length {}), minimum 12 bytes required",
-            bytes.len()
-        );
         return Err(EncryptError::BadData);
     }
 
@@ -73,15 +69,9 @@ pub fn decrypt_with_key(encryption_key: &SecretKey, bytes: &[u8]) -> Result<Vec<
         EncryptError::FailedToDecrypt
     })?;
 
-    let result = cipher.decrypt(nonce, ciphertext).map_err(|e| {
-        // Log detailed error without revealing any sensitive data
-        tracing::error!(
-            "AES-GCM decryption failed: {:?}. Input length: {}, nonce length: 12, ciphertext length: {}",
-            e, bytes.len(), ciphertext.len()
-        );
-        EncryptError::FailedToDecrypt
-    })?;
-    Ok(result)
+    cipher
+        .decrypt(nonce, ciphertext)
+        .map_err(|_| EncryptError::FailedToDecrypt)
 }
 
 pub type AeadKey = [u8; 32];
@@ -261,8 +251,9 @@ where
 
     let decrypted_bytes = decrypt_with_key(key, encrypted)?;
 
-    let value = serde_json::from_slice(&decrypted_bytes)
-        .map_err(|e| EncryptError::DeserializationFailed(e.to_string()))?;
+    let value = serde_json::from_slice(&decrypted_bytes).map_err(|e| {
+        EncryptError::DeserializationFailed(crate::log_redaction::JsonErrorSummary(&e).to_string())
+    })?;
 
     Ok(Some(value))
 }

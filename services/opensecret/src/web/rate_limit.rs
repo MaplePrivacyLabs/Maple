@@ -249,6 +249,19 @@ pub(crate) struct RateLimits {
     /// Authenticated inference POSTs. One account shares one bucket across
     /// every inference route, keys and sessions.
     pub(crate) inference: Arc<Limiter>,
+    /// Background traffic must never consume the chat allowance.
+    pub(crate) model_catalog: Arc<Limiter>,
+    pub(crate) remote: Arc<Limiter>,
+    /// One process-wide budget for authenticated service callbacks, then
+    /// one per verified device owner before consulting billing.
+    pub(crate) relay_service: Arc<Limiter>,
+    pub(crate) relay_account: Arc<Limiter>,
+    pub(crate) tts: Arc<Limiter>,
+    pub(crate) transcription: Arc<Limiter>,
+    pub(crate) web: Arc<Limiter>,
+    pub(crate) platform_public: Arc<Limiter>,
+    pub(crate) platform_login: Arc<Limiter>,
+    pub(crate) platform_requests: Arc<Limiter>,
     /// Password-reset emails, per targeted user account. This also caps how
     /// many reset codes can be live for one account.
     pub(crate) password_reset_request: Arc<Limiter>,
@@ -276,6 +289,17 @@ impl RateLimits {
     }
 
     fn with_inference(rpm: usize, cooldown: Duration) -> Self {
+        let per_minute = |name, limit, max_keys| {
+            Arc::new(Limiter::new(
+                name,
+                Policy {
+                    limit,
+                    window: Duration::from_secs(60),
+                    cooldown: None,
+                    max_keys,
+                },
+            ))
+        };
         Self {
             inference: Arc::new(
                 Limiter::new(
@@ -291,6 +315,17 @@ impl RateLimits {
                     ApiError::InferenceRateLimited { retry_after }
                 }),
             ),
+            model_catalog: per_minute("model_catalog", 60, DEFAULT_MAX_KEYS),
+            // Each of up to 64 devices can refresh its lease once per minute.
+            remote: per_minute("remote", 180, DEFAULT_MAX_KEYS),
+            relay_service: per_minute("relay_service", 1_200, 1),
+            relay_account: per_minute("relay_account", 120, DEFAULT_MAX_KEYS),
+            tts: per_minute("tts", 60, DEFAULT_MAX_KEYS),
+            transcription: per_minute("transcription", 30, DEFAULT_MAX_KEYS),
+            web: per_minute("web", 60, DEFAULT_MAX_KEYS),
+            platform_public: per_minute("platform_public", 120, 1),
+            platform_login: per_minute("platform_login", 20, DEFAULT_MAX_KEYS),
+            platform_requests: per_minute("platform_requests", 120, DEFAULT_MAX_KEYS),
             password_reset_request: Arc::new(Limiter::new(
                 "password_reset_request",
                 PASSWORD_RESET_REQUEST_POLICY,
@@ -568,6 +603,39 @@ mod tests {
         }
         assert_eq!(parse_setting("100", 1000), Some(100));
         assert_eq!(parse_setting("1000", 1000), Some(1000));
+    }
+
+    #[test]
+    fn background_and_platform_limits_are_independent_of_inference() {
+        let limits = RateLimits::with_inference(1, INFERENCE_WINDOW);
+        let user = Uuid::new_v4();
+        let now = Instant::now();
+        for (limiter, limit) in [
+            (&limits.model_catalog, 60),
+            (&limits.remote, 180),
+            (&limits.relay_account, 120),
+            (&limits.tts, 60),
+            (&limits.transcription, 30),
+            (&limits.web, 60),
+            (&limits.platform_login, 20),
+            (&limits.platform_requests, 120),
+        ] {
+            for _ in 0..limit {
+                check_at(limiter, user, now).unwrap();
+            }
+            assert_eq!(retry_seconds(check_at(limiter, user, now)), 60);
+            check_at(limiter, Uuid::new_v4(), now).unwrap();
+        }
+        check_at(&limits.inference, user, now).unwrap();
+        for (limiter, limit) in [
+            (&limits.platform_public, 120),
+            (&limits.relay_service, 1_200),
+        ] {
+            for _ in 0..limit {
+                check_at(limiter, Uuid::nil(), now).unwrap();
+            }
+            assert_eq!(retry_seconds(check_at(limiter, Uuid::nil(), now)), 60);
+        }
     }
 
     #[test]

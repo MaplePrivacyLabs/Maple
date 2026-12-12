@@ -268,7 +268,6 @@ pub async fn login(
 async fn login_internal(data: Arc<AppState>, creds: Credentials) -> Result<AuthResponse, ApiError> {
     // First get the project by client_id and verify it's active
     let project = data
-        .db
         .get_org_project_by_client_id(creds.client_id)
         .map_err(|_| ApiError::BadRequest)?;
 
@@ -304,7 +303,7 @@ async fn login_internal(data: Arc<AppState>, creds: Credentials) -> Result<AuthR
                     user
                 }
                 Err(DBError::UserNotFound) => {
-                    error!("User not found by ID: {id}");
+                    error!("Guest account not found");
                     return Err(ApiError::InvalidUsernameOrPassword);
                 }
                 Err(e) => {
@@ -390,8 +389,9 @@ pub async fn register(
             tracing::warn!("Cannot register user that already exists");
             return Err(ApiError::EmailAlreadyExists);
         }
-        Err(e) => {
-            tracing::error!("Error registering user: {:?}", e);
+        Err(Error::DatabaseError(DBError::OrgProjectNotFound)) => return Err(ApiError::BadRequest),
+        Err(_) => {
+            tracing::error!("Error registering user");
             return Err(ApiError::InternalServerError);
         }
     };
@@ -479,14 +479,10 @@ pub async fn refresh_token(
     // Audience check is now handled by validate_token
     let user_id = Uuid::parse_str(&claims.sub).map_err(|_| ApiError::InvalidJwt)?;
 
-    let user = data
-        .get_user(user_id)
-        .await
-        .map_err(|_| ApiError::Unauthorized)?;
-
+    let user = data.auth_user(user_id)?;
     let auth_context = AuthContext::from_claims(&claims)?;
     data.verify_seed_wrap_for_auth_context(&user, &auth_context)
-        .map_err(|_| ApiError::InvalidJwt)?;
+        .map_err(crate::hosted::session_error)?;
 
     let new_access_token =
         NewToken::new_with_auth_context(&user, TokenType::TransportV2Access, &data, &auth_context)?;
@@ -516,6 +512,9 @@ pub async fn verify_email(
         Err(_) => return Err(ApiError::InternalServerError),
     };
 
+    if data.app_mode != crate::AppMode::Local {
+        data.auth_user(verification.user_id)?;
+    }
     if verification.is_expired() {
         return Err(ApiError::BadRequest);
     }
@@ -546,7 +545,6 @@ pub async fn password_reset_request(
 ) -> Result<Response, ApiError> {
     // Get project by client_id
     let project = data
-        .db
         .get_org_project_by_client_id(payload.client_id)
         .map_err(|_| ApiError::BadRequest)?;
 
@@ -623,7 +621,6 @@ pub async fn password_reset_confirm(
 
     // Get project by client_id
     let project = data
-        .db
         .get_org_project_by_client_id(payload.client_id)
         .map_err(|_| ApiError::BadRequest)?;
 
@@ -706,7 +703,6 @@ pub async fn password_reset_v2_options(
 ) -> Result<Response, ApiError> {
     // The project client id scopes the email to exactly one account space.
     let project = data
-        .db
         .get_org_project_by_client_id(request.proof.client_id)
         .map_err(|_| ApiError::BadRequest)?;
 
@@ -791,7 +787,6 @@ pub async fn password_reset_v2_complete(
 
     // The project client id scopes the email to exactly one account space.
     let project = data
-        .db
         .get_org_project_by_client_id(request.proof.client_id)
         .map_err(|_| ApiError::BadRequest)?;
 

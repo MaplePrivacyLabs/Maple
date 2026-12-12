@@ -535,7 +535,7 @@
           init = "${nitroInit}/bin/init";
         };
 
-        opensecret = appRustPlatform.buildRustPackage {
+        opensecret = appRustPlatform.buildRustPackage rec {
           pname = "opensecret";
           version = "0.1.0";
           src = pkgs.lib.cleanSourceWith {
@@ -564,6 +564,10 @@
                   ))
                 );
           };
+          # Identify only the filtered server source. Embedding its store hash
+          # directly would pull the source tree into the enclave at runtime.
+          OPENSECRET_SOURCE_ID = builtins.hashString "sha256" (baseNameOf (toString src));
+          disallowedRequisites = [ src ];
           cargoLock = {
             lockFile = ./Cargo.lock;
             outputHashes = {

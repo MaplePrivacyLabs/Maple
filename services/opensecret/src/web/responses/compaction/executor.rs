@@ -36,7 +36,6 @@ const MAX_SUMMARY_TEXT_BYTES: usize = 256 * 1024;
 /// including for a helper still pending when a deadline or cancellation stops it.
 /// A value of zero means that stage was never reached. Numeric metadata only.
 struct HelperTiming {
-    user_id: uuid::Uuid,
     response_id: uuid::Uuid,
     started: Instant,
     stream_opened_ms: AtomicU64,
@@ -48,9 +47,8 @@ struct HelperTiming {
 }
 
 impl HelperTiming {
-    fn new(user_id: uuid::Uuid, response_id: uuid::Uuid) -> Self {
+    fn new(response_id: uuid::Uuid) -> Self {
         Self {
-            user_id,
             response_id,
             started: Instant::now(),
             stream_opened_ms: AtomicU64::new(0),
@@ -96,8 +94,8 @@ impl HelperTiming {
 /// is written here rather than on a path that a dropped future never reaches.
 impl Drop for HelperTiming {
     fn drop(&mut self) {
-        let (user_id, response_id) = (self.user_id, self.response_id);
-        tracing::info!(event = "responses.compaction.helper_timing", %user_id, %response_id,
+        let response_id = self.response_id;
+        tracing::info!(event = "responses.compaction.helper_timing", %response_id,
             outcome = self.outcome.unwrap_or("dropped"), elapsed_ms = self.elapsed_ms(),
             stream_opened_ms = self.stream_opened_ms.load(Ordering::Relaxed),
             first_chunk_ms = self.first_chunk_ms.load(Ordering::Relaxed),
@@ -111,11 +109,10 @@ impl Drop for HelperTiming {
 fn log_summary_rejection(
     error: summary::SummaryError,
     response: &serde_json::Value,
-    user_id: uuid::Uuid,
     response_id: uuid::Uuid,
     elapsed_ms: u64,
 ) {
-    tracing::warn!(event = "responses.compaction.helper_rejected", %user_id,
+    tracing::warn!(event = "responses.compaction.helper_rejected",
         %response_id, reason = error.category(), elapsed_ms,
         metadata = ?summary::response_metadata(response),
         "Compaction summary response was rejected");
@@ -123,7 +120,6 @@ fn log_summary_rejection(
 
 fn log_summary_provider_failure(
     error: &CompletionExecutionError,
-    user_id: uuid::Uuid,
     response_id: uuid::Uuid,
     elapsed_ms: u64,
 ) {
@@ -137,14 +133,14 @@ fn log_summary_provider_failure(
         } => (public_error, Some(terminal)),
     };
     if let Some(crate::inference::AttemptTerminal::Failed { attempt, failure }) = terminal {
-        tracing::warn!(event = "responses.compaction.helper_failed", %user_id, %response_id,
+        tracing::warn!(event = "responses.compaction.helper_failed", %response_id,
             request_id = %attempt.request_id, execution_id = %attempt.execution_id,
             attempt_id = %attempt.attempt_id, reason = super::telemetry::api_error_category(public_error),
             failure_kind = ?failure.kind, failure_stage = ?failure.stage, status = failure.status,
             replay_safety = ?failure.replay_safety, elapsed_ms,
             "Compaction summary provider call failed");
     } else {
-        tracing::warn!(event = "responses.compaction.helper_failed", %user_id, %response_id,
+        tracing::warn!(event = "responses.compaction.helper_failed", %response_id,
             reason = super::telemetry::api_error_category(public_error), elapsed_ms,
             "Compaction summary provider call could not finish");
     }
@@ -342,7 +338,7 @@ impl SummaryExecutor<'_> {
             messages.extend(item.summary_messages.iter().cloned());
         }
         let transcript = summary::serialize_transcript(&messages).map_err(|error| {
-            tracing::warn!(event = "responses.compaction.helper_failed", user_id = %self.user.uuid,
+            tracing::warn!(event = "responses.compaction.helper_failed",
                 response_id = %self.execution.response_id(), reason = error.category(),
                 stage = "transcript_preparation", "Compaction summary transcript could not be prepared");
             SummaryExecutionError::Unsafe(ApiError::InternalServerError)
@@ -350,7 +346,7 @@ impl SummaryExecutor<'_> {
         let source_messages = transcript.len();
         let messages = summary::summary_messages(transcript, work.previous_summary.as_deref());
         if !fits_provider_request(&messages)? {
-            tracing::warn!(event = "responses.compaction.helper_input_rejected", user_id = %self.user.uuid,
+            tracing::warn!(event = "responses.compaction.helper_input_rejected",
                 response_id = %self.execution.response_id(), reason = "request_byte_limit",
                 "Compaction summary request exceeds the provider request size");
             return Err(SummaryExecutionError::InputLimit);
@@ -359,15 +355,15 @@ impl SummaryExecutor<'_> {
             .begin_call()
             .map_err(|_| SummaryExecutionError::Capacity)?;
         let request = build_compaction_model_request(self.body, &messages);
-        let (user_id, response_id) = (self.user.uuid, self.execution.response_id());
-        tracing::info!(event = "responses.compaction.helper_call_started", %user_id, %response_id,
+        let response_id = self.execution.response_id();
+        tracing::info!(event = "responses.compaction.helper_call_started", %response_id,
             source_items = work.items.len(), source_messages,
             previous_summary_present = work.previous_summary.is_some(),
             "Compaction summary provider call started");
         let billing =
             BillingContext::new(AuthMethod::Jwt, self.body.model.clone(), self.client_app);
         let execution = CompletionExecutionContext::new(billing, self.routing, self.cache_policy);
-        let mut timing = HelperTiming::new(user_id, response_id);
+        let mut timing = HelperTiming::new(response_id);
         // Helpers are independently billed work under this owned Response; their
         // failure never authorizes replaying the caller's request.
         let response = async {
@@ -404,14 +400,14 @@ impl SummaryExecutor<'_> {
         match response {
             Err(SummaryExecutionError::Cancelled) => {
                 timing.finish("cancelled");
-                tracing::info!(event = "responses.compaction.helper_cancelled", %user_id, %response_id,
+                tracing::info!(event = "responses.compaction.helper_cancelled", %response_id,
                     stage = "awaiting_provider", elapsed_ms,
                     "Compaction summary provider call cancelled");
                 Err(SummaryExecutionError::Cancelled)
             }
             Err(SummaryExecutionError::Deadline) => {
                 timing.finish("deadline");
-                tracing::warn!(event = "responses.compaction.helper_deadline", %user_id, %response_id,
+                tracing::warn!(event = "responses.compaction.helper_deadline", %response_id,
                     stage = "awaiting_provider", elapsed_ms,
                     "Compaction summary provider call reached its deadline");
                 Err(SummaryExecutionError::Deadline)
@@ -419,48 +415,48 @@ impl SummaryExecutor<'_> {
             Err(SummaryExecutionError::InitialPreparationBudget) => {
                 timing.finish("initial_preparation_budget");
                 tracing::warn!(event = "responses.compaction.helper_initial_preparation_budget",
-                    %user_id, %response_id, stage = "awaiting_provider", elapsed_ms,
+                    %response_id, stage = "awaiting_provider", elapsed_ms,
                     "Compaction summary initial preparation budget exhausted");
                 Err(SummaryExecutionError::InitialPreparationBudget)
             }
             Ok(response) => {
                 timing.finish("completed");
                 let next = summary::parse_summary_response(&response).map_err(|error| {
-                    log_summary_rejection(error, &response, user_id, response_id, elapsed_ms);
+                    log_summary_rejection(error, &response, response_id, elapsed_ms);
                     SummaryExecutionError::InvalidSummary
                 })?;
                 // Native model/provider generation limits are not cl100k limits.
                 // Keep only the independent untrusted byte bound.
                 if next.len() > MAX_SUMMARY_TEXT_BYTES {
-                    tracing::warn!(event = "responses.compaction.helper_rejected", %user_id, %response_id,
-                        reason = "output_byte_limit", output_bytes = next.len(),
+                    tracing::warn!(event = "responses.compaction.helper_rejected", %response_id,
+                        reason = "output_byte_limit",
                         output_byte_limit = MAX_SUMMARY_TEXT_BYTES,
                         "Compaction summary response exceeded its byte limit");
                     return Err(SummaryExecutionError::InvalidSummary);
                 }
                 if !summary_fits_next_helper_input(&next, policy) {
-                    tracing::warn!(event = "responses.compaction.helper_rejected", %user_id, %response_id,
-                        reason = "next_helper_input_limit", output_bytes = next.len(),
+                    tracing::warn!(event = "responses.compaction.helper_rejected", %response_id,
+                        reason = "next_helper_input_limit",
                         input_budget = policy.summary_input_budget,
                         "Compaction summary cannot fit a later helper input");
                     return Err(SummaryExecutionError::InvalidSummary);
                 }
-                tracing::info!(event = "responses.compaction.helper_call_completed", %user_id, %response_id,
-                    output_bytes = next.len(), elapsed_ms,
+                tracing::info!(event = "responses.compaction.helper_call_completed", %response_id,
+                    elapsed_ms,
                     metadata = ?summary::response_metadata(&response),
                     "Compaction summary provider call completed");
                 Ok(next)
             }
             Err(SummaryExecutionError::Provider(error)) if is_context_rejection(&error) => {
                 timing.finish("input_limit");
-                tracing::warn!(event = "responses.compaction.helper_input_rejected", %user_id, %response_id,
+                tracing::warn!(event = "responses.compaction.helper_input_rejected", %response_id,
                     reason = "provider_input_limit", elapsed_ms,
                     "Compaction summary provider rejected the input size");
                 Err(SummaryExecutionError::InputLimit)
             }
             Err(SummaryExecutionError::Provider(error)) => {
                 timing.finish("provider_failure");
-                log_summary_provider_failure(&error, user_id, response_id, elapsed_ms);
+                log_summary_provider_failure(&error, response_id, elapsed_ms);
                 Err(SummaryExecutionError::Provider(error))
             }
             Err(error) => {
@@ -476,7 +472,7 @@ impl SummaryExecutor<'_> {
             self.deadline,
             self.budget.initial_preparation_deadline(),
         ) {
-            tracing::warn!(event = "responses.compaction.helper_stopped", user_id = %self.user.uuid,
+            tracing::warn!(event = "responses.compaction.helper_stopped",
                 response_id = %self.execution.response_id(), stage = "before_helper",
                 reason = error.category(), "Compaction summary execution cannot start");
             return Err(error);
@@ -1011,7 +1007,7 @@ mod tests {
         ))
         .await
         .unwrap();
-        let timing = HelperTiming::new(Uuid::new_v4(), Uuid::new_v4());
+        let timing = HelperTiming::new(Uuid::new_v4());
         let metrics = ContextMetrics::default();
         tokio::time::sleep(Duration::from_millis(5)).await;
         // The stream never ends: this is the stalled helper a deadline stops.
@@ -1049,7 +1045,7 @@ mod tests {
 
     #[test]
     fn an_unreached_helper_stage_reports_zero() {
-        let timing = HelperTiming::new(Uuid::new_v4(), Uuid::new_v4());
+        let timing = HelperTiming::new(Uuid::new_v4());
         timing.chunk(false);
         assert_eq!(timing.stream_opened_ms.load(Ordering::Relaxed), 0);
         assert_eq!(timing.first_text_ms.load(Ordering::Relaxed), 0);
@@ -1058,7 +1054,6 @@ mod tests {
 
     #[test]
     fn rejected_summary_logs_only_allowlisted_metadata() {
-        let user_id = Uuid::new_v4();
         let response_id = Uuid::new_v4();
         let response = json!({
             "id": "PRIVATE_PROVIDER_ID", "error": {"message": "PRIVATE_PROVIDER_ERROR"},
@@ -1072,14 +1067,14 @@ mod tests {
             log_summary_rejection(
                 summary::SummaryError::IncompleteResponse,
                 &response,
-                user_id,
                 response_id,
                 42,
             );
         });
         assert!(text.contains("responses.compaction.helper_rejected"));
         assert!(text.contains("incomplete_response"));
-        assert!(text.contains(&user_id.to_string()));
+        assert!(!text.contains("user_id="));
+        assert!(!text.contains("content_bytes"));
         assert!(text.contains(&response_id.to_string()));
         assert!(text.contains("elapsed_ms=42"));
         assert!(text.contains("finish: \"other\""));
@@ -1098,10 +1093,9 @@ mod tests {
         )
         .with_upstream_response(503, None, Some("PRIVATE_UPSTREAM_ID".to_owned()));
         let error = failed(failure);
-        let user_id = Uuid::new_v4();
         let response_id = Uuid::new_v4();
         let text = super::super::telemetry::capture_logs(|| {
-            log_summary_provider_failure(&error, user_id, response_id, 57);
+            log_summary_provider_failure(&error, response_id, 57);
         });
         assert!(text.contains("responses.compaction.helper_failed"));
         assert!(text.contains("failure_kind=HttpStatus"));

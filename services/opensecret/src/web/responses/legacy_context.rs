@@ -234,16 +234,11 @@ fn prepare<D: DBConnection + ?Sized>(
     })?;
     tracing::info!(
         event = "responses.context.legacy_prepared",
-        user_uuid = %user_id,
-        conversation_id,
         model_id = compaction::telemetry::model_id(model),
         metadata_rows = result.stats.metadata_rows,
         selected_rows = result.stats.selected_rows,
         fetched_rows = result.stats.fetched_rows,
         fetch_batches = result.stats.fetch_batches,
-        fetched_bytes = result.stats.fetched_bytes,
-        max_batch_bytes = result.stats.max_batch_bytes,
-        projected_bytes = result.stats.projected_bytes,
         truncated = result.stats.truncated,
         estimated_tokens = result.prompt.estimated_tokens,
         "Responses legacy window prepared",

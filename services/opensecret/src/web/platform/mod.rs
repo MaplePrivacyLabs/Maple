@@ -1,3 +1,4 @@
+mod access;
 pub mod common;
 mod invite_routes;
 mod login_routes;
@@ -7,6 +8,7 @@ pub mod org_routes;
 mod project_routes;
 mod validation;
 
+pub(crate) use access::is_owner_or_local;
 pub use login_routes::router as login_routes;
 
 // Re-export constants for backward compatibility
@@ -22,4 +24,8 @@ pub fn router(app_state: std::sync::Arc<crate::AppState>) -> axum::Router {
         .merge(membership_routes::router(app_state.clone()))
         .merge(invite_routes::router(app_state.clone()))
         .merge(me_routes::router(app_state.clone()))
+        .route_layer(axum::middleware::from_fn_with_state(
+            app_state,
+            access::owner_access,
+        ))
 }

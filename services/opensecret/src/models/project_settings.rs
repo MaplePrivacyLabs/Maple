@@ -222,6 +222,22 @@ impl NewProjectSetting {
         })
     }
 
+    pub(crate) fn upsert_email(
+        &self,
+        conn: &mut PgConnection,
+    ) -> Result<ProjectSetting, ProjectSettingError> {
+        diesel::insert_into(project_settings::table)
+            .values(self)
+            .on_conflict((project_settings::project_id, project_settings::category))
+            .do_update()
+            .set((
+                project_settings::settings.eq(&self.settings),
+                project_settings::updated_at.eq(diesel::dsl::now),
+            ))
+            .get_result(conn)
+            .map_err(ProjectSettingError::DatabaseError)
+    }
+
     pub fn insert(&self, conn: &mut PgConnection) -> Result<ProjectSetting, ProjectSettingError> {
         diesel::insert_into(project_settings::table)
             .values(self)
