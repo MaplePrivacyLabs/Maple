@@ -1,8 +1,8 @@
 import { expect, test, beforeEach } from "bun:test";
 import { fetchLogin, signMessage, fetchPublicKey, fetchPrivateKeyBytes } from "../../api";
-import { bytesToHex } from "../utils";
-import { sha256 } from "@noble/hashes/sha256";
-import { schnorr, secp256k1 } from "@noble/curves/secp256k1";
+import { bytesToHex, hexToBytes } from "../utils";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { schnorr, secp256k1 } from "@noble/curves/secp256k1.js";
 
 const TEST_EMAIL = process.env.VITE_TEST_EMAIL;
 const TEST_PASSWORD = process.env.VITE_TEST_PASSWORD;
@@ -64,7 +64,11 @@ test("Sign message with Schnorr returns valid signature", async () => {
   expect(bytesToHex(localHash)).toBe(response.message_hash.toLowerCase());
 
   // Verify the signature
-  const isValid = schnorr.verify(response.signature, response.message_hash, public_key);
+  const isValid = schnorr.verify(
+    hexToBytes(response.signature),
+    hexToBytes(response.message_hash),
+    hexToBytes(public_key)
+  );
   expect(isValid).toBe(true);
 });
 
@@ -100,7 +104,12 @@ test("Sign message with ECDSA returns valid signature", async () => {
   expect(bytesToHex(localHash)).toBe(response.message_hash.toLowerCase());
 
   // Verify the signature using noble/curves
-  const isValid = secp256k1.verify(response.signature, response.message_hash, public_key);
+  const isValid = secp256k1.verify(
+    hexToBytes(response.signature),
+    hexToBytes(response.message_hash),
+    hexToBytes(public_key),
+    { prehash: false, format: "der" }
+  );
   expect(isValid).toBe(true);
 });
 
@@ -147,9 +156,9 @@ test("Private key endpoints with derivation paths", async () => {
     const message = new TextEncoder().encode("Test message");
     const signResponse = await signMessage(message, "schnorr", keyOptions);
     const isValid = schnorr.verify(
-      signResponse.signature,
-      signResponse.message_hash,
-      pubKeyResponse.public_key
+      hexToBytes(signResponse.signature),
+      hexToBytes(signResponse.message_hash),
+      hexToBytes(pubKeyResponse.public_key)
     );
     expect(isValid).toBe(true);
 
@@ -224,7 +233,11 @@ test("Private key endpoints with derivation paths", async () => {
     const pubKey = await fetchPublicKey("schnorr", keyOptions);
     const msg = new TextEncoder().encode("Test relative path");
     const sig = await signMessage(msg, "schnorr", keyOptions);
-    const isValid = schnorr.verify(sig.signature, sig.message_hash, pubKey.public_key);
+    const isValid = schnorr.verify(
+      hexToBytes(sig.signature),
+      hexToBytes(sig.message_hash),
+      hexToBytes(pubKey.public_key)
+    );
     expect(isValid).toBe(true);
   }
 }, 30000); // Extend timeout to 30s
@@ -257,10 +270,18 @@ test("Different messages produce different signatures and hashes", async () => {
   expect(response1.message_hash).not.toBe(response2.message_hash);
 
   // Verify both signatures
-  const isValid1 = schnorr.verify(response1.signature, response1.message_hash, public_key);
+  const isValid1 = schnorr.verify(
+    hexToBytes(response1.signature),
+    hexToBytes(response1.message_hash),
+    hexToBytes(public_key)
+  );
   expect(isValid1).toBe(true);
 
-  const isValid2 = schnorr.verify(response2.signature, response2.message_hash, public_key);
+  const isValid2 = schnorr.verify(
+    hexToBytes(response2.signature),
+    hexToBytes(response2.message_hash),
+    hexToBytes(public_key)
+  );
   expect(isValid2).toBe(true);
 });
 

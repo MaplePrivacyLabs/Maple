@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import nacl from "tweetnacl";
+import { x25519 } from "@noble/curves/ed25519.js";
 
 import type { AttestationDocument } from "../attestation";
 import { requireTrustedPcr0, snapshotPcrConfig, type PcrConfig } from "../pcr";
@@ -637,14 +637,14 @@ describe("session wiring", () => {
   });
 
   test("a slow observer cannot hold the establishment deadline", async () => {
-    const clientKeys = nacl.box.keyPair();
-    const serverKeys = nacl.box.keyPair();
+    const clientKeys = x25519.keygen();
+    const serverKeys = x25519.keygen();
     const sessionDocument = authenticatedDocument(
       challenge,
       clientKeys.publicKey,
       serverKeys.publicKey
     );
-    const shared = nacl.scalarMult(serverKeys.secretKey, clientKeys.publicKey);
+    const shared = x25519.getSharedSecret(serverKeys.secretKey, clientKeys.publicKey);
     const keys = await deriveTransportV2SessionKeys(shared, {
       challenge,
       clientPublicKey: clientKeys.publicKey,

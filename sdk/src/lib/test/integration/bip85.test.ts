@@ -9,7 +9,8 @@ import {
   decryptData,
   KeyOptions
 } from "../../api";
-import { schnorr } from "@noble/curves/secp256k1";
+import { schnorr } from "@noble/curves/secp256k1.js";
+import { hexToBytes } from "../utils";
 
 const TEST_EMAIL = process.env.VITE_TEST_EMAIL;
 const TEST_PASSWORD = process.env.VITE_TEST_PASSWORD;
@@ -212,31 +213,31 @@ test("Sign messages with BIP-85 derived keys", async () => {
 
   // All signatures should verify against their corresponding public keys
   const isValidMaster = schnorr.verify(
-    masterSignature.signature,
-    masterSignature.message_hash,
-    masterPubKey.public_key
+    hexToBytes(masterSignature.signature),
+    hexToBytes(masterSignature.message_hash),
+    hexToBytes(masterPubKey.public_key)
   );
   expect(isValidMaster).toBe(true);
 
   const isValidBip85 = schnorr.verify(
-    bip85Signature.signature,
-    bip85Signature.message_hash,
-    bip85PubKey.public_key
+    hexToBytes(bip85Signature.signature),
+    hexToBytes(bip85Signature.message_hash),
+    hexToBytes(bip85PubKey.public_key)
   );
   expect(isValidBip85).toBe(true);
 
   const isValidCombined = schnorr.verify(
-    combinedSignature.signature,
-    combinedSignature.message_hash,
-    combinedPubKey.public_key
+    hexToBytes(combinedSignature.signature),
+    hexToBytes(combinedSignature.message_hash),
+    hexToBytes(combinedPubKey.public_key)
   );
   expect(isValidCombined).toBe(true);
 
   // Verify that a signature doesn't verify against a different key
   const isInvalidCross = schnorr.verify(
-    bip85Signature.signature,
-    bip85Signature.message_hash,
-    masterPubKey.public_key
+    hexToBytes(bip85Signature.signature),
+    hexToBytes(bip85Signature.message_hash),
+    hexToBytes(masterPubKey.public_key)
   );
   expect(isInvalidCross).toBe(false);
 });

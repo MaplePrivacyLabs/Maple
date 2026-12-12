@@ -230,7 +230,10 @@ export function createBoundedTufFetch(options: BoundedTufFetchOptions = {}): Tuf
     } catch (error) {
       throw toError(error);
     }
-    return new Response(bytes, { status: response.status, statusText: response.statusText });
+    return new Response(bytes as BodyInit, {
+      status: response.status,
+      statusText: response.statusText
+    });
   };
 }
 

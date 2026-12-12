@@ -1,5 +1,6 @@
 import { describe, expect, mock, test } from "bun:test";
-import nacl from "tweetnacl";
+import { x25519 } from "@noble/curves/ed25519.js";
+import { bytesToHex, hexToBytes } from "./utils";
 import type { AttestationDocument } from "../attestation";
 import { snapshotPcrConfig, type PcrConfig } from "../pcr";
 import {
@@ -393,9 +394,12 @@ describe("Transport V2 protocol engine", () => {
   test("establishes only after attestation verification and sends no outer credentials", async () => {
     const challenge = new Uint8Array(32).fill(0x81);
     const clientSecret = new Uint8Array(32).fill(0x22);
-    const clientKeyPair = nacl.box.keyPair.fromSecretKey(clientSecret);
+    const clientKeyPair = {
+      secretKey: clientSecret,
+      publicKey: x25519.getPublicKey(clientSecret)
+    };
     const serverSecret = new Uint8Array(32).fill(0x33);
-    const serverPublicKey = nacl.scalarMult.base(serverSecret);
+    const serverPublicKey = x25519.getPublicKey(serverSecret);
     const pcrConfig: PcrConfig = {
       environment: "development",
       remoteAttestation: false,
@@ -436,7 +440,7 @@ describe("Transport V2 protocol engine", () => {
       pcrConfig.environment = "production";
       pcrConfig.remoteAttestation = true;
       pcrConfig.pcr0DevValues![0] = "22".repeat(48);
-      const sharedSecret = nacl.scalarMult(serverSecret, clientKeyPair.publicKey);
+      const sharedSecret = x25519.getSharedSecret(serverSecret, clientKeyPair.publicKey);
       const keys = await deriveTransportV2SessionKeys(sharedSecret, {
         challenge,
         clientPublicKey: clientKeyPair.publicKey,
@@ -480,11 +484,15 @@ describe("Transport V2 protocol engine", () => {
     ["restore", "injected"]
   ] as const)("preserves the fetch receiver for %s with %s fetch", async (mode, fetchSource) => {
     const challenge = new Uint8Array(32).fill(0x81);
-    const clientKeyPair = nacl.box.keyPair.fromSecretKey(new Uint8Array(32).fill(0x22));
+    const clientSecret = new Uint8Array(32).fill(0x22);
+    const clientKeyPair = {
+      secretKey: clientSecret,
+      publicKey: x25519.getPublicKey(clientSecret)
+    };
     const serverSecret = new Uint8Array(32).fill(0x33);
-    const serverPublicKey = nacl.scalarMult.base(serverSecret);
+    const serverPublicKey = x25519.getPublicKey(serverSecret);
     const keys = await deriveTransportV2SessionKeys(
-      nacl.scalarMult(serverSecret, clientKeyPair.publicKey),
+      x25519.getSharedSecret(serverSecret, clientKeyPair.publicKey),
       { challenge, clientPublicKey: clientKeyPair.publicKey, serverPublicKey }
     );
     const originalFetch = globalThis.fetch;
@@ -671,7 +679,7 @@ describe("Transport V2 protocol engine", () => {
   });
 
   test("does not derive or return a session when attestation verification fails", async () => {
-    const keyPair = nacl.box.keyPair();
+    const keyPair = x25519.keygen();
     const dependencies: TransportV2ClientDependencies = {
       randomBytes: () => new Uint8Array(32).fill(0x91),
       generateKeyPair: () => ({
@@ -699,7 +707,7 @@ describe("Transport V2 protocol engine", () => {
   });
 
   test("bounds session establishment with an independent timeout", async () => {
-    const keyPair = nacl.box.keyPair();
+    const keyPair = x25519.keygen();
     const dependencies: TransportV2ClientDependencies = {
       randomBytes: () => new Uint8Array(32).fill(0x93),
       generateKeyPair: () => ({
@@ -730,7 +738,7 @@ describe("Transport V2 protocol engine", () => {
   });
 
   test("rejects an untrusted lifetime and expires conservatively from handshake start", async () => {
-    const keyPair = nacl.box.keyPair();
+    const keyPair = x25519.keygen();
     const verifyDocument = mock(async () => new Uint8Array(32).fill(1));
     const dependencies: TransportV2ClientDependencies = {
       randomBytes: () => new Uint8Array(32).fill(0x92),
@@ -941,5 +949,59 @@ describe("Transport V2 protocol engine", () => {
         new Uint8Array(16).fill(0xa2)
       )
     ).rejects.toBeInstanceOf(TransportV2ProtocolError);
+  });
+
+  test("X25519 matches RFC 7748 section 6.1 test vectors", () => {
+    const alicePriv = hexToBytes(
+      "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"
+    );
+    const alicePubHex = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a";
+    const bobPriv = hexToBytes("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+    const bobPubHex = "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f";
+    const expectedShared = "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742";
+
+    expect(bytesToHex(x25519.getPublicKey(alicePriv))).toBe(alicePubHex);
+    expect(bytesToHex(x25519.getPublicKey(bobPriv))).toBe(bobPubHex);
+    expect(bytesToHex(x25519.getSharedSecret(alicePriv, hexToBytes(bobPubHex)))).toBe(
+      expectedShared
+    );
+    expect(bytesToHex(x25519.getSharedSecret(bobPriv, hexToBytes(alicePubHex)))).toBe(
+      expectedShared
+    );
+  });
+
+  test("rejects low-order non-contributory X25519 server public keys during establish", async () => {
+    const lowOrderPoints = [
+      new Uint8Array(32), // u = 0
+      Uint8Array.from([1, ...new Array(31).fill(0)]) // u = 1 (order 4)
+    ];
+    for (const badServerKey of lowOrderPoints) {
+      const clientKeyPair = x25519.keygen();
+      const dependencies: TransportV2ClientDependencies = {
+        randomBytes: () => new Uint8Array(32).fill(0x55),
+        generateKeyPair: () => ({
+          publicKey: new Uint8Array(clientKeyPair.publicKey),
+          secretKey: new Uint8Array(clientKeyPair.secretKey)
+        }),
+        verifyDocument: async () => new Uint8Array(badServerKey)
+      };
+      const fetchMock = mock(async () =>
+        Response.json({
+          version: 2,
+          session_id: "00000000000000000000000000000000",
+          attestation_document: "verified-by-test-boundary",
+          expires_in_seconds: SESSION_LIFETIME_SECONDS
+        })
+      );
+      await expect(
+        TransportV2Client.establish(
+          {
+            apiUrl: "https://enclave.example.test",
+            fetch: fetchMock as unknown as typeof fetch
+          },
+          dependencies
+        )
+      ).rejects.toThrow("Transport v2 X25519 exchange is non-contributory.");
+    }
   });
 });
