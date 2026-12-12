@@ -30,7 +30,7 @@ libsqlite3-sys = { version = "=0.38.2", features = ["bundled-sqlcipher-openssl4"
 zeroize = { version = "1.9", features = ["alloc", "serde"] }
 # Shared monorepo crates retain their independent package names and versions.
 maple-sdk = { path = "../../sdk/rust", default-features = false }
-maple-proxy = { version = "0.5.0", path = "../../proxy", default-features = false }
+maple-proxy = { version = "0.6.0", path = "../../proxy", default-features = false }
 
 [profile.dev]
 # Unoptimized workspace crates overflow a test thread's stack on Windows.

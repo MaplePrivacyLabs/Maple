@@ -1,6 +1,6 @@
 [package]
 name = "maple-proxy"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2021"
 authors = ["OpenSecret"]
 description = "Lightweight OpenAI-compatible proxy server for Maple/OpenSecret TEE infrastructure"
@@ -48,7 +48,7 @@ cli = [
 
 [dependencies]
 # Keep the SDK requirement compatible with the embedding application's pin.
-maple-sdk = { version = "5.0.0", default-features = false }
+maple-sdk = { version = "5.1.0", default-features = false }
 
 # Web server
 axum = { version = "0.8.4", features = ["http2"] }
