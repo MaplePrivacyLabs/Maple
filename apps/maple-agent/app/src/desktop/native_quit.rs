@@ -39,17 +39,29 @@ pub(super) fn install(cx: &gpui::App) -> Result<(), String> {
         .ok_or("Maple's native application delegate is unavailable")?;
     let application: *mut Object = unsafe { msg_send![class!(NSApplication), sharedApplication] };
     let delegate: *mut Object = unsafe { msg_send![application, delegate] };
-    if delegate.is_null() {
-        return Err("Maple's native application delegate is missing".into());
+    let delegate =
+        unsafe { delegate.as_ref() }.ok_or("Maple's native application delegate is missing")?;
+    install_termination_method(delegate, class)?;
+    APP.with(|app| *app.borrow_mut() = Some(cx.to_async()));
+    Ok(())
+}
+
+fn install_termination_method(delegate: &Object, reviewed: &Class) -> Result<(), String> {
+    // objc's Object::class reads the runtime class. KVO temporarily changes
+    // that to a direct subclass, while -class still reports the original.
+    let active = delegate.class();
+    if active != reviewed {
+        let observed = active.superclass() == Some(reviewed)
+            && active.name().strip_prefix("NSKVONotifying_") == Some(reviewed.name())
+            && std::ptr::eq(unsafe { msg_send![delegate, class] }, reviewed);
+        if !observed {
+            return Err(delegate_mismatch(active, reviewed));
+        }
     }
-    let active = unsafe { (*delegate).class() };
-    if active != class {
-        return Err(delegate_mismatch(active, class));
-    }
+    // Check the entire dispatch chain, including the KVO subclass. Install on
+    // the stable GPUI class so removing the last observer cannot drop the hook.
     let selector = Sel::register("applicationShouldTerminate:");
-    if class.instance_method(selector).is_some() {
-        let provider =
-            method_provider(class, selector).unwrap_or_else(|| "provider not found".into());
+    if let Some(provider) = method_provider(active, selector) {
         return Err(format!(
             "The native application delegate already handles termination ({provider}); Maple must review this GPUI integration"
         ));
@@ -62,7 +74,7 @@ pub(super) fn install(cx: &gpui::App) -> Result<(), String> {
     };
     let added = unsafe {
         objc::runtime::class_addMethod(
-            std::ptr::from_ref(class).cast_mut(),
+            std::ptr::from_ref(reviewed).cast_mut(),
             selector,
             implementation,
             c"Q@:@".as_ptr(),
@@ -71,16 +83,13 @@ pub(super) fn install(cx: &gpui::App) -> Result<(), String> {
     if added != YES {
         return Err("Could not install Maple's native termination coordinator".into());
     }
-    APP.with(|app| *app.borrow_mut() = Some(cx.to_async()));
     Ok(())
 }
 
 // Startup failures in this bridge happen on users' Macs, where the only
 // evidence is the message. Name the classes and libraries involved.
 
-/// Why the active delegate is not the reviewed GPUI delegate. Key-value
-/// observing replaces an object's class with a generated subclass, which
-/// this names apart from an unrelated delegate.
+/// Distinguish an unexpected subclass from an unrelated delegate.
 fn delegate_mismatch(active: &Class, expected: &Class) -> String {
     let relation = if inherits_from(active, expected) {
         "a subclass of"
@@ -303,9 +312,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn delegate_mismatch_tells_an_observed_subclass_from_another_class() {
-        let mut decl = declare("MapleQuitTestObservedDelegate", class!(NSObject));
+    fn with_observed_delegate(name: &str, check: impl FnOnce(&Object, &Class)) {
+        let mut decl = declare(name, class!(NSObject));
         unsafe {
             decl.add_method(
                 sel!(level),
@@ -324,27 +332,74 @@ mod tests {
             let key: *mut Object =
                 msg_send![class!(NSString), stringWithUTF8String: c"level".as_ptr()];
             let _: () = msg_send![delegate, addObserver: observer forKeyPath: key options: 0usize context: std::ptr::null_mut::<c_void>()];
-            let observed = (*delegate).class();
-            assert!(observed != reviewed);
-            let message = delegate_mismatch(observed, reviewed);
-            assert_eq!(
-                message,
-                "Maple's active native application delegate is \
-                 NSKVONotifying_MapleQuitTestObservedDelegate, a subclass of the reviewed \
-                 MapleQuitTestObservedDelegate"
-            );
+            assert_ne!((*delegate).class(), reviewed);
+            check(&*delegate, reviewed);
             let _: () = msg_send![delegate, removeObserver: observer forKeyPath: key];
             let _: () = msg_send![delegate, release];
             let _: () = msg_send![observer, release];
             let _: () = msg_send![pool, drain];
         }
+    }
+
+    #[test]
+    fn observed_delegate_inherits_the_hook_from_the_permanent_class() {
+        with_observed_delegate("MapleQuitTestObservedDelegate", |delegate, reviewed| {
+            install_termination_method(delegate, reviewed).unwrap();
+            let selector = sel!(applicationShouldTerminate:);
+            let permanent = reviewed.instance_method(selector).unwrap();
+            let active = delegate.class().instance_method(selector).unwrap();
+            assert!(std::ptr::eq(permanent, active));
+            // Without a running app the real callback must cancel termination.
+            let reply: usize = unsafe {
+                msg_send![delegate, applicationShouldTerminate: std::ptr::null_mut::<Object>()]
+            };
+            assert_eq!(reply, 0);
+        });
+    }
+
+    #[test]
+    fn existing_hook_on_the_observing_subclass_blocks_installation() {
+        with_observed_delegate("MapleQuitTestConflictDelegate", |delegate, reviewed| {
+            // Simulate another provider on just the temporary subclass.
+            install_termination_method(delegate, delegate.class()).unwrap();
+            let error = install_termination_method(delegate, reviewed).unwrap_err();
+            assert!(
+                error.contains("from NSKVONotifying_MapleQuitTestConflictDelegate in /"),
+                "{error}"
+            );
+            assert!(
+                reviewed
+                    .instance_method(sel!(applicationShouldTerminate:))
+                    .is_none()
+            );
+        });
+    }
+
+    #[test]
+    fn unexpected_delegates_are_rejected_before_installing_the_hook() {
+        let reviewed = declare("MapleQuitTestReviewed", class!(NSObject)).register();
+        let child = declare("MapleQuitTestSubclass", reviewed).register();
+        let lookalike = declare("NSKVONotifying_MapleQuitTestReviewed", reviewed).register();
+        for class in [child, lookalike, class!(NSObject)] {
+            unsafe {
+                let delegate: *mut Object = msg_send![class, new];
+                let error = install_termination_method(&*delegate, reviewed).unwrap_err();
+                let _: () = msg_send![delegate, release];
+                assert_eq!(error, delegate_mismatch(class, reviewed));
+            }
+        }
+        assert!(
+            reviewed
+                .instance_method(sel!(applicationShouldTerminate:))
+                .is_none()
+        );
         let unrelated = delegate_mismatch(class!(NSObject), reviewed);
         assert!(
             unrelated.starts_with("Maple's active native application delegate is NSObject in /"),
             "{unrelated}"
         );
         assert!(
-            unrelated.ends_with(", not derived from the reviewed MapleQuitTestObservedDelegate"),
+            unrelated.ends_with(", not derived from the reviewed MapleQuitTestReviewed"),
             "{unrelated}"
         );
     }
