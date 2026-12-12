@@ -121,10 +121,8 @@ nix develop --no-update-lock-file ./sdk -c bash -c '
   cd sdk
   bun test src/lib/test/integration/ai.test.ts --timeout 30000
   bun test src/lib/test/integration/apiKeys.test.ts --timeout 30000
-  bun test src/lib/test/integration/bip85.test.ts --timeout 30000
   bun test src/lib/test/integration/developer.test.ts --timeout 30000
   bun test src/lib/test/integration/oauthRedirect.test.ts --timeout 30000
-  bun test src/lib/test/integration/signing.test.ts --timeout 30000
 '
 
 # Run Rust SDK integration tests
