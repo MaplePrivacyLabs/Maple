@@ -2,7 +2,7 @@ use crate::provider_registry::{MapleInstanceId, ProviderId};
 use crate::proxy_config::ProxyConfig;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue};
 use bytes::Bytes;
-use futures::{Stream, StreamExt};
+use futures_util::{Stream, StreamExt};
 use reqwest::{Method, Request as ReqwestRequest};
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
