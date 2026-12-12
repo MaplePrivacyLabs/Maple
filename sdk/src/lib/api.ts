@@ -1,4 +1,4 @@
-import { decodeURLSafe, encode, encodeURLSafe } from "./base64";
+import { decodeURLSafe, encode, encodeURLSafe } from "@stablelib/base64";
 import {
   authenticatedApiCall,
   authenticatedApiCallWithAuthority,

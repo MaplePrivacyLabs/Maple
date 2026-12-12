@@ -3,7 +3,7 @@ import * as cbor from "cbor2";
 import { fetchAttestationDocument, getApiUrl } from "./api";
 import awsRootCertDer from "../assets/aws_root.der";
 import { AttestationClockSkewError, isValidAtDeviceTime } from "./attestationClock";
-import { decode, encode } from "./base64";
+import { decode, encode } from "@stablelib/base64";
 
 // Assert that the root cert is not empty
 if (!awsRootCertDer || awsRootCertDer.length === 0) {

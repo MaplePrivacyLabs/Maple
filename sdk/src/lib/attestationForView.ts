@@ -1,4 +1,4 @@
-import { encode } from "./base64";
+import { encode } from "@stablelib/base64";
 import { type AttestationDocument } from "./attestation";
 import awsRootCertDer from "../assets/aws_root.der";
 import { X509Certificate } from "@peculiar/x509";

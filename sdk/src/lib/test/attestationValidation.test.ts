@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import * as cbor from "cbor2";
 import { parseDocumentData, parseDocumentPayload } from "../attestation";
-import { encode } from "../base64";
+import { encode } from "@stablelib/base64";
 
 function validPayloadMap(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {

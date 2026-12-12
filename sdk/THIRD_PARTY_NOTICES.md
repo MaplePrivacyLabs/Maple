@@ -392,7 +392,7 @@ PERFORMANCE OF THIS SOFTWARE.
 
 ## @stablelib/chacha20poly1305 and @stablelib/*
 
-Versions: `@stablelib/chacha20poly1305`, `@stablelib/binary`, `@stablelib/chacha`, `@stablelib/constant-time`, `@stablelib/int`, `@stablelib/poly1305`, `@stablelib/wipe` `2.0.1`; `@stablelib/aead` `2.0.0`
+Versions: `@stablelib/base64`, `@stablelib/chacha20poly1305`, `@stablelib/binary`, `@stablelib/chacha`, `@stablelib/constant-time`, `@stablelib/int`, `@stablelib/poly1305`, `@stablelib/wipe` `2.0.1`; `@stablelib/aead` `2.0.0`
 
 ```text
 MIT License
