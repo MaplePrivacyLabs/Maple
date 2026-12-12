@@ -1,6 +1,6 @@
 ---
 name: develop-opensecret-sdk
-description: Develop and review the Maple TypeScript/React and Rust SDKs under Maple's sdk directory. Use for SDK API, authentication, attestation, encrypted transport, tests, in-tree OpenSecret integration, package contents, versions, or an explicitly authorized npm or crates.io publishing handoff; use develop-maple for application-only work.
+description: Develop, test, package or publish Maple TypeScript, React and Rust SDKs and check consumer compatibility.
 ---
 
 # Develop the Maple SDK
@@ -17,9 +17,10 @@ package boundaries remain independently versioned and publishable:
 - Maple's browser client consumes the in-tree `file:../../../sdk` package; its
   checks run on SDK changes. Do not pin it to a published version.
 - `apps/maple-auth` pins an exact published version on purpose and upgrades alone.
-- Research native clients, Maple Agent, and `proxy/` select their Rust SDK
-  through their own manifests and lockfiles. Research uses the Rust SDK for
-  native OAuth on desktop and mobile; its embedded proxy is desktop-only.
+- Research native clients, Maple Work and the standalone proxy build `sdk/rust`.
+  Each Cargo root patches the proxy's registry dependency to the in-tree SDK.
+  Research uses native OAuth on desktop and mobile and embeds the proxy only
+  on desktop.
 
 Follow the [consumer version policy](../../../docs/sdk-publishing.md#consumer-version-policy).
 To ship an SDK change to clients, follow the
@@ -58,9 +59,7 @@ nix develop --no-update-lock-file -c bun run build
 
 For tests without service fixtures, use the credential-free selection in
 `scripts/ci/build-sdk-publish.sh`. An unfiltered `bun test` also collects
-integration tests that require a configured backend and test identities; use
-`scripts/ci/opensecret-sdk-e2e.sh` (the `os-sdk-e2e` lane) for that complete
-local-stack setup.
+integration tests requiring a configured backend and test identities.
 
 For Rust work:
 
@@ -82,21 +81,17 @@ The repository pre-commit hook runs `sdk/.githooks/pre-commit` in this shell
 when SDK files are staged: the Rust format, Clippy, `--lib` tests, and docs,
 and the TypeScript format, build, and top-level unit tests. It never runs the
 integration suites or cargo-deny.
-When the change reaches backend behavior, authentication, or the encrypted wire
-contract, also match the `os-sdk-e2e` lane (`scripts/ci/opensecret-sdk-e2e.sh`).
-It migrates a disposable PostgreSQL, starts the in-tree `services/opensecret/`
-backend from the same checkout, then tests both SDK implementations without a
-hosted development server. Inspect backend
-changes and run its component validation when the compatibility contract reaches
-them; there is no separate integration revision to advance.
+For backend, authentication or encrypted protocol changes, check both SDKs
+in [isolated `os-sdk-e2e` CI](../../../docs/ci.md#sdk-integration-needs-an-isolated-host)
+and run applicable backend checks. This lane writes to a fixed database.
 
 Provider-spending tests remain opt-in through `RUN_LIVE_AI=1` and require
 explicit credential, egress, and cost authorization. Both SDKs use signed-PCR
 histories under `MaplePrivacyLabs/Maple/master/services/opensecret/`, with the
-existing verification key and separate development/production policies. The
-`OpenSecretCloud/opensecret` copy that SDKs before 4.0 read is retired and gets
-no new approvals. Source changes do not publish SDKs or update installed
-clients.
+existing verification key and separate development/production policies.
+Keep the retired repository unchanged except for the
+[Transport V1 case](../../../services/opensecret/docs/pcr-compatibility.md#the-legacy-copy-is-retired).
+Source changes do not publish SDKs or update installed clients.
 
 Before handoff, inspect package boundaries as applicable:
 

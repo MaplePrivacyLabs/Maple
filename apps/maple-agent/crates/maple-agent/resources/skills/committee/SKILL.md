@@ -1,6 +1,6 @@
 ---
 name: committee
-description: Get several independent opinions on a question or design by asking external agents ({agents}) and comparing them with your own analysis. Use when the user wants a second opinion, a review from another model, or a comparison of approaches.
+description: Compare independent reviews from multiple external agents ({agents}) when the user requests several opinions.
 metadata:
   maple: external-agents
   argument-hint: "<question or design to review>"
@@ -8,27 +8,27 @@ metadata:
 
 # Convene a committee
 
-A committee gives the user independent views on one question, then a
-comparison. Each member works from the same briefing and none of them sees
-the others' answers.
-
-## Steps
-
-1. Call `list_agent_providers`. If no provider is usable, do the analysis
-   yourself and say that no external members were available.
-2. Call `list_agent_models` for each provider you plan to give a specific
-   `model` or `effort` to, so you use exact model IDs and effort values
-   offered by that provider instead of guessing.
-3. Write one briefing that states the question, the relevant files, the
-   constraints, and the exact output you want (for example: a ranked list of
-   options with trade-offs, or a verdict with reasons). End it with:
-   "This is analysis only. Do NOT edit, create, or delete any files."
-4. Start two or three members with `agent_start`, `background: true`, and
-   the same briefing. Give each a different `model` or `effort` from
-   `list_agent_models` when the user has not asked for a specific one, so
-   their views differ.
-5. Do your own analysis while they work. Do not poll `agent_status`; Maple
-   tells you when each member finishes.
-6. When every member has reported, call `agent_status` for each, then give
-   the user a comparison: where the members agree, where they disagree and
-   why, and your recommendation. Attribute each view to its member.
+1. Call `list_agent_providers`. For ordinary reviews, proceed with the
+   no-edit instruction below. Maple automatically accepts some providers'
+   approval requests. The tools cannot verify a read-only sandbox. If
+   enforced isolation is required and hasn't already been established,
+   explain the limitation and review locally.
+2. Honor requested reviewers and settings. By default, choose two or three
+   different providers. If only one qualifies, start two independent reviews
+   with it, varying models or effort when supported. Check `list_agent_models`
+   before specifying a `model` or `effort`. If none qualify, give your own
+   analysis. Disclose any gaps.
+3. Write one briefing with the question, relevant files, constraints and
+   expected answer. End with "This is analysis only. Do NOT edit, create,
+   or delete any files."
+4. Call `agent_start` for each reviewer with its `provider`, the same
+   `prompt` and `background: true`. Keep reviews independent. Each task
+   has four external agent slots, including finished agents. If full,
+   disclose the shortfall and work with the reviews you could launch.
+5. Do your own analysis. Answer questions with `agent_send` using the
+   corresponding `provider`, `agent_id` and `background: true`. Ask the
+   user only for decisions they must make.
+6. If any reviews are pending, end this turn. Maple delivers each result.
+   Do not poll. Once all launched reviews finish or fail, inspect changes
+   and verify claims against the code. Attribute each view, explain
+   disagreements and flag missing opinions when giving your recommendation.

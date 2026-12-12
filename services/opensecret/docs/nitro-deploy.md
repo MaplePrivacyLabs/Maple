@@ -27,11 +27,10 @@ an EIF candidate without signing. Dispatch it on `master` with the environment
 with that successful run's ID. Its single protected job signs both approvals,
 publishes the bundle and pushes the legacy review branch. Production uses
 `pcr-signing-prod` and refuses to run until its signing identity is configured.
-Create and protect that environment before committing the filled identity;
-GitHub creates an unprotected environment if a workflow names one that is absent.
-After moving to the separate signing environments, remove the retired
-`pcr-signing` environment and revoke its old BWS machine token.
-See [release statements](release-statements.md) for setup and rollback handling.
+Verify the selected environment exists and has its reviewer protections
+before dispatch. GitHub can create an unprotected environment for a missing
+name. Any environment migration or credential retirement requires separate
+authorization. See [release statements](release-statements.md).
 
 1. The `build` job runs on the trusted ARM64 runner with FlakeHub cache, builds
    the EIF, copies `image.eif` and `pcr.json` into a workflow artifact named
@@ -106,15 +105,13 @@ environments; outside `master`, a mismatch fails.
 If a PR's changed files cannot be determined, routing fails explicitly instead
 of treating missing information as an approval edit.
 
-Signed-history validation remains available through the lightweight
-monorepo-root `pcr-compatibility` Nix check and the manual publication procedure.
-There is no standalone backend dev-shell job for it. Neither a matching EIF nor
-green CI verifies both public publication locations, live KMS policy, or the
-running enclave, and neither authorizes deployment. Builds use normal Nix
-cache semantics; this is measurement parity, not a forced independent rebuild.
-The approval checks never update references or handle signing keys; only the
-reviewer-gated release workflow above does, and it publishes a review branch
-rather than writing to `master`.
+Use the root `pcr-compatibility` Nix check for signed history. See
+[PCR compatibility](pcr-compatibility.md) for the legacy files in Maple and
+the limited V1 exception for the retired repository. Preserve existing
+history. CI measures normal Nix builds and cannot prove publication, KMS
+state or live enclave identity. Only the protected statement job signs
+approvals and publishes the bundle and review branch. It does not write
+directly to `master`.
 
 ### Binary caches and cold-run validation
 
@@ -316,85 +313,34 @@ email configuration as described in [the hosted startup checks](development-cont
 A missing or inconsistent required setting stops startup. Provision configuration
 before deployment. The hosted process does not seed or repair it.
 
+For [legacy key-value retirement](account-deletion.md#retiring-the-legacy-key-value-table),
+verify the new enclave on every origin in the target environment before the
+separately authorized migration. Older images still need `user_kv` during
+destructive password resets.
+
 The named Nix outputs are the only supported OpenSecret application EIF build
 path. The parent-instance credential requester and logging containers described
 later in this guide are operational services, not EIF build inputs.
 
-### Building and Deploying with Nix (Recommended)
+### Local EIF and PCR comparison
 
-The recommended way to build and deploy the enclave is using Nix, which provides reproducible builds:
+On Linux ARM64, use the [CI comparison script](../../../scripts/ci/check_opensecret_eif.sh)
+to build `eif-dev` or `eif-prod` and compare its measurements with the
+corresponding checked-in snapshot. From `services/opensecret/`, choose
+`dev` or `prod`.
 
-1. Nix builds the fixed-source Nitro helper closure automatically. To inspect
-   it independently on Linux ARM:
-```bash
-just build-nitro-bins
+```sh
+bash ../../scripts/ci/check_opensecret_eif.sh dev
 ```
 
-2. Build the EIF for your target environment:
-```bash
-# For development
-nix build --no-update-lock-file '.?submodules=1#eif-dev'
+Exit 0 means a match, 3 means a measurement mismatch, and other nonzero
+statuses indicate errors. The script leaves approvals unchanged. The legacy
+`eif-preview` target produces an unsupported mode that
+[the entrypoint](../entrypoint.sh) and [hosted policy](../src/hosted.rs) reject.
 
-# For production
-nix build --no-update-lock-file '.?submodules=1#eif-prod'
-
-# For preview
-nix build --no-update-lock-file '.?submodules=1#eif-preview'
-```
-
-This will create a symlink `result` pointing to the built EIF file.
-
-3. Copy the EIF to your AWS parent instance:
-```bash
-# For development
-just scp-eif-to-aws-dev
-
-# For production
-just scp-eif-to-aws-prod
-
-# For preview
-just scp-eif-to-aws-preview
-```
-
-4. Deploy the EIF:
-```bash
-# For development
-just deploy-dev-nix
-
-# For production
-just deploy-prod-nix
-
-# For preview
-just deploy-preview-nix
-```
-
-The deployment process will:
-1. Build the EIF
-2. Copy it to the AWS parent instance
-3. Prompt you to review the PCR values
-4. After confirmation, terminate any existing enclave
-5. Run the new enclave
-6. Restart the socat proxy
-
-### PCR Value Management
-
-The Nix build process generates PCR (Platform Configuration Register) values that are used by AWS KMS for attestation. You can:
-
-1. Copy PCR values to a reference file:
-```bash
-just copy-pcr-dev    # For development
-just copy-pcr-prod   # For production
-just copy-pcr-preview # For preview
-```
-
-2. Verify PCR values match the reference:
-```bash
-just verify-pcr-dev    # For development
-just verify-pcr-prod   # For production
-just verify-pcr-preview # For preview
-```
-
-This ensures the build is reproducible and matches the expected configuration.
+For an authorized rollout, follow the [release handoff](#deployment-handoff-from-a-release-run)
+and [current operator entrypoints](#current-operator-entrypoints). Legacy local
+copy and deploy recipes bypass that handoff.
 
 ## Setup SSL
 
@@ -1116,7 +1062,7 @@ sudo vim /etc/nitro_enclaves/vsock-proxy.yaml
 
 Add one of these lines depending on your environment:
 ```
-- {address: flags-dev.opensecret.cloud, port: 443}  # for dev/preview/custom environments
+- {address: flags-dev.opensecret.cloud, port: 443}  # for dev
 - {address: flags.opensecret.cloud, port: 443}      # for prod environment
 ```
 
@@ -1756,9 +1702,7 @@ sudo systemctl restart vsock-tinfoil-router-inf10.service
 
 You need to create an AWS KMS key that the enclave can encrypt/decrypt things to. Name it according to your environment:
 - `open-secret-dev-enclave` for dev environment
-- `open-secret-preview1-enclave` for preview environment
 - `open-secret-prod-enclave` for prod environment
-- `open-secret-{env_name}-enclave` for custom environments (replace `{env_name}` with your ENV_NAME)
 
 Here is an example policy, replace with your values:
 
@@ -1849,9 +1793,18 @@ Add a policy to your EC2's IAM role with this info:
 }
 ```
 
-## Resend key
+## Hosted OAuth and email
 
-After the DB is initialized, we need to store the resend api key encrypted to the enclave KMS key.
+Dev and Prod compile public OAuth settings into the enclave. Startup verifies
+the Google, GitHub and Apple credentials in `org_project_secrets` against
+environment-specific pins. Follow [hosted configuration](oauth-callbacks.md#hosted-configuration)
+for callback changes and credential rotation.
+
+### Resend key
+
+The following entry configures the enclave-level key. Hosted startup also
+requires a separate [project Resend credential](development-contracts.md#hosted-startup-and-compatibility)
+whose encrypted envelope matches the environment's pin.
 
 ```sh
 echo -n "API_KEY" | base64 -w 0
@@ -1870,89 +1823,7 @@ INSERT INTO enclave_secrets (key, value)
 VALUES ('resend_api_key', decode('your_base64_string', 'base64'));
 ```
 
-## Github oauth info
-
-After the DB is initialized, we need to store the github secret key encrypted to the enclave KMS key.
-
-### Github secret
-
-```sh
-echo -n "GITHUB_SECRET" | base64 -w 0
-```
-
-Take that output and encrypt to the KMS key, from a machine that has encrypt access to the key:
-
-```sh
-aws kms encrypt --key-id "KEY_ARN" --plaintext "BASE64_KEY" --query CiphertextBlob --output text
-```
-
-Take that encrypted base64 and insert it into the `enclave_secrets` table with key as `github_client_secret` and value as the base64.
-
-```sql
-INSERT INTO enclave_secrets (key, value)
-VALUES ('github_client_secret', decode('your_base64_string', 'base64'));
-```
-
-### Github client id
-
-```sh
-echo -n "GITHUB_CLIENT_ID" | base64 -w 0
-```
-
-Take that output and encrypt to the KMS key, from a machine that has encrypt access to the key:
-
-```sh
-aws kms encrypt --key-id "KEY_ARN" --plaintext "BASE64_KEY" --query CiphertextBlob --output text
-```
-
-Take that encrypted base64 and insert it into the `enclave_secrets` table with key as `github_client_id` and value as the base64.
-
-```sql
-INSERT INTO enclave_secrets (key, value)
-VALUES ('github_client_id', decode('your_base64_string', 'base64'));
-```
-
-## Google oauth info
-
-After the DB is initialized, we need to store the google secret key encrypted to the enclave KMS key.
-
-### Google secret
-
-```sh
-echo -n "GOOGLE_SECRET" | base64 -w 0
-```
-
-Take that output and encrypt to the KMS key, from a machine that has encrypt access to the key:
-
-```sh
-aws kms encrypt --key-id "KEY_ARN" --plaintext "BASE64_KEY" --query CiphertextBlob --output text
-```
-
-Take that encrypted base64 and insert it into the `enclave_secrets` table with key as `google_client_secret` and value as the base64.
-
-```sql
-INSERT INTO enclave_secrets (key, value)
-VALUES ('google_client_secret', decode('your_base64_string', 'base64'));
-```
-
-### Google client id
-
-```sh
-echo -n "GOOGLE_CLIENT_ID" | base64 -w 0
-```
-
-Take that output and encrypt to the KMS key, from a machine that has encrypt access to the key:
-
-```sh
-aws kms encrypt --key-id "KEY_ARN" --plaintext "BASE64_KEY" --query CiphertextBlob --output text
-```
-
-Take that encrypted base64 and insert it into the `enclave_secrets` table with key as `google_client_id` and value as the base64.
-
-```sql
-INSERT INTO enclave_secrets (key, value)
-VALUES ('google_client_id', decode('your_base64_string', 'base64'));
-```
+## Other enclave settings
 
 ### SQS Queue URL
 
@@ -1968,11 +1839,11 @@ Take that output and encrypt to the KMS key, from a machine that has encrypt acc
 aws kms encrypt --key-id "KEY_ARN" --plaintext "BASE64_URL" --query CiphertextBlob --output text
 ```
 
-Take that encrypted base64 and insert it into the `enclave_secrets` table with key as `sqs_queue_ai_events_url` and value as the base64.
+Store the encrypted URL under the exact key the events publisher reads.
 
 ```sql
 INSERT INTO enclave_secrets (key, value)
-VALUES ('sqs_queue_ai_events_url', decode('your_base64_string', 'base64'));
+VALUES ('sqs_queue_maple_events_url', decode('your_base64_string', 'base64'));
 ```
 
 #### SQS Permissions
@@ -1999,7 +1870,7 @@ Add this policy to your EC2's IAM role to allow SQS access:
 
 Replace `YOUR_ACCOUNT_ID` with your AWS account ID and adjust the queue name pattern if needed.
 
-#### Billing API Key
+### Billing API Key
 
 ```sh
 echo -n "BILLING_API_KEY" | base64 -w 0
@@ -2018,7 +1889,7 @@ INSERT INTO enclave_secrets (key, value)
 VALUES ('billing_api_key', decode('your_base64_string', 'base64'));
 ```
 
-#### Billing Server URL
+### Billing Server URL
 
 ```sh
 echo -n "BILLING_SERVER_URL" | base64 -w 0
@@ -2037,7 +1908,7 @@ INSERT INTO enclave_secrets (key, value)
 VALUES ('billing_server_url', decode('your_base64_string', 'base64'));
 ```
 
-#### Kagi API Key
+### Kagi API Key
 
 After the DB is initialized, we need to store the Kagi Search API key encrypted to the enclave KMS key.
 
@@ -2058,7 +1929,7 @@ INSERT INTO enclave_secrets (key, value)
 VALUES ('kagi_api_key', decode('your_base64_string', 'base64'));
 ```
 
-#### os-flags API Key
+### os-flags API Key
 
 After the DB is initialized, we need to store the os-flags API key encrypted to the enclave KMS key.
 
@@ -2079,7 +1950,7 @@ INSERT INTO enclave_secrets (key, value)
 VALUES ('os_flags_api_key', decode('your_base64_string', 'base64'));
 ```
 
-#### os-flags Base URL (optional)
+### os-flags Base URL (optional)
 
 If you want to override the default os-flags base URL, store it (encrypted) under the `os_flags_base_url` key. If omitted, the server will default to:
 - `https://flags.opensecret.cloud` for prod
@@ -2119,10 +1990,9 @@ aws kms encrypt --key-id "KEY_ARN" --plaintext "BASE64_KEY" --query CiphertextBl
 
 Take that value and insert into SecretsManager with the appropriate name:
 - `opensecret_dev_database_url` for dev environment
-- `opensecret_preview1_database_url` for preview environment
 - `opensecret_prod_database_url` for prod environment
 
-#### Continuum API Key
+### Continuum API Key
 Need to store the continuum api string encrypted to the enclave.
 
 ```sh
@@ -2137,10 +2007,9 @@ aws kms encrypt --key-id "KEY_ARN" --plaintext "BASE64_KEY" --query CiphertextBl
 
 Take that value and insert into SecretsManager with the appropriate name:
 - `continuum_proxy_dev_api_key` for dev environment
-- `continuum_proxy_preview1_api_key` for preview environment
 - `continuum_proxy_prod_api_key` for prod environment
 
-#### Tinfoil API Key
+### Tinfoil API Key
 
 Store the Tinfoil API key encrypted to the enclave. The existing
 `tinfoil_proxy_*` secret names remain unchanged for deployment compatibility,
@@ -2158,7 +2027,6 @@ aws kms encrypt --key-id "KEY_ARN" --plaintext "BASE64_KEY" --query CiphertextBl
 
 Take that value and insert into SecretsManager with the appropriate name:
 - `tinfoil_proxy_dev_api_key` for dev environment
-- `tinfoil_proxy_preview1_api_key` for preview environment
 - `tinfoil_proxy_prod_api_key` for prod environment
 
 ## Credential Requester
@@ -2177,12 +2045,9 @@ The ec2 role will need a new inline policy to request secrets from Secrets Manag
 			"Resource": [
 				"arn:aws:secretsmanager:us-east-2:XXX:secret:continuum_proxy_dev_api_key-XXX",
 				"arn:aws:secretsmanager:us-east-2:XXX:secret:opensecret_dev_database_url-XXX",
-				"arn:aws:secretsmanager:us-east-2:XXX:secret:continuum_proxy_preview1_api_key-XXX",
-				"arn:aws:secretsmanager:us-east-2:XXX:secret:opensecret_preview1_database_url-XXX",
 				"arn:aws:secretsmanager:us-east-2:XXX:secret:continuum_proxy_prod_api_key-XXX",
 				"arn:aws:secretsmanager:us-east-2:XXX:secret:opensecret_prod_database_url-XXX",
 				"arn:aws:secretsmanager:us-east-2:XXX:secret:tinfoil_proxy_dev_api_key-XXX",
-				"arn:aws:secretsmanager:us-east-2:XXX:secret:tinfoil_proxy_preview1_api_key-XXX",
 				"arn:aws:secretsmanager:us-east-2:XXX:secret:tinfoil_proxy_prod_api_key-XXX"
 			]
 		}
@@ -2270,7 +2135,8 @@ docker run -d --restart always --name enclave-logging \
   enclave-logging:latest
 ```
 
-Replace `enclave-dev` and `enclave-logs-dev` with appropriate names for your development environment. For preview, use `enclave-preview` and `enclave-logs-preview`. For production, use `enclave-prod` and `enclave-logs-prod`.
+For production, replace `enclave-dev` and `enclave-logs-dev` with `enclave-prod`
+and `enclave-logs-prod`.
 
 ### Setting up CloudWatch in AWS Console
 

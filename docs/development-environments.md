@@ -1,8 +1,8 @@
 # Development environments and authentication
 
 Choose the environment for the task before setup, implementation, or smoke
-testing. Keep the chosen environment through API, client/project ID, auth origin,
-account, billing/flags, and runtime configuration.
+testing. Verify the API, identity, account and dependent services separately.
+A local API can coexist with hosted feature flags or browser authentication.
 
 | Environment | Use | Required setup/evidence |
 | --- | --- | --- |
@@ -24,19 +24,31 @@ blocked rather than substituting hosted billing and calling it Local proof.
 
 ## Verify the effective client configuration
 
-Record public configuration only; never print environment dumps or credentials:
+Compare the running client with the selected environment. Record only
+public values and the account class. Keep tokens, user data and full URLs
+with query strings out of logs.
 
-- Actual OpenSecret API origin and client/project ID.
-- Trust/attestation policy and selected SDK source/version.
-- Login method, browser auth origin, and native callback identity when used.
-- Billing/flags API origins only when the changed behavior uses them.
-- Exact app/build/runtime and disposable account class.
+- **Research.** Trace the active Vite mode and environment through
+  [the client config](../apps/maple-research/frontend/src/config/openSecretClientConfig.ts).
+  Check `VITE_OPEN_SECRET_API_URL`, the resolved client ID (including its
+  fallback) and PCR environment. For a browser smoke, compare request origins
+  in the Network panel with the intended API, billing and flags services.
+- **Work.** Run the exact binary with `--build-info` for compiled defaults,
+  then check [the selected profile and launcher overrides](../apps/maple-agent/README.md#configuration).
+  Work ignores dotenv files. Packaged profiles ignore service overrides.
+- **Sign-in.** Confirm the account belongs to the selected project. For
+  OAuth, check the actual browser origin and callback identity against the
+  [intended handoff](#hosted-dev-and-intentional-oauth-checks).
+- Record the build and [resolved SDK](sdk-publishing.md#consumer-version-policy).
+  A new client needs its own configuration adapter.
 
-Inspect the values the running/building client consumes, not only a shell
-variable or an example file. Different clients have separate configuration.
-Research uses `apps/maple-research/frontend/.env.local` in its development
-runtime; the GPUI Agent does not load dotenv. A new client must define its own
-configuration adapter rather than assuming either contract applies.
+For ordinary development, preserve the client's configured flags service.
+Unpackaged Work defaults to production flags unless built for development
+PCRs or given `MAPLE_FLAGS_URL`. To test a local policy, explicitly include
+the local flags service, verify the effective URL for every affected consumer
+and use linked billing for plan-dependent results. A forced flag can bypass
+the service entirely. See
+[Work profiles](../apps/maple-agent/docs/release-profiles.md).
 
 A debug build or iOS simulator can still use hosted services. Research's PR
 packaging scripts deliberately ignore local dotenv and compile hosted Dev
@@ -129,11 +141,11 @@ localize native OAuth. The Dev auth-origin parser requires canonical HTTPS;
 setting it to a loopback HTTP URL is not a supported local OAuth setup.
 
 Research web keeps its built-in auth and explicitly selects its current origin's
-`/auth/<provider>/callback`. Register that exact URL with the provider and in the
-backend's callback allowlist before deploying on another hostname; unregistered
-previews or localhost fail at initiation instead of falling back to another
-origin. Existing backend defaults stay unchanged. Changing the native entry does
-not move web sign-in or redirect older installed clients. The independent
+`/auth/<provider>/callback`. Register that exact URL with the provider and
+allow it in the backend. Changing the [hosted callback list](../services/opensecret/docs/oauth-callbacks.md#hosted-configuration)
+requires an enclave release. Unregistered previews or localhost fail at
+initiation. Changing the native entry leaves web sign-in and older installed
+clients on their existing routes. The independent
 [Auth app](../apps/maple-auth/README.md) has its own SDK pin, configuration,
 routes, and publisher. Follow source and the applicable component guide for
 actual callback support rather than inferring it from a hostname.

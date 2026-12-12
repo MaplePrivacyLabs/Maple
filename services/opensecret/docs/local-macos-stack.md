@@ -28,7 +28,7 @@ proxy-wide salt to the launch command. See the
 ```sh
 git -C ../.. submodule update --init --recursive -- services/opensecret/privatemode-public
 OPENSECRET_DEV_POSTGRES=0 OPENSECRET_DEV_ENV=0 OPENSECRET_DEV_CONTAINERS=0 \
-  nix develop --no-write-lock-file '.?submodules=1' -c just build-local-proxies-macos
+  nix develop --no-update-lock-file '.?submodules=1' -c just build-local-proxies-macos
 ```
 
 The component's `secretspec.toml` declares required keys and process scopes.
@@ -82,8 +82,11 @@ Brave is not part of this local contract.
 
 The generated proxy binary is gitignored.
 
-Enter `nix develop` once to prepare the local PostgreSQL state and create `.env`
-when absent. Review an existing `.env` rather than replacing it, then run:
+For standalone setup only, choose a free port and separate state before
+entering `nix develop --no-update-lock-file '.?submodules=1'` to prepare
+PostgreSQL and create a missing `.env`. The shell can reuse a listener.
+[Verify the local database](dev-shell.md#verify-the-local-database) before
+running the migration.
 
 ```sh
 just diesel-migration-run-local
@@ -91,19 +94,20 @@ just diesel-migration-run-local
 
 ## Run
 
-Use separate terminals.
+Use separate terminals with the verified local PostgreSQL cluster running.
 
 Terminal 1:
 
 ```sh
 OPENSECRET_DEV_POSTGRES=0 OPENSECRET_DEV_ENV=0 OPENSECRET_DEV_CONTAINERS=0 \
-  nix develop --no-write-lock-file '.?submodules=1' -c just run-continuum-proxy-macos
+  nix develop --no-update-lock-file '.?submodules=1' -c just run-continuum-proxy-macos
 ```
 
 Terminal 2:
 
 ```sh
-nix develop --no-update-lock-file '.?submodules=1' -c just run-local-backend-macos
+OPENSECRET_DEV_POSTGRES=0 OPENSECRET_DEV_ENV=0 OPENSECRET_DEV_CONTAINERS=0 \
+  nix develop --no-update-lock-file '.?submodules=1' -c just run-local-backend-macos
 ```
 
 Local backend logs are line-buffered on stdout. Follow that terminal, or the

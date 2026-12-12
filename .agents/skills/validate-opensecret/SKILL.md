@@ -1,6 +1,6 @@
 ---
 name: validate-opensecret
-description: Select and run backend Rust, disposable database, encrypted client, provider, Nix, and EIF/PCR evidence matching an OpenSecret change. Use before backend handoff or to assess API, provider, persistence, security, build, or deployment validation claims.
+description: Validate OpenSecret with Rust tests, disposable databases, encrypted clients, provider checks or EIF/PCR comparisons.
 ---
 
 # Validate OpenSecret
@@ -18,7 +18,7 @@ ports, database state, accounts, and process ownership. Read the shared
 
 | Change | Checks |
 | --- | --- |
-| Documentation | Verify changed paths, commands, variables, links, and claims |
+| Documentation | Verify paths, commands, variables, links and claims. Run root `just lane repo` |
 | Rust behavior/dependency | Focused tests, then exact Rust CI (Tier 1) |
 | Auth/encryption/persistence/migration | Tier 1 plus disposable migrated DB/security suites (Tier 2) when state is involved |
 | HTTP/middleware/SSE/Responses/client contract | Tier 1 plus encrypted client smoke (Tier 4), including affected SDK/app paths |
@@ -32,7 +32,10 @@ Rust CI has no DB service and does not run ignored tests. Never blanket-run
 `cargo test --locked -- --ignored`: it mixes disposable DB mutation and
 credentialed live-provider tests. Use the guarded
 [disposable DB helper](scripts/disposable_db_tests.sh) for the selected suites;
-read its procedure before invoking it.
+read its procedure before invoking it. For recovery changes, see the
+[encrypted recovery smoke](../../../services/opensecret/docs/dev-shell.md#recovery-credential-smoke)
+(`bash scripts/test-recovery-flow.sh`). It uses a private local cluster by
+default, with mock attestation and a reset-code fixture.
 
 For migrations, prove empty-database upgrade and the latest down/up when
 appropriate. Data conversions also need representative pre-change rows,
@@ -47,9 +50,8 @@ does not prove user-key data conversion or live OAuth providers.
 - Health is liveness only. Protected API proof uses the SDK/encrypted client
   with route-appropriate auth, not plaintext HTTP. Local baseline accounts
   use supported encrypted password/fixture paths.
-- Inspect each consumer manifest/lock for the actual SDK source/version. The
-  root in-tree SDK integration tests both SDKs against this backend; it does
-  not prove an application, published SDK, or live provider.
+- Inspect each consumer manifest and lockfile. The [`os-sdk-e2e` lane](../../../docs/ci.md#sdk-integration-needs-an-isolated-host)
+  exercises only the two in-tree SDKs. Use isolated CI for this lane.
 - Live provider probes require explicit scope for credentials, network/cost,
   and named provider; default tests do not establish live availability.
 - Ordinary PRs do not require new PCR approvals. Distinguish EIF build failure
@@ -63,8 +65,6 @@ does not prove user-key data conversion or live OAuth providers.
 
 ## Handoff
 
-Report commit/dirty state, host, exact commands/results and pass/ignored/skip
-counts, disposable DB lifecycle, selected API/account/integrations, runtime
-scenarios, and unverified boundaries. Label unit/static, disposable DB,
-encrypted full stack, provider, Linux/Nitro/PCR, and deployed evidence
-separately. Failed/skipped/interrupted/partial checks remain exactly that.
+Report the revision, relevant commands, results and gaps. Include test counts
+and skips, disposable DB lifecycle, runtime scope and provider or artifact
+identity when applicable. Distinguish local tests from deployed evidence.

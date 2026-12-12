@@ -103,12 +103,10 @@ on the master commit. Never reason from the cron times: compare a run's
 
 ## Release-adjacent signals
 
-- A master merge that touches any path outside `ci_evidence.unrelated_path`
-  (anything but `apps/maple-agent/`, `docs/`, `.agents/` and root
-  `AGENTS.md`) makes older Research evidence unusable. A release's
-  version-bump push re-runs the evidence workflows, so the risk is a merge
-  between a bump and its release. Tell the release owner; do not work around
-  `ci_evidence.py`.
+- Even a README outside the [preflight allowlist](../../release-maple/scripts/ci_evidence.py)
+  can invalidate earlier Research evidence without triggering replacement
+  jobs. Follow [preflight recovery](../../release-maple/SKILL.md#run-preflight).
+  Flag this risk before merging between a version bump and a release.
 - Files below a component's root, READMEs included, are build inputs. On
   master they start signed builds: an Agent one through
   `plan.py only agent-desktop`, a Research one through `change_detection.py`.
