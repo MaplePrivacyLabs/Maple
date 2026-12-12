@@ -292,12 +292,13 @@ Before sending account mail it also checks the SHA-256 of the stored project
 Resend credential envelope. Replacing or re-encrypting that key requires a
 new pin. A mismatch prevents mail preparation without blocking startup.
 
-Dev and Prod have separate OAuth pins in `src/hosted.rs`. Each pin binds the
-OpenSecret and Maple row identities, public client ID, provider settings and
-three credential fingerprints. A missing or mismatched configuration stops
-startup before the listener opens. The server retains the verified settings
-and encrypted credentials for the lifetime of that process. See
-[OAuth callbacks](oauth-callbacks.md#hosted-configuration) for the hash inputs.
+`src/hosted.rs` defines public OAuth settings explicitly for Dev and Prod.
+Hosted modes ignore the database OAuth settings row. Startup verifies the
+OpenSecret organization and Maple project identities and checks each
+provider credential against its own fingerprint. A missing credential or
+mismatch stops startup before the listener opens. The server retains the
+compiled settings and verified encrypted credentials for the lifetime of the
+process. See [OAuth callbacks](oauth-callbacks.md#hosted-configuration).
 
 Record each fingerprint event (environment, project, provider, `source` and
 `pin_v1`) alongside the deployment's Git revision and enclave measurement.

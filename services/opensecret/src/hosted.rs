@@ -4,8 +4,10 @@
 use crate::{
     db::{DBConnection, DBError},
     models::{
-        org_project_secrets::OrgProjectSecret, org_projects::OrgProject, orgs::Org,
-        project_settings::OAuthSettings,
+        org_project_secrets::OrgProjectSecret,
+        org_projects::OrgProject,
+        orgs::Org,
+        project_settings::{AppleOAuthSettings, OAuthProviderSettings, OAuthSettings},
     },
     web::platform::common::{
         PROJECT_APPLE_OAUTH_SECRET, PROJECT_GITHUB_OAUTH_SECRET, PROJECT_GOOGLE_OAUTH_SECRET,
@@ -50,6 +52,21 @@ impl MapleProject {
         let project = db.get_org_project_by_client_id(MAPLE_CLIENT_ID)?;
         let org = db.get_org_by_id(project.org_id)?;
         Self::checked(&org, &project).map(Some)
+    }
+
+    // Keep internal row IDs out of the public source. This digest covers only
+    // the environment and database identities. The public client is checked directly.
+    fn identity_pin(self, mode: &AppMode) -> String {
+        hex::encode(
+            Sha256::new()
+                .chain_update(b"opensecret-maple-identity-v1\0")
+                .chain_update(mode.to_string().as_bytes())
+                .chain_update(self.org_id.to_be_bytes())
+                .chain_update(self.org_uuid.as_bytes())
+                .chain_update(self.project_id.to_be_bytes())
+                .chain_update(self.project_uuid.as_bytes())
+                .finalize(),
+        )
     }
 
     fn checked(org: &Org, project: &OrgProject) -> Result<Self, Error> {
@@ -115,40 +132,55 @@ impl AppState {
         Ok(user)
     }
 
-    // A hosted installation is already provisioned. Read and verify once before
-    // accepting traffic. No request can load a replacement from the database.
     pub(crate) fn pin_hosted_settings(&mut self) -> Result<(), Error> {
-        let expected = hosted_pins(&self.app_mode)?.oauth;
-        self.install_oauth(expected)
+        self.install_oauth(hosted_pins(&self.app_mode)?)
     }
 
     #[cfg(test)]
-    pub(crate) fn pin_fixture(
-        &mut self,
-        config: &OAuthSettings,
-        pins: [[u8; 32]; 3],
-    ) -> Result<(), Error> {
-        let expected = oauth_digest(&self.app_mode, self.hosted.unwrap(), config, pins)?;
-        self.install_oauth(&expected)
+    pub(crate) fn pin_fixture(&mut self, pins: [[u8; 32]; 3]) -> Result<(), Error> {
+        let [google, github, apple] = pins.map(hex::encode);
+        self.install_oauth(HostedPins {
+            identity_sha256: &self.hosted.unwrap().identity_pin(&self.app_mode),
+            google_secret_sha256: &google,
+            github_secret_sha256: &github,
+            apple_public_key_sha256: &apple,
+            ..hosted_pins(&self.app_mode)?
+        })
     }
 
-    fn install_oauth(&mut self, expected: &str) -> Result<(), Error> {
+    fn install_oauth(&mut self, pins: HostedPins<'_>) -> Result<(), Error> {
         let project = self.hosted.ok_or_else(invalid_config)?;
+        if project.identity_pin(&self.app_mode) != pins.identity_sha256 {
+            return Err(invalid_config());
+        }
+        let settings = hosted_oauth_settings(&self.app_mode)?;
         let email = self
             .db
             .get_project_email_settings(project.project_id)?
             .ok_or_else(invalid_config)?;
         crate::email::validate_email_settings(&self.app_mode, &email)
             .map_err(|_| invalid_config())?;
-        let settings = self
-            .db
-            .get_project_oauth_settings(project.project_id)?
-            .ok_or_else(invalid_config)?;
         let key =
             secp256k1::SecretKey::from_slice(&self.enclave_key).map_err(|_| invalid_config())?;
-        let mut secrets = Vec::with_capacity(PROVIDERS.len());
-        let mut pins = [[0u8; 32]; PROVIDERS.len()];
-        for (i, (provider, name)) in PROVIDERS.iter().copied().enumerate() {
+        let providers = [
+            (
+                "google",
+                PROJECT_GOOGLE_OAUTH_SECRET,
+                pins.google_secret_sha256,
+            ),
+            (
+                "github",
+                PROJECT_GITHUB_OAUTH_SECRET,
+                pins.github_secret_sha256,
+            ),
+            (
+                "apple",
+                PROJECT_APPLE_OAUTH_SECRET,
+                pins.apple_public_key_sha256,
+            ),
+        ];
+        let mut secrets = Vec::with_capacity(providers.len());
+        for (provider, name, expected) in providers {
             let row = self
                 .db
                 .get_org_project_secret_by_key_name_and_project(name, project.project_id)?
@@ -158,17 +190,18 @@ impl AppState {
                 crate::encrypt::decrypt_with_key(&key, &row.secret_enc)
                     .map_err(|_| invalid_config())?,
             );
-            pins[i] = oauth_pin(provider, &raw)?;
+            if hex::encode(oauth_pin(provider, &raw)?) != expected {
+                return Err(Error::BuilderError(format!(
+                    "Hosted {provider} OAuth credential fingerprint mismatch"
+                )));
+            }
             secrets.push(row);
         }
-        if oauth_digest(&self.app_mode, project, &settings, pins)? != expected {
-            return Err(invalid_config());
-        }
         self.hosted_oauth = Some(Arc::new(HostedOAuth { settings, secrets }));
-        for ((provider, _), pin) in PROVIDERS.into_iter().zip(pins) {
+        for (provider, _, pin) in providers {
             tracing::info!(env = %self.app_mode, project_id = project.project_id, provider,
                 source = option_env!("OPENSECRET_SOURCE_ID").unwrap_or("local-build"),
-                pin_v1 = %hex::encode(pin), "Hosted OAuth credential fingerprint");
+                pin_v1 = %pin, "Hosted OAuth credential fingerprint");
         }
         Ok(())
     }
@@ -212,87 +245,126 @@ pub(crate) struct HostedOAuth {
     secrets: Vec<OrgProjectSecret>,
 }
 
-const PROVIDERS: [(&str, &str); 3] = [
-    ("google", PROJECT_GOOGLE_OAUTH_SECRET),
-    ("github", PROJECT_GITHUB_OAUTH_SECRET),
-    ("apple", PROJECT_APPLE_OAUTH_SECRET),
-];
-
-struct HostedPins {
-    oauth: &'static str,
-    resend: &'static str,
+struct HostedPins<'a> {
+    identity_sha256: &'a str,
+    google_secret_sha256: &'a str,
+    github_secret_sha256: &'a str,
+    apple_public_key_sha256: &'a str,
+    resend_envelope_sha256: &'a str,
 }
 
-// Only the commitments go in the measured image. Runtime inputs never supply
-// a replacement pin. Changing an approved value requires a new release.
-fn hosted_pins(mode: &AppMode) -> Result<HostedPins, Error> {
+// The three OAuth fingerprints use the same pin_v1 scheme as the startup logs.
+fn hosted_pins(mode: &AppMode) -> Result<HostedPins<'static>, Error> {
     match mode {
         AppMode::Dev => Ok(HostedPins {
-            oauth: "80eee5276d698f4ea08b6b60036c588c11f5c49beb55b616e4d60a0071e91a03",
-            resend: "40acddf93508e449117b748d09f5e121be576b141ae4706c64e4813730fc4106",
+            identity_sha256: "fcf9673ddab8413840548e99ff1f461798fbad7f87dff700caa410bc939eb481",
+            google_secret_sha256:
+                "8dc0f4ed17600ab1dd2a7ce317f70f1c107b14aa8ac2581a6f48d80be06d2871",
+            github_secret_sha256:
+                "51c8aacf75fe84b6420064845228c770b1ab5b1082e78a168c82c1380c77f2af",
+            apple_public_key_sha256:
+                "aa57e08a4825dd4a80137bd06f5a4dcc5db9010ebbc224c55e0388c08a490575",
+            resend_envelope_sha256:
+                "40acddf93508e449117b748d09f5e121be576b141ae4706c64e4813730fc4106",
         }),
         AppMode::Prod => Ok(HostedPins {
-            oauth: "d9543485618041c1c0d9159e3e2242d4ef7d57408d12a297de3dce9d5f7224d1",
-            resend: "6b94ec342410964ef82b241d19185d309be62f7993179a4946c61edf7ff4a35e",
+            identity_sha256: "5b27ae907ca10bda4f1ef56f2e3113aa6ebb8817f96ec329ab37e1fb4a4429ff",
+            google_secret_sha256:
+                "e8781451a6b4196240b6b37be9f5c2e8299b4d61989ad81fb5ebc919fb6beb95",
+            github_secret_sha256:
+                "5204b950285b1123f1c8c38fd61ea1a502a735949c6926e0b9a75729acd7bc75",
+            apple_public_key_sha256:
+                "ae85e4ec775d22ede302119bf6dc541f449647483f78f799787aca6119ebadfb",
+            resend_envelope_sha256:
+                "6b94ec342410964ef82b241d19185d309be62f7993179a4946c61edf7ff4a35e",
         }),
         _ => Err(invalid_config()),
     }
 }
 
-// This project key delivers account verification and recovery mail. Check
-// the exact stored envelope before use, without coupling sign-in to mail.
+// This check is independent of OAuth and runs only when preparing mail.
 pub(crate) fn approved_mail_key(mode: &AppMode, encrypted: &[u8]) -> bool {
     *mode == AppMode::Local
-        || hosted_pins(mode).is_ok_and(|pins| hex::encode(Sha256::digest(encrypted)) == pins.resend)
+        || hosted_pins(mode)
+            .is_ok_and(|pins| hex::encode(Sha256::digest(encrypted)) == pins.resend_envelope_sha256)
 }
 
-fn canonical_set(values: &mut Option<Vec<String>>) {
-    if let Some(list) = values {
-        list.sort_unstable();
-        if list.is_empty() {
-            *values = None;
-        }
+// All public OAuth configuration comes from the measured image. Hosted
+// requests never load replacement client IDs or redirects from project_settings.
+fn hosted_oauth_settings(mode: &AppMode) -> Result<OAuthSettings, Error> {
+    match mode {
+        AppMode::Dev => Ok(OAuthSettings {
+            google_oauth_enabled: true,
+            github_oauth_enabled: true,
+            apple_oauth_enabled: true,
+            google_oauth_settings: Some(OAuthProviderSettings {
+                client_id:
+                    "332539108789-v3fu9kli7ntgqkk228dn4nlui7krsn6n.apps.googleusercontent.com"
+                        .into(),
+                redirect_url: "https://dev.secretgpt.ai/auth/google/callback".into(),
+                additional_redirect_urls: Some(vec![
+                    "https://auth-dev.maple.ai/auth/google/callback".into(),
+                    "https://app-dev.trymaple.ai/auth/google/callback".into(),
+                    "https://app-dev.maple.ai/auth/google/callback".into(),
+                ]),
+            }),
+            github_oauth_settings: Some(OAuthProviderSettings {
+                client_id: "Ov23lisfrVQ01UlUxyKR".into(),
+                redirect_url: "https://dev.secretgpt.ai/auth/github/callback".into(),
+                additional_redirect_urls: Some(vec![
+                    "https://auth-dev.maple.ai/auth/github/callback".into(),
+                    "https://app-dev.trymaple.ai/auth/github/callback".into(),
+                    "https://app-dev.maple.ai/auth/github/callback".into(),
+                ]),
+            }),
+            apple_oauth_settings: Some(AppleOAuthSettings {
+                client_id: "cloud.opensecret.maple.dev".into(),
+                team_id: Some("X773Y823TN".into()),
+                key_id: Some("H5T2JM326Y".into()),
+                additional_native_client_ids: None,
+                redirect_url: "https://app-dev.maple.ai/auth/apple/callback".into(),
+                additional_redirect_urls: Some(vec![
+                    "https://auth-dev.maple.ai/auth/apple/callback".into(),
+                    "https://app-dev.maple.ai/auth/apple/callback".into(),
+                ]),
+            }),
+        }),
+        AppMode::Prod => Ok(OAuthSettings {
+            google_oauth_enabled: true,
+            github_oauth_enabled: true,
+            apple_oauth_enabled: true,
+            google_oauth_settings: Some(OAuthProviderSettings {
+                client_id:
+                    "774137616261-9m45uun5spjaim161kpjds9b4isvu05l.apps.googleusercontent.com"
+                        .into(),
+                redirect_url: "https://trymaple.ai/auth/google/callback".into(),
+                additional_redirect_urls: Some(vec![
+                    "https://auth.maple.ai/auth/google/callback".into(),
+                    "https://app.maple.ai/auth/google/callback".into(),
+                ]),
+            }),
+            github_oauth_settings: Some(OAuthProviderSettings {
+                client_id: "Ov23libmdOFKSocycQBK".into(),
+                redirect_url: "https://trymaple.ai/auth/github/callback".into(),
+                additional_redirect_urls: Some(vec![
+                    "https://auth.maple.ai/auth/github/callback".into(),
+                    "https://app.maple.ai/auth/github/callback".into(),
+                ]),
+            }),
+            apple_oauth_settings: Some(AppleOAuthSettings {
+                client_id: "cloud.opensecret.maple".into(),
+                team_id: Some("X773Y823TN".into()),
+                key_id: Some("RSP5F873CK".into()),
+                additional_native_client_ids: None,
+                redirect_url: "https://trymaple.ai/auth/apple/callback".into(),
+                additional_redirect_urls: Some(vec![
+                    "https://auth.maple.ai/auth/apple/callback".into(),
+                    "https://app.maple.ai/auth/apple/callback".into(),
+                ]),
+            }),
+        }),
+        _ => Err(invalid_config()),
     }
-}
-
-// v1 hashes compact JSON of the environment, identity tuple and typed
-// OAuth settings, followed by three fixed-size provider fingerprints in
-// PROVIDERS order. Additional allowlists are unordered. Defaults, URL bytes,
-// and the distinction between web callbacks and native audiences are exact.
-fn oauth_digest(
-    mode: &AppMode,
-    project: MapleProject,
-    oauth: &OAuthSettings,
-    pins: [[u8; 32]; 3],
-) -> Result<String, Error> {
-    let mut config = oauth.clone();
-    for provider in [
-        &mut config.google_oauth_settings,
-        &mut config.github_oauth_settings,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        canonical_set(&mut provider.additional_redirect_urls);
-    }
-    if let Some(apple) = &mut config.apple_oauth_settings {
-        canonical_set(&mut apple.additional_redirect_urls);
-        canonical_set(&mut apple.additional_native_client_ids);
-    }
-    let identity = (
-        project.org_id,
-        project.org_uuid,
-        project.project_id,
-        project.project_uuid,
-        project.client_id,
-    );
-    let mut hash = Sha256::new()
-        .chain_update(b"opensecret-maple-oauth-v1\0")
-        .chain_update(serde_json::to_vec(&(mode.to_string(), identity, config))?);
-    for pin in pins {
-        hash.update(pin);
-    }
-    Ok(hex::encode(hash.finalize()))
 }
 
 pub(crate) fn session_error(error: Error) -> ApiError {
@@ -330,21 +402,9 @@ pub(crate) fn oauth_pin(provider: &str, secret: &[u8]) -> Result<[u8; 32], Error
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-
-    fn settings() -> OAuthSettings {
-        serde_json::from_value(json!({
-            "google_oauth_enabled":true, "github_oauth_enabled":true, "apple_oauth_enabled":true,
-            "google_oauth_settings":{"client_id":"google-client","redirect_url":"https://one.test/callback",
-                "additional_redirect_urls":["https://two.test/callback", "https://three.test/callback"]},
-            "github_oauth_settings":{"client_id":"github-client","redirect_url":"https://one.test/github"},
-            "apple_oauth_settings":{"client_id":"test.app","team_id":"TESTTEAM01","key_id":"TESTKEY001",
-                "redirect_url":"https://one.test/apple","additional_native_client_ids":["test.other"]}
-        })).unwrap()
-    }
 
     #[test]
-    fn policy_binds_maple_identity_environment_and_credential_slots() {
+    fn identity_pin_is_scoped_to_the_installation_and_environment() {
         let project = MapleProject {
             org_id: 1,
             org_uuid: Uuid::from_u128(2),
@@ -352,15 +412,8 @@ mod tests {
             project_uuid: Uuid::from_u128(4),
             client_id: MAPLE_CLIENT_ID,
         };
-        let config = settings();
-        let pins = [[1; 32], [2; 32], [3; 32]];
-        let digest = |mode: AppMode, p, inputs| oauth_digest(&mode, p, &config, inputs).unwrap();
-        let expected = digest(AppMode::Dev, project, pins);
-        assert_eq!(
-            expected,
-            "2e7c472a682651d7202375e3909431d6239529dc01b565609d11ddef1f4ebdff"
-        );
-        assert_ne!(digest(AppMode::Prod, project, pins), expected);
+        let expected = project.identity_pin(&AppMode::Dev);
+        assert_ne!(project.identity_pin(&AppMode::Prod), expected);
         for changed in [
             MapleProject {
                 org_id: 2,
@@ -378,84 +431,91 @@ mod tests {
                 project_uuid: Uuid::nil(),
                 ..project
             },
-            MapleProject {
-                client_id: Uuid::nil(),
-                ..project
-            },
         ] {
-            assert_ne!(digest(AppMode::Dev, changed, pins), expected);
+            assert_ne!(changed.identity_pin(&AppMode::Dev), expected);
         }
-        for slot in 0..3 {
-            let mut changed = pins;
-            changed[slot][0] ^= 1;
-            assert_ne!(digest(AppMode::Dev, project, changed), expected);
-        }
-        let dev = hosted_pins(&AppMode::Dev).unwrap();
-        let prod = hosted_pins(&AppMode::Prod).unwrap();
-        assert_ne!(dev.oauth, prod.oauth);
-        for mode in [AppMode::Dev, AppMode::Prod, AppMode::Preview] {
+    }
+
+    #[test]
+    fn hosted_pins_have_distinct_credential_checks_and_no_fallback() {
+        for mode in [AppMode::Dev, AppMode::Prod] {
+            let pins = hosted_pins(&mode).unwrap();
+            let fingerprints = [
+                pins.google_secret_sha256,
+                pins.github_secret_sha256,
+                pins.apple_public_key_sha256,
+                pins.resend_envelope_sha256,
+            ];
+            for (i, pin) in fingerprints.iter().enumerate() {
+                assert_eq!(hex::decode(pin).unwrap().len(), 32);
+                assert!(!fingerprints[..i].contains(pin));
+            }
             assert!(!approved_mail_key(&mode, b"unexpected"));
         }
+        for mode in [
+            AppMode::Local,
+            AppMode::Preview,
+            AppMode::Custom("other".into()),
+        ] {
+            assert!(hosted_pins(&mode).is_err());
+            assert!(hosted_oauth_settings(&mode).is_err());
+        }
+        assert!(!approved_mail_key(&AppMode::Preview, b"unexpected"));
         assert!(approved_mail_key(&AppMode::Local, b"fixture"));
     }
 
     #[test]
-    fn policy_binds_provider_settings_and_distinguishes_native_from_web() {
-        let project = MapleProject {
-            org_id: 1,
-            org_uuid: Uuid::nil(),
-            project_id: 1,
-            project_uuid: Uuid::nil(),
-            client_id: MAPLE_CLIENT_ID,
-        };
-        let digest = |config: &OAuthSettings| {
-            oauth_digest(&AppMode::Prod, project, config, [[0; 32]; 3]).unwrap()
-        };
-        let original = settings();
-        let expected = digest(&original);
-        for (path, value) in [
-            ("/google_oauth_enabled", json!(false)),
-            ("/github_oauth_enabled", json!(false)),
-            ("/apple_oauth_enabled", json!(false)),
-            ("/google_oauth_settings/client_id", json!("other")),
+    fn hosted_callbacks_preserve_environment_defaults_and_native_audiences() {
+        for (mode, web, apple, native_auth) in [
             (
-                "/github_oauth_settings/redirect_url",
-                json!("https://one.test/github/"),
+                AppMode::Dev,
+                "dev.secretgpt.ai",
+                "app-dev.maple.ai",
+                "auth-dev.maple.ai",
             ),
-            (
-                "/google_oauth_settings/additional_redirect_urls/0",
-                json!("https://other.test"),
-            ),
-            ("/apple_oauth_settings/client_id", json!("other")),
-            ("/apple_oauth_settings/team_id", json!("OTHERTEAM1")),
-            ("/apple_oauth_settings/key_id", json!("OTHERKEY01")),
-            (
-                "/apple_oauth_settings/additional_native_client_ids/0",
-                json!("other"),
-            ),
+            (AppMode::Prod, "trymaple.ai", "trymaple.ai", "auth.maple.ai"),
         ] {
-            let mut json = serde_json::to_value(&original).unwrap();
-            *json.pointer_mut(path).unwrap() = value;
-            assert_ne!(
-                digest(&serde_json::from_value(json).unwrap()),
-                expected,
-                "{path}"
+            let config = hosted_oauth_settings(&mode).unwrap();
+            assert!(
+                config.google_oauth_enabled
+                    && config.github_oauth_enabled
+                    && config.apple_oauth_enabled
             );
+            let apple_settings = config.apple_oauth_settings.unwrap();
+            assert_eq!(
+                apple_settings.native_client_ids(),
+                [apple_settings.client_id.as_str()]
+            );
+            let google = config.google_oauth_settings.unwrap();
+            let github = config.github_oauth_settings.unwrap();
+            for (provider, default, redirect, additional) in [
+                (
+                    "google",
+                    web,
+                    google.redirect_url,
+                    google.additional_redirect_urls,
+                ),
+                (
+                    "github",
+                    web,
+                    github.redirect_url,
+                    github.additional_redirect_urls,
+                ),
+                (
+                    "apple",
+                    apple,
+                    apple_settings.redirect_url,
+                    apple_settings.additional_redirect_urls,
+                ),
+            ] {
+                assert_eq!(
+                    redirect,
+                    format!("https://{default}/auth/{provider}/callback")
+                );
+                assert!(additional
+                    .unwrap()
+                    .contains(&format!("https://{native_auth}/auth/{provider}/callback")));
+            }
         }
-        let mut equivalent = original;
-        equivalent
-            .google_oauth_settings
-            .as_mut()
-            .unwrap()
-            .additional_redirect_urls
-            .as_mut()
-            .unwrap()
-            .reverse();
-        equivalent
-            .github_oauth_settings
-            .as_mut()
-            .unwrap()
-            .additional_redirect_urls = Some(vec![]);
-        assert_eq!(digest(&equivalent), expected);
     }
 }

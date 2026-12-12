@@ -82,7 +82,7 @@ async fn db_hosted_boot_uses_migrated_identity_and_never_reseeds_missing_setting
         ),
     ] {
         let mut state = AppStateBuilder::default()
-            .app_mode(mode)
+            .app_mode(mode.clone())
             .db(db.clone())
             .enclave_key(vec![42; 32])
             .aws_credential_manager(Arc::new(RwLock::new(None)))
@@ -136,7 +136,7 @@ async fn db_hosted_boot_uses_migrated_identity_and_never_reseeds_missing_setting
             github_oauth_settings: Some(provider("github")),
             apple_oauth_settings: Some(apple_settings),
         };
-        let oauth = NewProjectSetting::new_oauth_settings(project.id, config.clone())
+        let oauth = NewProjectSetting::new_oauth_settings(project.id, config)
             .unwrap()
             .insert(conn)
             .unwrap();
@@ -154,7 +154,7 @@ async fn db_hosted_boot_uses_migrated_identity_and_never_reseeds_missing_setting
             (PROJECT_GITHUB_OAUTH_SECRET, "synthetic-github".to_string()),
             (PROJECT_APPLE_OAUTH_SECRET, apple),
         ] {
-            assert!(state.pin_fixture(&config, pins).is_err());
+            assert!(state.pin_fixture(pins).is_err());
             assert!(db
                 .get_org_project_secret_by_key_name_and_project(name, project.id)
                 .unwrap()
@@ -174,10 +174,27 @@ async fn db_hosted_boot_uses_migrated_identity_and_never_reseeds_missing_setting
         assert!(state
             .project_oauth_secret(PROJECT_GOOGLE_OAUTH_SECRET, project.id)
             .is_err());
-        let mut wrong = pins;
-        wrong[1][0] ^= 1;
-        assert!(state.pin_fixture(&config, wrong).is_err());
-        state.pin_fixture(&config, pins).unwrap();
+        for (slot, provider) in ["google", "github", "apple"].into_iter().enumerate() {
+            let mut wrong = pins;
+            wrong[slot][0] ^= 1;
+            let error = state.pin_fixture(wrong).unwrap_err();
+            assert!(error.to_string().contains(provider));
+            assert!(state.project_oauth_settings(project.id).is_err());
+        }
+        // The database contains different public client IDs and callback URLs.
+        // A hosted boot must use the compiled values even before any row is removed.
+        state.pin_fixture(pins).unwrap();
+        let active = state.project_oauth_settings(project.id).unwrap().unwrap();
+        assert_ne!(serde_json::to_value(&active).unwrap(), oauth.settings);
+        let google = active.google_oauth_settings.as_ref().unwrap();
+        assert_eq!(
+            google.redirect_url,
+            match mode {
+                AppMode::Dev => "https://dev.secretgpt.ai/auth/google/callback",
+                AppMode::Prod => "https://trymaple.ai/auth/google/callback",
+                _ => unreachable!(),
+            }
+        );
         assert!(state.project_oauth_settings(project.id + 1).is_err());
         assert!(state
             .project_oauth_secret(PROJECT_APPLE_OAUTH_SECRET, project.id + 1)
@@ -206,14 +223,9 @@ async fn db_hosted_boot_uses_migrated_identity_and_never_reseeds_missing_setting
         }
         // Even removing every backing row cannot change this boot's policy.
         assert_eq!(
-            state
-                .project_oauth_settings(project.id)
-                .unwrap()
-                .unwrap()
-                .apple_oauth_settings
-                .unwrap()
-                .client_id,
-            "com.example.fixture"
+            serde_json::to_value(state.project_oauth_settings(project.id).unwrap().unwrap())
+                .unwrap(),
+            serde_json::to_value(active).unwrap()
         );
         for (index, (provider, name)) in [
             ("google", PROJECT_GOOGLE_OAUTH_SECRET),

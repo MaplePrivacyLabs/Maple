@@ -7,29 +7,27 @@ existing clients to send a new field.
 
 ## Hosted configuration
 
-Both hosted modes use a snapshot verified before serving requests. Web
-authorization, callback exchange, Apple web and native audience checks, and
-the platform settings read use that same snapshot. Changes to database
-rows cannot replace it. Local integration tests retain dynamic settings.
+Dev and Prod each have explicit public OAuth settings in
+`hosted_oauth_settings` in `src/hosted.rs`. They include the provider enable
+flags, public client IDs, default and additional callbacks, Apple team and
+key IDs, and any additional native audiences. The hosted server ignores the
+database OAuth settings row. Standalone Local continues to read that row.
 
-The release pin is SHA-256 over the following bytes in order.
+The enclave checks the OpenSecret and Maple database identities and verifies
+each provider credential independently before serving. `hosted_pins` contains
+separate SHA-256 fingerprints per environment using the startup `pin_v1` format.
 
-1. ASCII `opensecret-maple-oauth-v1` and one zero byte.
-2. Compact UTF-8 JSON of `[mode, [org_id, org_uuid, project_id, project_uuid, client_id], settings]`.
-   Use lowercase `dev` or `prod` and the Rust `OAuthSettings` serialization
-   order. Sort additional callback and Apple native audience lists and omit
-   empty lists for hashing. Keep the default URL separate and preserve
-   exact strings. The typed settings include all enable flags, provider
-   client IDs, Apple team ID and key ID.
-3. The three 32-byte `pin_v1` digests in Google, GitHub, Apple order,
-   decoded from hex. Google and GitHub hash the provider-specific prefix
-   `opensecret-oauth-pin-v1:<provider>:` followed by the client secret bytes.
-   Apple hashes the P-256 public key in DER SubjectPublicKeyInfo format.
+- Google and GitHub hash `opensecret-oauth-pin-v1:<provider>:` followed by the
+  client secret bytes, using lowercase `google` or `github`.
+- Apple hashes the signing key's public P-256 key in DER SubjectPublicKeyInfo
+  format.
 
-Check the synthetic digest vector when changing serialization. For a planned
-rotation, prepare a reviewed release with the approved values and coordinate
-the database change before booting a replacement. A previous image will
-require its matching configuration if restarted. Never publish raw keys.
+Web authorization, callback exchange, native Apple sign-in and platform
+settings reads use the compiled public values and the same verified,
+encrypted credentials throughout the process lifetime. Changing a public
+value requires a release. To rotate a credential, update that provider's
+fingerprint and coordinate the database change before booting the new image.
+A previous image requires its matching credentials if restarted.
 
 ## Provider settings
 
