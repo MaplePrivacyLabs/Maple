@@ -60,10 +60,12 @@ async fn db_hosted_boot_uses_migrated_identity_and_never_reseeds_missing_setting
         },
         web::platform::common::{
             PROJECT_APPLE_OAUTH_SECRET, PROJECT_GITHUB_OAUTH_SECRET, PROJECT_GOOGLE_OAUTH_SECRET,
+            PROJECT_RESEND_API_KEY,
         },
         AppStateBuilder,
     };
     use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use sha2::{Digest, Sha256};
     use tokio::sync::RwLock;
 
     // A fresh migration provides the public client ID and its parent project
@@ -81,8 +83,8 @@ async fn db_hosted_boot_uses_migrated_identity_and_never_reseeds_missing_setting
             "https://trymaple.ai/verify",
         ),
     ] {
-        let state = AppStateBuilder::default()
-            .app_mode(mode)
+        let mut state = AppStateBuilder::default()
+            .app_mode(mode.clone())
             .db(db.clone())
             .enclave_key(vec![42; 32])
             .aws_credential_manager(Arc::new(RwLock::new(None)))
@@ -96,7 +98,7 @@ async fn db_hosted_boot_uses_migrated_identity_and_never_reseeds_missing_setting
         let project = state.get_org_project_by_client_id(maple.client_id).unwrap();
         assert!(maple.matches(&project));
         assert!(state.get_org_project_by_client_id(Uuid::new_v4()).is_err());
-        assert!(state.discover_hosted_settings().is_err());
+        assert!(state.pin_hosted_settings().is_err());
         assert!(db.get_project_email_settings(project.id).unwrap().is_none());
         assert!(db.get_project_oauth_settings(project.id).unwrap().is_none());
 
@@ -112,7 +114,7 @@ async fn db_hosted_boot_uses_migrated_identity_and_never_reseeds_missing_setting
         .unwrap()
         .insert(conn)
         .unwrap();
-        assert!(state.discover_hosted_settings().is_err());
+        assert!(state.pin_hosted_settings().is_err());
         assert!(db.get_project_oauth_settings(project.id).unwrap().is_none());
         let provider = |name: &str| OAuthProviderSettings {
             client_id: format!("fixture-{name}"),
@@ -128,61 +130,45 @@ async fn db_hosted_boot_uses_migrated_identity_and_never_reseeds_missing_setting
         };
         let key = secp256k1::SecretKey::from_slice(&state.enclave_key).unwrap();
 
-        // A leftover encrypted placeholder must only block boot when Apple is enabled.
-        let stale = NewOrgProjectSecret::new(
-            project.id,
-            PROJECT_APPLE_OAUTH_SECRET.into(),
-            encrypt_with_key(&key, STANDARD.encode("invalid PEM").as_bytes()).await,
-        );
-        let stale_id = diesel::insert_into(org_project_secrets::table)
-            .values(&stale)
-            .returning(org_project_secrets::id)
-            .get_result::<i32>(conn)
-            .unwrap();
-        for enabled in [false, true] {
-            let setting = NewProjectSetting::new_oauth_settings(
-                project.id,
-                OAuthSettings {
-                    apple_oauth_enabled: enabled,
-                    apple_oauth_settings: Some(apple_settings.clone()),
-                    ..Default::default()
-                },
-            )
+        let config = OAuthSettings {
+            google_oauth_enabled: true,
+            github_oauth_enabled: true,
+            apple_oauth_enabled: true,
+            google_oauth_settings: Some(provider("google")),
+            github_oauth_settings: Some(provider("github")),
+            apple_oauth_settings: Some(apple_settings),
+        };
+        let oauth = NewProjectSetting::new_oauth_settings(project.id, config)
             .unwrap()
             .insert(conn)
             .unwrap();
-            assert_eq!(state.discover_hosted_settings().is_ok(), !enabled);
-            diesel::delete(project_settings::table.find(setting.id))
-                .execute(conn)
-                .unwrap();
-        }
-        diesel::delete(org_project_secrets::table.find(stale_id))
-            .execute(conn)
-            .unwrap();
-
-        let oauth = NewProjectSetting::new_oauth_settings(
-            project.id,
-            OAuthSettings {
-                google_oauth_enabled: true,
-                github_oauth_enabled: true,
-                apple_oauth_enabled: true,
-                google_oauth_settings: Some(provider("google")),
-                github_oauth_settings: Some(provider("github")),
-                apple_oauth_settings: Some(apple_settings),
-            },
-        )
-        .unwrap()
-        .insert(conn)
-        .unwrap();
 
         let (apple, _) = crate::apple_signin::generate_test_ec_keypair_pems();
         let mut rows = Vec::new();
+        let apple = STANDARD.encode(apple);
+        let pins = [
+            crate::hosted::oauth_pin("google", b"synthetic-google").unwrap(),
+            crate::hosted::oauth_pin("github", b"synthetic-github").unwrap(),
+            crate::hosted::oauth_pin("apple", apple.as_bytes()).unwrap(),
+        ];
+        let resend_encrypted = encrypt_with_key(&key, b"re_synthetic_key").await;
+        let resend_pin: [u8; 32] = Sha256::digest(&resend_encrypted).into();
+        let mail_missing = state.pin_fixture(pins, resend_pin).unwrap_err();
+        assert!(mail_missing.to_string().contains("Resend"));
+        let new_resend =
+            NewOrgProjectSecret::new(project.id, PROJECT_RESEND_API_KEY.into(), resend_encrypted);
+        let resend_row = diesel::insert_into(org_project_secrets::table)
+            .values(&new_resend)
+            .returning((org_project_secrets::id, org_project_secrets::updated_at))
+            .get_result::<(i32, chrono::DateTime<chrono::Utc>)>(conn)
+            .unwrap();
+        rows.push((resend_row, new_resend.secret_enc));
         for (name, secret) in [
             (PROJECT_GOOGLE_OAUTH_SECRET, "synthetic-google".to_string()),
             (PROJECT_GITHUB_OAUTH_SECRET, "synthetic-github".to_string()),
-            (PROJECT_APPLE_OAUTH_SECRET, STANDARD.encode(apple)),
+            (PROJECT_APPLE_OAUTH_SECRET, apple),
         ] {
-            assert!(state.discover_hosted_settings().is_err());
+            assert!(state.pin_fixture(pins, resend_pin).is_err());
             assert!(db
                 .get_org_project_secret_by_key_name_and_project(name, project.id)
                 .unwrap()
@@ -196,7 +182,42 @@ async fn db_hosted_boot_uses_migrated_identity_and_never_reseeds_missing_setting
                 .unwrap();
             rows.push((row, new_secret.secret_enc));
         }
-        state.discover_hosted_settings().unwrap();
+        // Real hosted pins must never accept a synthetic installation.
+        assert!(state.pin_hosted_settings().is_err());
+        assert!(state.project_oauth_settings(project.id).is_err());
+        assert!(state
+            .project_oauth_secret(PROJECT_GOOGLE_OAUTH_SECRET, project.id)
+            .is_err());
+        let mut wrong_resend = resend_pin;
+        wrong_resend[0] ^= 1;
+        let mail_error = state.pin_fixture(pins, wrong_resend).unwrap_err();
+        assert!(mail_error.to_string().contains("Resend"));
+        assert!(state.project_oauth_settings(project.id).is_err());
+        for (slot, provider) in ["google", "github", "apple"].into_iter().enumerate() {
+            let mut wrong = pins;
+            wrong[slot][0] ^= 1;
+            let error = state.pin_fixture(wrong, resend_pin).unwrap_err();
+            assert!(error.to_string().contains(provider));
+            assert!(state.project_oauth_settings(project.id).is_err());
+        }
+        // The database contains different public client IDs and callback URLs.
+        // A hosted boot must use the compiled values even before any row is removed.
+        state.pin_fixture(pins, resend_pin).unwrap();
+        let active = state.project_oauth_settings(project.id).unwrap().unwrap();
+        assert_ne!(serde_json::to_value(&active).unwrap(), oauth.settings);
+        let google = active.google_oauth_settings.as_ref().unwrap();
+        assert_eq!(
+            google.redirect_url,
+            match mode {
+                AppMode::Dev => "https://dev.secretgpt.ai/auth/google/callback",
+                AppMode::Prod => "https://trymaple.ai/auth/google/callback",
+                _ => unreachable!(),
+            }
+        );
+        assert!(state.project_oauth_settings(project.id + 1).is_err());
+        assert!(state
+            .project_oauth_secret(PROJECT_APPLE_OAUTH_SECRET, project.id + 1)
+            .is_err());
         for ((id, timestamp), encrypted) in rows {
             let removed = diesel::delete(org_project_secrets::table.find(id))
                 .returning((
@@ -218,6 +239,30 @@ async fn db_hosted_boot_uses_migrated_identity_and_never_reseeds_missing_setting
                 .get_result::<(Value, chrono::DateTime<chrono::Utc>)>(conn)
                 .unwrap();
             assert_eq!(removed, (row.settings, row.updated_at));
+        }
+        // Even removing every backing row cannot change this boot's policy.
+        assert_eq!(
+            serde_json::to_value(state.project_oauth_settings(project.id).unwrap().unwrap())
+                .unwrap(),
+            serde_json::to_value(active).unwrap()
+        );
+        for (index, (provider, name)) in [
+            ("google", PROJECT_GOOGLE_OAUTH_SECRET),
+            ("github", PROJECT_GITHUB_OAUTH_SECRET),
+            ("apple", PROJECT_APPLE_OAUTH_SECRET),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let frozen = state
+                .project_oauth_secret(name, project.id)
+                .unwrap()
+                .unwrap();
+            let plaintext = crate::encrypt::decrypt_with_key(&key, &frozen.secret_enc).unwrap();
+            assert_eq!(
+                crate::hosted::oauth_pin(provider, &plaintext).unwrap(),
+                pins[index]
+            );
         }
     }
 }
@@ -302,6 +347,108 @@ async fn assert_hosted_limits(state: &AppState, owner_token: &str) {
             expected
         );
     }
+}
+
+async fn assert_hosted_provisioning_closed(
+    state: &AppState,
+    owner_token: &str,
+    viewer: &PlatformUser,
+    viewer_token: &str,
+    other: &crate::models::orgs::Org,
+) {
+    use crate::models::{invite_codes::NewInviteCode, schema::platform_invite_codes as codes};
+
+    // Exercise real, usable codes. A random or expired code would also be
+    // rejected by the Local handlers without proving the hosted restriction.
+    let maple = state.hosted.unwrap();
+    let code = Uuid::new_v4();
+    diesel::insert_into(codes::table)
+        .values(codes::code.eq(code))
+        .execute(&mut state.db.get_pool().get().unwrap())
+        .unwrap();
+    let invite = state
+        .db
+        .create_invite_code(NewInviteCode::new(
+            other.id,
+            viewer.email.clone(),
+            "viewer".into(),
+            24,
+        ))
+        .unwrap();
+    let email = format!("register-{code}@example.com");
+    let name = format!("test-{code}");
+    for mode in [AppMode::Dev, AppMode::Prod] {
+        let mut hosted = state.clone();
+        hosted.app_mode = mode;
+        let app = application_routes(Arc::new(hosted));
+        assert_eq!(
+            send(&app, "GET", "/platform/me", Some(owner_token), None)
+                .await
+                .0,
+            StatusCode::OK
+        );
+        let (status, body) = send(
+            &app,
+            "POST",
+            "/platform/register",
+            None,
+            Some(json!({"email":email,"password":PASSWORD,"invite_code":code})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(body.get("access_token").is_none() && body.get("refresh_token").is_none());
+
+        for path in [
+            "/platform/orgs".to_string(),
+            format!("/platform/orgs/{}/projects", maple.org_uuid),
+        ] {
+            assert_eq!(
+                send(
+                    &app,
+                    "POST",
+                    &path,
+                    Some(owner_token),
+                    Some(json!({"name":name}))
+                )
+                .await
+                .0,
+                StatusCode::NOT_FOUND
+            );
+        }
+        for (method, path) in [
+            (
+                "GET",
+                format!("/platform/orgs/{}/invites/{}", other.uuid, invite.code),
+            ),
+            ("POST", format!("/platform/accept_invite/{}", invite.code)),
+        ] {
+            assert_eq!(
+                send(&app, method, &path, Some(viewer_token), None).await.0,
+                StatusCode::NOT_FOUND
+            );
+        }
+    }
+    assert!(state
+        .db
+        .get_platform_user_by_email(&email)
+        .unwrap()
+        .is_none());
+    assert!(state.db.get_org_by_name(&name).unwrap().is_none());
+    assert!(state
+        .db
+        .get_org_project_by_name_and_org(&name, maple.org_id)
+        .unwrap()
+        .is_none());
+    assert!(!state.db.get_invite_code_by_code(invite.code).unwrap().used);
+    assert!(state
+        .db
+        .get_all_org_memberships_for_org(other.id)
+        .unwrap()
+        .iter()
+        .all(|m| m.platform_user_id != viewer.uuid));
+    diesel::delete(codes::table.filter(codes::code.eq(code)))
+        .execute(&mut state.db.get_pool().get().unwrap())
+        .unwrap();
 }
 
 #[tokio::test]
@@ -415,6 +562,17 @@ async fn db_hosted_platform_requires_current_verified_owner_and_scopes_writes() 
         .db
         .update_hosted_email_settings(viewer.uuid, &maple, approved.clone())
         .is_err());
+    // A correct password and owner role alone cannot mint platform tokens.
+    let (status, denied) = send(
+        &app,
+        "POST",
+        "/platform/login",
+        None,
+        Some(json!({"email":owner.email, "password":PASSWORD})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(denied.get("access_token").is_none() && denied.get("refresh_token").is_none());
     let verified_owner = state
         .db
         .create_platform_email_verification(
@@ -423,6 +581,7 @@ async fn db_hosted_platform_requires_current_verified_owner_and_scopes_writes() 
         .unwrap();
 
     assert_hosted_limits(&state, &owner_token).await;
+    assert_hosted_provisioning_closed(&state, &owner_token, &viewer, &viewer_token, &other).await;
 
     // Neither reset nor login reveals a disabled platform account. These
     // requests have no provider credentials and must not issue a code.
@@ -620,8 +779,22 @@ async fn db_hosted_platform_requires_current_verified_owner_and_scopes_writes() 
         );
     }
     let verification_code = Uuid::new_v4();
+    // The random fixture key is encrypted correctly but cannot be used for
+    // hosted delivery. Check the saved sender and link with Local credentials.
+    assert!(matches!(
+        crate::email::prepare_verification_email(
+            &state,
+            project.id,
+            owner.email.clone(),
+            verification_code
+        ),
+        Err(crate::email::EmailError::ApiKeyNotFound)
+    ));
+    crate::email::validate_email_settings(&state.app_mode, &stored).unwrap();
+    let mut local = (*state).clone();
+    local.app_mode = AppMode::Local;
     let (_, email) = crate::email::prepare_verification_email(
-        &state,
+        &local,
         project.id,
         owner.email.clone(),
         verification_code,

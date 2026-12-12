@@ -1216,7 +1216,7 @@ impl DBConnection for PostgresConnection {
         use crate::models::schema::{
             agent_schedule_runs, agent_schedules, agents, conversation_projects,
             conversation_summaries, conversations, memory_blocks, notification_events,
-            password_reset_requests, push_devices, user_embeddings, user_instructions, user_kv,
+            password_reset_requests, push_devices, user_embeddings, user_instructions,
             user_oauth_connections, user_preferences, user_seed_wrappings, users,
         };
 
@@ -1290,7 +1290,6 @@ impl DBConnection for PostgresConnection {
                 .execute(conn)?;
             diesel::delete(user_preferences::table.filter(user_preferences::user_id.eq(user_id)))
                 .execute(conn)?;
-            diesel::delete(user_kv::table.filter(user_kv::user_id.eq(user_id))).execute(conn)?;
             diesel::delete(user_instructions::table.filter(user_instructions::user_id.eq(user_id)))
                 .execute(conn)?;
             diesel::delete(

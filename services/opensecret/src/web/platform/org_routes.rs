@@ -22,10 +22,12 @@ pub fn router(app_state: Arc<AppState>) -> Router {
         // Organization routes
         .route(
             "/platform/orgs",
-            post(create_org).layer(from_fn_with_state(
-                app_state.clone(),
-                decrypt_request::<CreateOrgRequest>,
-            )),
+            super::access::local_provisioning_post(&app_state.app_mode, || {
+                post(create_org).layer(from_fn_with_state(
+                    app_state.clone(),
+                    decrypt_request::<CreateOrgRequest>,
+                ))
+            }),
         )
         .route(
             "/platform/orgs",

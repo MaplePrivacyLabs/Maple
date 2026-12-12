@@ -287,11 +287,20 @@ refresh, profile, reading existing encrypted data, and billing with both a
 Free and a Pro account before rollout. The disposable database tests also
 exercise the hosted router with the same signing key and pre-existing wraps.
 
-Hosted startup validates the approved Resend sender and complete verification
-base URL. It reads the project's OAuth settings and decrypts each enabled
-provider's stored credential once for discovery. Missing or invalid credentials
-for enabled providers stop startup. Disabled providers are skipped before
-credential lookup and produce no fingerprint, even if an old row remains.
+Hosted startup checks the exact Resend provider, sender and verification URL,
+and verifies that the stored project Resend credential matches the
+environment-specific envelope SHA-256 and decrypts cleanly. A missing,
+corrupt or mismatched Resend credential stops startup before the listener
+opens, and mail preparation rechecks the envelope hash before every send.
+Replacing or re-encrypting that key requires a new pin.
+
+`src/hosted.rs` defines public OAuth settings explicitly for Dev and Prod.
+Hosted modes ignore the database OAuth settings row. Startup verifies the
+OpenSecret organization and Maple project identities and checks each
+provider credential against its own fingerprint. A missing credential or
+mismatch stops startup before the listener opens. The server retains the
+compiled settings and verified encrypted credentials for the lifetime of the
+process. See [OAuth callbacks](oauth-callbacks.md#hosted-configuration).
 
 Record each fingerprint event (environment, project, provider, `source` and
 `pin_v1`) alongside the deployment's Git revision and enclave measurement.
@@ -299,7 +308,12 @@ The Nix build computes `source` as the SHA-256 digest of the filtered server
 source's store basename. This keeps unrelated commits from changing the image
 measurement and avoids embedding a Nix reference to the source tree. The
 package build rejects the filtered source as a runtime dependency. A non-Nix
-build reports `local-build`. Discovery does not enforce a pin.
+build reports `local-build`. Only a successful check emits the fingerprints.
+
+Only Local mounts the handlers that register platform users, create
+organizations or projects, or issue and accept invitations. Hosted modes
+keep their existing denials, even with a valid code. Ordinary Maple user
+registration and login are independent of platform registration.
 
 Only a verified Maple organization owner can use the hosted platform account,
 read bounded metadata or update the approved email settings. Public platform

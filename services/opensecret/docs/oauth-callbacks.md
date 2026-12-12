@@ -5,6 +5,30 @@ contract lets browser clients on different origins finish sign-in on the
 origin that started it. It does not change the default callback or require
 existing clients to send a new field.
 
+## Hosted configuration
+
+Dev and Prod each have explicit public OAuth settings in
+`hosted_oauth_settings` in `src/hosted.rs`. They include the provider enable
+flags, public client IDs, default and additional callbacks, Apple team and
+key IDs, and any additional native audiences. The hosted server ignores the
+database OAuth settings row. Standalone Local continues to read that row.
+
+The enclave checks the OpenSecret and Maple database identities and verifies
+each provider credential independently before serving. `hosted_pins` contains
+separate SHA-256 fingerprints per environment using the startup `pin_v1` format.
+
+- Google and GitHub hash `opensecret-oauth-pin-v1:<provider>:` followed by the
+  client secret bytes, using lowercase `google` or `github`.
+- Apple hashes the signing key's public P-256 key in DER SubjectPublicKeyInfo
+  format.
+
+Web authorization, callback exchange, native Apple sign-in and platform
+settings reads use the compiled public values and the same verified,
+encrypted credentials throughout the process lifetime. Changing a public
+value requires a release. To rotate a credential, update that provider's
+fingerprint and coordinate the database change before booting the new image.
+A previous image requires its matching credentials if restarted.
+
 ## Provider settings
 
 The encrypted route

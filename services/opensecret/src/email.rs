@@ -76,6 +76,7 @@ fn get_project_email_settings(
     let secret = app_state
         .db
         .get_org_project_secret_by_key_name_and_project(PROJECT_RESEND_API_KEY, project_id)?
+        .filter(|row| crate::hosted::approved_mail_key(&app_state.app_mode, &row.secret_enc))
         .ok_or(EmailError::ApiKeyNotFound)?;
 
     // Decrypt the API key

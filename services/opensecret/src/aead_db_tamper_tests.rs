@@ -3461,7 +3461,7 @@ mod account_deletion_cascade_tests {
     use crate::models::schema::{
         account_deletion_requests, agent_schedule_runs, agent_schedules, agents, memory_blocks,
         notification_deliveries, notification_events, push_devices, remote_enrollment_records,
-        user_api_keys, user_embeddings, user_kv, user_preferences, users,
+        user_api_keys, user_embeddings, user_preferences, users,
     };
     use diesel::{
         sql_query,
@@ -3660,15 +3660,6 @@ mod account_deletion_cascade_tests {
             .expect("notification delivery should insert");
 
         // Additional user-scoped tables
-        diesel::insert_into(user_kv::table)
-            .values((
-                user_kv::user_id.eq(user_id),
-                user_kv::key_enc.eq(vec![1, 2]),
-                user_kv::value_enc.eq(vec![3, 4]),
-            ))
-            .execute(conn)
-            .expect("user_kv should insert");
-
         diesel::insert_into(user_preferences::table)
             .values((
                 user_preferences::user_id.eq(user_id),
@@ -3891,15 +3882,6 @@ mod account_deletion_cascade_tests {
                 .unwrap(),
             expected,
             "notification_deliveries by event_id for {user_id}"
-        );
-        assert_eq!(
-            user_kv::table
-                .filter(user_kv::user_id.eq(user_id))
-                .count()
-                .get_result::<i64>(conn)
-                .unwrap(),
-            expected,
-            "user_kv count for {user_id}"
         );
         assert_eq!(
             user_preferences::table
