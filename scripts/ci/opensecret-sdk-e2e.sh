@@ -133,4 +133,7 @@ nix develop --no-update-lock-file ./sdk -c bash -c '
   cargo test --locked --all-features --lib \
     client::tests::native_handoff_full_stack_round_trip \
     -- --ignored --exact --nocapture
+  cargo test --locked --all-features --test managed_host_integration \
+    live_managed_host_handoff_pop_refresh_revocation_and_logout \
+    -- --ignored --exact --nocapture
 '
