@@ -297,7 +297,7 @@ settings-api-credits-opened-checkout-in-your-browser-refresh-after-paying-to-see
 settings-api-credits-opened-bitcoin-checkout-in-your-browser-credits-arrive-once-the-p = Opened Bitcoin checkout in your browser. Credits arrive once the payment confirms; the balance updates when you come back.
 settings-api-credits-api-credits = API credits
 settings-api-credits-extra-credit-balance = Extra credit balance
-settings-api-credits-1-per-1-000-credits-extends-your-plan-when-its-included-usage-run = $1 per 1,000 credits. Extends your plan when its included usage runs out.
+settings-api-credits-1-per-1-000-credits-extends-your-plan-when-its-included-usage-run = $1 per 1,000 credits. Extends your plan when its included usage runs out. Credits don't expire and require an active subscription to use.
 settings-api-credits-custom-amount = Custom amount
 settings-api-credits-buy-credits = Buy credits
 settings-api-credits-pay-with-card = Pay with card
@@ -1004,11 +1004,11 @@ settings-usage-about-apps-title = Apps and API keys
 settings-usage-about-apps = Each request counts toward the app that sent it, even when it used an API key, including the Local Proxy in Chat and the Local API in Work. API keys on their own are requests that named no app, such as direct API calls. Requests from before apps reported their name count as Chat unless they used an API key.
 settings-usage-about-credits-title = Credits
 # $plan is a product name such as Pro, not translated; $allowance is a formatted number.
-settings-usage-about-credits-plan = Credits measure usage at our API list prices: 1,000 credits is $1 of usage. Your { $plan } plan includes { $allowance } credits each billing period. Extra credits are used only after plan credits run out, and they don't expire.
+settings-usage-about-credits-plan = Credits measure usage at our API list prices: 1,000 credits is $1 of usage. Your { $plan } plan includes { $allowance } credits each billing period. Extra credits are used only after plan credits run out. They don't expire and require an active subscription to use.
 # $allowance is a formatted number.
-settings-usage-about-credits-unnamed = Credits measure usage at our API list prices: 1,000 credits is $1 of usage. Your plan includes { $allowance } credits each billing period. Extra credits are used only after plan credits run out, and they don't expire.
+settings-usage-about-credits-unnamed = Credits measure usage at our API list prices: 1,000 credits is $1 of usage. Your plan includes { $allowance } credits each billing period. Extra credits are used only after plan credits run out. They don't expire and require an active subscription to use.
 # $allowance is a formatted number.
-settings-usage-about-credits-team = Credits measure usage at our API list prices: 1,000 credits is $1 of usage. Your team shares { $allowance } credits each billing period. Extra credits on your own account are used only after the team's credits run out, and they don't expire.
+settings-usage-about-credits-team = Credits measure usage at our API list prices: 1,000 credits is $1 of usage. Your team shares { $allowance } credits each billing period. Extra credits on your own account are used only after the team's credits run out. They don't expire and require an active subscription to use.
 settings-usage-about-background-title = Background requests
 settings-usage-about-background = Maple also sends requests for you, for example to name chats, summarize tool results, choose a model for Auto, or shorten long conversations. They run on whichever model Maple uses for that job, which can change, and they count toward your usage. They are listed under that model.
 settings-usage-about-auto-title = Auto, Quick and Powerful

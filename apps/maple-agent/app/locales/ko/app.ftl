@@ -297,7 +297,7 @@ settings-api-credits-opened-checkout-in-your-browser-refresh-after-paying-to-see
 settings-api-credits-opened-bitcoin-checkout-in-your-browser-credits-arrive-once-the-p = 브라우저에서 Bitcoin 결제 페이지를 열었어요. 결제가 확인되면 크레딧이 지급되고, 돌아오면 잔액이 업데이트돼요.
 settings-api-credits-api-credits = API 크레딧
 settings-api-credits-extra-credit-balance = 추가 크레딧 잔액
-settings-api-credits-1-per-1-000-credits-extends-your-plan-when-its-included-usage-run = 1,000 크레딧당 $1예요. 요금제에 포함된 사용량을 모두 쓰면 이어서 사용돼요.
+settings-api-credits-1-per-1-000-credits-extends-your-plan-when-its-included-usage-run = 1,000 크레딧당 $1예요. 요금제에 포함된 사용량을 모두 쓰면 이어서 사용돼요. 추가 크레딧은 만료되지 않으며 활성 구독이 있어야 사용할 수 있어요.
 settings-api-credits-custom-amount = 직접 입력
 settings-api-credits-buy-credits = 크레딧 구매
 settings-api-credits-pay-with-card = 카드로 결제
@@ -986,11 +986,11 @@ settings-usage-about-apps-title = 앱 및 API 키
 settings-usage-about-apps = 각 요청은 API 키를 사용했더라도 요청을 보낸 앱의 사용량으로 집계되며, Chat의 Local Proxy와 Work의 Local API도 여기에 포함돼요. API 키 단독 항목은 직접 API 호출처럼 앱 이름이 지정되지 않은 요청이에요. 앱이 이름을 보고하기 전의 요청은 API 키를 사용하지 않았다면 Chat으로 집계돼요.
 settings-usage-about-credits-title = 크레딧
 # $plan is a product name such as Pro, not translated; $allowance is a formatted number.
-settings-usage-about-credits-plan = 크레딧은 API 정가 기준으로 사용량을 측정하며, 1,000크레딧은 $1의 사용량이에요. { $plan } 요금제에는 결제 주기마다 { $allowance }크레딧이 포함돼요. 추가 크레딧은 요금제 크레딧을 모두 소진한 후에만 사용되며 만료되지 않아요.
+settings-usage-about-credits-plan = 크레딧은 API 정가 기준으로 사용량을 측정하며, 1,000크레딧은 $1의 사용량이에요. { $plan } 요금제에는 결제 주기마다 { $allowance }크레딧이 포함돼요. 추가 크레딧은 요금제 크레딧을 모두 소진한 후에만 사용돼요. 만료되지 않으며 활성 구독이 있어야 사용할 수 있어요.
 # $allowance is a formatted number.
-settings-usage-about-credits-unnamed = 크레딧은 API 정가 기준으로 사용량을 측정하며, 1,000크레딧은 $1의 사용량이에요. 요금제에는 결제 주기마다 { $allowance }크레딧이 포함돼요. 추가 크레딧은 요금제 크레딧을 모두 소진한 후에만 사용되며 만료되지 않아요.
+settings-usage-about-credits-unnamed = 크레딧은 API 정가 기준으로 사용량을 측정하며, 1,000크레딧은 $1의 사용량이에요. 요금제에는 결제 주기마다 { $allowance }크레딧이 포함돼요. 추가 크레딧은 요금제 크레딧을 모두 소진한 후에만 사용돼요. 만료되지 않으며 활성 구독이 있어야 사용할 수 있어요.
 # $allowance is a formatted number.
-settings-usage-about-credits-team = 크레딧은 API 정가 기준으로 사용량을 측정하며, 1,000크레딧은 $1의 사용량이에요. 팀은 결제 주기마다 { $allowance }크레딧을 함께 사용해요. 내 계정의 추가 크레딧은 팀 크레딧을 모두 소진한 후에만 사용되며 만료되지 않아요.
+settings-usage-about-credits-team = 크레딧은 API 정가 기준으로 사용량을 측정하며, 1,000크레딧은 $1의 사용량이에요. 팀은 결제 주기마다 { $allowance }크레딧을 함께 사용해요. 내 계정의 추가 크레딧은 팀 크레딧을 모두 소진한 후에만 사용돼요. 만료되지 않으며 활성 구독이 있어야 사용할 수 있어요.
 settings-usage-about-background-title = 백그라운드 요청
 settings-usage-about-background = Maple은 채팅 이름 지정, 도구 결과 요약, 자동 모드의 모델 선택, 긴 대화 줄이기 등을 위해 사용자를 대신하여 요청을 보내기도 해요. 이러한 요청은 Maple이 해당 용도에 사용하는 모델에서 실행되고, 이 모델은 바뀔 수 있으며, 사용량에 집계돼요. 해당 모델 아래에 표시돼요.
 settings-usage-about-auto-title = Auto, Quick, Powerful

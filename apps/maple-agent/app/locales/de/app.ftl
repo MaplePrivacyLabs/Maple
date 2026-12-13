@@ -297,7 +297,7 @@ settings-api-credits-opened-checkout-in-your-browser-refresh-after-paying-to-see
 settings-api-credits-opened-bitcoin-checkout-in-your-browser-credits-arrive-once-the-p = Bitcoin-Bezahlseite im Browser geöffnet. Guthaben wird nach Bestätigung der Zahlung gutgeschrieben; der Kontostand wird aktualisiert, wenn du zurückkehrst.
 settings-api-credits-api-credits = API-Guthaben
 settings-api-credits-extra-credit-balance = Zusätzliches Guthaben
-settings-api-credits-1-per-1-000-credits-extends-your-plan-when-its-included-usage-run = 1 $ pro 1.000 Guthabenpunkte. Erweitert deinen Tarif, wenn die enthaltene Nutzung aufgebraucht ist.
+settings-api-credits-1-per-1-000-credits-extends-your-plan-when-its-included-usage-run = 1 $ pro 1.000 Guthabenpunkte. Erweitert deinen Tarif, wenn die enthaltene Nutzung aufgebraucht ist. Zusätzliches Guthaben verfällt nicht, erfordert aber ein aktives Abonnement.
 settings-api-credits-custom-amount = Eigener Betrag
 settings-api-credits-buy-credits = Guthaben kaufen
 settings-api-credits-pay-with-card = Mit Karte bezahlen
@@ -1004,11 +1004,11 @@ settings-usage-about-apps-title = Apps und API-Schlüssel
 settings-usage-about-apps = Jede Anfrage wird der App zugerechnet, die sie gesendet hat, auch bei Verwendung eines API-Schlüssels. Das gilt auch für den lokalen Proxy in Chat und die lokale API in Work. Unter „API-Schlüssel“ allein stehen Anfragen ohne App-Namen, etwa direkte API-Aufrufe. Anfragen aus der Zeit, bevor Apps ihren Namen meldeten, zählen als Chat, sofern sie keinen API-Schlüssel verwendeten.
 settings-usage-about-credits-title = Guthabenpunkte
 # $plan is a product name such as Pro, not translated; $allowance is a formatted number.
-settings-usage-about-credits-plan = Guthabenpunkte messen die Nutzung zu unseren API-Listenpreisen: 1.000 Punkte entsprechen 1 $ Nutzung. Dein Tarif { $plan } enthält { $allowance } Guthabenpunkte pro Abrechnungszeitraum. Zusätzliches Guthaben wird erst nach Verbrauch des Tarifguthabens verwendet und verfällt nicht.
+settings-usage-about-credits-plan = Guthabenpunkte messen die Nutzung zu unseren API-Listenpreisen: 1.000 Punkte entsprechen 1 $ Nutzung. Dein Tarif { $plan } enthält { $allowance } Guthabenpunkte pro Abrechnungszeitraum. Zusätzliches Guthaben wird erst nach Verbrauch des Tarifguthabens verwendet. Es verfällt nicht, erfordert aber ein aktives Abonnement.
 # $allowance is a formatted number.
-settings-usage-about-credits-unnamed = Guthabenpunkte messen die Nutzung zu unseren API-Listenpreisen: 1.000 Punkte entsprechen 1 $ Nutzung. Dein Tarif enthält { $allowance } Guthabenpunkte pro Abrechnungszeitraum. Zusätzliches Guthaben wird erst nach Verbrauch des Tarifguthabens verwendet und verfällt nicht.
+settings-usage-about-credits-unnamed = Guthabenpunkte messen die Nutzung zu unseren API-Listenpreisen: 1.000 Punkte entsprechen 1 $ Nutzung. Dein Tarif enthält { $allowance } Guthabenpunkte pro Abrechnungszeitraum. Zusätzliches Guthaben wird erst nach Verbrauch des Tarifguthabens verwendet. Es verfällt nicht, erfordert aber ein aktives Abonnement.
 # $allowance is a formatted number.
-settings-usage-about-credits-team = Guthabenpunkte messen die Nutzung zu unseren API-Listenpreisen: 1.000 Punkte entsprechen 1 $ Nutzung. Dein Team teilt sich { $allowance } Guthabenpunkte pro Abrechnungszeitraum. Zusätzliches Guthaben auf deinem eigenen Konto wird erst nach Verbrauch des Teamguthabens verwendet und verfällt nicht.
+settings-usage-about-credits-team = Guthabenpunkte messen die Nutzung zu unseren API-Listenpreisen: 1.000 Punkte entsprechen 1 $ Nutzung. Dein Team teilt sich { $allowance } Guthabenpunkte pro Abrechnungszeitraum. Zusätzliches Guthaben auf deinem eigenen Konto wird erst nach Verbrauch des Teamguthabens verwendet. Es verfällt nicht, erfordert aber ein aktives Abonnement.
 settings-usage-about-background-title = Hintergrundanfragen
 settings-usage-about-background = Maple stellt auch Anfragen für dich, etwa um Chats zu benennen, Werkzeugergebnisse zusammenzufassen, ein Modell für Auto auszuwählen oder lange Gespräche zu kürzen. Sie laufen auf dem Modell, das Maple für die jeweilige Aufgabe verwendet; dieses kann sich ändern. Sie zählen zu deiner Nutzung und werden unter diesem Modell aufgeführt.
 settings-usage-about-auto-title = Auto, Quick und Powerful
