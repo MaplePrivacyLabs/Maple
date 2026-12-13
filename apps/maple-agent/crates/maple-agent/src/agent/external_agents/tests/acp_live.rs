@@ -455,3 +455,38 @@ async fn live_acp_agents_at_once() {
     harness.registry.shutdown_all(Duration::from_secs(10)).await;
     assert!(all, "not every agent wrote its file");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "probes the installed vendor CLIs for their live model catalogs; run by hand"]
+async fn live_list_agent_models() {
+    let providers: Vec<String> = std::env::var("MAPLE_LIVE_MODELS")
+        .unwrap_or_else(|_| "codex,claude,grok,antigravity".to_string())
+        .split(',')
+        .map(|provider| provider.trim().to_string())
+        .filter(|provider| !provider.is_empty())
+        .collect();
+    let harness = Harness::new("live-models");
+    for provider in &providers {
+        let result = harness
+            .registry
+            .list_models(
+                &live_call(&harness, "live-models", &format!("models-{provider}")),
+                AgentModelsParams {
+                    provider: provider.clone(),
+                    refresh: true,
+                },
+            )
+            .await;
+        match result {
+            Ok(tool) => {
+                let text = content_text(&tool.content);
+                println!("\n=== {provider} ===\n{text}");
+                assert!(
+                    text.contains(&format!("({provider})")),
+                    "unexpected output for {provider}: {text}"
+                );
+            }
+            Err(error) => panic!("list_models failed for {provider}: {error}"),
+        }
+    }
+}

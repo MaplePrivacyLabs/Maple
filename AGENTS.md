@@ -1,111 +1,93 @@
-# Maple monorepo agent guide
+# Maple development
 
-Use current source and tests over historical plans. Read the owning component
-guide and load the skill matching the requested work; keep unrelated workflows
-out of the task.
+Check the branch, diff, owning source and tests. Preserve unrelated work and
+history. Never switch or rewrite a dirty checkout. Resolve stale examples
+against the implementation. If an enclosing workspace guide assigns ports,
+services or generated files, use its launcher, shell guards and lifecycle.
 
-## Find the owning component
+## Find the owner
 
-| Path | Guide and workflow |
+Read the component guide and use the skill for the task.
+
+| Area | Start here |
 | --- | --- |
-| `apps/maple-research/` | [Research guide](apps/maple-research/AGENTS.md); `$develop-maple` for existing React/Vite/Tauri web, desktop, and mobile |
-| `apps/maple-auth/` | [Auth guide](apps/maple-auth/AGENTS.md); independent hosted V2 native sign-in, package and publisher; Research keeps built-in auth |
-| `apps/maple-agent/` | [Agent guide](apps/maple-agent/AGENTS.md); `$develop-maple-agent` for the independent GPUI desktop prototype |
-| `sdk/` | [SDK guide](sdk/README.md); `$develop-opensecret-sdk` for TypeScript/React and Rust clients |
-| `proxy/` | [Proxy guide](proxy/README.md); `$develop-maple-proxy` for the separate OpenAI-compatible relay |
-| `services/opensecret/` | [Backend guide](services/opensecret/AGENTS.md); `$develop-opensecret` and its API/provider/validation/security skills |
-| `services/updates/` | [Updater guide](services/updates/README.md); preserve deployed identity and installed-client metadata compatibility |
-| Shared CI, Nix, hooks, docs | `$change-maple-ci` to change, trigger or debug CI; [CI](docs/ci.md) and [repository workflows](docs/repository-workflows.md); root `scripts/`, `.github/`, `.agents/`, flake, Just and repository metadata |
+| Research (Chat), React and Tauri | [Research](apps/maple-research/AGENTS.md) · `$develop-maple` |
+| Maple Work (Agent), GPUI, ACP and remote tasks | [Work](apps/maple-agent/AGENTS.md) · `$develop-maple-agent` |
+| Hosted native sign-in | [Auth](apps/maple-auth/AGENTS.md) · independent publisher and exact published SDK pin |
+| SDKs and standalone relay | [SDK](sdk/README.md) · `$develop-opensecret-sdk` or [proxy](proxy/README.md) · `$develop-maple-proxy` |
+| OpenSecret | [Backend](services/opensecret/AGENTS.md) · `$develop-opensecret` and applicable API or provider skill |
+| Distribution | [Research updates](services/updates/README.md), [Work updates](apps/maple-agent/docs/updates.md), [Work delivery](services/agent-updates/README.md), [download tracking](services/download-tracking/README.md), [SDK publishing and consumer policy](docs/sdk-publishing.md) |
 
-## Choose the development environment
+## Work safely
 
-Choose Local, hosted Dev, or Prod deliberately before setup or validation; keep
-API, client/project identity, auth route, billing/flags, and account in that
-environment. Read [development environments](docs/development-environments.md)
-for the contract and native-auth traps.
+Use the owning pinned Nix flake with `--no-update-lock-file` and frozen or locked
+installs. Run shared recipes from the root, component recipes in their documented
+directory. Use component `just clean-local` where available. Raw Cargo cleanup can
+wipe shared intermediates. Inspect generator output and keep changes visible to
+Git.
 
-- **Local:** use an isolated linked stack for any backend change, heavy feature,
-  or work needing frontend/backend interaction, backend logs, or billing linkage.
-- **Dev:** small frontend work may use hosted Dev with a valid Dev account and
-  supported login path. Preserve an explicitly selected environment.
-- **Prod:** use only for intentional, authorized production validation or work.
+Choose a [development environment](docs/development-environments.md).
 
-A debug build, simulator, or successful secrets check does not select Local.
-Routine local authentication uses an encrypted password/account fixture path;
-native OAuth/provider checks are an intentional hosted integration scenario.
+- Use linked Local services for backend changes, substantial features,
+  integration, backend logs and billing. Use encrypted password fixtures for
+  routine Local sign-in.
+- Hosted Dev fits small frontend changes with a valid Dev account. For OAuth
+  or native handoff changes, test the real hosted callback path separately.
+  Prod requires explicit authority.
+- Verify the [client’s effective configuration](docs/development-environments.md#verify-the-effective-client-configuration)
+  and account. A local API can still use hosted browser auth and flags.
+- Before `just agent-dev` or Work’s `just run`, [check host ownership](apps/maple-agent/README.md#check-host-ownership).
+  Both stop the selected profile’s running tasks.
 
-## Essential invariants
+OpenSecret owns authorization, encrypted persistence, model policy, provider
+routing and usage. Validate at privileged boundaries. Preserve account isolation,
+cancellation, process ownership and fail-closed permissions. Never log secrets,
+plaintext user data, prompts, responses or sensitive URLs. Treat `VITE_*` as
+public. Preserve shipped identities, protocols, updater contracts and installed
+clients.
 
-- Inspect checkout, branch, and changes first. Preserve unrelated work; do not
-  switch branches or rewrite history over a dirty checkout. Read source/tests
-  before placement and define contracts when a change crosses components.
-- Before editing ignored env files, overlays, ports, databases, or processes,
-  identify their owner. An external workspace may manage them; follow its
-  lifecycle/configuration instructions and preserve generated state.
-- Use the owning pinned Nix flake. Shared app recipes run from the monorepo
-  root; backend and other component commands use their documented directory.
-  Avoid substitute global toolchains. Use component `just clean-local`, since
-  raw `cargo clean` can erase shared intermediates.
-- Keep auth, authorization, encrypted persistence, provider secrets/routing,
-  model policy, and usage truth in OpenSecret. UI, flags, and billing presentation
-  are not authority. Inspect every affected SDK/client contract.
-- Validate untrusted input at the privileged boundary. Preserve account
-  isolation, cancellation, lifecycle ownership, and fail-closed permissions.
-  Never log credentials, decrypted content, prompts/responses, or sensitive URLs.
-  `VITE_*` is public build configuration and cannot hold secrets.
-- Preserve shipped identity, API/protocol, signing/updater, and installed-client
-  compatibility. Use existing generators; inspect deltas and never hide them
-  with Git index flags. Keep dependency upgrades and rewrites scoped.
+## Verify the result
 
-## Validation and publication authority
+Choose checks with `$validate-maple` or `$validate-opensecret`. For trust
+changes use `$review-maple-security` on clients and the proxy or
+`$review-opensecret-security` on the backend. Report commands, results,
+runtime and gaps. [Identify the database](services/opensecret/docs/dev-shell.md#verify-the-local-database)
+before writes. Leave [`os-sdk-e2e`](docs/ci.md#sdk-integration-needs-an-isolated-host)
+to isolated CI on a shared machine.
 
-Use `$validate-maple` or `$validate-opensecret` for evidence matching the changed
-boundary, and the matching security skill for trust-boundary work. Focused tests,
-component gates, packages, exact-app runtime, and deployed behavior are distinct.
-Report commands/results, effective environment, and unverified layers. A build
-or hook pass does not prove runtime integration.
+Load `$change-maple-ci` to change, trigger or debug CI. Use [the planner and
+labels](docs/ci.md) and run selected lanes safely before pushing. Keep `ci-ok` as
+the single required check and unlabelled PRs well under ten minutes, subject to
+the documented exceptions. Use `ci:*` labels for platform and packaging risks the
+paths miss. Add checks through `scripts/ci/lanes.py` with a `test_plan.py` case.
+Avoid new PR workflows, one-off guard scripts and tests that match prose.
+Never skip CI, cancel master runs or weaken release gates. Keep PR cache
+writes limited to the [EIF exceptions](docs/repository-workflows.md#caches).
 
-### Pre-commit hook
+## Pre-commit hook
 
-`./setup-hooks.sh` enables component-selected fast gates; they do not run
-integration, cargo-deny, flake checks, or packaging
-([hook details](docs/repository-workflows.md#pre-commit-hook)). Run
-`just lane repo` (the root `nix flake check`) for flake, workflow, CI-script,
-release-configuration or documentation changes.
+`./setup-hooks.sh` enables [component
+checks](docs/repository-workflows.md#pre-commit-hook). Run `just lane repo` for
+docs, workflows, CI scripts, release configuration and flake changes.
 
-Routine development never authorizes signing, releases, store uploads, deployment,
-or live-service changes. A master push can start signed builds/TestFlight uploads;
-a GitHub Release starts release publication. Use `$release-maple` only for
-authorized release work. EIF/PCR comparison, signed approval, and deployment
-are separate; preserve [manual PCR compatibility](services/opensecret/docs/pcr-compatibility.md)
-and installed-client raw URLs. Never change approvals to clear ordinary PR checks.
+## Release authority
 
-## CI rules for agents
+Master pushes can start signed builds and TestFlight uploads. A GitHub Release
+starts publication. Use `$release-maple` for Research and [Work updates](apps/maple-agent/docs/updates.md)
+for Work. Verification alone authorizes no writes.
 
-Load `$change-maple-ci` before changing, triggering or debugging CI; it holds
-the full rules and their reasons. In short:
+A request to release a specific product version includes these steps.
 
-- `ci-ok` is the one required check. Without labels, every PR must reach it
-  well under 10 minutes; slower builds run only by `ci:*` label, nightly, or
-  on master.
-- Add or change checks only as lanes in `scripts/ci/lanes.py`, each with a
-  `test_plan.py` case; no new side workflows or bespoke guard scripts.
-- Never put `[skip ci]`, `[ci skip]` or similar in a commit or PR title: master
-  plans each push from the previous commit, so a skipped commit is never checked.
-- Test behavior, or a contract another file consumes; never a script's or
-  workflow's text, and never hand-copied lists of names.
-- Lanes never save a cache on a pull request (the EIF jobs' branch-scoped
-  exceptions are in the skill), and master runs are never cancelled.
-- Never edit release or publisher workflows, signing environments, or OpenSecret
-  approval gating to clear a check; a failing contract test means fix the change.
-- Run `just lane <id>` for the lanes your change selects before pushing. Add a
-  `ci:*` label when the change carries platform or packaging risk its paths do
-  not show ([labels](docs/ci.md#labels)).
+- Approve `updates-production` and, for Research, `pages-production` when
+  enabled. First verify the publisher, triggering run, source SHA, version,
+  environment and reviewer eligibility. Stop on any mismatch.
+- After verifying publication, open one PR for that product’s next patch
+  unless a newer version or bump PR is already pending. Leave it for review.
 
-## Maintaining this guidance
+Other gates, merges, store submissions and unrelated live changes need separate
+authority. Keep [PCR comparison](services/opensecret/docs/pcr-compatibility.md),
+[approval](services/opensecret/docs/release-statements.md) and deployment
+separate. Never update approvals to clear PR checks.
 
-Keep this public repository self-contained: implementation contracts, setup,
-tests, and CI belong here; private fleet/credential administration and rollout
-procedures belong with their owners. Keep routers short and conditional detail
-in owned references. Update material workflow changes alongside the code;
-re-check stale guidance against source and scope unrelated corrections separately.
+Keep private procedures outside this public repository. Update the owning
+guide when changing a workflow.

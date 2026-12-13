@@ -176,7 +176,7 @@ export function CreditPlanCard({
           <Coins className="h-4 w-4 shrink-0 text-muted-foreground" />
           <span className="font-medium">{fmt(balance)} Extra credits</span>
           <span className="text-muted-foreground">
-            · used after plan credits run out, and they don't expire
+            · used after plan credits run out; they don't expire and require an active subscription
           </span>
         </p>
         {!isMobile() && (

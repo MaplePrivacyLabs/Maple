@@ -6,6 +6,24 @@ const REQUEST_TIME_SCAN_ROOTS: &[&str] = &["src/main.rs", "src/web"];
 /// Logs leave the enclave from every module, not only request handlers.
 const LOG_SCAN_ROOTS: &[&str] = &["src"];
 
+// Do not expose per-request identifiers by enabling the production DEBUG
+// filter. The existing INFO inference markers have a separate contract.
+const DEBUG_IDENTIFIERS: &[&str] = &[
+    "request_id",
+    "execution_id",
+    "attempt_id",
+    "response_id",
+    "response_uuid",
+    "user_id",
+    "user_uuid",
+    "conversation_id",
+    "conversation_uuid",
+    "tool_call_id",
+    "tool_output_id",
+    "trace_id",
+    "session_id",
+];
+
 const SENSITIVE_LOG_IDENTIFIERS: &[&str] = &[
     "session_key",
     "refresh_token",
@@ -51,7 +69,9 @@ const REDACTED_DEBUG_TYPES: &[&str] = &[
     "RecoveryCodeResponse",
     "RefreshRequest",
     "RotateRecoveryRequest",
+    "SharedSecret",
     "ThirdPartyTokenResponse",
+    "X25519MlKem768ClientState",
 ];
 
 /// Trace output is disabled in every deployment (the attested entrypoint pins
@@ -106,7 +126,6 @@ const DESTRUCTIVE_RESET_REQUIRED_TABLES: &[&str] = &[
     "push_devices",
     "memory_blocks",
     "user_preferences",
-    "user_kv",
     "user_instructions",
     "conversation_projects",
     "conversation_summaries",
@@ -133,6 +152,94 @@ const ENCRYPTED_TABLES_NOT_USER_PRIVATE_STORAGE: &[&str] = &[
     "platform_users",
     "user_oauth_connections",
 ];
+
+/// Complement the disposable router tests with wiring checks. Request-body
+/// extraction may still precede admission on some routes. These checks do
+/// not assume that every request is rate-limited before deserialization.
+#[test]
+fn remote_and_relay_recheck_eligibility_before_spending_bandwidth() {
+    let remote = include_str!("web/remote/mod.rs");
+    let relay = include_str!("web/remote/relay.rs");
+    let account = extract_function_body(remote, "fn require_eligible_account");
+    assert_patterns_in_order(account, &["allows_project(", "require_verified_user("]);
+    for body in [
+        extract_function_body(remote, "async fn require_remote_access"),
+        extract_function_body(relay, "async fn registered("),
+    ] {
+        assert_patterns_in_order(body, &["require_eligible_account(", "require_paid_plan("]);
+    }
+    let router = extract_function_body(remote, "fn router(");
+    assert!(router.contains("enforce_user"));
+    assert!(router.contains("require_remote_access"));
+    for source in [
+        include_str!("web/openai.rs"),
+        include_str!("web/web_routes.rs"),
+    ] {
+        assert!(extract_function_body(source, "fn router(").contains("enforce_user"));
+    }
+}
+
+#[test]
+fn hosted_routes_use_explicit_mode_and_platform_policy() {
+    let protected = include_str!("web/protected_routes.rs");
+    let local = extract_function_body(protected, "fn local_key_routes");
+    assert_patterns_in_order(local, &["!= crate::AppMode::Local", "return Router::new()"]);
+    for path in [
+        "private_key",
+        "private_key_bytes",
+        "public_key",
+        "sign_message",
+        "encrypt",
+        "decrypt",
+    ] {
+        let route = format!("\"/protected/{path}\"");
+        assert!(local.contains(&route));
+        assert_eq!(protected.matches(&route).count(), 1);
+    }
+    let platform = include_str!("web/platform/access.rs");
+    assert!(extract_function_body(platform, "async fn public_access").contains("!public_route("));
+    assert_patterns_in_order(
+        extract_function_body(platform, "async fn owner_access"),
+        &["!owner_route(", "!is_owner_or_local(", "next.run("],
+    );
+    for (source, layer) in [
+        (
+            include_str!("web/platform/login_routes.rs"),
+            "access::public_access",
+        ),
+        (include_str!("web/platform/mod.rs"), "access::owner_access"),
+    ] {
+        assert!(extract_function_body(source, "fn router(").contains(layer));
+    }
+}
+
+#[test]
+fn oauth_verified_email_and_outbound_email_policies_remain_connected() {
+    let oauth = include_str!("web/oauth_routes.rs");
+    assert!(extract_function_body(oauth, "async fn fetch_google_user")
+        .contains("!google_user.email_verified"));
+    assert!(
+        extract_function_body(oauth, "fn github_user_with_verified_email")
+            .contains("email.primary && email.verified")
+    );
+    assert!(extract_function_body(oauth, "async fn fetch_apple_user")
+        .contains("email_verified.unwrap_or(false)"));
+    assert!(
+        extract_function_body(oauth, "async fn handle_apple_native_signin")
+            .contains("verified_apple_email(")
+    );
+    let email = include_str!("email.rs");
+    let settings = extract_function_body(email, "fn get_project_email_settings");
+    assert!(settings.contains("validate_email_settings("));
+    let write = extract_function_body(
+        include_str!("web/platform/project_routes.rs"),
+        "async fn update_email_settings",
+    );
+    assert_patterns_in_order(
+        write,
+        &["validate_email_settings(", "update_hosted_email_settings("],
+    );
+}
 
 #[test]
 fn request_time_paths_do_not_use_legacy_seed_decrypt_helpers() {
@@ -262,6 +369,25 @@ fn example(request: Request, session_key: [u8; 32], alphanumeric_code: String) {
             .any(|finding| finding.contains("Generated session key")),
         "expected the legacy exact message to remain forbidden"
     );
+}
+
+#[test]
+fn debug_logging_drops_identifiers_but_preserves_counts_and_inference_info() {
+    let source = r#"
+fn example() {
+    debug!(%response_uuid, "started");
+    tracing::debug!("executing tool {tool_call_id}");
+    tracing::event!(Level::DEBUG, request_id, "sent");
+    debug!(removed, "purged expired transport-v2 sessions");
+    debug!(tool_messages_missing_tool_call_id = 1, "request shape");
+    info!(request_id, "Inference attempt completed");
+}
+"#;
+    let findings = collect_sensitive_log_findings("example.rs", source);
+    assert_eq!(findings.len(), 3, "{findings:#?}");
+    for name in ["response_uuid", "tool_call_id", "request_id"] {
+        assert!(findings.iter().any(|finding| finding.contains(name)));
+    }
 }
 
 #[test]
@@ -1209,8 +1335,14 @@ impl<'ast> Visit<'ast> for SensitiveLogVisitor<'_> {
 
         if LOG_MACROS.contains(&macro_name.as_str()) {
             let body = log_macro.tokens.to_string();
+            let debug_fields = match macro_name.as_str() {
+                "debug" | "debug_span" => DEBUG_IDENTIFIERS,
+                "event" | "span" if contains_identifier(&body, "DEBUG") => DEBUG_IDENTIFIERS,
+                _ => &[],
+            };
             let mut sensitive_references = SENSITIVE_LOG_IDENTIFIERS
                 .iter()
+                .chain(debug_fields)
                 .filter(|identifier| contains_identifier(&body, identifier))
                 .map(|identifier| format!("identifier `{identifier}`"))
                 .collect::<Vec<_>>();
@@ -1894,7 +2026,7 @@ fn application_routes_are_served_only_behind_the_transport_v2_gateway() {
         (
             "src/transport_v2/gateway.rs",
             "pub(crate) fn router",
-            &["\"/v2/session\"", "\"/v2/request\""][..],
+            &["\"/v2/session\"", "\"/v2/request\"", "\"/v3/session\""][..],
         ),
     ] {
         let source = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(path))

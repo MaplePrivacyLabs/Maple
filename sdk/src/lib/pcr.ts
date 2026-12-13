@@ -84,39 +84,70 @@ export type Pcr0ValidationResult = {
 export type PcrEnvironment = "production" | "development";
 
 /**
- * Configuration options for PCR validation
+ * Configuration options for PCR validation.
+ *
+ * Two mutually exclusive shapes are supported; `snapshotPcrConfig` rejects a
+ * mix at runtime:
+ *
+ * - Official Maple policy (the default): trust the selected OpenSecret
+ *   deployment environment's embedded roots, any additional same-environment
+ *   roots, and that environment's signed remote history unless
+ *   `remoteAttestation` is `false`. Configured with `environment`,
+ *   `pcr0Values`, `pcr0DevValues`, `remoteAttestation` and
+ *   `remoteAttestationUrls`. Official policies always run Maple release
+ *   verification after the PCR gate passes.
+ * - Static PCR0 allowlist: set `staticAllowlist` to trust exactly those
+ *   hashes. Remote PCR history is never consulted, Maple release
+ *   verification is skipped, and none of the official-policy fields may be
+ *   combined with it (`remoteAttestation` may only be omitted or `false`).
+ *   Use this for deployments that do not run official Maple releases.
  */
 export type PcrConfig = {
   /**
    * OpenSecret deployment environment to trust (defaults to production).
    * Only this environment's embedded roots, additional roots, and signed
    * history are considered during session establishment.
+   * Cannot be combined with `staticAllowlist`.
    */
   environment?: PcrEnvironment;
   /**
    * Additional trusted PCR0 values for production environments.
    * These and the SDK's built-in production roots are considered only when
-   * `environment` is `"production"`.
+   * `environment` is `"production"`. Cannot be combined with `staticAllowlist`.
    */
   pcr0Values?: string[];
   /**
    * Additional trusted PCR0 values for development environments.
    * These and the SDK's built-in development roots are considered only when
-   * `environment` is `"development"`.
+   * `environment` is `"development"`. Cannot be combined with `staticAllowlist`.
    */
   pcr0DevValues?: string[];
   /**
    * Whether to consult pinned-key signed PCR history after local trust roots miss
    * (defaults to true). This does not enable or disable Nitro attestation verification.
+   * With `staticAllowlist`, remote history is never consulted and this may only
+   * be omitted or `false`.
    */
   remoteAttestation?: boolean;
-  /** Custom URLs for pinned-key signed PCR history. Only the selected environment is fetched. */
+  /**
+   * Custom URLs for pinned-key signed PCR history. Only the selected environment is fetched.
+   * Cannot be combined with `staticAllowlist`.
+   */
   remoteAttestationUrls?: {
     /** URL for production PCR history */
     prod?: string;
     /** URL for development PCR history */
     dev?: string;
   };
+  /**
+   * PCR0 hashes to trust instead of any official Maple policy. Entries are
+   * normalized (trimmed, lowercased, deduplicated and sorted); each must be a
+   * 96-character hex string other than the all-zero value. When set, remote
+   * PCR history is never fetched and Maple release verification is skipped.
+   * Cannot be combined with `environment`, `pcr0Values`, `pcr0DevValues`,
+   * `remoteAttestationUrls`, or `remoteAttestation: true`.
+   */
+  staticAllowlist?: string[];
 };
 
 async function readBoundedUtf8Body(response: Response, maxBytes: number): Promise<string> {
@@ -171,6 +202,13 @@ type CanonicalPcrConfig = {
   remoteAttestationUrl: string;
 };
 
+type CanonicalStaticAllowlistPcrConfig = {
+  version: "pcr0-static-allowlist-v1";
+  staticAllowlist: string[];
+};
+
+const ALL_ZERO_PCR0 = "0".repeat(PCR0_HEX_LENGTH);
+
 function normalizedValues(values: string[] | undefined): string[] {
   return [...new Set((values || []).map((value) => value.trim().toLowerCase()))].sort();
 }
@@ -181,11 +219,67 @@ function normalizePcrEnvironment(environment: unknown): PcrEnvironment {
   throw new TypeError('PCR environment must be either "production" or "development".');
 }
 
+function snapshotStaticAllowlistConfig(config: PcrConfig, rawAllowlist: unknown): PcrConfig {
+  const officialPolicyFields: Array<[string, unknown]> = [
+    ["environment", config.environment],
+    ["pcr0Values", config.pcr0Values],
+    ["pcr0DevValues", config.pcr0DevValues],
+    ["remoteAttestationUrls", config.remoteAttestationUrls]
+  ];
+  for (const [field, value] of officialPolicyFields) {
+    if (value !== undefined) {
+      throw new TypeError(`PCR0 static allowlist cannot be combined with "${field}".`);
+    }
+  }
+  if (config.remoteAttestation !== undefined && config.remoteAttestation !== false) {
+    throw new TypeError(
+      'PCR0 static allowlist requires "remoteAttestation" to be omitted or false.'
+    );
+  }
+
+  if (!Array.isArray(rawAllowlist)) {
+    throw new TypeError("PCR0 static allowlist must be an array of PCR0 hashes.");
+  }
+  if (rawAllowlist.length === 0) {
+    throw new TypeError("PCR0 static allowlist must not be empty.");
+  }
+
+  const normalized: string[] = [];
+  for (let index = 0; index < rawAllowlist.length; index += 1) {
+    if (!Object.prototype.hasOwnProperty.call(rawAllowlist, index)) {
+      throw new TypeError(`PCR0 static allowlist entry ${index} is missing.`);
+    }
+    const entry: unknown = rawAllowlist[index];
+    if (typeof entry !== "string") {
+      throw new TypeError(`PCR0 static allowlist entry ${index} must be a string.`);
+    }
+    const hash = entry.trim().toLowerCase();
+    if (!PCR0_HEX_PATTERN.test(hash)) {
+      throw new TypeError(
+        `PCR0 static allowlist entry ${index} must be a 96-character hex string.`
+      );
+    }
+    if (hash === ALL_ZERO_PCR0) {
+      throw new TypeError("PCR0 static allowlist must not contain the all-zero PCR0.");
+    }
+    normalized.push(hash);
+  }
+
+  return {
+    staticAllowlist: [...new Set(normalized)].sort(),
+    remoteAttestation: false
+  };
+}
+
 /**
  * Takes an immutable snapshot of a PCR policy before an asynchronous handshake.
  * This prevents caller mutations from changing which policy is validated or cached.
  */
 export function snapshotPcrConfig(config?: PcrConfig): PcrConfig {
+  const staticAllowlist = config?.staticAllowlist;
+  if (staticAllowlist !== undefined) {
+    return snapshotStaticAllowlistConfig(config as PcrConfig, staticAllowlist);
+  }
   return {
     environment: normalizePcrEnvironment(config?.environment),
     pcr0Values: normalizedValues(config?.pcr0Values),
@@ -198,9 +292,24 @@ export function snapshotPcrConfig(config?: PcrConfig): PcrConfig {
   };
 }
 
+/**
+ * Whether the config selects a static PCR0 allowlist rather than an official
+ * Maple policy. Accepts the raw config; snapshotting is not required.
+ */
+export function isStaticAllowlistPcrConfig(config?: PcrConfig): boolean {
+  return config?.staticAllowlist !== undefined;
+}
+
 /** Stable representation used to bind cached sessions to their trust policy. */
 export function serializePcrConfig(config?: PcrConfig): string {
   const snapshot = snapshotPcrConfig(config);
+  if (snapshot.staticAllowlist !== undefined) {
+    const canonical: CanonicalStaticAllowlistPcrConfig = {
+      version: "pcr0-static-allowlist-v1",
+      staticAllowlist: snapshot.staticAllowlist
+    };
+    return JSON.stringify(canonical);
+  }
   const environment = snapshot.environment || "production";
   const development = environment === "development";
   const canonical: CanonicalPcrConfig = {
@@ -214,7 +323,6 @@ export function serializePcrConfig(config?: PcrConfig): string {
       ? snapshot.remoteAttestationUrls?.dev || PCR_HISTORY_URLS.dev
       : snapshot.remoteAttestationUrls?.prod || PCR_HISTORY_URLS.prod
   };
-
   return JSON.stringify(canonical);
 }
 
@@ -465,6 +573,15 @@ export async function validatePcr0Hash(
 ): Promise<Pcr0ValidationResult> {
   const normalizedHash = hash.trim().toLowerCase();
   const snapshot = snapshotPcrConfig(config);
+  if (snapshot.staticAllowlist !== undefined) {
+    const isMatch = snapshot.staticAllowlist.includes(normalizedHash);
+    return {
+      isMatch,
+      text: isMatch
+        ? "PCR0 matches the configured static allowlist"
+        : "PCR0 does not match the configured static allowlist"
+    };
+  }
   const development = snapshot.environment === "development";
   const validPcr0Values = development
     ? [...(snapshot.pcr0DevValues || []), ...DEFAULT_PCR0_VALUES_DEV]

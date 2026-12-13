@@ -1,13 +1,13 @@
 ---
 name: validate-maple
-description: Select and run Maple component checks, platform builds, and exact-runtime smoke evidence for the changed behavior. Use for requested validation or when implementation crosses API/account, Tauri IPC, auth, persistence, mobile, or packaging boundaries.
+description: Run tests, choose CI lanes and verify runtime behavior for Research, Auth, Work, SDKs and the proxy.
 ---
 
 # Validate Maple
 
-Read root and owning component `AGENTS.md`, the diff/source/tests, and the
-workflow/script that owns each check. Classify by changed behavior, not just
-path: frontend code may cross native IPC even when CI selects web-only.
+Read the root and component guides, diff and tests. Start with the
+[CI plan](references/automated-checks.md#select-checks). Include boundaries
+the paths miss, such as frontend changes that exercise native IPC.
 
 ## Choose the environment and evidence
 
@@ -18,17 +18,18 @@ intentionally use hosted Dev with a valid Dev account/login. Keep effective
 API/project, auth route, account, and dependent services in the selected environment.
 A debug build, simulator, or package does not prove Local.
 
-Use the union of checks for changed boundaries; add relevant lower-level
-checks rather than blindly running unrelated platforms or live services.
+Combine checks for all affected boundaries.
 
 | Changed boundary | Evidence before handoff |
 | --- | --- |
-| Prose/inert metadata | Verify consumed result, paths/links/examples/claims; flake checks for workflow/Nix/release configuration |
+| Docs, workflows, CI scripts, Nix or release configuration | Run `just lane repo` and check links, examples and claims. Exercise prompts shipped to users. |
+| Work tasks or host | [Work checks](references/automated-checks.md#maple-work), including the affected desktop, remote, ACP or provider scenario |
+| SDK or dependency wiring | [SDK lanes](references/automated-checks.md#sdks) and evidence from the affected consumer |
 | Isolated frontend | Focused then complete frontend checks, PR web build, browser smoke of changed states/accessibility |
 | API/account/persistence/stream | Applicable frontend gates plus configured client/backend smoke: relevant login/logout/account switch, failure, cancel, reload/history |
 | Native IPC/proxy/device effects | Applicable Rust gates, affected platform build, exact-app user action through native result and representative rejection |
 | Mobile/lifecycle/deep links/payments | Affected simulator/device runtime in addition to compilation; exercise changed permission/background/return-link paths |
-| Release/signing/distribution | Required platform/artifact evidence; publication only through `$release-maple` with explicit authority |
+| Release/signing/distribution | Required platform/artifact evidence; explicit authority and the owning release guide (Research uses `$release-maple`) |
 
 For privileged Tauri commands, verify every target's registration/`cfg`, typed
 bridge, caller, native validation, plugins and capabilities. A registered
@@ -48,14 +49,10 @@ a checked-in React-to-IPC harness, manual exact-app smoke is required. Read
 - `$validate-opensecret`: backend, disposable DB, and in-tree SDK compatibility.
 - `$review-maple-security`: trust-boundary change or security review.
 
-Use pinned Nix environments and preserve generated configuration/process
-ownership. CI scripts may reinstall dependencies and hide dotenv; inspect
-effects before using them concurrently with a dev runtime. Hooks are fast
-component-selected checks, not integration/packaging proof. Research Rust
-CI/hook runs tests (hook also formatting), without Clippy; strict
-`just rust-lint` is an optional separate diagnostic.
+Use pinned Nix environments and preserve generated configuration and process
+ownership. Hooks cover selected components. They skip integration and packaging.
 
-PR builds deliberately replace local endpoints with fixed hosted Dev profiles.
+Research PR builds deliberately replace local endpoints with hosted Dev profiles.
 For configured Local smoke use the owning development runtime, supported
 local password/account fixture, and verified effective configuration. Native
 OAuth requires an intentional hosted/provider scenario; local API selection
@@ -64,10 +61,7 @@ attestation when account setup or networking blocks runtime proof.
 
 ## Report what was proved
 
-Record commit/dirty state, exact commands/platform/results, build profile,
-effective API/auth/project and dependent endpoints, runtime path/bundle ID and
-listener ownership, account/data scope, observed scenarios, and unverified
-layers. Separate automated, artifact, runtime, integration, and blocked evidence.
-An unsigned package is not a release; a browser is not native proof; a unit or
-build pass is not end-to-end evidence. Cleanup targets only resources created
-by this task through their owning lifecycle.
+Report the revision, commands, results and relevant gaps. For runtime checks,
+identify the build, executable or bundle, listener ownership, effective origins
+and account scope. Distinguish browser, native, integration and deployment
+evidence. Clean up only resources created by this task through their owner.

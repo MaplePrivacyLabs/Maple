@@ -1119,7 +1119,6 @@ impl OwnerContext {
         let state = self.state(backend);
         self.retained_failure.load(Ordering::Acquire)
             || self.busy.load(Ordering::Acquire)
-            || state == StoreState::NeedsSetup
             || (self.password_mode.load(Ordering::Acquire)
                 && matches!(state, StoreState::Open | StoreState::Maintenance))
     }

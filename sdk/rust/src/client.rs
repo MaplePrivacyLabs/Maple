@@ -16,10 +16,10 @@ use base64::{
     Engine,
 };
 use bytes::{Bytes, BytesMut};
-use futures::{Stream, StreamExt};
+use futures_core::Stream;
+use futures_util::{stream, StreamExt};
 use http::{header, HeaderMap as HttpHeaderMap, Request as HttpRequest, Response as HttpResponse};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
-use rand_core::{OsRng, RngCore};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     fmt,
@@ -222,8 +222,7 @@ pub struct TransportV2CacheNamespaceRoot([u8; 32]);
 impl TransportV2CacheNamespaceRoot {
     pub fn generate() -> Result<Self> {
         let mut bytes = [0_u8; 32];
-        OsRng
-            .try_fill_bytes(&mut bytes)
+        getrandom::fill(&mut bytes)
             .map_err(|_| Error::Encryption("Secure randomness was unavailable".to_string()))?;
         Ok(Self(bytes))
     }
@@ -650,41 +649,55 @@ fn retire_transport_session_after_stream_failure(retirement: &Option<SessionReti
 }
 
 fn response_body_from_events(
-    mut events: ResponseEventStream,
+    events: ResponseEventStream,
     retirement: Option<SessionRetirement>,
 ) -> OpenSecretResponseBody {
-    Box::pin(async_stream::try_stream! {
-        while let Some(event) = events.next().await {
-            let event = match event {
-                Ok(event) => event,
-                Err(error) => {
+    Box::pin(stream::unfold(
+        (events, retirement, false),
+        |(mut events, retirement, done)| async move {
+            if done {
+                return None;
+            }
+            match events.next().await {
+                Some(Ok(ResponseEvent::Chunk(bytes))) => {
+                    Some((Ok(bytes), (events, retirement, false)))
+                }
+                Some(Ok(ResponseEvent::End)) => None,
+                Some(Ok(ResponseEvent::Error { code })) => Some((
+                    Err(Error::InvalidResponse(format!(
+                        "Transport V2 response stream failed ({code})"
+                    ))),
+                    (events, retirement, true),
+                )),
+                Some(Ok(ResponseEvent::Start { .. })) => {
+                    retire_transport_session_after_stream_failure(&retirement);
+                    Some((
+                        Err(Error::InvalidResponse(
+                            "Transport V2 response contained more than one start record"
+                                .to_string(),
+                        )),
+                        (events, retirement, true),
+                    ))
+                }
+                Some(Err(error)) => {
                     if should_retire_transport_session(&error) {
                         retire_transport_session_after_stream_failure(&retirement);
                     }
-                    Err(transport_error(error))?
+                    Some((Err(transport_error(error)), (events, retirement, true)))
                 }
-            };
-            match event {
-                ResponseEvent::Chunk(bytes) => yield bytes,
-                ResponseEvent::End => return,
-                ResponseEvent::Error { code } => {
-                    Err(Error::InvalidResponse(format!(
-                        "Transport V2 response stream failed ({code})"
-                    )))?;
-                }
-                ResponseEvent::Start { .. } => {
+                None => {
                     retire_transport_session_after_stream_failure(&retirement);
-                    Err(Error::InvalidResponse(
-                        "Transport V2 response contained more than one start record".to_string(),
-                    ))?;
+                    Some((
+                        Err(Error::InvalidResponse(
+                            "Transport V2 response ended without authenticated finality"
+                                .to_string(),
+                        )),
+                        (events, retirement, true),
+                    ))
                 }
             }
-        }
-        retire_transport_session_after_stream_failure(&retirement);
-        Err(Error::InvalidResponse(
-            "Transport V2 response ended without authenticated finality".to_string(),
-        ))?;
-    })
+        },
+    ))
 }
 
 async fn response_from_events(
@@ -806,15 +819,27 @@ impl OpenSecretClient {
     ) -> Result<Self> {
         let transport_v2 =
             TransportV2Client::new(base_url.into(), pcr0_trust_policy).map_err(transport_error)?;
-        Ok(Self {
-            session_manager: SessionManager::new(),
-            refresh_lock: Mutex::new(()),
-            session_gate: Mutex::new(()),
-            transport_session: Arc::new(RwLock::new(None)),
-            transport_v2,
-            cache_namespace_root: TransportV2CacheNamespaceRoot::generate()?,
-            client_app: None,
-        })
+        Self::with_transport(SessionManager::new(), transport_v2)
+    }
+
+    /// Construct a client for the verifier's official environment that shares
+    /// `release_verifier` with every other client given a clone of it.
+    ///
+    /// Use this when one application creates several clients for the same
+    /// environment, so that a release verified by one is not fetched and
+    /// verified again by the next.
+    pub fn new_with_release_verifier(
+        base_url: impl Into<String>,
+        release_verifier: crate::ReleaseVerifier,
+    ) -> Result<Self> {
+        let pcr0_trust_policy = Pcr0TrustPolicy::official_for(release_verifier.environment());
+        let transport_v2 = TransportV2Client::with_release_verifier(
+            base_url.into(),
+            pcr0_trust_policy,
+            Some(release_verifier),
+        )
+        .map_err(transport_error)?;
+        Self::with_transport(SessionManager::new(), transport_v2)
     }
 
     /// Construct an API-key client using the official production PCR0 trust roots.
@@ -843,8 +868,15 @@ impl OpenSecretClient {
     ) -> Result<Self> {
         let transport_v2 =
             TransportV2Client::new(base_url.into(), pcr0_trust_policy).map_err(transport_error)?;
+        Self::with_transport(SessionManager::new_with_api_key(api_key), transport_v2)
+    }
+
+    fn with_transport(
+        session_manager: SessionManager,
+        transport_v2: TransportV2Client,
+    ) -> Result<Self> {
         Ok(Self {
-            session_manager: SessionManager::new_with_api_key(api_key),
+            session_manager,
             refresh_lock: Mutex::new(()),
             session_gate: Mutex::new(()),
             transport_session: Arc::new(RwLock::new(None)),
@@ -878,6 +910,23 @@ impl OpenSecretClient {
     /// Return the configured application, or `None` for an unconfigured client.
     pub fn client_app(&self) -> Option<crate::ClientApp> {
         self.client_app
+    }
+
+    /// Return the most recent completed release-verification observation.
+    ///
+    /// This audit report does not affect session acceptance or requests. It is
+    /// `None` before the first observation completes; a slow observation never
+    /// blocks this read. Mock attestation produces no observation. The returned
+    /// snapshot is independent of the client's stored result.
+    #[must_use]
+    pub fn last_release_verification(&self) -> Option<crate::ReleaseVerificationResult> {
+        self.transport_v2.last_release_verification()
+    }
+
+    /// Return the release verifier this client observes sessions with, or
+    /// `None` for a custom allowlist, which has no official release to check.
+    pub fn release_verifier(&self) -> Option<&crate::ReleaseVerifier> {
+        self.transport_v2.release_verifier()
     }
 
     pub fn set_api_key(&self, api_key: String) -> Result<()> {
@@ -2046,96 +2095,6 @@ impl OpenSecretClient {
         Ok(())
     }
 
-    // Private Key APIs
-    pub async fn get_private_key(&self, options: Option<KeyOptions>) -> Result<PrivateKeyResponse> {
-        let mut url = "/protected/private_key".to_string();
-        if let Some(opts) = &options {
-            let mut params = Vec::new();
-            if let Some(path) = &opts.seed_phrase_derivation_path {
-                let encoded = utf8_percent_encode(path, NON_ALPHANUMERIC).to_string();
-                params.push(format!("seed_phrase_derivation_path={}", encoded));
-            }
-            if let Some(path) = &opts.private_key_derivation_path {
-                let encoded = utf8_percent_encode(path, NON_ALPHANUMERIC).to_string();
-                params.push(format!("private_key_derivation_path={}", encoded));
-            }
-            if !params.is_empty() {
-                url.push('?');
-                url.push_str(&params.join("&"));
-            }
-        }
-        self.authenticated_api_call(&url, "GET", None::<()>).await
-    }
-
-    pub async fn get_private_key_bytes(
-        &self,
-        options: Option<KeyOptions>,
-    ) -> Result<PrivateKeyBytesResponse> {
-        let mut url = "/protected/private_key_bytes".to_string();
-        if let Some(opts) = &options {
-            let mut params = Vec::new();
-            if let Some(path) = &opts.seed_phrase_derivation_path {
-                let encoded = utf8_percent_encode(path, NON_ALPHANUMERIC).to_string();
-                params.push(format!("seed_phrase_derivation_path={}", encoded));
-            }
-            if let Some(path) = &opts.private_key_derivation_path {
-                let encoded = utf8_percent_encode(path, NON_ALPHANUMERIC).to_string();
-                params.push(format!("private_key_derivation_path={}", encoded));
-            }
-            if !params.is_empty() {
-                url.push('?');
-                url.push_str(&params.join("&"));
-            }
-        }
-        self.authenticated_api_call(&url, "GET", None::<()>).await
-    }
-
-    // Message Signing API
-    pub async fn sign_message(
-        &self,
-        message_bytes: &[u8],
-        algorithm: SigningAlgorithm,
-        key_options: Option<KeyOptions>,
-    ) -> Result<SignMessageResponse> {
-        let message_base64 = BASE64.encode(message_bytes);
-        let request = SignMessageRequest {
-            message_base64,
-            algorithm,
-            key_options: key_options.map(|opts| SigningKeyOptions {
-                private_key_derivation_path: opts.private_key_derivation_path,
-                seed_phrase_derivation_path: opts.seed_phrase_derivation_path,
-            }),
-        };
-        self.authenticated_api_call("/protected/sign_message", "POST", Some(request))
-            .await
-    }
-
-    // Public Key API
-    pub async fn get_public_key(
-        &self,
-        algorithm: SigningAlgorithm,
-        key_options: Option<KeyOptions>,
-    ) -> Result<PublicKeyResponse> {
-        let mut url = format!(
-            "/protected/public_key?algorithm={}",
-            match algorithm {
-                SigningAlgorithm::Schnorr => "schnorr",
-                SigningAlgorithm::Ecdsa => "ecdsa",
-            }
-        );
-        if let Some(opts) = key_options {
-            if let Some(path) = &opts.private_key_derivation_path {
-                let encoded = utf8_percent_encode(path, NON_ALPHANUMERIC).to_string();
-                url.push_str(&format!("&private_key_derivation_path={}", encoded));
-            }
-            if let Some(path) = &opts.seed_phrase_derivation_path {
-                let encoded = utf8_percent_encode(path, NON_ALPHANUMERIC).to_string();
-                url.push_str(&format!("&seed_phrase_derivation_path={}", encoded));
-            }
-        }
-        self.authenticated_api_call(&url, "GET", None::<()>).await
-    }
-
     // Third Party Token API
     pub async fn generate_third_party_token(
         &self,
@@ -2143,39 +2102,6 @@ impl OpenSecretClient {
     ) -> Result<ThirdPartyTokenResponse> {
         let request = ThirdPartyTokenRequest { audience };
         self.authenticated_api_call("/protected/third_party_token", "POST", Some(request))
-            .await
-    }
-
-    // Encryption/Decryption APIs
-    pub async fn encrypt_data(
-        &self,
-        data: String,
-        key_options: Option<KeyOptions>,
-    ) -> Result<EncryptDataResponse> {
-        let request = EncryptDataRequest {
-            data,
-            key_options: key_options.map(|opts| EncryptionKeyOptions {
-                private_key_derivation_path: opts.private_key_derivation_path,
-                seed_phrase_derivation_path: opts.seed_phrase_derivation_path,
-            }),
-        };
-        self.authenticated_api_call("/protected/encrypt", "POST", Some(request))
-            .await
-    }
-
-    pub async fn decrypt_data(
-        &self,
-        encrypted_data: String,
-        key_options: Option<KeyOptions>,
-    ) -> Result<String> {
-        let request = DecryptDataRequest {
-            encrypted_data,
-            key_options: key_options.map(|opts| EncryptionKeyOptions {
-                private_key_derivation_path: opts.private_key_derivation_path,
-                seed_phrase_derivation_path: opts.seed_phrase_derivation_path,
-            }),
-        };
-        self.authenticated_api_call("/protected/decrypt", "POST", Some(request))
             .await
     }
 
@@ -2614,7 +2540,7 @@ impl OpenSecretClient {
     /// ```ignore
     /// let request = EmbeddingRequest {
     ///     input: "Hello, world!".into(),
-    ///     model: "nomic-embed-text".to_string(),
+    ///     model: "qwen-embed-text".to_string(),
     ///     encoding_format: None,
     ///     dimensions: None,
     ///     user: None,
@@ -2667,10 +2593,8 @@ impl OpenSecretClient {
     pub async fn create_chat_completion_stream(
         &self,
         request: ChatCompletionRequest,
-    ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<ChatCompletionChunk>> + Send>>>
-    {
+    ) -> Result<std::pin::Pin<Box<dyn Stream<Item = Result<ChatCompletionChunk>> + Send>>> {
         use eventsource_stream::Eventsource;
-        use futures::StreamExt;
 
         let request = build_chat_completion_stream_request(request)?;
         let response = self.send_inference_request(request).await?;
@@ -2733,9 +2657,8 @@ impl OpenSecretClient {
         &self,
         endpoint: String,
         input: &str,
-    ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<AgentSseEvent>> + Send>>> {
+    ) -> Result<std::pin::Pin<Box<dyn Stream<Item = Result<AgentSseEvent>> + Send>>> {
         use eventsource_stream::Eventsource;
-        use futures::StreamExt;
 
         let request = AgentChatRequest {
             input: input.to_string(),
@@ -2846,7 +2769,7 @@ impl OpenSecretClient {
     pub async fn agent_chat(
         &self,
         input: &str,
-    ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<AgentSseEvent>> + Send>>> {
+    ) -> Result<std::pin::Pin<Box<dyn Stream<Item = Result<AgentSseEvent>> + Send>>> {
         self.agent_chat_stream("/v1/agent/chat".to_string(), input)
             .await
     }
@@ -2881,7 +2804,7 @@ impl OpenSecretClient {
         &self,
         id: Uuid,
         input: &str,
-    ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<AgentSseEvent>> + Send>>> {
+    ) -> Result<std::pin::Pin<Box<dyn Stream<Item = Result<AgentSseEvent>> + Send>>> {
         self.agent_chat_stream(format!("/v1/agent/subagents/{}/chat", id), input)
             .await
     }
@@ -2952,7 +2875,6 @@ impl OpenSecretClient {
 mod tests {
     use super::*;
     use crate::transport_v2::client::{SessionResponder, TestV2ServerState};
-    use futures::stream;
     use wiremock::{
         matchers::{method, path},
         Mock, MockServer, ResponseTemplate,
@@ -3581,6 +3503,43 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(encoded.body()).unwrap();
         assert_eq!(body["stream"], true);
         assert_eq!(body["stream_options"]["include_usage"], true);
+    }
+
+    #[test]
+    fn release_verification_reader_starts_empty() {
+        let client = OpenSecretClient::new("http://127.0.0.1:1").unwrap();
+        assert!(client.last_release_verification().is_none());
+    }
+
+    #[test]
+    fn clients_given_one_release_verifier_share_it() {
+        let verifier = crate::ReleaseVerifier::new(Pcr0Environment::Development).unwrap();
+        let first =
+            OpenSecretClient::new_with_release_verifier("http://127.0.0.1:1", verifier.clone())
+                .unwrap();
+        let second =
+            OpenSecretClient::new_with_release_verifier("http://127.0.0.1:1", verifier.clone())
+                .unwrap();
+        assert!(first
+            .release_verifier()
+            .unwrap()
+            .shares_state_with(&verifier));
+        assert!(second
+            .release_verifier()
+            .unwrap()
+            .shares_state_with(&verifier));
+
+        let independent = OpenSecretClient::new_with_pcr0_environment(
+            "http://127.0.0.1:1",
+            Pcr0Environment::Development,
+        )
+        .unwrap();
+        let independent_verifier = independent.release_verifier().unwrap();
+        assert_eq!(
+            independent_verifier.environment(),
+            Pcr0Environment::Development
+        );
+        assert!(!independent_verifier.shares_state_with(&verifier));
     }
 
     #[tokio::test]

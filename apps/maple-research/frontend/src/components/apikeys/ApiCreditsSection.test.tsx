@@ -66,7 +66,7 @@ describe("API credits platform policy", () => {
       expect(textContent(renderer!.root)).toContain("Extra Credit Balance");
       expect(textContent(renderer!.root)).toContain("12,345");
       expect(textContent(renderer!.root)).toContain(
-        "Extends your subscription when plan credits run out"
+        "Extends your subscription when plan credits run out. Credits don't expire and require an active subscription to use."
       );
       expect(textContent(renderer!.root)).not.toContain("Purchase Credits");
       expect(textContent(renderer!.root)).not.toContain("$1 per 1,000 credits");

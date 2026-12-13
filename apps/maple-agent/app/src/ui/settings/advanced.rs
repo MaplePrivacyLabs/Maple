@@ -5,6 +5,7 @@ use crate::ui::i18n::{MessageCache, UiText, tr, tr_args};
 use gpui::{App, Context, Div, Entity, EventEmitter, Focusable, div, prelude::*, px};
 
 use crate::ui::icons::icon;
+use maple_agent::agent::AgentIntegration;
 use maple_agent::store::{
     StoreState,
     lifecycle::{StoreMode, StoreModeNotice},
@@ -810,26 +811,30 @@ impl SettingsScreen {
             notes.push(div().text_sm().child(tr("settings-advanced-while-maple-is-locked-your-other-computers-can-t-reach-this-one-a")));
         }
         if password {
-            for integration in self
-                .integrations
-                .as_deref()
-                .unwrap_or_default()
-                .iter()
-                .filter(|integration| integration.enabled_for_new_tasks)
+            for agent in
+                agents_with_their_own_copy(self.integrations.as_deref().unwrap_or_default())
             {
-                let copy = integration.is_external_agent().then(|| {
-                    tr_args(
-                        "settings-advanced-agent-keeps-its-own-copy-of-the-work-maple-hands-it",
-                        [("agent", integration.name.clone().into())],
-                    )
-                });
-                if let Some(copy) = copy {
-                    notes.push(div().text_sm().child(copy));
-                }
+                notes.push(div().text_sm().child(tr_args(
+                    "settings-advanced-agent-keeps-its-own-copy-of-the-work-maple-hands-it",
+                    [("agent", agent.name.clone().into())],
+                )));
             }
         }
         notes
     }
+}
+
+/// The switched-on coding agents that keep their own copy of the work, which
+/// Maple's password does not encrypt. Maple's own subagents are tasks in
+/// Maple's store, so they are not among them.
+fn agents_with_their_own_copy(
+    integrations: &[AgentIntegration],
+) -> impl Iterator<Item = &AgentIntegration> {
+    integrations.iter().filter(|integration| {
+        integration.enabled_for_new_tasks
+            && integration.is_external_agent()
+            && !integration.is_built_in_agent()
+    })
 }
 
 impl EventEmitter<PasswordFormFinished> for SettingsScreen {}
@@ -911,6 +916,34 @@ fn password_success_message(action: PasswordAction) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_switched_on_cli_agents_warn_that_they_keep_their_own_copy() {
+        let agent = |id: &str, name: &str, enabled_for_new_tasks| AgentIntegration {
+            id: id.to_string(),
+            name: name.to_string(),
+            description: String::new(),
+            availability: maple_agent::agent::AgentIntegrationAvailability::Available,
+            version: None,
+            enabled_for_new_tasks,
+            detail: None,
+            permissions: None,
+            setup_available: false,
+            backend: None,
+        };
+        let integrations = [
+            agent("maple", "Maple", true),
+            agent("codex", "Codex", true),
+            agent("claude", "Claude Code", true),
+            agent("grok", "Grok Build", false),
+            agent("cua-driver", "Computer use", true),
+        ];
+        let warned: Vec<_> = agents_with_their_own_copy(&integrations)
+            .map(|agent| agent.id.as_str())
+            .collect();
+        assert_eq!(warned, ["codex", "claude"]);
+    }
+
     #[test]
     fn retained_mode_notice_switches_language_without_changing_acknowledgement() {
         let _locale = crate::ui::i18n::TestLocalizationGuard::enable();

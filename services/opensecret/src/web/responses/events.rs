@@ -64,7 +64,7 @@ impl<'a> SseEventEmitter<'a> {
     ///
     /// # Returns
     /// An SSE Event with encrypted data, or an error event if serialization/encryption fails
-    pub async fn emit<T: Serialize>(&mut self, event_type: &str, data: &T) -> Event {
+    pub async fn emit<T: Serialize>(&mut self, event_type: &'static str, data: &T) -> Event {
         match serde_json::to_value(data) {
             Ok(json) => {
                 match encrypt_event(self.state, &self.transport_session, event_type, &json).await {
@@ -72,8 +72,8 @@ impl<'a> SseEventEmitter<'a> {
                         self.sequence_number += 1;
                         event
                     }
-                    Err(e) => {
-                        error!("Failed to encrypt {} event: {:?}", event_type, e);
+                    Err(_) => {
+                        error!(event_type, "Failed to encrypt Responses event");
                         Event::default()
                             .event("error")
                             .data(ERROR_DATA_ENCRYPTION_FAILED)
@@ -81,7 +81,11 @@ impl<'a> SseEventEmitter<'a> {
                 }
             }
             Err(e) => {
-                error!("Failed to serialize {}: {:?}", event_type, e);
+                error!(
+                    event_type,
+                    "Failed to serialize Responses event: {}",
+                    crate::log_redaction::JsonErrorSummary(&e)
+                );
                 Event::default()
                     .event("error")
                     .data(ERROR_DATA_SERIALIZATION_FAILED)
@@ -93,13 +97,17 @@ impl<'a> SseEventEmitter<'a> {
     ///
     /// Useful for error events or special cases where sequence continuity
     /// should not be affected.
-    pub async fn emit_without_sequence<T: Serialize>(&self, event_type: &str, data: &T) -> Event {
+    pub async fn emit_without_sequence<T: Serialize>(
+        &self,
+        event_type: &'static str,
+        data: &T,
+    ) -> Event {
         match serde_json::to_value(data) {
             Ok(json) => {
                 match encrypt_event(self.state, &self.transport_session, event_type, &json).await {
                     Ok(event) => event,
-                    Err(e) => {
-                        error!("Failed to encrypt {} event: {:?}", event_type, e);
+                    Err(_) => {
+                        error!(event_type, "Failed to encrypt Responses event");
                         Event::default()
                             .event("error")
                             .data(ERROR_DATA_ENCRYPTION_FAILED)
@@ -107,7 +115,11 @@ impl<'a> SseEventEmitter<'a> {
                 }
             }
             Err(e) => {
-                error!("Failed to serialize {}: {:?}", event_type, e);
+                error!(
+                    event_type,
+                    "Failed to serialize Responses event: {}",
+                    crate::log_redaction::JsonErrorSummary(&e)
+                );
                 Event::default()
                     .event("error")
                     .data(ERROR_DATA_SERIALIZATION_FAILED)

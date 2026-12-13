@@ -11,7 +11,9 @@ use super::driver::{
     AgentEvent, AgentItem, AgentRequest, AsyncQuestion, FileChangeEntry, TurnOutcome, TurnRequest,
     card_answers, command_line, parse_todo,
 };
+use super::models::{ProviderModel, ProviderModels};
 use serde_json::{Map, Value, json};
+use std::collections::HashSet;
 use std::path::Path;
 
 /// What Codex says Maple is asked to approve.
@@ -87,6 +89,124 @@ pub(super) fn turn_start_params(request: &TurnRequest<'_>) -> Value {
 
 pub(super) fn turn_interrupt_params(thread_id: &str, turn_id: &str) -> Value {
     json!({ "threadId": thread_id, "turnId": turn_id })
+}
+
+pub(super) fn model_list_params(cursor: Option<&str>) -> Value {
+    match cursor {
+        Some(cursor) => json!({ "cursor": cursor }),
+        None => json!({}),
+    }
+}
+
+pub(super) fn config_read_params() -> Value {
+    json!({})
+}
+
+/// Turn `model/list` pages (and optional `config/read`) into Maple's model list.
+pub(super) fn parse_models(pages: &[Value], config: Option<&Value>) -> ProviderModels {
+    let config_root = config.and_then(|value| value.get("config"));
+    let configured_model = config_root
+        .and_then(|cfg| cfg.get("model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let configured_effort = config_root
+        .and_then(|cfg| cfg.get("model_reasoning_effort"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+
+    let mut seen = HashSet::new();
+    let mut models = Vec::new();
+    for page in pages {
+        let Some(entries) = page.get("data").and_then(Value::as_array) else {
+            continue;
+        };
+        for item in entries {
+            if item.get("hidden").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            let Some(id) = item
+                .get("model")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            else {
+                continue;
+            };
+            if !seen.insert(id.to_string()) {
+                continue;
+            }
+            let name = item
+                .get("displayName")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|display| !display.is_empty() && *display != id)
+                .map(str::to_string);
+            let description = item
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string);
+            let efforts: Vec<String> = item
+                .get("supportedReasoningEfforts")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|effort| {
+                    effort
+                        .get("reasoningEffort")
+                        .and_then(Value::as_str)
+                        .or_else(|| effort.as_str())
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string)
+                })
+                .collect();
+            let default_effort = item
+                .get("defaultReasoningEffort")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            let is_default = item
+                .get("isDefault")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            models.push(ProviderModel {
+                id: id.to_string(),
+                name,
+                resolved_id: None,
+                description,
+                is_default,
+                efforts,
+                default_effort,
+            });
+        }
+    }
+
+    // If the user's Codex config names an installed model, that is the real default.
+    if let Some(configured) = configured_model
+        && models.iter().any(|model| model.id == configured)
+    {
+        for model in &mut models {
+            model.is_default = model.id == configured;
+            if model.is_default
+                && let Some(effort) = configured_effort.as_ref()
+                && (model.efforts.is_empty() || model.efforts.iter().any(|known| known == effort))
+            {
+                model.default_effort = Some(effort.clone());
+            }
+        }
+    }
+
+    ProviderModels {
+        models,
+        default_effort: configured_effort,
+    }
 }
 
 /// The thread ID a `thread/start` or `thread/resume` response carries.
@@ -718,5 +838,62 @@ mod tests {
             "A"
         );
         assert_eq!(user_input_response("")["answers"], json!({}));
+    }
+
+    #[test]
+    fn parses_model_list_and_applies_user_config_default() {
+        let page1 = json!({
+            "data": [
+                {
+                    "id": "gpt-6.2-sol",
+                    "model": "gpt-6.2-sol",
+                    "displayName": "GPT-6.2-Sol",
+                    "hidden": false,
+                    "isDefault": true,
+                    "supportedReasoningEfforts": [
+                        {"reasoningEffort": "low"},
+                        {"reasoningEffort": "high"}
+                    ],
+                    "defaultReasoningEffort": "low"
+                },
+                {
+                    "id": "hidden-model",
+                    "model": "hidden-model",
+                    "hidden": true
+                }
+            ]
+        });
+        let page2 = json!({
+            "data": [
+                {
+                    "id": "gpt-6.1-sol",
+                    "model": "gpt-6.1-sol",
+                    "displayName": "GPT-6.1-Sol",
+                    "hidden": false,
+                    "isDefault": false,
+                    "supportedReasoningEfforts": [
+                        {"reasoningEffort": "low"},
+                        {"reasoningEffort": "medium"},
+                        {"reasoningEffort": "high"}
+                    ],
+                    "defaultReasoningEffort": "low"
+                }
+            ]
+        });
+        let config = json!({
+            "config": {
+                "model": "gpt-6.1-sol",
+                "model_reasoning_effort": "medium"
+            }
+        });
+        let catalog = parse_models(&[page1, page2], Some(&config));
+        assert_eq!(catalog.models.len(), 2);
+        assert_eq!(catalog.models[0].id, "gpt-6.2-sol");
+        assert!(!catalog.models[0].is_default);
+        assert_eq!(catalog.models[1].id, "gpt-6.1-sol");
+        assert_eq!(catalog.models[1].name.as_deref(), Some("GPT-6.1-Sol"));
+        assert!(catalog.models[1].is_default);
+        assert_eq!(catalog.models[1].default_effort.as_deref(), Some("medium"));
+        assert_eq!(catalog.models[1].efforts, ["low", "medium", "high"]);
     }
 }

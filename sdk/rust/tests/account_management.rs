@@ -58,7 +58,10 @@ async fn test_guest_change_password_keeps_authenticated_token_state() -> Result<
     let original_password = "test_guest_change_password_123";
     let new_password = format!(
         "new_guest_password_{}",
-        chrono::Utc::now().timestamp_millis()
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
     );
 
     let guest_response = client

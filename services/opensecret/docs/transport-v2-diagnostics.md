@@ -79,8 +79,10 @@ and the whole query string are discarded, so a client cannot inject text into
 
 ## Volume control
 
-Volume is controlled in code, not by `RUST_LOG` level. The source default is
-`opensecret=debug`, so an operator cannot use level as the throttle.
+The production default is `info,opensecret=debug`. The gateway controls
+sampling and aggregation independently of the log filter. When the minute
+maintenance pass removes expired sessions, it emits `purged expired transport-v2 sessions`
+with the `removed` count at INFO. This counts sessions reclaimed by that pass only.
 
 The defaults below are compiled in and apply when the variables are unset,
 which is how the enclave runs: nothing needs to be set for diagnostics to be

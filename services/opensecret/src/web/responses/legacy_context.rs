@@ -234,8 +234,6 @@ fn prepare<D: DBConnection + ?Sized>(
     })?;
     tracing::info!(
         event = "responses.context.legacy_prepared",
-        user_uuid = %user_id,
-        conversation_id,
         model_id = compaction::telemetry::model_id(model),
         metadata_rows = result.stats.metadata_rows,
         selected_rows = result.stats.selected_rows,
@@ -603,7 +601,7 @@ fn fit_projected_window(
     Ok((messages, total, true))
 }
 
-fn serialized_size(messages: &[Value]) -> Result<usize, ApiError> {
+pub(super) fn serialized_size(value: &(impl serde::Serialize + ?Sized)) -> Result<usize, ApiError> {
     #[derive(Default)]
     struct Counter(usize);
     impl std::io::Write for Counter {
@@ -616,7 +614,7 @@ fn serialized_size(messages: &[Value]) -> Result<usize, ApiError> {
         }
     }
     let mut counter = Counter::default();
-    serde_json::to_writer(&mut counter, messages).map_err(|_| ApiError::InternalServerError)?;
+    serde_json::to_writer(&mut counter, value).map_err(|_| ApiError::InternalServerError)?;
     Ok(counter.0)
 }
 

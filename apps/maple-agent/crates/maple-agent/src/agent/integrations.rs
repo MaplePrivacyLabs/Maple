@@ -48,6 +48,9 @@ pub(in crate::agent) const CUA_DESCRIPTION: &str = "Let Maple see your screen an
 /// in. Sign-in is reported but does not gate enabling: the CLI itself says
 /// what to do when it is missing.
 fn agent_detail(entry: &CatalogEntry, detection: &CliDetection) -> Option<String> {
+    if entry.is_built_in() {
+        return None;
+    }
     let detail = match (&detection.executable, &detection.problem) {
         (None, _) => entry.text.not_installed.as_str(),
         (Some(_), Some(problem)) => return Some(problem.clone()),
@@ -70,6 +73,7 @@ fn agent_card(
         name: entry.name.clone(),
         description: entry.description.clone(),
         availability: match (&detection.executable, &detection.problem) {
+            _ if entry.is_built_in() => AgentIntegrationAvailability::Available,
             (None, _) => AgentIntegrationAvailability::NotDetected,
             (Some(_), Some(_)) => AgentIntegrationAvailability::SetupRequired,
             (Some(_), None) => AgentIntegrationAvailability::Available,
@@ -92,6 +96,12 @@ impl AgentIntegration {
     /// Whether this card is an external coding agent.
     pub fn is_external_agent(&self) -> bool {
         catalog::entry(&self.id).is_some()
+    }
+
+    /// Whether this card is an agent built into Maple, which is available
+    /// once switched on: nothing to install, version or sign in to.
+    pub fn is_built_in_agent(&self) -> bool {
+        catalog::entry(&self.id).is_some_and(CatalogEntry::is_built_in)
     }
 }
 

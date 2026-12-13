@@ -1,22 +1,28 @@
-use lazy_static::lazy_static;
-use regex::Regex;
 use std::borrow::Cow;
 use validator::ValidationError;
 
-lazy_static! {
-    // Allows:
-    // - ASCII Alphanumeric characters (a-z, A-Z, 0-9)
-    // - Common symbols used in organization names (&@!-+)
-    // - Parentheses ()
-    // - Underscore and dot for technical names (_.)
-    // - Spaces (will be trimmed)
-    static ref ALPHANUMERIC_WITH_SYMBOLS: Regex = Regex::new(r"^[a-zA-Z0-9\s&@!()\-+._]+$").unwrap();
-    static ref ALPHANUMERIC_ONLY: Regex = Regex::new(r"^[a-zA-Z0-9_]+$").unwrap();
+// Allows:
+// - ASCII Alphanumeric characters (a-z, A-Z, 0-9)
+// - Common symbols used in organization names (&@!-+)
+// - Parentheses ()
+// - Underscore and dot for technical names (_.)
+// - Whitespace (outer whitespace is trimmed first)
+fn is_alphanumeric_with_symbols(value: &str) -> bool {
+    !value.is_empty()
+        && value.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || c.is_whitespace()
+                || matches!(c, '&' | '@' | '!' | '(' | ')' | '-' | '+' | '.' | '_')
+        })
+}
+
+fn is_alphanumeric_only(value: &str) -> bool {
+    !value.is_empty() && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 pub fn validate_alphanumeric_with_symbols(value: &str) -> Result<(), ValidationError> {
     let trimmed = value.trim();
-    if !ALPHANUMERIC_WITH_SYMBOLS.is_match(trimmed) {
+    if !is_alphanumeric_with_symbols(trimmed) {
         return Err(
             ValidationError::new("invalid_characters").with_message(Cow::Borrowed(
                 "Only ASCII alphanumeric characters and &@!()-_+. are allowed",
@@ -27,7 +33,7 @@ pub fn validate_alphanumeric_with_symbols(value: &str) -> Result<(), ValidationE
 }
 
 pub fn validate_alphanumeric_only(value: &str) -> Result<(), ValidationError> {
-    if !ALPHANUMERIC_ONLY.is_match(value) {
+    if !is_alphanumeric_only(value) {
         return Err(ValidationError::new("alphanumeric_only"));
     }
     Ok(())

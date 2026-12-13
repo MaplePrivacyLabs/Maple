@@ -297,7 +297,7 @@ settings-api-credits-opened-checkout-in-your-browser-refresh-after-paying-to-see
 settings-api-credits-opened-bitcoin-checkout-in-your-browser-credits-arrive-once-the-p = 브라우저에서 Bitcoin 결제 페이지를 열었어요. 결제가 확인되면 크레딧이 지급되고, 돌아오면 잔액이 업데이트돼요.
 settings-api-credits-api-credits = API 크레딧
 settings-api-credits-extra-credit-balance = 추가 크레딧 잔액
-settings-api-credits-1-per-1-000-credits-extends-your-plan-when-its-included-usage-run = 1,000 크레딧당 $1예요. 요금제에 포함된 사용량을 모두 쓰면 이어서 사용돼요.
+settings-api-credits-1-per-1-000-credits-extends-your-plan-when-its-included-usage-run = 1,000 크레딧당 $1예요. 요금제에 포함된 사용량을 모두 쓰면 이어서 사용돼요. 추가 크레딧은 만료되지 않으며 활성 구독이 있어야 사용할 수 있어요.
 settings-api-credits-custom-amount = 직접 입력
 settings-api-credits-buy-credits = 크레딧 구매
 settings-api-credits-pay-with-card = 카드로 결제
@@ -832,6 +832,8 @@ settings-integration-cua-name = 컴퓨터 사용
 settings-integration-cua-description = Maple이 화면을 보고 이 컴퓨터의 앱을 대신 사용하도록 허용해요: 클릭, 입력, 스크롤.
 settings-integration-codex-description = 작업이 이 컴퓨터에 설치된 Codex CLI에 해당 CLI의 계정으로 일을 넘길 수 있게 해요.
 settings-integration-claude-description = 작업이 이 컴퓨터에 설치된 Claude Code CLI에 해당 CLI의 계정으로 일을 넘길 수 있게 해요.
+settings-integration-maple-description = 작업이 자체 컨텍스트를 가진 다른 Maple 모델에 일을 넘길 수 있게 해요. 설치하거나 로그인할 필요가 없어요.
+settings-integration-built-in = 기본 제공
 # $date is a formatted date.
 settings-billing-renews = 갱신일: { $date }
 # $date is a formatted date.
@@ -986,11 +988,11 @@ settings-usage-about-apps-title = 앱 및 API 키
 settings-usage-about-apps = 각 요청은 API 키를 사용했더라도 요청을 보낸 앱의 사용량으로 집계되며, Chat의 Local Proxy와 Work의 Local API도 여기에 포함돼요. API 키 단독 항목은 직접 API 호출처럼 앱 이름이 지정되지 않은 요청이에요. 앱이 이름을 보고하기 전의 요청은 API 키를 사용하지 않았다면 Chat으로 집계돼요.
 settings-usage-about-credits-title = 크레딧
 # $plan is a product name such as Pro, not translated; $allowance is a formatted number.
-settings-usage-about-credits-plan = 크레딧은 API 정가 기준으로 사용량을 측정하며, 1,000크레딧은 $1의 사용량이에요. { $plan } 요금제에는 결제 주기마다 { $allowance }크레딧이 포함돼요. 추가 크레딧은 요금제 크레딧을 모두 소진한 후에만 사용되며 만료되지 않아요.
+settings-usage-about-credits-plan = 크레딧은 API 정가 기준으로 사용량을 측정하며, 1,000크레딧은 $1의 사용량이에요. { $plan } 요금제에는 결제 주기마다 { $allowance }크레딧이 포함돼요. 추가 크레딧은 요금제 크레딧을 모두 소진한 후에만 사용돼요. 만료되지 않으며 활성 구독이 있어야 사용할 수 있어요.
 # $allowance is a formatted number.
-settings-usage-about-credits-unnamed = 크레딧은 API 정가 기준으로 사용량을 측정하며, 1,000크레딧은 $1의 사용량이에요. 요금제에는 결제 주기마다 { $allowance }크레딧이 포함돼요. 추가 크레딧은 요금제 크레딧을 모두 소진한 후에만 사용되며 만료되지 않아요.
+settings-usage-about-credits-unnamed = 크레딧은 API 정가 기준으로 사용량을 측정하며, 1,000크레딧은 $1의 사용량이에요. 요금제에는 결제 주기마다 { $allowance }크레딧이 포함돼요. 추가 크레딧은 요금제 크레딧을 모두 소진한 후에만 사용돼요. 만료되지 않으며 활성 구독이 있어야 사용할 수 있어요.
 # $allowance is a formatted number.
-settings-usage-about-credits-team = 크레딧은 API 정가 기준으로 사용량을 측정하며, 1,000크레딧은 $1의 사용량이에요. 팀은 결제 주기마다 { $allowance }크레딧을 함께 사용해요. 내 계정의 추가 크레딧은 팀 크레딧을 모두 소진한 후에만 사용되며 만료되지 않아요.
+settings-usage-about-credits-team = 크레딧은 API 정가 기준으로 사용량을 측정하며, 1,000크레딧은 $1의 사용량이에요. 팀은 결제 주기마다 { $allowance }크레딧을 함께 사용해요. 내 계정의 추가 크레딧은 팀 크레딧을 모두 소진한 후에만 사용돼요. 만료되지 않으며 활성 구독이 있어야 사용할 수 있어요.
 settings-usage-about-background-title = 백그라운드 요청
 settings-usage-about-background = Maple은 채팅 이름 지정, 도구 결과 요약, 자동 모드의 모델 선택, 긴 대화 줄이기 등을 위해 사용자를 대신하여 요청을 보내기도 해요. 이러한 요청은 Maple이 해당 용도에 사용하는 모델에서 실행되고, 이 모델은 바뀔 수 있으며, 사용량에 집계돼요. 해당 모델 아래에 표시돼요.
 settings-usage-about-auto-title = Auto, Quick, Powerful
@@ -1463,7 +1465,7 @@ chat-setup-integrations = 설정 → 연동에서 설정
 chat-manage-integrations = 연동 관리…
 chat-side-thread-hint = 곁가지 스레드예요. Esc를 누를 때까지 메시지가 여기에 머물러요
 chat-thinking = 생각하는 중…
-chat-external-agents = 외부 에이전트
+chat-subagents = 서브에이전트
 chat-plan = 계획
 chat-starting = Maple 시작하는 중…
 chat-opening-task = 작업 여는 중…
@@ -1535,6 +1537,7 @@ chat-usage-limit-title = 사용량 소진
 chat-usage-limit-body = 계속 작업할 수 있도록 결제에서 선택지를 확인하세요.
 chat-question-label = Maple의 질문
 chat-permission-label = 이 동작을 허용할까요?
+chat-subagent-permission-label = { $agent }의 동작을 허용할까요?
 chat-permission-allow = 한 번 허용
 chat-permission-deny = 거부
 chat-permission-note-placeholder = 또는 Maple에게 대신 할 일을 알려주세요…
@@ -1849,6 +1852,11 @@ chat-month-11 = 11월
 chat-month-12 = 12월
 # $action is unmodified provider text describing the request.
 chat-external-permission = 사용자 조치를 기다리는 중: { $action }
+chat-external-not-approved = 승인되지 않은 동작
+chat-external-declined = { $action } — 이 동작을 거부했어요.
+chat-external-declined-with-note = { $action } — 이 동작을 거부했어요: { $note }
+chat-external-no-approval-interface = { $action } — 연결된 앱이 없어 승인을 요청할 수 없었어요.
+chat-external-mode-change-refused = Maple이 에이전트를 작업의 권한 모드로 유지했어요.
 # $code is a process exit code. Keep the leading space.
 chat-command-exit = { " " }(종료 코드 { $code })
 # $month is a translated month name; $day is a number; $time is the time as HH:MM.
@@ -1955,6 +1963,11 @@ runtime-timeline-agent-send = 외부 에이전트: 계속
 runtime-timeline-agent-status = 외부 에이전트: 상태
 runtime-timeline-agent-cancel = 외부 에이전트: 중지
 runtime-timeline-agent-providers = 외부 에이전트: 제공자
+runtime-timeline-agent-models = 외부 에이전트: 모델
+runtime-timeline-subagent-start = Maple 서브에이전트: 시작
+runtime-timeline-subagent-send = Maple 서브에이전트: 계속
+runtime-timeline-subagent-status = Maple 서브에이전트: 상태
+runtime-timeline-subagent-cancel = Maple 서브에이전트: 중지
 
 # External-agent identifiers and provider names remain unchanged.
 runtime-timeline-external-undelivered = 작업을 다시 시작하지 못했어요. 에이전트의 결과를 읽으려면 메시지를 보내세요.
@@ -1964,6 +1977,12 @@ runtime-timeline-external-completed = 외부 에이전트 { $name } ({ $provider
 runtime-timeline-external-failed = 외부 에이전트 { $name } ({ $provider }) 작업이 실패했어요.
 # $name is the external agent name and $provider is its provider. Neither is translated.
 runtime-timeline-external-cancelled = 외부 에이전트 { $name } ({ $provider }) 작업이 중단됐어요.
+# $name is the Maple subagent ID and $model is its model name. Neither is translated.
+runtime-timeline-subagent-completed = Maple 서브에이전트 { $name } ({ $model }) 작업이 완료됐어요.
+# $name is the Maple subagent ID and $model is its model name. Neither is translated.
+runtime-timeline-subagent-failed = Maple 서브에이전트 { $name } ({ $model }) 작업이 실패했어요.
+# $name is the Maple subagent ID and $model is its model name. Neither is translated.
+runtime-timeline-subagent-cancelled = Maple 서브에이전트 { $name } ({ $model }) 작업이 중단됐어요.
 
 runtime-error-host-disconnected-current = Maple 호스트 연결이 끊어졌어요
 
@@ -2347,7 +2366,6 @@ settings-catalog-summary-xcode = Xcode 프로젝트 빌드 및 테스트
 settings-catalog-summary-vana = 공유하기로 선택한 개인 데이터 사용
 settings-catalog-summary-home-assistant = 스마트 홈 확인 및 제어
 settings-catalog-summary-privacy = 가상 카드 생성 및 관리
-settings-catalog-summary-ynab = 예산과 거래 내역 작업
 # The field in the pop-up that asks where an app is. Also its screen reader name.
 settings-catalog-address = 주소
 # Title of that pop-up. $name is the app, such as Home Assistant.

@@ -728,14 +728,14 @@ mod tests {
 
         let cases = [
             Case {
-                name: "free auto quick Maple bucket",
+                name: "free auto quick dedicated Ergo on i03",
                 selector: AUTO_QUICK_MODEL_ID,
                 plan: ModelPlan::Free,
                 bucket: 73,
                 continuum_available: true,
                 expected_access: true,
                 expected_public_model: QUICK_MODEL_ID,
-                expected_provider: "maple-i02",
+                expected_provider: "maple-i03",
                 expected_provider_model: QUICK_MODEL_ID,
                 expected_source: RouteSelectionSource::StaticSplit,
             },
@@ -752,27 +752,27 @@ mod tests {
                 expected_source: RouteSelectionSource::StaticSplit,
             },
             Case {
-                name: "paid auto quick Maple bucket",
+                name: "paid auto quick dedicated Ergo on i03",
                 selector: AUTO_QUICK_MODEL_ID,
                 plan: ModelPlan::Paid,
                 bucket: 73,
                 continuum_available: true,
                 expected_access: true,
                 expected_public_model: QUICK_MODEL_ID,
-                expected_provider: "maple-i02",
+                expected_provider: "maple-i03",
                 expected_provider_model: QUICK_MODEL_ID,
                 expected_source: RouteSelectionSource::StaticSplit,
             },
             Case {
-                name: "paid auto quick Tinfoil",
-                selector: AUTO_QUICK_MODEL_ID,
+                name: "explicit stock DeepSeek routes 100% to shared Tinfoil",
+                selector: DEEPSEEK_V4_1_FLASH_MODEL_ID,
                 plan: ModelPlan::Paid,
-                bucket: 0,
+                bucket: 73,
                 continuum_available: true,
                 expected_access: true,
-                expected_public_model: QUICK_MODEL_ID,
+                expected_public_model: DEEPSEEK_V4_1_FLASH_MODEL_ID,
                 expected_provider: "tinfoil",
-                expected_provider_model: QUICK_MODEL_ID,
+                expected_provider_model: DEEPSEEK_V4_1_FLASH_MODEL_ID,
                 expected_source: RouteSelectionSource::StaticSplit,
             },
             Case {
@@ -918,8 +918,7 @@ mod tests {
                 "{}",
                 case.name
             );
-            let weighted_model = case.expected_public_model == GLM_5_3_MODEL_ID
-                || case.expected_public_model == QUICK_MODEL_ID;
+            let weighted_model = case.expected_public_model == GLM_5_3_MODEL_ID;
             let expected_bucket = if weighted_model && case.continuum_available {
                 Some(case.bucket)
             } else {
@@ -1419,7 +1418,7 @@ mod tests {
 
     #[test]
     fn active_health_filter_never_substitutes_for_single_route_explicit_models() {
-        let proxy_router = proxy_router_with_both_providers();
+        let proxy_router = proxy_router_with_maple();
 
         for (provider, public_model, provider_model) in [
             (
@@ -1427,7 +1426,16 @@ mod tests {
                 KIMI_K3_1_PRO_MODEL_ID,
                 KIMI_K3_1_PRO_MODEL_ID,
             ),
-            (ProviderId::Tinfoil, QUICK_MODEL_ID, QUICK_MODEL_ID),
+            (
+                ProviderId::Tinfoil,
+                DEEPSEEK_V4_1_FLASH_MODEL_ID,
+                DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            ),
+            (
+                ProviderId::Maple(MapleInstanceId::I03),
+                QUICK_MODEL_ID,
+                QUICK_MODEL_ID,
+            ),
             (
                 ProviderId::Continuum,
                 GLM_5_3_FLASH_MODEL_ID,
@@ -1653,13 +1661,9 @@ mod tests {
     }
 
     #[test]
-    fn resolved_free_auto_quick_uses_the_canonical_tinfoil_route() {
+    fn resolved_free_auto_quick_uses_dedicated_ergo_i03_route() {
         let router = ProviderRouter::default();
-        let proxy_router = ProxyRouter::new(
-            "http://continuum.example.com".to_string(),
-            None,
-            "http://tinfoil.example.com".to_string(),
-        );
+        let proxy_router = proxy_router_with_maple();
 
         let targets = ModelAliasTargets::for_plan(ModelPlan::Free);
         let request = InferenceIntent::new(
@@ -1674,7 +1678,7 @@ mod tests {
             .select_active_completion_route(&proxy_router, &request)
             .expect("route");
 
-        assert_eq!(selected.proxy.provider_name, "tinfoil");
+        assert_eq!(selected.proxy.provider_name, "maple-i03");
         assert_eq!(
             selected.public_model_id,
             crate::model_config::QUICK_MODEL_ID
@@ -1921,7 +1925,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_quick_uses_maple_then_tinfoil_deepseek_then_continuum_flash_then_rejects() {
+    fn auto_quick_uses_dedicated_ergo_then_continuum_flash_then_rejects() {
         use crate::inference::auto_model::{
             select_auto_model, AutoModelError, AutoModelReason, AutoModelRequirements,
             AutoModelSelectionInput, PromptTokenEstimate,
@@ -1929,24 +1933,21 @@ mod tests {
         use crate::inference::ModelSelectionMode;
 
         let proxy_router = proxy_router_with_maple();
-        let maple = ProviderId::Maple(MapleInstanceId::I01);
+        let maple_i03 = ProviderId::Maple(MapleInstanceId::I03);
         for surface in [
             InferenceSurface::ChatCompletions,
             InferenceSurface::Responses,
         ] {
-            let router = ProviderRouter::with_test_registry(&STOCK_REPLICA_TEST_REGISTRY);
+            let router = ProviderRouter::default();
             let request_for = |selector, model| {
                 let mut request = intent(selector, model);
                 request.surface = surface;
-                // A bucket the weighted split assigns to Maple.
                 request.account_uuid = uuid_for_bucket(75);
                 request
             };
             let choose = |sticky_model_id| {
-                let snapshot = router.model_availability(
-                    &proxy_router,
-                    &[DEEPSEEK_V4_1_FLASH_MODEL_ID, GLM_5_3_FLASH_MODEL_ID],
-                );
+                let snapshot = router
+                    .model_availability(&proxy_router, &[ERGO_MODEL_ID, GLM_5_3_FLASH_MODEL_ID]);
                 select_auto_model(AutoModelSelectionInput {
                     mode: ModelSelectionMode::AutoQuick,
                     plan: ModelPlan::Paid,
@@ -1955,59 +1956,45 @@ mod tests {
                     requirements: AutoModelRequirements {
                         vision: false,
                         kimi_tool_history_compatible: true,
+                        thinking_off: false,
                         prompt_tokens: PromptTokenEstimate::Known(0),
                     },
                     availability: &|model| snapshot[model],
                 })
             };
-            let deepseek_route = |sticky| {
-                let decision = choose(sticky).expect("DeepSeek primary remains eligible");
-                assert_eq!(decision.chosen_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
+            let ergo_route = |sticky| {
+                let decision = choose(sticky).expect("Ergo primary remains eligible");
+                assert_eq!(decision.chosen_model_id, ERGO_MODEL_ID);
                 assert_eq!(decision.reason, AutoModelReason::Primary);
                 let selected = router
                     .select_active_completion_route(
                         &proxy_router,
                         &request_for(AUTO_QUICK_MODEL_ID, decision.chosen_model_id),
                     )
-                    .expect("DeepSeek provider");
-                assert_eq!(selected.public_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
-                assert_eq!(selected.provider_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
-                assert_eq!(selected.response_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
+                    .expect("Ergo provider");
+                assert_eq!(selected.public_model_id, ERGO_MODEL_ID);
+                assert_eq!(selected.provider_model_id, ERGO_MODEL_ID);
+                assert_eq!(selected.response_model_id, ERGO_MODEL_ID);
                 selected
             };
 
-            // Healthy: the account's bucket runs DeepSeek on Maple.
-            for sticky in [None, Some(DEEPSEEK_V4_1_FLASH_MODEL_ID)] {
-                let selected = deepseek_route(sticky);
-                assert_eq!(selected.provider, maple);
+            // Healthy: Quick runs Ergo on dedicated i03.
+            for sticky in [None, Some(ERGO_MODEL_ID)] {
+                let selected = ergo_route(sticky);
+                assert_eq!(selected.provider, maple_i03);
                 assert_eq!(selected.selection_source, RouteSelectionSource::StaticSplit);
             }
 
-            // Maple is out: DeepSeek stays the model and moves to Tinfoil.
+            // Ergo i03 is out: Paid Auto Quick moves to GLM Flash on Continuum.
             open_route_with_capacity_failure(
                 &router,
-                maple,
-                DEEPSEEK_V4_1_FLASH_MODEL_ID,
-                DEEPSEEK_V4_1_FLASH_MODEL_ID,
-                503,
-                60,
-            );
-            for sticky in [None, Some(DEEPSEEK_V4_1_FLASH_MODEL_ID)] {
-                let selected = deepseek_route(sticky);
-                assert_eq!(selected.provider, ProviderId::Tinfoil);
-                assert_eq!(selected.selection_source, RouteSelectionSource::Fallback);
-            }
-
-            // Both DeepSeek routes are out: Auto moves to GLM Flash on Continuum.
-            open_route_with_capacity_failure(
-                &router,
-                ProviderId::Tinfoil,
-                DEEPSEEK_V4_1_FLASH_MODEL_ID,
-                DEEPSEEK_V4_1_FLASH_MODEL_ID,
+                maple_i03,
+                ERGO_MODEL_ID,
+                ERGO_MODEL_ID,
                 503,
                 45,
             );
-            for sticky in [None, Some(DEEPSEEK_V4_1_FLASH_MODEL_ID)] {
+            for sticky in [None, Some(ERGO_MODEL_ID)] {
                 let decision = choose(sticky).expect("healthy GLM Flash alternate");
                 assert_eq!(decision.chosen_model_id, GLM_5_3_FLASH_MODEL_ID);
                 assert_eq!(decision.reason, AutoModelReason::HealthFallback);
@@ -2022,15 +2009,15 @@ mod tests {
                 assert_eq!(selected.public_model_id, GLM_5_3_FLASH_MODEL_ID);
                 assert_eq!(selected.response_model_id, GLM_5_3_FLASH_MODEL_ID);
             }
-            // An explicit DeepSeek request cannot cross models even though
+            // An explicit Ergo request cannot cross models even though
             // Flash is still healthy and Auto can select it.
             assert!(matches!(
                 router.select_active_completion_route(
                     &proxy_router,
-                    &request_for(DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID),
+                    &request_for(ERGO_MODEL_ID, ERGO_MODEL_ID),
                 ),
                 Err(ProviderRoutingError::CapacityUnavailable { model, .. })
-                    if model == DEEPSEEK_V4_1_FLASH_MODEL_ID
+                    if model == ERGO_MODEL_ID
             ));
 
             // Every Quick route is out.
@@ -2042,16 +2029,12 @@ mod tests {
                 503,
                 30,
             );
-            for sticky in [
-                None,
-                Some(GLM_5_3_FLASH_MODEL_ID),
-                Some(DEEPSEEK_V4_1_FLASH_MODEL_ID),
-            ] {
+            for sticky in [None, Some(GLM_5_3_FLASH_MODEL_ID), Some(ERGO_MODEL_ID)] {
                 assert!(matches!(
                     choose(sticky),
                     Err(AutoModelError::NoEligibleCandidate {
                         selector: AUTO_QUICK_MODEL_ID,
-                        preferred_model_id: DEEPSEEK_V4_1_FLASH_MODEL_ID,
+                        preferred_model_id: ERGO_MODEL_ID,
                         retry_after: Some(_),
                         ..
                     })
@@ -2332,33 +2315,35 @@ mod tests {
     }
 
     #[test]
-    fn stock_deepseek_ignores_stale_i01_sticky_even_while_i01_is_ready() {
+    fn stock_deepseek_ignores_stale_maple_sticky_even_while_maple_guests_are_ready() {
         let router = ProviderRouter::default();
         let proxies = proxy_router_with_maple();
-        let mut request = intent(DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID);
-        request.account_uuid = uuid_for_bucket(75);
-        router.sticky_routes().record(
-            request.account_uuid,
-            request.surface,
-            &request.requested_model_id,
-            StickyRoute {
-                public_model_id: DEEPSEEK_V4_1_FLASH_MODEL_ID.to_owned(),
-                provider: ProviderId::Maple(MapleInstanceId::I01),
-                provider_model_id: DEEPSEEK_V4_1_FLASH_MODEL_ID.to_owned(),
-            },
-        );
+        for guest in [MapleInstanceId::I01, MapleInstanceId::I02] {
+            let mut request = intent(DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID);
+            request.account_uuid = uuid_for_bucket(75);
+            router.sticky_routes().record(
+                request.account_uuid,
+                request.surface,
+                &request.requested_model_id,
+                StickyRoute {
+                    public_model_id: DEEPSEEK_V4_1_FLASH_MODEL_ID.to_owned(),
+                    provider: ProviderId::Maple(guest),
+                    provider_model_id: DEEPSEEK_V4_1_FLASH_MODEL_ID.to_owned(),
+                },
+            );
 
-        let selected = router
-            .select_active_completion_route(&proxies, &request)
-            .expect("stock DeepSeek remains available");
-        assert_eq!(selected.provider, ProviderId::Maple(MapleInstanceId::I02));
-        assert_eq!(selected.selection_source, RouteSelectionSource::StaticSplit);
-        let shadow = router.shadow_completion_plan(&proxies, &request).unwrap();
-        assert_eq!(shadow.eligible_routes.len(), 2);
-        assert!(shadow
-            .eligible_routes
-            .iter()
-            .all(|route| route.provider != ProviderId::Maple(MapleInstanceId::I01)));
+            let selected = router
+                .select_active_completion_route(&proxies, &request)
+                .expect("stock DeepSeek remains available on shared Tinfoil");
+            assert_eq!(selected.provider, ProviderId::Tinfoil);
+            assert_eq!(selected.selection_source, RouteSelectionSource::StaticSplit);
+            let shadow = router.shadow_completion_plan(&proxies, &request).unwrap();
+            assert_eq!(shadow.eligible_routes.len(), 1);
+            assert!(shadow
+                .eligible_routes
+                .iter()
+                .all(|route| route.provider == ProviderId::Tinfoil));
+        }
     }
 
     #[test]
@@ -2372,23 +2357,23 @@ mod tests {
             for (selector, model, previous, expected, route_count) in [
                 (
                     AUTO_QUICK_MODEL_ID,
-                    DEEPSEEK_V4_1_FLASH_MODEL_ID,
-                    MapleInstanceId::I01,
+                    ERGO_MODEL_ID,
                     MapleInstanceId::I02,
-                    2,
+                    ProviderId::Maple(MapleInstanceId::I03),
+                    1,
                 ),
                 (
                     DEEPSEEK_V4_1_FLASH_MODEL_ID,
                     DEEPSEEK_V4_1_FLASH_MODEL_ID,
-                    MapleInstanceId::I01,
                     MapleInstanceId::I02,
-                    2,
+                    ProviderId::Tinfoil,
+                    1,
                 ),
                 (
                     DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
                     DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
                     MapleInstanceId::I02,
-                    MapleInstanceId::I01,
+                    ProviderId::Maple(MapleInstanceId::I01),
                     1,
                 ),
             ] {
@@ -2408,7 +2393,7 @@ mod tests {
                 let selected = router
                     .select_active_completion_route(&proxies, &request)
                     .unwrap();
-                assert_eq!(selected.provider, ProviderId::Maple(expected));
+                assert_eq!(selected.provider, expected);
                 assert_eq!(selected.public_model_id, model);
                 assert_eq!(selected.provider_model_id, model);
                 assert_eq!(selected.response_model_id, model);
@@ -2424,14 +2409,13 @@ mod tests {
     }
 
     #[test]
-    fn stock_i02_waits_for_verified_readiness_while_uncensored_i01_stays_eligible() {
+    fn stock_deepseek_stays_on_shared_tinfoil_regardless_of_i02_readiness_while_uncensored_stays_on_i01(
+    ) {
         for surface in [
             InferenceSurface::ChatCompletions,
             InferenceSurface::Responses,
         ] {
             let router = ProviderRouter::default();
-            // i01 is qualified; i02 still runs a release rejected by its new
-            // stock-only policy. Readiness is independently tested by transport.
             let waiting = proxy_router_with_maple().with_maple_readiness(
                 crate::provider_client::MapleReadiness::for_test_instances(&[MapleInstanceId::I01]),
             );
@@ -2439,12 +2423,14 @@ mod tests {
             let mut stock = intent(DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID);
             stock.account_uuid = uuid_for_bucket(75);
             stock.surface = surface;
-            let shared = router
-                .select_active_completion_route(&waiting, &stock)
-                .unwrap();
-            assert_eq!(shared.provider, ProviderId::Tinfoil);
-            assert_eq!(shared.public_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
-            router.remember_route(&stock, &shared);
+            for proxies in [&waiting, &ready] {
+                let selected = router
+                    .select_active_completion_route(proxies, &stock)
+                    .unwrap();
+                assert_eq!(selected.provider, ProviderId::Tinfoil);
+                assert_eq!(selected.public_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
+                assert_eq!(selected.provider_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
+            }
 
             let mut uncensored = intent(
                 DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
@@ -2475,63 +2461,15 @@ mod tests {
                     DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID
                 );
             }
-            // The same router sees new verified readiness without a restart or
-            // source/configuration switch. A fresh account uses the final split.
-            let mut fresh_stock = stock.clone();
-            fresh_stock.account_uuid = uuid_for_bucket(175);
-            let admitted = router
-                .select_active_completion_route(&ready, &fresh_stock)
-                .unwrap();
-            assert_eq!(admitted.provider, ProviderId::Maple(MapleInstanceId::I02));
-            assert_eq!(admitted.public_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
-            assert_eq!(admitted.provider_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
-            let warmed_shared = router
-                .select_active_completion_route(&ready, &stock)
-                .unwrap();
-            assert_eq!(warmed_shared.provider, ProviderId::Tinfoil);
-            assert_eq!(warmed_shared.selection_source, RouteSelectionSource::Sticky);
 
-            let mut counts = [0; 2];
             for bucket in 0..100u8 {
+                let mut fresh_stock = stock.clone();
                 fresh_stock.account_uuid = Uuid::from_u128(u128::from(bucket) + 200);
                 let selected = router
                     .select_active_completion_route(&ready, &fresh_stock)
                     .unwrap();
-                let index =
-                    usize::from(selected.provider == ProviderId::Maple(MapleInstanceId::I02));
-                counts[index] += 1;
-                assert_eq!(
-                    selected.provider,
-                    if bucket == 0 {
-                        ProviderId::Tinfoil
-                    } else {
-                        ProviderId::Maple(MapleInstanceId::I02)
-                    }
-                );
+                assert_eq!(selected.provider, ProviderId::Tinfoil);
             }
-            assert_eq!(counts, [1, 99]);
-
-            open_route_with_capacity_failure(
-                &router,
-                ProviderId::Maple(MapleInstanceId::I02),
-                DEEPSEEK_V4_1_FLASH_MODEL_ID,
-                DEEPSEEK_V4_1_FLASH_MODEL_ID,
-                503,
-                60,
-            );
-            let fallback = router
-                .select_active_completion_route(&ready, &fresh_stock)
-                .unwrap();
-            assert_eq!(fallback.provider, ProviderId::Tinfoil);
-            assert_eq!(fallback.selection_source, RouteSelectionSource::Fallback);
-            assert_eq!(
-                router
-                    .select_active_completion_route(&ready, &uncensored)
-                    .unwrap()
-                    .provider,
-                ProviderId::Maple(MapleInstanceId::I01),
-                "stock i02 capacity must not affect uncensored i01",
-            );
         }
     }
 

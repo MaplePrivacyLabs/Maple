@@ -253,7 +253,7 @@ async fn create_instruction(
     Extension(auth_context): Extension<AuthContext>,
     Decrypted(body): Decrypted<CreateInstructionRequest>,
 ) -> Result<Response, ApiError> {
-    debug!("Creating new instruction for user: {}", user.uuid);
+    debug!("Creating new instruction");
 
     // Validate input
     if body.name.trim().is_empty() {
@@ -319,10 +319,7 @@ async fn get_instruction(
     Extension(user): Extension<User>,
     Extension(auth_context): Extension<AuthContext>,
 ) -> Result<Response, ApiError> {
-    debug!(
-        "Getting instruction {} for user {}",
-        instruction_id, user.uuid
-    );
+    debug!("Getting instruction");
 
     let ctx = InstructionContext::load(&state, instruction_id, &user, &auth_context).await?;
     let (name, prompt) = ctx.decrypt_content()?;
@@ -344,10 +341,7 @@ async fn update_instruction(
     Extension(auth_context): Extension<AuthContext>,
     Decrypted(body): Decrypted<UpdateInstructionRequest>,
 ) -> Result<Response, ApiError> {
-    debug!(
-        "Updating instruction {} for user {}",
-        instruction_id, user.uuid
-    );
+    debug!("Updating instruction");
 
     // Validate at least one field is being updated
     if body.name.is_none() && body.prompt.is_none() && body.is_default.is_none() {
@@ -419,10 +413,7 @@ async fn delete_instruction(
     Extension(user): Extension<User>,
     Extension(auth_context): Extension<AuthContext>,
 ) -> Result<Response, ApiError> {
-    debug!(
-        "Deleting instruction {} for user {}",
-        instruction_id, user.uuid
-    );
+    debug!("Deleting instruction");
 
     let ctx = InstructionContext::load(&state, instruction_id, &user, &auth_context).await?;
 
@@ -449,7 +440,7 @@ async fn list_instructions(
     Extension(user): Extension<User>,
     Extension(auth_context): Extension<AuthContext>,
 ) -> Result<Response, ApiError> {
-    debug!("Listing instructions for user: {}", user.uuid);
+    debug!("Listing instructions");
 
     let limit = if params.limit <= 0 {
         DEFAULT_PAGINATION_LIMIT
@@ -523,10 +514,7 @@ async fn set_default_instruction(
     Extension(user): Extension<User>,
     Extension(auth_context): Extension<AuthContext>,
 ) -> Result<Response, ApiError> {
-    debug!(
-        "Setting instruction {} as default for user {}",
-        instruction_id, user.uuid
-    );
+    debug!("Setting instruction");
 
     let ctx = InstructionContext::load(&state, instruction_id, &user, &auth_context).await?;
 

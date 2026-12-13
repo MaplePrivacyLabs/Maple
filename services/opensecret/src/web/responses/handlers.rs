@@ -84,7 +84,7 @@ use axum::{
     Extension, Router,
 };
 use chrono::Utc;
-use futures::{FutureExt, Stream};
+use futures_util::{FutureExt, Stream};
 use secp256k1::SecretKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -247,7 +247,12 @@ fn resolve_responses_model(
         Some(model) => Ok(model.to_string()),
         None if completion_provider_name != "tinfoil" => Ok(requested_model.to_string()),
         None => {
-            error!("Unsupported responses model requested: {}", requested_model);
+            error!(
+                route = "responses",
+                reason = "unsupported_model",
+                requested_model = crate::log_redaction::requested_model(requested_model),
+                "Unsupported responses model requested"
+            );
             Err(ApiError::BadRequest)
         }
     }
@@ -493,19 +498,13 @@ fn web_search_is_selected(
     is_tool_choice_allowed(tool_choice) && is_web_search_enabled(tools) && kagi_available
 }
 
-fn select_web_search(state: &AppState, user_uuid: Uuid, body: &ResponsesCreateRequest) -> bool {
+fn select_web_search(state: &AppState, body: &ResponsesCreateRequest) -> bool {
     let kagi_available = state.kagi_client.is_some();
     let selected = web_search_is_selected(&body.tool_choice, &body.tools, kagi_available);
     if selected {
-        info!(
-            user_uuid = %user_uuid,
-            "Selected Kagi as the Responses web-search provider"
-        );
+        info!("Selected Kagi as the Responses web-search provider");
     } else if is_tool_choice_allowed(&body.tool_choice) && is_web_search_enabled(&body.tools) {
-        debug!(
-            user_uuid = %user_uuid,
-            "Kagi web-search client is unavailable"
-        );
+        debug!("Kagi web-search client is unavailable");
     }
     selected
 }
@@ -599,7 +598,7 @@ fn build_model_turn_request(
     }
     debug!(
         "Built responses model turn: model={}, reasoning_effort={}",
-        config_model,
+        crate::log_redaction::model(config_model),
         match effort {
             EffectiveReasoningEffort::Set(effort) => effort.as_str(),
             EffectiveReasoningEffort::Unchanged => "default",
@@ -685,7 +684,7 @@ fn finalize_first_model_tool_call(tool_calls: &[StreamedToolCall]) -> Option<Mod
     let arguments = serde_json::from_str(&tool_call.arguments).unwrap_or_else(|e| {
         warn!(
             "Failed to parse tool arguments for {} as JSON: {}. Using empty object.",
-            name,
+            crate::log_redaction::tool(&name),
             crate::log_redaction::JsonErrorSummary(&e)
         );
         json!({})
@@ -885,7 +884,9 @@ mod tests {
             "http://continuum.example.com".to_string(),
             None,
             "http://tinfoil.example.com".to_string(),
-        );
+        )
+        .with_maple_api_key(Some("test-key".to_string()))
+        .with_maple_readiness(crate::provider_client::MapleReadiness::for_test(true));
         let lost =
             ExcludedAutoCandidate::unavailable(QUICK_MODEL_ID, Some(Duration::from_secs(25)));
         let error = resolve_inference_model(
@@ -902,6 +903,7 @@ mod tests {
             || crate::inference::auto_model::AutoModelRequirements {
                 vision: false,
                 kimi_tool_history_compatible: true,
+                thinking_off: false,
                 prompt_tokens: crate::inference::auto_model::PromptTokenEstimate::Known(16),
             },
         )
@@ -930,6 +932,7 @@ mod tests {
                 || crate::inference::auto_model::AutoModelRequirements {
                     vision: false,
                     kimi_tool_history_compatible: true,
+                    thinking_off: false,
                     prompt_tokens: crate::inference::auto_model::PromptTokenEstimate::Known(16),
                 },
             )
@@ -1871,7 +1874,7 @@ mod tests {
             ]),
         }]);
 
-        let normalized = normalize_responses_input(Uuid::nil(), &request).expect("normalized");
+        let normalized = normalize_responses_input(&request).expect("normalized");
         assert_eq!(normalized.image_attachments.len(), 1);
         assert_eq!(normalized.image_attachments[0].content_index, 1);
         assert!(normalized.user_message_tokens > 0);
@@ -1889,33 +1892,20 @@ mod tests {
         let glm_window = prompt_token_budget(GLM_5_3_MODEL_ID);
         let flash_window = prompt_token_budget(GLM_5_3_FLASH_MODEL_ID);
         assert_eq!(flash_window, 1_048_576);
-        assert!(ensure_prompt_fits_model(
-            Uuid::nil(),
-            glm_window,
-            GLM_5_3_FLASH_MODEL_ID,
-            "user message"
-        )
-        .is_ok());
+        assert!(
+            ensure_prompt_fits_model(glm_window, GLM_5_3_FLASH_MODEL_ID, "user message").is_ok()
+        );
         assert!(matches!(
-            ensure_prompt_fits_model(Uuid::nil(), glm_window, GLM_5_3_MODEL_ID, "user message"),
+            ensure_prompt_fits_model(glm_window, GLM_5_3_MODEL_ID, "user message"),
             Err(ApiError::MessageExceedsContextLimit)
         ));
         assert!(matches!(
-            ensure_prompt_fits_model(
-                Uuid::nil(),
-                flash_window,
-                GLM_5_3_FLASH_MODEL_ID,
-                "user message"
-            ),
+            ensure_prompt_fits_model(flash_window, GLM_5_3_FLASH_MODEL_ID, "user message"),
             Err(ApiError::MessageExceedsContextLimit)
         ));
-        assert!(ensure_prompt_fits_model(
-            Uuid::nil(),
-            flash_window - 1,
-            GLM_5_3_FLASH_MODEL_ID,
-            "prompt"
-        )
-        .is_ok());
+        assert!(
+            ensure_prompt_fits_model(flash_window - 1, GLM_5_3_FLASH_MODEL_ID, "prompt").is_ok()
+        );
 
         let mut with_file = responses_request_for_model("auto:quick");
         with_file.input = InputMessage::Messages(vec![MessageInput {
@@ -1926,7 +1916,7 @@ mod tests {
             }]),
         }]);
         assert!(matches!(
-            normalize_responses_input(Uuid::nil(), &with_file),
+            normalize_responses_input(&with_file),
             Err(ApiError::BadRequest)
         ));
     }
@@ -2471,7 +2461,7 @@ mod tests {
             },
         );
         tokio::pin!(fanout);
-        assert!(futures::poll!(fanout.as_mut()).is_pending());
+        assert!(futures_util::poll!(fanout.as_mut()).is_pending());
         assert!(rx_storage.try_recv().is_err());
         drop(rx_client);
         fanout
@@ -2622,7 +2612,7 @@ mod tests {
         );
         tokio::pin!(forwarder);
 
-        assert!(futures::poll!(forwarder.as_mut()).is_pending());
+        assert!(futures_util::poll!(forwarder.as_mut()).is_pending());
         assert!(rx_client.try_recv().is_err());
         assert!(timeout(Duration::from_millis(25), forwarder.as_mut())
             .await
@@ -2649,8 +2639,6 @@ mod tests {
         for connected in [true, false] {
             let observation = ResponseContextObservation::new(
                 Uuid::new_v4(),
-                Uuid::new_v4(),
-                Uuid::new_v4(),
                 "glm-5-3",
                 ContextPolicy::legacy(),
                 Arc::new(ContextMetrics::default()),
@@ -2667,7 +2655,7 @@ mod tests {
                 || Ok(Vec::new()),
             );
             tokio::pin!(forwarder);
-            assert!(futures::poll!(forwarder.as_mut()).is_pending());
+            assert!(futures_util::poll!(forwarder.as_mut()).is_pending());
             assert!(!observation.has_recorded_outcome());
             tx_ack
                 .send(Ok(Some(ResponseTerminal::Failed(
@@ -2710,7 +2698,7 @@ mod tests {
                 || Ok(Vec::new()),
             );
             tokio::pin!(forwarder);
-            assert!(futures::poll!(forwarder.as_mut()).is_pending());
+            assert!(futures_util::poll!(forwarder.as_mut()).is_pending());
 
             assert!(matches!(
                 rx_client.try_recv(),
@@ -2795,7 +2783,7 @@ mod tests {
                 },
             );
             tokio::pin!(forwarder);
-            assert!(futures::poll!(forwarder.as_mut()).is_pending());
+            assert!(futures_util::poll!(forwarder.as_mut()).is_pending());
             assert_eq!(reads.load(Ordering::SeqCst), 0);
             tx_ack.send(Ok(Some(terminal.clone()))).unwrap();
 
@@ -2824,7 +2812,7 @@ mod tests {
                 assert_eq!(ids, expected_ids);
             };
             timeout(Duration::from_secs(1), async {
-                futures::join!(forwarder, consume);
+                futures_util::join!(forwarder, consume);
             })
             .await
             .unwrap();
@@ -3209,9 +3197,17 @@ mod tests {
             "glm-5-3-flash"
         );
         assert_eq!(
-            resolve_responses_model("deepseek-v4-1-flash", "tinfoil", ModelPlan::Free).unwrap(),
-            "deepseek-v4-1-flash"
+            resolve_responses_model("ergo", "maple", ModelPlan::Free).unwrap(),
+            "ergo"
         );
+        assert_eq!(
+            resolve_responses_model("ergo", "maple", ModelPlan::Paid).unwrap(),
+            "ergo"
+        );
+        assert!(matches!(
+            resolve_responses_model("deepseek-v4-1-flash", "tinfoil", ModelPlan::Free),
+            Err(ApiError::ModelNotAvailableOnPlan)
+        ));
         assert_eq!(
             resolve_responses_model("deepseek-v4-1-flash", "tinfoil", ModelPlan::Paid).unwrap(),
             "deepseek-v4-1-flash"
@@ -3235,10 +3231,10 @@ mod tests {
             resolve_responses_model(model, "tinfoil", ModelPlan::Paid).unwrap(),
             model
         );
-        assert_eq!(
-            resolve_responses_model(model, "tinfoil", ModelPlan::Free).unwrap(),
-            model
-        );
+        assert!(matches!(
+            resolve_responses_model(model, "tinfoil", ModelPlan::Free),
+            Err(ApiError::ModelNotAvailableOnPlan)
+        ));
         assert!(matches!(
             resolve_responses_model("deepseek-v4-1-flash-1017", "tinfoil", ModelPlan::Paid),
             Err(ApiError::BadRequest)
@@ -3246,10 +3242,61 @@ mod tests {
     }
 
     #[test]
+    fn unknown_tool_logs_never_include_caller_or_provider_text() {
+        let logs = super::compaction::telemetry::capture_logs(|| {
+            let call = finalize_first_model_tool_call(&[StreamedToolCall {
+                name: Some("PRIVATE_TOOL".into()),
+                arguments: "PRIVATE_INVALID_ARGUMENTS".into(),
+            }])
+            .unwrap();
+            assert_eq!(call.name, "PRIVATE_TOOL");
+            assert_eq!(call.arguments, json!({}));
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("test runtime should build");
+            let result = rt.block_on(super::tools::execute_tool(
+                &call.name,
+                &call.arguments,
+                None,
+                &mut std::collections::HashSet::new(),
+            ));
+            assert!(result.unwrap_err().contains("PRIVATE_TOOL"));
+        });
+        assert!(logs.contains("Failed to parse tool arguments"));
+        assert!(logs.contains("Unknown tool requested"));
+        assert!(!logs.contains("PRIVATE_"));
+    }
+
+    #[test]
+    fn unsupported_responses_model_logs_bounded_requested_model() {
+        for (input, expected) in [
+            ("kimi-k2-5".to_string(), "requested_model=\"kimi-k2-5\""),
+            (
+                "bad\nforged\r\x1b[31m\0".to_string(),
+                "requested_model=\"bad",
+            ),
+            (format!("{}TAIL", "z".repeat(256)), "...[truncated]\""),
+        ] {
+            let log = super::compaction::telemetry::capture_logs(|| {
+                assert!(matches!(
+                    resolve_responses_model(&input, "tinfoil", ModelPlan::Paid),
+                    Err(ApiError::BadRequest)
+                ));
+            });
+            assert_eq!(log.lines().count(), 1);
+            assert!(!log.lines().next().unwrap().chars().any(char::is_control));
+            assert!(log.contains("route=\"responses\""));
+            assert!(log.contains("reason=\"unsupported_model\""));
+            assert!(log.contains(expected));
+            assert!(!log.contains("TAIL"));
+        }
+    }
+
+    #[test]
     fn test_resolve_responses_model_allows_free_model() {
         assert_eq!(
-            resolve_responses_model("deepseek-v4-1-flash", "tinfoil", ModelPlan::Free).unwrap(),
-            "deepseek-v4-1-flash"
+            resolve_responses_model("ergo", "maple", ModelPlan::Free).unwrap(),
+            "ergo"
         );
     }
 
@@ -3337,20 +3384,19 @@ mod tests {
         use crate::inference::auto_model::AutoModelReason;
         use crate::inference::health::ShadowObservationMode;
         use crate::inference::{AttemptFailure, AttemptFailureKind, AttemptStage, ReplaySafety};
-        use crate::model_config::{
-            AUTO_QUICK_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID, GLM_5_3_FLASH_MODEL_ID,
-        };
-        use crate::provider_registry::{ProviderId, RouteSelectionSource};
+        use crate::model_config::{AUTO_QUICK_MODEL_ID, ERGO_MODEL_ID, GLM_5_3_FLASH_MODEL_ID};
+        use crate::provider_registry::{MapleInstanceId, ProviderId, RouteSelectionSource};
         use crate::provider_routing::ProviderRouter;
         use crate::proxy_config::ProxyRouter;
 
         let provider_router = ProviderRouter::default();
-        // Without a Maple proxy, DeepSeek's only configured route is Tinfoil.
         let proxy_router = ProxyRouter::new(
             "http://continuum.example.com".to_string(),
             None,
             "http://tinfoil.example.com".to_string(),
-        );
+        )
+        .with_maple_api_key(Some("test-key".to_string()))
+        .with_maple_readiness(crate::provider_client::MapleReadiness::for_test(true));
         let account = Uuid::from_u128(7);
         let prompt = title_user_prompt("hello");
         let resolve = |plan| {
@@ -3366,7 +3412,7 @@ mod tests {
 
         for plan in [ModelPlan::Free, ModelPlan::Paid] {
             let healthy = resolve(plan).expect("healthy Quick model");
-            assert_eq!(healthy.public_model_id(), DEEPSEEK_V4_1_FLASH_MODEL_ID);
+            assert_eq!(healthy.public_model_id(), ERGO_MODEL_ID);
         }
 
         let mut failure = AttemptFailure::new(
@@ -3377,17 +3423,17 @@ mod tests {
         failure.status = Some(503);
         failure.retry_after = Some(Duration::from_secs(60));
         let route = RouteIdentity::new(
-            ProviderId::Tinfoil,
-            DEEPSEEK_V4_1_FLASH_MODEL_ID,
-            DEEPSEEK_V4_1_FLASH_MODEL_ID,
-            DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            ProviderId::Maple(MapleInstanceId::I03),
+            ERGO_MODEL_ID,
+            ERGO_MODEL_ID,
+            ERGO_MODEL_ID,
             RouteSelectionSource::StaticSplit,
             None,
         );
         let intent = InferenceIntent::new(
             account,
-            DEEPSEEK_V4_1_FLASH_MODEL_ID,
-            DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            ERGO_MODEL_ID,
+            ERGO_MODEL_ID,
             ModelPlan::Paid,
             InferenceSurface::Responses,
             WorkloadClass::Interactive,
@@ -3423,7 +3469,7 @@ mod tests {
     #[test]
     fn a_title_that_lost_its_model_decides_once_more_without_it() {
         use crate::inference::auto_model::ExcludedAutoCandidate;
-        use crate::model_config::{DEEPSEEK_V4_1_FLASH_MODEL_ID, GLM_5_3_FLASH_MODEL_ID};
+        use crate::model_config::{ERGO_MODEL_ID, GLM_5_3_FLASH_MODEL_ID};
         use crate::provider_routing::ProviderRouter;
         use crate::proxy_config::ProxyRouter;
 
@@ -3432,12 +3478,11 @@ mod tests {
             "http://continuum.example.com".to_string(),
             None,
             "http://tinfoil.example.com".to_string(),
-        );
+        )
+        .with_maple_api_key(Some("test-key".to_string()))
+        .with_maple_readiness(crate::provider_client::MapleReadiness::for_test(true));
         let prompt = title_user_prompt("hello");
-        let lost = ExcludedAutoCandidate::unavailable(
-            DEEPSEEK_V4_1_FLASH_MODEL_ID,
-            Some(Duration::from_secs(25)),
-        );
+        let lost = ExcludedAutoCandidate::unavailable(ERGO_MODEL_ID, Some(Duration::from_secs(25)));
         let resolve = |plan| {
             resolve_title_model(
                 &provider_router,
@@ -3466,6 +3511,7 @@ mod tests {
         let prompt = title_user_prompt(&"x".repeat(800));
         assert!(prompt.contains(&"x".repeat(500)) && !prompt.contains(&"x".repeat(501)));
         for (model, effort) in [
+            (crate::model_config::ERGO_MODEL_ID, "high"),
             (crate::model_config::DEEPSEEK_V4_1_FLASH_MODEL_ID, "none"),
             (crate::model_config::GLM_5_3_FLASH_MODEL_ID, "low"),
         ] {
@@ -3636,10 +3682,10 @@ mod tests {
         );
         assert_eq!(
             paid_quick_request["model"],
-            crate::model_config::DEEPSEEK_V4_1_FLASH_MODEL_ID
+            crate::model_config::ERGO_MODEL_ID
         );
-        // DeepSeek replays reasoning only around tool calls; a tool-free turn
-        // carries neither GLM's nor Kimi's history switch.
+        // Ergo uses current-turn reasoning history and carries neither GLM's
+        // nor Kimi's history switch.
         assert!(paid_quick_request["chat_template_kwargs"]
             .get("clear_thinking")
             .is_none());
@@ -4028,16 +4074,16 @@ mod tests {
     #[tokio::test]
     async fn streamed_preparation_waits_until_both_lifecycle_frames_are_yielded() {
         use axum::response::sse::Event;
-        use futures::StreamExt;
+        use futures_util::StreamExt;
 
         let (start, mut started) = oneshot::channel();
-        let frames = futures::stream::iter([
+        let frames = futures_util::stream::iter([
             Ok(Event::default().event(EVENT_RESPONSE_CREATED).data("{}")),
             Ok(Event::default()
                 .event(EVENT_RESPONSE_IN_PROGRESS)
                 .data("{}")),
         ])
-        .chain(futures::stream::pending());
+        .chain(futures_util::stream::pending());
         let mut stream = Box::pin(super::start_preparation_after_open(frames, Some(start)));
         assert!(matches!(
             started.try_recv(),
@@ -4055,7 +4101,7 @@ mod tests {
         ));
         // Polling beyond the yielded admission frames enables paid work, while
         // the carrier can already send keepalives during the pending body.
-        assert!(futures::poll!(Box::pin(stream.next())).is_pending());
+        assert!(futures_util::poll!(Box::pin(stream.next())).is_pending());
         assert_eq!(started.await, Ok(()));
     }
 
@@ -4065,7 +4111,7 @@ mod tests {
 
         let (start, started) = oneshot::channel();
         let stream = super::start_preparation_after_open(
-            futures::stream::pending::<Result<Event, ApiError>>(),
+            futures_util::stream::pending::<Result<Event, ApiError>>(),
             Some(start),
         );
         let registry = crate::web::responses::ResponseExecutionRegistry::default();
@@ -4958,6 +5004,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/v1/responses",
             post(create_response_stream)
                 .layer(from_fn_with_state(
+                    state.clone(),
+                    crate::web::email_verification_gate::require_verified_spending,
+                ))
+                .layer(from_fn_with_state(
                     state.rate_limits.inference.clone(),
                     crate::web::rate_limit::enforce_user,
                 ))
@@ -5627,7 +5677,7 @@ async fn describe_images(
     let fallback_policy = RetryNonTerminalImageDescriptionFallbackPolicy;
 
     let outcomes =
-        futures::future::join_all(images.iter().enumerate().map(|(image_index, image)| {
+        futures_util::future::join_all(images.iter().enumerate().map(|(image_index, image)| {
             let executor = &executor;
             let fallback_policy = &fallback_policy;
             async move {
@@ -5649,10 +5699,10 @@ async fn describe_images(
     for (image_index, content_index, result) in outcomes {
         let outcome = match result {
             Ok(outcome) => outcome,
-            Err(ImageDescriptionError::InvalidRequest(error)) => {
+            Err(ImageDescriptionError::InvalidRequest(_)) => {
                 warn!(
                     image_index,
-                    "Rejected invalid Responses image description input: {}", error
+                    "Rejected invalid Responses image description input"
                 );
                 return Err(ApiError::BadRequest);
             }
@@ -5660,10 +5710,9 @@ async fn describe_images(
                 for failure in error.attempts() {
                     warn!(
                         image_index,
-                        model = failure.candidate.public_model_id,
+                        model = crate::log_redaction::model(failure.candidate.public_model_id),
                         failure_class = ?failure.error.class,
-                        "Responses image description attempt failed: {}",
-                        failure.error.summary
+                        "Responses image description attempt failed"
                     );
                 }
                 return Err(ApiError::ImageDescriptionUnavailable);
@@ -5672,8 +5721,8 @@ async fn describe_images(
 
         debug!(
             image_index,
-            provider = outcome.provider,
-            model = outcome.candidate.public_model_id,
+            provider = %outcome.provider,
+            model = crate::log_redaction::model(outcome.candidate.public_model_id),
             attempts = outcome.attempt_count,
             "Responses image description completed"
         );
@@ -5794,6 +5843,7 @@ fn resolve_title_model(
         || AutoModelRequirements {
             vision: false,
             kimi_tool_history_compatible: true,
+            thinking_off: false,
             prompt_tokens: PromptTokenEstimate::Known(count_tokens(title_prompt)),
         },
     )
@@ -5897,7 +5947,7 @@ async fn start_title_completion(
         };
         info!(
             "Title model lost its route before send; deciding again without it: model={}, retry_after_seconds={:?}",
-            model,
+            crate::log_redaction::model(&model),
             retry_after.map(|hint| hint.as_secs())
         );
         excluded = Some(ExcludedAutoCandidate::unavailable(model, retry_after));
@@ -5929,10 +5979,7 @@ fn spawn_title_generation_task(
     client_app: Option<ClientApp>,
 ) {
     tokio::spawn(async move {
-        debug!(
-            "Starting background title generation for conversation {}",
-            conversation_uuid
-        );
+        debug!("Starting background title generation");
 
         let title_prompt = title_user_prompt(&user_content);
         match start_title_completion(
@@ -5996,24 +6043,24 @@ fn spawn_title_generation_task(
                                                         metadata_enc,
                                                     )
                                                 {
-                                                    error!("Failed to update conversation metadata with generated title: {:?}", e);
+                                                    error!("Failed to update conversation metadata with generated title: {}", compaction::telemetry::db_error_category(&e));
                                                 } else {
-                                                    debug!("Successfully updated conversation {} with generated title", conversation_uuid);
+                                                    debug!("Updated conversation title");
                                                 }
                                             } else {
                                                 error!("Failed to serialize updated metadata");
                                             }
                                         }
-                                        Err(e) => {
-                                            error!(
-                                                "Failed to decrypt conversation metadata: {:?}",
-                                                e
-                                            );
+                                        Err(_) => {
+                                            error!("Failed to decrypt conversation metadata");
                                         }
                                     }
                                 }
                                 Err(e) => {
-                                    error!("Failed to get conversation for title update: {:?}", e);
+                                    error!(
+                                        "Failed to get conversation for title update: {}",
+                                        compaction::telemetry::db_error_category(&e)
+                                    );
                                 }
                             }
                         } else {
@@ -6030,8 +6077,12 @@ fn spawn_title_generation_task(
                     }
                 }
             }
-            Err(e) => {
-                error!("Failed to generate conversation title: {:?}", e);
+            Err(error) => {
+                error!(
+                    failure =
+                        PublicResponseFailure::from_completion_error(&error).diagnostic_reason(),
+                    "Failed to generate conversation title"
+                );
             }
         }
     });
@@ -6053,10 +6104,7 @@ struct NormalizedInput {
 /// - Normalizes message content to Parts format
 /// - Validates no unsupported features (file uploads)
 /// - Extracts bounded image attachments and counts model-visible tokens
-fn normalize_responses_input(
-    user_uuid: Uuid,
-    body: &ResponsesCreateRequest,
-) -> Result<NormalizedInput, ApiError> {
+fn normalize_responses_input(body: &ResponsesCreateRequest) -> Result<NormalizedInput, ApiError> {
     // Normalize input to our standard format (validates unsupported features like file_id)
     let normalized_messages = body.input.clone().normalize()?;
 
@@ -6065,10 +6113,7 @@ fn normalize_responses_input(
         if let MessageContent::Parts(parts) = &msg.content {
             for part in parts {
                 if matches!(part, MessageContentPart::InputFile { .. }) {
-                    error!(
-                        "User {} attempted to use unsupported file upload feature",
-                        user_uuid
-                    );
+                    error!("Unsupported file upload in Responses input");
                     return Err(ApiError::BadRequest);
                 }
             }
@@ -6090,10 +6135,7 @@ fn normalize_responses_input(
     // separate paid helper and omitted from the main-model request.
     let token_count = MessageContentConverter::estimate_prompt_tokens(&message_content);
     let user_message_tokens = if token_count > i32::MAX as usize {
-        warn!(
-            "Token count {} exceeds i32::MAX, clamping to i32::MAX",
-            token_count
-        );
+        warn!(token_count, "Prompt token count exceeds storage limit");
         i32::MAX
     } else {
         token_count as i32
@@ -6110,7 +6152,6 @@ fn normalize_responses_input(
 /// This is the only imposed token ceiling; it is the model's advertised
 /// window, not an output cap.
 fn ensure_prompt_fits_model(
-    user_uuid: Uuid,
     tokens: usize,
     model: &str,
     scope: &'static str,
@@ -6118,8 +6159,11 @@ fn ensure_prompt_fits_model(
     let ctx_budget = prompt_token_budget(model);
     if tokens >= ctx_budget {
         error!(
-            "Responses {} too large for user {}: {} tokens exceeds budget {} for model {}",
-            scope, user_uuid, tokens, ctx_budget, model
+            scope,
+            tokens,
+            ctx_budget,
+            model = crate::log_redaction::model(model),
+            "Responses prompt exceeds context budget"
         );
         return Err(ApiError::MessageExceedsContextLimit);
     }
@@ -6134,9 +6178,9 @@ fn apply_resolved_model(
 ) {
     if resolved_model.public_model_id() != body.model {
         debug!(
-            "Auto model selection resolved responses model {} to {}",
-            body.model,
-            resolved_model.public_model_id()
+            requested = crate::log_redaction::model(&body.model),
+            resolved = crate::log_redaction::model(resolved_model.public_model_id()),
+            "Resolved Responses model"
         );
         body.model = resolved_model.public_model_id().to_string();
     }
@@ -6151,7 +6195,6 @@ fn apply_resolved_model(
 /// - Validates the user message fits the model's context budget
 /// - Encrypts content and generates the assistant message UUID
 async fn prepare_request_storage(
-    user: &User,
     user_key: SecretKey,
     body: &ResponsesCreateRequest,
     normalized: NormalizedInput,
@@ -6165,16 +6208,14 @@ async fn prepare_request_storage(
 
     // Validate that the user message doesn't exceed the context budget
     // Compaction preserves this input exactly, so it must fit on its own.
-    ensure_prompt_fits_model(
-        user.uuid,
-        user_message_tokens as usize,
-        &body.model,
-        "user message",
-    )?;
+    ensure_prompt_fits_model(user_message_tokens as usize, &body.model, "user message")?;
 
     // Serialize the MessageContent for storage
     let content_for_storage = serde_json::to_string(&message_content).map_err(|e| {
-        error!("Failed to serialize message content: {:?}", e);
+        error!(
+            "Failed to serialize message content: {}",
+            crate::log_redaction::JsonErrorSummary(&e)
+        );
         ApiError::InternalServerError
     })?;
 
@@ -6183,7 +6224,7 @@ async fn prepare_request_storage(
 
     // Generate the assistant message UUID once, to be used everywhere
     let assistant_message_id = Uuid::new_v4();
-    debug!("Generated assistant message UUID: {}", assistant_message_id);
+    debug!("Generated assistant message UUID");
 
     Ok(PreparedRequest {
         user_key,
@@ -6367,31 +6408,31 @@ async fn prepare_context_and_check_billing(
     // accepted path, a denial becomes a durable failed Response over SSE.
     if let Some(billing_access) = billing_access {
         debug!(
-            "Checking billing for user {} with {} input tokens",
-            user.uuid, total_prompt_tokens
+            input_tokens = total_prompt_tokens,
+            "Checking Responses usage"
         );
 
         if let Err(e) = billing_access.check_with_tokens(total_prompt_tokens as i32) {
             match e {
                 BillingError::UsageLimitExceeded => {
-                    error!("Usage limit exceeded for user: {}", user.uuid);
+                    error!("Responses usage limit exceeded");
                     return Err(ApiError::UsageLimitReached);
                 }
                 BillingError::FreeTokenLimitExceeded => {
                     // This error is only returned for free users
                     error!(
-                        "Free tier token limit exceeded for user {} with {} tokens",
-                        user.uuid, total_prompt_tokens
+                        input_tokens = total_prompt_tokens,
+                        "Responses free tier token limit exceeded"
                     );
                     return Err(ApiError::FreeTokenLimitExceeded);
                 }
                 _ => {
                     // Log the error but allow the request for other billing service errors
-                    error!("Billing service error, allowing request: {}", e);
+                    error!("Billing service error, allowing request");
                 }
             }
         }
-        debug!("Billing check passed for user {}", user.uuid);
+        debug!("Responses billing check finished");
     }
 
     Ok(BuiltContext {
@@ -6435,7 +6476,10 @@ async fn persist_request_data(
     // Encrypt metadata if provided
     let metadata_enc = if let Some(metadata) = &body.metadata {
         let metadata_json = serde_json::to_string(metadata).map_err(|e| {
-            error!("Failed to serialize metadata: {:?}", e);
+            error!(
+                "Failed to serialize metadata: {}",
+                crate::log_redaction::JsonErrorSummary(&e)
+            );
             ApiError::InternalServerError
         })?;
         Some(encrypt_with_key(&prepared.user_key, metadata_json.as_bytes()).await)
@@ -6473,8 +6517,8 @@ async fn persist_request_data(
     for pair in image_descriptions {
         let arguments_json = serde_json::to_string(&pair.arguments).map_err(|e| {
             error!(
-                "Failed to serialize automatic read_image arguments: {:?}",
-                e
+                "Failed to serialize automatic read_image arguments: {}",
+                crate::log_redaction::JsonErrorSummary(&e)
             );
             ApiError::InternalServerError
         })?;
@@ -6516,10 +6560,7 @@ async fn persist_request_data(
         .map_err(error_mapping::map_generic_db_error)?;
     let response = persisted.response;
 
-    info!(
-        "Created response {} for user {} in conversation {}",
-        response.uuid, user.uuid, conversation.uuid
-    );
+    info!(response_uuid = %response.uuid, "Created response");
 
     Ok(PersistedData {
         response,
@@ -6630,8 +6671,8 @@ async fn execute_tool_call_and_wait(
     let tool_call_enqueue_started = std::time::Instant::now();
 
     debug!(
-        "Tool loop: enqueueing tool_call {} ({}) for response {}",
-        tool_call_id, tool_call.name, persisted.response.uuid
+        tool = crate::log_redaction::tool(&tool_call.name),
+        "Tool loop: enqueueing tool_call"
     );
 
     let tool_call_msg = StorageMessage::ToolCall {
@@ -6650,24 +6691,22 @@ async fn execute_tool_call_and_wait(
             );
         })?;
     debug!(
-        "Tool loop: enqueued tool_call {} ({}) for response {} in {} ms",
-        tool_call_id,
-        tool_call.name,
-        persisted.response.uuid,
-        tool_call_enqueue_started.elapsed().as_millis()
+        tool = crate::log_redaction::tool(&tool_call.name),
+        elapsed_ms = tool_call_enqueue_started.elapsed().as_millis(),
+        "Tool loop: enqueued tool_call"
     );
 
     let tool_execution_started = std::time::Instant::now();
     debug!(
-        "Tool loop: starting execution for tool_call {} ({}) on response {}",
-        tool_call_id, tool_call.name, persisted.response.uuid
+        tool = crate::log_redaction::tool(&tool_call.name),
+        "Tool loop: starting execution for tool_call"
     );
 
     let tool_result = if web_search_tool_turn_limit_reached(tool_turn_count, model_plan) {
         let max_tool_turns = web_search_tool_turn_limit(model_plan);
         info!(
             "Reached max web_search tool turns ({}) for response {}; returning limit error without executing {}",
-            max_tool_turns, persisted.response.uuid, tool_call.name
+            max_tool_turns, persisted.response.uuid, crate::log_redaction::tool(&tool_call.name)
         );
         Err(web_search_tool_turn_limit_error(model_plan))
     } else {
@@ -6681,25 +6720,22 @@ async fn execute_tool_call_and_wait(
         if result.is_err() {
             warn!(
                 "Tool execution failed for tool_call {} ({}) on response {}",
-                tool_call_id, tool_call.name, persisted.response.uuid
+                tool_call_id,
+                crate::log_redaction::tool(&tool_call.name),
+                persisted.response.uuid
             );
         }
         result
     };
     let tool_output = tools::format_tool_result(tool_result);
     debug!(
-        "Tool loop: finished execution for tool_call {} ({}) on response {} in {} ms",
-        tool_call_id,
-        tool_call.name,
-        persisted.response.uuid,
-        tool_execution_started.elapsed().as_millis()
+        tool = crate::log_redaction::tool(&tool_call.name),
+        elapsed_ms = tool_execution_started.elapsed().as_millis(),
+        "Tool loop: finished execution for tool_call"
     );
 
     let tool_output_enqueue_started = std::time::Instant::now();
-    debug!(
-        "Tool loop: enqueueing tool_output {} for tool_call {} on response {}",
-        tool_output_id, tool_call_id, persisted.response.uuid
-    );
+    debug!("Tool loop: enqueueing tool_output");
 
     let tool_output_msg = StorageMessage::ToolOutput {
         tool_output_id,
@@ -6716,32 +6752,23 @@ async fn execute_tool_call_and_wait(
             );
         })?;
     debug!(
-        "Tool loop: enqueued tool_output {} for tool_call {} on response {} in {} ms",
-        tool_output_id,
-        tool_call_id,
-        persisted.response.uuid,
-        tool_output_enqueue_started.elapsed().as_millis()
+        elapsed_ms = tool_output_enqueue_started.elapsed().as_millis(),
+        "Tool loop: enqueued tool_output"
     );
 
-    info!(
-        "Successfully sent tool_call {} and tool_output {} to streams for conversation {}",
-        tool_call_id, tool_output_id, persisted.response.conversation_id
-    );
+    info!("Tool call and output sent to streams");
 
     let tool_ack_wait_started = std::time::Instant::now();
     match tokio::time::timeout(std::time::Duration::from_secs(5), rx_tool_ack.recv()).await {
         Ok(Some(Ok(()))) => {
             debug!(
-                "Tool loop: persistence acknowledged for tool_call {} and tool_output {} on response {} in {} ms",
-                tool_call_id,
-                tool_output_id,
-                persisted.response.uuid,
-                tool_ack_wait_started.elapsed().as_millis()
+                elapsed_ms = tool_ack_wait_started.elapsed().as_millis(),
+                "Tool loop: persistence acknowledged for tool_call and tool_output"
             );
             Ok(())
         }
-        Ok(Some(Err(e))) => {
-            error!("Failed to persist tools to database: {}", e);
+        Ok(Some(Err(_))) => {
+            error!("Failed to persist tools to database");
             Err(ApiError::InternalServerError)
         }
         Ok(None) => {
@@ -6789,17 +6816,12 @@ fn best_effort_fail_response_after_storage_error(
         ResponseStatus::Failed,
         Some(Utc::now()),
     ) {
-        Ok(true) => debug!(
-            "Marked response {} failed after storage worker error",
-            response_uuid
-        ),
-        Ok(false) => debug!(
-            "Response {} was already terminal after storage worker error",
-            response_uuid
-        ),
+        Ok(true) => debug!("Marked response failed after storage worker error"),
+        Ok(false) => debug!("Response was already terminal after storage worker error"),
         Err(e) => error!(
-            "Failed to mark response {} failed after storage worker error: {:?}",
-            response_uuid, e
+            "Failed to mark response {} failed after storage worker error: {}",
+            response_uuid,
+            compaction::telemetry::db_error_category(&e)
         ),
     }
 }
@@ -6836,10 +6858,7 @@ async fn close_reasoning_if_active(
     tx_client: &mpsc::Sender<StorageMessage>,
 ) -> Result<(), ApiError> {
     if let Some(reasoning_id) = state.active_id() {
-        debug!(
-            "Assistant turn: enqueueing reasoning_done for item {}",
-            reasoning_id
-        );
+        debug!("Assistant turn: enqueueing reasoning_done");
         send_storage_message(
             tx_storage,
             tx_client,
@@ -6881,31 +6900,22 @@ async fn start_responses_assistant_turn(
     headers: &HeaderMap,
     prompt_messages: &[Value],
     tools_enabled: bool,
-    response_uuid: Uuid,
-    conversation_uuid: Uuid,
-    tool_turn_count: usize,
     prompt_token_estimate: usize,
+    tool_turn_count: usize,
     response_execution: ResponseExecution,
     cache_policy: &CompletionCachePolicy,
     client_app: Option<ClientApp>,
 ) -> Result<StartedCompletion, CompletionExecutionError> {
     let mut chat_request = build_model_turn_request(body, prompt_messages, tools_enabled);
 
-    let chat_request_bytes = serde_json::to_vec(&chat_request)
-        .map(|bytes| bytes.len())
-        .unwrap_or_default();
-
     debug!(
-        "Responses assistant turn request metadata: request_id={}, conversation_uuid={}, response_uuid={}, model={}, tool_turn_count={}, prompt_token_estimate={}, prompt_message_count={}, tools_enabled={}, chat_request_bytes={}",
-        pinned_completion.intent().request_id,
-        conversation_uuid,
-        response_uuid,
-        body.model,
+        model = crate::log_redaction::model(&body.model),
         tool_turn_count,
         prompt_token_estimate,
-        prompt_messages.len(),
+        prompt_message_count = prompt_messages.len(),
         tools_enabled,
-        chat_request_bytes
+        chat_request_bytes = legacy_context::serialized_size(&chat_request).unwrap_or_default(),
+        "Responses assistant turn request metadata"
     );
 
     let billing_context = crate::web::openai::BillingContext::new(
@@ -6941,12 +6951,9 @@ async fn stream_one_assistant_turn(
         .map_err(CompletionExecutionError::into_api_error)?;
 
     debug!(
-        "Received Responses completion stream: request_id={}, execution_id={}, attempt_id={}, provider={}, model={}",
-        completion.metadata.attempt.request_id,
-        completion.metadata.attempt.execution_id,
-        completion.metadata.attempt.attempt_id,
-        completion.metadata.provider_name,
-        completion.metadata.model_name
+        provider = %completion.metadata.provider_name,
+        model = crate::log_redaction::model(&completion.metadata.model_name),
+        "Received Responses completion stream"
     );
 
     consume_assistant_turn(
@@ -7092,8 +7099,8 @@ async fn consume_assistant_turn(
                         if saw_tool_calls {
                             if !ignored_text_after_tool_calls {
                                 warn!(
-                                    "Ignoring assistant text ({} chars) after tool call deltas had already started",
-                                    content.len()
+                                    content_bytes = content.len(),
+                                    "Ignoring assistant text after tool call deltas started"
                                 );
                                 ignored_text_after_tool_calls = true;
                             }
@@ -7153,7 +7160,7 @@ async fn consume_assistant_turn(
                 ) {
                     debug!(
                         "Assistant turn finalized tool_call after model stream completion (finish_reason={})",
-                        finish_reason.as_deref().unwrap_or("unknown")
+                        crate::log_redaction::finish_reason(finish_reason.as_deref().unwrap_or_default())
                     );
                     let tool_call = finalize_first_model_tool_call(&streamed_tool_calls)
                         .ok_or(ApiError::InternalServerError)?;
@@ -7282,10 +7289,8 @@ async fn setup_completion_processor(
                         headers,
                         &prompt_messages,
                         tools_enabled,
-                        persisted.response.uuid,
-                        context.conversation.uuid,
-                        tool_turn_count,
                         prompt_token_estimate,
+                        tool_turn_count,
                         response_execution.clone(),
                         cache_policy,
                         context.client_app,
@@ -7331,9 +7336,10 @@ async fn setup_completion_processor(
                         Err(error) => {
                             let failure = PublicResponseFailure::from_completion_error(&error);
                             error!(
-                        "Responses provider start failed after persistence: response_uuid={}, failure={:?}",
-                        persisted.response.uuid, failure
-                    );
+                                response_uuid = %persisted.response.uuid,
+                                failure = failure.diagnostic_reason(),
+                                "Responses provider start failed after persistence"
+                            );
                             return ResponseTerminal::Failed(failure);
                         }
                     }
@@ -7362,8 +7368,8 @@ async fn setup_completion_processor(
         match turn {
             AssistantTurnOutcome::ToolCall(tool_call) => {
                 debug!(
-                    "Tool loop: assistant turn requested tool {} for response {}",
-                    tool_call.name, persisted.response.uuid
+                    tool = crate::log_redaction::tool(&tool_call.name),
+                    "Tool loop: assistant turn requested tool"
                 );
                 tool_turn_count += 1;
                 if execute_tool_call_and_wait(
@@ -7622,20 +7628,14 @@ async fn forward_authoritative_response_terminal(
             if let Some(observation) = observation {
                 observation.deleted();
             }
-            debug!(
-                "Response was deleted before terminal persistence completed: response_uuid={}",
-                response_uuid
-            );
+            debug!("Response was deleted before terminal persistence completed");
             return;
         }
-        Ok(Err(e)) => {
+        Ok(Err(_)) => {
             if let Some(observation) = observation {
                 observation.storage_failed("ack_failed");
             }
-            error!(
-                "Storage task could not verify terminal persistence: response_uuid={}, error={}",
-                response_uuid, e
-            );
+            error!(%response_uuid, "Storage task could not verify terminal persistence");
             return;
         }
         Err(_) => {
@@ -7903,10 +7903,8 @@ async fn create_streaming_preparation_response(
                         &headers,
                         &context.prompt_messages,
                         context.web_search_enabled,
-                        response_uuid,
-                        context.conversation.uuid,
-                        0,
                         context.total_prompt_tokens,
+                        0,
                         response_execution.clone(),
                         &work.cache_policy,
                         work.client_app,
@@ -7948,10 +7946,8 @@ async fn create_streaming_preparation_response(
                                 &headers,
                                 &context.prompt_messages,
                                 context.web_search_enabled,
-                                response_uuid,
-                                context.conversation.uuid,
-                                0,
                                 context.total_prompt_tokens,
+                                0,
                                 response_execution.clone(),
                                 &work.cache_policy,
                                 work.client_app,
@@ -8096,10 +8092,7 @@ async fn create_response_stream_inner(
     let model_plan =
         ModelPlan::from_is_paid(billing_access.is_some_and(ChatBillingAccess::is_paid));
     if user.is_guest() && !model_plan.is_paid() {
-        error!(
-            "Guest user without a paid plan attempted to use Responses API: {}",
-            user.uuid
-        );
+        error!("Responses requires a paid plan for guests");
         return Err(ApiError::Unauthorized);
     }
     let alias_targets = ModelAliasTargets::for_plan(model_plan);
@@ -8113,8 +8106,9 @@ async fn create_response_stream_inner(
     )?;
     if requested_model != resolved_model {
         debug!(
-            "Resolved responses model {} to {}",
-            requested_model, resolved_model
+            requested = crate::log_redaction::model(&requested_model),
+            resolved = crate::log_redaction::model(&resolved_model),
+            "Resolved Responses model"
         );
     }
     body.model = resolved_model;
@@ -8134,7 +8128,7 @@ async fn create_response_stream_inner(
     // then may Router v2 Auto choose another approved model of the tier; the
     // budget check, both context builds, history formatting, persistence, and
     // route pinning all read `body.model` after that decision.
-    let normalized = normalize_responses_input(user.uuid, &body)?;
+    let normalized = normalize_responses_input(&body)?;
     let user_key = state
         .get_user_key(&user, &auth_context, None, None)
         .await
@@ -8142,25 +8136,24 @@ async fn create_response_stream_inner(
     let conv_uuid = match &body.conversation {
         ConversationParam::String(id) | ConversationParam::Object { id } => *id,
     };
-    debug!("Using specified conversation: {}", conv_uuid);
+    debug!("Using specified conversation");
     let mut conversation = state
         .db
         .get_conversation_by_uuid_and_user(conv_uuid, user.uuid)
         .map_err(error_mapping::map_conversation_error)?;
     if billing_access.is_some_and(|access| !access.can_use()) {
-        error!("Usage limit reached for user: {}", user.uuid);
+        error!("Usage limit reached");
         return Err(ApiError::UsageLimitReached);
     }
     // A message the tier's own model cannot hold keeps its existing error;
     // health never changes that answer.
     let alias_target = body.model.clone();
     ensure_prompt_fits_model(
-        user.uuid,
         normalized.user_message_tokens as usize,
         &alias_target,
         "user message",
     )?;
-    let web_search_enabled = select_web_search(state.as_ref(), user.uuid, &body);
+    let web_search_enabled = select_web_search(state.as_ref(), &body);
 
     // The tokens every turn must hold regardless of history truncation: the
     // caller's message, the system prompt that is never dropped, inline
@@ -8196,6 +8189,7 @@ async fn create_response_stream_inner(
                 // context is built, so Kimi history compatibility is not a
                 // request property here.
                 kimi_tool_history_compatible: true,
+                thinking_off: false,
                 prompt_tokens: PromptTokenEstimate::Known(required_prompt_tokens),
             },
         )
@@ -8227,8 +8221,6 @@ async fn create_response_stream_inner(
         .metrics()
         .record_flag_evaluation(flag_started.elapsed());
     let context_observation = ResponseContextObservation::new(
-        user.uuid,
-        conv_uuid,
         response_uuid,
         &body.model,
         context_policy,
@@ -8279,7 +8271,7 @@ async fn create_response_stream_inner(
             }
         };
         let prepared =
-            prepare_request_storage(&user, user_key, &body, normalized, user_message_id).await?;
+            prepare_request_storage(user_key, &body, normalized, user_message_id).await?;
         return create_streaming_preparation_response(
             state,
             user,
@@ -8324,8 +8316,7 @@ async fn create_response_stream_inner(
             normalized.take().expect("normalized input is present")
         };
         let outcome = async {
-            let prepared =
-                prepare_request_storage(&user, user_key, &body, input, user_message_id).await?;
+            let prepared = prepare_request_storage(user_key, &body, input, user_message_id).await?;
             let base_context = prepare_context_and_check_billing(
                 &state,
                 &user,
@@ -8360,7 +8351,7 @@ async fn create_response_stream_inner(
                     ExcludedAutoCandidate::context_overflow(resolved_model.public_model_id());
                 info!(
                     "Responses Auto alternate cannot hold this conversation; deciding again without it: selector={}, model={}",
-                    requested_model, excluded.model_id
+                    crate::log_redaction::model(&requested_model), crate::log_redaction::model(&excluded.model_id)
                 );
                 resolved_model = resolve_model(Some(&excluded)).map_err(|error| {
                     responses_pre_persistence_api_error(
@@ -8457,7 +8448,7 @@ async fn create_response_stream_inner(
                         );
                         info!(
                             "Responses Auto alternate cannot hold the described images; deciding again without it: selector={}, model={}",
-                            requested_model, excluded.model_id
+                            crate::log_redaction::model(&requested_model), crate::log_redaction::model(&excluded.model_id)
                         );
                         resolved_model = resolve_model(Some(&excluded)).map_err(|error| {
                             responses_pre_persistence_api_error(
@@ -8467,7 +8458,6 @@ async fn create_response_stream_inner(
                         })?;
                         apply_resolved_model(&mut body, &resolved_model);
                         ensure_prompt_fits_model(
-                            user.uuid,
                             prepared.user_message_tokens as usize,
                             &body.model,
                             "user message",
@@ -8497,8 +8487,8 @@ async fn create_response_stream_inner(
                 );
                 info!(
                     "Responses Auto model lost its routes before pinning; deciding again without it: selector={}, model={}, retry_after_seconds={:?}",
-                    requested_model,
-                    excluded.model_id,
+                    crate::log_redaction::model(&requested_model),
+                    crate::log_redaction::model(&excluded.model_id),
                     retry_after.map(|hint| hint.as_secs())
                 );
                 resolved_model = resolve_model(Some(&excluded)).map_err(|error| {
@@ -8509,7 +8499,6 @@ async fn create_response_stream_inner(
                 })?;
                 apply_resolved_model(&mut body, &resolved_model);
                 ensure_prompt_fits_model(
-                    user.uuid,
                     prepared.user_message_tokens as usize,
                     &body.model,
                     "user message",
@@ -8556,10 +8545,8 @@ async fn create_response_stream_inner(
             &headers,
             context.prompt_messages.as_ref(),
             context.web_search_enabled,
-            response_uuid,
-            context.conversation.uuid,
-            0,
             context.total_prompt_tokens,
+            0,
             response_execution.clone(),
             &cache_policy,
             client_app,
@@ -8619,10 +8606,8 @@ async fn create_response_stream_inner(
                     &headers,
                     &context.prompt_messages,
                     context.web_search_enabled,
-                    response_uuid,
-                    context.conversation.uuid,
-                    0,
                     context.total_prompt_tokens,
+                    0,
                     response_execution.clone(),
                     &cache_policy,
                     client_app,
@@ -9001,10 +8986,7 @@ fn response_client_sse(
                     yield Ok(ResponseEvent::ReasoningTextDelta(delta_event).to_sse_event(&mut emitter).await);
                 }
                 StorageMessage::ReasoningDone { item_id } => {
-                    debug!(
-                        "Client stream received reasoning_done {} for response {}",
-                        item_id, response_uuid
-                    );
+                    debug!("Client stream received reasoning_done");
                     let Some(output_index) = client_state.reasoning_output_index(item_id) else {
                         warn!("Received reasoning done for unknown item {}", item_id);
                         continue;
@@ -9113,8 +9095,8 @@ fn response_client_sse(
                     arguments,
                 } => {
                     debug!(
-                        "Client stream received tool_call {} ({}) for response {}",
-                        tool_call_id, name, response_uuid
+                        tool = crate::log_redaction::tool(&name),
+                        "Client stream received tool_call"
                     );
                     let tool_name = name.clone();
                     let arguments_json =
@@ -9175,10 +9157,7 @@ fn response_client_sse(
                     yield Ok(ResponseEvent::OutputItemDone(output_item_done_event).to_sse_event(&mut emitter).await);
                 }
                 StorageMessage::ToolOutput { tool_output_id, tool_call_id, output } => {
-                    debug!(
-                        "Client stream received tool_output {} for tool_call {} on response {}",
-                        tool_output_id, tool_call_id, response_uuid
-                    );
+                    debug!("Client stream received tool_output");
                     let output_index = client_state.push_tool_output(
                         tool_output_id,
                         tool_call_id,
@@ -9267,8 +9246,8 @@ where
     S: Stream<Item = Result<Event, ApiError>> + Send + 'static,
 {
     async_stream::stream! {
-        use futures::StreamExt;
-        futures::pin_mut!(event_stream);
+        use futures_util::StreamExt;
+        futures_util::pin_mut!(event_stream);
         let mut lifecycle_frames = 0;
         while let Some(event) = event_stream.next().await {
             yield event;
@@ -9311,7 +9290,7 @@ where
 // an application-body failure for the Transport V2 gateway to authenticate.
 #[cfg(test)]
 pub(crate) fn responses_sse_body_failure_for_test() -> Response {
-    responses_sse_response(futures::stream::iter([
+    responses_sse_response(futures_util::stream::iter([
         Ok(Event::default()
             .event("response.created")
             .data(r#"{"type":"response.created"}"#)),
@@ -9338,7 +9317,7 @@ async fn get_response(
     Extension(auth_context): Extension<AuthContext>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
-    debug!("Getting response {} for user {}", id, user.uuid);
+    debug!("Getting response");
 
     // Get the response
     let response = state
@@ -9379,8 +9358,7 @@ async fn get_response(
 
         match msg.message_type.as_str() {
             "assistant" => {
-                let text = decrypt_string(&user_key, msg.content_enc.as_ref()).map_err(|e| {
-                    error!("Failed to decrypt assistant message content: {:?}", e);
+                let text = decrypt_string(&user_key, msg.content_enc.as_ref()).map_err(|_| {
                     error_mapping::map_decryption_error("assistant message content")
                 })?;
 
@@ -9397,11 +9375,8 @@ async fn get_response(
                 output_items.push(output_item);
             }
             "tool_call" => {
-                let arguments =
-                    decrypt_string(&user_key, msg.content_enc.as_ref()).map_err(|e| {
-                        error!("Failed to decrypt tool call arguments: {:?}", e);
-                        error_mapping::map_decryption_error("tool call arguments")
-                    })?;
+                let arguments = decrypt_string(&user_key, msg.content_enc.as_ref())
+                    .map_err(|_| error_mapping::map_decryption_error("tool call arguments"))?;
 
                 output_items.push(OutputItem {
                     encrypted_content: None,
@@ -9421,10 +9396,8 @@ async fn get_response(
                 });
             }
             "tool_output" => {
-                let output = decrypt_string(&user_key, msg.content_enc.as_ref()).map_err(|e| {
-                    error!("Failed to decrypt tool output: {:?}", e);
-                    error_mapping::map_decryption_error("tool output")
-                })?;
+                let output = decrypt_string(&user_key, msg.content_enc.as_ref())
+                    .map_err(|_| error_mapping::map_decryption_error("tool output"))?;
 
                 output_items.push(OutputItem {
                     encrypted_content: None,
@@ -9520,14 +9493,17 @@ async fn cancel_response(
     Extension(user): Extension<User>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
-    debug!("Cancelling response {} for user {}", id, user.uuid);
+    debug!("Cancelling response");
 
     // Verify the response exists and belongs to the user, and is in_progress
     let response = state
         .db
         .get_response_by_uuid_and_user(id, user.uuid)
         .map_err(|e| {
-            debug!("Response {} not found for user {}: {:?}", id, user.uuid, e);
+            debug!(
+                category = compaction::telemetry::db_error_category(&e),
+                "Response not found"
+            );
             match e {
                 DBError::ResponsesError(ResponsesError::ResponseNotFound) => ApiError::NotFound,
                 DBError::ResponsesError(ResponsesError::Unauthorized) => ApiError::Unauthorized,
@@ -9555,15 +9531,15 @@ async fn cancel_response(
             return Err(ApiError::ServiceUnavailable);
         }
         debug!(
-            "Cannot cancel response {} with status {:?}",
-            id, response.status
+            status = ?response.status,
+            "Cannot cancel response"
         );
         return Err(ApiError::BadRequest);
     }
 
     let execution = local_execution.ok_or(ApiError::ServiceUnavailable)?;
 
-    debug!("Signalling cancellation for response {}", id);
+    debug!("Signalling cancellation for response");
     execution.cancel();
 
     // Storage owns the terminal status transition. A cancelled row certifies
@@ -9579,8 +9555,9 @@ async fn cancel_response(
                 .get_response_by_uuid_and_user(id, user.uuid)
                 .map_err(|e| {
                     error!(
-                        "Failed to observe cancellation acknowledgement for response {}: {:?}",
-                        id, e
+                        "Failed to observe cancellation acknowledgement for response {}: {}",
+                        id,
+                        compaction::telemetry::db_error_category(&e)
                     );
                     ApiError::InternalServerError
                 })?;
@@ -9589,8 +9566,8 @@ async fn cancel_response(
                 ResponseCancellationAckDecision::Cancelled => break Ok(observed),
                 ResponseCancellationAckDecision::LostTerminalRace => {
                     debug!(
-                        "Cancellation for response {} lost to terminal status {:?}",
-                        id, observed.status
+                        status = ?observed.status,
+                        "Cancellation lost to terminal status"
                     );
                     break Err(ApiError::BadRequest);
                 }
@@ -9643,15 +9620,15 @@ async fn delete_response(
     Extension(user): Extension<User>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
-    debug!("Deleting response {} for user {}", id, user.uuid);
+    debug!("Deleting response");
 
     let existing = state
         .db
         .get_response_by_uuid_and_user(id, user.uuid)
         .map_err(|e| {
             debug!(
-                "Response {} not found for user {} before delete: {:?}",
-                id, user.uuid, e
+                category = compaction::telemetry::db_error_category(&e),
+                "Response not found before delete"
             );
             match e {
                 DBError::ResponsesError(ResponsesError::ResponseNotFound) => ApiError::NotFound,
@@ -9680,8 +9657,8 @@ async fn delete_response(
     // Delete the response (cascade will handle related records)
     state.db.delete_response(id, user.uuid).map_err(|e| {
         debug!(
-            "Response {} not found for user {} during delete: {:?}",
-            id, user.uuid, e
+            category = compaction::telemetry::db_error_category(&e),
+            "Response not found during delete"
         );
         match e {
             DBError::ResponsesError(ResponsesError::ResponseNotFound) => ApiError::NotFound,

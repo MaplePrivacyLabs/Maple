@@ -44,7 +44,7 @@ finish() {
 trap finish EXIT
 
 # Migrate the disposable database and build OpenSecret
-nix develop --no-update-lock-file './services/opensecret?submodules=1#ci' -c bash -lc '
+nix develop --no-update-lock-file './services/opensecret?submodules=1#ci' -c bash -c '
   set -euo pipefail
   cd services/opensecret
   diesel migration run
@@ -55,7 +55,7 @@ nix develop --no-update-lock-file './services/opensecret?submodules=1#ci' -c \
   -f sdk/test/integration/bootstrap.sql
 
 # Verify OAuth persistence and encrypted callback flows
-nix develop --no-update-lock-file './services/opensecret?submodules=1#ci' -c bash -lc '
+nix develop --no-update-lock-file './services/opensecret?submodules=1#ci' -c bash -c '
   set -euo pipefail
   cd services/opensecret
   bash ../../.agents/skills/validate-opensecret/scripts/disposable_db_tests.sh
@@ -88,21 +88,45 @@ nix develop --no-update-lock-file './services/opensecret?submodules=1#ci' -c bas
 )
 
 # Run TypeScript SDK integration tests
-nix develop --no-update-lock-file ./sdk -c bash -lc '
+nix develop --no-update-lock-file ./sdk -c bash -c '
   set -euo pipefail
   cd sdk
   bun install --frozen-lockfile --ignore-scripts
   bun test src/lib/test/integration/api.test.ts --timeout 30000
+'
+
+# api.test.ts signs up the disposable email fixture. The inference and API-key
+# tests need a verified account, matching the production authorization rule.
+verification_count="$(
+  nix develop --no-update-lock-file './services/opensecret?submodules=1#ci' -c \
+    psql "$DATABASE_URL" -X -A -t -q -v ON_ERROR_STOP=1 \
+    -v test_email="$VITE_TEST_EMAIL" <<'SQL'
+WITH marked AS (
+  UPDATE email_verifications AS ev
+  SET is_verified = TRUE, updated_at = NOW()
+  FROM users AS u
+  WHERE u.uuid = ev.user_id AND u.email = :'test_email'
+  RETURNING ev.user_id
+)
+SELECT COUNT(*) FROM marked;
+SQL
+)"
+if [[ "$verification_count" != 1 ]]; then
+  echo "Expected exactly one disposable SDK test account to become verified" >&2
+  exit 1
+fi
+
+nix develop --no-update-lock-file ./sdk -c bash -c '
+  set -euo pipefail
+  cd sdk
   bun test src/lib/test/integration/ai.test.ts --timeout 30000
   bun test src/lib/test/integration/apiKeys.test.ts --timeout 30000
-  bun test src/lib/test/integration/bip85.test.ts --timeout 30000
   bun test src/lib/test/integration/developer.test.ts --timeout 30000
   bun test src/lib/test/integration/oauthRedirect.test.ts --timeout 30000
-  bun test src/lib/test/integration/signing.test.ts --timeout 30000
 '
 
 # Run Rust SDK integration tests
-nix develop --no-update-lock-file ./sdk -c bash -lc '
+nix develop --no-update-lock-file ./sdk -c bash -c '
   set -euo pipefail
   cd sdk/rust
   cargo test --locked --all-features --tests

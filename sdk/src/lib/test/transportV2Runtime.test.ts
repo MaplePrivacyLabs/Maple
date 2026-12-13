@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, mock, test } from "bun:test";
-import type { PcrConfig } from "../pcr";
+import { serializePcrConfig, type PcrConfig } from "../pcr";
 import {
   deriveTransportV2SessionKeys,
   encryptTransportV2ResponseForTesting
@@ -19,11 +19,24 @@ import {
   type TransportV2RuntimeDependencies
 } from "../transportV2/runtime";
 import { TransportV2Session, type SerializedTransportV2Session } from "../transportV2/session";
-import { TransportV2Client } from "../transportV2/client";
+import { TransportV2Client, type TransportV2ClientOptions } from "../transportV2/client";
 
 const API_URL = "https://api.example.test/service";
 const ROUTING_KEY = encodeCanonicalBase64(new Uint8Array(32).fill(0x33));
 const SESSION_LIFETIME_SECONDS = 60 * 60;
+// The default policy exactly as SDKs before the static allowlist serialized
+// it, and so as they stored it with OAuth continuations. It embeds the bundled
+// production roots, so update those here when they change.
+const DEFAULT_PCR0_PROD =
+  "21d27bd19cdd02632485a6e8874753e42cf7f098f1335bb62a9c23e7f64da9100c02dba582da17ac68052fa6be16b7a9";
+const DEFAULT_POLICY_FROM_EARLIER_SDKS =
+  '{"version":"pcr0-environment-v1",' +
+  '"environment":"production",' +
+  '"verificationKey":"MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEHiUY9kFWK1GqBGzczohhwEwElXzgWLDZa9R6wBx3JOBocgSt9+UIzZlJbPDjYeGBfDUXh7Z62BG2vVsh2NgclLB5S7A2ucBBtb1wd8vSQHP8jpdPhZX1slauPgbnROIP",' +
+  '"defaultPcr0Values":["21d27bd19cdd02632485a6e8874753e42cf7f098f1335bb62a9c23e7f64da9100c02dba582da17ac68052fa6be16b7a9","643b3c293a4eac11ec14ab405d2405e46cb714263a12da6c62f485a0fa395cb3c3d5ef07b18d39a1f9715f25e7943b66"],' +
+  '"pcr0Values":[],' +
+  '"remoteAttestation":true,' +
+  '"remoteAttestationUrl":"https://raw.githubusercontent.com/MaplePrivacyLabs/Maple/master/services/opensecret/pcrProdHistory.json"}';
 
 interface Deferred<T> {
   promise: Promise<T>;
@@ -135,6 +148,18 @@ beforeEach(() => {
   globalThis.sessionStorage.clear();
 });
 
+// Rewrites the one stored OAuth continuation's policy, as if an earlier SDK
+// had saved it.
+function replaceStoredContinuationPolicy(policy: string): void {
+  const key = globalThis.sessionStorage.key(0);
+  expect(key).not.toBeNull();
+  const continuation = JSON.parse(globalThis.sessionStorage.getItem(key!)!) as {
+    pcr_policy: string;
+  };
+  continuation.pcr_policy = policy;
+  globalThis.sessionStorage.setItem(key!, JSON.stringify(continuation));
+}
+
 describe("Transport V2 runtime", () => {
   test("keeps the logical path and query inside the exact attested API base", () => {
     expect(
@@ -197,6 +222,101 @@ describe("Transport V2 runtime", () => {
       request: { method: "GET", target: "/v1/three" }
     });
     expect(establish).toHaveBeenCalledTimes(2);
+  });
+
+  test("never shares a session between an official policy and a static allowlist", async () => {
+    let sequence = 0;
+    const establish = mock(async () => {
+      sequence += 1;
+      const sessionId = sequence.toString(16).padStart(32, "0");
+      return fakeClient(sessionId);
+    });
+    const runtime = new TransportV2Runtime({
+      establish,
+      restore: () => {
+        throw new Error("unexpected restore");
+      }
+    });
+    // The static allowlist holds a hash the official policy also trusts.
+    const official: PcrConfig = { environment: "production", remoteAttestation: false };
+    const allowlist: PcrConfig = { staticAllowlist: [DEFAULT_PCR0_PROD] };
+
+    const officialSession = await runtime.sessionInfo(API_URL, official);
+    const staticSession = await runtime.sessionInfo(API_URL, allowlist);
+
+    expect(staticSession.sessionId).not.toBe(officialSession.sessionId);
+    expect(establish).toHaveBeenCalledTimes(2);
+  });
+
+  test("never shares a session between two different static allowlists", async () => {
+    let sequence = 0;
+    const establish = mock(async () => {
+      sequence += 1;
+      const sessionId = sequence.toString(16).padStart(32, "0");
+      return fakeClient(sessionId);
+    });
+    const runtime = new TransportV2Runtime({
+      establish,
+      restore: () => {
+        throw new Error("unexpected restore");
+      }
+    });
+    const first: PcrConfig = { staticAllowlist: ["11".repeat(48)] };
+    const second: PcrConfig = { staticAllowlist: ["22".repeat(48)] };
+    const equivalentFirst: PcrConfig = {
+      staticAllowlist: ["11".repeat(48), "11".repeat(48)],
+      remoteAttestation: false
+    };
+
+    const firstSession = await runtime.sessionInfo(API_URL, first);
+    const equivalentSession = await runtime.sessionInfo(API_URL, equivalentFirst);
+    const secondSession = await runtime.sessionInfo(API_URL, second);
+
+    expect(equivalentSession.sessionId).toBe(firstSession.sessionId);
+    expect(secondSession.sessionId).not.toBe(firstSession.sessionId);
+    expect(establish).toHaveBeenCalledTimes(2);
+  });
+
+  test("establishes the session with the caller's static allowlist", async () => {
+    const establish = mock(async (_options: TransportV2ClientOptions) =>
+      fakeClient("11111111111111111111111111111111")
+    );
+    const runtime = new TransportV2Runtime({
+      establish,
+      restore: () => {
+        throw new Error("unexpected restore");
+      }
+    });
+    const allowlist: PcrConfig = { staticAllowlist: ["11".repeat(48)] };
+
+    await runtime.sessionInfo(API_URL, allowlist);
+
+    const established = establish.mock.calls[0][0];
+    expect(established.pcrConfig?.staticAllowlist).toEqual(["11".repeat(48)]);
+  });
+
+  test("snapshots a static allowlist before the handshake starts", async () => {
+    const pending = deferred<TransportV2Client>();
+    const establish = mock(async () => pending.promise);
+    const runtime = new TransportV2Runtime({
+      establish,
+      restore: () => {
+        throw new Error("unexpected restore");
+      }
+    });
+    const allowlist = ["11".repeat(48), "22".repeat(48)];
+    const request = runtime.request({
+      apiUrl: API_URL,
+      pcrConfig: { staticAllowlist: allowlist },
+      request: { method: "GET", target: "/v1/one" }
+    });
+    allowlist.push("33".repeat(48));
+    allowlist[0] = "44".repeat(48);
+    pending.resolve(fakeClient("11111111111111111111111111111111"));
+    await request;
+
+    const established = establish.mock.calls[0][0];
+    expect(established.pcrConfig?.staticAllowlist).toEqual(["11".repeat(48), "22".repeat(48)]);
   });
 
   test("lets an aborted caller detach without cancelling the shared establishment", async () => {
@@ -560,6 +680,74 @@ describe("Transport V2 runtime", () => {
         request: { method: "POST", target: "/v1/oauth/google/callback" }
       })
     ).rejects.toThrow(/continuation is missing/i);
+  });
+
+  test("serializes the default policy exactly as earlier SDKs did", () => {
+    expect(serializePcrConfig()).toBe(DEFAULT_POLICY_FROM_EARLIER_SDKS);
+  });
+
+  test("restores an OAuth continuation an earlier SDK saved for the default policy", async () => {
+    const initial = fakeClient("11111111111111111111111111111111");
+    const restored = fakeClient("11111111111111111111111111111111");
+    const restore = mock(() => restored);
+    const runtime = new TransportV2Runtime({ establish: async () => initial, restore });
+    const begin = await runtime.request({
+      apiUrl: API_URL,
+      request: { method: "POST", target: "/v1/oauth/github" }
+    });
+    begin.rememberOAuthContinuation("github", "state-one");
+    replaceStoredContinuationPolicy(DEFAULT_POLICY_FROM_EARLIER_SDKS);
+
+    await runtime.request({
+      apiUrl: API_URL,
+      oauthCallback: { provider: "github", state: "state-one" },
+      request: { method: "POST", target: "/v1/oauth/github/callback" }
+    });
+
+    expect(restore).toHaveBeenCalledTimes(1);
+  });
+
+  test("an earlier SDK's default-policy continuation does not restore under a static allowlist", async () => {
+    const initial = fakeClient("11111111111111111111111111111111");
+    const restore = mock(() => initial);
+    const runtime = new TransportV2Runtime({ establish: async () => initial, restore });
+    const begin = await runtime.request({
+      apiUrl: API_URL,
+      request: { method: "POST", target: "/v1/oauth/github" }
+    });
+    begin.rememberOAuthContinuation("github", "state-one");
+    replaceStoredContinuationPolicy(DEFAULT_POLICY_FROM_EARLIER_SDKS);
+
+    const callback = runtime.request({
+      apiUrl: API_URL,
+      pcrConfig: { staticAllowlist: [DEFAULT_PCR0_PROD] },
+      oauthCallback: { provider: "github", state: "state-one" },
+      request: { method: "POST", target: "/v1/oauth/github/callback" }
+    });
+
+    await expect(callback).rejects.toThrow(/does not match/i);
+    expect(restore).not.toHaveBeenCalled();
+  });
+
+  test("a static-allowlist continuation does not restore under the official policy", async () => {
+    const initial = fakeClient("11111111111111111111111111111111");
+    const restore = mock(() => initial);
+    const runtime = new TransportV2Runtime({ establish: async () => initial, restore });
+    const begin = await runtime.request({
+      apiUrl: API_URL,
+      pcrConfig: { staticAllowlist: [DEFAULT_PCR0_PROD] },
+      request: { method: "POST", target: "/v1/oauth/github" }
+    });
+    begin.rememberOAuthContinuation("github", "state-one");
+
+    const callback = runtime.request({
+      apiUrl: API_URL,
+      oauthCallback: { provider: "github", state: "state-one" },
+      request: { method: "POST", target: "/v1/oauth/github/callback" }
+    });
+
+    await expect(callback).rejects.toThrow(/does not match/i);
+    expect(restore).not.toHaveBeenCalled();
   });
 
   test("rejects OAuth continuations with a missing or malformed routing key", async () => {

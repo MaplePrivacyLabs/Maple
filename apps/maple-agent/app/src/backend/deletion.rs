@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use maple_agent::store::records::{CredentialTokens, SecretString, StoredCredentials};
 use maple_agent::store::{AccountId, Store};
-use maple_sdk::OpenSecretClient;
+use maple_sdk::{OpenSecretClient, ReleaseVerifier};
 
 use super::{HostFailure, LocalBackend};
 
@@ -53,9 +53,12 @@ trait DeletionTransport: Send {
 struct SdkTransport(OpenSecretClient);
 
 impl SdkTransport {
-    fn prepare(api_url: &str, tokens: &CredentialTokens) -> Result<Self, HostFailure> {
-        let environment = maple_agent::open_secret_config::configured_pcr0_environment()?;
-        let client = OpenSecretClient::new_with_pcr0_environment(api_url.to_owned(), environment)
+    fn prepare(
+        api_url: &str,
+        release_verifier: &ReleaseVerifier,
+        tokens: &CredentialTokens,
+    ) -> Result<Self, HostFailure> {
+        let client = OpenSecretClient::new_with_release_verifier(api_url, release_verifier.clone())
             .map_err(|_| {
                 HostFailure::new("deletion-prepare", "Could not prepare account deletion")
             })?
@@ -107,6 +110,13 @@ impl DeletionTransport for SdkTransport {
 }
 
 impl LocalBackend {
+    fn sdk_deletion_transport(
+        &self,
+        tokens: &CredentialTokens,
+    ) -> Result<SdkTransport, HostFailure> {
+        SdkTransport::prepare(&self.api_url, self.auth.release_verifier(), tokens)
+    }
+
     pub(super) fn pending_deletion_status_presented(
         &self,
     ) -> Result<Option<AccountDeletionStatus>, HostFailure> {
@@ -146,7 +156,7 @@ impl LocalBackend {
             user_id,
             confirmation_code,
             plaintext_secret,
-            |tokens| SdkTransport::prepare(&self.api_url, tokens),
+            |tokens| self.sdk_deletion_transport(tokens),
         )
         .await
     }
@@ -443,6 +453,28 @@ mod tests {
             )
             .unwrap();
         (root, backend, account, task)
+    }
+
+    #[tokio::test]
+    async fn sign_in_session_and_deletion_clients_share_one_release_verifier() {
+        let (_root, backend, _account, _task) = fixture();
+        let verifier = backend.auth.release_verifier();
+
+        let sign_in = backend.sign_in_client().unwrap();
+        let sign_in_verifier = sign_in.release_verifier().unwrap();
+        assert!(sign_in_verifier.shares_state_with(verifier));
+        let deletion = backend.sdk_deletion_transport(&tokens("access")).unwrap();
+        let deletion_verifier = deletion.0.release_verifier().unwrap();
+        assert!(deletion_verifier.shares_state_with(verifier));
+
+        let other_root = tempfile::tempdir().unwrap();
+        let other_backend = LocalBackend::isolated_for_test(other_root.path());
+        assert!(
+            !other_backend
+                .auth
+                .release_verifier()
+                .shares_state_with(verifier)
+        );
     }
 
     fn tokens(value: &str) -> CredentialTokens {

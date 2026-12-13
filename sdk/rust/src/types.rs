@@ -326,62 +326,6 @@ pub struct DeletedPushDeviceResponse {
     pub deleted: bool,
 }
 
-// Private Key Types
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct KeyOptions {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub private_key_derivation_path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub seed_phrase_derivation_path: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PrivateKeyResponse {
-    pub mnemonic: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PrivateKeyBytesResponse {
-    pub private_key: String, // Hex encoded (64 characters for 32 bytes)
-}
-
-// Message Signing Types
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SigningAlgorithm {
-    Schnorr,
-    Ecdsa,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SignMessageRequest {
-    pub message_base64: String,
-    pub algorithm: SigningAlgorithm,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub key_options: Option<SigningKeyOptions>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SigningKeyOptions {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub private_key_derivation_path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub seed_phrase_derivation_path: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SignMessageResponse {
-    pub signature: String,    // Base64 encoded
-    pub message_hash: String, // Hex encoded
-}
-
-// Public Key Types
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PublicKeyResponse {
-    pub public_key: String, // Hex encoded
-    pub algorithm: SigningAlgorithm,
-}
-
 // Third Party Token Types
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThirdPartyTokenRequest {
@@ -393,36 +337,6 @@ pub struct ThirdPartyTokenRequest {
 pub struct ThirdPartyTokenResponse {
     pub token: String,
 }
-
-// Encryption/Decryption Types
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EncryptDataRequest {
-    pub data: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub key_options: Option<EncryptionKeyOptions>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EncryptionKeyOptions {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub private_key_derivation_path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub seed_phrase_derivation_path: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EncryptDataResponse {
-    pub encrypted_data: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DecryptDataRequest {
-    pub encrypted_data: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub key_options: Option<EncryptionKeyOptions>,
-}
-
-// The decrypted response is just a string, handled directly
 
 // Account Management Types
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -790,8 +704,8 @@ pub struct Model {
     pub created: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owned_by: Option<String>,
-    /// Most output tokens a request can receive. Input and output share the
-    /// context window, so the effective limit is this less the prompt.
+    /// Most output tokens a single request can generate (capped by both this
+    /// value and the remaining context window after the prompt).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_completion_tokens: Option<u64>,
     /// How the model exposes reasoning effort; absent for models that never

@@ -1,4 +1,4 @@
 interface:
-  display_name: "Develop Maple"
-  short_description: "Plan and implement Maple changes safely"
-  default_prompt: "Use $develop-maple to plan and implement this Maple change."
+  display_name: "Develop Maple Research"
+  short_description: "Build Research web, desktop and mobile features"
+  default_prompt: "Use $develop-maple to implement this Research client change."

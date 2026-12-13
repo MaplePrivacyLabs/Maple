@@ -7,6 +7,10 @@ use serde_json::{json, Value};
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ModelConfig {
     pub context_window: usize,
+    /// Maximum output tokens the served model can generate in a single request
+    /// (including reasoning tokens). Defaults to `context_window` when the
+    /// engine sets no separate output cap, or the model's lower generation cap.
+    pub max_completion_tokens: usize,
     pub responses: ResponsesModelConfig,
     /// How the model exposes reasoning effort; `None` for models that never
     /// reason and for models outside the catalog.
@@ -467,21 +471,38 @@ struct ModelAliasEntry {
 pub(crate) struct ModelAliasTargets {
     quick: &'static str,
     powerful: &'static str,
+    utility: &'static str,
+    vision: &'static str,
 }
 
 pub const DEFAULT_CONTEXT_WINDOW: usize = 64_000;
 pub const AUTO_QUICK_MODEL_ID: &str = "auto:quick";
 pub const AUTO_POWERFUL_MODEL_ID: &str = "auto:powerful";
+/// Unlisted internal Auto alias for short, non-thinking background text work
+/// (titles, activity-feed summaries, lightweight classification). Omitted from
+/// `/v1/models` and `/v1/models/catalog` so deployed client pickers never show it.
+pub const AUTO_UTILITY_MODEL_ID: &str = "auto:utility";
+/// Unlisted internal Auto alias for image and screenshot description when the
+/// active model lacks native vision. Omitted from `/v1/models` and
+/// `/v1/models/catalog` so deployed client pickers never show it.
+pub const AUTO_VISION_MODEL_ID: &str = "auto:vision";
 pub const GPT_OSS_120B_MODEL_ID: &str = "gpt-oss-120b";
+pub const GEMMA4_31B_MODEL_ID: &str = "gemma4-31b";
+pub const LLAMA3_3_70B_MODEL_ID: &str = "llama3-3-70b";
 pub const GLM_5_3_MODEL_ID: &str = "glm-5-3";
 pub const GLM_5_3_FLASH_MODEL_ID: &str = "glm-5-3-flash";
 pub const POWERFUL_MODEL_ID: &str = GLM_5_3_MODEL_ID;
 pub const INKLING_2_SMALL_MODEL_ID: &str = "inkling-2-small";
+pub const INKLING_2_SMALL_UNCENSORED_MODEL_ID: &str = "inkling-2-small-uncensored";
 pub const ERGO_MODEL_ID: &str = "ergo";
 pub const KIMI_K3_1_PRO_MODEL_ID: &str = "kimi-k3-1-pro";
 pub const DEEPSEEK_V4_1_FLASH_MODEL_ID: &str = "deepseek-v4-1-flash";
 /// The Quick tier's preferred model on every plan.
-pub const QUICK_MODEL_ID: &str = DEEPSEEK_V4_1_FLASH_MODEL_ID;
+pub const QUICK_MODEL_ID: &str = ERGO_MODEL_ID;
+/// The Utility tier's preferred model (short, non-thinking background text).
+pub const UTILITY_MODEL_ID: &str = DEEPSEEK_V4_1_FLASH_MODEL_ID;
+/// The Vision tier's preferred model (image and screenshot description).
+pub const VISION_MODEL_ID: &str = GEMMA4_31B_MODEL_ID;
 pub const DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID: &str = "deepseek-v4-1-flash-1017-uncensored";
 pub const DECISION_SMALL_MODEL_ID: &str = "decision-small";
 pub const DECISION_MEDIUM_MODEL_ID: &str = "decision-medium";
@@ -532,18 +553,22 @@ pub(crate) fn decision_models() -> &'static [DecisionModel] {
 const FREE_MODEL_ALIAS_TARGETS: ModelAliasTargets = ModelAliasTargets {
     quick: QUICK_MODEL_ID,
     powerful: POWERFUL_MODEL_ID,
+    utility: UTILITY_MODEL_ID,
+    vision: VISION_MODEL_ID,
 };
 
 const PAID_MODEL_ALIAS_TARGETS: ModelAliasTargets = ModelAliasTargets {
     quick: QUICK_MODEL_ID,
     powerful: POWERFUL_MODEL_ID,
+    utility: UTILITY_MODEL_ID,
+    vision: VISION_MODEL_ID,
 };
 
 /// The concrete model Maple Work suggests for a new task when the user has
 /// not picked one, the same on every plan. The agent runs locally and cannot
 /// follow a server-side model switch mid-task, so this is a suggestion for new
 /// tasks, not an alias. Clients that predate it ignore the field.
-const AGENT_DEFAULT_MODEL_ID: &str = DEEPSEEK_V4_1_FLASH_MODEL_ID;
+const AGENT_DEFAULT_MODEL_ID: &str = ERGO_MODEL_ID;
 
 /// Models outside the catalog send no sampling and replay no reasoning.
 const UNCATALOGED_RESPONSES_MODEL_CONFIG: ResponsesModelConfig = ResponsesModelConfig {
@@ -610,6 +635,7 @@ impl ModelConfigEntry {
             sort_order,
             config: ModelConfig {
                 context_window,
+                max_completion_tokens: context_window,
                 responses,
                 reasoning: None,
                 developer_role_as_system: false,
@@ -653,6 +679,7 @@ impl ModelConfigEntry {
             sort_order,
             config: ModelConfig {
                 context_window,
+                max_completion_tokens: context_window,
                 responses,
                 reasoning: None,
                 developer_role_as_system: false,
@@ -681,6 +708,11 @@ impl ModelConfigEntry {
         self
     }
 
+    const fn with_max_completion_tokens(mut self, max_completion_tokens: usize) -> Self {
+        self.config.max_completion_tokens = max_completion_tokens;
+        self
+    }
+
     const fn with_developer_role_as_system(mut self) -> Self {
         self.config.developer_role_as_system = true;
         self
@@ -703,10 +735,11 @@ impl ModelConfigEntry {
         self
     }
 
-    /// vLLM has no output cap of its own: input and output share the context
-    /// window, so the most a request can receive is the window less its prompt.
+    /// Maximum output tokens a single request can generate (including
+    /// reasoning). Defaults to the context window when vLLM sets no separate
+    /// output cap, and uses the model's generation cap when one is configured.
     const fn max_completion_tokens(self) -> usize {
-        self.config.context_window
+        self.config.max_completion_tokens
     }
 
     /// Catalog fields shared by the public catalog and the OpenAI models list.
@@ -851,6 +884,8 @@ impl ModelAliasTargets {
         match model {
             AUTO_QUICK_MODEL_ID => self.quick,
             AUTO_POWERFUL_MODEL_ID => self.powerful,
+            AUTO_UTILITY_MODEL_ID => self.utility,
+            AUTO_VISION_MODEL_ID => self.vision,
             _ => model,
         }
     }
@@ -859,6 +894,8 @@ impl ModelAliasTargets {
         match alias {
             AUTO_QUICK_MODEL_ID => Some(self.quick),
             AUTO_POWERFUL_MODEL_ID => Some(self.powerful),
+            AUTO_UTILITY_MODEL_ID => Some(self.utility),
+            AUTO_VISION_MODEL_ID => Some(self.vision),
             _ => None,
         }
     }
@@ -908,6 +945,9 @@ impl ModelAliasEntry {
         let context_window = target
             .map(|entry| entry.config.context_window)
             .unwrap_or(DEFAULT_CONTEXT_WINDOW);
+        let max_completion_tokens = target
+            .map(|entry| entry.config.max_completion_tokens)
+            .unwrap_or(context_window);
         let mut value = json!({
             "id": self.id,
             "label": self.label,
@@ -917,7 +957,7 @@ impl ModelAliasEntry {
             "access": target.map(|entry| entry.access.as_str()).unwrap_or("free"),
             "capabilities": target.map(|entry| entry.capabilities.json()).unwrap_or_else(|| ModelCapabilities::chat(false, false).json()),
             "context_window": context_window,
-            "max_completion_tokens": context_window,
+            "max_completion_tokens": max_completion_tokens,
         });
         if let Some(reasoning) = alias_reasoning(self.id, plan) {
             value["reasoning"] = reasoning.json();
@@ -928,6 +968,7 @@ impl ModelAliasEntry {
 
 const DEFAULT_MODEL_CONFIG: ModelConfig = ModelConfig {
     context_window: DEFAULT_CONTEXT_WINDOW,
+    max_completion_tokens: DEFAULT_CONTEXT_WINDOW,
     responses: UNCATALOGED_RESPONSES_MODEL_CONFIG,
     reasoning: None,
     developer_role_as_system: false,
@@ -1166,7 +1207,7 @@ const MODEL_CONFIGS: &[ModelConfigEntry] = &[
         "Amazon Ergo",
         "Ergo",
         "Fast, high-capacity reasoning and tool-use model.",
-        ModelAccessTier::Pro,
+        ModelAccessTier::Free,
         ModelCapabilities::chat(true, false),
         &["New"],
         true,
@@ -1176,6 +1217,9 @@ const MODEL_CONFIGS: &[ModelConfigEntry] = &[
         1_048_576,
         ERGO_RESPONSES_MODEL_CONFIG,
     )
+    // Amazon-FMR/Ergo generation_config.json and inference-ergo's
+    // --override-generation-config cap single-run generation at 128K tokens.
+    .with_max_completion_tokens(131_072)
     .with_reasoning(ERGO_REASONING)
     .in_group(ModelGroup::Fast)
     .with_catalog_provider("maple", ERGO_MODEL_ID)
@@ -1222,9 +1266,11 @@ const MODEL_CONFIGS: &[ModelConfigEntry] = &[
         true,
         false,
         28,
-        262_144,
+        // Tinfoil raised the served window: https://github.com/tinfoilsh/confidential-kimi-k3-1-pro/commit/3f5aa5f48f71
+        1_048_576,
         KIMI_K3_1_PRO_RESPONSES_MODEL_CONFIG,
     )
+    .with_max_completion_tokens(262_144)
     .with_reasoning(KIMI_K3_1_PRO_REASONING)
     .in_group(ModelGroup::Capable)
     .with_developer_role_as_system()
@@ -1259,7 +1305,7 @@ const MODEL_CONFIGS: &[ModelConfigEntry] = &[
         "DeepSeek V4.1 Flash",
         "DeepSeek V4.1 Flash",
         "Long-context multimodal reasoning and tool-use model.",
-        ModelAccessTier::Free,
+        ModelAccessTier::Pro,
         ModelCapabilities::chat(true, true),
         &[],
         true,
@@ -1303,6 +1349,33 @@ const MODEL_CONFIGS: &[ModelConfigEntry] = &[
         &["text"],
         Some("552B"),
         Some("16B"),
+    )),
+    // Ben v4 abliterated Inkling 2 Small on dedicated i02 (1M lossless BF16).
+    // https://huggingface.co/benthecarman/Inkling-2-Small-uncensored/tree/71d34fecf8627cb6bb747574141aebb3141933fb
+    ModelConfigEntry::new(
+        INKLING_2_SMALL_UNCENSORED_MODEL_ID,
+        "Inkling 2 Small Uncensored",
+        "Inkling Uncensored",
+        "Uncensored, 1M-context multimodal reasoning and tool-use model.",
+        ModelAccessTier::Pro,
+        ModelCapabilities::chat(true, true),
+        &["New"],
+        true,
+        true,
+        false,
+        67,
+        1_048_576,
+        INKLING_2_SMALL_RESPONSES_MODEL_CONFIG,
+    )
+    .with_reasoning(INKLING_2_SMALL_REASONING)
+    .in_group(ModelGroup::Uncensored)
+    .with_developer_role_as_system()
+    .with_catalog_provider("maple", INKLING_2_SMALL_UNCENSORED_MODEL_ID)
+    .with_catalog_metadata(ModelCatalogMetadata::new(
+        &["text", "image"],
+        &["text"],
+        Some("594B"),
+        Some("17B"),
     )),
     ModelConfigEntry::new(
         "llama3-3-70b",
@@ -1510,6 +1583,15 @@ pub fn openai_models_response() -> Value {
             "short_name": "Voxtral Small",
         }),
         json!({
+            "id": "qwen-embed-text",
+            "object": "model",
+            "created": 0,
+            "owned_by": "opensecret",
+            "tasks": ["embed"],
+            "display_name": "Qwen3 Embedding 0.6B",
+            "short_name": "Qwen3 Embed",
+        }),
+        json!({
             "id": "nomic-embed-text",
             "object": "model",
             "created": 0,
@@ -1631,8 +1713,12 @@ mod tests {
         assert_eq!(model_context_window("glm-5-3"), 262_144);
         assert_eq!(model_context_window("glm-5-3-flash"), 1_048_576);
         assert_eq!(model_context_window(ERGO_MODEL_ID), 1_048_576);
-        assert_eq!(model_context_window("kimi-k3-1-pro"), 262_144);
+        assert_eq!(model_context_window("kimi-k3-1-pro"), 1_048_576);
         assert_eq!(model_context_window(INKLING_2_SMALL_MODEL_ID), 524_288);
+        assert_eq!(
+            model_context_window(INKLING_2_SMALL_UNCENSORED_MODEL_ID),
+            1_048_576
+        );
         assert_eq!(model_context_window("deepseek-v4-1-flash"), 1_048_576);
         assert_eq!(model_context_window(AUTO_QUICK_MODEL_ID), 1_048_576);
         assert_eq!(model_context_window(AUTO_POWERFUL_MODEL_ID), 262_144);
@@ -1649,6 +1735,7 @@ mod tests {
             (ERGO_MODEL_ID, 1.0, 0.99, None, None),
             ("kimi-k3-1-pro", 1.0, 0.95, None, None),
             (INKLING_2_SMALL_MODEL_ID, 1.0, 1.0, None, None),
+            (INKLING_2_SMALL_UNCENSORED_MODEL_ID, 1.0, 1.0, None, None),
             ("deepseek-v4-1-flash", 1.0, 1.0, None, None),
             (
                 DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
@@ -1924,17 +2011,15 @@ mod tests {
     fn test_catalog_suggests_one_listed_agent_model_on_every_plan() {
         for plan in [ModelPlan::Free, ModelPlan::Paid] {
             let catalog = model_catalog_response(plan);
-            assert_eq!(
-                catalog["defaults"]["agent"], DEEPSEEK_V4_1_FLASH_MODEL_ID,
-                "plan={plan:?}"
-            );
-            let model = catalog_model(&catalog, DEEPSEEK_V4_1_FLASH_MODEL_ID);
+            assert_eq!(catalog["defaults"]["agent"], ERGO_MODEL_ID, "plan={plan:?}");
+            let model = catalog_model(&catalog, ERGO_MODEL_ID);
             assert_eq!(model["enabled"], true);
             assert_eq!(model["deprecated"], false);
             assert_eq!(model["available_in_agent"], true);
             assert_eq!(model["capabilities"]["tool_use"], true);
         }
-        assert!(ModelPlan::Paid.allows_model(DEEPSEEK_V4_1_FLASH_MODEL_ID));
+        assert!(ModelPlan::Free.allows_model(ERGO_MODEL_ID));
+        assert!(ModelPlan::Paid.allows_model(ERGO_MODEL_ID));
     }
 
     /// Maple Work lists its models in the catalog's sections, so a model it
@@ -2060,7 +2145,7 @@ mod tests {
 
         assert_eq!(quick["target_model"], QUICK_MODEL_ID);
         assert_eq!(quick["access"], "free");
-        assert_eq!(quick["capabilities"]["vision"], true);
+        assert_eq!(quick["capabilities"]["vision"], false);
         assert_eq!(powerful["target_model"], GLM_5_3_MODEL_ID);
         assert_eq!(powerful["access"], "pro");
         assert_eq!(powerful["capabilities"]["vision"], false);
@@ -2068,7 +2153,7 @@ mod tests {
 
     #[test]
     fn test_model_plan_enforces_catalog_access_tiers_and_alias_targets() {
-        for model in ["deepseek-v4-1-flash", AUTO_QUICK_MODEL_ID, "unknown-model"] {
+        for model in [ERGO_MODEL_ID, AUTO_QUICK_MODEL_ID, "unknown-model"] {
             assert!(ModelPlan::Free.allows_model(model), "free model: {model}");
             assert!(ModelPlan::Paid.allows_model(model), "paid model: {model}");
         }
@@ -2078,7 +2163,7 @@ mod tests {
             "gpt-oss-safeguard-120b",
             "llama3-3-70b",
             "gemma4-31b",
-            ERGO_MODEL_ID,
+            "deepseek-v4-1-flash",
             "kimi-k3-1-pro",
             DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
             "glm-5-3",
@@ -2173,6 +2258,8 @@ mod tests {
         assert!(data.iter().any(|model| model["id"] == "voxtral-small-24b"));
         assert!(!data.iter().any(|model| model["id"] == "qwen3-tts"));
         assert!(data.iter().any(|model| model["id"] == "voxtral-tts"));
+        assert!(data.iter().any(|model| model["id"] == "qwen-embed-text"));
+        assert!(data.iter().any(|model| model["id"] == "nomic-embed-text"));
     }
 
     #[test]
@@ -2250,7 +2337,7 @@ mod tests {
         assert_eq!(deepseek["provider"], "tinfoil");
         assert_eq!(deepseek["provider_id"], DEEPSEEK_V4_1_FLASH_MODEL_ID);
         assert_eq!(deepseek["display_name"], "DeepSeek V4.1 Flash");
-        assert_eq!(deepseek["access"], "free");
+        assert_eq!(deepseek["access"], "pro");
         assert_eq!(deepseek["context_window"], 1_048_576);
         assert_eq!(deepseek["input_modalities"], json!(["text", "image"]));
         assert_eq!(deepseek["output_modalities"], json!(["text"]));
@@ -2278,7 +2365,7 @@ mod tests {
     }
 
     #[test]
-    fn ergo_catalog_is_fast_new_text_only_and_paid() {
+    fn ergo_catalog_is_fast_new_text_only_and_free() {
         for plan in [ModelPlan::Free, ModelPlan::Paid] {
             let catalog = model_catalog_response(plan);
             let ergo = catalog_model(&catalog, ERGO_MODEL_ID);
@@ -2288,8 +2375,9 @@ mod tests {
             assert_eq!(ergo["short_name"], "Ergo");
             assert_eq!(ergo["group"], "fast");
             assert_eq!(ergo["badges"], json!(["New"]));
-            assert_eq!(ergo["access"], "pro");
+            assert_eq!(ergo["access"], "free");
             assert_eq!(ergo["context_window"], 1_048_576);
+            assert_eq!(ergo["max_completion_tokens"], 131_072);
             assert_eq!(ergo["input_modalities"], json!(["text"]));
             assert_eq!(ergo["output_modalities"], json!(["text"]));
             assert_eq!(ergo["parameter_size"], "1.1T");
@@ -2302,7 +2390,7 @@ mod tests {
             assert_eq!(ergo["available_in_agent"], true);
         }
         assert!(!model_config(ERGO_MODEL_ID).developer_role_as_system);
-        assert!(!ModelPlan::Free.allows_model(ERGO_MODEL_ID));
+        assert!(ModelPlan::Free.allows_model(ERGO_MODEL_ID));
         assert!(ModelPlan::Paid.allows_model(ERGO_MODEL_ID));
     }
 
@@ -2319,6 +2407,22 @@ mod tests {
         assert_eq!(inkling["available_in_agent"], true);
         assert!(!ModelPlan::Free.allows_model(INKLING_2_SMALL_MODEL_ID));
         assert!(ModelPlan::Paid.allows_model(INKLING_2_SMALL_MODEL_ID));
+
+        let inkling_unc = catalog_model(&catalog, INKLING_2_SMALL_UNCENSORED_MODEL_ID);
+        assert_eq!(inkling_unc["group"], "uncensored");
+        assert_eq!(inkling_unc["badges"], json!(["New"]));
+        assert_eq!(inkling_unc["context_window"], 1_048_576);
+        assert_eq!(inkling_unc["provider"], "maple");
+        assert_eq!(
+            inkling_unc["provider_id"],
+            INKLING_2_SMALL_UNCENSORED_MODEL_ID
+        );
+        assert_eq!(inkling_unc["input_modalities"], json!(["text", "image"]));
+        assert_eq!(inkling_unc["capabilities"]["vision"], true);
+        assert_eq!(inkling_unc["capabilities"]["tool_use"], true);
+        assert_eq!(inkling_unc["available_in_agent"], true);
+        assert!(!ModelPlan::Free.allows_model(INKLING_2_SMALL_UNCENSORED_MODEL_ID));
+        assert!(ModelPlan::Paid.allows_model(INKLING_2_SMALL_UNCENSORED_MODEL_ID));
     }
 
     #[test]
@@ -2326,6 +2430,7 @@ mod tests {
         let expected = vec![
             ERGO_MODEL_ID.to_string(),
             INKLING_2_SMALL_MODEL_ID.to_string(),
+            INKLING_2_SMALL_UNCENSORED_MODEL_ID.to_string(),
             KIMI_K3_1_PRO_MODEL_ID.to_string(),
         ];
 
@@ -2350,7 +2455,15 @@ mod tests {
         assert_eq!(kimi["access"], "pro");
         assert_eq!(kimi["display_name"], "Kimi K3.1 Pro");
         assert_eq!(kimi["provider_id"], "kimi-k3-1-pro");
-        assert_eq!(kimi["context_window"], 262_144);
+        assert_eq!(kimi["context_window"], 1_048_576);
+        assert_eq!(kimi["max_completion_tokens"], 262_144);
+        let listed_models = openai_models_response();
+        let listed_kimi = catalog_model(&listed_models, KIMI_K3_1_PRO_MODEL_ID);
+        assert_eq!(listed_kimi["context_window"], kimi["context_window"]);
+        assert_eq!(
+            listed_kimi["max_completion_tokens"],
+            kimi["max_completion_tokens"]
+        );
         assert_eq!(kimi["input_modalities"], json!(["text", "image"]));
         assert_eq!(kimi["output_modalities"], json!(["text"]));
         assert_eq!(kimi["parameter_size"], "2.8T");
@@ -2363,7 +2476,7 @@ mod tests {
         assert!(!has_model(&catalog, "deepseek-v4-flash"));
 
         let deepseek_v41 = catalog_model(&catalog, DEEPSEEK_V4_1_FLASH_MODEL_ID);
-        assert_eq!(deepseek_v41["access"], "free");
+        assert_eq!(deepseek_v41["access"], "pro");
         assert_eq!(deepseek_v41["provider_id"], DEEPSEEK_V4_1_FLASH_MODEL_ID);
         assert_eq!(deepseek_v41["display_name"], "DeepSeek V4.1 Flash");
         assert_eq!(deepseek_v41["context_window"], 1_048_576);
@@ -2392,7 +2505,7 @@ mod tests {
             Option<&'static [&'static str]>,
             Option<&'static str>,
         );
-        let expected: [Expected; 11] = [
+        let expected: [Expected; 12] = [
             (
                 "gpt-oss-120b",
                 true,
@@ -2411,6 +2524,13 @@ mod tests {
             (ERGO_MODEL_ID, true, true, Some(&["high"]), Some("high")),
             (
                 INKLING_2_SMALL_MODEL_ID,
+                true,
+                true,
+                Some(&["xhigh", "high", "medium", "low", "minimal"]),
+                Some("high"),
+            ),
+            (
+                INKLING_2_SMALL_UNCENSORED_MODEL_ID,
                 true,
                 true,
                 Some(&["xhigh", "high", "medium", "low", "minimal"]),
@@ -2464,9 +2584,14 @@ mod tests {
                 .iter()
                 .find(|listed| listed["id"] == model)
                 .expect("listed model");
+            assert!(
+                entry.config.max_completion_tokens > 0
+                    && entry.config.max_completion_tokens <= entry.config.context_window,
+                "{model}"
+            );
             assert_eq!(
                 listed["max_completion_tokens"],
-                json!(entry.config.context_window),
+                json!(entry.config.max_completion_tokens),
                 "{model}"
             );
             match entry.config.reasoning {
@@ -2585,16 +2710,16 @@ mod tests {
 
     #[test]
     fn test_alias_reasoning_is_what_every_candidate_accepts() {
-        // Paid Quick may run on DeepSeek or GLM-5.3-Flash: xhigh and none are
-        // not shared, so neither is promised; Flash's mandatory reasoning wins
-        // and the preferred DeepSeek keeps its default effort.
+        // Paid Quick may run on Amazon Ergo or GLM-5.3-Flash: Ergo's single
+        // mandatory `high` tier is shared with Flash, so `high` is promised
+        // and preferred Ergo keeps its default effort.
         let paid_quick = alias_reasoning(AUTO_QUICK_MODEL_ID, ModelPlan::Paid).unwrap();
         assert_eq!(
             paid_quick.json(),
             json!({
                 "mandatory": true,
                 "default_enabled": true,
-                "supported_efforts": ["max", "high", "low"],
+                "supported_efforts": ["high"],
                 "default_effort": "high"
             })
         );
@@ -2665,7 +2790,8 @@ mod tests {
                 vec![
                     ERGO_MODEL_ID.to_string(),
                     INKLING_2_SMALL_MODEL_ID.to_string(),
-                    KIMI_K3_1_PRO_MODEL_ID.to_string()
+                    INKLING_2_SMALL_UNCENSORED_MODEL_ID.to_string(),
+                    KIMI_K3_1_PRO_MODEL_ID.to_string(),
                 ]
             );
         }
@@ -2684,7 +2810,7 @@ mod tests {
         assert!(
             enabled_api_completion_model_ids().any(|model| model == DEEPSEEK_V4_1_FLASH_MODEL_ID)
         );
-        assert!(ModelPlan::Free.allows_model(DEEPSEEK_V4_1_FLASH_MODEL_ID));
+        assert!(!ModelPlan::Free.allows_model(DEEPSEEK_V4_1_FLASH_MODEL_ID));
         assert!(ModelPlan::Paid.allows_model(DEEPSEEK_V4_1_FLASH_MODEL_ID));
         let catalog = model_catalog_response(ModelPlan::Paid);
         let deepseek = catalog_model(&catalog, DEEPSEEK_V4_1_FLASH_MODEL_ID);
@@ -2704,7 +2830,7 @@ mod tests {
             (
                 ModelPlan::Paid,
                 AUTO_QUICK_MODEL_ID,
-                vec![DEEPSEEK_V4_1_FLASH_MODEL_ID, GLM_5_3_FLASH_MODEL_ID],
+                vec![ERGO_MODEL_ID, GLM_5_3_FLASH_MODEL_ID],
             ),
             (
                 ModelPlan::Paid,
@@ -2722,5 +2848,56 @@ mod tests {
                 Some(candidates)
             );
         }
+    }
+
+    #[test]
+    fn internal_utility_and_vision_aliases_resolve_without_appearing_in_catalogs() {
+        for catalog in [
+            model_catalog_response(ModelPlan::Free),
+            model_catalog_response(ModelPlan::Paid),
+        ] {
+            let alias_ids: Vec<&str> = catalog["aliases"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|entry| entry["id"].as_str())
+                .collect();
+            assert_eq!(alias_ids, vec![AUTO_QUICK_MODEL_ID, AUTO_POWERFUL_MODEL_ID]);
+            assert!(!has_model(&catalog, AUTO_UTILITY_MODEL_ID));
+            assert!(!has_model(&catalog, AUTO_VISION_MODEL_ID));
+        }
+        let openai = openai_models_response();
+        assert!(!has_model(&openai, AUTO_UTILITY_MODEL_ID));
+        assert!(!has_model(&openai, AUTO_VISION_MODEL_ID));
+
+        assert_eq!(
+            resolve_public_model_id(AUTO_UTILITY_MODEL_ID),
+            Some(UTILITY_MODEL_ID)
+        );
+        assert_eq!(
+            resolve_public_model_id(AUTO_VISION_MODEL_ID),
+            Some(VISION_MODEL_ID)
+        );
+        assert!(!ModelPlan::Free.allows_model(AUTO_UTILITY_MODEL_ID));
+        assert!(!ModelPlan::Free.allows_model(AUTO_VISION_MODEL_ID));
+        assert!(ModelPlan::Paid.allows_model(AUTO_UTILITY_MODEL_ID));
+        assert!(ModelPlan::Paid.allows_model(AUTO_VISION_MODEL_ID));
+
+        assert_eq!(
+            auto_model_candidates(ModelSelectionMode::AutoUtility, ModelPlan::Paid),
+            Some(vec![
+                DEEPSEEK_V4_1_FLASH_MODEL_ID,
+                GEMMA4_31B_MODEL_ID,
+                LLAMA3_3_70B_MODEL_ID,
+            ])
+        );
+        assert_eq!(
+            auto_model_candidates(ModelSelectionMode::AutoVision, ModelPlan::Paid),
+            Some(vec![
+                GEMMA4_31B_MODEL_ID,
+                GLM_5_3_FLASH_MODEL_ID,
+                DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            ])
+        );
     }
 }

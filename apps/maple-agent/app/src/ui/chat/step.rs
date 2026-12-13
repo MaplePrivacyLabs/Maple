@@ -100,7 +100,12 @@ pub(super) fn icon_for_tool(name: Option<&str>) -> &'static str {
         Some("web_search") => "globe",
         Some("load_skill") => "puzzle",
         Some(
-            "agent_start" | "agent_send" | "agent_status" | "agent_cancel" | "list_agent_providers",
+            "agent_start"
+            | "agent_send"
+            | "agent_status"
+            | "agent_cancel"
+            | "list_agent_providers"
+            | "list_agent_models",
         ) => "users",
         _ => "wrench",
     }
