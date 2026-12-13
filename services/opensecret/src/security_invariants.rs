@@ -151,22 +151,6 @@ const ENCRYPTED_TABLES_NOT_USER_PRIVATE_STORAGE: &[&str] = &[
     "user_oauth_connections",
 ];
 
-#[test]
-fn entrypoint_validates_db_hostname_after_hardcoded_service_hosts() {
-    let entrypoint = include_str!("../entrypoint.sh");
-    assert_patterns_in_order(
-        entrypoint,
-        &[
-            "echo \"127.0.0.1 api.openai.com\" >> /etc/hosts",
-            "echo \"127.0.0.14 billing.opensecret.cloud\" >> /etc/hosts",
-            "echo \"127.0.0.18 flags.opensecret.cloud\" >> /etc/hosts",
-            "echo \"127.0.0.23 kagi.com\" >> /etc/hosts",
-            "extract_and_validate_db_hostname \"$decoded_db_url\" /etc/hosts",
-            "echo \"127.0.0.1 $DB_HOSTNAME\" >> /etc/hosts",
-        ],
-    );
-}
-
 /// Complement the disposable router tests with wiring checks. Request-body
 /// extraction may still precede admission on some routes. These checks do
 /// not assume that every request is rate-limited before deserialization.

@@ -14,6 +14,24 @@ sed -n \
 # shellcheck source=/dev/null
 source "$work_dir/db_hosts.sh"
 
+# Verify entrypoint.sh appends DB_HOSTNAME after all hardcoded enclave hosts.
+prev_line=0
+for pattern in \
+    'echo "127.0.0.1 api.openai.com" >> /etc/hosts' \
+    'echo "127.0.0.14 billing.opensecret.cloud" >> /etc/hosts' \
+    'echo "127.0.0.18 flags.opensecret.cloud" >> /etc/hosts' \
+    'echo "127.0.0.23 kagi.com" >> /etc/hosts' \
+    'extract_and_validate_db_hostname "$decoded_db_url" /etc/hosts' \
+    'echo "127.0.0.1 $DB_HOSTNAME" >> /etc/hosts'
+do
+    line="$(grep -nF "$pattern" "$entrypoint_path" | head -n 1 | cut -d: -f1)"
+    if [ -z "$line" ] || [ "$line" -le "$prev_line" ]; then
+        echo "expected entrypoint.sh pattern in order: $pattern" >&2
+        exit 1
+    fi
+    prev_line="$line"
+done
+
 hosts_fixture="$work_dir/hosts"
 cat > "$hosts_fixture" <<'EOF'
 127.0.0.1 localhost
