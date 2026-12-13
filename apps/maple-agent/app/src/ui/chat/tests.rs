@@ -5852,6 +5852,34 @@ mod state_tests {
         assert_ne!(names[0], names[1], "the heading's name follows the locale");
     }
 
+    /// Screen readers read the empty screen's privacy note as static text,
+    /// in the words on screen in the chosen language.
+    #[test]
+    fn test_the_empty_privacy_note_is_static_text_read_as_its_words() {
+        use crate::ui::i18n::{TestLocalizationGuard, apply_preference};
+        use gpui::Element;
+        let _locale = TestLocalizationGuard::enable();
+        let mut notes = Vec::new();
+        for locale in ["en", "de"] {
+            apply_preference(Some(locale));
+            let text = tr("chat-empty-private");
+            let note = empty_private_note(text.clone());
+            // GPUI leaves an element without an id out of the tree.
+            assert_eq!(
+                Element::id(&note),
+                Some(gpui::ElementId::from("empty-private")),
+                "{locale}"
+            );
+            assert_eq!(note.a11y_role(), Some(gpui::Role::Label), "{locale}");
+            let mut node = gpui::accesskit::Node::new(gpui::Role::Label);
+            note.write_a11y_info(&mut node);
+            // Static text carries its words as its value.
+            assert_eq!(node.value(), Some(text.as_ref()), "{locale}");
+            notes.push(text);
+        }
+        assert_ne!(notes[0], notes[1], "the note's words follow the locale");
+    }
+
     /// Commands that act on a task, and `/btw`, create the task first on
     /// the empty screen; commands that do not need one run at once.
     #[gpui::test]
