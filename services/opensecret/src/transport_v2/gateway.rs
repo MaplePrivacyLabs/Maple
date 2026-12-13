@@ -28,7 +28,8 @@ use x25519_dalek::{EphemeralSecret, PublicKey};
 
 use crate::{
     web::{
-        attestation_routes::generate_attestation_document, encryption_middleware::TransportSession,
+        attestation_routes::{generate_attestation_document, NsmLane},
+        encryption_middleware::TransportSession,
     },
     ApiError, AppState,
 };
@@ -251,6 +252,15 @@ async fn create_session(
     let client_public_key =
         decode_canonical_fixed::<X25519_PUBLIC_KEY_BYTES>(&payload.client_public_key)?;
 
+    // Reject full-store handshakes before burning X25519/NSM work.
+    if !state
+        .sessions
+        .has_capacity()
+        .map_err(map_session_insert_error)?
+    {
+        return Err(OuterError::Unavailable);
+    }
+
     let server_secret = EphemeralSecret::random();
     let server_public_key = PublicKey::from(&server_secret).to_bytes();
     let transcript = HandshakeTranscript::new(challenge, client_public_key, server_public_key);
@@ -260,6 +270,7 @@ async fn create_session(
 
     let attestation_document = generate_attestation_document(
         Arc::clone(&state.app_state),
+        NsmLane::SessionHandshake,
         NsmRequest::Attestation {
             user_data: Some(ByteBuf::from(attestation_user_data(&client_public_key))),
             public_key: Some(ByteBuf::from(server_public_key.to_vec())),

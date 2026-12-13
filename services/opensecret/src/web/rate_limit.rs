@@ -74,7 +74,9 @@ pub(crate) struct Policy {
     /// How long a key stays blocked after it reaches the limit. `None` blocks
     /// only until the oldest admission leaves the window.
     pub(crate) cooldown: Option<Duration>,
-    /// Keys retained at once. A live key is never evicted to admit a new one.
+    /// Keys retained at once. Active blocks and at-limit buckets are never
+    /// evicted; when full, lowest-pressure unblocked buckets are evicted first
+    /// so throwaway-account floods cannot lock out legitimate callers with 503.
     pub(crate) max_keys: usize,
 }
 
@@ -121,6 +123,19 @@ struct Bucket {
     admitted: VecDeque<Instant>,
     blocked_until: Option<Instant>,
     retain_until: Instant,
+}
+
+impl Bucket {
+    fn is_actively_blocked(&self, now: Instant) -> bool {
+        self.blocked_until.is_some_and(|until| until > now)
+    }
+
+    fn live_admissions(&self, now: Instant, window: Duration) -> usize {
+        self.admitted
+            .iter()
+            .filter(|time| now.duration_since(**time) < window)
+            .count()
+    }
 }
 
 pub(crate) struct Limiter {
@@ -186,11 +201,33 @@ impl Limiter {
             max_keys,
         } = self.policy;
         if !buckets.contains_key(&key) && buckets.len() >= max_keys {
-            // Reclaim only expired state. Evicting a live bucket would let new
-            // keys reset another key's limit or active block.
+            // First reclaim expired buckets.
             buckets.retain(|_, bucket| bucket.retain_until > now);
             if buckets.len() >= max_keys {
-                return Err(ApiError::ServiceUnavailable);
+                // Never evict an actively blocked or at-limit bucket (that would
+                // let a flood reset an active rate limit), but evict the
+                // lowest-pressure unblocked bucket so throwaway-key saturation
+                // cannot lock out all new callers with 503.
+                let victim = buckets
+                    .iter()
+                    .filter_map(|(&existing_key, bucket)| {
+                        if bucket.is_actively_blocked(now) {
+                            return None;
+                        }
+                        let live = bucket.live_admissions(now, window);
+                        if live >= limit {
+                            return None;
+                        }
+                        Some((existing_key, live, bucket.retain_until))
+                    })
+                    .min_by_key(|&(_, live, retain_until)| (live, retain_until))
+                    .map(|(existing_key, _, _)| existing_key);
+
+                if let Some(victim_key) = victim {
+                    buckets.remove(&victim_key);
+                } else {
+                    return Err(ApiError::ServiceUnavailable);
+                }
             }
         }
         let bucket = buckets.entry(key).or_insert_with(|| Bucket {
@@ -699,5 +736,63 @@ mod tests {
             )
             .unwrap();
         check_at(&limiter, key, now + Duration::from_secs(60)).unwrap();
+    }
+
+    #[test]
+    fn capacity_evicts_lowest_pressure_unblocked_bucket_instead_of_global_503() {
+        let limiter = rolling(5, INFERENCE_WINDOW, 3);
+        let low_old = Uuid::new_v4();
+        let low_newer = Uuid::new_v4();
+        let busy = Uuid::new_v4();
+        let newcomer = Uuid::new_v4();
+        let now = Instant::now();
+
+        // Fill all 3 slots with unblocked buckets of varying pressure/age.
+        check_at(&limiter, low_old, now).unwrap();
+        check_at(&limiter, low_newer, now + Duration::from_secs(1)).unwrap();
+        for _ in 0..4 {
+            check_at(&limiter, busy, now + Duration::from_secs(2)).unwrap();
+        }
+
+        // A new legitimate caller must be admitted by evicting `low_old`
+        // (fewest admissions, earliest expiry) rather than returning 503.
+        check_at(&limiter, newcomer, now + Duration::from_secs(3)).unwrap();
+        let buckets = limiter.buckets.lock().unwrap();
+        assert_eq!(buckets.len(), 3);
+        assert!(!buckets.contains_key(&Key::account(low_old)));
+        assert!(buckets.contains_key(&Key::account(low_newer)));
+        assert!(buckets.contains_key(&Key::account(busy)));
+        assert!(buckets.contains_key(&Key::account(newcomer)));
+    }
+
+    #[test]
+    fn capacity_eviction_never_evicts_at_limit_or_blocked_buckets() {
+        let limiter = rolling(2, INFERENCE_WINDOW, 2);
+        let at_limit = Uuid::new_v4();
+        let unblocked = Uuid::new_v4();
+        let newcomer_a = Uuid::new_v4();
+        let newcomer_b = Uuid::new_v4();
+        let now = Instant::now();
+
+        // `at_limit` reaches its cap (2/2) without yet receiving a 429;
+        // `unblocked` has only 1/2.
+        check_at(&limiter, at_limit, now).unwrap();
+        check_at(&limiter, at_limit, now).unwrap();
+        check_at(&limiter, unblocked, now + Duration::from_secs(1)).unwrap();
+
+        // `newcomer_a` must evict `unblocked`, never `at_limit`.
+        check_at(&limiter, newcomer_a, now + Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            retry_seconds(check_at(&limiter, at_limit, now + Duration::from_secs(2))),
+            58
+        );
+
+        // Once `newcomer_a` also reaches its cap, every slot is protected, so
+        // `newcomer_b` fails closed with 503 rather than resetting a cap.
+        check_at(&limiter, newcomer_a, now + Duration::from_secs(2)).unwrap();
+        assert!(matches!(
+            check_at(&limiter, newcomer_b, now + Duration::from_secs(3)),
+            Err(ApiError::ServiceUnavailable)
+        ));
     }
 }

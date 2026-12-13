@@ -561,17 +561,18 @@ pub async fn password_reset_request(
             }
             // Past the account's budget, answer exactly as usual but create
             // no further request and send no further email. This also bounds
-            // how many reset codes can be live for one account.
-            if data
-                .rate_limits
-                .password_reset_request
-                .check(user.uuid)
-                .is_err()
-            {
-                let response = json!({
-                    "message": "If an account with that email exists, we have sent a password reset link."
-                });
-                return encrypt_response(&data, &session_id, &response).await;
+            // how many reset codes can be live for one account. Propagate
+            // capacity/internal failures instead of silently claiming an email
+            // was sent.
+            match data.rate_limits.password_reset_request.check(user.uuid) {
+                Ok(()) => {}
+                Err(ApiError::RateLimited { .. }) => {
+                    let response = json!({
+                        "message": "If an account with that email exists, we have sent a password reset link."
+                    });
+                    return encrypt_response(&data, &session_id, &response).await;
+                }
+                Err(err) => return Err(err),
             }
         }
         Err(DBError::UserNotFound) => {
