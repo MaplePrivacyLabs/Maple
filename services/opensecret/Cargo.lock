@@ -2647,6 +2647,7 @@ dependencies = [
  "hmac 0.12.1",
  "jsonwebtoken",
  "jwt-compact",
+ "ml-kem",
  "oauth2",
  "password-auth",
  "proptest",
