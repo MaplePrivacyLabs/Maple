@@ -1,14 +1,16 @@
 #[cfg(feature = "cli")]
-use clap::Parser;
+use clap::{builder::TypedValueParser, error::ErrorKind, Arg, Command, Parser};
 use maple_sdk::{ClientApp, Pcr0Environment, TransportV2CacheNamespaceRoot};
 use serde::Serialize;
-use std::{net::SocketAddr, time::Duration};
+#[cfg(feature = "cli")]
+use std::ffi::OsStr;
+use std::{fmt, net::SocketAddr, time::Duration};
 
 pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 300;
 // Leave room for the backend's 300s provider-idle error to reach the client.
 pub const DEFAULT_STREAM_IDLE_TIMEOUT_SECS: u64 = 360;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[cfg_attr(feature = "cli", derive(Parser))]
 #[cfg_attr(feature = "cli", command(name = "maple-proxy"))]
 #[cfg_attr(
@@ -63,7 +65,15 @@ pub struct Config {
     pub pcr0_environment: Pcr0Environment,
 
     /// Default API key for Maple/OpenSecret (can be overridden by client Authorization header)
-    #[cfg_attr(feature = "cli", arg(long, env = "MAPLE_API_KEY"))]
+    #[cfg_attr(
+        feature = "cli",
+        arg(
+            long,
+            env = "MAPLE_API_KEY",
+            hide_env_values = true,
+            value_parser = RedactedStringValueParser
+        )
+    )]
     pub default_api_key: Option<String>,
 
     /// Stable client secret used to namespace provider cache entries.
@@ -76,7 +86,8 @@ pub struct Config {
         arg(
             long,
             env = "MAPLE_CACHE_NAMESPACE_ROOT",
-            value_parser = parse_cache_namespace_root
+            hide_env_values = true,
+            value_parser = CacheNamespaceRootValueParser
         )
     )]
     pub cache_namespace_root: Option<TransportV2CacheNamespaceRoot>,
@@ -112,6 +123,41 @@ pub struct Config {
         )
     )]
     pub stream_idle_timeout_secs: u64,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            client_app,
+            host,
+            port,
+            backend_url,
+            pcr0_environment,
+            default_api_key,
+            cache_namespace_root,
+            debug,
+            enable_cors,
+            request_timeout_secs,
+            stream_idle_timeout_secs,
+        } = self;
+
+        f.debug_struct("Config")
+            .field("client_app", client_app)
+            .field("host", host)
+            .field("port", port)
+            .field("backend_url", backend_url)
+            .field("pcr0_environment", pcr0_environment)
+            .field(
+                "default_api_key",
+                &default_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("cache_namespace_root", cache_namespace_root)
+            .field("debug", debug)
+            .field("enable_cors", enable_cors)
+            .field("request_timeout_secs", request_timeout_secs)
+            .field("stream_idle_timeout_secs", stream_idle_timeout_secs)
+            .finish()
+    }
 }
 
 impl Config {
@@ -219,10 +265,76 @@ fn parse_pcr0_environment(value: &str) -> Result<Pcr0Environment, String> {
 }
 
 #[cfg(feature = "cli")]
-fn parse_cache_namespace_root(value: &str) -> Result<TransportV2CacheNamespaceRoot, String> {
-    TransportV2CacheNamespaceRoot::from_base64(value).map_err(|_| {
-        "cache namespace root must be canonical padded base64 for exactly 32 bytes".to_string()
-    })
+#[derive(Clone, Debug)]
+struct RedactedStringValueParser;
+
+#[cfg(feature = "cli")]
+impl TypedValueParser for RedactedStringValueParser {
+    type Value = String;
+
+    fn parse_ref(
+        &self,
+        cmd: &Command,
+        arg: Option<&Arg>,
+        value: &OsStr,
+    ) -> Result<Self::Value, clap::Error> {
+        value.to_str().map(str::to_owned).ok_or_else(|| {
+            redacted_secret_value_error(
+                cmd,
+                arg,
+                ErrorKind::InvalidUtf8,
+                "secret value must be valid UTF-8",
+            )
+        })
+    }
+}
+
+#[cfg(feature = "cli")]
+#[derive(Clone, Debug)]
+struct CacheNamespaceRootValueParser;
+
+#[cfg(feature = "cli")]
+impl TypedValueParser for CacheNamespaceRootValueParser {
+    type Value = TransportV2CacheNamespaceRoot;
+
+    fn parse_ref(
+        &self,
+        cmd: &Command,
+        arg: Option<&Arg>,
+        value: &OsStr,
+    ) -> Result<Self::Value, clap::Error> {
+        let Some(value) = value.to_str() else {
+            return Err(redacted_secret_value_error(
+                cmd,
+                arg,
+                ErrorKind::InvalidUtf8,
+                "cache namespace root must be canonical padded base64 for exactly 32 bytes",
+            ));
+        };
+
+        TransportV2CacheNamespaceRoot::from_base64(value).map_err(|_| {
+            redacted_secret_value_error(
+                cmd,
+                arg,
+                ErrorKind::ValueValidation,
+                "cache namespace root must be canonical padded base64 for exactly 32 bytes",
+            )
+        })
+    }
+}
+
+#[cfg(feature = "cli")]
+fn redacted_secret_value_error(
+    cmd: &Command,
+    arg: Option<&Arg>,
+    kind: ErrorKind,
+    reason: &str,
+) -> clap::Error {
+    let message = match arg {
+        Some(arg) => format!("invalid value for '{arg}': {reason}"),
+        None => reason.to_string(),
+    };
+    cmd.clone().error(kind, message)
 }
 
 #[derive(Debug, Serialize)]
@@ -407,6 +519,23 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(error.kind(), ErrorKind::ValueValidation);
+        assert!(
+            !error.to_string().contains(unpadded),
+            "validation error leaked rejected value: {error}"
+        );
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn cache_namespace_root_validation_error_redacts_secret_value() {
+        let secret = "synthetic-bad-cache-root-secret-value";
+        let error =
+            Config::try_parse_from(["maple-proxy", "--cache-namespace-root", secret]).unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::ValueValidation);
+        let rendered = error.to_string();
+        assert!(rendered.contains("canonical padded base64 for exactly 32 bytes"));
+        assert!(!rendered.contains(secret));
     }
 
     #[test]
@@ -438,6 +567,21 @@ mod tests {
         let debug = format!("{config:?}");
         assert!(!debug.contains(CACHE_NAMESPACE_ROOT_BASE64));
         assert!(debug.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn default_api_key_is_redacted_from_config_debug_output() {
+        let secret = "sk-test-synthetic-api-key-do-not-leak";
+        let config = Config::new(
+            "127.0.0.1".to_string(),
+            8080,
+            "https://enclave.trymaple.ai".to_string(),
+        )
+        .with_api_key(secret.to_string());
+
+        let debug = format!("{config:?}");
+        assert!(!debug.contains(secret));
+        assert!(debug.contains("default_api_key: Some(\"[REDACTED]\")"));
     }
 
     #[test]
