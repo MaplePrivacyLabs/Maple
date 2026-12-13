@@ -117,9 +117,6 @@ impl SettingsScreen {
         self.billing.loads = self.billing.loads.wrapping_add(1);
         self.billing.status_pending += 1;
         self.load_credit_balance(cx);
-        if self.section == Section::Usage {
-            self.load_usage_flag(cx);
-        }
         let backend = self.backend.clone();
         let user_id = self.user_id.clone();
         self.call_presented(

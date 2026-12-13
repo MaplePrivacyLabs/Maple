@@ -15,8 +15,6 @@ const RESPONSES_COMPACTION_CACHE_TTL: Duration = Duration::from_secs(30);
 
 // Keep canonical feature-flag keys together so callers do not duplicate
 // externally configured identifiers.
-#[allow(dead_code)]
-pub const AGENT_FEATURE_FLAG_KEY: &str = "agent";
 pub const RESPONSES_COMPACTION_FEATURE_FLAG_KEY: &str = "responses_compaction";
 
 #[derive(Debug, thiserror::Error)]

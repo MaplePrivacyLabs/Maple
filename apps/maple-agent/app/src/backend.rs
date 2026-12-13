@@ -275,7 +275,6 @@ operations! {
     [dispatch_only] start_checkout(user_id: (&str), product_id: (String)) -> ();
     [dispatch_only] api_credit_balance(user_id: (&str)) -> i64;
     [dispatch_only] purchase_api_credits(user_id: (&str), method: (crate::billing::PaymentMethod), credits: (u64)) -> ();
-    [dispatch_only] usage_page_enabled(user_id: (&str)) -> bool;
     [dispatch_only] usage_summary(user_id: (&str), query: (crate::billing::UsageQuery)) -> crate::billing::UsageSummary;
     [dispatch_only] usage_requests(user_id: (&str), cursor: (Option<String>), limit: (u32)) -> crate::billing::UsageRequestsPage;
     [dispatch_only] usage_prices() -> crate::billing::UsagePrices;
@@ -1026,16 +1025,6 @@ async fn dispatch_inner_presented(
                     .await?,
             )
             .map_err(|_| HostFailure::new("response-encoding", "Could not encode host response"));
-        }
-        "usage_page_enabled" => {
-            let (user_id,): (String,) = serde_json::from_value(request.params).map_err(|_| {
-                HostFailure::new("request-parameters", "Invalid host request parameters")
-            })?;
-            backend.authorize_account_presented(&user_id)?;
-            return serde_json::to_value(backend.usage_page_enabled_presented(&user_id).await?)
-                .map_err(|_| {
-                    HostFailure::new("response-encoding", "Could not encode host response")
-                });
         }
         "usage_summary" => {
             let (user_id, query): (String, crate::billing::UsageQuery) =

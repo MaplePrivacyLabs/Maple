@@ -19,12 +19,6 @@ import { MapleWordmark } from "@/components/MapleWordmark";
 import { Input } from "./ui/input";
 import { useSelectedProjectState, useSidebarSearchState } from "@/state/useLocalState";
 import { SIDEBAR_MAX_WIDTH_CLASS, SIDEBAR_WIDTH_CLASS } from "@/constants/layout";
-import { isTauriDesktop } from "@/utils/platform";
-import { useOpenSecret } from "@mapleai/sdk";
-import { FEATURE_FLAGS, flagsClient } from "@/services/flags";
-import { rememberWorkspaceMode } from "@/services/workspaceModePreference";
-import { WorkspaceModeSwitch, type WorkspaceMode } from "@/components/WorkspaceModeSwitch";
-import { usePersistentHomeNavigation } from "@/contexts/PersistentHomeNavigationContext";
 import { useChatRuntimeStore } from "@/contexts/ChatRuntimeContext";
 import { resumeOrCreateChatDraftKey } from "@/services/chatDraftSelection";
 import {
@@ -35,20 +29,15 @@ import {
 export function Sidebar({
   chatId,
   isOpen,
-  mode = "chat",
   onToggle
 }: {
   chatId?: string;
   isOpen: boolean;
-  mode?: WorkspaceMode;
   onToggle: () => void;
 }) {
   const router = useRouter();
   const location = useLocation();
-  const { returnToHome } = usePersistentHomeNavigation();
-  const os = useOpenSecret();
   const runtimeStore = useChatRuntimeStore<unknown, unknown>();
-  const userId = os.auth.user?.user.id;
   const { searchQuery, setSearchQuery, isSearchVisible, setIsSearchVisible } =
     useSidebarSearchState();
   const { setSelectedProjectId } = useSelectedProjectState();
@@ -57,8 +46,6 @@ export function Sidebar({
   // Multi-select state
   const [isSelectionMode, setIsSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-  const [pendingWorkspaceMode, setPendingWorkspaceMode] = useState<WorkspaceMode | null>(null);
-  const workspaceModeNavigationStartedRef = useRef(false);
 
   // Enter selection mode when items are selected (e.g., via long press)
   useEffect(() => {
@@ -116,44 +103,6 @@ export function Sidebar({
     }
   }
 
-  async function completeWorkspaceModeChange(nextMode: WorkspaceMode) {
-    if (workspaceModeNavigationStartedRef.current) return;
-    workspaceModeNavigationStartedRef.current = true;
-
-    if (nextMode === "chat") {
-      returnToHome({ replace: false });
-      rememberWorkspaceMode(nextMode);
-      return;
-    }
-
-    try {
-      await router.navigate({ to: "/agent" });
-      rememberWorkspaceMode(nextMode);
-    } catch (error) {
-      workspaceModeNavigationStartedRef.current = false;
-      setPendingWorkspaceMode(null);
-      console.error("Navigation failed:", error);
-    }
-  }
-
-  function switchWorkspaceMode(nextMode: WorkspaceMode) {
-    if (pendingWorkspaceMode !== null) {
-      if (nextMode === mode) setPendingWorkspaceMode(null);
-      return;
-    }
-
-    if (nextMode === mode) return;
-
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      // Navigate after the radio's change event. A history push from inside that
-      // handler changes the URL without the router matching the new location.
-      window.setTimeout(() => void completeWorkspaceModeChange(nextMode), 0);
-      return;
-    }
-
-    setPendingWorkspaceMode(nextMode);
-  }
-
   const toggleSearch = () => {
     setIsSearchVisible(!isSearchVisible);
     if (!isSearchVisible) {
@@ -183,39 +132,6 @@ export function Sidebar({
   const isMobile = useIsMobile();
   const isLandscapeMobile = useIsLandscapeMobile();
   const isCompactLayout = isMobile || isLandscapeMobile;
-  const agentModeAvailable = isTauriDesktop();
-  const [agentModeFlag, setAgentModeFlag] = useState<{
-    userId: string;
-    enabled: boolean;
-  } | null>(null);
-  // Chat and Agent mount separate Sidebar instances. Seed a remount from the existing,
-  // user-scoped flag cache while this instance revalidates in the background.
-  const cachedAgentModeEnabled = userId
-    ? flagsClient.peekIsEnabled(userId, FEATURE_FLAGS.AGENT_MODE)
-    : undefined;
-  const agentModeEnabled =
-    agentModeFlag !== null && agentModeFlag.userId === userId
-      ? agentModeFlag.enabled
-      : cachedAgentModeEnabled;
-  const showAgentMode = agentModeAvailable && agentModeEnabled === true;
-  const isAgentMode = mode === "agent";
-
-  useEffect(() => {
-    if (!agentModeAvailable || !userId) return;
-
-    let disposed = false;
-    void flagsClient.isEnabled(userId, FEATURE_FLAGS.AGENT_MODE).then(
-      (enabled) => {
-        if (!disposed) setAgentModeFlag({ userId, enabled });
-      },
-      (error: unknown) => {
-        console.warn("Unable to load optional feature flags; keeping them hidden.", error);
-      }
-    );
-    return () => {
-      disposed = true;
-    };
-  }, [agentModeAvailable, userId]);
 
   // Modified click outside handler to ignore clicks in dropdowns and dialogs
   // Only applies on mobile - desktop users use the toggle button
@@ -259,11 +175,6 @@ export function Sidebar({
         // Prevent updates if component unmounted
         if (!isMountedRef.current) return;
 
-        const resolvedPath = window.location.pathname;
-        const isWorkspaceModeTransition =
-          (isAgentMode && resolvedPath === "/") || (!isAgentMode && resolvedPath === "/agent");
-        if (isWorkspaceModeTransition) return;
-
         // Double-check conditions after async boundary
         if (isOpen && isCompactLayout) {
           onToggle();
@@ -274,7 +185,7 @@ export function Sidebar({
     return () => {
       unsubscribe();
     };
-  }, [router, isOpen, onToggle, isCompactLayout, isAgentMode]);
+  }, [router, isOpen, onToggle, isCompactLayout]);
 
   return (
     <div
@@ -306,42 +217,27 @@ export function Sidebar({
               <PanelLeft className="h-4 w-4" />
             </button>
           </div>
-          {(showAgentMode || isAgentMode) && (
-            <div className="mb-2 px-8">
-              <WorkspaceModeSwitch
-                mode={pendingWorkspaceMode ?? mode}
-                onModeChange={switchWorkspaceMode}
-                onModeTransitionEnd={(nextMode) => {
-                  if (nextMode === pendingWorkspaceMode) {
-                    void completeWorkspaceModeChange(nextMode);
-                  }
-                }}
-              />
-            </div>
-          )}
-          {!isAgentMode && (
-            <div className="flex flex-col gap-2 px-4">
-              <button
-                type="button"
-                className="flex w-full items-center justify-start gap-2 py-1.5 pr-1 pl-0 text-sm text-[hsl(var(--maple-primary-strong))] transition-colors hover:text-[hsl(var(--maple-primary))] dark:text-[hsl(var(--maple-primary))] dark:hover:text-[hsl(var(--maple-primary-strong))]"
-                onClick={() => void addChat()}
-              >
-                <SquarePenIcon className="h-4 w-4 shrink-0" />
-                New Chat
-              </button>
-              <button
-                type="button"
-                className="flex w-full items-center justify-start gap-2 py-1.5 pr-1 pl-0 text-sm text-foreground hover:text-foreground/70 transition-colors"
-                onClick={toggleSearch}
-                aria-label={isSearchVisible ? "Hide search" : "Search chat history"}
-              >
-                <Search className="h-4 w-4" />
-                Search
-              </button>
-            </div>
-          )}
+          <div className="flex flex-col gap-2 px-4">
+            <button
+              type="button"
+              className="flex w-full items-center justify-start gap-2 py-1.5 pr-1 pl-0 text-sm text-[hsl(var(--maple-primary-strong))] transition-colors hover:text-[hsl(var(--maple-primary))] dark:text-[hsl(var(--maple-primary))] dark:hover:text-[hsl(var(--maple-primary-strong))]"
+              onClick={() => void addChat()}
+            >
+              <SquarePenIcon className="h-4 w-4 shrink-0" />
+              New Chat
+            </button>
+            <button
+              type="button"
+              className="flex w-full items-center justify-start gap-2 py-1.5 pr-1 pl-0 text-sm text-foreground hover:text-foreground/70 transition-colors"
+              onClick={toggleSearch}
+              aria-label={isSearchVisible ? "Hide search" : "Search chat history"}
+            >
+              <Search className="h-4 w-4" />
+              Search
+            </button>
+          </div>
         </div>
-        {!isAgentMode && isSelectionMode && (
+        {isSelectionMode && (
           <div className="mb-2 space-y-2 px-4">
             <div className="flex items-center gap-2">
               <Button
@@ -381,7 +277,7 @@ export function Sidebar({
             </div>
           </div>
         )}
-        {!isAgentMode && isSearchVisible && (
+        {isSearchVisible && (
           <div className="relative transition-all duration-200 ease-in-out px-4">
             <Input
               ref={searchInputRef}
@@ -405,34 +301,30 @@ export function Sidebar({
             )}
           </div>
         )}
-        {isAgentMode ? (
-          <div className="flex-1" />
-        ) : (
-          <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-            <nav
-              ref={historyContainerRef}
-              className="sidebar-scrollbar relative flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto overflow-x-clip pl-4 pr-2 pt-5 md:px-4"
-            >
-              <ChatHistoryList
-                currentChatId={chatId}
-                searchQuery={searchQuery}
-                isMobile={isCompactLayout}
-                isSelectionMode={isSelectionMode}
-                onExitSelectionMode={exitSelectionMode}
-                selectedIds={selectedIds}
-                onSelectionChange={setSelectedIds}
-                containerRef={historyContainerRef}
-              />
-              {/* Real empty tail so the last row sits in clear space — no overlay on hit targets */}
-              <div aria-hidden className="min-h-[7.5rem] shrink-0 bg-transparent" />
-            </nav>
-            {/* Bottom scroll fade */}
-            <div
-              aria-hidden
-              className="pointer-events-none absolute bottom-0 left-0 z-[8] h-8 w-[calc(100%-10px)] max-w-full bg-gradient-to-b from-transparent to-muted/75 dark:to-[hsl(var(--sidebar)/0.75)]"
+        <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+          <nav
+            ref={historyContainerRef}
+            className="sidebar-scrollbar relative flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto overflow-x-clip pl-4 pr-2 pt-5 md:px-4"
+          >
+            <ChatHistoryList
+              currentChatId={chatId}
+              searchQuery={searchQuery}
+              isMobile={isCompactLayout}
+              isSelectionMode={isSelectionMode}
+              onExitSelectionMode={exitSelectionMode}
+              selectedIds={selectedIds}
+              onSelectionChange={setSelectedIds}
+              containerRef={historyContainerRef}
             />
-          </div>
-        )}
+            {/* Real empty tail so the last row sits in clear space — no overlay on hit targets */}
+            <div aria-hidden className="min-h-[7.5rem] shrink-0 bg-transparent" />
+          </nav>
+          {/* Bottom scroll fade */}
+          <div
+            aria-hidden
+            className="pointer-events-none absolute bottom-0 left-0 z-[8] h-8 w-[calc(100%-10px)] max-w-full bg-gradient-to-b from-transparent to-muted/75 dark:to-[hsl(var(--sidebar)/0.75)]"
+          />
+        </div>
         <div className="w-full border-t border-border/25 px-4 pb-4 pt-2">
           <AccountMenu />
         </div>

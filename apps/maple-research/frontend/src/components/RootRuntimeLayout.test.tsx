@@ -259,7 +259,7 @@ describe("RootRuntimeLayout", () => {
       renderer.update(
         <RootRuntimeLayout
           userId="user-a"
-          pathname="/agent"
+          pathname="/settings/usage"
           authenticatedHome={null}
           routeContent={<ChatStoreProbe onStore={(store) => routeStores.push(store)} />}
           accountScopedUi={null}

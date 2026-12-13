@@ -2497,19 +2497,6 @@ impl LocalBackend {
         })
     }
 
-    /// Whether the account sees the full Usage page. The web app reads the
-    /// same flag; when the flag service can't be reached the page stays thin.
-    pub async fn usage_page_enabled_presented(&self, user_id: &str) -> Result<bool, HostFailure> {
-        // Flags belong to a signed-in account.
-        self.session_for(user_id).await?;
-        crate::flags::is_enabled(user_id, crate::flags::USAGE_PAGE)
-            .await
-            .map_err(|error| {
-                log::warn!("Could not load feature flags: {error}");
-                HostFailure::new("usage-flags", "Could not load feature flags")
-            })
-    }
-
     /// Usage history for the Usage page: daily and monthly rows for the
     /// range, and the billing window's daily credits when the query names it.
     pub async fn usage_summary_presented(
@@ -2690,11 +2677,6 @@ impl LocalBackend {
         credits: u64,
     ) -> Result<(), String> {
         self.purchase_api_credits_presented(user_id, method, credits)
-            .await
-            .map_err(|failure| failure.message)
-    }
-    pub async fn usage_page_enabled(&self, user_id: &str) -> Result<bool, String> {
-        self.usage_page_enabled_presented(user_id)
             .await
             .map_err(|failure| failure.message)
     }

@@ -9,9 +9,7 @@ Research chat uses the TypeScript Maple SDK with the Responses and
 Conversations APIs on web, desktop, and mobile; native OAuth uses the Rust Maple
 SDK through Tauri. The local OpenAI-compatible proxy is a separate user-facing
 desktop service. Agent work lives in Maple Work
-([`apps/maple-agent/`](../maple-agent/README.md)). On desktop, users with the
-`agent_mode` flag see a sidebar Chat | Agent switch; its Agent page only points
-them to Maple Work.
+([`apps/maple-agent/`](../maple-agent/README.md)).
 
 The Maple SDK source and its upstream Git history live under
 [`sdk/`](../../sdk/README.md). Research builds both the TypeScript and Rust SDKs

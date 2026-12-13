@@ -5827,7 +5827,6 @@ export function UnifiedChat({ isVisible = true }: { isVisible?: boolean }) {
       data-generating={isGenerating ? "true" : "false"}
       isCompactLayout={isCompactLayout}
       isOpen={isSidebarOpen}
-      mode="chat"
       onOpenChange={setIsSidebarOpen}
       onTransitionChange={setIsSidebarTransitioning}
       sidebar={<Sidebar chatId={chatId} isOpen={isSidebarOpen} onToggle={toggleSidebar} />}

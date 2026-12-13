@@ -16,18 +16,13 @@ OpenSecret is its required backend. Keep these runtime paths distinct:
   on desktop and mobile.
 - Local proxy: a separate user-facing OpenAI-compatible relay (desktop only).
   Research chat does not internally route through it.
-- Agent: on desktop, the `agent_mode` flag shows the sidebar Chat | Agent
-  switch, and `/agent` renders a static page pointing to Maple Work. Agent
-  features belong in `apps/maple-agent/`; Research has no agent runtime, and
-  its `maple acp` subcommand only prints where agent connections moved and
-  exits with status 1. The page tells users their Agent Mode tasks are still
-  on the computer and open in Maple v3.4.5, so never read, migrate, or delete
-  that data: the `agent/` directories under the app config and local-data
-  roots, the `acp/` directory under local data, and the Agent `localStorage`
-  keys. Sign-out, history clearing, and account deletion leave it in place.
-  The exception is Research's own Chat | Agent preference (`workspaceMode`):
-  it is restored at launch and set back to Chat on sign-out and account
-  deletion.
+- Agent: agent features belong in `apps/maple-agent/`; Research has no agent
+  runtime, and its `maple acp` subcommand only prints where agent connections
+  moved and exits with status 1. Never read, migrate, or delete legacy Agent
+  Mode data from Maple v3.4.5: the `agent/` directories under the app config
+  and local-data roots, the `acp/` directory under local data, and the Agent
+  `localStorage` keys. Sign-out, history clearing, and account deletion leave
+  it in place.
 
 The OpenSecret SDK source lives under `sdk/`. Research independently selects
 published TypeScript and Rust versions in its manifests and lockfiles; local

@@ -27,7 +27,6 @@ import {
   sidebarDragUpdate,
   sidebarMaximumWidth
 } from "@/services/sidebarWidth";
-import type { WorkspaceMode } from "@/services/workspaceModePreference";
 import { cn } from "@/utils/utils";
 
 const COLLAPSE_TRANSITION_MS = 150;
@@ -44,7 +43,6 @@ type ResizableSidebarLayoutProps = Omit<HTMLAttributes<HTMLDivElement>, "childre
   children: ReactNode;
   isCompactLayout: boolean;
   isOpen: boolean;
-  mode: WorkspaceMode;
   onOpenChange: (isOpen: boolean) => void;
   onTransitionChange?: (isTransitioning: boolean) => void;
   sidebar: ReactElement<React.ComponentProps<typeof Sidebar>>;
@@ -72,7 +70,6 @@ type SidebarResizeHandleProps = {
   isVisuallyCollapsed: boolean;
   layoutWidthPx: number;
   maximumWidthPx: number;
-  mode: WorkspaceMode;
   onCommit: (widthPx: number) => void;
   onDragPresentationChange: (presentation: SidebarDragPresentation) => void;
   onOpenChange: (isOpen: boolean) => void;
@@ -114,7 +111,6 @@ export function ResizableSidebarLayout({
   className,
   isCompactLayout,
   isOpen,
-  mode,
   onOpenChange,
   onTransitionChange,
   sidebar,
@@ -255,7 +251,6 @@ export function ResizableSidebarLayout({
         isVisuallyCollapsed={dragPresentation.collapsed}
         layoutWidthPx={layoutWidthPx}
         maximumWidthPx={maximumWidthPx}
-        mode={mode}
         onCommit={handleCommit}
         onDragPresentationChange={setDragPresentation}
         onOpenChange={onOpenChange}
@@ -276,7 +271,6 @@ function SidebarResizeHandle({
   isVisuallyCollapsed,
   layoutWidthPx,
   maximumWidthPx,
-  mode,
   onCommit,
   onDragPresentationChange,
   onOpenChange,
@@ -469,7 +463,7 @@ function SidebarResizeHandle({
     onCommit(clampSidebarWidth(nextWidthPx, maximumWidthPx));
   };
 
-  const sidebarName = mode === "agent" ? "Agent sidebar" : "Chat sidebar";
+  const sidebarName = "Chat sidebar";
 
   return (
     <div

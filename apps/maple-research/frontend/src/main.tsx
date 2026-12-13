@@ -1,8 +1,7 @@
 import { StrictMode, type ComponentType } from "react";
 import { createRoot } from "react-dom/client";
-import { isIOS, isTauri, isTauriDesktop, waitForPlatform } from "@/utils/platform";
+import { isIOS, isTauri, waitForPlatform } from "@/utils/platform";
 import { restoreChatTypographyAtLaunch } from "@/services/chatTypographyPreferences";
-import { restoreWorkspaceModeAtLaunch } from "@/services/workspaceModePreference";
 import {
   clearRetiredDesktopOAuthMarkers,
   isRetiredDesktopOAuthEntry
@@ -32,14 +31,12 @@ async function initializeApp() {
     const { ensureNativeTransportRoot } = await import("@/services/nativeTransportRoot");
     await ensureNativeTransportRoot(openSecretClientConfig().apiUrl);
   }
-  restoreWorkspaceModeAtLaunch(isTauriDesktop());
 
   // Markers left by a pre-V2 hosted sign-in must not outlive that flow.
   clearRetiredDesktopOAuthMarkers();
 
-  // Create the router only after restoring the launch route so its first
-  // location snapshot matches the user's saved mode. A release from before
-  // Transport V2 gets an update notice instead of the application.
+  // A release from before Transport V2 gets an update notice instead of the
+  // application.
   let App: ComponentType;
   if (isRetiredDesktopOAuthEntry(window.location)) {
     await import("./index.css");

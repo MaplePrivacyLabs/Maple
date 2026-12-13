@@ -14,7 +14,6 @@ import { AlertTriangle, LogOut, CreditCard } from "lucide-react";
 import { useState } from "react";
 import { getBillingService } from "@/billing/billingService";
 import { useChatRuntimeStore } from "@/contexts/ChatRuntimeContext";
-import { resetWorkspaceModePreference } from "@/services/workspaceModePreference";
 import { beginAllChatRuntimeDeletionFence } from "@/services/chatRuntimeDeletionFence";
 import { assertChatAccountCredential } from "@/services/chatAccountCredential";
 import { isAndroid, isIOS } from "@/utils/platform";
@@ -73,7 +72,6 @@ export function GuestPaymentWarningDialog({ open, onOpenChange }: GuestPaymentWa
       assertChatAccountCredential(userId);
       await os.signOut();
       signedOut = true;
-      resetWorkspaceModePreference();
       queryClient.clear();
     } catch (error) {
       console.error("Error during sign out:", error);
