@@ -13,12 +13,16 @@
 //! while it leaves, so turning back mid-way carries on from where it is
 //! drawn.
 
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, Context, Div, FontWeight, Hsla, IntoElement, Pixels, SharedString, Window, div,
     prelude::*, px, rems,
 };
+use maple_agent::agent::{AgentLiveRowIdentity, AgentTimelineItem};
 
 use super::ChatScreen;
 use super::transcript::month_key;
@@ -255,6 +259,11 @@ struct JumpText {
 pub(super) struct Floating {
     /// Replies that arrived while the reader was scrolled up.
     pub(super) unseen: usize,
+    /// The replies `unseen` counts, so that each counts once across its
+    /// streamed chunks and its save: by the live identity those share, or
+    /// by id when it has none.
+    counted_live: HashSet<AgentLiveRowIdentity>,
+    counted_ids: HashSet<String>,
     /// The last run failed while they were scrolled up.
     pub(super) failed: bool,
     announcer: Announcer,
@@ -286,15 +295,18 @@ pub(super) struct Floating {
     date_until: Option<Instant>,
     date_task: Option<gpui::Task<()>>,
     date_shown: motion::Float,
-    last_top: Option<Pixels>,
-    /// The list scrolled since the last render.
-    scrolled: bool,
+    /// Where the list's top was when it last laid out, which the next
+    /// frame compares with where it is (`read_scroll`); `None` once rows
+    /// were rebuilt under it, until it lays out again.
+    laid_out_top: Rc<Cell<Option<Pixels>>>,
 }
 
 impl Default for Floating {
     fn default() -> Self {
         Self {
             unseen: 0,
+            counted_live: HashSet::new(),
+            counted_ids: HashSet::new(),
             failed: false,
             announcer: Announcer::default(),
             jump: None,
@@ -320,8 +332,7 @@ impl Default for Floating {
             date_until: None,
             date_task: None,
             date_shown: motion::Float::default(),
-            last_top: None,
-            scrolled: false,
+            laid_out_top: Rc::default(),
         }
     }
 }
@@ -339,9 +350,22 @@ impl Floating {
         self.hovered || self.focused
     }
 
-    /// A row arrived live while the reader was scrolled up: replies count.
-    pub(super) fn note_arrival(&mut self, item_type: &str, role: Option<&str>) {
-        if item_type == "message" && role != Some("user") {
+    /// A row arrived live below where the reader is: replies count, each
+    /// once however many chunks it streams in.
+    pub(super) fn note_arrival(&mut self, item: &AgentTimelineItem) {
+        if item.item_type != "message" || item.role.as_deref() == Some("user") {
+            return;
+        }
+        // Looked up before it is copied: a reply's every chunk comes here.
+        let new = match &item.live {
+            Some(live) => {
+                !self.counted_live.contains(live) && self.counted_live.insert(live.clone())
+            }
+            None => {
+                !self.counted_ids.contains(&item.id) && self.counted_ids.insert(item.id.clone())
+            }
+        };
+        if new {
             self.unseen += 1;
         }
     }
@@ -364,15 +388,23 @@ impl Floating {
         self.focus.clone()
     }
 
-    /// Rows arrived or left above the view: the next scroll reads its
-    /// direction afresh rather than against a top that has moved.
+    /// Rows were rebuilt under the list, which moved its top without the
+    /// reader: nothing is compared until it lays out again.
     pub(super) fn forget_scroll(&mut self) {
-        self.last_top = None;
+        self.laid_out_top.set(None);
+    }
+
+    /// The list has laid out since its rows were last rebuilt, measuring
+    /// the rows around its top.
+    pub(super) fn laid_out(&self) -> bool {
+        self.laid_out_top.get().is_some()
     }
 
     /// The reader is back at the end: everything below has been seen.
     fn caught_up(&mut self) {
         self.unseen = 0;
+        self.counted_live.clear();
+        self.counted_ids.clear();
         self.failed = false;
         self.announcer.reset();
     }
@@ -565,27 +597,34 @@ impl ChatScreen {
         }
     }
 
-    /// The transcript scrolled. The list reports this from inside its own
-    /// state, which cannot be read there, so the direction is read on the
-    /// next render (`read_scroll`).
-    pub(super) fn note_transcript_scroll(&mut self, cx: &mut Context<Self>) {
-        self.floating.scrolled = true;
-        cx.notify();
+    /// For the box around the list, once the list in it has laid out:
+    /// notes where the list's top is then, for the next frame's
+    /// `read_scroll`.
+    pub(super) fn note_list_laid_out(
+        &self,
+    ) -> impl Fn(Vec<gpui::Bounds<Pixels>>, &mut Window, &mut gpui::App) + 'static {
+        let list = self.list_state.clone();
+        let laid_out_top = self.floating.laid_out_top.clone();
+        move |_, _, _| laid_out_top.set(Some(-list.scroll_px_offset_for_scrollbar().y))
     }
 
     /// Scrolling back brings the date chip; reading down again sends it off
-    /// soon after.
+    /// soon after. Called once a frame before the list lays out.
+    ///
+    /// Whatever moved the list since it last laid out is the reader: the
+    /// wheel, the scrollbar, keys. The list moves itself only while laying
+    /// out (rows measuring above the top), and rows rebuilt under it leave
+    /// nothing to compare (`forget_scroll`). The jump button's glide moves
+    /// it too, down to the end, which says nothing about where the reader is
+    /// reading.
     pub(super) fn read_scroll(&mut self, cx: &mut Context<Self>) {
-        // Read every frame, so rows that load above or arrive below move
-        // the baseline without reading as the reader's scroll.
-        let top = -self.list_state.scroll_px_offset_for_scrollbar().y;
-        let last = self.floating.last_top.replace(top);
-        if !std::mem::take(&mut self.floating.scrolled) {
-            return;
-        }
-        let Some(last) = last else {
+        let Some(last) = self.floating.laid_out_top.get() else {
             return;
         };
+        if self.floating.glide.is_some() {
+            return;
+        }
+        let top = -self.list_state.scroll_px_offset_for_scrollbar().y;
         let now = motion::now();
         if top < last - px(2.) && !self.list_state.is_following_tail() {
             self.floating.date_until = Some(now + DATE_LINGER);
@@ -1390,13 +1429,37 @@ mod tests {
         assert_eq!(Jump::of(false, false, 0), Jump::Latest);
     }
 
+    fn row(id: &str, item_type: &str, role: Option<&str>) -> AgentTimelineItem {
+        AgentTimelineItem {
+            label: None,
+            persisted: None,
+            live: None,
+            truncated: None,
+            revision: 0,
+            id: id.to_string(),
+            call_id: None,
+            item_type: item_type.to_string(),
+            role: role.map(str::to_string),
+            title: None,
+            text: None,
+            status: None,
+            input: None,
+            output: None,
+            created_ms: 0,
+            merge: "replace".to_string(),
+        }
+    }
+
     #[test]
     fn only_replies_count_and_the_last_run_marks_a_failure() {
         let mut floating = Floating::default();
-        floating.note_arrival("message", Some("assistant"));
-        floating.note_arrival("message", Some("user"));
-        floating.note_arrival("tool", None);
-        floating.note_arrival("error", None);
+        floating.note_arrival(&row("r1", "message", Some("assistant")));
+        floating.note_arrival(&row("u1", "message", Some("user")));
+        floating.note_arrival(&row("t1", "tool", None));
+        floating.note_arrival(&row("e1", "error", None));
+        assert_eq!(floating.unseen, 1);
+        // The same reply again, as its next chunk, is not another.
+        floating.note_arrival(&row("r1", "message", Some("assistant")));
         assert_eq!(floating.unseen, 1);
         assert!(!floating.failed, "an error row is not a failed run");
         floating.run_finished(true, false);

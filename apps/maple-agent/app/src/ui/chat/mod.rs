@@ -3672,6 +3672,7 @@ impl ChatScreen {
         self.messages = Default::default();
         self.list_state
             .reset_with_uniform_height(self.timeline.len(), TRANSCRIPT_ROW_ESTIMATE);
+        self.floating.forget_scroll();
         if let Some(old_navigation_order) = old_navigation_order {
             self.reconcile_timeline_application_selection(&old_navigation_order);
         }
@@ -6583,6 +6584,9 @@ impl ChatScreen {
             if let Some(timed) = self.run_clocks.get_mut(session_id) {
                 timed.stop_timing();
             }
+            // Below the rows loaded, so unread wherever the reader is: it
+            // counts on the jump button that reloads them.
+            self.floating.note_arrival(&item);
             return TimelineItemOutcome::DeferredLive;
         }
         if let Some(index) = alias_index
@@ -6713,8 +6717,7 @@ impl ChatScreen {
                 self.row_motion.arrive(&item.id, motion::now(), following);
                 // Read from up the thread, it counts on the jump button.
                 if !following {
-                    self.floating
-                        .note_arrival(&item.item_type, item.role.as_deref());
+                    self.floating.note_arrival(&item);
                 }
                 // A message from the user ends the turn before it, whose
                 // reply may now carry the card of what the turn changed.

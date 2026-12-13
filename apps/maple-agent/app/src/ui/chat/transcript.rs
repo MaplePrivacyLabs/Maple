@@ -38,7 +38,10 @@ impl ChatScreen {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
-        // A jump gliding to the end moves the list before it lays out.
+        // Older rows that landed above the reader take over what was left
+        // of the space over the thread, and a jump gliding to the end
+        // moves the list, before it lays out.
+        self.settle_scroll_top(window);
         self.step_glide(window, cx);
         // The list follows its own tail: it snaps to the end on each
         // layout until the user scrolls up, and re-engages when the view
@@ -48,6 +51,7 @@ impl ChatScreen {
         if self.list_state.item_count() != count {
             self.list_state
                 .reset_with_uniform_height(count, super::TRANSCRIPT_ROW_ESTIMATE);
+            self.floating.forget_scroll();
         }
         let following = self.list_state.is_following_tail();
         // Load just before the reader reaches the top, however they got
@@ -396,6 +400,7 @@ impl ChatScreen {
                                 this.cancel_glide();
                                 cx.stop_propagation();
                             }))
+                            .on_children_prepainted(self.note_list_laid_out())
                             .child(list),
                     ),
             )

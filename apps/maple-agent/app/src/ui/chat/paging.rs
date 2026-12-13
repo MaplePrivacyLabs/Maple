@@ -217,7 +217,6 @@ pub(super) fn item_bytes(item: &AgentTimelineItem) -> usize {
 
 impl ChatScreen {
     pub(super) fn transcript_scrolled(&mut self, start: usize, end: usize, cx: &mut Context<Self>) {
-        self.note_transcript_scroll(cx);
         self.request_visible_attachment_images(start, end, cx);
         if start < 5 && self.pages.before {
             self.load_history_page(true, cx);
@@ -401,12 +400,13 @@ impl ChatScreen {
             && let Some((index, _)) = self.timeline_index.get(&id)
         {
             // The first row carries the space above the thread; a row that
-            // gains or loses that place keeps its content where it was.
+            // gains or loses that place keeps its content where it was. A
+            // top inside that space keeps what was left of it above the
+            // row, as a negative offset, until the rows above have measured
+            // (`settle_scroll_top`).
             let start = super::transcript::THREAD_START;
             match (offset.item_ix == 0, *index == 0) {
-                (true, false) => {
-                    offset.offset_in_item = (offset.offset_in_item - start).max(gpui::px(0.))
-                }
+                (true, false) => offset.offset_in_item -= start,
                 (false, true) => offset.offset_in_item += start,
                 _ => {}
             }
@@ -416,6 +416,29 @@ impl ChatScreen {
             // the list: a glide under way carries on.
             self.reanchor_glide();
         }
+    }
+
+    /// Older rows landed while the reader was inside the space above the
+    /// thread (`rebuild_window`): the list's top sits above the row it
+    /// names, and paints that strip empty, as the space was. Once the list
+    /// has laid out and measured the rows above, the strip becomes the
+    /// bottom of the row before, at the same place on screen. Called once
+    /// a frame before the list lays out.
+    pub(super) fn settle_scroll_top(&mut self, window: &mut gpui::Window) {
+        let top = self.list_state.logical_scroll_top();
+        if top.offset_in_item >= gpui::px(0.) {
+            return;
+        }
+        if !self.floating.laid_out() {
+            window.request_animation_frame();
+            return;
+        }
+        self.list_state.scroll_to(ListOffset {
+            item_ix: top.item_ix,
+            offset_in_item: gpui::px(0.),
+        });
+        self.list_state.scroll_by(top.offset_in_item);
+        self.reanchor_glide();
     }
 
     /// Bound the window after rows arrived or left in bulk.

@@ -14157,6 +14157,57 @@ mod state_tests {
         );
     }
 
+    /// Older rows landing while the reader is inside the space above the
+    /// thread, even at its very top, keep the message in view where it was:
+    /// the row above takes over what was left of that space.
+    #[gpui::test]
+    fn test_prepending_history_inside_the_top_space_keeps_the_reader_in_place(
+        cx: &mut TestAppContext,
+    ) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(long_timeline());
+        });
+        for (page, into) in [px(0.), px(20.)].into_iter().enumerate() {
+            chat.update(cx, |chat, _| {
+                chat.list_state.scroll_to(gpui::ListOffset {
+                    item_ix: 0,
+                    offset_in_item: into,
+                });
+            });
+            redraw_chat(&chat, cx);
+            let content_before = row_top(&chat, cx, 0).expect("the first row is on screen")
+                + crate::ui::chat::transcript::THREAD_START;
+            chat.update(cx, |chat, _| {
+                let anchor = chat.scroll_anchor();
+                let mut older: Vec<_> = (0..3)
+                    .map(|i| item(&format!("older{page}-{i}"), "message", Some("Older")))
+                    .collect();
+                older.append(&mut chat.timeline);
+                chat.timeline = older;
+                chat.rebuild_window(anchor);
+            });
+            redraw_chat(&chat, cx);
+            assert_eq!(
+                row_top(&chat, cx, 3),
+                Some(content_before),
+                "the message that was first has not moved ({into:?} into the space)"
+            );
+            redraw_chat(&chat, cx);
+            assert_eq!(
+                row_top(&chat, cx, 3),
+                Some(content_before),
+                "nor once the rows above have measured ({into:?} into the space)"
+            );
+            assert_eq!(
+                cx.update(|_window, app| chat.read(app).list_state.bounds_for_item(2))
+                    .map(|bounds| bounds.bottom()),
+                Some(content_before),
+                "the row above fills the space ({into:?} into it)"
+            );
+        }
+    }
+
     /// New replies open the jump button once; after it settles, more only
     /// change its count. Reading to the end clears the count.
     #[gpui::test]
@@ -14555,6 +14606,63 @@ mod state_tests {
         );
     }
 
+    /// Replies that arrive while older history is open land below the
+    /// window, which leaves them for the reload: they still count on the
+    /// jump button, each once across its streamed chunks and its save.
+    #[gpui::test]
+    fn test_replies_below_older_history_count_once(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.selected_session = Some("s1".to_string());
+            chat.replace_timeline(long_timeline());
+        });
+        cx.update(|_, app| app.set_reduce_motion(true));
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, cx| {
+            // Older history is open: the newer rows are not loaded.
+            chat.pages.after = true;
+            let live = |occurrence| maple_agent::agent::AgentLiveRowIdentity {
+                run_id: "run".to_string(),
+                occurrence,
+            };
+            for chunk in ["A reply ", "in three ", "chunks"] {
+                let mut reply = assistant("streamed", chunk);
+                reply.live = Some(live(1));
+                reply.merge = "append".to_string();
+                chat.apply_incoming_item("s1", reply, cx);
+            }
+            // Saved, it keeps its live identity under a stored key.
+            let mut saved = assistant("saved", "A reply in three chunks");
+            saved.live = Some(live(1));
+            saved.persisted = Some(maple_agent::agent::AgentPersistedRowIdentity {
+                task_id: "s1".to_string(),
+                rows_epoch: 1,
+                row_seq: 500,
+                update_seq: 1,
+            });
+            chat.apply_incoming_item("s1", saved, cx);
+            // The reader's own message and a tool call are not replies.
+            chat.apply_incoming_item("s1", user_item("u-next", "Thanks"), cx);
+            chat.apply_incoming_item("s1", item("t-next", "tool", None), cx);
+            let mut second = assistant("second", "Another reply");
+            second.live = Some(live(2));
+            chat.apply_incoming_item("s1", second, cx);
+            assert_eq!(chat.timeline.len(), 120, "none of them loaded");
+        });
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| {
+            assert_eq!(
+                chat.jump_state(),
+                crate::ui::chat::jump::Jump::New {
+                    count: 2,
+                    running: false,
+                }
+            );
+        });
+        assert!(cx.debug_bounds("jump-to-latest").is_some());
+    }
+
     /// Starts a glide to the end from 3000 px up, a frame in; the clock is
     /// pinned at the returned instant.
     fn start_a_glide(
@@ -14578,6 +14686,25 @@ mod state_tests {
 
     fn list_top(chat: &Entity<ChatScreen>, cx: &mut gpui::VisualTestContext) -> gpui::Pixels {
         cx.update(|_window, app| -chat.read(app).list_state.scroll_px_offset_for_scrollbar().y)
+    }
+
+    /// The middle of the transcript scrollbar's thumb, from the bar's
+    /// geometry: it spans the transcript, whose list stops 16 px above its
+    /// bottom.
+    fn scrollbar_thumb(
+        chat: &Entity<ChatScreen>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> gpui::Point<gpui::Pixels> {
+        cx.update(|_window, app| {
+            let list = &chat.read(app).list_state;
+            let viewport = list.viewport_bounds();
+            let track = viewport.size.height + px(16.);
+            let range = list.max_offset_for_scrollbar().y;
+            let top = -list.scroll_px_offset_for_scrollbar().y;
+            let thumb = (track * (track / (track + range))).max(px(25.)).min(track);
+            let thumb_top = (track - thumb) * (top / range).clamp(0., 1.);
+            gpui::point(px(1195.), viewport.top() + thumb_top + thumb / 2.)
+        })
     }
 
     /// A press on the transcript takes over from a glide: the list stays
@@ -14614,18 +14741,7 @@ mod state_tests {
             chat.replace_timeline(long_timeline());
         });
         let mut at = start_a_glide(&chat, cx);
-        // The thumb, from the bar's geometry: it spans the transcript, whose
-        // list stops 16 px above its bottom.
-        let thumb = cx.update(|_window, app| {
-            let list = &chat.read(app).list_state;
-            let viewport = list.viewport_bounds();
-            let track = viewport.size.height + px(16.);
-            let range = list.max_offset_for_scrollbar().y;
-            let top = -list.scroll_px_offset_for_scrollbar().y;
-            let thumb = (track * (track / (track + range))).max(px(25.)).min(track);
-            let thumb_top = (track - thumb) * (top / range).clamp(0., 1.);
-            gpui::point(px(1195.), viewport.top() + thumb_top + thumb / 2.)
-        });
+        let thumb = scrollbar_thumb(&chat, cx);
         cx.simulate_mouse_down(thumb, gpui::MouseButton::Left, gpui::Modifiers::default());
         chat.update(cx, |chat, _| {
             assert!(chat.list_state.is_scrollbar_dragging(), "the thumb is held");
@@ -14891,6 +15007,112 @@ mod state_tests {
         }
         motion::set_test_now(None);
         assert!(cx.debug_bounds("date-chip").is_none(), "and leaves after");
+    }
+
+    /// Dragging the scrollbar's thumb up moves the list with no wheel
+    /// event, and brings the date chip as the wheel does.
+    #[gpui::test]
+    fn test_dragging_the_scrollbar_shows_the_date_chip(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(long_timeline());
+        });
+        let start = std::time::Instant::now();
+        motion::set_test_now(Some(start));
+        let thumb = scrollbar_thumb(&chat, cx);
+        // The pointer on the bar's strip shows it, so it takes the press.
+        cx.simulate_mouse_move(thumb, None, gpui::Modifiers::default());
+        redraw_chat(&chat, cx);
+        cx.simulate_mouse_down(thumb, gpui::MouseButton::Left, gpui::Modifiers::default());
+        let up = thumb - gpui::point(px(0.), px(120.));
+        cx.simulate_mouse_move(
+            up,
+            Some(gpui::MouseButton::Left),
+            gpui::Modifiers::default(),
+        );
+        cx.simulate_mouse_up(up, gpui::MouseButton::Left, gpui::Modifiers::default());
+        redraw_chat(&chat, cx);
+        motion::set_test_now(None);
+        assert!(!following_tail(&chat, cx), "the thumb moved the list up");
+        assert!(
+            cx.debug_bounds("date-chip").is_some(),
+            "dragging the scrollbar back brings the date chip"
+        );
+    }
+
+    /// Older rows landing above the reader move the list's offset with no
+    /// one scrolling, and further as they measure shorter than their
+    /// estimate while the list lays out: they bring no date chip.
+    #[gpui::test]
+    fn test_rows_landing_above_bring_no_date_chip(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(long_timeline());
+        });
+        let start = std::time::Instant::now();
+        motion::set_test_now(Some(start));
+        // Near the top, as Vim's `gg` leaves it; the chip that brings
+        // leaves before the older rows land.
+        chat.update(cx, |chat, _| {
+            chat.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 2,
+                offset_in_item: px(0.),
+            });
+        });
+        redraw_chat(&chat, cx);
+        for millis in [1300, 1400, 1500, 1700] {
+            motion::set_test_now(Some(start + std::time::Duration::from_millis(millis)));
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(100));
+            redraw_chat(&chat, cx);
+        }
+        assert!(cx.debug_bounds("date-chip").is_none());
+        chat.update(cx, |chat, _| {
+            let anchor = chat.scroll_anchor();
+            let mut older: Vec<_> = (0..12)
+                .map(|i| item(&format!("older{i}"), "message", Some("Older")))
+                .collect();
+            older.append(&mut chat.timeline);
+            chat.timeline = older;
+            chat.rebuild_window(anchor);
+        });
+        for _ in 0..3 {
+            redraw_chat(&chat, cx);
+        }
+        motion::set_test_now(None);
+        assert!(
+            cx.debug_bounds("date-chip").is_none(),
+            "rows landing above are not a scroll back"
+        );
+    }
+
+    /// Application Vim's keys move the list with no wheel event too: going
+    /// up the thread by keys brings the date chip.
+    #[gpui::test]
+    fn test_going_up_by_keys_shows_the_date_chip(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(long_timeline());
+            chat.set_application_vim_enabled(true, cx);
+        });
+        cx.update(|window, app| {
+            chat.update(app, |chat, cx| {
+                chat.focus_application_vim(window, cx);
+                chat.application_vim.region = crate::ui::chat::navigation::ChatRegion::Transcript;
+            });
+        });
+        redraw_chat(&chat, cx);
+        assert!(following_tail(&chat, cx));
+        assert!(cx.debug_bounds("date-chip").is_none());
+        motion::set_test_now(Some(std::time::Instant::now()));
+        cx.simulate_keystrokes("k k k k k k k k");
+        redraw_chat(&chat, cx);
+        motion::set_test_now(None);
+        assert!(!following_tail(&chat, cx), "the keys moved the list up");
+        assert!(
+            cx.debug_bounds("date-chip").is_some(),
+            "going up by keys brings the date chip"
+        );
     }
 
     #[gpui::test]
