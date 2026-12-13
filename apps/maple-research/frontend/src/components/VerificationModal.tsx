@@ -17,7 +17,6 @@ import { Label } from "./ui/label";
 import { AlertDestructive } from "./AlertDestructive";
 import { getBillingService } from "@/billing/billingService";
 import { useChatRuntimeStore } from "@/contexts/ChatRuntimeContext";
-import { resetWorkspaceModePreference } from "@/services/workspaceModePreference";
 import { beginAllChatRuntimeDeletionFence } from "@/services/chatRuntimeDeletionFence";
 import { assertChatAccountCredential } from "@/services/chatAccountCredential";
 import { navigateToSafeInternalRedirect } from "@/utils/internalRedirect";
@@ -151,7 +150,6 @@ export function VerificationModal() {
       assertChatAccountCredential(userId);
       await os.signOut();
       signedOut = true;
-      resetWorkspaceModePreference();
       queryClient.clear();
     } catch (error) {
       console.error("Error during sign out:", error);

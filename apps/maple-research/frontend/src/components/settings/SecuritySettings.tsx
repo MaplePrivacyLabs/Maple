@@ -148,7 +148,6 @@ export function SecuritySettings() {
       {loginMethod === "email" && os.auth.user?.user.id && (
         <RecoverySettings
           key={os.auth.user.user.id}
-          userId={os.auth.user.user.id}
           disabled={isLoading}
           api={os}
           onLockChange={setRecoveryLocked}

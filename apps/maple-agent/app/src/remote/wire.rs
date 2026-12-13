@@ -439,7 +439,6 @@ mod tests {
             "billing_status",
             "start_checkout",
             "api_credit_balance",
-            "usage_page_enabled",
             "usage_summary",
             "usage_requests",
             "usage_prices",
