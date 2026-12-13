@@ -137,6 +137,11 @@ pub(super) struct Announcer {
 }
 
 impl Announcer {
+    /// Whether "Maple is working" was last said for `run`.
+    fn working_for(&self, run: Option<&str>) -> bool {
+        self.working_run.as_deref() == run
+    }
+
     /// Whether `jump` opens the chip; `run` is the run in progress.
     pub(super) fn update(&mut self, jump: Jump, run: Option<&str>) -> bool {
         let previous = self.last.replace(jump);
@@ -255,6 +260,26 @@ struct JumpText {
     count: SharedString,
 }
 
+/// A reply from Maple, rather than the reader's message or a step.
+fn is_reply(item: &AgentTimelineItem) -> bool {
+    item.item_type == "message" && item.role.as_deref() != Some("user")
+}
+
+/// A reply with text to read: a reply starts empty when it streams, and
+/// a run that fails before it says anything leaves one empty.
+fn shows_reply(item: &AgentTimelineItem) -> bool {
+    is_reply(item)
+        && item
+            .text
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty())
+}
+
+/// A reply on screen with no text yet: its first text is what counts.
+pub(super) fn reply_without_text(item: &AgentTimelineItem) -> bool {
+    is_reply(item) && !shows_reply(item)
+}
+
 /// Everything the floating controls remember between frames.
 pub(super) struct Floating {
     /// Replies that arrived while the reader was scrolled up.
@@ -264,6 +289,10 @@ pub(super) struct Floating {
     /// by id when it has none.
     counted_live: HashSet<AgentLiveRowIdentity>,
     counted_ids: HashSet<String>,
+    /// The page generation a reply was counted below the loaded rows in:
+    /// until the latest page loads again, the window's bottom is not the
+    /// thread's end.
+    below: Option<u64>,
     /// The last run failed while they were scrolled up.
     pub(super) failed: bool,
     announcer: Announcer,
@@ -299,6 +328,9 @@ pub(super) struct Floating {
     /// frame compares with where it is (`read_scroll`); `None` once rows
     /// were rebuilt under it, until it lays out again.
     laid_out_top: Rc<Cell<Option<Pixels>>>,
+    /// How far the reader has moved the list up since they last moved it
+    /// down, so that a slow scroll back adds up across frames.
+    climbed: Pixels,
 }
 
 impl Default for Floating {
@@ -307,6 +339,7 @@ impl Default for Floating {
             unseen: 0,
             counted_live: HashSet::new(),
             counted_ids: HashSet::new(),
+            below: None,
             failed: false,
             announcer: Announcer::default(),
             jump: None,
@@ -333,6 +366,7 @@ impl Default for Floating {
             date_task: None,
             date_shown: motion::Float::default(),
             laid_out_top: Rc::default(),
+            climbed: px(0.),
         }
     }
 }
@@ -350,23 +384,49 @@ impl Floating {
         self.hovered || self.focused
     }
 
-    /// A row arrived live below where the reader is: replies count, each
-    /// once however many chunks it streams in.
+    /// A row arrived live below where the reader is: replies count once
+    /// they show text, each once however many chunks it streams in.
     pub(super) fn note_arrival(&mut self, item: &AgentTimelineItem) {
-        if item.item_type != "message" || item.role.as_deref() == Some("user") {
-            return;
+        if shows_reply(item) && self.account_for(item) {
+            self.unseen += 1;
         }
+    }
+
+    /// A reply arrived below the rows loaded (older history is open, in
+    /// page `generation`): it counts, and stays counted at the window's
+    /// bottom until the latest page loads.
+    pub(super) fn note_below(&mut self, item: &AgentTimelineItem, generation: u64) {
+        if shows_reply(item) {
+            self.below = Some(generation);
+            self.note_arrival(item);
+        }
+    }
+
+    /// A row left the bottom of the window for older history: it was read
+    /// or counted there, so its later chunks or its save are not new.
+    pub(super) fn note_left_below(&mut self, item: &AgentTimelineItem) {
+        if is_reply(item) {
+            self.account_for(item);
+        }
+    }
+
+    /// Whether a reply counted below the rows loaded in page `generation`
+    /// is still out of the window.
+    pub(super) fn counted_below(&self, generation: u64) -> bool {
+        self.below == Some(generation)
+    }
+
+    /// Records a reply as accounted for: by the live identity its chunks
+    /// and save share, or by id when it has none. Whether it was new.
+    fn account_for(&mut self, item: &AgentTimelineItem) -> bool {
         // Looked up before it is copied: a reply's every chunk comes here.
-        let new = match &item.live {
+        match &item.live {
             Some(live) => {
                 !self.counted_live.contains(live) && self.counted_live.insert(live.clone())
             }
             None => {
                 !self.counted_ids.contains(&item.id) && self.counted_ids.insert(item.id.clone())
             }
-        };
-        if new {
-            self.unseen += 1;
         }
     }
 
@@ -392,6 +452,7 @@ impl Floating {
     /// reader: nothing is compared until it lays out again.
     pub(super) fn forget_scroll(&mut self) {
         self.laid_out_top.set(None);
+        self.climbed = px(0.);
     }
 
     /// The list has laid out since its rows were last rebuilt, measuring
@@ -405,6 +466,7 @@ impl Floating {
         self.unseen = 0;
         self.counted_live.clear();
         self.counted_ids.clear();
+        self.below = None;
         self.failed = false;
         self.announcer.reset();
     }
@@ -528,10 +590,13 @@ fn mark(ids: MarkIds, state: Mark, size: Pixels) -> Div {
 impl ChatScreen {
     /// The reader is at the thread's end, so has read what arrived below.
     /// The bottom of a window whose newer rows were dropped is not: replies
-    /// counted while scrolled up may be among them. Rows that a window
-    /// missed live were never counted, so its bottom still is.
+    /// counted while scrolled up may be among them. Nor, until the latest
+    /// page loads, is the stored end of one that counted replies arriving
+    /// below it, which paging forward does not bring.
     pub(super) fn at_thread_end(&self) -> bool {
-        self.list_state.is_following_tail() && !self.pages.after
+        self.list_state.is_following_tail()
+            && !self.pages.after
+            && !self.floating.counted_below(self.pages.generation)
     }
 
     /// What the jump button says now.
@@ -544,6 +609,46 @@ impl ChatScreen {
             self.floating.failed,
             self.floating.unseen,
         )
+    }
+
+    /// When the row at `ix` was sent. A row the app adds itself (a failed
+    /// send's error) has no time, so it takes the nearest row's before it,
+    /// or else after it, looking a few rows each way.
+    pub(super) fn sent_ms(&self, ix: usize) -> Option<u128> {
+        const NEAR: usize = 8;
+        let sent = |item: &AgentTimelineItem| (item.created_ms > 0).then_some(item.created_ms);
+        let mut before = self.timeline.get(..=ix)?.iter().rev().take(NEAR);
+        before.find_map(sent).or_else(|| {
+            self.timeline
+                .get(ix + 1..)?
+                .iter()
+                .take(NEAR)
+                .find_map(sent)
+        })
+    }
+
+    /// The thread's top edge, once nothing older is left to load: when the
+    /// task began.
+    pub(super) fn thread_start_label(&self) -> Option<SharedString> {
+        if self.pages.before {
+            return None;
+        }
+        self.sent_ms(0).map(|sent| self.start_label(sent))
+    }
+
+    /// What the date chip says while the reader scrolls back: the task's
+    /// start at the very top, otherwise when the message on top was sent.
+    pub(super) fn date_chip_label(&self) -> Option<SharedString> {
+        let top = self.list_state.logical_scroll_top();
+        let ix = top.item_ix.min(self.timeline.len().checked_sub(1)?);
+        let first =
+            top.item_ix == 0 && -self.list_state.scroll_px_offset_for_scrollbar().y < px(60.);
+        if first && let Some(start) = self.thread_start_label() {
+            return Some(start);
+        }
+        // Only a row with no time anywhere near it falls back to its own.
+        let sent = self.sent_ms(ix).unwrap_or(self.timeline[ix].created_ms);
+        Some(self.date_label(sent))
     }
 
     /// "Start of task" with the day the task's first message was sent.
@@ -588,7 +693,7 @@ impl ChatScreen {
             DayName::Today => tr("chat-day-today"),
             DayName::Yesterday => tr("chat-day-yesterday"),
             DayName::Date { month, day } => self.messages.get(
-                "chat-day",
+                "settings-usage-short-date",
                 [
                     ("month", tr(month_key(month)).to_string().into()),
                     ("day", day.into()),
@@ -622,11 +727,18 @@ impl ChatScreen {
             return;
         };
         if self.floating.glide.is_some() {
+            self.floating.climbed = px(0.);
             return;
         }
         let top = -self.list_state.scroll_px_offset_for_scrollbar().y;
         let now = motion::now();
-        if top < last - px(2.) && !self.list_state.is_following_tail() {
+        // A slow scroll moves a pixel or less a frame: it adds up.
+        if top < last {
+            self.floating.climbed += last - top;
+        } else if top > last {
+            self.floating.climbed = px(0.);
+        }
+        if top < last && self.floating.climbed > px(2.) && !self.list_state.is_following_tail() {
             self.floating.date_until = Some(now + DATE_LINGER);
             self.schedule_date_hide(DATE_LINGER, cx);
         } else if top > last + px(6.)
@@ -849,22 +961,10 @@ impl ChatScreen {
         if shown <= 0. && !want {
             return None;
         }
-        let top = self.list_state.logical_scroll_top();
         let label = if loading {
             tr("chat-history-loading")
         } else {
-            let at = self
-                .timeline
-                .get(top.item_ix)
-                .or_else(|| self.timeline.last())?;
-            let first = !self.pages.before
-                && top.item_ix == 0
-                && -self.list_state.scroll_px_offset_for_scrollbar().y < px(60.);
-            if first {
-                self.start_label(at.created_ms)
-            } else {
-                self.date_label(at.created_ms)
-            }
+            self.date_chip_label()?
         };
         let chip = div()
             .id("date-chip-body")
@@ -960,7 +1060,11 @@ impl ChatScreen {
         if show {
             let jump = self.jump_state();
             let previous = self.floating.jump.replace(jump);
-            if previous != Some(jump) {
+            // A run that ends as the next begins, in one batch of events,
+            // stays Working: the new run is still news.
+            let next_run =
+                jump == Jump::Working && !self.floating.announcer.working_for(self.active_run());
+            if previous != Some(jump) || next_run {
                 self.jump_changed(previous, jump, cx);
             }
         }
@@ -1295,6 +1399,14 @@ impl ChatScreen {
         text
     }
 
+    /// The selected task's run in progress.
+    fn active_run(&self) -> Option<&str> {
+        self.selected_session
+            .as_ref()
+            .and_then(|session| self.active_runs.get(session))
+            .map(String::as_str)
+    }
+
     /// The button's news changed: open it to say so, or tick its count.
     fn jump_changed(&mut self, previous: Option<Jump>, jump: Jump, cx: &mut Context<Self>) {
         let now = motion::now();
@@ -1441,7 +1553,7 @@ mod tests {
             item_type: item_type.to_string(),
             role: role.map(str::to_string),
             title: None,
-            text: None,
+            text: Some(format!("{id} says")),
             status: None,
             input: None,
             output: None,
@@ -1460,6 +1572,11 @@ mod tests {
         assert_eq!(floating.unseen, 1);
         // The same reply again, as its next chunk, is not another.
         floating.note_arrival(&row("r1", "message", Some("assistant")));
+        assert_eq!(floating.unseen, 1);
+        // Nor is one with no text yet.
+        let mut empty = row("r2", "message", Some("assistant"));
+        empty.text = Some(" ".to_string());
+        floating.note_arrival(&empty);
         assert_eq!(floating.unseen, 1);
         assert!(!floating.failed, "an error row is not a failed run");
         floating.run_finished(true, false);

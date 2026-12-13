@@ -6608,7 +6608,7 @@ impl ChatScreen {
             }
             // Below the rows loaded, so unread wherever the reader is: it
             // counts on the jump button that reloads them.
-            self.floating.note_arrival(&item);
+            self.floating.note_below(&item, self.pages.generation);
             return TimelineItemOutcome::DeferredLive;
         }
         if let Some(index) = alias_index
@@ -6661,6 +6661,10 @@ impl ChatScreen {
         };
         let index = match position {
             Some(index) => {
+                // A reply streams in empty: read from up the thread, its
+                // first text is what counts.
+                let first_text = !self.list_state.is_following_tail()
+                    && jump::reply_without_text(&self.timeline[index]);
                 let AgentTimelineItem {
                     label: incoming_label,
                     persisted: incoming_persisted,
@@ -6717,6 +6721,9 @@ impl ChatScreen {
                     existing.input = incoming_input.or_else(|| existing.input.take());
                     existing.output = incoming_output.or_else(|| existing.output.take());
                     existing.merge = incoming_merge;
+                }
+                if first_text {
+                    self.floating.note_arrival(&self.timeline[index]);
                 }
                 if turn::part(&self.timeline[index]) != part {
                     self.rebuild_turns();

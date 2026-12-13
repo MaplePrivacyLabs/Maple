@@ -1485,8 +1485,6 @@ chat-jump-new-label = { $count ->
 chat-history-start = Inicio de la tarea · { $date }
 chat-day-today = Hoy
 chat-day-yesterday = Ayer
-# $month is a translated short month name; $day is a number.
-chat-day = { $day } { $month }
 # $day is Today, Yesterday or a date such as Nov 21; $time is the time as HH:MM.
 chat-date = { $day } · { $time }
 chat-image-unavailable = Imagen no disponible

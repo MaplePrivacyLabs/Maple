@@ -5825,6 +5825,39 @@ mod state_tests {
         });
     }
 
+    /// A failed send's error has no time of its own: the thread's start and
+    /// the date chip read the nearest message's instead of the epoch's.
+    #[gpui::test]
+    fn test_rows_without_a_time_take_the_nearest_messages(cx: &mut TestAppContext) {
+        let screen = screen(cx);
+        screen.update(cx, |chat, _| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis();
+            let error = |id: &str| item(id, "error", Some("Send failed"));
+            let sent = AgentTimelineItem {
+                created_ms: now,
+                ..user_item("u1", "Hello")
+            };
+            chat.replace_timeline(vec![error("e0"), sent, error("e2")]);
+            assert_eq!(
+                chat.sent_ms(0),
+                Some(now),
+                "the first takes the one after it"
+            );
+            assert_eq!(chat.sent_ms(2), Some(now), "a later one the one before it");
+            assert_eq!(chat.thread_start_label(), Some(chat.start_label(now)));
+            chat.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 2,
+                offset_in_item: px(0.),
+            });
+            assert_eq!(chat.date_chip_label(), Some(chat.date_label(now)));
+            chat.replace_timeline(vec![error("e0")]);
+            assert_eq!(chat.thread_start_label(), None, "no time to tell");
+        });
+    }
+
     /// Screen readers hear the empty screen's title as its level 1 heading,
     /// named by the words on screen in the chosen language.
     #[test]
@@ -15147,6 +15180,179 @@ mod state_tests {
         assert!(cx.debug_bounds("jump-to-latest").is_some());
     }
 
+    /// Paging forward reaches the stored end without the replies counted
+    /// below older history: they stay counted there, until the latest page
+    /// has loaded them.
+    #[gpui::test]
+    fn test_replies_below_older_history_stay_counted_until_the_latest_loads(
+        cx: &mut TestAppContext,
+    ) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.selected_session = Some("s1".to_string());
+            chat.replace_timeline(long_timeline());
+        });
+        cx.update(|_, app| app.set_reduce_motion(true));
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, cx| {
+            chat.pages.after = true;
+            let mut reply = assistant("streamed", "A reply below");
+            reply.live = Some(maple_agent::agent::AgentLiveRowIdentity {
+                run_id: "run".to_string(),
+                occurrence: 1,
+            });
+            chat.apply_incoming_item("s1", reply, cx);
+            assert_eq!(chat.timeline.len(), 120, "it did not load");
+            // Paging forward reached the stored end, which does not hold it.
+            chat.pages.after = false;
+            chat.list_state.scroll_to_end();
+        });
+        redraw_chat(&chat, cx);
+        redraw_chat(&chat, cx);
+        assert!(following_tail(&chat, cx), "at the stored end");
+        chat.update(cx, |chat, _| {
+            assert_eq!(
+                chat.jump_state(),
+                crate::ui::chat::jump::Jump::New {
+                    count: 1,
+                    running: false,
+                },
+                "the reply below is still unread"
+            );
+        });
+        assert!(cx.debug_bounds("jump-to-latest").is_some());
+        // The latest page loads, as a reload does: a new page generation.
+        chat.update(cx, |chat, cx| {
+            chat.pages.generation += 1;
+            chat.pages.reset_live_recovery();
+            cx.notify();
+        });
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| {
+            assert_eq!(chat.jump_state(), crate::ui::chat::jump::Jump::Latest);
+        });
+    }
+
+    /// A reply read at the end, then dropped from the window as older
+    /// history loads above, is not news when its save arrives below.
+    #[gpui::test]
+    fn test_a_reply_read_before_it_left_the_window_does_not_count(cx: &mut TestAppContext) {
+        let live = maple_agent::agent::AgentLiveRowIdentity {
+            run_id: "run".to_string(),
+            occurrence: 1,
+        };
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.selected_session = Some("s1".to_string());
+            chat.replace_timeline(long_timeline());
+        });
+        cx.update(|_, app| app.set_reduce_motion(true));
+        chat.update(cx, |chat, cx| {
+            let mut reply = assistant("streamed", "Read at the end");
+            reply.live = Some(live.clone());
+            chat.apply_incoming_item("s1", reply, cx);
+        });
+        redraw_chat(&chat, cx);
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, cx| {
+            // Older history fills the window past its bound, which drops
+            // its two newest rows, the reply among them.
+            let anchor = chat.scroll_anchor();
+            let extra = crate::ui::chat::paging::MAX_ROWS + 2 - chat.timeline.len();
+            let mut older: Vec<_> = (0..extra)
+                .map(|i| item(&format!("older{i}"), "message", Some("Older")))
+                .collect();
+            older.append(&mut chat.timeline);
+            chat.timeline = older;
+            chat.bound_transcript_window(false);
+            chat.rebuild_window(anchor);
+            assert!(chat.pages.after);
+            assert!(!chat.timeline_index.contains_key("streamed"));
+            let mut saved = assistant("saved", "Read at the end");
+            saved.live = Some(live.clone());
+            saved.persisted = Some(maple_agent::agent::AgentPersistedRowIdentity {
+                task_id: "s1".to_string(),
+                rows_epoch: 1,
+                row_seq: 500,
+                update_seq: 1,
+            });
+            chat.apply_incoming_item("s1", saved, cx);
+            assert_eq!(
+                chat.floating.unseen, 0,
+                "read before it left, it is not new"
+            );
+        });
+    }
+
+    /// A reply streams in empty, and a run that fails before saying
+    /// anything leaves one empty: read from up the thread, a reply counts
+    /// once its first text arrives, on screen or below the rows loaded.
+    #[gpui::test]
+    fn test_a_reply_counts_once_it_has_text(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.selected_session = Some("s1".to_string());
+            chat.replace_timeline(long_timeline());
+        });
+        cx.update(|_, app| app.set_reduce_motion(true));
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, cx| {
+            let chunk = |id: &str, text: &str| AgentTimelineItem {
+                merge: "append".to_string(),
+                ..assistant(id, text)
+            };
+            chat.apply_incoming_item("s1", chunk("r1", ""), cx);
+            assert_eq!(chat.floating.unseen, 0, "a reply starting is not one yet");
+            chat.apply_incoming_item("s1", chunk("r1", "Hello"), cx);
+            assert_eq!(chat.floating.unseen, 1, "its first text counts");
+            chat.apply_incoming_item("s1", chunk("r1", " again"), cx);
+            assert_eq!(chat.floating.unseen, 1);
+            chat.apply_incoming_item("s1", assistant("r2", ""), cx);
+            assert_eq!(chat.floating.unseen, 1, "an empty reply is not news");
+            // Below older history, the same.
+            chat.pages.after = true;
+            chat.apply_incoming_item("s1", chunk("r3", ""), cx);
+            chat.apply_incoming_item("s1", chunk("r3", "\n"), cx);
+            assert_eq!(chat.floating.unseen, 1);
+            chat.apply_incoming_item("s1", chunk("r3", "Hi"), cx);
+            assert_eq!(chat.floating.unseen, 2);
+        });
+    }
+
+    /// A run that ends as the next begins, in one batch of events, leaves
+    /// the button Working: "Maple is working" is still said for the new run.
+    #[gpui::test]
+    fn test_maple_working_is_said_for_a_run_that_follows_at_once(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(long_timeline());
+            chat.selected_session = Some("s1".to_string());
+            chat.active_runs
+                .insert("s1".to_string(), "run-1".to_string());
+        });
+        cx.update(|_, app| app.set_reduce_motion(true));
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| assert!(chat.floating.is_open()));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(3000));
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| assert!(!chat.floating.is_open()));
+        chat.update(cx, |chat, cx| {
+            chat.active_runs
+                .insert("s1".to_string(), "run-2".to_string());
+            cx.notify();
+        });
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| {
+            assert_eq!(chat.jump_state(), crate::ui::chat::jump::Jump::Working);
+            assert!(chat.floating.is_open(), "the next run is news");
+        });
+    }
+
     /// Starts a glide to the end from 3000 px up, a frame in; the clock is
     /// pinned at the returned instant.
     fn start_a_glide(
@@ -15596,6 +15802,44 @@ mod state_tests {
         assert!(
             cx.debug_bounds("date-chip").is_some(),
             "going up by keys brings the date chip"
+        );
+    }
+
+    /// A slow scroll back moves the list a pixel or less a frame: that adds
+    /// up, and brings the date chip.
+    #[gpui::test]
+    fn test_scrolling_back_slowly_shows_the_date_chip(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(long_timeline());
+        });
+        let start = std::time::Instant::now();
+        motion::set_test_now(Some(start));
+        chat.update(cx, |chat, _| {
+            chat.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 60,
+                offset_in_item: px(0.),
+            });
+        });
+        redraw_chat(&chat, cx);
+        for millis in [1300, 1400, 1500, 1700] {
+            motion::set_test_now(Some(start + std::time::Duration::from_millis(millis)));
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(100));
+            redraw_chat(&chat, cx);
+        }
+        assert!(
+            cx.debug_bounds("date-chip").is_none(),
+            "the move there has left"
+        );
+        for _ in 0..4 {
+            chat.update(cx, |chat, _| chat.list_state.scroll_by(px(-1.)));
+            redraw_chat(&chat, cx);
+        }
+        motion::set_test_now(None);
+        assert!(
+            cx.debug_bounds("date-chip").is_some(),
+            "a pixel a frame back still brings the date chip"
         );
     }
 

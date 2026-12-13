@@ -469,7 +469,9 @@ impl ChatScreen {
                 self.timeline.remove(0)
             } else {
                 self.pages.after = true;
-                self.timeline.pop().unwrap()
+                let item = self.timeline.pop().unwrap();
+                self.floating.note_left_below(&item);
+                item
             };
             self.local_error_text.remove(&item.id);
             self.pages.weights.remove(&item.id);

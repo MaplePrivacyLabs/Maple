@@ -141,11 +141,9 @@ impl ChatScreen {
                 if ix != 0 {
                     return row;
                 }
-                let start = (!chat.pages.before)
-                    .then(|| chat.timeline.first())
-                    .flatten()
-                    .map(|first| chat.start_label(first.created_ms));
-                div().child(render_thread_start(start)).child(row)
+                div()
+                    .child(render_thread_start(chat.thread_start_label()))
+                    .child(row)
             };
             if !open && matches!(turn, TurnRow::Step(_)) {
                 return edge(div()).into_any_element();

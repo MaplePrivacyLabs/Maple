@@ -52,7 +52,6 @@ chat-copy fcc0d6c446691565
 chat-copy-link dddbb5b57e95b4a8
 chat-creating-task 56cf0adaaff8ab2d
 chat-date 788200637a2b0707
-chat-day 4b616d1dd31a430b
 chat-day-today 6412bcd37ec2042c
 chat-day-yesterday 94fc1495649233c8
 chat-delete 14c763a6f81dc3bd

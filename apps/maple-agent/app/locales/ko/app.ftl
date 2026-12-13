@@ -1538,8 +1538,6 @@ chat-jump-new-label = 새 메시지 { $count }개
 chat-history-start = 작업 시작 · { $date }
 chat-day-today = 오늘
 chat-day-yesterday = 어제
-# $month is a translated short month name; $day is a number.
-chat-day = { $month } { $day }일
 # $day is Today, Yesterday or a date such as Nov 21; $time is the time as HH:MM.
 chat-date = { $day } · { $time }
 chat-image-unavailable = 이미지를 사용할 수 없음
