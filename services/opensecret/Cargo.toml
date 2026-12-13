@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-axum = { version = "0.7.5", features = ["multipart"] }
+axum = "0.7.5"
 password-auth = "1.0.0"
 bip39 = "2.2.2"
 bip85_extended = "1.1.0"

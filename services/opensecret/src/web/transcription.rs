@@ -579,8 +579,8 @@ async fn execute_with_deadline(
 mod tests {
     use super::*;
     use axum::body::{Body, Bytes};
-    use axum::extract::{Multipart, State};
-    use axum::http::Response;
+    use axum::extract::State;
+    use axum::http::{header, HeaderMap, Response};
     use axum::routing::post;
     use axum::{Json, Router};
     use serde_json::json;
@@ -960,21 +960,69 @@ mod tests {
 
     #[tokio::test]
     async fn sends_one_whole_recording_with_fixed_model_and_safe_multipart() {
-        async fn transcribe(mut multipart: Multipart) -> Json<Value> {
+        async fn transcribe(headers: HeaderMap, body: Bytes) -> Json<Value> {
+            let content_type = headers.get(header::CONTENT_TYPE).unwrap().to_str().unwrap();
+            let boundary = content_type
+                .strip_prefix("multipart/form-data; boundary=")
+                .expect("multipart/form-data content type with boundary");
+            assert!(!boundary.is_empty());
+
+            let delimiter = format!("--{boundary}\r\n");
+            let closing = format!("\r\n--{boundary}--\r\n");
+            let rest = body
+                .as_ref()
+                .strip_prefix(delimiter.as_bytes())
+                .expect("leading multipart boundary")
+                .strip_suffix(closing.as_bytes())
+                .expect("closing multipart boundary");
+
+            let part_sep = format!("\r\n--{boundary}\r\n");
+            let sep_bytes = part_sep.as_bytes();
+            let mut parts = Vec::new();
+            let mut cursor = rest;
+            while let Some(pos) = cursor.windows(sep_bytes.len()).position(|w| w == sep_bytes) {
+                parts.push(&cursor[..pos]);
+                cursor = &cursor[pos + sep_bytes.len()..];
+            }
+            parts.push(cursor);
+
             let mut fields = std::collections::HashMap::new();
-            while let Some(field) = multipart.next_field().await.unwrap() {
-                let name = field.name().unwrap().to_owned();
-                if name == "file" {
-                    assert_eq!(field.file_name(), Some("audio.wav"));
-                    assert_eq!(field.content_type(), Some("audio/wav"));
-                    assert_eq!(
-                        field.bytes().await.unwrap().as_ref(),
-                        wav(16_000, 1, 16, 16_000)
-                    );
+            let mut saw_file = false;
+            for part in parts {
+                let header_end = part
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .expect("multipart header/body separator");
+                let part_headers = std::str::from_utf8(&part[..header_end]).unwrap();
+                let part_body = &part[header_end + 4..];
+                let mut lines = part_headers.split("\r\n");
+                let disposition = lines.next().expect("Content-Disposition header");
+                let rest_headers: Vec<&str> = lines.collect();
+                if disposition
+                    == "Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\""
+                {
+                    assert!(!saw_file, "duplicate file field");
+                    saw_file = true;
+                    assert_eq!(rest_headers, vec!["Content-Type: audio/wav"]);
+                    assert_eq!(part_body, wav(16_000, 1, 16, 16_000).as_slice());
                 } else {
-                    fields.insert(name, field.text().await.unwrap());
+                    assert!(
+                        rest_headers.is_empty(),
+                        "unexpected extra headers on form field: {rest_headers:?}"
+                    );
+                    let name = disposition
+                        .strip_prefix("Content-Disposition: form-data; name=\"")
+                        .and_then(|s| s.strip_suffix('"'))
+                        .expect("simple form-data Content-Disposition");
+                    let prev = fields.insert(
+                        name.to_owned(),
+                        std::str::from_utf8(part_body).unwrap().to_owned(),
+                    );
+                    assert!(prev.is_none(), "duplicate form field: {name}");
                 }
             }
+
+            assert!(saw_file, "missing file field");
             assert_eq!(fields["model"], MODEL);
             assert_eq!(fields["prompt"], "Names: Maple.\nKeep punctuation.");
             assert_eq!(fields["response_format"], "json");

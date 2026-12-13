@@ -4,6 +4,8 @@ import json
 import unittest
 from unittest import mock
 
+import urllib3
+
 import credential_requester as requester
 
 
@@ -29,15 +31,83 @@ class FakeConnection:
 
 class CredentialRequesterTests(unittest.TestCase):
     def test_imdsv2_token_request(self):
-        response = mock.Mock(text="synthetic-token")
-        with mock.patch.object(requester.requests, "put", return_value=response) as put:
-            self.assertEqual(requester.get_imdsv2_token(), "synthetic-token")
+        self.assertFalse(hasattr(requester, "requests"))
+        retries = requester.IMDS_HTTP.connection_pool_kw.get("retries")
+        self.assertIsInstance(retries, urllib3.Retry)
+        self.assertIs(retries.total, False)
+        self.assertEqual(retries.redirect, 0)
+        self.assertGreater(requester.IMDS_TIMEOUT.connect_timeout, 0)
+        self.assertGreater(requester.IMDS_TIMEOUT.read_timeout, 0)
 
-        put.assert_called_once_with(
-            "http://169.254.169.254/latest/api/token",
-            headers={"X-aws-ec2-metadata-token-ttl-seconds": "21600"},
-        )
-        response.raise_for_status.assert_called_once_with()
+        with self.subTest("token success"):
+            response = mock.Mock(status=200, data=b"synthetic-token")
+            with mock.patch.object(requester.IMDS_HTTP, "request", return_value=response) as req:
+                self.assertEqual(requester.get_imdsv2_token(), "synthetic-token")
+
+            req.assert_called_once_with(
+                "PUT",
+                "http://169.254.169.254/latest/api/token",
+                headers={"X-aws-ec2-metadata-token-ttl-seconds": "21600"},
+                timeout=requester.IMDS_TIMEOUT,
+            )
+
+        with self.subTest("token non-2xx"):
+            response = mock.Mock(status=401, data=b"unauthorized")
+            with mock.patch.object(requester.IMDS_HTTP, "request", return_value=response):
+                self.assertIsNone(requester.get_imdsv2_token())
+
+        with self.subTest("token transport error"):
+            with mock.patch.object(
+                requester.IMDS_HTTP,
+                "request",
+                side_effect=urllib3.exceptions.TimeoutError("timed out"),
+            ):
+                self.assertIsNone(requester.get_imdsv2_token())
+
+        with self.subTest("credentials success and errors"):
+            creds = {
+                "AccessKeyId": "synthetic-access-key",
+                "SecretAccessKey": "synthetic-secret-key",
+                "Token": "synthetic-session-token",
+            }
+            response = mock.Mock(status=200, data=json.dumps(creds).encode("utf-8"))
+            with mock.patch.object(requester.IMDS_HTTP, "request", return_value=response) as req:
+                self.assertEqual(requester.get_credentials("test-role", "synthetic-token"), creds)
+            req.assert_called_once_with(
+                "GET",
+                f"{requester.IMDS_URL}test-role",
+                headers={"X-aws-ec2-metadata-token": "synthetic-token"},
+                timeout=requester.IMDS_TIMEOUT,
+            )
+            with mock.patch.object(
+                requester.IMDS_HTTP,
+                "request",
+                return_value=mock.Mock(status=500, data=b"error"),
+            ):
+                self.assertIsNone(requester.get_credentials("test-role", "synthetic-token"))
+            with mock.patch.object(
+                requester.IMDS_HTTP,
+                "request",
+                return_value=mock.Mock(status=200, data=b"not-json"),
+            ):
+                self.assertIsNone(requester.get_credentials("test-role", "synthetic-token"))
+
+        with self.subTest("region success and errors"):
+            response = mock.Mock(status=200, data=b"us-east-2")
+            with mock.patch.object(requester.IMDS_HTTP, "request", return_value=response) as req:
+                self.assertEqual(requester.get_region("synthetic-token"), "us-east-2")
+            req.assert_called_once_with(
+                "GET",
+                "http://169.254.169.254/latest/meta-data/placement/region",
+                headers={"X-aws-ec2-metadata-token": "synthetic-token"},
+                timeout=requester.IMDS_TIMEOUT,
+            )
+            with mock.patch.object(
+                requester.IMDS_HTTP,
+                "request",
+                return_value=mock.Mock(status=404, data=b"not found"),
+            ):
+                self.assertIsNone(requester.get_region("synthetic-token"))
 
     def test_credentials_response_preserves_enclave_wire_shape(self):
         conn = FakeConnection({"request_type": "credentials"})
@@ -48,15 +118,21 @@ class CredentialRequesterTests(unittest.TestCase):
         }
         with (
             mock.patch.object(requester, "get_imdsv2_token", return_value="synthetic-token"),
-            mock.patch.object(requester.requests, "get", return_value=mock.Mock(text="test-role")) as get,
+            mock.patch.object(
+                requester.IMDS_HTTP,
+                "request",
+                return_value=mock.Mock(status=200, data=b"test-role"),
+            ) as req,
             mock.patch.object(requester, "get_credentials", return_value=credentials) as fetch,
             mock.patch.object(requester, "get_region", return_value="us-east-2"),
         ):
             requester.handle_client(conn, (3, 8003))
 
-        get.assert_called_once_with(
+        req.assert_called_once_with(
+            "GET",
             requester.IMDS_URL,
             headers={"X-aws-ec2-metadata-token": "synthetic-token"},
+            timeout=requester.IMDS_TIMEOUT,
         )
         fetch.assert_called_once_with("test-role", "synthetic-token")
         self.assertEqual(
@@ -68,6 +144,28 @@ class CredentialRequesterTests(unittest.TestCase):
         )
         self.assertTrue(conn.closed)
 
+        for label, patch_kwargs in (
+            ("role lookup non-2xx", {"return_value": mock.Mock(status=500, data=b"error")}),
+            (
+                "role lookup transport error",
+                {"side_effect": urllib3.exceptions.HTTPError("connection failed")},
+            ),
+        ):
+            with self.subTest(label):
+                err_conn = FakeConnection({"request_type": "credentials"})
+                with (
+                    mock.patch.object(
+                        requester, "get_imdsv2_token", return_value="synthetic-token"
+                    ),
+                    mock.patch.object(requester.IMDS_HTTP, "request", **patch_kwargs),
+                ):
+                    requester.handle_client(err_conn, (3, 8003))
+                self.assertEqual(
+                    err_conn.response(),
+                    {"response_type": "error", "response_value": "Failed to get IAM role name"},
+                )
+                self.assertTrue(err_conn.closed)
+
     def test_secrets_manager_response_uses_requested_name_and_region(self):
         conn = FakeConnection({"request_type": "SecretsManager", "key_name": "test-secret"})
         credentials = {
@@ -77,7 +175,11 @@ class CredentialRequesterTests(unittest.TestCase):
         }
         with (
             mock.patch.object(requester, "get_imdsv2_token", return_value="synthetic-token"),
-            mock.patch.object(requester.requests, "get", return_value=mock.Mock(text="test-role")),
+            mock.patch.object(
+                requester.IMDS_HTTP,
+                "request",
+                return_value=mock.Mock(status=200, data=b"test-role"),
+            ),
             mock.patch.object(requester, "get_credentials", return_value=credentials),
             mock.patch.object(requester, "get_region", return_value="us-east-2"),
             mock.patch.object(requester, "get_secret", return_value="synthetic-value") as get_secret,
