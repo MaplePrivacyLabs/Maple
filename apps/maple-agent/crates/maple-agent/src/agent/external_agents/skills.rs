@@ -297,6 +297,6 @@ mod tests {
         sync(&paths, "user", true).unwrap();
         let committee = fs::read_to_string(&file).unwrap();
         assert!(committee.contains("Antigravity or Maple"), "{committee}");
-        assert!(committee.contains("with only `maple`"), "{committee}");
+        assert!(committee.contains("including `maple`"), "{committee}");
     }
 }

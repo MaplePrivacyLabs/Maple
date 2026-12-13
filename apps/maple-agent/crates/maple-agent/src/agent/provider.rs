@@ -772,8 +772,9 @@ fn parse_rate_limit_delay(headers: &[(String, String)]) -> Option<Duration> {
         {
             return Some(delay);
         }
-        if let Ok(date) = httpdate::parse_http_date(header) {
-            return Some(date.duration_since(SystemTime::now()).unwrap_or_default());
+        if let Ok(date) = chrono::DateTime::parse_from_rfc2822(header) {
+            let target: SystemTime = date.into();
+            return Some(target.duration_since(SystemTime::now()).unwrap_or_default());
         }
     }
     None

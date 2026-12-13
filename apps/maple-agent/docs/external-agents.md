@@ -89,7 +89,7 @@ and any approval cards appear under the parent task. It has no question
 tool: it reports any questions in its reply, and the calling model answers
 with `agent_send`. `answers` does not apply to it.
 
-Under the five tools a Maple subagent works as a CLI agent does: blocking or
+Under the six tools a Maple subagent works as a CLI agent does: blocking or
 `background: true` turns, the notice and hidden result when a background
 turn ends, `agent_status`, `agent_cancel`, the tool row, the collapsible
 `Subagents` card above the composer with Stop, and the shared active

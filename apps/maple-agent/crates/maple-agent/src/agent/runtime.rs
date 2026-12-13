@@ -1129,7 +1129,73 @@ impl AgentRuntime {
     /// The task's current model and the Maple catalog models a subagent may
     /// pick, formatted for `list_agent_providers`.
     pub(super) async fn subagent_model_summary(&self, session_id: &str) -> SubagentModelSummary {
-        let current = match self.loaded_session(session_id).await {
+        let current = self.session_model_id(session_id).await;
+        let available = match self.thinking_catalog().await {
+            Some(catalog) => format_selectable_models(&catalog, true),
+            None => Vec::new(),
+        };
+        SubagentModelSummary { current, available }
+    }
+
+    /// Selectable Maple models and per-model effort levels for `list_agent_models`.
+    pub(super) async fn subagent_provider_models(
+        &self,
+        session_id: &str,
+        refresh: bool,
+    ) -> Result<super::external_agents::models::ProviderModels, String> {
+        let catalog = if refresh {
+            self.api.model_catalog().await.map_err(|_| {
+                "Maple's model catalog is unavailable. Omit `model` to use your current model."
+                    .to_string()
+            })?
+        } else {
+            self.thinking_catalog().await.ok_or_else(|| {
+                "Maple's model catalog is unavailable. Omit `model` to use your current model."
+                    .to_string()
+            })?
+        };
+        let current = self.session_model_id(session_id).await;
+        let selectable = super::catalog::selectable_catalog_models(&catalog);
+        let models = selectable
+            .into_iter()
+            .filter_map(|id| catalog.data.iter().find(|model| model.id == id))
+            .map(|model| {
+                let (efforts, default_effort) = match catalog_entry(&catalog, &model.id) {
+                    Some(entry) if entry.reasoning.is_some() => {
+                        let pi_model = maple_model(&model.id, Some(&entry), None);
+                        let levels = pi_model
+                            .thinking_levels()
+                            .into_iter()
+                            .map(|level| level.as_str().to_string())
+                            .collect::<Vec<_>>();
+                        let default_effort = (!levels.is_empty()).then(|| {
+                            recommended_thinking_level(&pi_model, Some(&entry))
+                                .as_str()
+                                .to_string()
+                        });
+                        (levels, default_effort)
+                    }
+                    _ => (Vec::new(), None),
+                };
+                super::external_agents::models::ProviderModel {
+                    id: model.id.clone(),
+                    name: subagent_model_display_name(model),
+                    resolved_id: None,
+                    description: None,
+                    is_default: current.as_deref() == Some(model.id.as_str()),
+                    efforts,
+                    default_effort,
+                }
+            })
+            .collect();
+        Ok(super::external_agents::models::ProviderModels {
+            models,
+            default_effort: None,
+        })
+    }
+
+    async fn session_model_id(&self, session_id: &str) -> Option<String> {
+        match self.loaded_session(session_id).await {
             Some(session) => session.model().map(|model| model.id),
             None => self
                 .external_agents
@@ -1137,12 +1203,7 @@ impl AgentRuntime {
                 .await
                 .and_then(|session| session.model())
                 .map(|model| model.id),
-        };
-        let available = match self.thinking_catalog().await {
-            Some(catalog) => format_selectable_models(&catalog, true),
-            None => Vec::new(),
-        };
-        SubagentModelSummary { current, available }
+        }
     }
 
     /// A Maple catalog model a subagent call names, with the thinking level
@@ -1600,11 +1661,7 @@ fn format_selectable_models(
         .collect()
 }
 
-fn format_subagent_model(
-    model: &maple_sdk::CatalogModel,
-    catalog: &maple_sdk::ModelCatalogResponse,
-    include_efforts: bool,
-) -> String {
+fn subagent_model_display_name(model: &maple_sdk::CatalogModel) -> Option<String> {
     let short = model
         .short_name
         .as_deref()
@@ -1615,15 +1672,21 @@ fn format_subagent_model(
             && !name.eq_ignore_ascii_case(&model.id)
             && short.is_none_or(|short| !name.eq_ignore_ascii_case(short))
     });
-    let mut out = model.id.clone();
     match (short, display) {
-        (Some(short), Some(display)) => {
-            let _ = write!(out, " ({short} / {display})");
-        }
-        (Some(name), None) | (None, Some(name)) => {
-            let _ = write!(out, " ({name})");
-        }
-        (None, None) => {}
+        (Some(short), Some(display)) => Some(format!("{short} / {display}")),
+        (Some(name), None) | (None, Some(name)) => Some(name.to_string()),
+        (None, None) => None,
+    }
+}
+
+fn format_subagent_model(
+    model: &maple_sdk::CatalogModel,
+    catalog: &maple_sdk::ModelCatalogResponse,
+    include_efforts: bool,
+) -> String {
+    let mut out = model.id.clone();
+    if let Some(name) = subagent_model_display_name(model) {
+        let _ = write!(out, " ({name})");
     }
     if include_efforts
         && let Some(entry) = catalog_entry(catalog, &model.id)

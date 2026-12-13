@@ -9,7 +9,7 @@ metadata:
 # Hand work to another agent
 
 1. Call `list_agent_providers`. Installed CLI agents run in this project under
-   their own accounts; a Maple subagent (`maple`) runs as another Maple model
+   their own accounts. A Maple subagent (`maple`) runs as another Maple model
    in this task (including enabled MCP servers) without Python, computer use,
    or subagents of its own. Maple accepts requests from providers using their
    own approval settings. For providers following the task's permission mode

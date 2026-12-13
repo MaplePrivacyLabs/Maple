@@ -1355,6 +1355,11 @@ impl Owner {
         // shows.
         let mut activity = self.shared.next_activity();
         activity.model = model_label.clone();
+        activity.effort = self
+            .child
+            .model()
+            .filter(|model| model.thinking_levels().len() > 1)
+            .map(|_| self.child.thinking_level().as_str().to_string());
         if !record_start(&self.shared, &activity, caller).await {
             return Err(START_CANCELLED.into());
         }

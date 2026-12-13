@@ -1592,7 +1592,9 @@ fn parse_rate_limit_delay_handles_floats_integers_and_http_date() {
     let secs_int = parse_rate_limit_delay(&[("retry-after".into(), "60".into())]).unwrap();
     assert_eq!(secs_int, Duration::from_secs(60));
 
-    let future = httpdate::fmt_http_date(SystemTime::now() + Duration::from_secs(30));
+    let future = chrono::DateTime::<chrono::Utc>::from(SystemTime::now() + Duration::from_secs(30))
+        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .to_string();
     let from_date = parse_rate_limit_delay(&[("retry-after".into(), future)]).unwrap();
     assert!(
         from_date >= Duration::from_secs(20) && from_date <= Duration::from_secs(31),

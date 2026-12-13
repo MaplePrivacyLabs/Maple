@@ -927,9 +927,6 @@ pub const EXTERNAL_AGENT_ACTIVITY_KEY: &str = "mapleExternalAgent";
 pub struct ExternalAgentActivity {
     pub provider: String,
     pub agent_id: String,
-    /// The model label used for the turn, when the provider runs a named model.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
     /// The model the agent ran with, when known.

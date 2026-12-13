@@ -2288,6 +2288,58 @@ async fn list_agent_providers_falls_back_when_the_maple_catalog_is_unavailable()
 }
 
 #[tokio::test]
+async fn list_agent_models_returns_selectable_maple_models_and_efforts() {
+    let harness = Harness::new().await;
+    let task = maple_task(&harness).await;
+    harness
+        .serve_catalog(json!({
+            "object": "list",
+            "data": [
+                {
+                    "id": "glm-5-3",
+                    "short_name": "GLM 5.3",
+                    "display_name": "GLM 5.3",
+                    "reasoning": {
+                        "mandatory": false,
+                        "supported_efforts": ["low", "medium", "high"]
+                    }
+                },
+                {
+                    "id": "glm-4-5-flash",
+                    "short_name": "GLM Flash",
+                    "display_name": "GLM 4.5 Flash"
+                },
+                {
+                    "id": "disabled-model",
+                    "display_name": "Disabled",
+                    "enabled": false
+                }
+            ]
+        }))
+        .await;
+    harness
+        .faux
+        .push_tool_call(LIST_AGENT_MODELS_TOOL, json!({ "provider": "maple" }));
+    harness.faux.push_text("Listed models.");
+    let mut run = harness.send(&task, "List Maple models").await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    let result = tool_results(&harness.faux.requests()[1]).pop().unwrap();
+    assert!(
+        result.contains("Models offered by Maple (maple):"),
+        "{result}"
+    );
+    assert!(
+        result.contains("- glm-5-3 (GLM 5.3, default) — effort: off, low, medium (default), high"),
+        "{result}"
+    );
+    assert!(
+        result.contains("- glm-4-5-flash (GLM Flash / GLM 4.5 Flash)\n"),
+        "{result}"
+    );
+    assert!(!result.contains("disabled-model"), "{result}");
+}
+
+#[tokio::test]
 async fn unselectable_maple_model_is_refused_with_selectable_alternatives() {
     let harness = Harness::new().await;
     let task = maple_task(&harness).await;

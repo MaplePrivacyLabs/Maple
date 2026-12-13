@@ -28,7 +28,7 @@ mod claude;
 mod codex;
 mod driver;
 mod machine;
-mod models;
+pub(in crate::agent) mod models;
 mod native;
 pub(super) use native::SubagentApprovalTarget;
 mod owner;
@@ -919,6 +919,24 @@ impl ExternalAgentRegistry {
         params: AgentModelsParams,
     ) -> Result<AgentToolResult, String> {
         let entry = Self::require_provider(&params.provider)?;
+        if entry.transport == Transport::Native {
+            let runtime = self.host.runtime.upgrade().ok_or("Agent runtime stopped")?;
+            let catalog = tokio::select! {
+                biased;
+                () = call.cancel_token.cancelled() => {
+                    return Err("Model discovery was cancelled.".to_string());
+                }
+                () = self.host.lifetime.cancelled() => {
+                    return Err("Agent runtime stopped".to_string());
+                }
+                catalog = runtime.subagent_provider_models(&call.session_id, params.refresh) => {
+                    catalog?
+                }
+            };
+            return Ok(AgentToolResult::text(models::render_models(
+                entry, &catalog,
+            )));
+        }
         let catalog =
             models::list_for_provider(&self.model_cache, entry, call, params.refresh).await?;
         Ok(AgentToolResult::text(models::render_models(

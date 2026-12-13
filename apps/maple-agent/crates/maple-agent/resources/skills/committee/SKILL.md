@@ -24,8 +24,8 @@ metadata:
    or delete any files."
 4. Call `agent_start` for each reviewer with its `provider`, the same
    `prompt` and `background: true`. Keep reviews independent. Each task
-   has four external agent slots, including finished agents. If full,
-   disclose the shortfall and work with the reviews you could launch.
+   can run up to eight concurrent agents at once. If full, disclose the
+   shortfall and work with the reviews you could launch.
 5. Do your own analysis. Answer questions with `agent_send` using the
    corresponding `provider`, `agent_id` and `background: true`. Ask the
    user only for decisions they must make.
