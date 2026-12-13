@@ -230,7 +230,7 @@ fn provider_prefers_post_quantum(provider: &rustls::crypto::CryptoProvider) -> b
 /// Install `aws-lc-rs` (with post-quantum `X25519MLKEM768` preferred) as the
 /// process-global rustls provider before any Tauri plugin (notably
 /// `tauri-plugin-updater`) initializes TLS and could otherwise install `ring`.
-fn install_rustls_crypto_provider() {
+pub(crate) fn install_rustls_crypto_provider() {
     if let Some(existing) = rustls::crypto::CryptoProvider::get_default() {
         assert!(
             provider_prefers_post_quantum(existing),
@@ -1208,5 +1208,13 @@ mod tls_tests {
         let mut classical_only = rustls::crypto::aws_lc_rs::default_provider();
         classical_only.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
         assert!(!provider_prefers_post_quantum(&classical_only));
+    }
+
+    #[test]
+    fn reqwest_builds_with_installed_aws_lc_rs_provider() {
+        install_rustls_crypto_provider();
+        reqwest::Client::builder()
+            .build()
+            .expect("reqwest client should build with installed aws-lc-rs provider");
     }
 }

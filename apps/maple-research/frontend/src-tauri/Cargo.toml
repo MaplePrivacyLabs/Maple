@@ -43,7 +43,7 @@ quick-xml = "=0.41.0"
 zip = { version = "=9.0.5", default-features = false, features = ["deflate"] }
 image = { version = "0.25", default-features = false }
 base64 = "0.22"
-reqwest = "0.13"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "system-proxy"] }
 rustls = { version = "0.23.27", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 sha2 = "0.10"
 getrandom = "0.4"
@@ -57,7 +57,9 @@ ort = { version = "=2.0.0-rc.11", default-features = false, features = ["std", "
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
 # Maple publishes raw Windows installers and Linux AppImages, so it does not
 # need the updater's legacy ZIP / AppImage.tar.gz handlers or their ZIP dependency.
-tauri-plugin-updater = { version = "2.14.0", default-features = false, features = ["rustls-tls"] }
+# `rustls-tls` is omitted because `install_rustls_crypto_provider()` installs
+# `aws-lc-rs` before the updater runs; keep `system-proxy` explicitly.
+tauri-plugin-updater = { version = "2.14.0", default-features = false, features = ["system-proxy"] }
 # single-instance 2.4.1+ needs deep-link >= 2.4.8, so it stays on the newest release
 # that resolves with the deep-link pin above.
 tauri-plugin-single-instance = { version = "=2.4.0", features = ["deep-link"] }
