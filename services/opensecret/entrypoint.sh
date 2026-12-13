@@ -430,25 +430,25 @@ import re
 import sys
 from urllib.parse import urlsplit
 
-raw = sys.stdin.read()
-hosts_file = sys.argv[1]
-
-if not raw or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f for ch in raw):
-    sys.exit(1)
-
-parsed = urlsplit(raw)
-if parsed.scheme not in ("postgres", "postgresql"):
-    sys.exit(1)
-
-host = (parsed.hostname or "").lower()
-if not host or len(host) > 253 or host == "localhost" or ".." in host:
-    sys.exit(1)
-
-if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*", host):
-    sys.exit(1)
-
-existing_hosts = set()
 try:
+    raw = sys.stdin.read()
+    hosts_file = sys.argv[1]
+
+    if not raw or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f for ch in raw):
+        sys.exit(1)
+
+    parsed = urlsplit(raw)
+    if parsed.scheme not in ("postgres", "postgresql"):
+        sys.exit(1)
+
+    host = (parsed.hostname or "").lower()
+    if not host or len(host) > 253 or host == "localhost" or ".." in host:
+        sys.exit(1)
+
+    if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*", host):
+        sys.exit(1)
+
+    existing_hosts = set()
     with open(hosts_file, "r", encoding="utf-8") as fh:
         for line in fh:
             line = line.split("#", 1)[0].strip()
@@ -457,10 +457,10 @@ try:
             parts = line.split()
             for name in parts[1:]:
                 existing_hosts.add(name.lower())
-except OSError:
-    sys.exit(1)
 
-if host in existing_hosts:
+    if host in existing_hosts:
+        sys.exit(1)
+except Exception:
     sys.exit(1)
 
 sys.stdout.write(host)

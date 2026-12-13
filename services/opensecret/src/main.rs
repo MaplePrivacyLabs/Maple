@@ -3141,6 +3141,41 @@ mod decrypted_url_tests {
             );
         }
     }
+
+    #[test]
+    fn hosted_sqs_url_validation_rejects_wrong_region_and_http_in_hosted_modes() {
+        let valid_sqs = "https://sqs.us-east-2.amazonaws.com/123456789012/maple-events";
+        for mode in [AppMode::Dev, AppMode::Prod] {
+            assert_eq!(
+                decode_hosted_service_url(
+                    valid_sqs.as_bytes().to_vec(),
+                    expected_sqs_host(&mode),
+                    "Invalid SQS queue URL",
+                )
+                .unwrap(),
+                valid_sqs
+            );
+
+            for rejected in [
+                "https://sqs.us-west-2.amazonaws.com/123456789012/queue",
+                "http://sqs.us-east-2.amazonaws.com/123456789012/maple-events",
+                "https://sqs.us-east-2.amazonaws.com:8443/123456789012/maple-events",
+                "https://sqs.us-east-2.amazonaws.com@evil.example/123456789012/queue",
+            ] {
+                let err = decode_hosted_service_url(
+                    rejected.as_bytes().to_vec(),
+                    expected_sqs_host(&mode),
+                    "Invalid SQS queue URL",
+                )
+                .unwrap_err();
+                assert_eq!(err.to_string(), "Encryption error: Invalid SQS queue URL");
+                assert_eq!(
+                    format!("{err:?}"),
+                    "EncryptionError(\"Invalid SQS queue URL\")"
+                );
+            }
+        }
+    }
 }
 
 async fn get_or_create_enclave_key(
