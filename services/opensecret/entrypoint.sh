@@ -415,14 +415,58 @@ if [ -z "$decoded_db_url" ]; then
     exit 1
 fi
 
-# Extract the hostname from the decoded DATABASE_URL and add it to /etc/hosts
-DB_HOSTNAME=$(echo "$decoded_db_url" | sed -n 's/.*@\([^/]*\).*/\1/p')
-if [ -z "$DB_HOSTNAME" ]; then
-    log "Error: Failed to extract DB_HOSTNAME from decoded URL"
-    exit 1
-fi
+# BEGIN DB_HOSTNAME_EXTRACTION
+# Extract and strictly validate the database hostname from DATABASE_URL without
+# putting credentials in argv. Rejects whitespace/control characters, invalid
+# DNS labels, localhost, and any collision with already-mapped enclave service
+# domains in /etc/hosts.
+extract_and_validate_db_hostname() {
+    local db_url="$1"
+    local hosts_file="${2:-/etc/hosts}"
+    local python_bin="${3:-python3}"
 
-echo "127.0.0.1 $DB_HOSTNAME" >> /etc/hosts
+    printf '%s' "$db_url" | "$python_bin" -c '
+import re
+import sys
+from urllib.parse import urlsplit
+
+raw = sys.stdin.read()
+hosts_file = sys.argv[1]
+
+if not raw or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f for ch in raw):
+    sys.exit(1)
+
+parsed = urlsplit(raw)
+if parsed.scheme not in ("postgres", "postgresql"):
+    sys.exit(1)
+
+host = (parsed.hostname or "").lower()
+if not host or len(host) > 253 or host == "localhost" or ".." in host:
+    sys.exit(1)
+
+if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*", host):
+    sys.exit(1)
+
+existing_hosts = set()
+try:
+    with open(hosts_file, "r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            parts = line.split()
+            for name in parts[1:]:
+                existing_hosts.add(name.lower())
+except OSError:
+    sys.exit(1)
+
+if host in existing_hosts:
+    sys.exit(1)
+
+sys.stdout.write(host)
+' "$hosts_file"
+}
+# END DB_HOSTNAME_EXTRACTION
 
 # Add OpenAI API hostname to /etc/hosts
 echo "127.0.0.1 api.openai.com" >> /etc/hosts
@@ -512,6 +556,14 @@ log "Added Tinfoil proxy domains (including legacy router domains) to /etc/hosts
 # Add Kagi Search hostname to /etc/hosts
 echo "127.0.0.23 kagi.com" >> /etc/hosts
 log "Added Kagi Search domain to /etc/hosts"
+
+# Append the validated database hostname last so it cannot shadow any
+# hardcoded enclave service domain above.
+if ! DB_HOSTNAME=$(extract_and_validate_db_hostname "$decoded_db_url" /etc/hosts); then
+    log "Error: Failed to extract or validate DB_HOSTNAME from decoded URL"
+    exit 1
+fi
+echo "127.0.0.1 $DB_HOSTNAME" >> /etc/hosts
 
 touch /app/libnsm.so
 log "Created /app/libnsm.so"
