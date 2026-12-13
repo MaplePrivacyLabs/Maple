@@ -1,8 +1,9 @@
 # CI
 
 `.github/workflows/ci.yml` runs every required pull-request check. Its one
-verdict, `ci-ok`, is the only required status check: it passes when every lane
-the planner selected succeeded, and an unselected lane may only be skipped.
+verdict, `ci-ok`, is the only required status check. Selected lanes must
+succeed except for [quarantined failures](#quarantine), which produce a
+warning. Jobs with no selected lanes may succeed or skip.
 `auth-pages-ci.yml` and `proxy-rust.yml` also run on matching pull requests,
 and `opensecret-eif.yml` and `pages-preview-build.yml` on matching pull
 requests to `master`; they are advisory and not part of `ci-ok`. Signed
@@ -21,8 +22,10 @@ and timeout. `scripts/ci/plan.py` (the `plan` job) selects lanes from the diff:
   `before..after`. (`ci.yml` also handles a merge-queue group, by its base and
   head, but the repository has no merge queue.) Without a usable diff, such
   as a new branch or a force-push, every lane runs.
-- Docs, guides and component hooks select no lane but those the OpenSecret
-  selector routes them to (below). A path that no lane owns selects every
+- Check the exact path even for docs. Root `AGENTS.md` alone selects no lane,
+  `sdk/rust/README.md` selects `os-sdk-e2e`, and customer-facing Work skills
+  under the runtime crate select Work checks.
+  A path that no lane owns selects every
   lane, the label-only builds included. Editing `ci.yml`, the planner or
   `.github/actions/` selects every gate lane, but not the slow builds that
   run only by label.
@@ -66,6 +69,9 @@ off networking. The lane uses an ordinary shallow checkout and no submodules.
 | Nightly | `ci.yml` runs its nightly lanes on the master tip, Rust advisories, packaging rehearsals and the Agent's native Windows suites included, which also refreshes their caches. `nightly.yml` runs the Bun advisories and the SQLCipher provider suite on every OS. Failures and [quarantined lanes](#quarantine) open or update one `ci-nightly` issue, whose report waits up to two hours for `ci.yml`'s run to finish; a green night closes it. CodeQL also runs nightly, and `agent-desktop-build.yml` builds the Agent Dev packages for every platform, Windows ARM64 included, and signs the macOS and Windows ones; the `ci-nightly` issue covers neither of these. The crons say 04:17 (`ci.yml`), 05:28 (CodeQL), 05:47 (`nightly.yml`) and 10:37 UTC (Agent Dev), but GitHub starts scheduled runs hours late, so nothing may depend on exact times. |
 | On demand | PR labels (below), or a `ci.yml` dispatch with comma-separated lane ids or `all`. Dispatch runs never save caches. `os-eif` cannot be dispatched: an id that is not a dispatch lane, a typo included, makes the run fall back to every dispatch lane. |
 
+**Never dispatch `ci.yml` on a branch with an open PR.** Its `ci-ok` can
+satisfy the required check on the PR head. Use [labels](#labels) instead.
+
 `master` requires `ci-ok` and auto-merge is on. Branches need not be up to
 date, so master's own push run is the check for conflicts between pull
 requests that each passed alone.
@@ -79,7 +85,10 @@ a change could break something only those builds reveal, for example:
 
 - `ci:windows` for path, filesystem, process or terminal code that behaves differently on Windows;
 - `ci:package` for changes to packaging or release scripts, the flakes or toolchains, or what ships in a bundle (assets, resources, entitlements, updater metadata);
-- `ci:ios` or `ci:android` for Research changes that reach native mobile code or mobile-only plugins;
+- `ci:ios` or `ci:android` for Research changes that could break that mobile build.
+  Shared Rust code under `src-tauri/src/` and `src-tauri/Cargo.lock` alone
+  do not select iOS. Add `ci:ios` when those changes affect iOS compilation,
+  linking or plugin behavior.
 - `ci:full` for toolchain, lockfile-wide or other risky cross-cutting changes before merge.
 
 Add the label, then push or use **Re-run all jobs**: `plan` reads labels when
@@ -88,11 +97,12 @@ later push runs the labelled lanes again until the label is removed.
 
 | Label | Adds |
 | --- | --- |
-| `ci:full` | Every lane except the OpenSecret EIF candidate |
+| `ci:full` | Every lane except the OpenSecret EIF candidate and the helper image scan |
 | `ci:package` | Unsigned Agent and Research desktop packages on every OS, the native Windows ARM64 Agent installer included, and the unsigned Research Dev app |
 | `ci:windows` | The Agent's Windows Clippy, native updater tests and full Windows suite |
 | `ci:ios`, `ci:android` | The Research iOS simulator or Android build |
 | `ci:research-dev-macos` | The unsigned Research Dev app |
+| `ci:scan` | The vulnerability scan of the OpenSecret parent helper images, which otherwise runs only nightly |
 | `ci:eif` | The OpenSecret EIF candidate (same-repository PRs to `master` that edit no PCR approval) |
 
 ## Run a lane locally
@@ -102,15 +112,29 @@ lane's command in its pinned Nix shell, exactly as `ci.yml` does. macOS lanes
 need macOS and use its selected Xcode (CI pins it with
 `scripts/ci/select-xcode.py`; only the packaging rehearsal also needs its Metal
 Toolchain), Windows lanes need Windows with the toolchain
-from `.github/actions/setup-agent-windows`, `os-sdk-e2e` needs PostgreSQL on
-`127.0.0.1:5432` with the credentials in `scripts/ci/opensecret-sdk-e2e.sh`,
+from `.github/actions/setup-agent-windows`.
+
 `os-helpers` needs Docker that builds `linux/arm64`, and `os-eif` needs Linux
 on ARM64 and `EIF_MODE=dev` or `prod`. Before pushing a workflow, CI-script,
 flake or documentation change, run `just lane repo` (every root flake check):
-docs select no lane, so a docs-only pull request does not run the check that
-docs name only existing workflows. The
+the planner may omit `repo` even when documentation changes. The
 [pre-commit hook](repository-workflows.md#pre-commit-hook) runs the fast part
 of the lanes your staged files select.
+
+### SDK integration needs an isolated host
+
+Prefer the `os-sdk-e2e` PR check. CI supplies a fresh PostgreSQL service
+for the TypeScript and Rust SDKs. The [lane script](../scripts/ci/opensecret-sdk-e2e.sh)
+overrides `DATABASE_URL` and uses standalone OpenSecret’s default database
+and credentials. It migrates and seeds `opensecret` on `127.0.0.1:5432`
+**before** the disposable test helper runs, then uses API port 3000 and
+updates a test account’s verification records. A separate checkout or
+workspace port allocation does not isolate these connections.
+
+Run locally only on a host with a disposable database and exclusive use of
+both ports. For ordinary SDK checks use `just lane sdk-ts` or
+`just lane sdk-rust`. For migration tests alone use the
+[disposable database helper](../.agents/skills/validate-opensecret/references/checks.md#tier-2-prove-migrations-and-database-backed-tests).
 
 ## Add or change a lane
 

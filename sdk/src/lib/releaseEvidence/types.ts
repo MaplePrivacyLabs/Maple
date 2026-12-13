@@ -61,4 +61,10 @@ export type ReleaseEvidenceResult =
       pcr0: string;
       category: ReleaseEvidenceFailureCategory | string;
       source?: ReleaseEvidenceSource;
+      /**
+       * Set when a refresh of the Sigstore trusted root was attempted and
+       * failed; the original failure stands. Absent when no attempt was
+       * made or the refresh succeeded and the bundle still failed.
+       */
+      refreshError?: "trust-refresh-failed";
     };

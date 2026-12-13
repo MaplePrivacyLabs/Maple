@@ -1,9 +1,8 @@
 # Maple Rust SDK
 
-This source lives under Maple's `sdk/rust/` directory. Research desktop,
-Maple Agent, and the proxy select published versions independently; local links
-remain supported for development. See the
-[consumer version policy](../../docs/sdk-publishing.md#consumer-version-policy).
+Research desktop, Maple Work and the standalone proxy build this in-tree SDK.
+For dependency resolution and external releases, see the
+[consumer version policy](https://github.com/MaplePrivacyLabs/Maple/blob/master/docs/sdk-publishing.md#consumer-version-policy).
 
 Maple Rust SDK for the OpenSecret backend: secure AI APIs, encrypted sessions, and Nitro attestation.
 
@@ -40,9 +39,10 @@ application; the standalone proxy identifies itself as `proxy`.
 
 `maple-sdk` is the published replacement for the `opensecret` crate. Add the
 published version selected for your application and backend to `Cargo.toml`.
-The `4.0.0` pin below is an example, not a current-version declaration. This
-SDK's source version is declared in [`Cargo.toml`](Cargo.toml); a consumer's
-manifest and lockfile determine what it builds.
+The `4.0.0` pin is an example. The monorepo's
+[`Cargo.toml`](https://github.com/MaplePrivacyLabs/Maple/blob/master/sdk/rust/Cargo.toml)
+declares the source version. A consumer's manifest and lockfile determine
+what it builds.
 
 ```toml
 [dependencies]
@@ -56,7 +56,7 @@ Public Rust types such as `OpenSecretClient` keep their existing names from the
 package rename. Version 4 uses Transport V2, requires a V2-capable backend, and
 does not fall back to V1. Existing V1 users must sign in again to establish a new
 session. Coordinate native and hosted OAuth flows with the consuming app; see
-the [version 4 upgrade notes](../README.md#version-4-upgrade).
+the [version 4 upgrade notes](https://github.com/MaplePrivacyLabs/Maple/blob/master/sdk/README.md#version-4-upgrade).
 
 Version 5 removes the Transport V1 leftovers from the public API, which is why
 it is a major version. Gone are the V1 helpers in `crypto` (`encrypt_message`,
@@ -76,7 +76,7 @@ that backend. For a disposable local backend, pass its actual HTTP loopback
 URL, including its assigned port, and use local email/password or guest
 fixtures. The SDK does not infer these values from your application's
 environment or choose a hosted authentication website. See the
-[environment configuration table](../README.md#typescriptreact-sdk) for the
+[environment configuration table](https://github.com/MaplePrivacyLabs/Maple/blob/master/sdk/README.md#typescriptreact-sdk) for the
 separate local, hosted development, and production settings.
 
 ```rust
@@ -142,7 +142,8 @@ let client = OpenSecretClient::new_with_pcr0_trust_policy(
 ```
 
 Use `Pcr0TrustPolicy::from_static_allowlist(...)` to disable remote history and
-trust only an explicit custom set. Remote entries are size/time bounded and
+trust only an explicit custom set. A custom set does not run official Maple
+releases, so it also skips release verification. Remote entries are size/time bounded and
 must verify against the SDK's hardcoded OpenSecret P-384 signing key. Exact
 `http://` localhost and loopback development endpoints use mock attestation;
 Android also supports the exact emulator alias `10.0.2.2`. Other endpoints
@@ -412,17 +413,16 @@ nix develop --no-update-lock-file -c cargo test --locked \
 
 These tests need no existing backend or account credentials. The full format,
 Clippy, library-test, and rustdoc gates are in the
-[SDK development instructions](../README.md#rust-sdk) and CI's `sdk-rust` lane
+[SDK development instructions](https://github.com/MaplePrivacyLabs/Maple/blob/master/sdk/README.md#rust-sdk) and CI's `sdk-rust` lane
 (`just lane sdk-rust` from the repository root).
 
-Integration tests are a separate selection. Follow
-[`opensecret-sdk-e2e.sh`](../../scripts/ci/opensecret-sdk-e2e.sh) (CI's
-`os-sdk-e2e` lane) for its disposable database, same-checkout OpenSecret backend, and fixture setup. It
-uses loopback and does not require hosted development accounts. Configure the
-actual test endpoint and port, project UUID, and test identities from that
-setup rather than assuming a backend is running on `localhost:3000`.
+CI’s [`os-sdk-e2e` lane](https://github.com/MaplePrivacyLabs/Maple/blob/master/docs/ci.md#sdk-integration-needs-an-isolated-host)
+uses the same checkout’s OpenSecret backend. Leave it to isolated CI unless
+you own a disposable host. The [script](https://github.com/MaplePrivacyLabs/Maple/blob/master/scripts/ci/opensecret-sdk-e2e.sh)
+overrides the database URL. Use its endpoint, project UUID and disposable
+identities together.
 
-The test helpers read variables documented in [`.env.example`](.env.example).
+The test helpers read variables documented in [`.env.example`](https://github.com/MaplePrivacyLabs/Maple/blob/master/sdk/rust/.env.example).
 Several also load `../.env.local` when run from `sdk/rust/`, with `.env`
 fallbacks; the client library itself does not load dotenv configuration. Keep
 test credentials in the ignored test environment, preserve configuration owned
@@ -448,7 +448,7 @@ with `RUN_LIVE_AI=1` and are separate from deterministic pull-request checks.
 
 ## Examples
 
-[`examples/auth_example.rs`](examples/auth_example.rs) is a standalone local
+[`examples/auth_example.rs`](https://github.com/MaplePrivacyLabs/Maple/blob/master/sdk/rust/examples/auth_example.rs) is a standalone local
 authentication example. It hardcodes `http://localhost:3000`, requires
 `VITE_TEST_CLIENT_ID`, and currently prints token prefixes. Use the Quick Start
 above for an explicitly configured endpoint and project; keep token material

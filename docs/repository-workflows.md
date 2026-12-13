@@ -106,8 +106,9 @@ branches in step with the lane table.
 
 ## Contracts
 
-`scripts/ci/test_contracts.py` runs in the `repo` lane and imports the code on
-the other side of each contract. A failure means the workflow change is wrong:
+The `repo` lane runs `scripts/ci/test_contracts.py`. Check the Work build
+number contract (2) manually when changing the desktop workflow. The suite
+doesn’t check that mapping.
 
 1. `release.yml` and the publishers (`pages-publish`, `proxy-publish`,
    `updates-publish`, `sdk-publish-npm`, `sdk-publish-rust`,
@@ -117,8 +118,8 @@ the other side of each contract. A failure means the workflow change is wrong:
    every `workflow_run` listener names its producer and checks the head
    repository, conclusion and event.
 2. `agent-desktop-build.yml`'s run number is the Agent build number, baked
-   into every package and the update manifests its `publish` job writes, so
-   never rename that file; its Windows signing job sets
+   into every package and the update manifests its `publish` job writes.
+   Never rename that file. Its Windows signing job sets
    `MAPLE_PACKAGE_BUILD_NUMBER` to it.
 3. The release preflight (`.agents/skills/release-maple/scripts/ci_evidence.py`)
    needs the evidence jobs of `frontend-tests`, `rust-tests`, `web-build`,
@@ -140,9 +141,9 @@ the other side of each contract. A failure means the workflow change is wrong:
    (or a manual run outside `master`); on master it is a notice.
 6. Each protected environment has a fixed set of consumer jobs;
    `windows-signing` runs only on GitHub-hosted runners.
-7. Docs, guides and READMEs name only workflows that exist. Docs select no
-   lane, so this runs with the `repo` lane and nightly; run `just lane repo`
-   after editing docs.
+7. Docs, guides and READMEs name only workflows that exist. Run
+   `just lane repo` after editing docs, even when CI skips that lane.
+   [Check the exact paths](ci.md) for additional component checks.
 
 The Pages and Auth publishers also trust their producers
 (`pages-preview-build.yml`, `pages-production-build.yml`,
@@ -203,7 +204,9 @@ installed upgrade, visible GUI or paired remote upgrade.
 ## OpenSecret checks
 
 `ci.yml` runs `os-rust`, `os-flake-check` (the component flake's checks),
-`os-helpers` (the parent helper images), `deps-opensecret` (when its
+`os-helpers` (the parent helper images; their vulnerability scan is the
+`os-helpers-scan` lane, which runs nightly, with the `ci:scan` label, and
+again when an image is built for deployment), `deps-opensecret` (when its
 manifest, lockfile or `deny.toml` changes), `os-pcr` (the root
 `pcr-compatibility` check for PCR tooling and approval edits) and
 `os-sdk-e2e`, which tests both SDKs against `services/opensecret/` from the

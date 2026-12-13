@@ -367,7 +367,11 @@ impl Store {
             .attachment_locks
             .acquire(operation_key(account, operation_id))?;
         let row = self.write(Durability::Durable, |tx| {
-            let task = active_task(tx, account, task_uuid)?;
+            let task = if source_image {
+                active_task(tx, account, task_uuid)?
+            } else {
+                visible_attachment_task(tx, account, task_uuid)?
+            };
             let existing = tx.query_row("SELECT public_id,operation_id,name,mime,size,sha256,state,task_id FROM file_attachments WHERE account_id=?1 AND operation_id=?2", params![account.0,operation_id], |row| Ok((attachment_row(row)?,row.get::<_,i64>(7)?))).optional()?;
             if let Some((row, stored_task)) = existing {
                 if stored_task != task || row.metadata != metadata || row.state == "cancelled" { return Err(StoreError::Conflict); }
@@ -438,7 +442,7 @@ impl Store {
     ) -> StoreResult<AttachmentUploadStatus> {
         validate_operation(operation_id)?;
         let row = self.read(|tx| {
-            let task = active_task(tx,account,task_uuid)?;
+            let task = visible_attachment_task(tx,account,task_uuid)?;
             let found = tx.query_row("SELECT public_id,operation_id,name,mime,size,sha256,state,task_id FROM file_attachments WHERE account_id=?1 AND operation_id=?2",params![account.0,operation_id],|row| Ok((attachment_row(row)?,row.get::<_,i64>(7)?))).optional()?;
             match found { Some((_,owner)) if owner != task => Err(StoreError::NotFound), other => Ok(other.map(|(row,_)|row)) }
         })?;
@@ -465,7 +469,7 @@ impl Store {
             return Err(StoreError::InvalidInput);
         }
         self.write(Durability::Durable,|tx| {
-            let task=active_task(tx,account,task_uuid)?;
+            let task=visible_attachment_task(tx,account,task_uuid)?;
             let existing:Option<(i64,bool)>=tx.query_row("SELECT task_id,bound FROM file_attachments WHERE account_id=?1 AND operation_id=?2",params![account.0,operation_id],|row|Ok((row.get(0)?,row.get(1)?))).optional()?;
             match existing {
                 Some((owner,_)) if owner!=task => return Err(StoreError::NotFound),
@@ -1259,6 +1263,15 @@ fn attachment_row_offset(
     }
     Ok(attachment)
 }
+fn visible_attachment_task(
+    tx: &Transaction<'_>,
+    account: AccountId,
+    uuid: &str,
+) -> StoreResult<i64> {
+    super::tasks::task_key_tx(tx, account, uuid)?;
+    active_task(tx, account, uuid)
+}
+
 fn active_task(tx: &Transaction<'_>, account: AccountId, uuid: &str) -> StoreResult<i64> {
     Ok(tx.query_row("SELECT t.id FROM tasks t JOIN accounts a ON a.id=t.account_id WHERE t.uuid=?1 AND t.account_id=?2 AND t.deleted_ms IS NULL AND a.deleting_ms IS NULL",params![uuid,account.0],|row|row.get(0))?)
 }

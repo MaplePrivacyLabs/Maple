@@ -8,6 +8,9 @@ normative when they disagree with this document or the source.
 Transport V2 is deliberately small:
 
 - one attested X25519 request/response establishes an identity-neutral session;
+- the same session can be established by the hybrid `X25519MLKEM768` handshake
+  of [section 2](#2-establish-a-session-with-the-v3-handshake), so recorded
+  traffic stays private even if X25519 is later broken;
 - every logical request is one whole-request ChaCha20-Poly1305 envelope;
 - every request carries its own credential, when one is required;
 - a random request ID provides unordered, exact replay detection;
@@ -165,7 +168,188 @@ initial handshake and every request that follows when using HTTP-header
 affinity. The wire header remains required with a single origin or DNS-only
 routing, even when that routing layer does not inspect HTTP headers.
 
-## 2. Send a whole logical request
+## 2. Establish a session with the V3 handshake
+
+`POST /v3/session` establishes the same attested session as the X25519
+handshake above. Its key exchange runs X25519 and ML-KEM-768 together as
+`X25519MLKEM768`, so that recorded traffic stays private even if X25519 is
+later broken. The Nitro attestation chain still proves who the client is
+talking to; only the key exchange differs.
+
+The client generates a fresh 32-byte random challenge, an ML-KEM-768 key
+pair and an X25519 key pair, and sends its challenge and a list of key
+shares, one per key exchange it is willing to use, in its order of
+preference:
+
+```http
+POST /v3/session
+Content-Type: application/json
+X-OpenSecret-Routing-Key: <canonical Base64 challenge>
+
+{
+  "version": 3,
+  "challenge": "<canonical Base64 of 32 bytes>",
+  "key_shares": [
+    { "key_exchange": "X25519MLKEM768", "key_share": "<canonical Base64 of 1216 bytes>" }
+  ]
+}
+```
+
+The outer request follows the same rules as `/v2/session`: `Content-Type`
+must be exactly `application/json` without parameters, there is no query
+string, authorization, proxy authorization, cookie, or content encoding, the
+`X-OpenSecret-Routing-Key` header must equal the challenge, and the actual
+body is limited to 16 KiB. `Content-Length` is optional and, when present,
+only an early size check; the actual bytes read remain authoritative.
+
+`key_shares` holds one to four entries, and no name appears twice. The
+enclave walks the list in order and uses the first name it implements; names
+it does not know are skipped, and their shares are not decoded. If the
+enclave implements none of them, the request is rejected. A bad share for
+the entry it chose is also rejected; the enclave does not move on to the
+next entry. `X25519MLKEM768` is the only name defined. The list exists so
+that a later key exchange is one more entry.
+
+The request and `server_hello` may each carry one `extensions` member, which
+must be a JSON object; its members are ignored for now. Every other field
+of the request, of each `key_shares` entry, and of `server_hello` is
+strict: an unknown or repeated field is rejected. The enclave leaves
+`extensions` out of the `server_hello` it writes. A rejected client hello
+gets the same plain `400` as a malformed `/v2/session` request, with no
+reason given, and failures of the outer checks (content type, forbidden
+headers, query string, routing key, and body size) get the corresponding
+`/v2/session` responses. A failure inside the enclave, such as a key
+derivation error, an attestation failure or a full session store, gets the
+same plain `503` as it would from `/v2/session`. Any ML-KEM encapsulation
+failure is answered as a rejected client hello.
+
+Each `X25519MLKEM768` share is two values joined end to end with no
+separator, in the layout [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.txt)
+defines:
+
+```text
+client key_share (1216 bytes) =
+    client ML-KEM-768 public key (1184) || client X25519 public key (32)
+
+server key_share (1120 bytes) =
+    ML-KEM-768 ciphertext (1088) || enclave X25519 public key (32)
+```
+
+For the entry it chooses, the enclave decodes the share as canonical Base64
+of exactly 1,216 bytes and rejects an ML-KEM-768 public key that fails the
+encapsulation key check in [FIPS 203](https://doi.org/10.6028/NIST.FIPS.203)
+§7.2. It then makes its own X25519 key pair and encapsulates to the
+client's ML-KEM-768 public key; it never holds an ML-KEM private key. It
+rejects an X25519 result that is all zero; the all-zero check applies to the
+X25519 half only. It returns plaintext JSON:
+
+```json
+{
+  "version": 3,
+  "server_hello": "<canonical Base64 of the JSON bytes below>",
+  "session_id": "<32 lowercase hex characters>",
+  "attestation_document": "<Base64 Nitro attestation document>",
+  "expires_in_seconds": 3600
+}
+```
+
+`server_hello` is the enclave's half of the handshake, kept as the exact
+bytes the enclave produced:
+
+```json
+{"key_exchange":"X25519MLKEM768","key_share":"<canonical Base64 of 1120 bytes>"}
+```
+
+### V3 transcript and key schedule
+
+ML-KEM values are too large for a Nitro attestation field, so the attestation
+carries a hash of both messages as sent:
+
+```text
+transcript_hash = SHA-256(
+    "opensecret/transport-v3/session/v1" || 0 ||
+    u32(len(request body)) || request body ||
+    u32(len(server_hello)) || server_hello
+)
+```
+
+`request body` is the HTTP body exactly as received. `server_hello` is the
+JSON bytes before they are Base64-encoded into the response. `u32` is a
+4-byte big-endian length. The enclave hashes the body it read, never a
+re-serialized copy; the client hashes the exact bytes it sent. Because the
+hash covers the whole request, the untrusted host cannot swap a key, drop an
+entry from the offer or reorder it without the client seeing a `user_data`
+mismatch.
+
+The Nitro document must contain these exact bindings:
+
+| Nitro field | Value for a V3 session |
+| --- | --- |
+| `nonce` | the client's 32-byte challenge, as in V2 |
+| `public_key` | unset, which the document carries as CBOR null |
+| `user_data` | `"opensecret/transport-v3/session/v1/transcript" \|\| 0 \|\| transcript_hash` (78 bytes) |
+
+The key schedule is the V2 schedule with a longer input and this transcript
+hash:
+
+```text
+IKM = mlkem_shared_secret (32) || x25519_shared_secret (32)
+
+PRK = HKDF-Extract-SHA256(salt = challenge, IKM)
+
+request_key  = Expand(PRK, "opensecret/transport-v2/request-key/v1"  || 0 || transcript_hash, 32)
+response_key = Expand(PRK, "opensecret/transport-v2/response-key/v1" || 0 || transcript_hash, 32)
+session_id   = Expand(PRK, "opensecret/transport-v2/session-id/v1"   || 0 || transcript_hash, 16)
+```
+
+The ML-KEM shared secret goes first, as RFC 10024 specifies for this group.
+The labels keep their V2 names because they key the V2 channel.
+
+The bare concatenation is safe only because both key pairs are single-use
+ephemerals and the attested transcript hash covers both full messages
+(RFC 10024 §6, NIST SP 800-227 §4.6.3). Do not reuse this combiner with
+static keys.
+
+### Checks a V3 client makes
+
+A client that receives a response makes these checks, in this order, and
+stops at the first failure:
+
+1. Authenticate the Nitro attestation document and apply the approved-PCR
+   policy, exactly as for a session from `/v2/session`, before using anything
+   else in the response.
+2. Decode `server_hello` as canonical Base64, recompute the transcript
+   hash from the exact request body bytes it sent and those decoded bytes,
+   and require the document's `nonce` to equal the challenge, `user_data` to
+   equal the 78-byte value above, and `public_key` to be CBOR null.
+3. Only then parse `server_hello` as JSON, and require `key_exchange` to
+   name an entry it offered, with a `key_share` of the length that name
+   requires: 1120 bytes for `X25519MLKEM768`.
+4. Finish the key exchange with its own private keys and the server share,
+   and reject an all-zero X25519 shared secret.
+5. Derive the request key, response key and session ID with the schedule
+   above, and require the derived `session_id` to equal the one returned.
+
+The client then erases the ML-KEM and X25519 private keys, both shared
+secrets, and the transcript scratch values.
+
+A client that uses this handshake never falls back to `/v2/session` and
+never retries with a different list. The plain `400` is unsigned and
+carries no reason, so a client cannot tell a refusal from an older server
+or an intermediary from a malformed request of its own; any change it made
+in response would be chosen by whoever can force that rejection, and a
+fallback would hand the session back to the classical exchange this
+handshake exists to replace. The backend serves `/v3/session` before any
+client uses it, so a client that offers the handshake never needs a
+fallback.
+
+The session this handshake creates is an ordinary V2 session, the same
+session `/v2/session` creates. From the first `/v2/request` on, nothing
+differs: the record layer, replay admission, response framing, recovery
+rules, the 3,600-second lifetime and the limits in this document all apply
+unchanged.
+
+## 3. Send a whole logical request
 
 All application operations use one outer endpoint:
 
@@ -357,7 +541,7 @@ make a resend safe. Replay entries disappear with the in-memory session; after
 an enclave restart the old session keys are also gone, so old ciphertext is
 not usable in a new session.
 
-## 3. Receive the logical response
+## 4. Receive the logical response
 
 After a request is authenticated and replay-admitted, its response writer is
 derived directly from that same session and request ID. It is not selected by a
@@ -574,6 +758,7 @@ These are byte and retained-state caps, not reservations:
 | Resource | Limit |
 | --- | ---: |
 | `/v2/session` request body | 4 KiB actual bytes |
+| `/v3/session` request body | 16 KiB actual bytes |
 | Request metadata JSON | 128 KiB |
 | Logical request body | 50 MiB |
 | Encoded request plaintext | 52,559,876 bytes |
@@ -730,13 +915,15 @@ served directly, credentials travelled in a plaintext `Authorization` header,
 and JSON bodies and SSE events were encrypted one field at a time. The server
 no longer implements any of it.
 
-The listener serves exactly four plaintext surfaces:
+The listener serves exactly five plaintext surfaces:
 
 - `GET /health-check`, process liveness;
 - `GET /attestation/{nonce}`, the public attestation document described below;
 - `POST /v1/remote/relay-access`, the relay fleet's service-credential
-  admission check; and
-- `POST /v2/session` and `POST /v2/request`.
+  admission check;
+- `POST /v2/session` and `POST /v2/request`; and
+- `POST /v3/session`, the hybrid handshake of
+  [section 2](#2-establish-a-session-with-the-v3-handshake).
 
 Every application route is reachable only as a logical target inside a V2
 envelope. A logical target such as `/v1/chat/completions` names an API
@@ -759,7 +946,9 @@ handshake. It returns a fresh document carrying the caller's nonce (at most
 512 bytes) and no public key, and it establishes no session and stores no
 state. The apps' verification page and deployment checks use it to inspect
 the enclave's measurements. A client that needs a confidential channel uses
-`POST /v2/session`, whose attestation is bound to its handshake transcript.
+`POST /v2/session` or the `POST /v3/session` handshake of
+[section 2](#2-establish-a-session-with-the-v3-handshake); in each case the
+attestation is bound to the handshake transcript.
 
 ## Deployment requirements
 
@@ -776,7 +965,8 @@ the enclave's measurements. A client that needs a confidential channel uses
    from a hostname. For a proxied HTTP deployment with multiple origins, use a
    [custom load-balancing
    rule](https://developers.cloudflare.com/load-balancing/additional-options/load-balancing-rules/)
-   matching `starts_with(http.request.uri.path, "/v2/")` that overrides only
+   matching `(starts_with(http.request.uri.path, "/v2/") or
+   starts_with(http.request.uri.path, "/v3/"))` that overrides only
    those requests to [HTTP-header session
    affinity](https://developers.cloudflare.com/load-balancing/understand-basics/session-affinity/)
    on `x-opensecret-routing-key`, requires that header, and uses the maximum
@@ -794,7 +984,7 @@ the enclave's measurements. A client that needs a confidential channel uses
    accept ordinary HTTP transfer framing, and stream responses without
    buffering. Idle timeouts must accommodate provider streaming behavior.
 5. Keep HTTPS mandatory except for the exact loopback development carve-out;
-   do not follow redirects for either V2 endpoint.
+   do not follow redirects for `/v2/session`, `/v2/request` or `/v3/session`.
 6. Exercise user, platform, API-key, refresh, bodyless mutation, binary, SSE,
    OAuth-provider, native-handoff, replay, disconnect, and enclave-restart paths
    through the pinned SDKs. Provider-backed and real-Nitro checks are distinct
@@ -810,7 +1000,9 @@ the enclave's measurements. A client that needs a confidential channel uses
    profile and set operational admission and headroom accordingly. The
    protocol intentionally has no custom aggregate memory reservation layer.
 9. Retain a coordinated rollback plan. Clients speak only V2 and never
-   downgrade, so a rollback target must itself serve V2.
+   downgrade, so a rollback target must itself serve V2. Clients that move to
+   the V3 handshake never fall back to `/v2/session`, so once clients that
+   speak only V3 exist, a rollback target must also serve `/v3/session`.
 
 ## Diagnostics
 

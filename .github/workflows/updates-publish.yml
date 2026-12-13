@@ -151,7 +151,7 @@ jobs:
             exit 1
           }
 
-          nix develop --no-update-lock-file .#ci -c bash -lc \
+          nix develop --no-update-lock-file .#ci -c bash -c \
             "cd services/updates && bun run deploy -- \
               --tag 'release-${RELEASE_TAG#v}' \
               --message 'Publish ${RELEASE_TAG} from GitHub Release ${RELEASE_ID}'"

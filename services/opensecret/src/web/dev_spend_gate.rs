@@ -40,8 +40,8 @@ async fn is_internal_account(state: &AppState, user: &User) -> Result<bool, ApiE
         match state.db.get_email_verification_by_user_id(user.uuid) {
             Ok(verification) if verification.is_verified => return Ok(true),
             Ok(_) | Err(DBError::EmailVerificationNotFound) => {}
-            Err(e) => {
-                error!("Error checking email verification: {:?}", e);
+            Err(_) => {
+                error!("Error checking email verification");
                 return Err(ApiError::InternalServerError);
             }
         }
@@ -49,6 +49,15 @@ async fn is_internal_account(state: &AppState, user: &User) -> Result<bool, ApiE
     Ok(state
         .is_feature_enabled(user.uuid, DEV_SPEND_FLAG_KEY)
         .await)
+}
+
+/// For relay admission only, after `require_verified_user` has succeeded on
+/// the blocking worker. Never repeat the synchronous check on the async task.
+pub(super) async fn verified_user_is_internal(state: &AppState, user: &User) -> bool {
+    user.get_email().is_some_and(is_internal_email)
+        || state
+            .is_feature_enabled(user.uuid, DEV_SPEND_FLAG_KEY)
+            .await
 }
 
 fn is_internal_email(email: &str) -> bool {

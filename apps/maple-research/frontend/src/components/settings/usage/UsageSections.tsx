@@ -332,7 +332,7 @@ export function AboutNumbers({
       ? seats && seats > 0
         ? `Your team shares ${fmt(allowance / seats)} credits per seat each billing period.`
         : `Your team shares ${fmt(allowance)} credits each billing period.`
-      : `Your ${planName ? `${planName} plan` : "plan"} includes ${fmt(allowance)} credits each billing period. Extra credits are used only after plan credits run out, and they don't expire.`;
+      : `Your ${planName ? `${planName} plan` : "plan"} includes ${fmt(allowance)} credits each billing period. Extra credits are used only after plan credits run out. They don't expire and require an active subscription to use.`;
 
   const items: Array<{
     icon: ComponentType<{ className?: string }>;

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Develop Maple Work"
+  short_description: "Build Work desktop, ACP, remote tasks and updates"
+  default_prompt: "Use $develop-maple-agent to implement and test this Maple Work change."

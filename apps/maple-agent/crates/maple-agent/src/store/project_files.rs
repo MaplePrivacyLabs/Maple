@@ -97,6 +97,7 @@ impl Store {
         task_uuid: &str,
         link: &str,
     ) -> StoreResult<Result<TaskFileLocation, TaskFileRefusal>> {
+        self.read(|tx| crate::store::tasks::task_key_tx(tx, account, task_uuid))?;
         let Some(root) = self.task_project_root(account, task_uuid)? else {
             return Ok(Err(TaskFileRefusal::Missing));
         };
@@ -127,6 +128,7 @@ impl Store {
         if len > MAX_TASK_FILE_RANGE_BYTES {
             return Err(StoreError::InvalidInput);
         }
+        self.read(|tx| crate::store::tasks::task_key_tx(tx, account, task_uuid))?;
         let Some(root) = self.task_project_root(account, task_uuid)? else {
             return Ok(Err(TaskFileRefusal::Missing));
         };

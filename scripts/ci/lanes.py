@@ -170,7 +170,6 @@ class Lane:
 AGENT_DIR = dict(
     workdir="apps/maple-agent", workspaces="apps/maple-agent -> target",
     cache_files=("apps/maple-agent/flake.lock",),
-    env=(("RUSTFLAGS", "-D warnings"),),
 )
 AGENT_FLAKE = dict(flake="./apps/maple-agent", **AGENT_DIR)
 # The macOS lanes also key their caches on the Xcode pin, so an Xcode upgrade never
@@ -186,7 +185,7 @@ RUNTIME_SHADERS = "-F gpui-platform/runtime_shaders"
 AGENT_CARGO_HOME = dict(AGENT_FLAKE, cache="agent-cargo-home", cache_targets=False)
 AGENT_WIN = dict(job="windows", runner=WINDOWS, **AGENT_DIR)  # pinned rustup, no flake
 FAST_RELEASE = (("CARGO_PROFILE_RELEASE_LTO", "thin"), ("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "16"))
-AGENT_PACKAGE_FLAKE = dict(AGENT_FLAKE, env=AGENT_DIR["env"] + FAST_RELEASE)
+AGENT_PACKAGE_FLAKE = dict(AGENT_FLAKE, env=(("RUSTFLAGS", "-D warnings"),) + FAST_RELEASE)
 AGENT_DEPENDENCIES = tuple("apps/maple-agent/" + glob for glob in (
     "Cargo.lock", "**/Cargo.toml", "deny.toml", "flake.nix", "flake.lock", "dependencies/**",
     "scripts/audit-sqlcipher-dependencies.py", "scripts/verify-sqlcipher-build.py",
@@ -280,13 +279,14 @@ LANES: Tuple[Lane, ...] = (
     # Pinned SQLCipher sources, per-target advisories and bans.
     Lane("agent-supply-chain", AGENT_DEPENDENCIES, run="just supply-chain", timeout=30, **AGENT_CARGO_HOME),
     # Released rusqlite's own tests against the static SQLCipher provider (nightly.yml: all three OSes).
+    # The provider suite compiles a copy of upstream rusqlite outside the workspace.
     Lane("agent-provider", tuple("apps/maple-agent/" + glob for glob in (
         "Cargo.lock", "dependencies/sqlcipher/**", "scripts/test-rusqlite-provider.py",
         "scripts/test_rusqlite_provider.py",
     )), events=NOT_NIGHTLY, run="python3 scripts/test_rusqlite_provider.py && mkdir -p target"
                               " && cargo metadata --locked --format-version 1 > target/provider-metadata.json"
                               " && python3 scripts/test-rusqlite-provider.py target/provider-metadata.json",
-         timeout=20, **AGENT_CARGO_HOME),
+         env=(("RUSTFLAGS", "-D warnings"),), timeout=20, **AGENT_CARGO_HOME),
     # Unsigned Dev packages through the scripts agent-desktop-build.yml uses on master.
     # The rehearsal proves packaging, not the optimizer: thin LTO with parallel codegen
     # instead of master's fat LTO, from its own cache that the nightly run refreshes.
@@ -329,7 +329,7 @@ LANES: Tuple[Lane, ...] = (
     # The SDKs, proxy and container. build-sdk-publish.sh is the publishers' own builder.
     # The SDK's tests compare its embedded release-approval trust inputs with the
     # reviewed copies under opensecret-release/, so a change to either selects it.
-    Lane("sdk-ts", SDK_TS + ("sdk/.prettierrc.json", "sdk/.prettierignore", "sdk/eslint.config.js", "sdk/justfile",
+    Lane("sdk-ts", SDK_TS + ("sdk/.prettierrc.json", "sdk/.prettierignore", "sdk/justfile",
                              "sdk/.env.example", "sdk/LICENSE.md", "sdk/THIRD_PARTY_NOTICES.md",
                              "scripts/ci/build-sdk-publish.sh",
                              "scripts/ci/check-sdk-package-consumers.py",
@@ -366,7 +366,15 @@ LANES: Tuple[Lane, ...] = (
 
     # Research web and Rust on PRs; frontend-tests.yml, web-build.yml and
     # rust-tests.yml verify master (rust-tests.yml also writes research-rust's cache).
-    Lane("research-web", (RESEARCH + "**", "!" + TAURI + "**", *SDK_TS_BUILD, "scripts/prepare-*.sh",
+    # The web lane stays off the Rust app, but not off the bundle configuration:
+    # the frontend suite checks the content security policy in tauri.conf.json.
+    Lane("research-web", (RESEARCH + "**",
+                          "!" + TAURI + "*/**",
+                          "!" + TAURI + "Cargo.toml", "!" + TAURI + "Cargo.lock", "!" + TAURI + "build.rs",
+                          "!" + TAURI + "Info.plist", "!" + TAURI + "Info.ios.plist",
+                          "!" + TAURI + "Entitlements.plist", "!" + TAURI + "apple-sign-in-info.md",
+                          "!" + TAURI + "desktop-dev-profile.json",
+                          *SDK_TS_BUILD, "scripts/prepare-*.sh",
                           "scripts/ci/frontend.sh", "scripts/ci/web.sh", "scripts/ci/_common.sh",
                           "flake.nix", "flake.lock"),
          events=PR_SIDE, runner=GITHUB, flake=".#ci",
@@ -455,6 +463,11 @@ LANES: Tuple[Lane, ...] = (
     Lane("os-helpers", ("scripts/ci/opensecret-helpers.sh",), opensecret="helpers", job="os-helpers",
          runner=Runner("ubuntu-24.04-arm"),
          run="./scripts/ci/opensecret-helpers.sh", timeout=30),
+    # The vulnerability scan of the images os-helpers builds, a step of the same job. Its
+    # result changes when a distribution publishes a fix, not when a pull request does, so
+    # no path selects it: it runs nightly and with ci:scan, and ci:full leaves it out.
+    Lane("os-helpers-scan", (), labels=("ci:scan",), gate=False, events=PR_AND_NIGHTLY, job="os-helpers",
+         runner=Runner("ubuntu-24.04-arm"), timeout=30),
     # A cold run builds the pinned Git dependency before checking PCR compatibility.
     Lane("os-pcr", (), opensecret="pcr", runner=GITHUB, timeout=30,
          run='nix build --no-update-lock-file --no-link'

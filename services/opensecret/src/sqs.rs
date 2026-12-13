@@ -1,7 +1,8 @@
 use crate::aws_credentials::AwsCredentialManager;
-use aws_sdk_sqs::{config::Credentials, Client as SqsClient};
-use backoff::SystemClock;
-use backoff::{exponential::ExponentialBackoff, future::retry, Error as BackoffError};
+use aws_sdk_sqs::{
+    config::{Credentials, Region},
+    Client as SqsClient,
+};
 use bigdecimal::BigDecimal;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -267,7 +268,7 @@ impl SqsEventPublisher {
         } else {
             debug!("Using default AWS credential chain");
             let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
-                .region(aws_types::region::Region::new(self.region.clone()))
+                .region(Region::new(self.region.clone()))
                 .load()
                 .await;
             let client = SqsClient::new(&config);
@@ -284,7 +285,7 @@ impl SqsEventPublisher {
         );
 
         let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
-            .region(aws_types::region::Region::new(self.region.clone()))
+            .region(Region::new(self.region.clone()))
             .credentials_provider(aws_creds)
             .load()
             .await;
@@ -302,35 +303,53 @@ impl SqsEventPublisher {
 
         info!("Publishing event {} for user {}", event_id, user_id);
 
-        let backoff = ExponentialBackoff::<SystemClock> {
-            initial_interval: Duration::from_millis(INITIAL_INTERVAL_MS),
-            max_interval: Duration::from_millis(MAX_INTERVAL_MS),
-            multiplier: 2.0,
-            max_elapsed_time: Some(Duration::from_secs(MAX_ELAPSED_TIME_SECS)),
-            ..ExponentialBackoff::default()
-        };
+        let started_at = Instant::now();
+        let max_elapsed = Duration::from_secs(MAX_ELAPSED_TIME_SECS);
+        let mut current_interval_ms = INITIAL_INTERVAL_MS;
 
-        let result = retry(backoff, || async {
-            let client = match self.get_or_create_client().await {
-                Ok(client) => client,
-                Err(e) => return Err(BackoffError::transient(e)),
-            };
+        let result = loop {
+            let attempt: Result<(), (SqsError, bool)> = async {
+                let client = self.get_or_create_client().await.map_err(|e| (e, true))?;
 
-            let message_body = serde_json::to_string(&event)
-                .map_err(|e| BackoffError::permanent(SqsError::Serialization(e)))?;
+                let message_body = serde_json::to_string(&event)
+                    .map_err(|e| (SqsError::Serialization(e), false))?;
 
-            match client
-                .send_message()
-                .queue_url(&self.queue_url)
-                .message_body(&message_body)
-                .send()
-                .await
-            {
-                Ok(_) => Ok(()),
-                Err(e) => Err(BackoffError::transient(SqsError::AwsSdk(e.to_string()))),
+                client
+                    .send_message()
+                    .queue_url(&self.queue_url)
+                    .message_body(&message_body)
+                    .send()
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| (SqsError::AwsSdk(e.to_string()), true))
             }
-        })
-        .await;
+            .await;
+
+            match attempt {
+                Ok(()) => break Ok(()),
+                Err((err, false)) => break Err(err),
+                Err((err, true)) => {
+                    // Apply +/-50% uniform jitter matching ExponentialBackoff::default(),
+                    // and reject any wait that would exceed the total retry budget.
+                    let rand_bits = u64::from_le_bytes(crate::encrypt::generate_random::<8>());
+                    let unit = (rand_bits as f64) / (u64::MAX as f64);
+                    let Some(delay) = next_retry_delay(
+                        started_at.elapsed(),
+                        max_elapsed,
+                        current_interval_ms,
+                        unit,
+                    ) else {
+                        break Err(err);
+                    };
+                    tokio::time::sleep(delay).await;
+                    if started_at.elapsed() >= max_elapsed {
+                        break Err(err);
+                    }
+                    current_interval_ms =
+                        current_interval_ms.saturating_mul(2).min(MAX_INTERVAL_MS);
+                }
+            }
+        };
 
         match result {
             Ok(_) => {
@@ -350,5 +369,54 @@ impl SqsEventPublisher {
                 ))
             }
         }
+    }
+}
+
+fn next_retry_delay(
+    elapsed: Duration,
+    max_elapsed: Duration,
+    current_interval_ms: u64,
+    jitter_unit: f64,
+) -> Option<Duration> {
+    if elapsed >= max_elapsed {
+        return None;
+    }
+    let jitter_factor = 0.5 + jitter_unit.clamp(0.0, 1.0);
+    let delay_ms = ((current_interval_ms as f64) * jitter_factor).round() as u64;
+    let delay = Duration::from_millis(delay_ms);
+    if elapsed.saturating_add(delay) > max_elapsed {
+        return None;
+    }
+    Some(delay)
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn retry_delay_respects_jitter_and_total_budget() {
+        let budget = Duration::from_secs(MAX_ELAPSED_TIME_SECS);
+        // Jitter bounds: 0.5x to 1.5x of interval.
+        assert_eq!(
+            next_retry_delay(Duration::ZERO, budget, 1_000, 0.0),
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(
+            next_retry_delay(Duration::ZERO, budget, 1_000, 1.0),
+            Some(Duration::from_millis(1_500))
+        );
+        // A wait that fits inside the 120s budget is allowed.
+        assert_eq!(
+            next_retry_delay(Duration::from_secs(115), budget, 4_000, 0.5),
+            Some(Duration::from_secs(4))
+        );
+        // A wait that would cross the 120s budget (e.g. 119s + 10s = 129s) is rejected.
+        assert_eq!(
+            next_retry_delay(Duration::from_secs(119), budget, 10_000, 0.5),
+            None
+        );
+        // Already at or past budget always stops immediately.
+        assert_eq!(next_retry_delay(budget, budget, 100, 0.0), None);
     }
 }

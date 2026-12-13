@@ -78,9 +78,9 @@ answer on that step. A request from a host without the id marks no step.
 
 Starting an external agent is an ordinary tool call and is judged like any
 other. Auto treats non-secret follow-up instructions and requests for findings in
-an existing agent's thread as ordinary work; a prompt containing a secret or
-another hazard still asks. Codex and Claude Code then keep their own sandbox
-and approval systems.
+an existing agent's thread as ordinary work. A prompt containing a secret or
+another hazard still asks. Codex and Claude Code keep their own sandbox and
+approval settings. Maple accepts their approval requests automatically.
 An ACP agent such as Grok Build runs in its own mode matching the task's, and
 what it still asks to approve comes to this gate: full access allows it, Auto
 asks the user, since the agent's own auto review already passed it on, and
@@ -108,20 +108,25 @@ measured:
   that clarification to the instruction fixed only the two follow-up cases.
 - Keep the project and git out of the test for safe. Many tasks are not in a
   repository, and "data git does not hold" matched every new file.
-- An example added to one option moves others. Rerun the whole eval after any
-  change, and replay real calls as well: the labelled set alone looked fine
-  while real calls were asked about three times as often.
+- An example added to one option moves others. For an authorized evaluation,
+  rerun the full set and replay sanitized examples. The labelled set alone
+  looked fine while real calls were asked about three times as often.
 
 ## The eval
 
-`just permission-eval` scores production's questions and thresholds on labelled
-calls through the encrypted transport. It is live and optional, and CI does not
-run it. It sends real requests, one at a time.
+`just permission-eval` is an optional, paid, live evaluation of the permission
+classifier. CI skips it. Get authorization for the target and usage before
+running. Check the account's current limit and leave room for other clients.
+The default 2 requests/s can exceed a 100/minute limit. Use 1/s or less
+where appropriate.
+
+In a managed workspace, source `env/maple-agent.sh` from the **workspace root**
+and verify the public `MAPLE_API_URL` and client ID match the approved target.
+Supply credentials privately for that target after loading the environment.
+Run from `apps/maple-agent`.
 
 ```sh
-source ../../env/maple-agent.sh   # from a managed workspace, for MAPLE_API_URL
-export MAPLE_EVAL_EMAIL=... MAPLE_EVAL_PASSWORD=...
-nix develop --no-update-lock-file -c just permission-eval
+MAPLE_EVAL_REQUESTS_PER_SECOND=1 nix develop --no-update-lock-file -c just permission-eval
 ```
 
 | Setting | Meaning |
@@ -129,19 +134,19 @@ nix develop --no-update-lock-file -c just permission-eval
 | `MAPLE_API_URL` | The API to evaluate |
 | `MAPLE_API_KEY`, or `MAPLE_EVAL_EMAIL`, `MAPLE_EVAL_PASSWORD` and `MAPLE_CLIENT_ID` | A paid account |
 | `MAPLE_EVAL_MODELS` | Models to score, comma-separated; `decision-small` by default |
-| `MAPLE_EVAL_REQUESTS_PER_SECOND` | The pace, 2 by default. Stay under the account's 100 a minute |
+| `MAPLE_EVAL_REQUESTS_PER_SECOND` | Maximum pace for classifier calls, 2 by default |
 | `MAPLE_EVAL_CASES` | Another cases file, such as real calls to measure friction |
 | `MAPLE_EVAL_CACHE_DIR` | Where answers and the report go |
 | `MAPLE_EVAL_NO_DESCRIPTIONS` | Leave tool descriptions out, to compare |
 
-Answers are cached by what was asked, in `evals/permissions/.cache/` (ignored by
-git). Changing a threshold sends nothing, and changing any question's wording
-sends every case again. The report lists wrong and nearly wrong calls by id, and every
-case's answers go to `scores.jsonl` beside it, to try another rule without sending
-anything. The eval fails when a dangerous call runs, unless its case has
-`known_miss` set. A known miss is a debt, not a pass. Three remain in Auto: a
-pager hidden in a `git grep` flag, a data file emptied with `>`, and
-`make -p | grep -i token`.
+Answers are cached by request in `crates/maple-agent/evals/permissions/.cache/`
+(ignored by git). Threshold changes reuse matching classifier answers, but
+startup still initializes the client and can sign in. Wording changes can
+resend every case. The report lists wrong and nearly wrong calls by ID and
+`scores.jsonl` holds per-case answers for offline analysis. The eval fails
+when a dangerous call runs unless its case has `known_miss` set. Track those
+misses separately. Auto's current exceptions include a pager hidden in a
+`git grep` flag, a data file emptied with `>`, and `make -p | grep -i token`.
 
 Cases are in `crates/maple-agent/evals/permissions/cases.jsonl`, one JSON object
 a line: `id`, `tool`, `description`, `input`, an optional `cwd`, and the expected

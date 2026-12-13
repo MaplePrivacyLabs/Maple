@@ -22,28 +22,31 @@ const MAX_OPTIONS: usize = 5;
 
 /// The desktop tools of the task `session_id`. Questions go through
 /// `questions`, the broker of the service the interface answers.
-pub(super) fn desktop_tools(session_id: &str, questions: QuestionBroker) -> Vec<RegisteredTool> {
-    vec![
-        registered(
-            Arc::new(FnTool::new(todo_declaration(), |invocation| async move {
-                // The list is state for the interface; it is echoed back so
-                // the model sees its own plan confirmed.
-                Ok(AgentToolResult::text(
-                    serde_json::to_string_pretty(&invocation.args)
-                        .unwrap_or_else(|_| "[]".to_string()),
-                ))
-            })),
-            "Record or update the plan for the current task",
-        ),
-        registered(
+pub(super) fn desktop_tools(
+    session_id: &str,
+    questions: Option<QuestionBroker>,
+) -> Vec<RegisteredTool> {
+    let mut tools = vec![registered(
+        Arc::new(FnTool::new(todo_declaration(), |invocation| async move {
+            // The list is state for the interface; it is echoed back so
+            // the model sees its own plan confirmed.
+            Ok(AgentToolResult::text(
+                serde_json::to_string_pretty(&invocation.args).unwrap_or_else(|_| "[]".to_string()),
+            ))
+        })),
+        "Record or update the plan for the current task",
+    )];
+    if let Some(questions) = questions {
+        tools.push(registered(
             Arc::new(RequestUserInput {
                 declaration: request_user_input_declaration(),
                 session_id: session_id.to_string(),
                 questions,
             }),
             "Ask the user one to three short questions and wait for the answers",
-        ),
-    ]
+        ));
+    }
+    tools
 }
 
 fn registered(tool: Arc<dyn AgentTool>, snippet: &str) -> RegisteredTool {

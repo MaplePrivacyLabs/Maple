@@ -54,6 +54,9 @@ pub async fn validate_openai_auth(
                 let key_hash = format!("{:x}", hasher.finalize());
                 match data.db.get_user_by_api_key_hash(&key_hash) {
                     Ok(Some(user)) => {
+                        if !data.allows_project(user.project_id) {
+                            return ApiError::Unauthorized.into_response();
+                        }
                         req.extensions_mut().insert(user);
                         req.extensions_mut().insert(AuthMethod::ApiKey);
                         return next.run(req).await;
@@ -92,12 +95,9 @@ pub async fn validate_openai_auth(
         }
     };
 
-    let user = match data.get_user(user_uuid).await {
+    let user = match data.auth_user(user_uuid) {
         Ok(user) => user,
-        Err(e) => {
-            tracing::error!("Error getting user: {:?}", e);
-            return ApiError::InternalServerError.into_response();
-        }
+        Err(err) => return err.into_response(),
     };
 
     if user.project_id != auth_context.project_id {
@@ -106,11 +106,7 @@ pub async fn validate_openai_auth(
     }
 
     if let Err(e) = data.verify_seed_wrap_for_auth_context(&user, &auth_context) {
-        tracing::error!(
-            "OpenAI JWT auth context no longer unwraps an active seed wrap: {:?}",
-            e
-        );
-        return ApiError::InvalidJwt.into_response();
+        return crate::hosted::session_error(e).into_response();
     }
 
     if access_token_expired {

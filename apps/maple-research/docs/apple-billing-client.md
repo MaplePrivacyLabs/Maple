@@ -82,7 +82,12 @@ Real sandbox purchase, restore, renewal, cancellation, refund, and notification
 processing still need the App Store/TestFlight path. A successful simulator
 build or a local acknowledgment fixture is not evidence of that integration.
 
-Before production IAP enablement, OpenSecret account deletion also needs a
-durable server-to-server event that retires billing ownership. The client-side
-session suspension above does not implement that event; retiring ownership
-before deletion commits would incorrectly retire accounts whose deletion fails.
+## Account deletion
+
+With billing configured, [OpenSecret](../../../services/opensecret/src/main.rs)
+calls `prepare_account_deletion` synchronously before `mark_and_delete_user`.
+If billing fails, deletion stops and the confirmation remains available for
+a deliberate retry. If billing retires ownership and the later database
+operation fails, the account can remain after billing access has changed.
+Check both outcomes independently. Client session suspension provides no
+cross-service rollback.

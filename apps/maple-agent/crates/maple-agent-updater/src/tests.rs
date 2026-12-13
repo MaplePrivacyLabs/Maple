@@ -4,10 +4,10 @@ use std::{
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use blake2::{Blake2b512, Digest};
+use blake2::{Blake2b512, Digest as _};
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::json;
-use sha2::Sha256;
+use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{

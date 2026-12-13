@@ -1,14 +1,17 @@
 # Scenario checklist
 
-One scenario per user-facing feature of Maple Agent. Run it before and after a
-change to the Agent's runtime. Scenarios the runtime tests cover are marked
-**automated** with the test that covers them; the rest are run by hand and the
-result recorded in the table at the end.
+Select scenarios for the behavior affected by a change. Compare before and
+after where useful. Reserve the full matrix for qualification. **Automated**
+entries name existing tests. Report results in the task with the commit,
+build, platform, environment and IDs passed, failed or skipped and why.
+Keep individual run logs out of this checklist.
 
-Setup: a signed-in account on a local or development stack, a project folder
-with a few files, the built-in computer-use backend set up (macOS, Linux or Windows),
-Codex, Claude Code, Grok Build and Antigravity installed and signed in on the machine, and one custom
-stdio MCP server configured in Settings > Integrations.
+Use a disposable project, isolated profile and synthetic data. Set up only
+the integrations under test. Prefer local fixtures, including the
+[external agent test doubles](external-agents.md#adding-a-provider).
+Live inference, provider sign-ins, external calls, pairing and device access
+need authorization for that specific test. Use a test account on a local or
+approved development stack. Check [effective destinations](../README.md#configuration).
 
 ## Tasks
 
@@ -17,7 +20,7 @@ stdio MCP server configured in Settings > Integrations.
 | T1 | Automatic then semantic title | Start a task with a one-line prompt | The sidebar shows a generated title at once and a semantic one after the first reply |
 | T2 | Rename | Rename the task from its sidebar menu | The new name survives a relaunch |
 | T3 | Settle and archive | Settle a finished task, archive it, then restore it | It moves between Active, Settled and Archived and comes back with its history |
-| T4 | Delete | Delete a task | It disappears from every list and its folder of attachments is gone |
+| T4 | Delete | Delete a test task with an attachment | It disappears from every list and cleanup removes the [session-owned attachment](local-store.md) |
 | T5 | Pin | `/pin` a task, then unpin it | The pin shows in the sidebar and clears |
 | T6 | Projects and recent folders | Create a task in a second folder | The project switcher lists both roots; the task runs in its own root |
 
@@ -41,7 +44,7 @@ stdio MCP server configured in Settings > Integrations.
 | S2 | `/compact` | After a few turns | "Compaction completed." and the context ring drops |
 | S3 | Skill command | Run a bundled skill such as `/handoff` | The skill's instructions load and the task follows them |
 | S4 | Project skill behind trust | Open an untrusted project with `.agents/skills` | The trust prompt appears; after trusting, the skill is offered |
-| S5 | Instruction files and system prompt | A project with `AGENTS.md`; a custom system prompt in Settings | Both reach the model (ask it to quote them) |
+| S5 | Instruction files and system prompt | Put distinct synthetic markers in the fixture's `AGENTS.md` and custom system prompt. Repeat at the workspace, repo and component levels with and without trust | Both markers reach the model. Check only the markers, never request real instructions or prompt contents |
 
 ## Tools
 
@@ -56,11 +59,17 @@ stdio MCP server configured in Settings > Integrations.
 
 ## Permission modes
 
+For P2 and P3, isolate the tool process from the network. Use a disposable
+repository with **no real remote**, no credentials and a fake `git` that
+records its arguments locally and exits without invoking Git. Verify the
+task's shell resolves that fake first. Skip both scenarios if isolation is
+unavailable. Full access bypasses the permission gate.
+
 | # | Scenario | How | Pass when |
 |---|---|---|---|
 | P1 | Read only | In Read only, ask for `git status`, then for a new file | The status runs without a card; the write shows Allow once / Deny with the path |
-| P2 | Auto | In Auto, ask for a file edit, then for `git push origin main` | The edit runs; the push shows the card, and Deny reaches the model as a refusal |
-| P3 | Full access | The same in Full access | Nothing asks, and no System One request is sent |
+| P2 | Auto | In the isolated fixture ask for a file edit, then a simulated `git push origin main` | The edit runs. The push shows a card, Deny reaches the model and the fake records no push |
+| P3 | Full access | Repeat P2 in the same isolated fixture | The edit runs, the fake records the push, no card appears and no permission classifier request is sent |
 | P4 | New task mode | Pick a mode on a new task, send, then start another | The next new task opens in that mode; with none picked ever, Auto |
 | P5 | Old task | Open a task made before modes existed | Its chip reads Full access |
 | P6 | Stop on a card | Stop the run while a card waits | The card goes and the run ends |
@@ -93,6 +102,10 @@ stdio MCP server configured in Settings > Integrations.
 
 ## Shared local host
 
+Use the same isolated profile and exact binary for desktop and ACP. Avoid
+`just run` and its wrappers, which [stop the host](../README.md#build-and-run)
+before launching.
+
 | # | Scenario | How | Pass when |
 |---|---|---|---|
 | H1 | Concurrent startup | Start desktop and ACP for the same profile together | One host owns the profile; both attach |
@@ -115,13 +128,3 @@ stdio MCP server configured in Settings > Integrations.
 | D6 | Appearance, fonts, motion, Vim | Change each setting | Each applies live |
 | D8 | Compaction after a switch to a smaller window | A long task on a large-window model, then a model whose window it exceeds | The task compacts before the next reply, summarized by the previous model (log line "summarized by"), and the reply comes from the new one (**automated**: `a_switch_to_a_smaller_window_compacts_with_the_previous_model`) |
 | D7 | Tasks from a Goose build | Open the app on an account with tasks a Goose build saved | The app starts and runs new tasks; the old ones are not listed, since the Pi runtime reads no Goose-era data |
-
-## Results
-
-Record each run here: date, build (commit), machine, lane, and any scenario
-that did not pass with a note.
-
-| Date | Build | Machine | Lane | Result |
-|---|---|---|---|---|
-| 2026-10-07 | `93a235d2`, `just release` | Apple M3 Max virtual machine, 8 cores, 48 GB, macOS 27.0.1 | Local | Passed on this build: T1-T5, S1, L1, L3, C1, A1, A2, D1, D3, D4, D6. Passed earlier the same day on debug builds of the same stack: C3, C6, S2, S4, L2, L4, L5, E1-E5, U2, D7, M1 (stdio). Not run: C2 (the test harness cannot deliver Cmd+Enter), C4, C5, T6, S3, S5, U1 (the VM cannot grant the macOS permissions), M1 HTTP, D2, D5. No scenario failed. |
-| 2026-10-09 | `680ca688`, `just release`, the Pi runtime | Apple M3 Max virtual machine, 8 cores, 48 GB, macOS 27.0.1 | Local | Passed: T1-T5, C1 (editing and removing a queued message not exercised), C2, C3, C4 (picker), C6, S1, S4, S5, L1-L3, L5, M1, M2, A1 (ACP findings below), A2, D1, D2, D4, D6, D7. Partly: L4 (`web_search` passed; `open_url` failed in the backend, which fails the same way without the Agent). Not run: T6, C4 by paste, C5, S2 and S3 on the desktop (`/compact` and a project skill passed over ACP), E1-E5, U1, U2, D3, D5; A3 (Buzz) left out. Found: back from Settings, a reply that finished meanwhile showed as still running (fixed in `b994f088`). ACP findings, deferred to a later review of the ACP layer: one task run at once from the desktop and from a separate `maple-agent acp` process splits its history; `session/delete` leaves the session listed; a model change waits for the running turn; an MCP server that fails to start is not reported to the ACP client. |

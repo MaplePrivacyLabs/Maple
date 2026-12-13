@@ -4,7 +4,6 @@ import { useEffect, useRef } from "react";
 export function useOnMount(callback: () => void) {
   const hasRun = useRef(false);
 
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (!hasRun.current) {
       hasRun.current = true;

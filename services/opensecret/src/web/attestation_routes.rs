@@ -14,6 +14,7 @@ use serde_cbor::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
+use std::time::Duration as StdDuration;
 use tokio::{sync::Semaphore, task};
 use tracing::error;
 use yasna::models::ObjectIdentifier;
@@ -32,7 +33,7 @@ struct AttestationResponse {
 /// lets anyone fetch a fresh document for a nonce they chose and inspect the
 /// enclave's measurements, as the apps' verification page and deployment
 /// checks do. A Transport V2 session carries its own attestation, bound to
-/// its handshake, in the `POST /v2/session` response.
+/// its handshake, in the `POST /v2/session` or `POST /v3/session` response.
 pub fn router(app_state: Arc<AppState>) -> Router<()> {
     Router::new()
         .route("/attestation/:nonce", get(get_attestation))
@@ -58,66 +59,116 @@ async fn get_attestation(
         nonce: Some(ByteBuf::from(nonce.into_bytes())),
     };
 
-    let document = generate_attestation_document(data, request).await?;
+    let document = generate_attestation_document(data, NsmLane::PublicAttestation, request).await?;
     Ok(attestation_response(document))
 }
 
-/// Upper bound on NSM attestation requests in flight at once. The kernel NSM
-/// driver serializes device requests under one mutex, so additional
-/// concurrency only queues inside the kernel; this bound keeps a burst of
-/// unauthenticated handshakes from occupying blocking-pool threads while
-/// they wait for that lock.
-const MAX_CONCURRENT_NSM_REQUESTS: usize = 4;
-static NSM_REQUEST_PERMITS: LazyLock<Arc<Semaphore>> =
-    LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONCURRENT_NSM_REQUESTS)));
+/// Separate NSM admission lanes so unauthenticated `GET /attestation/:nonce`
+/// traffic cannot exhaust `POST /v2/session` NSM permits. Total concurrent
+/// blocking NSM calls stay capped at 4 (`1 + 3`), matching the previous ceiling.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NsmLane {
+    PublicAttestation,
+    SessionHandshake,
+}
+
+const MAX_PUBLIC_NSM_IN_FLIGHT: usize = 1;
+const MAX_PUBLIC_NSM_WAITERS: usize = 16;
+const PUBLIC_NSM_ACQUIRE_TIMEOUT: StdDuration = StdDuration::from_secs(2);
+
+const MAX_SESSION_NSM_IN_FLIGHT: usize = 3;
+const MAX_SESSION_NSM_WAITERS: usize = 128;
+const SESSION_NSM_ACQUIRE_TIMEOUT: StdDuration = StdDuration::from_secs(5);
+
+struct NsmGate {
+    in_flight: Arc<Semaphore>,
+    queue: Arc<Semaphore>,
+    acquire_timeout: StdDuration,
+}
+
+impl NsmGate {
+    fn new(in_flight: usize, max_waiters: usize, acquire_timeout: StdDuration) -> Self {
+        Self {
+            in_flight: Arc::new(Semaphore::new(in_flight)),
+            queue: Arc::new(Semaphore::new(in_flight + max_waiters)),
+            acquire_timeout,
+        }
+    }
+
+    /// Bounds both concurrent blocking NSM calls and queued waiters. Permits
+    /// are moved into the blocking closure, so a cancelled caller cannot
+    /// release capacity while its kernel ioctl is still running.
+    async fn run_blocking<T, F>(&self, operation: F) -> Result<T, ApiError>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let queue_permit = Arc::clone(&self.queue)
+            .try_acquire_owned()
+            .map_err(|_| ApiError::ServiceUnavailable)?;
+        let in_flight_permit = tokio::time::timeout(
+            self.acquire_timeout,
+            Arc::clone(&self.in_flight).acquire_owned(),
+        )
+        .await
+        .map_err(|_| ApiError::ServiceUnavailable)?
+        .map_err(|_| {
+            error!("NSM request permit semaphore is closed");
+            ApiError::InternalServerError
+        })?;
+        task::spawn_blocking(move || {
+            let result = operation();
+            drop(in_flight_permit);
+            drop(queue_permit);
+            result
+        })
+        .await
+        .map_err(|join_error| {
+            error!("NSM blocking task did not complete: {join_error}");
+            ApiError::InternalServerError
+        })
+    }
+}
+
+static PUBLIC_NSM_GATE: LazyLock<NsmGate> = LazyLock::new(|| {
+    NsmGate::new(
+        MAX_PUBLIC_NSM_IN_FLIGHT,
+        MAX_PUBLIC_NSM_WAITERS,
+        PUBLIC_NSM_ACQUIRE_TIMEOUT,
+    )
+});
+static SESSION_NSM_GATE: LazyLock<NsmGate> = LazyLock::new(|| {
+    NsmGate::new(
+        MAX_SESSION_NSM_IN_FLIGHT,
+        MAX_SESSION_NSM_WAITERS,
+        SESSION_NSM_ACQUIRE_TIMEOUT,
+    )
+});
 
 pub(crate) async fn generate_attestation_document(
     data: Arc<AppState>,
+    lane: NsmLane,
     request: Request,
 ) -> Result<Vec<u8>, ApiError> {
     match data.app_mode {
         AppMode::Local => generate_mock_attestation_document(data, request).await,
-        _ => run_nsm_blocking(move || generate_real_attestation_document(request)).await?,
+        _ => run_nsm_blocking(lane, move || generate_real_attestation_document(request)).await?,
     }
 }
 
-/// Runs one synchronous NSM operation on Tokio's blocking pool under the
-/// process-wide permit bound, so the device ioctl never stalls an async
-/// worker thread that is serving other connections.
-async fn run_nsm_blocking<T, F>(operation: F) -> Result<T, ApiError>
+/// Runs one synchronous NSM operation on Tokio's blocking pool under its lane's
+/// permit and wait-queue bounds, so the device ioctl never stalls an async
+/// worker thread and public attestation floods cannot exhaust session-lane permits.
+async fn run_nsm_blocking<T, F>(lane: NsmLane, operation: F) -> Result<T, ApiError>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    run_blocking_with_permit(Arc::clone(&NSM_REQUEST_PERMITS), operation).await
-}
-
-/// The permit is owned by the blocking closure, not by this future. A
-/// cancelled caller (for example a client that disconnects while waiting)
-/// therefore cannot release capacity while its NSM operation is still
-/// running on the blocking pool.
-async fn run_blocking_with_permit<T, F>(
-    permits: Arc<Semaphore>,
-    operation: F,
-) -> Result<T, ApiError>
-where
-    F: FnOnce() -> T + Send + 'static,
-    T: Send + 'static,
-{
-    let permit = permits.acquire_owned().await.map_err(|_| {
-        error!("NSM request permit semaphore is closed");
-        ApiError::InternalServerError
-    })?;
-    task::spawn_blocking(move || {
-        let result = operation();
-        drop(permit);
-        result
-    })
-    .await
-    .map_err(|join_error| {
-        error!("NSM blocking task did not complete: {join_error}");
-        ApiError::InternalServerError
-    })
+    let gate = match lane {
+        NsmLane::PublicAttestation => &*PUBLIC_NSM_GATE,
+        NsmLane::SessionHandshake => &*SESSION_NSM_GATE,
+    };
+    gate.run_blocking(operation).await
 }
 
 fn attestation_response(document: Vec<u8>) -> (StatusCode, Json<AttestationResponse>) {
@@ -397,17 +448,17 @@ mod tests {
 
         const BOUND: usize = 2;
         const OPERATIONS: usize = BOUND * 6;
-        let permits = Arc::new(Semaphore::new(BOUND));
+        let gate = Arc::new(NsmGate::new(BOUND, OPERATIONS, Duration::from_secs(5)));
         let in_flight = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
 
         let mut tasks = Vec::new();
         for index in 0..OPERATIONS {
-            let permits = Arc::clone(&permits);
+            let gate = Arc::clone(&gate);
             let in_flight = Arc::clone(&in_flight);
             let peak = Arc::clone(&peak);
             tasks.push(tokio::spawn(async move {
-                run_blocking_with_permit(permits, move || {
+                gate.run_blocking(move || {
                     let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(current, Ordering::SeqCst);
                     std::thread::sleep(Duration::from_millis(5));
@@ -426,23 +477,21 @@ mod tests {
         assert_eq!(completed, (0..OPERATIONS).collect::<Vec<_>>());
         assert!(peak.load(Ordering::SeqCst) >= 1);
         assert!(peak.load(Ordering::SeqCst) <= BOUND);
-        assert_eq!(permits.available_permits(), BOUND);
+        assert_eq!(gate.in_flight.available_permits(), BOUND);
+        assert_eq!(gate.queue.available_permits(), BOUND + OPERATIONS);
     }
 
     #[tokio::test]
     async fn nsm_blocking_panic_is_an_internal_error_and_releases_its_permit() {
-        let permits = Arc::new(Semaphore::new(1));
+        use std::time::Duration;
+
+        let gate = NsmGate::new(1, 2, Duration::from_secs(5));
         let failed: Result<(), ApiError> =
-            run_blocking_with_permit(Arc::clone(&permits), || panic!("simulated NSM failure"))
-                .await;
+            gate.run_blocking(|| panic!("simulated NSM failure")).await;
         assert!(matches!(failed, Err(ApiError::InternalServerError)));
-        assert_eq!(permits.available_permits(), 1);
-        assert_eq!(
-            run_blocking_with_permit(Arc::clone(&permits), || 7)
-                .await
-                .unwrap(),
-            7
-        );
+        assert_eq!(gate.in_flight.available_permits(), 1);
+        assert_eq!(gate.queue.available_permits(), 3);
+        assert_eq!(gate.run_blocking(|| 7).await.unwrap(), 7);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -450,16 +499,16 @@ mod tests {
         use std::sync::mpsc;
         use std::time::Duration;
 
-        let permits = Arc::new(Semaphore::new(1));
+        let gate = Arc::new(NsmGate::new(1, 4, Duration::from_millis(200)));
         let (started_tx, started_rx) = mpsc::channel::<()>();
         let (release_tx, release_rx) = mpsc::channel::<()>();
 
         // Start one operation and abandon its caller once the blocking
         // operation is known to be running.
         let waiter = tokio::spawn({
-            let permits = Arc::clone(&permits);
+            let gate = Arc::clone(&gate);
             async move {
-                run_blocking_with_permit(permits, move || {
+                gate.run_blocking(move || {
                     started_tx.send(()).unwrap();
                     release_rx.recv().unwrap();
                 })
@@ -473,28 +522,90 @@ mod tests {
         assert!(waiter.await.unwrap_err().is_cancelled());
 
         // The abandoned operation still holds the only permit, so a second
-        // operation must not start.
-        assert_eq!(permits.available_permits(), 0);
-        let blocked = tokio::time::timeout(
-            Duration::from_millis(200),
-            run_blocking_with_permit(Arc::clone(&permits), || 1),
-        )
-        .await;
-        assert!(
-            blocked.is_err(),
-            "second operation started while the abandoned operation held the permit"
-        );
+        // operation times out with 503 instead of running concurrently.
+        assert_eq!(gate.in_flight.available_permits(), 0);
+        assert!(matches!(
+            gate.run_blocking(|| 1).await,
+            Err(ApiError::ServiceUnavailable)
+        ));
 
-        // Releasing the running operation returns the permit.
+        // Releasing the running operation returns both permits.
         release_tx.send(()).unwrap();
-        let value = tokio::time::timeout(
-            Duration::from_secs(5),
-            run_blocking_with_permit(Arc::clone(&permits), || 2),
+        let value = tokio::time::timeout(Duration::from_secs(5), gate.run_blocking(|| 2))
+            .await
+            .expect("permit was not returned after the abandoned operation finished")
+            .unwrap();
+        assert_eq!(value, 2);
+        assert_eq!(gate.in_flight.available_permits(), 1);
+        assert_eq!(gate.queue.available_permits(), 5);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nsm_queue_overflow_fails_fast_with_service_unavailable() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        // 1 in-flight + 0 waiters => second concurrent caller must immediately 503.
+        let gate = Arc::new(NsmGate::new(1, 0, Duration::from_secs(5)));
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+
+        let holder = tokio::spawn({
+            let gate = Arc::clone(&gate);
+            async move {
+                gate.run_blocking(move || {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                })
+                .await
+            }
+        });
+        task::spawn_blocking(move || started_rx.recv().unwrap())
+            .await
+            .unwrap();
+
+        let overflow = tokio::time::timeout(Duration::from_millis(200), gate.run_blocking(|| 99))
+            .await
+            .expect("queue overflow must fail immediately without waiting");
+        assert!(matches!(overflow, Err(ApiError::ServiceUnavailable)));
+
+        release_tx.send(()).unwrap();
+        holder.await.unwrap().unwrap();
+        assert_eq!(gate.in_flight.available_permits(), 1);
+        assert_eq!(gate.queue.available_permits(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn saturated_public_nsm_lane_does_not_starve_session_lane() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+
+        // Saturate the sole public attestation permit.
+        let public_holder = tokio::spawn(async move {
+            run_nsm_blocking(NsmLane::PublicAttestation, move || {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            })
+            .await
+        });
+        task::spawn_blocking(move || started_rx.recv().unwrap())
+            .await
+            .unwrap();
+
+        // Session handshakes still complete immediately on their dedicated lane.
+        let session_result = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_nsm_blocking(NsmLane::SessionHandshake, || 42),
         )
         .await
-        .expect("permit was not returned after the abandoned operation finished")
+        .expect("session handshake lane was starved by public attestation lane")
         .unwrap();
-        assert_eq!(value, 2);
-        assert_eq!(permits.available_permits(), 1);
+        assert_eq!(session_result, 42);
+
+        release_tx.send(()).unwrap();
+        public_holder.await.unwrap().unwrap();
     }
 }

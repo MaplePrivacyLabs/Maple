@@ -38,6 +38,12 @@ transport; protected routes are not ordinary plaintext `fetch`, `curl`, or
 - JWT and API-key contexts are different. Do not give an API-key path access to
   user-private storage without an explicit key-ownership and authorization
   design.
+- Email-backed accounts must complete the email challenge before creating an
+  API key or using inference and provider-backed web routes. Check the
+  current verification row on each request so an existing JWT or API key cannot
+  bypass the gate. Guest accounts have no email challenge and retain their
+  separate plan and quota controls. A missing row denies access; a database
+  lookup failure must not grant access.
 - Validate all client-controlled input before writes or provider side effects.
   Preserve method, status, content type, error shape, streaming order,
   cancellation, usage, encryption, and one terminal condition when changing a
@@ -83,11 +89,15 @@ rate_limit_exceeded`. It grants no automatic replay and requests neither a new
 session nor token refresh. Rejected requests never move a key's deadline.
 
 At most the policy's key capacity is retained, each key with at most its limit
-of timestamps. Expired keys are reclaimed on capacity pressure; a live window or
-block is never evicted to admit a new key. If every key is live, new keys
-receive 503. State is local to the process and resets on restart; routing across
-replicas multiplies the allowance. These are best-effort guardrails, not global
-quotas.
+of timestamps. Expired keys are reclaimed via a rate-limited sweep on capacity
+pressure. Best-effort operational limiters (inference, catalog, media, web,
+remote, and platform traffic) then evict a sampled lowest-pressure unblocked
+bucket—never an actively blocked or at-limit key—so throwaway-key floods cannot
+lock out new callers with 503; if every sampled key is protected, new keys
+receive 503. Security-sensitive password-reset budgets never evict unexpired
+buckets (even partially spent ones) and fail closed with 503 if full. State is
+local to the process and resets on restart; routing across replicas multiplies
+the allowance. These are best-effort guardrails, not global quotas.
 
 #### Inference request admission
 
@@ -126,6 +136,16 @@ submits provider-free validation failures across all four endpoints, verifies
 the shared JWT/API-key cooldown, independent-account and read access, and waits
 for actual cooldown recovery. Keep fixture credentials in private environment
 inputs, never in command arguments or logs.
+
+#### Catalog, web and remote access
+
+The authenticated model catalog (`GET /v1/models/catalog`) has its own 60
+requests per account per rolling minute. Its existing access policy remains
+unchanged. Direct `POST /v1/web/search` and `POST /v1/web/extract` requests
+share another 60 per account per rolling minute. Neither bucket consumes
+inference capacity. See [audio limits](transcription.md) and
+[remote enrollment and relay admission](remote-enrollment.md) for their
+independent budgets and eligibility checks.
 
 #### Password reset
 
@@ -252,11 +272,68 @@ upstream. Request compatibility alone does not establish that privacy boundary.
   `reasoning_content` copy is folded into it at the response boundary.
   Re-verify the table live whenever a provider changes its engine build.
 
+## Hosted startup and compatibility
+
+Set `APP_MODE` explicitly. Only the host binary in `local` mode supports
+project bootstrap, general platform administration and the six protected
+key export, signing and encryption routes. Hosted Dev and Prod require the
+existing active Maple client and its OpenSecret organization. Confirm the
+deployment has the expected project, a verified owner, and working OAuth
+and email configuration before switching images. Existing users keep their
+stored seed wraps and signed sessions. The server checks project membership
+on authentication and refresh. A missing account returns 401. An unavailable
+account lookup returns 503 so clients can retain their saved credentials.
+
+Hosted billing tokens use ES256K and the exact origin for that environment,
+`https://billing-dev.opensecret.cloud` or `https://billing.opensecret.cloud`.
+Keep the Maple client ID as the authorized party. Test a saved session,
+refresh, profile, reading existing encrypted data, and billing with both a
+Free and a Pro account before rollout. The disposable database tests also
+exercise the hosted router with the same signing key and pre-existing wraps.
+
+Hosted startup checks the exact Resend provider, sender and verification URL,
+and verifies that the stored project Resend credential matches the
+environment-specific envelope SHA-256 and decrypts cleanly. A missing,
+corrupt or mismatched Resend credential stops startup before the listener
+opens, and mail preparation rechecks the envelope hash before every send.
+Replacing or re-encrypting that key requires a new pin.
+
+`src/hosted.rs` defines public OAuth settings explicitly for Dev and Prod.
+Hosted modes ignore the database OAuth settings row. Startup verifies the
+OpenSecret organization and Maple project identities and checks each
+provider credential against its own fingerprint. A missing credential or
+mismatch stops startup before the listener opens. The server retains the
+compiled settings and verified encrypted credentials for the lifetime of the
+process. See [OAuth callbacks](oauth-callbacks.md#hosted-configuration).
+
+Record each fingerprint event (environment, project, provider, `source` and
+`pin_v1`) alongside the deployment's Git revision and enclave measurement.
+The Nix build computes `source` as the SHA-256 digest of the filtered server
+source's store basename. This keeps unrelated commits from changing the image
+measurement and avoids embedding a Nix reference to the source tree. The
+package build rejects the filtered source as a runtime dependency. A non-Nix
+build reports `local-build`. Only a successful check emits the fingerprints.
+
+Only Local mounts the handlers that register platform users, create
+organizations or projects, or issue and accept invitations. Hosted modes
+keep their existing denials, even with a valid code. Ordinary Maple user
+registration and login are independent of platform registration.
+
+Only a verified Maple organization owner can use the hosted platform account,
+read bounded metadata or update the approved email settings. Public platform
+routes share 120 requests per minute per process, including a separate 20
+logins per minute limit. Authenticated operations have a 120 per minute
+account limit. The existing password reset limits still apply. Test the
+owner login, a denied write, recovery, and a verification link in Dev. Plan
+any future credential changes through a reviewed enclave release.
+
 ## Persistence and migrations
 
 - Add a new timestamped Diesel migration; do not rewrite deployed history.
   Review `up.sql`, `down.sql`, generated schema, model/query changes, scoping,
-  and indexes together.
+  and indexes together. Every foreign key reachable from `DELETE FROM users`
+  must have a valid leading supporting index; see
+  [account deletion and bounded cleanup](account-deletion.md).
 - Enforce ownership in database queries. Filtering an unscoped result in a
   handler is not authorization.
 - Identify the owning key before changing encrypted data. User-private content

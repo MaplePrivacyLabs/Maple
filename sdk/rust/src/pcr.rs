@@ -1,7 +1,7 @@
 use crate::{error::Error, Result};
+use aws_lc_rs::signature;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use reqwest::{redirect::Policy, Client, Url};
-use ring::signature;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::time::Duration;
@@ -67,12 +67,14 @@ impl Pcr0Environment {
 /// falls back to the signed official production history. Use
 /// [`Self::official_for`] to explicitly select development trust roots, or
 /// [`Self::from_static_allowlist`] for a custom deployment that must not use
-/// remote history.
+/// remote history or Maple release verification.
 #[derive(Debug, Clone)]
 pub struct Pcr0TrustPolicy {
     trusted_pcr0s: HashSet<String>,
     remote_history_urls: Vec<Url>,
-    release_environment: Pcr0Environment,
+    /// Official Maple environment whose release statements sessions check.
+    /// `None` for a custom allowlist, which has no Maple release to check.
+    release_environment: Option<Pcr0Environment>,
 }
 
 impl Pcr0TrustPolicy {
@@ -103,11 +105,15 @@ impl Pcr0TrustPolicy {
         Self {
             trusted_pcr0s,
             remote_history_urls,
-            release_environment: environment,
+            release_environment: Some(environment),
         }
     }
 
     /// Build a remote-disabled policy containing only caller-supplied PCR0s.
+    ///
+    /// A custom allowlist does not identify an official Maple release, so
+    /// sessions using this policy skip Maple release verification: no release
+    /// bundle is requested and no release-verification result is logged.
     pub fn from_static_allowlist<I, S>(pcr0s: I) -> Result<Self>
     where
         I: IntoIterator<Item = S>,
@@ -116,7 +122,7 @@ impl Pcr0TrustPolicy {
         let mut policy = Self {
             trusted_pcr0s: HashSet::new(),
             remote_history_urls: Vec::new(),
-            release_environment: Pcr0Environment::Production,
+            release_environment: None,
         };
         policy.add_pcr0s(pcr0s)?;
         if policy.trusted_pcr0s.is_empty() {
@@ -179,7 +185,7 @@ impl Pcr0TrustPolicy {
         Ok(())
     }
 
-    pub(crate) fn release_environment(&self) -> Pcr0Environment {
+    pub(crate) fn release_environment(&self) -> Option<Pcr0Environment> {
         self.release_environment
     }
 
@@ -202,7 +208,10 @@ impl Pcr0TrustPolicy {
         // URL validation applies to the complete network request. Do not let a
         // valid HTTPS history location redirect to HTTP, loopback, or another
         // destination that has not passed `parse_remote_history_url`.
-        let history_client = Client::builder().redirect(Policy::none()).build()?;
+        let history_client = Client::builder()
+            .tls_backend_preconfigured(crate::tls::http2_client_config())
+            .redirect(Policy::none())
+            .build()?;
         for url in &self.remote_history_urls {
             let history = match fetch_remote_history(&history_client, url).await {
                 Ok(history) => history,
@@ -479,6 +488,42 @@ mod tests {
             .verify_pcr0(&pcr_bytes(OFFICIAL_PRODUCTION_PCR0S[0]))
             .await
             .is_err());
+    }
+
+    #[test]
+    fn official_production_policy_verifies_production_releases() {
+        let policy = Pcr0TrustPolicy::official();
+        assert_eq!(
+            policy.release_environment(),
+            Some(Pcr0Environment::Production)
+        );
+    }
+
+    #[test]
+    fn official_development_policy_verifies_development_releases() {
+        let policy = Pcr0TrustPolicy::official_for(Pcr0Environment::Development);
+        assert_eq!(
+            policy.release_environment(),
+            Some(Pcr0Environment::Development)
+        );
+    }
+
+    #[test]
+    fn extending_an_official_policy_keeps_release_verification() {
+        let policy = Pcr0TrustPolicy::official_for(Pcr0Environment::Development)
+            .with_additional_pcr0s([UNKNOWN_PCR0])
+            .unwrap()
+            .without_remote_history();
+        assert_eq!(
+            policy.release_environment(),
+            Some(Pcr0Environment::Development)
+        );
+    }
+
+    #[test]
+    fn static_allowlist_skips_release_verification() {
+        let policy = Pcr0TrustPolicy::from_static_allowlist([UNKNOWN_PCR0]).unwrap();
+        assert_eq!(policy.release_environment(), None);
     }
 
     #[tokio::test]

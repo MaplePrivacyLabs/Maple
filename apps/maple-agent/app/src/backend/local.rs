@@ -24,7 +24,7 @@ use maple_agent::maple_api::{
     MapleApiAuthEventSink, MapleApiAuthRequest, MapleApiAuthSnapshot, MapleApiAuthState,
 };
 use maple_agent::open_secret_config::configured_pcr0_environment;
-use maple_sdk::OpenSecretClient;
+use maple_sdk::{OpenSecretClient, ReleaseVerifier};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -1295,9 +1295,14 @@ impl LocalBackend {
         }
         // reqwest clients must be built inside a Tokio runtime context; one
         // built outside never completes a request.
-        let billing = {
+        let (billing, release_verifier) = {
             let _guard = runtime.enter();
-            crate::billing::BillingClient::new(crate::billing::configured_billing_api_url())?
+            let billing =
+                crate::billing::BillingClient::new(crate::billing::configured_billing_api_url())?;
+            // One verifier for every OpenSecret client this backend builds.
+            let release_verifier = ReleaseVerifier::new(configured_pcr0_environment()?)
+                .map_err(|error| error.to_string())?;
+            (billing, release_verifier)
         };
         let row_reader = store
             .as_ref()
@@ -1318,7 +1323,7 @@ impl LocalBackend {
             ui_settings_gate: tokio::sync::Mutex::new(()),
             account_gate: Arc::new(tokio::sync::RwLock::new(())),
             service,
-            auth: MapleApiAuthState::new(),
+            auth: MapleApiAuthState::new(release_verifier),
             api_url,
             persisted_auth,
             pending_oauth: Arc::new(PendingOAuthStore::default()),
@@ -1685,12 +1690,7 @@ impl LocalBackend {
             ));
         }
         self.cancel_oauth();
-        let environment = configured_pcr0_environment()?;
-        let client = OpenSecretClient::new_with_pcr0_environment(self.api_url.clone(), environment)
-            .map_err(|_| {
-                super::HostFailure::new("api-authentication", "Maple API authentication failed")
-            })?
-            .with_client_app(maple_sdk::ClientApp::Work);
+        let client = self.sign_in_client()?;
         let response = client
             .login(email, password, self.client_id)
             .await
@@ -1731,12 +1731,7 @@ impl LocalBackend {
             ));
         }
         self.cancel_oauth();
-        let environment = configured_pcr0_environment()?;
-        let client = OpenSecretClient::new_with_pcr0_environment(self.api_url.clone(), environment)
-            .map_err(|_| {
-                super::HostFailure::new("api-authentication", "Maple API authentication failed")
-            })?
-            .with_client_app(maple_sdk::ClientApp::Work);
+        let client = self.sign_in_client()?;
         let response = client
             .login_with_id(account_id, password, self.client_id)
             .await
@@ -1967,9 +1962,12 @@ impl LocalBackend {
         result
     }
 
-    fn oauth_client(&self) -> Result<OpenSecretClient, HostFailure> {
-        let environment = configured_pcr0_environment()?;
-        OpenSecretClient::new_with_pcr0_environment(self.api_url.clone(), environment)
+    /// A client for password, guest, or OAuth sign-in. It shares the session
+    /// clients' release verifier, so the session does not verify the same
+    /// release again right after sign-in.
+    fn sign_in_client(&self) -> Result<OpenSecretClient, HostFailure> {
+        let release_verifier = self.auth.release_verifier().clone();
+        OpenSecretClient::new_with_release_verifier(self.api_url.clone(), release_verifier)
             .map(|client| client.with_client_app(maple_sdk::ClientApp::Work))
             .map_err(|_| HostFailure::new("api-authentication", "Maple API authentication failed"))
     }
@@ -2037,7 +2035,7 @@ impl LocalBackend {
         provider: OAuthProvider,
         locale: String,
     ) -> Result<String, HostFailure> {
-        let attempt = self.pending_oauth.begin(provider, self.oauth_client()?);
+        let attempt = self.pending_oauth.begin(provider, self.sign_in_client()?);
         let mut guard = OAuthAttemptGuard {
             store: &self.pending_oauth,
             attempt: &attempt,
@@ -4260,6 +4258,162 @@ mod tests {
         assert_eq!(list().await.unwrap(), changed);
         backend.persisted_auth.forget_owner();
         refused_alike(&backend, "fixture-user").await;
+    }
+
+    /// Send a command to `backend` as a paired computer does: decoded from
+    /// its wire form and handed to the host's remote dispatch.
+    async fn dispatch_over_wire(
+        backend: &LocalBackend,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, HostFailure> {
+        let command: crate::remote::wire::Command = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "method": method,
+            "send_id": null,
+            "params": params
+        }))
+        .unwrap();
+        super::super::dispatch_remote_inner_presented(
+            backend,
+            crate::host::protocol::Request {
+                id: command.id,
+                method: command.method.name(),
+                params: command.params,
+                send_id: None,
+            },
+        )
+        .await
+    }
+
+    /// Switch Maple in the host's Settings from a paired computer.
+    async fn switch_maple_over_wire(
+        backend: &LocalBackend,
+        enabled: bool,
+    ) -> Vec<AgentIntegration> {
+        let params = serde_json::json!(["fixture-user", "maple", enabled]);
+        let cards = dispatch_over_wire(backend, "set_integration_enabled", params)
+            .await
+            .unwrap();
+        serde_json::from_value(cards).unwrap()
+    }
+
+    fn maple_card(cards: &[AgentIntegration]) -> &AgentIntegration {
+        cards.iter().find(|card| card.id == "maple").unwrap()
+    }
+
+    fn signed_in_backend(root: &std::path::Path) -> LocalBackend {
+        let backend = LocalBackend::isolated_for_test(root);
+        assert!(backend.persisted_auth.claim_and_persist(&auth_snapshot(
+            "fixture-user",
+            "fixture-session",
+            1,
+            "fixture-token"
+        )));
+        backend
+    }
+
+    /// A paired computer switches Maple on and off in the host's Settings
+    /// over the wire, and gets back a card with nothing to install, version,
+    /// sign in to or set up.
+    #[tokio::test]
+    async fn a_paired_computer_switches_maple_in_settings_with_nothing_to_set_up() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = signed_in_backend(root.path());
+        let list = || {
+            dispatch_over_wire(
+                &backend,
+                "list_integrations",
+                serde_json::json!(["fixture-user"]),
+            )
+        };
+        let listed: Vec<AgentIntegration> = serde_json::from_value(list().await.unwrap()).unwrap();
+        assert!(!maple_card(&listed).enabled_for_new_tasks);
+
+        let switched = switch_maple_over_wire(&backend, true).await;
+        let card = maple_card(&switched);
+        assert!(card.enabled_for_new_tasks && card.is_built_in_agent());
+        assert_eq!(
+            card.availability,
+            maple_agent::agent::AgentIntegrationAvailability::Available
+        );
+        assert_eq!(
+            (card.version.as_deref(), card.detail.as_deref()),
+            (None, None)
+        );
+        assert!(card.permissions.is_none() && !card.setup_available);
+        let listed: Vec<AgentIntegration> = serde_json::from_value(list().await.unwrap()).unwrap();
+        assert!(maple_card(&listed).enabled_for_new_tasks);
+
+        let switched = switch_maple_over_wire(&backend, false).await;
+        assert!(!maple_card(&switched).enabled_for_new_tasks);
+    }
+
+    /// A paired computer's composer reads a host task's typed Maple row and
+    /// sends its typed switch over the wire. The row follows the host's
+    /// Settings. This backend has no running runtime, since starting one
+    /// needs a validated Maple sign-in, so the switch stops at the host's
+    /// running-runtime check; the runtime tests cover the switch itself, the
+    /// saved choice and the next run through the same host calls.
+    #[tokio::test]
+    async fn a_paired_computer_reads_and_switches_a_host_tasks_maple_row() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = signed_in_backend(root.path());
+        let store = backend.store().unwrap();
+        let account = store.account_id("fixture-user").unwrap().unwrap();
+        let task = Uuid::now_v7().to_string();
+        store
+            .create_task(
+                account,
+                &maple_agent::store::NewTask {
+                    uuid: task.clone(),
+                    project_root: root.path().to_string_lossy().into_owned(),
+                    kind: maple_agent::store::TaskKind::Desktop,
+                    title: "Host task".into(),
+                    provisional: false,
+                    model: None,
+                    created_ms: 1,
+                },
+            )
+            .unwrap();
+        let maple_row = || async {
+            let params = serde_json::json!(["fixture-user", task]);
+            let rows = dispatch_over_wire(&backend, "list_session_mcp_servers", params)
+                .await
+                .unwrap();
+            serde_json::from_value::<Vec<maple_agent::agent::AgentSessionMcpServer>>(rows)
+                .unwrap()
+                .into_iter()
+                .find(|row| row.name == "maple")
+        };
+        let switch_for_task = |kind: &str, enabled: bool| {
+            let params = serde_json::json!(["fixture-user", task, "maple", kind, enabled]);
+            dispatch_over_wire(&backend, "set_session_mcp_server_enabled", params)
+        };
+
+        // Off in Settings: the task has no Maple row.
+        assert!(maple_row().await.is_none());
+
+        // On in Settings: a typed row, off for a task created before.
+        switch_maple_over_wire(&backend, true).await;
+        let row = maple_row().await.expect("a Maple row");
+        assert_eq!(
+            row.kind,
+            maple_agent::agent::AgentSessionIntegrationKind::ExternalAgent
+        );
+        assert_eq!(row.display_name, "Maple");
+        assert!(row.available && !row.enabled);
+
+        // The typed switch decodes and reaches the host's task switch; an
+        // unknown kind does not.
+        let refused = switch_for_task("external_agent", true).await.unwrap_err();
+        assert_eq!(refused.message, "Agent runtime is not running");
+        let malformed = switch_for_task("telepathy", true).await.unwrap_err();
+        assert_eq!(malformed.message, "Invalid host request parameters");
+
+        // Off in Settings again: the row is gone.
+        switch_maple_over_wire(&backend, false).await;
+        assert!(maple_row().await.is_none());
     }
 
     #[tokio::test]

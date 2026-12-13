@@ -192,9 +192,24 @@ class LaneTableTests(unittest.TestCase):
                 with self.subTest(path=path, event=event):
                     self.assertIn("agent-windows", selected([path], event))
         self.assertIn("agent-windows", selected(["docs/x.md"], labels=["ci:windows"]))
-        # Every PR lane but the EIF candidate, which only its own inputs select.
-        self.assertEqual(selected(["docs/x.md"], labels=["ci:full"]), active(PR) - {"os-eif"})
+        # Every PR lane but the EIF candidate, which only its own inputs select, and the
+        # helper image scan, whose result no pull request decides.
+        self.assertEqual(selected(["docs/x.md"], labels=["ci:full"]), active(PR) - {"os-eif", "os-helpers-scan"})
         self.assertEqual(selected(["docs/x.md"], labels=["unrelated"]), set())
+
+    def test_helper_image_scan_runs_by_label_and_nightly_never_by_path(self):
+        dockerfile = "services/opensecret/nitro-toolkit/logging/Dockerfile"
+        for event in (PR, QUEUE, PUSH):
+            with self.subTest(event=event):
+                chosen = selected([dockerfile, "services/opensecret/Cargo.lock", ".github/workflows/ci.yml"], event)
+                self.assertIn("os-helpers", chosen)
+                self.assertNotIn("os-helpers-scan", chosen)
+        self.assertEqual(selected(["docs/x.md"], labels=["ci:scan"]), {"os-helpers-scan"})
+        self.assertIn("os-helpers-scan", active(NIGHTLY))
+        self.assertNotIn("os-helpers-scan", active(PUSH))
+        # The scan is a step of the job that builds the images.
+        jobs = {lane.id: lane.job for lane in plan.LANES}
+        self.assertEqual(jobs["os-helpers-scan"], jobs["os-helpers"])
 
     def test_windows_updater_tests_run_for_updater_paths_by_label_and_nightly(self):
         for path in ("apps/maple-agent/crates/maple-agent-updater/src/installer.rs",
@@ -301,6 +316,7 @@ class HookTests(unittest.TestCase):
         for paths, names in (
             (["apps/maple-research/frontend/src/App.tsx"], ("research_frontend",)),
             (["apps/maple-research/frontend/src-tauri/src/lib.rs"], ("research_rust",)),
+            (["apps/maple-research/frontend/src-tauri/tauri.conf.json"], ("repo", "research_frontend", "research_rust")),
             (["apps/maple-research/frontend/src-tauri/Cargo.lock"], ("research_rust",)),
             (["apps/maple-research/frontend/src/App.tsx", "apps/maple-research/frontend/src-tauri/src/lib.rs"],
              ("research_frontend", "research_rust")),
@@ -520,6 +536,8 @@ class ClientLaneTests(unittest.TestCase):
             # Master runs these in frontend-tests.yml, web-build.yml and rust-tests.yml.
             ("apps/maple-research/frontend/src/App.tsx", {"research-web"}, set()),
             ("apps/maple-research/frontend/src-tauri/src/lib.rs", {"research-rust"}, set()),
+            ("apps/maple-research/frontend/src-tauri/tauri.conf.json", {"repo", "research-web", "research-rust"},
+             {"repo"}),
         ):
             with self.subTest(path=path):
                 self.assertEqual(selected([path]), pr)
@@ -571,7 +589,7 @@ class ClientLaneTests(unittest.TestCase):
                               {"research-android", "research-rust"}),
                              (tauri + "gen/android/app/build.gradle.kts", {"research-android"}),
                              (tauri + "dmg/background.tiff", {"research-rust"}),
-                             (tauri + "tauri.conf.json", {"research-rust", "repo"}),
+                             (tauri + "tauri.conf.json", {"research-rust", "repo", "research-web"}),
                              (tauri + "resources/windows/README.md", {"research-rust"}),
                              ("scripts/ci/desktop-windows-pr.sh", {"repo"}),
                              (tauri + "scripts/onnxruntime-pins.sh", {"research-ios", "research-rust"}),
@@ -780,11 +798,13 @@ class PlannerTests(unittest.TestCase):
                          {"agent-full-windows", "agent-windows-updater"})
 
     def test_run_executes_the_lane_command_in_its_flake(self):
-        with mock.patch.object(plan.subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()), \
+        with mock.patch.dict(os.environ, {"RUSTFLAGS": "-C debuginfo=1"}), \
+                mock.patch.object(plan.subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()):
             run.return_value.returncode = 0
             self.assertEqual(plan.run("agent-test"), 0)
             command, = run.call_args.args
+            env = run.call_args.kwargs["env"]
             self.assertEqual(plan.run("no-such-lane"), 2)
             # Windows has no Nix; Git Bash comes from PATH, never System32's WSL launcher.
             with mock.patch.object(plan.platform, "system", return_value="Windows"), \
@@ -793,6 +813,7 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(command, ["nix", "develop", "--no-update-lock-file", "./apps/maple-agent", "-c",
                                    "bash", "-euo", "pipefail", "-c", "cd apps/maple-agent && just ci-test"])
         self.assertEqual(run.call_args.args[0][:2], ["C:/Git/usr/bin/bash.exe", "-euo"])
+        self.assertEqual(env["RUSTFLAGS"], "-C debuginfo=1")
         self.assertEqual(run.call_args.kwargs["env"]["RUSTFLAGS"], "-D warnings")
 
     def test_repo_lane_propagates_check_failure(self):

@@ -41,19 +41,22 @@ The updater feed and trusted keys are also immutable;
 bakes the required trust selection even when that variable is absent. Unknown
 or empty `MAPLE_RELEASE_PROFILE` values also fail the build.
 
-Configuration, credentials, logs, account settings, Goose state, and task
-history use the profile namespace below the platform configuration and local
-data roots. Absolute `XDG_CONFIG_HOME` and `XDG_DATA_HOME` may still change those
-base roots, with the profile namespace always appended. Packaged startup never
-adopts `maple-gpui`, unpackaged `maple-agent`, Research, or the other channel's
-state. Installing both channels therefore keeps separate sign-ins and history.
+Profile namespaces are appended to the platform roots, including absolute
+`XDG_CONFIG_HOME` and `XDG_DATA_HOME` overrides. Each profile has its own
+credentials, settings, logs and task history in a fresh `store-v1/`. Work
+never adopts `maple-gpui`, Research or another channel's application state.
+General Markdown instruction lookup remains separate.
+See [file locations](../README.md#file-locations).
 
-With `MAPLE_RELEASE_PROFILE` unset, the binary reports `unpackaged`, retains the
-existing `maple-agent` namespace, runtime endpoint/client overrides, explicit
-compile-time PCR selection, and legacy `maple-gpui` adoption. Its debug bundle
-identity is `cloud.opensecret.maple.agent.debug` and display name is Maple Work
-Debug. Release packaging accepts only Dev or Prod metadata.
+With `MAPLE_RELEASE_PROFILE` unset, the binary reports `unpackaged`, uses
+the `maple-agent` namespace and accepts runtime overrides and an explicit
+compile-time PCR selection. For flag defaults and billing browser destinations,
+see [configuration](../README.md#configuration). Its debug bundle identity is
+`cloud.opensecret.maple.agent.debug` and display name is Maple Work Debug.
+Release packaging accepts only Dev or Prod metadata.
 
+Call the exact binary directly. Launchers using `just run` first stop the
+profile's host and tasks, even for metadata queries.
 `maple-agent --build-info` prints one JSON object and exits before changing the
 environment, initializing a GUI/backend, logging, or accessing state. Fields
 are `profile`, `display_name`, `bundle_id`, `data_namespace`, `api_url`,

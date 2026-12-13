@@ -1,13 +1,11 @@
 use anyhow::{anyhow, Result};
-use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager};
 
 const UPDATER_CONFIG_FILE: &str = "updater_config.json";
-static UPDATER_PREFERENCES_LOCK: Lazy<tokio::sync::Mutex<()>> =
-    Lazy::new(|| tokio::sync::Mutex::new(()));
+static UPDATER_PREFERENCES_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub type UpdaterPreferencesGuard = tokio::sync::MutexGuard<'static, ()>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

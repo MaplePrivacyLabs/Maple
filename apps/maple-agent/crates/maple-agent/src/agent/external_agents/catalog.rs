@@ -51,11 +51,11 @@ pub(crate) struct CatalogEntry {
     /// Who decides what the agent may do when it asks.
     pub(crate) approvals: Approvals,
     /// The command found on the login PATH.
-    pub(crate) executable: String,
+    pub(crate) executable: Option<String>,
     /// The oldest version Maple works with, when there is one.
     #[serde(default)]
     pub(crate) minimum_version: Option<String>,
-    pub(crate) sign_in_probe: SignInProbe,
+    pub(crate) sign_in_probe: Option<SignInProbe>,
     /// Set for every start of the agent. Only switches that keep it from
     /// sending telemetry or updating itself belong here, never its
     /// configuration or sign-in.
@@ -64,6 +64,7 @@ pub(crate) struct CatalogEntry {
     /// How an ACP agent is started and spoken to.
     #[serde(default)]
     pub(crate) acp: Option<AcpSettings>,
+    #[serde(default)]
     pub(crate) text: EntryText,
 }
 
@@ -110,7 +111,7 @@ pub(crate) struct AcpMode {
 }
 
 /// What Maple says about an agent, word for word.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct EntryText {
     /// The Settings card, when the command is not found.
@@ -150,7 +151,7 @@ pub(crate) enum Approvals {
     Task,
 }
 
-/// How Maple speaks to an agent's process.
+/// How Maple runs the agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Transport {
@@ -160,6 +161,8 @@ pub(crate) enum Transport {
     ClaudeStreamJson,
     /// The Agent Client Protocol over stdio, one process per session.
     Acp,
+    /// An in-process Maple model session.
+    Native,
 }
 
 /// One process start: its arguments, and what the connection needs.
@@ -170,6 +173,12 @@ pub(super) struct Launch {
 }
 
 impl CatalogEntry {
+    /// Whether the agent runs inside Maple, so there is nothing to install,
+    /// version or sign in to.
+    pub(crate) fn is_built_in(&self) -> bool {
+        self.transport == Transport::Native
+    }
+
     /// The agent's own mode for the task's `mode`, when Maple sets one.
     pub(super) fn mode(&self, mode: AgentPermissionMode) -> Option<&AcpMode> {
         let modes = self.acp.as_ref()?.modes.as_ref()?;
@@ -195,6 +204,7 @@ impl CatalogEntry {
         mode: AgentPermissionMode,
     ) -> Launch {
         match self.transport {
+            Transport::Native => unreachable!("native agents do not launch a process"),
             Transport::CodexAppServer => Launch {
                 args: codex::app_server_args()
                     .iter()
@@ -236,6 +246,7 @@ impl CatalogEntry {
         tokio::task::JoinHandle<()>,
     ) {
         match self.transport {
+            Transport::Native => unreachable!("native agents do not launch a process"),
             Transport::CodexAppServer => {
                 let (client, receiver, reader) = RpcClient::codex(stdin, stdout);
                 (Arc::new(AgentClient::Codex(client)), receiver, reader)
@@ -292,16 +303,42 @@ pub(crate) fn entry(id: &str) -> Option<&'static CatalogEntry> {
     entries().iter().find(|entry| entry.id == id)
 }
 
-/// The agents' names for text that gives examples: "Codex, Claude Code or
-/// Grok Build".
+/// Every agent's name for text that gives examples: "Codex, Claude Code or
+/// Maple".
 pub(super) fn example_names() -> String {
     either(entries().iter().map(|entry| entry.name.clone()))
 }
 
-/// The agents' ids for text that gives examples: `"codex", "claude" or
-/// "grok"`.
+/// Every agent's id for text that gives examples: `"codex", "claude" or
+/// "maple"`.
 pub(super) fn example_ids() -> String {
     either(entries().iter().map(|entry| format!("\"{}\"", entry.id)))
+}
+
+/// The installed CLI agents' names: "Codex, Claude Code or Grok Build".
+pub(super) fn cli_names() -> String {
+    either(
+        entries()
+            .iter()
+            .filter(|entry| !entry.is_built_in())
+            .map(|entry| entry.name.clone()),
+    )
+}
+
+/// The built-in agents, each as its name, id and summary, for text that
+/// says what they can do.
+pub(super) fn built_in_summaries() -> String {
+    entries()
+        .iter()
+        .filter(|entry| entry.is_built_in())
+        .map(|entry| {
+            format!(
+                "{} (`{}`) is built in. {}",
+                entry.name, entry.id, entry.summary
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// `a, b or c`.
@@ -323,9 +360,19 @@ mod tests {
     #[test]
     fn the_catalog_reads_and_its_ids_are_unique() {
         let ids: Vec<&str> = entries().iter().map(|entry| entry.id.as_str()).collect();
-        assert_eq!(ids, ["codex", "claude", "grok", "antigravity"]);
+        assert_eq!(ids, ["codex", "claude", "grok", "antigravity", "maple"]);
         for entry in entries() {
-            assert!(!entry.name.is_empty() && !entry.executable.is_empty());
+            assert!(!entry.name.is_empty());
+            let cli = entry.transport != Transport::Native;
+            assert_eq!(
+                entry
+                    .executable
+                    .as_ref()
+                    .is_some_and(|name| !name.is_empty()),
+                cli
+            );
+            assert_eq!(entry.sign_in_probe.is_some(), cli);
+            assert_eq!(!entry.text.version_failed.is_empty(), cli);
             assert!(entry.icon.starts_with("icons/"), "{}", entry.icon);
             // An ACP agent says how to start it; no other agent does.
             assert_eq!(
@@ -361,11 +408,25 @@ mod tests {
         assert!(entry("cua-driver").is_none());
         assert_eq!(
             example_names(),
-            "Codex, Claude Code, Grok Build or Antigravity"
+            "Codex, Claude Code, Grok Build, Antigravity or Maple"
         );
         assert_eq!(
             example_ids(),
-            "\"codex\", \"claude\", \"grok\" or \"antigravity\""
+            "\"codex\", \"claude\", \"grok\", \"antigravity\" or \"maple\""
+        );
+        assert_eq!(cli_names(), "Codex, Claude Code, Grok Build or Antigravity");
+        let built_in = built_in_summaries();
+        assert!(
+            built_in.starts_with("Maple (`maple`) is built in. Runs another Maple model"),
+            "{built_in}"
+        );
+        assert!(
+            built_in.contains("use the MCP servers enabled for this task"),
+            "{built_in}"
+        );
+        assert!(
+            built_in.contains("no Python, computer use or subagents"),
+            "{built_in}"
         );
     }
 

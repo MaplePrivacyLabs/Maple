@@ -4,9 +4,10 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import nacl from "tweetnacl";
+import { x25519 } from "@noble/curves/ed25519.js";
 
 import type { AttestationDocument } from "../attestation";
+import { requireTrustedPcr0, snapshotPcrConfig, type PcrConfig } from "../pcr";
 import { approvalKeyPem } from "../releaseEvidence/approvalKeys";
 import { EMBEDDED_BUNDLES, findEmbeddedBundle } from "../releaseEvidence/embedded";
 import { fetchReleaseBundle, type FetchBundle } from "../releaseEvidence/fetchBundle";
@@ -49,6 +50,12 @@ const DEV_RELEASE: ReleaseEvidenceObservation = {
 const UNKNOWN_RELEASE: ReleaseEvidenceObservation = { ...DEV_RELEASE, pcr0: "cd".repeat(48) };
 const PRODUCTION_RELEASE: ReleaseEvidenceObservation = {
   ...DEV_RELEASE,
+  environment: "production"
+};
+// A Production enclave pinned by a caller's own PCR0 allowlist. No Maple
+// release statement covers it, so observing it would fetch a bundle and warn.
+const CUSTOM_RELEASE: ReleaseEvidenceObservation = {
+  ...UNKNOWN_RELEASE,
   environment: "production"
 };
 
@@ -528,15 +535,116 @@ describe("session wiring", () => {
     }
   });
 
+  for (const environment of ["production", "development"] as const) {
+    test(`an official ${environment} policy is observed`, async () => {
+      let observed: ReleaseEvidenceObservation | undefined;
+      const dependencies = sessionDependencies(document, async (observation) => {
+        observed = observation;
+      });
+      const policy = snapshotPcrConfig({ environment });
+      await verifyTransportV2AttestationDocumentWithDependencies(
+        "document",
+        challenge,
+        clientPublicKey,
+        REMOTE_API_URL,
+        policy,
+        dependencies
+      );
+      await waitFor(() => observed);
+      expect(observed).toEqual({ ...DEV_RELEASE, environment });
+    });
+  }
+
+  describe("a static PCR0 allowlist", () => {
+    const allowlistedDocument = { ...document, pcrs: pcrMap(CUSTOM_RELEASE) };
+    const allowlist: PcrConfig = { staticAllowlist: [CUSTOM_RELEASE.pcr0] };
+
+    // Wraps the SDK's observer so a test can wait for every observation it
+    // started to finish, fetch and log included, instead of for a deadline.
+    function trackedObserver(fetchImpl: FetchBundle) {
+      const running: Promise<unknown>[] = [];
+      const observe = (observation: ReleaseEvidenceObservation) => {
+        const observing = observeReleaseEvidence(observation, { fetchImpl });
+        running.push(observing);
+        return observing;
+      };
+      const finished = () => Promise.allSettled(running);
+      return { observe, finished };
+    }
+
+    function verifyRemote(
+      policy: PcrConfig,
+      dependencies: TransportV2AttestationVerificationDependencies
+    ): Promise<Uint8Array> {
+      return verifyTransportV2AttestationDocumentWithDependencies(
+        "document",
+        challenge,
+        clientPublicKey,
+        REMOTE_API_URL,
+        policy,
+        dependencies
+      );
+    }
+
+    // The real PCR gate admits the caller's enclave from the static allowlist.
+    function staticAllowlistDependencies(
+      observer: TransportV2AttestationVerificationDependencies["observeReleaseEvidence"]
+    ): TransportV2AttestationVerificationDependencies {
+      return { ...sessionDependencies(allowlistedDocument, observer), requireTrustedPcr0 };
+    }
+
+    test("never calls the observer", async () => {
+      let observed = false;
+      const dependencies = staticAllowlistDependencies(async () => {
+        observed = true;
+      });
+      // The transport enters the observer on a microtask queued before
+      // verification returns, so a call would already have happened here.
+      const returned = await verifyRemote(snapshotPcrConfig(allowlist), dependencies);
+      expect(returned).toEqual(serverPublicKey);
+      expect(observed).toBe(false);
+    });
+
+    test("requests no release bundle", async () => {
+      const lookup = countingFetch(notFound);
+      const observer = trackedObserver(lookup.fetchImpl);
+      await verifyRemote(
+        snapshotPcrConfig(allowlist),
+        staticAllowlistDependencies(observer.observe)
+      );
+      await observer.finished();
+      expect(lookup.calls()).toBe(0);
+    });
+
+    test("logs no release evidence", async () => {
+      const warn = spyOn(console, "warn").mockImplementation(() => {});
+      const info = spyOn(console, "info").mockImplementation(() => {});
+      try {
+        const lookup = countingFetch(notFound);
+        const observer = trackedObserver(lookup.fetchImpl);
+        await verifyRemote(
+          snapshotPcrConfig(allowlist),
+          staticAllowlistDependencies(observer.observe)
+        );
+        await observer.finished();
+        expect(warn).not.toHaveBeenCalled();
+        expect(info).not.toHaveBeenCalled();
+      } finally {
+        warn.mockRestore();
+        info.mockRestore();
+      }
+    });
+  });
+
   test("a slow observer cannot hold the establishment deadline", async () => {
-    const clientKeys = nacl.box.keyPair();
-    const serverKeys = nacl.box.keyPair();
+    const clientKeys = x25519.keygen();
+    const serverKeys = x25519.keygen();
     const sessionDocument = authenticatedDocument(
       challenge,
       clientKeys.publicKey,
       serverKeys.publicKey
     );
-    const shared = nacl.scalarMult(serverKeys.secretKey, clientKeys.publicKey);
+    const shared = x25519.getSharedSecret(serverKeys.secretKey, clientKeys.publicKey);
     const keys = await deriveTransportV2SessionKeys(shared, {
       challenge,
       clientPublicKey: clientKeys.publicKey,

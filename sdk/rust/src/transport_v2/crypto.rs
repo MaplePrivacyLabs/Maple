@@ -492,4 +492,10 @@ mod tests {
         );
         assert!(SessionId::from_str("ABABABABABABABABABABABABABABABAB").is_err());
     }
+
+    #[test]
+    fn chacha20poly1305_cipher_implements_zeroize_on_drop() {
+        fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<ChaCha20Poly1305>();
+    }
 }

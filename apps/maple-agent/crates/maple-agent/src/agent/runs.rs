@@ -765,6 +765,30 @@ async fn runtime_marker(runtime: &AgentRuntime, task: &str) -> Option<super::Age
     )
 }
 
+/// A run registered to start that has not launched yet. Dropped before it
+/// launches, as when its caller is cancelled while it waits on the task, it
+/// forgets the run, which would otherwise keep the task busy with nothing to
+/// end it.
+struct Unlaunched<'a> {
+    runtime: &'a AgentRuntime,
+    run_id: Option<String>,
+}
+
+impl Unlaunched<'_> {
+    /// The run is launching: its own task ends it from here.
+    fn launched(mut self) {
+        self.run_id = None;
+    }
+}
+
+impl Drop for Unlaunched<'_> {
+    fn drop(&mut self) {
+        if let Some(run_id) = self.run_id.take() {
+            self.runtime.forget_run(&run_id);
+        }
+    }
+}
+
 impl AgentRuntimeHandle {
     /// A run marker without loading Pi or reading transcript payloads.
     pub async fn live_task_marker(
@@ -975,13 +999,17 @@ impl AgentRuntimeHandle {
         Ok(())
     }
 
-    /// Stop a desktop run. The reply so far is kept, and the task gets a
-    /// "Stopped by user" notice.
+    /// Stop a desktop run and any Maple subagents running for its task. The
+    /// reply so far is kept, and the task gets a "Stopped by user" notice.
     pub async fn cancel_desktop_run(&self, run_id: String) -> Result<(), String> {
         let Some(runtime) = self.current_runtime().await? else {
             return Ok(());
         };
-        runtime.stop_run(&run_id)
+        let session_id = runtime.stop_run_session(&run_id);
+        if let Some(session_id) = session_id {
+            runtime.external_agents.stop_native_turns(&session_id).await;
+        }
+        Ok(())
     }
 
     /// Stop the shared task regardless of the interface that admitted it.
@@ -1093,46 +1121,58 @@ impl AgentRuntime {
         Ok(handle)
     }
 
-    /// Stop the task's run, whoever drives it, and wait at most `timeout`
-    /// for it to end.
+    /// Stop the task's run, whoever drives it, along with any Maple subagents
+    /// working for the task, and wait at most `timeout` for them to end.
     pub(super) async fn stop_task_run(&self, session_id: &str, timeout: Duration) {
         let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            let finished = self.runs.finished.notified();
-            tokio::pin!(finished);
-            finished.as_mut().enable();
-            {
-                let mut state = self.runs.state();
-                let Some(run) = state
-                    .runs
-                    .values_mut()
-                    .find(|run| run.session_id == session_id)
-                else {
+        let stop_subagents = self.external_agents.stop_native_turns(session_id);
+        let stop_run = async {
+            loop {
+                let finished = self.runs.finished.notified();
+                tokio::pin!(finished);
+                finished.as_mut().enable();
+                {
+                    let mut state = self.runs.state();
+                    let Some(run) = state
+                        .runs
+                        .values_mut()
+                        .find(|run| run.session_id == session_id)
+                    else {
+                        return;
+                    };
+                    run.accepting = false;
+                    run.stopped.cancel();
+                    if let Some(session) = &run.session {
+                        session.abort();
+                    }
+                }
+                if tokio::time::timeout_at(deadline, finished).await.is_err() {
                     return;
-                };
-                run.accepting = false;
-                run.stopped.cancel();
-                if let Some(session) = &run.session {
-                    session.abort();
                 }
             }
-            if tokio::time::timeout_at(deadline, finished).await.is_err() {
-                return;
-            }
-        }
+        };
+        let _ = tokio::time::timeout_at(deadline, async {
+            tokio::join!(stop_run, stop_subagents);
+        })
+        .await;
     }
 
+    #[cfg(test)]
     pub(super) fn stop_run(&self, run_id: &str) -> Result<(), String> {
+        let _ = self.stop_run_session(run_id);
+        Ok(())
+    }
+
+    fn stop_run_session(&self, run_id: &str) -> Option<String> {
         let mut state = self.runs.state();
-        let Some(run) = state.runs.get_mut(run_id) else {
-            return Ok(());
-        };
+        let run = state.runs.get_mut(run_id)?;
+        let session_id = run.session_id.clone();
         run.accepting = false;
         run.stopped.cancel();
         if let Some(session) = &run.session {
             session.abort();
         }
-        Ok(())
+        Some(session_id)
     }
 
     async fn send_desktop(
@@ -1434,17 +1474,17 @@ impl AgentRuntime {
                     }
                 }
                 Plan::Start(run) => {
-                    let session = match self.loaded_session(session_id).await {
-                        Some(session) => session,
-                        None => {
-                            self.forget_run(&run.run_id);
-                            return Err(format!("Agent task {session_id} is not open"));
-                        }
+                    // Registered before the task is looked up, so an unload
+                    // sees the task busy; dropped here, the run goes too.
+                    let unlaunched = Unlaunched {
+                        runtime: self,
+                        run_id: Some(run.run_id.clone()),
                     };
-                    if let Err(error) = self.wake(session_id) {
-                        self.forget_run(&run.run_id);
-                        return Err(error);
-                    }
+                    let Some(session) = self.loaded_session(session_id).await else {
+                        return Err(format!("Agent task {session_id} is not open"));
+                    };
+                    self.wake(session_id)?;
+                    unlaunched.launched();
                     return self.launch_run(session_id, run, session).map(|_| ());
                 }
             }
@@ -1641,94 +1681,111 @@ impl AgentRuntime {
         let mut unsubmitted = Vec::new();
         let mut deferred = DeferredSteering::default();
         while !stopped.is_cancelled() {
-            // Messages the user sent go together, as one turn; a hidden
-            // message goes on its own.
-            let batch = match prompts.iter().position(|message| message.hidden.is_some()) {
-                Some(0) => 1,
-                Some(index) => index,
-                None => prompts.len(),
-            };
+            // Consecutive messages of the same visibility go together as one
+            // turn: visible user messages via steering, hidden messages by
+            // appending earlier ones before triggering the turn with the last.
+            let first_hidden = prompts
+                .first()
+                .is_some_and(|message| message.hidden.is_some());
+            let batch = prompts
+                .iter()
+                .position(|message| message.hidden.is_some() != first_hidden)
+                .unwrap_or(prompts.len());
             if batch == 0 {
                 break;
             }
             let mut sending: Vec<Outgoing> = prompts.drain(..batch).collect();
-            let first = sending.remove(0);
-            // Preparation can fail before Pi records the first message. Keep
-            // ownership of the entire batch until that preparation succeeds.
-            let prepared_first = if first.hidden.is_none() {
-                match first.prompt(&attachments, &session_id).await {
-                    Ok(prepared) => Some(prepared),
+            let result = if first_hidden {
+                if stopped.is_cancelled() {
+                    unsubmitted.extend(sending);
+                    break;
+                }
+                while let Ok(message) = steers.try_recv() {
+                    deferred
+                        .steer(message, &session, &attachments, &session_id, &events)
+                        .await;
+                }
+                if stopped.is_cancelled() || deferred.failure.is_some() {
+                    unsubmitted.extend(sending);
+                    break;
+                }
+                let last = sending.pop().expect("hidden batch is non-empty");
+                let context = session.extension_context();
+                for draft in sending.iter().filter_map(Outgoing::custom_draft) {
+                    context.send_message(draft, Delivery::Append);
+                }
+                prompted = true;
+                let draft = last
+                    .custom_draft()
+                    .expect("hidden message has a custom draft");
+                until_stopped(
+                    &session,
+                    &stopped,
+                    with_steering(
+                        &session,
+                        &attachments,
+                        &session_id,
+                        &mut steers,
+                        &mut deferred,
+                        &events,
+                        session.send_custom_message(draft),
+                    ),
+                )
+                .await
+            } else {
+                let first = sending.remove(0);
+                // Preparation can fail before Pi records the first message. Keep
+                // ownership of the entire batch until that preparation succeeds.
+                let (text, images) = match first.prompt(&attachments, &session_id).await {
+                    Ok(prepared) => prepared,
                     Err(error) => {
                         failure = Some(error.to_string());
                         unsubmitted.push(first);
                         unsubmitted.extend(sending);
                         break;
                     }
+                };
+                if stopped.is_cancelled() {
+                    unsubmitted.push(first);
+                    unsubmitted.extend(sending);
+                    break;
                 }
-            } else {
-                None
-            };
-            if stopped.is_cancelled() {
-                unsubmitted.push(first);
-                unsubmitted.extend(sending);
-                break;
-            }
-            // Steering queued before the prompt joins its first turn, so
-            // several messages make one turn.
-            while let Ok(message) = steers.try_recv() {
-                deferred
-                    .steer(message, &session, &attachments, &session_id, &events)
-                    .await;
-            }
-            for message in sending {
-                deferred
-                    .steer(message, &session, &attachments, &session_id, &events)
-                    .await;
-            }
-            if stopped.is_cancelled() {
-                unsubmitted.push(first);
-                break;
-            }
-            prompted = true;
-            let result = match first.custom_draft() {
-                Some(draft) => {
-                    until_stopped(
+                // Steering queued before the prompt joins its first turn, so
+                // several messages make one turn.
+                while let Ok(message) = steers.try_recv() {
+                    deferred
+                        .steer(message, &session, &attachments, &session_id, &events)
+                        .await;
+                }
+                for message in sending {
+                    deferred
+                        .steer(message, &session, &attachments, &session_id, &events)
+                        .await;
+                }
+                if stopped.is_cancelled() {
+                    unsubmitted.push(first);
+                    break;
+                }
+                prompted = true;
+                let options = PromptOptions {
+                    images,
+                    expand: false,
+                    ..PromptOptions::default()
+                };
+                until_stopped(
+                    &session,
+                    &stopped,
+                    with_steering(
                         &session,
-                        &stopped,
-                        with_steering(
-                            &session,
-                            &attachments,
-                            &session_id,
-                            &mut steers,
-                            &mut deferred,
-                            &events,
-                            session.send_custom_message(draft),
-                        ),
-                    )
-                    .await
-                }
-                None => {
-                    let (text, images) = prepared_first.expect("a user message was prepared");
-                    let options = PromptOptions {
-                        images,
-                        expand: false,
-                        ..PromptOptions::default()
-                    };
-                    until_stopped(
-                        &session,
-                        &stopped,
-                        with_steering(
-                            &session,
-                            &attachments,
-                            &session_id,
-                            &mut steers,
-                            &mut deferred,
-                            &events,
-                            session.prompt(&text, options),
-                        ),
-                    )
-                    .await
-                }
+                        &attachments,
+                        &session_id,
+                        &mut steers,
+                        &mut deferred,
+                        &events,
+                        session.prompt(&text, options),
+                    ),
+                )
+                .await
             };
             if let Err(error) = result {
                 // What was not sent yet goes back to the queue below.
@@ -1935,7 +1992,7 @@ async fn with_steering(
 /// Run one prompt. Stop aborts it, and keeps aborting until the prompt
 /// returns: an abort that lands while Pi is still setting the run up would
 /// otherwise be forgotten when the run starts.
-async fn until_stopped(
+pub(super) async fn until_stopped(
     session: &AgentSession,
     stopped: &CancellationToken,
     prompt: impl std::future::Future<Output = Result<PromptOutcome, AgentSessionError>>,

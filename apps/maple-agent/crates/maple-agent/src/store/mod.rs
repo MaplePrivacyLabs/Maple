@@ -8,6 +8,8 @@ mod attachment_migration;
 mod attachments;
 #[cfg(feature = "store-bench")]
 pub mod bench;
+#[cfg(test)]
+mod child_task_tests;
 mod codec;
 mod connection;
 #[cfg(test)]
@@ -38,6 +40,7 @@ mod session;
 mod space;
 pub mod spill;
 mod tasks;
+pub(crate) use tasks::MAX_SUBAGENT_TREE_DEPTH;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
@@ -523,6 +526,13 @@ impl Store {
         self.freeze_damage(&result);
         drop(guard);
         self.observe_result(result)
+    }
+
+    /// Run `sql` on the writer's connection, for tests that make saving fail
+    /// with a temporary trigger and then let it succeed.
+    #[cfg(all(test, unix))]
+    pub(crate) fn execute_batch_for_test(&self, sql: &str) -> StoreResult<()> {
+        self.write(Durability::Durable, |tx| Ok(tx.execute_batch(sql)?))
     }
 
     /// Background collectors/rebuilds yield to every queued foreground write.

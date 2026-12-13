@@ -83,8 +83,7 @@ but are not covered by those signatures; this import preserves that format.
 
 `OpenSecretCloud/opensecret` stays at its current name, public and unarchived.
 Its signed-PCR copy served clients that spoke Transport V1 and was retired with
-it in November 2026; it receives no new approvals. See
-[the signed PCR procedure](../services/opensecret/docs/pcr-compatibility.md).
+it in November 2026. See the [limited V1 exception](../services/opensecret/docs/pcr-compatibility.md#the-legacy-copy-is-retired).
 Backend implementation lives here. Historical source, issues, and branches do
 not create a second active backend.
 

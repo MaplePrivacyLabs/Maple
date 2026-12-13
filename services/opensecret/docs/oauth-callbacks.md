@@ -5,12 +5,38 @@ contract lets browser clients on different origins finish sign-in on the
 origin that started it. It does not change the default callback or require
 existing clients to send a new field.
 
+## Hosted configuration
+
+Dev and Prod each have explicit public OAuth settings in
+`hosted_oauth_settings` in `src/hosted.rs`. They include the provider enable
+flags, public client IDs, default and additional callbacks, Apple team and
+key IDs, and any additional native audiences. The hosted server ignores the
+database OAuth settings row. Standalone Local continues to read that row.
+
+The enclave checks the OpenSecret and Maple database identities and verifies
+each provider credential independently before serving. `hosted_pins` contains
+separate SHA-256 fingerprints per environment using the startup `pin_v1` format.
+
+- Google and GitHub hash `opensecret-oauth-pin-v1:<provider>:` followed by the
+  client secret bytes, using lowercase `google` or `github`.
+- Apple hashes the signing key's public P-256 key in DER SubjectPublicKeyInfo
+  format.
+
+Web authorization, callback exchange, native Apple sign-in and platform
+settings reads use the compiled public values and the same verified,
+encrypted credentials throughout the process lifetime. Changing a public
+value requires a release. To rotate a credential, update that provider's
+fingerprint and coordinate the database change before booting the new image.
+A previous image requires its matching credentials if restarted.
+
 ## Provider settings
 
-The encrypted platform settings API at
-`/platform/orgs/:org_id/projects/:project_id/settings/oauth` retains its
-existing GET and PUT methods and organization/project authorization. Updating
-settings still requires an organization owner or administrator.
+The encrypted route
+`/platform/orgs/:org_id/projects/:project_id/settings/oauth` is read-only in
+Dev and Prod. Only a currently verified OpenSecret organization owner may
+GET the Maple project's settings. Hosted PUT requests are disabled, including
+requests from owners. Local retains GET for organization members and PUT for
+owners and administrators. The PUT rules below describe Local configuration.
 
 Each Google, GitHub, or Apple settings object keeps `redirect_url` and accepts
 an optional `additional_redirect_urls` array. For example, a Google settings
@@ -102,12 +128,13 @@ lock as additional callbacks; an explicit list replaces it and `[]` clears it.
 Existing rows require no SQL migration, and projects without the field retain
 their original audience behavior.
 
-Deploy this backend support before an owner or administrator adds the new
-bundle ID through the encrypted platform settings API. Then verify read-back
-and native sign-in from the actual signed app. Apple Developer registration and
-Sign in with Apple capability configuration are separate prerequisites. An
-older backend rejects the added native audience and may discard its settings
-on PUT; stop dependent clients before downgrading.
+Deploy backend support before enabling a new native audience. In Local, an
+owner or administrator can add the bundle ID through the encrypted platform
+settings API. Hosted deployments require separate configuration approval.
+Verify read-back and native sign-in from the actual signed app. Apple
+Developer registration and Sign in with Apple capability configuration are
+separate prerequisites. An older backend rejects the added native audience
+and may discard its settings on PUT. Stop dependent clients before downgrading.
 
 ## Compatibility and adoption
 

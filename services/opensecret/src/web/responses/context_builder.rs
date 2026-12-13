@@ -124,8 +124,6 @@ pub fn load_instruction_messages<D: DBConnection + ?Sized>(
     };
     tracing::debug!(
         event = "responses.recall.instructions_loaded",
-        user_uuid = %user_id,
-        conversation_id,
         instruction_source,
         internal_instructions_present = internal_instructions.is_some(),
         instruction_tokens = result.1,
@@ -321,15 +319,22 @@ fn build_snapshot(
     match &result {
         Ok(snapshot) => tracing::debug!(
             event = "responses.recall.snapshot_built",
-            response_uuid = %current_response,
             model_id = telemetry::model_id(model),
             source_items = metadata.len(),
             payload_rows,
             payload_bytes,
             complete = require_all_payloads,
-            unloaded_items = snapshot.items.iter().filter(|item| !item.payload_loaded).count(),
+            unloaded_items = snapshot
+                .items
+                .iter()
+                .filter(|item| !item.payload_loaded)
+                .count(),
             checkpoint_present = checkpoint.is_some(),
-            reasoning_replay = match reasoning_replay { ReasoningReplay::None => "none", ReasoningReplay::CurrentTurn => "current_turn", ReasoningReplay::All => "all" },
+            reasoning_replay = match reasoning_replay {
+                ReasoningReplay::None => "none",
+                ReasoningReplay::CurrentTurn => "current_turn",
+                ReasoningReplay::All => "all",
+            },
             elapsed_ms = telemetry::elapsed_ms(started),
             "Responses recall snapshot built"
         ),
@@ -869,7 +874,7 @@ mod tests {
     fn test_prompt_budget_uses_model_context_window() {
         assert_eq!(prompt_token_budget("llama3-3-70b"), 131_072);
         assert_eq!(prompt_token_budget("glm-5-3"), 262_144);
-        assert_eq!(prompt_token_budget("kimi-k3-1-pro"), 262_144);
+        assert_eq!(prompt_token_budget("kimi-k3-1-pro"), 1_048_576);
         assert_eq!(prompt_token_budget("glm-5-3-flash"), 1_048_576);
         assert_eq!(prompt_token_budget("deepseek-v4-1-flash"), 1_048_576);
     }
@@ -1221,8 +1226,9 @@ mod tests {
         });
         assert!(logs.contains("responses.recall.snapshot_built"));
         assert!(logs.contains("payload_rows=1"));
+        assert!(logs.contains(&format!("payload_bytes={}", ciphertext.len() / 2)));
         assert!(logs.contains("checkpoint_present=true"));
-        assert!(logs.contains(&response_uuid.to_string()));
+        assert!(!logs.contains(&response_uuid.to_string()));
         for sensitive in [
             user_text,
             summary_text,

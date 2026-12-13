@@ -41,7 +41,6 @@ assets!(
     "icons/apps/wix.png",
     "icons/apps/wordpress.png",
     "icons/apps/xcode.png",
-    "icons/apps/ynab.png",
     "icons/apps/zapier.png",
     // Agent marks: one-colour copies of the mark in each vendor's favicon
     // (grok.com/images/favicon.svg, antigravity.google/favicon.svg), fetched
@@ -86,6 +85,8 @@ assets!(
     "icons/lock.svg",
     "icons/mic.svg",
     "icons/maple-mark.svg",
+    // The mark alone in a square box, for the Maple subagent integration card.
+    "icons/maple-square-mark.svg",
     "icons/maple-wordmark.svg",
     "icons/maximize-2.svg",
     "icons/message-square.svg",

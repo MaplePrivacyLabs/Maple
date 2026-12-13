@@ -70,7 +70,7 @@ use crate::web::provider_error::PublicProviderError;
 use crate::{ApiError, AppState};
 use axum::http::StatusCode;
 use axum::{extract::State, response::Response, routing::post, Router};
-use futures::{stream, TryStreamExt};
+use futures_util::{stream, TryStreamExt};
 use reqwest::Method;
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -219,6 +219,10 @@ pub fn router(app_state: Arc<AppState>) -> Router<()> {
         .route(
             SYSTEM_ONE_PATH,
             post(system_one)
+                .layer(axum::middleware::from_fn_with_state(
+                    app_state.clone(),
+                    super::email_verification_gate::require_verified_spending,
+                ))
                 .layer(axum::middleware::from_fn_with_state(
                     app_state.rate_limits.inference.clone(),
                     super::rate_limit::enforce_user,

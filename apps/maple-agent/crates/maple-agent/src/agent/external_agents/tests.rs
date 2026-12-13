@@ -26,6 +26,8 @@ mod acp_fixture;
 mod acp_live;
 mod claude_fixture;
 mod end_to_end;
+mod native;
+mod native_mcp;
 mod restart;
 
 const FIXTURE_MARKER: &str = "MAPLE_FAKE_AGENT";
@@ -165,7 +167,6 @@ struct Harness {
     fixtures: Fixtures,
     project: PathBuf,
     sink: Arc<RecordingSink>,
-    host: ExternalAgentHost,
     registry: Arc<ExternalAgentRegistry>,
     /// The task's gate, in full access unless a test sets another mode.
     gate: PermissionGate,
@@ -183,13 +184,12 @@ impl Harness {
             runtime: Weak::new(),
             lifetime: CancellationToken::new(),
         };
-        let registry = Arc::new(ExternalAgentRegistry::new(host.clone()));
+        let registry = Arc::new(ExternalAgentRegistry::new(host));
         let gate = task_gate(AgentPermissionMode::FullAccess, events.clone());
         Self {
             fixtures,
             project,
             sink,
-            host,
             registry,
             gate,
         }
@@ -203,6 +203,7 @@ impl Harness {
             login_path: Some(self.fixtures.search_path()),
             cancel_token: CancellationToken::new(),
             permissions: self.gate.clone(),
+            subagent: SubagentContext::root(session_id, self.registry.max_subagent_depth()),
         }
     }
 
@@ -363,6 +364,68 @@ fn fake_codex_app_server() {
             .map(str::to_string);
         match (id, method.as_deref()) {
             (Some(id), Some("initialize")) => send(json!({ "id": id, "result": {} })),
+            (Some(id), Some("model/list")) => {
+                let cursor = message["params"]["cursor"].as_str();
+                if cursor.is_none() {
+                    send(json!({
+                        "id": id,
+                        "result": {
+                            "data": [
+                                {
+                                    "id": "gpt-6.2-sol",
+                                    "model": "gpt-6.2-sol",
+                                    "displayName": "GPT-6.2-Sol",
+                                    "hidden": false,
+                                    "isDefault": true,
+                                    "supportedReasoningEfforts": [
+                                        {"reasoningEffort": "low"},
+                                        {"reasoningEffort": "medium"},
+                                        {"reasoningEffort": "high"}
+                                    ],
+                                    "defaultReasoningEffort": "low"
+                                },
+                                {
+                                    "id": "hidden-model",
+                                    "model": "hidden-model",
+                                    "hidden": true
+                                }
+                            ],
+                            "nextCursor": "page-2"
+                        }
+                    }));
+                } else {
+                    send(json!({
+                        "id": id,
+                        "result": {
+                            "data": [
+                                {
+                                    "id": "gpt-6.1-sol",
+                                    "model": "gpt-6.1-sol",
+                                    "displayName": "GPT-6.1-Sol",
+                                    "hidden": false,
+                                    "isDefault": false,
+                                    "supportedReasoningEfforts": [
+                                        {"reasoningEffort": "low"},
+                                        {"reasoningEffort": "medium"},
+                                        {"reasoningEffort": "high"}
+                                    ],
+                                    "defaultReasoningEffort": "low"
+                                }
+                            ],
+                            "nextCursor": null
+                        }
+                    }));
+                }
+            }
+            (Some(id), Some("config/read")) => send(json!({
+                "id": id,
+                "result": {
+                    "config": {
+                        "model": "gpt-6.1-sol",
+                        "model_reasoning_effort": "medium"
+                    }
+                }
+            })),
             (Some(id), Some("thread/start")) => {
                 send(json!({ "id": id, "result": { "thread": { "id": "thread-1" } } }));
                 send(
@@ -720,30 +783,30 @@ async fn registry_rejects_unknown_providers_bad_cwd_and_too_many_agents() {
             .is_none_or(|session| session.agents.is_empty())
     );
 
-    {
-        let mut sessions = harness.registry.sessions.lock().await;
-        let session = sessions.entry("session-5".to_string()).or_default();
-        for index in 0..MAX_AGENTS_PER_SESSION {
-            let agent_id = format!("codex-{index}");
-            session.agents.insert(
-                agent_id.clone(),
-                Arc::new(ExternalAgent::new(
-                    catalog::entry("codex").unwrap(),
-                    agent_id,
-                    "session-5".into(),
-                    "idle".into(),
-                    harness.project.clone(),
-                    harness.host.clone(),
-                    Arc::clone(&harness.registry.admission),
-                )),
-            );
-        }
+    assert_eq!(
+        harness.registry.max_concurrent_agents(),
+        DEFAULT_MAX_CONCURRENT_AGENTS
+    );
+    let mut active = Vec::new();
+    for _ in 0..DEFAULT_MAX_CONCURRENT_AGENTS {
+        active.push(harness.registry.admission.enter("session-5"));
     }
     let full = harness
         .registry
         .start(harness.call("session-5", "r"), codex_start("x", false))
         .await;
-    assert!(result_text(&full).contains("already has 4 external agents"));
+    assert!(result_text(&full).contains("already has 8 agents running"));
+    assert!(result_text(&full).contains("free a slot"));
+    active.pop();
+    assert!(
+        harness
+            .registry
+            .admission
+            .try_enter("session-5", DEFAULT_MAX_CONCURRENT_AGENTS)
+            .is_some(),
+        "dropping a completed turn must free its active concurrency slot"
+    );
+    drop(active);
     let missing = harness
         .registry
         .status(
@@ -1292,4 +1355,227 @@ async fn claude_native_failures_are_not_success_or_unsanitized_output() {
         wait_for(|| (!process_alive(pid)).then_some(())).await;
         harness.registry.shutdown_all(Duration::from_secs(5)).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_models_discovers_and_caches_codex_models() {
+    let harness = Harness::new("normal");
+    let first = harness
+        .registry
+        .list_models(
+            &harness.call("codex-models", "r1"),
+            AgentModelsParams {
+                provider: "codex".into(),
+                refresh: false,
+            },
+        )
+        .await
+        .unwrap();
+    let text = content_text(&first.content);
+    assert!(text.contains("Models offered by Codex (codex):"), "{text}");
+    assert!(
+        text.contains("- gpt-6.2-sol (GPT-6.2-Sol) — effort: low (default), medium, high"),
+        "{text}"
+    );
+    assert!(
+        text.contains("- gpt-6.1-sol (GPT-6.1-Sol, default) — effort: low, medium (default), high"),
+        "{text}"
+    );
+    assert!(!text.contains("hidden-model"), "{text}");
+    let spawns_after_first = harness.log().matches("\"method\":\"model/list\"").count();
+    assert_eq!(spawns_after_first, 2);
+
+    // Second call hits the cache without spawning again.
+    let cached = harness
+        .registry
+        .list_models(
+            &harness.call("codex-models", "r2"),
+            AgentModelsParams {
+                provider: "codex".into(),
+                refresh: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(content_text(&cached.content), text);
+    assert_eq!(
+        harness.log().matches("\"method\":\"model/list\"").count(),
+        2
+    );
+
+    // Explicit refresh re-queries the provider.
+    let refreshed = harness
+        .registry
+        .list_models(
+            &harness.call("codex-models", "r3"),
+            AgentModelsParams {
+                provider: "codex".into(),
+                refresh: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(content_text(&refreshed.content), text);
+    assert_eq!(
+        harness.log().matches("\"method\":\"model/list\"").count(),
+        4
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_models_discovers_and_caches_claude_models_without_persisting_session() {
+    let harness = Harness::new("normal");
+    let first = harness
+        .registry
+        .list_models(
+            &harness.call("claude-models", "r1"),
+            AgentModelsParams {
+                provider: "claude".into(),
+                refresh: false,
+            },
+        )
+        .await
+        .unwrap();
+    let text = content_text(&first.content);
+    assert!(
+        text.contains("Models offered by Claude Code (claude):"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "- opus (Opus -> claude-opus-5-5, default) — effort: low, medium, high, xhigh, max"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("- sonnet (Sonnet -> claude-sonnet-5-5) — effort: low, medium, high"),
+        "{text}"
+    );
+    assert!(harness.log().contains("--no-session-persistence"));
+    let init_count = harness.log().matches("\"subtype\":\"initialize\"").count();
+    assert_eq!(init_count, 1);
+
+    // Cached second call does not spawn Claude at all (not even detect / auth status).
+    harness.remove_pid_file();
+    let second = harness
+        .registry
+        .list_models(
+            &harness.call("claude-models", "r2"),
+            AgentModelsParams {
+                provider: "claude".into(),
+                refresh: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(content_text(&second.content), text);
+    assert!(!harness.fixtures.pid_file.exists());
+    assert_eq!(
+        harness.log().matches("\"subtype\":\"initialize\"").count(),
+        1
+    );
+
+    // A cancelled refresh returns immediately without spawning detect or probe.
+    let cancelled_call = harness.call("claude-models", "r3");
+    cancelled_call.cancel_token.cancel();
+    let cancelled = harness
+        .registry
+        .list_models(
+            &cancelled_call,
+            AgentModelsParams {
+                provider: "claude".into(),
+                refresh: true,
+            },
+        )
+        .await;
+    assert_eq!(cancelled.unwrap_err(), "Model discovery was cancelled.");
+    assert!(!harness.fixtures.pid_file.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_clears_stale_effort_on_followup_turn_while_codex_keeps_sticky_config() {
+    // Claude spawns a fresh process per turn: omitting effort on turn 2 runs
+    // at Claude's default effort, so stale Effort: high must not linger.
+    let claude = Harness::new("normal");
+    let first = claude
+        .registry
+        .start(
+            claude.call("claude-effort", "r1"),
+            AgentStartParams {
+                provider: "claude".into(),
+                prompt: "First".into(),
+                background: false,
+                model: Some("opus".into()),
+                effort: Some("high".into()),
+                cwd: None,
+            },
+        )
+        .await;
+    let first_text = result_text(&first);
+    assert!(first_text.contains("Effort: high\n"), "{first_text}");
+
+    let second = claude
+        .registry
+        .send(
+            claude.call("claude-effort", "r2"),
+            AgentSendParams {
+                provider: "claude".into(),
+                agent_id: "claude-1".into(),
+                prompt: "Second".into(),
+                answers: BTreeMap::new(),
+                background: false,
+                model: None,
+                effort: None,
+            },
+        )
+        .await;
+    let second_text = result_text(&second);
+    assert!(!second_text.contains("Effort:"), "{second_text}");
+    claude.registry.shutdown_all(Duration::from_secs(5)).await;
+
+    // Codex keeps its thread's model and effort sticky across follow-up turns.
+    let codex = Harness::new("normal");
+    let first = codex
+        .registry
+        .start(
+            codex.call("codex-sticky", "r1"),
+            AgentStartParams {
+                provider: "codex".into(),
+                prompt: "First".into(),
+                background: false,
+                model: Some("gpt-6.2-astra".into()),
+                effort: Some("high".into()),
+                cwd: None,
+            },
+        )
+        .await;
+    let first_text = result_text(&first);
+    assert!(
+        first_text.contains("Model: gpt-6.2-astra\n"),
+        "{first_text}"
+    );
+    assert!(first_text.contains("Effort: high\n"), "{first_text}");
+
+    let second = codex
+        .registry
+        .send(
+            codex.call("codex-sticky", "r2"),
+            AgentSendParams {
+                provider: "codex".into(),
+                agent_id: "codex-1".into(),
+                prompt: "Second".into(),
+                answers: BTreeMap::new(),
+                background: false,
+                model: None,
+                effort: None,
+            },
+        )
+        .await;
+    let second_text = result_text(&second);
+    assert!(
+        second_text.contains("Model: gpt-6.2-astra\n"),
+        "{second_text}"
+    );
+    assert!(second_text.contains("Effort: high\n"), "{second_text}");
+    codex.registry.shutdown_all(Duration::from_secs(5)).await;
 }

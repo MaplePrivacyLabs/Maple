@@ -254,17 +254,35 @@ pub fn router(app_state: Arc<AppState>) -> Router<()> {
     Router::new()
         .route(
             WEB_SEARCH_PATH,
-            post(search_web).layer(from_fn_with_state(
-                app_state.clone(),
-                decrypt_request::<Value>,
-            )),
+            post(search_web)
+                .layer(from_fn_with_state(
+                    app_state.clone(),
+                    super::email_verification_gate::require_verified_spending,
+                ))
+                .layer(from_fn_with_state(
+                    app_state.rate_limits.web.clone(),
+                    super::rate_limit::enforce_user,
+                ))
+                .layer(from_fn_with_state(
+                    app_state.clone(),
+                    decrypt_request::<Value>,
+                )),
         )
         .route(
             WEB_EXTRACT_PATH,
-            post(extract_web).layer(from_fn_with_state(
-                app_state.clone(),
-                decrypt_request::<Value>,
-            )),
+            post(extract_web)
+                .layer(from_fn_with_state(
+                    app_state.clone(),
+                    super::email_verification_gate::require_verified_spending,
+                ))
+                .layer(from_fn_with_state(
+                    app_state.rate_limits.web.clone(),
+                    super::rate_limit::enforce_user,
+                ))
+                .layer(from_fn_with_state(
+                    app_state.clone(),
+                    decrypt_request::<Value>,
+                )),
         )
         .with_state(app_state)
 }
@@ -353,8 +371,6 @@ async fn ensure_paid_web_access(state: &AppState, user: &User) -> Result<(), Api
     let result = paid_web_access_decision(&state.app_mode, user.is_guest(), access);
     if result.is_err() {
         warn!(
-            user_uuid = %user.uuid,
-            is_guest = user.is_guest(),
             access = ?access,
             "Denied paid web-provider access"
         );
@@ -383,7 +399,7 @@ async fn execute_search(
                 break 'categories;
             }
             let Ok(url) = normalize_public_https_url(&result.url) else {
-                debug!(category, "Dropped a non-public web-search result URL");
+                debug!("Dropped a non-public web-search result URL");
                 continue;
             };
             if !seen_urls.insert(url.clone()) {
@@ -416,11 +432,7 @@ async fn execute_search(
         }
     }
 
-    info!(
-        result_count = results.len(),
-        trace_id = trace_id.as_deref().unwrap_or("unavailable"),
-        "Completed web search"
-    );
+    info!(result_count = results.len(), "Completed web search");
     Ok(WebSearchResponse { trace_id, results })
 }
 
@@ -645,7 +657,6 @@ fn format_extract_response(urls: &[String], response: ExtractResponse) -> WebExt
     info!(
         page_count = pages.len(),
         failed_page_count = pages.iter().filter(|page| page.error.is_some()).count(),
-        trace_id = trace_id.as_deref().unwrap_or("unavailable"),
         "Completed web extraction"
     );
     WebExtractResponse { trace_id, pages }
@@ -752,12 +763,7 @@ fn map_kagi_error(operation: &'static str, error: &KagiError) -> WebRouteError {
         KagiError::Api { .. } => "api_error",
         KagiError::InvalidResponse { .. } => "invalid_response",
     };
-    warn!(
-        operation,
-        error_kind,
-        trace_id = trace_id.as_deref().unwrap_or("unavailable"),
-        "Web provider request failed"
-    );
+    warn!(operation, error_kind, "Web provider request failed");
 
     match error {
         KagiError::InvalidQuery
@@ -854,7 +860,13 @@ mod tests {
             }),
         })
         .unwrap();
-        let response = execute_search(&client, options).await.unwrap();
+        let (response, logs) =
+            crate::log_redaction::capture_info_logs(execute_search(&client, options)).await;
+        let response = response.unwrap();
+        assert!(logs.contains("Completed web search result_count=2"));
+        assert!(!logs.contains("search-trace"));
+        assert!(!logs.contains("rust release"));
+        assert!(!logs.contains("example.com"));
 
         assert_eq!(response.trace_id.as_deref(), Some("search-trace"));
         assert_eq!(response.results.len(), 2);
@@ -918,7 +930,13 @@ mod tests {
             timeout: Some(2.5),
         })
         .unwrap();
-        let response = execute_extract(&client, urls, timeout).await.unwrap();
+        let (response, logs) =
+            crate::log_redaction::capture_info_logs(execute_extract(&client, urls, timeout)).await;
+        let response = response.unwrap();
+        assert!(logs.contains("Completed web extraction page_count=2 failed_page_count=1"));
+        assert!(!logs.contains("extract-trace"));
+        assert!(!logs.contains("private provider diagnostic"));
+        assert!(!logs.contains("example.com"));
 
         assert_eq!(response.trace_id.as_deref(), Some("extract-trace"));
         assert_eq!(response.pages[0].url, "https://example.com/one");
@@ -984,21 +1002,29 @@ mod tests {
         }
     }
 
-    #[test]
-    fn extraction_preserves_full_sanitized_markdown_for_callers() {
+    #[tokio::test]
+    async fn extraction_preserves_full_sanitized_markdown_for_callers() {
         let content = "x".repeat(100_000);
-        let response = format_extract_response(
-            &["https://example.com/large".to_owned()],
-            ExtractResponse {
-                meta: Default::default(),
-                data: vec![ExtractPage {
-                    url: "https://example.com/large".to_owned(),
-                    markdown: Some(content.clone()),
-                    error: None,
-                }],
-                errors: Vec::new(),
-            },
-        );
+        // Both tests that hit this callsite must register it with INFO enabled
+        // so a parallel first use cannot cache a disabled event.
+        let (response, logs) = crate::log_redaction::capture_info_logs(async {
+            format_extract_response(
+                &["https://example.com/large".to_owned()],
+                ExtractResponse {
+                    meta: Default::default(),
+                    data: vec![ExtractPage {
+                        url: "https://example.com/large".to_owned(),
+                        markdown: Some(content.clone()),
+                        error: None,
+                    }],
+                    errors: Vec::new(),
+                },
+            )
+        })
+        .await;
+        assert!(logs.contains("Completed web extraction page_count=1 failed_page_count=0"));
+        assert!(!logs.contains("example.com"));
+        assert!(!logs.contains(&content));
 
         assert_eq!(
             response.pages[0].markdown.as_deref(),

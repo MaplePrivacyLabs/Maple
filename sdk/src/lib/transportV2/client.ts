@@ -1,4 +1,4 @@
-import nacl from "tweetnacl";
+import { x25519 } from "@noble/curves/ed25519.js";
 import awsRootCertDer from "../../assets/aws_root.der";
 import {
   authenticateBytes,
@@ -7,7 +7,12 @@ import {
   parseDocumentPayload,
   type AttestationDocument
 } from "../attestation";
-import { requireTrustedPcr0, snapshotPcrConfig, type PcrConfig } from "../pcr";
+import {
+  isStaticAllowlistPcrConfig,
+  requireTrustedPcr0,
+  snapshotPcrConfig,
+  type PcrConfig
+} from "../pcr";
 import {
   observeReleaseEvidence,
   releaseEvidenceObservationFromPcrs,
@@ -140,7 +145,9 @@ function observeWithoutWaiting(
  * Verifies the complete Nitro document and PCR policy before returning the
  * attested server key. For a remote enclave that passes, it also starts the
  * report-only release-evidence observation, which may fetch the release
- * bundle in the background. Exported only for deterministic security tests.
+ * bundle in the background. A policy built from a static PCR0 allowlist runs
+ * no such observation: it pins enclaves the caller supplied, which are not
+ * Maple releases. Exported only for deterministic security tests.
  */
 export async function verifyTransportV2AttestationDocumentWithDependencies(
   encodedDocument: string,
@@ -168,15 +175,16 @@ export async function verifyTransportV2AttestationDocumentWithDependencies(
   // A loopback development server's document is not authenticated, so it gets
   // neither the PCR gate nor a release-evidence observation.
   if (!local) {
-    await dependencies.requireTrustedPcr0(document.pcrs, pcrConfig);
-    const observer = dependencies.observeReleaseEvidence;
-    const observing = observer !== undefined;
-    if (observing) {
-      // The caller passes a snapshotPcrConfig result, which always names the
-      // environment; an unset one means production there as well.
-      const environment = pcrConfig.environment ?? "production";
-      const observation = releaseEvidenceObservationFromPcrs(document.pcrs, environment);
-      observeWithoutWaiting(observer, observation);
+    const pcrConfigSnapshot = snapshotPcrConfig(pcrConfig);
+    await dependencies.requireTrustedPcr0(document.pcrs, pcrConfigSnapshot);
+    if (!isStaticAllowlistPcrConfig(pcrConfigSnapshot)) {
+      const observer = dependencies.observeReleaseEvidence;
+      if (observer) {
+        // The snapshot always names the environment; an unset one means production.
+        const environment = pcrConfigSnapshot.environment ?? "production";
+        const observation = releaseEvidenceObservationFromPcrs(document.pcrs, environment);
+        observeWithoutWaiting(observer, observation);
+      }
     }
   }
   return new Uint8Array(document.public_key);
@@ -184,7 +192,7 @@ export async function verifyTransportV2AttestationDocumentWithDependencies(
 
 const defaultDependencies: TransportV2ClientDependencies = {
   randomBytes: (length) => globalThis.crypto.getRandomValues(new Uint8Array(length)),
-  generateKeyPair: () => nacl.box.keyPair(),
+  generateKeyPair: () => x25519.keygen(),
   verifyDocument: verifyTransportV2AttestationDocumentWithDependencies
 };
 
@@ -353,7 +361,11 @@ export class TransportV2Client {
       if (serverPublicKey.byteLength !== X25519_KEY_BYTES) {
         throw new TransportV2ProtocolError("Transport v2 attested server key is invalid.");
       }
-      sharedSecret = nacl.scalarMult(keyPair.secretKey, serverPublicKey);
+      try {
+        sharedSecret = x25519.getSharedSecret(keyPair.secretKey, serverPublicKey);
+      } catch {
+        throw new TransportV2ProtocolError("Transport v2 X25519 exchange is non-contributory.");
+      }
       sessionKeys = await deriveTransportV2SessionKeys(sharedSecret, {
         challenge,
         clientPublicKey: keyPair.publicKey,

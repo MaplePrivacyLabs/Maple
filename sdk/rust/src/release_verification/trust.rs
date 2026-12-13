@@ -1,5 +1,5 @@
 use crate::pcr::Pcr0Environment;
-use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use reqwest::Url;
 use sha2::{Digest, Sha256};
 use sigstore_trust_root::{TrustedRoot, TufConfig};
@@ -17,25 +17,26 @@ const EMBEDDED_TRUSTED_ROOT_JSON: &str = include_str!("../../assets/release/trus
 const DEVELOPMENT_APPROVAL_KEY_PEM: &str =
     include_str!("../../assets/release/development/approval-key.pem");
 
-#[async_trait]
 pub(super) trait RootRefresher: Send + Sync {
-    async fn refresh(&self) -> Result<TrustedRoot, ()>;
+    fn refresh(&self) -> BoxFuture<'_, Result<TrustedRoot, ()>>;
 }
 
 pub(super) struct SigstoreTufRefresher;
 
-#[async_trait]
 impl RootRefresher for SigstoreTufRefresher {
-    async fn refresh(&self) -> Result<TrustedRoot, ()> {
-        // Use an explicitly pinned Sigstore TUF root and no ambient disk cache.
-        // The in-memory root is the only root reused by this verifier.
-        let config = production_tuf_config().map_err(|_| ())?;
-        TrustedRoot::from_tuf(config).await.map_err(|_| ())
+    fn refresh(&self) -> BoxFuture<'_, Result<TrustedRoot, ()>> {
+        Box::pin(async move {
+            // Use an explicitly pinned Sigstore TUF root and no ambient disk cache.
+            // The in-memory root is the only root reused by this verifier.
+            let config = production_tuf_config().map_err(|_| ())?;
+            TrustedRoot::from_tuf(config).await.map_err(|_| ())
+        })
     }
 }
 
-pub(super) fn tuf_http_client() -> Result<sigstore_trust_root::reqwest::Client, String> {
+pub(crate) fn tuf_http_client() -> Result<sigstore_trust_root::reqwest::Client, String> {
     sigstore_trust_root::reqwest::Client::builder()
+        .tls_backend_preconfigured(crate::tls::http1_client_config())
         .redirect(sigstore_trust_root::reqwest::redirect::Policy::none())
         .timeout(super::DEFAULT_ROOT_REFRESH_TIMEOUT)
         .build()

@@ -218,7 +218,7 @@ type LastLabel = std::cell::RefCell<
     Option<(
         u128,
         chrono::NaiveDate,
-        fluent_templates::LanguageIdentifier,
+        unic_langid::LanguageIdentifier,
         SharedString,
     )>,
 >;
@@ -249,7 +249,7 @@ fn last_label(
 #[derive(Clone)]
 struct JumpText {
     jump: Jump,
-    locale: fluent_templates::LanguageIdentifier,
+    locale: unic_langid::LanguageIdentifier,
     words: SharedString,
     label: SharedString,
     count: SharedString,

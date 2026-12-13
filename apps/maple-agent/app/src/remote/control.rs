@@ -915,6 +915,114 @@ mod tests {
     }
 
     #[test]
+    fn subagent_permission_prompts_cross_the_remote_event_boundary() {
+        use maple_agent::agent::{
+            AgentLiveRowIdentity, AgentPermissionPrompt, AgentPermissionReason, AgentQuestion,
+            AgentSubagentPermission,
+        };
+
+        let prompt = AgentPermissionPrompt {
+            reason: AgentPermissionReason::ChangesProject,
+            tool: "write".into(),
+            action: "notes.txt".into(),
+            call_id: None,
+            subagent: Some(AgentSubagentPermission {
+                row: AgentLiveRowIdentity {
+                    run_id: "external-maple-1".into(),
+                    occurrence: 2,
+                },
+                persisted: None,
+                name: "Maple (maple-1)".into(),
+            }),
+        };
+        let event = AgentServiceEvent::Question {
+            session_id: "01234567-89ab-7def-8123-456789abcdef".into(),
+            request_id: "approval".into(),
+            questions: vec![AgentQuestion {
+                id: "permission".into(),
+                header: "Allow this action?".into(),
+                question: "Write notes.txt?".into(),
+                options: Vec::new(),
+                multi_select: false,
+                permission: Some(prompt.clone()),
+            }],
+        };
+        assert!(remote_event(&event));
+        let message: Message = serde_json::from_slice(&encode_event(&event).unwrap()).unwrap();
+        let Message::Event(event) = message else {
+            panic!("expected a remote event");
+        };
+        let AgentServiceEvent::Question { questions, .. } = *event else {
+            panic!("expected a permission question");
+        };
+        assert_eq!(questions[0].permission, Some(prompt));
+    }
+
+    #[test]
+    fn structured_refusals_cross_the_remote_event_boundary() {
+        use maple_agent::agent::{
+            ActivityRefusal, ActivityRefusalKind, EXTERNAL_AGENT_ACTIVITY_KEY,
+            ExternalAgentActivity,
+        };
+        use serde_json::json;
+
+        let activity = ExternalAgentActivity {
+            provider: "maple".into(),
+            agent_id: "maple-1".into(),
+            status: "completed".into(),
+            declined: vec!["notes.txt: the user declined it and said: later".into()],
+            refusals: vec![
+                ActivityRefusal {
+                    action: "notes.txt".into(),
+                    kind: ActivityRefusalKind::Declined,
+                    note: Some("later".into()),
+                },
+                ActivityRefusal {
+                    action: "draft.txt".into(),
+                    kind: ActivityRefusalKind::NoInterface,
+                    note: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let payload = serde_json::to_value(&activity).unwrap();
+        assert_eq!(
+            payload["refusals"],
+            json!([
+                {"action": "notes.txt", "kind": "declined", "note": "later"},
+                {"action": "draft.txt", "kind": "noInterface"}
+            ])
+        );
+        let item = serde_json::from_value(json!({
+            "id": "turn",
+            "itemType": "tool",
+            "createdMs": 1,
+            "merge": "replace",
+            "output": {"structuredContent": {EXTERNAL_AGENT_ACTIVITY_KEY: payload}}
+        }))
+        .unwrap();
+        let event = AgentServiceEvent::TimelineItem {
+            session_id: "01234567-89ab-7def-8123-456789abcdef".into(),
+            run_id: None,
+            item,
+        };
+        assert!(remote_event(&event));
+        let message: Message = serde_json::from_slice(&encode_event(&event).unwrap()).unwrap();
+        let Message::Event(event) = message else {
+            panic!("expected a remote event");
+        };
+        let AgentServiceEvent::TimelineItem { item, .. } = *event else {
+            panic!("expected an activity row");
+        };
+        let output = item.output.unwrap();
+        let received: ExternalAgentActivity = serde_json::from_value(
+            output["structuredContent"][EXTERNAL_AGENT_ACTIVITY_KEY].clone(),
+        )
+        .unwrap();
+        assert_eq!(received, activity);
+    }
+
+    #[test]
     fn history_epoch_changes_cross_the_remote_event_boundary() {
         let event = AgentServiceEvent::HistoryReplaced {
             user_id: "account".into(),

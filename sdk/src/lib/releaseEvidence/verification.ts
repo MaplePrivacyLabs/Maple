@@ -25,9 +25,31 @@ import { hasDuplicateJsonMember } from "./duplicateJsonKey";
 // Ed25519 the fallback defers to the platform.
 let ed25519Ready: Promise<unknown> | undefined;
 
-function ensureEd25519Fallback(): Promise<unknown> {
+export function ensureEd25519Fallback(): Promise<unknown> {
   ed25519Ready ??= installEd25519Fallback();
   return ed25519Ready;
+}
+
+/**
+ * Whether a verifier failure is one a fresher Sigstore trusted root can cure:
+ * a Rekor log the pinned root does not know, or a timestamp authority the
+ * pinned root does not name. Everything else - Maple's approval key,
+ * the bundle's own signature, statement policy, proofs, timestamps whose
+ * signatures and hashes do not check out - is left alone.
+ *
+ * The checkpoint-origin code is never refreshable. Rust also refreshes when
+ * the trusted root's entry for the log has no usable base URL. This SDK does
+ * not: the verifier reports that case with the same code as a real origin
+ * mismatch, in a message that starts with bundle text. Both production roots
+ * carry base URLs for every log, and a rotated log arrives with a new key,
+ * which surfaces as tlog-unknown-log and does refresh.
+ *
+ * Failing closed costs at most one refresh that could have helped;
+ * refreshing on origin mismatch would let a bundle trigger network traffic
+ * on every failure.
+ */
+export function isTrustedRootRefreshable(category: string): boolean {
+  return category === "tlog-unknown-log" || category === "timestamp-untrusted-authority";
 }
 
 /** Roughly forty times the real bundle; nothing legitimate comes close. */
