@@ -8,6 +8,8 @@
 !proxy/Cargo.lock
 !proxy/src/
 !proxy/src/**
+!proxy/examples/
+!proxy/examples/**
 !sdk/
 !sdk/rust/
 !sdk/rust/Cargo.toml
