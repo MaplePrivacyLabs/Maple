@@ -838,7 +838,7 @@ impl Store {
             return Err(StoreError::InvalidInput);
         }
         self.read(|tx| {
-            let mut statement=tx.prepare_cached("SELECT t.uuid FROM tasks t JOIN accounts a ON a.id=t.account_id WHERE t.account_id=?1 AND a.deleting_ms IS NULL AND t.deleted_ms IS NULL AND t.last_seq>0 AND (t.rebuild_epoch IS NOT NULL OR t.timeline_format<>?2) ORDER BY t.updated_ms DESC,t.id DESC LIMIT ?3")?;
+            let mut statement=tx.prepare_cached("SELECT t.uuid FROM tasks t JOIN accounts a ON a.id=t.account_id WHERE t.account_id=?1 AND a.deleting_ms IS NULL AND t.deleted_ms IS NULL AND t.parent_task_id IS NULL AND t.last_seq>0 AND (t.rebuild_epoch IS NOT NULL OR t.timeline_format<>?2) ORDER BY t.updated_ms DESC,t.id DESC LIMIT ?3")?;
             Ok(statement.query_map(params![account.0,TIMELINE_FORMAT,limit],|row|row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?)
         })
     }
@@ -854,7 +854,7 @@ impl Store {
             return Err(StoreError::InvalidInput);
         }
         self.read(|tx| {
-            let mut statement=tx.prepare_cached("SELECT t.id,t.uuid FROM tasks t JOIN accounts a ON a.id=t.account_id WHERE t.account_id=?1 AND a.deleting_ms IS NULL AND t.deleted_ms IS NULL AND t.id>?2 AND EXISTS(SELECT 1 FROM timeline_rows r WHERE r.task_id=t.id AND r.epoch<>t.rows_epoch AND (t.rebuild_epoch IS NULL OR r.epoch<>t.rebuild_epoch)) ORDER BY t.id LIMIT ?3")?;
+            let mut statement=tx.prepare_cached("SELECT t.id,t.uuid FROM tasks t JOIN accounts a ON a.id=t.account_id WHERE t.account_id=?1 AND a.deleting_ms IS NULL AND t.deleted_ms IS NULL AND t.parent_task_id IS NULL AND t.id>?2 AND EXISTS(SELECT 1 FROM timeline_rows r WHERE r.task_id=t.id AND r.epoch<>t.rows_epoch AND (t.rebuild_epoch IS NULL OR r.epoch<>t.rebuild_epoch)) ORDER BY t.id LIMIT ?3")?;
             Ok(statement.query_map(params![account.0,after.unwrap_or(0),limit],|row|Ok((row.get(0)?,row.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
         })
     }

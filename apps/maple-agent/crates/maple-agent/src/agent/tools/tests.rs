@@ -55,7 +55,7 @@ fn task(kind: TaskKind) -> (tempfile::TempDir, TaskToolsFor) {
             session_id: TASK_ID.to_string(),
             kind,
             login_path: None,
-            questions: broker(),
+            questions: Some(broker()),
             web: Arc::new(NoWeb),
             read_image: ReadImageFor {
                 session_id: TASK_ID.to_string(),
@@ -307,7 +307,7 @@ async fn an_unanswered_question_is_taken_back_when_the_run_stops() {
     let questions = broker();
     let (_dir, task) = task(TaskKind::Desktop);
     let tools = task_tools(TaskToolsFor {
-        questions: questions.clone(),
+        questions: Some(questions.clone()),
         ..task
     });
     let ask = tool(&tools, "request_user_input");

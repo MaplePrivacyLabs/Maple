@@ -29,30 +29,30 @@ const MAX_MODEL_LIST_PAGES: usize = 10;
 
 /// One model an external agent currently advertises.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ProviderModel {
+pub(in crate::agent) struct ProviderModel {
     /// Exact model ID to pass as `model` to `agent_start` / `agent_send`.
-    pub(super) id: String,
+    pub(in crate::agent) id: String,
     /// Human-readable display name when it differs from `id`.
-    pub(super) name: Option<String>,
+    pub(in crate::agent) name: Option<String>,
     /// Underlying resolved model ID when the provider maps an alias `id`
     /// (for example Claude's `opus` -> `claude-opus-5-5`).
-    pub(super) resolved_id: Option<String>,
+    pub(in crate::agent) resolved_id: Option<String>,
     /// Short provider-supplied description, if any.
-    pub(super) description: Option<String>,
+    pub(in crate::agent) description: Option<String>,
     /// Whether this model is the provider's current default.
-    pub(super) is_default: bool,
+    pub(in crate::agent) is_default: bool,
     /// Exact reasoning effort values this model accepts.
-    pub(super) efforts: Vec<String>,
+    pub(in crate::agent) efforts: Vec<String>,
     /// The provider's default effort for this model, if reported.
-    pub(super) default_effort: Option<String>,
+    pub(in crate::agent) default_effort: Option<String>,
 }
 
 /// The live model catalog discovered from one provider.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct ProviderModels {
-    pub(super) models: Vec<ProviderModel>,
+pub(in crate::agent) struct ProviderModels {
+    pub(in crate::agent) models: Vec<ProviderModel>,
     /// Session-level default effort when the provider did not report it per model.
-    pub(super) default_effort: Option<String>,
+    pub(in crate::agent) default_effort: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -126,7 +126,11 @@ pub(super) async fn list_for_provider(
     call: &ExternalAgentCall,
     refresh: bool,
 ) -> Result<ProviderModels, String> {
-    let Some(executable) = find_executable(&entry.executable, call.login_path.as_deref()) else {
+    let Some(executable) = entry
+        .executable
+        .as_deref()
+        .and_then(|name| find_executable(name, call.login_path.as_deref()))
+    else {
         return Err(entry.text.launch_missing.clone());
     };
     let key = ModelCacheKey {
@@ -205,6 +209,9 @@ async fn probe_provider(
         Transport::CodexAppServer => probe_codex(entry, executable, call).await,
         Transport::ClaudeStreamJson => probe_claude(entry, executable, call).await,
         Transport::Acp => probe_acp(entry, executable, call).await,
+        Transport::Native => {
+            Err("Maple models are served from the Maple catalog, not a CLI probe.".into())
+        }
     }
 }
 

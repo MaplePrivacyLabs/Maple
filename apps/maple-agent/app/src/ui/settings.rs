@@ -3848,6 +3848,9 @@ fn integration_availability(integration: &AgentIntegration) -> (gpui::SharedStri
                 (tr("settings-settings-available"), theme::status_success())
             }
         }
+        AgentIntegrationAvailability::Available if integration.is_built_in_agent() => {
+            (tr("settings-integration-built-in"), theme::status_success())
+        }
         AgentIntegrationAvailability::Available => {
             (tr("settings-settings-detected"), theme::status_success())
         }
@@ -4518,6 +4521,77 @@ mod tests {
         assert!(!integration_can_enable(&revoked_embedded));
         assert!(!integration_can_toggle(&revoked_embedded));
         assert!(integration_can_setup(&revoked_embedded));
+    }
+
+    /// Maple's card as the host projects it: nothing to install, version,
+    /// sign in to or set up, so it reads as built in and is ready to switch
+    /// on, in English and Spanish.
+    #[test]
+    fn the_maple_card_reads_as_built_in_with_nothing_to_set_up() {
+        let _locale = crate::ui::i18n::TestLocalizationGuard::enable();
+        let maple = AgentIntegration {
+            id: "maple".to_string(),
+            name: "Maple".to_string(),
+            description: "Host English".to_string(),
+            availability: AgentIntegrationAvailability::Available,
+            version: None,
+            enabled_for_new_tasks: false,
+            detail: None,
+            permissions: None,
+            setup_available: false,
+            backend: None,
+        };
+        assert!(integration_is_visible(&maple));
+        assert!(integration_can_enable(&maple));
+        assert!(integration_can_toggle(&maple));
+        assert!(!integration_can_setup(&maple));
+        let mut codex = maple.clone();
+        codex.id = "codex".to_string();
+        for (locale, built_in, detected, description) in [
+            (
+                "en",
+                "Built in",
+                "Detected",
+                "Let a task hand work to another Maple model with its own context. Nothing to install or sign in to.",
+            ),
+            (
+                "es",
+                "Integrado",
+                "Detectado",
+                "Permite que una tarea delegue trabajo a otro modelo de Maple con su propio contexto. No necesitas instalar nada ni iniciar sesión.",
+            ),
+        ] {
+            crate::ui::i18n::apply_preference(Some(locale));
+            assert_eq!(integration_availability(&maple).0, built_in);
+            assert_eq!(integration_availability(&codex).0, detected);
+            assert_eq!(
+                presentation::integration_description(&maple.id, &maple.description),
+                description
+            );
+        }
+    }
+
+    /// Maple's card shows the mark alone in a square box, like the other
+    /// agents' marks, not the wordmark-wide box the sidebar's mark keeps.
+    #[test]
+    fn the_maple_card_mark_is_square() {
+        use gpui::AssetSource as _;
+        let path = maple_agent::agent::external_agent_icon("maple").unwrap();
+        let svg = crate::assets::Assets.load(path).unwrap().expect("embedded");
+        let svg = std::str::from_utf8(&svg).unwrap();
+        let view_box = svg
+            .split("viewBox=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap();
+        let [_, _, width, height] = view_box
+            .split_whitespace()
+            .map(|value| value.parse::<f32>().unwrap())
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("a four-number viewBox: {view_box}");
+        };
+        assert_eq!(width, height, "{view_box}");
     }
 
     #[test]

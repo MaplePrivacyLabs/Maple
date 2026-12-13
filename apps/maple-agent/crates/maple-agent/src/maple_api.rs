@@ -235,6 +235,9 @@ pub struct MapleApiSession {
     /// A model catalog a test serves in place of the backend's.
     #[cfg(test)]
     test_catalog: std::sync::Mutex<Option<maple_sdk::ModelCatalogResponse>>,
+    /// Holds a test's catalog lookups until it gives the gate permits.
+    #[cfg(test)]
+    test_catalog_gate: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
 }
 
 pub(crate) struct MapleApiAuthLease<'a> {
@@ -288,6 +291,8 @@ impl MapleApiSession {
             }),
             #[cfg(test)]
             test_catalog: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_catalog_gate: std::sync::Mutex::new(None),
         })
     }
 
@@ -580,6 +585,17 @@ impl MapleApiSession {
 
     pub(crate) async fn model_catalog(&self) -> Result<maple_sdk::ModelCatalogResponse, String> {
         #[cfg(test)]
+        {
+            let gate = self
+                .test_catalog_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(gate) = gate {
+                let _ = gate.acquire().await;
+            }
+        }
+        #[cfg(test)]
         if let Some(catalog) = self
             .test_catalog
             .lock()
@@ -744,6 +760,15 @@ impl MapleApiSession {
             .test_catalog
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(catalog);
+    }
+
+    /// Hold catalog lookups until `gate` has permits.
+    #[cfg(unix)]
+    pub(crate) fn set_test_catalog_gate(&self, gate: Arc<tokio::sync::Semaphore>) {
+        *self
+            .test_catalog_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(gate);
     }
 }
 

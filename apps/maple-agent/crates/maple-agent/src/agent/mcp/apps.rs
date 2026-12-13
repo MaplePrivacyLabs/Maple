@@ -119,7 +119,7 @@ async fn try_starting(
     let mut config = edit_to_validation_server(edit);
     config.timeout_seconds = entry.connect_seconds;
     let folder: PathBuf = std::env::temp_dir();
-    let server = McpServer::new(config, &folder, search_path, Arc::new(|| {}));
+    let server = McpServer::new(config, &folder, search_path, Arc::new(|_| {}));
     let started = server.connect().await;
     server.shutdown().await;
     started.map(|_| ())
