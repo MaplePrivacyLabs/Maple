@@ -28,16 +28,17 @@ use super::{
     SideQuestionTurn, emit_agent_event,
 };
 
-/// Titles and summaries ask the Quick tier, so the backend picks its model
-/// for the account's plan and moves to the tier's fallback when that model
-/// is unavailable.
-const QUICK_SIDE_MODEL: &str = "auto:quick";
+/// Titles and summaries ask the unlisted Utility tier, so the backend picks a
+/// fast, non-thinking model for the account's plan and moves to the tier's
+/// fallback when that model is unavailable.
+const UTILITY_SIDE_MODEL: &str = "auto:utility";
 /// The model that generates task titles.
-pub(super) const TITLE_MODEL: &str = QUICK_SIDE_MODEL;
+pub(super) const TITLE_MODEL: &str = UTILITY_SIDE_MODEL;
 /// The model that summarizes tool calls and thinking.
-pub(super) const SUMMARY_MODEL: &str = QUICK_SIDE_MODEL;
-/// The vision model that describes images for a model without vision.
-pub(super) const IMAGE_DESCRIPTION_MODEL: &str = "gemma4-31b";
+pub(super) const SUMMARY_MODEL: &str = UTILITY_SIDE_MODEL;
+/// The unlisted Vision tier that describes images for a model without vision,
+/// letting the backend switch or fail over vision models without a client release.
+pub(super) const IMAGE_DESCRIPTION_MODEL: &str = "auto:vision";
 /// Every model asked beside a task.
 #[cfg(test)]
 pub(super) const SIDE_MODELS: [&str; 3] = [TITLE_MODEL, SUMMARY_MODEL, IMAGE_DESCRIPTION_MODEL];
@@ -86,6 +87,7 @@ const SUMMARY_TIMEOUT: Duration = Duration::from_secs(15);
 const SUMMARY_TEMPERATURE: f64 = 0.2;
 const SUMMARY_MAX_TOKENS: u64 = 48;
 const SUMMARY_MAX_INPUT_CHARS: usize = 4000;
+const THINKING_SUMMARY_MAX_INPUT_CHARS: usize = 2000;
 const SUMMARY_MAX_CHARS: usize = 100;
 const TOOL_SUMMARY_SYSTEM_PROMPT: &str = "You summarize one tool call for a coding agent's activity feed. Reply with ONE short line of at most 12 words that says what the call did. No prefix, no quotes, no explanations.";
 const TOOL_START_SUMMARY_SYSTEM_PROMPT: &str = "You label one tool call for a coding agent's activity feed from the tool's name and input, before its result is known. Say what the call is for and what it acts on: the program, file, path, query or text that matters. Ignore incidental settings such as timeouts, sleeps, delays, retries and output limits. Never state or imply a result, success or failure. Reply with ONE short line of at most 12 words that starts with a present-tense verb, for example: Installs nitro_cli with cargo. No prefix, no quotes, no explanations.";
@@ -117,16 +119,19 @@ async fn ask_side_model(
     cancel: CancellationToken,
 ) -> Result<String, String> {
     let has_image = request.image.is_some();
-    // The Quick tier's models think by default. Advertise optional reasoning
-    // so Off reaches the backend as an explicit `reasoning_effort: "none"`;
-    // the backend moves it to the nearest effort a fallback model accepts.
-    let quick_reasoning = (request.model == QUICK_SIDE_MODEL).then_some(ThinkingLevel::Off);
+    // Both unlisted internal tiers prefer non-thinking output. Advertise
+    // optional reasoning so Off reaches the backend as an explicit
+    // `reasoning_effort: "none"`; the backend moves it to the nearest effort
+    // a fallback model accepts (and strips thinking-off template switches if
+    // a vision fallback requires reasoning).
+    let side_reasoning = matches!(request.model, UTILITY_SIDE_MODEL | IMAGE_DESCRIPTION_MODEL)
+        .then_some(ThinkingLevel::Off);
     let model = maple_model(
         request.model,
         Some(&CatalogEntry {
             context_window: None,
             vision: Some(has_image),
-            reasoning: quick_reasoning.map(|_| Default::default()),
+            reasoning: side_reasoning.map(|_| Default::default()),
         }),
         None,
     );
@@ -143,7 +148,7 @@ async fn ask_side_model(
         })],
     );
     let options = StreamOptions {
-        reasoning: quick_reasoning,
+        reasoning: side_reasoning,
         max_tokens: Some(request.max_tokens),
         temperature: Some(request.temperature),
         session_id: Some(session_id.to_string()),
@@ -368,6 +373,14 @@ fn bounded_input(text: &str) -> String {
     text.chars().take(SUMMARY_MAX_INPUT_CHARS).collect()
 }
 
+/// Thinking summaries use the opening reasoning, bounded independently of
+/// tool summaries. Building this in the client also bounds remote requests.
+pub fn thinking_summary_input(text: &str) -> String {
+    text.chars()
+        .take(THINKING_SUMMARY_MAX_INPUT_CHARS)
+        .collect()
+}
+
 /// The `tool_choice` a side question's request carries: the task's tools
 /// stay in the request, for its cached prefix, but cannot be called.
 fn without_tool_calls(mut payload: Value) -> Value {
@@ -530,7 +543,7 @@ impl AgentRuntimeHandle {
         self.summarize(
             session_id,
             THINKING_SUMMARY_SYSTEM_PROMPT,
-            bounded_input(thinking_text),
+            thinking_summary_input(thinking_text),
         )
         .await
     }

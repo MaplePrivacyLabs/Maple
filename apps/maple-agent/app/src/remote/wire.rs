@@ -476,6 +476,8 @@ mod tests {
             "set_project_display_name",
             "get_remote_sidebars",
             "set_remote_sidebar",
+            "get_composer_drafts",
+            "set_composer_drafts",
             "account_deletion_status",
             "store_progress",
             "start_fresh",

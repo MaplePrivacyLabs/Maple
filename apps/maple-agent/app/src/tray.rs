@@ -16,7 +16,7 @@ pub struct StatusIcon {
     open: MenuItem,
     check: MenuItem,
     quit: MenuItem,
-    presentation: RefCell<Option<(fluent_templates::LanguageIdentifier, bool, bool)>>,
+    presentation: RefCell<Option<(unic_langid::LanguageIdentifier, bool, bool)>>,
 }
 impl StatusIcon {
     pub fn new() -> Result<(Self, tokio::sync::mpsc::Receiver<Action>), String> {

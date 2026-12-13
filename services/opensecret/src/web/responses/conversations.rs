@@ -464,10 +464,7 @@ async fn create_conversation(
     // Users must use POST /v1/responses to add messages to conversations
     if let Some(items) = &body.items {
         if !items.is_empty() {
-            error!(
-                "Initial items not supported in conversation creation for user: {}",
-                user.uuid
-            );
+            error!("Initial items not supported in conversation creation");
             return Err(ApiError::BadRequest);
         }
     }
@@ -501,7 +498,10 @@ async fn create_conversation(
 
     // Encrypt the entire metadata object
     let metadata_json = serde_json::to_string(&metadata).map_err(|e| {
-        error!("Failed to serialize metadata: {:?}", e);
+        error!(
+            "Failed to serialize metadata: {}",
+            crate::log_redaction::JsonErrorSummary(&e)
+        );
         ApiError::InternalServerError
     })?;
     let metadata_enc = Some(encrypt_with_key(&user_key, metadata_json.as_bytes()).await);
@@ -576,7 +576,10 @@ async fn update_conversation(
     let metadata_enc = if let Some(metadata) = body.metadata.as_ref() {
         validate_metadata(metadata)?;
         let metadata_json = serde_json::to_string(metadata).map_err(|e| {
-            error!("Failed to serialize metadata: {:?}", e);
+            error!(
+                "Failed to serialize metadata: {}",
+                crate::log_redaction::JsonErrorSummary(&e)
+            );
             ApiError::InternalServerError
         })?;
         Some(encrypt_with_key(&ctx.user_key, metadata_json.as_bytes()).await)
@@ -891,7 +894,10 @@ async fn batch_delete_conversations(
                         });
                     }
                     Err(e) => {
-                        error!("Failed to delete conversation {}: {:?}", conversation_id, e);
+                        error!(
+                            category = super::compaction::telemetry::db_error_category(&e),
+                            "Conversation deletion failed"
+                        );
                         results.push(BatchDeleteItemResult {
                             id: conversation_id,
                             object: constants::OBJECT_TYPE_CONVERSATION_DELETED,

@@ -15,25 +15,39 @@ use super::ModelSelectionMode;
 use crate::inference::health::MIN_CAPACITY_COOLDOWN;
 use crate::inference_planning::ConfiguredProviders;
 use crate::model_config::{
-    model_capabilities, model_context_window, ModelAliasTargets, ModelPlan, GLM_5_3_FLASH_MODEL_ID,
-    KIMI_K3_1_PRO_MODEL_ID,
+    model_capabilities, model_context_window, ModelAliasTargets, ModelPlan,
+    DEEPSEEK_V4_1_FLASH_MODEL_ID, GEMMA4_31B_MODEL_ID, GLM_5_3_FLASH_MODEL_ID,
+    KIMI_K3_1_PRO_MODEL_ID, LLAMA3_3_70B_MODEL_ID,
 };
 use crate::web::responses::context_builder::model_uses_kimi_tool_call_ids;
 use std::cell::OnceCell;
 use std::time::Duration;
 
-pub(crate) const AUTO_MODEL_POLICY_VERSION: &str = "auto-model-v4";
+pub(crate) const AUTO_MODEL_POLICY_VERSION: &str = "auto-model-v6";
 
 // Alternates are product policy and are tried in order only after every earlier
 // candidate is unavailable or incompatible. The tier's preferred model is the
 // alias target from `ModelAliasTargets::for_plan`, so healthy
 // requests keep today's model. Free tiers keep their single target; free
-// Powerful still resolves to a paid model and is denied by the plan check.
-// Paid Quick prefers DeepSeek, so it reaches GLM Flash only after every
-// DeepSeek route (Maple and Tinfoil) is unavailable.
+// Powerful, Utility and Vision still resolve to paid models and are denied by
+// the plan check.
+// Paid Quick prefers Amazon Ergo, so it reaches GLM Flash only after Ergo
+// (Maple i03) is unavailable.
 const PAID_QUICK_ALTERNATES: &[&str] = &[GLM_5_3_FLASH_MODEL_ID];
+/// Paid `auto:quick` compatibility target when a caller explicitly requests
+/// thinking off (`reasoning_effort: "none"`), e.g. shipped Maple Work
+/// title/summary calls with small `max_tokens` caps that mandatory-reasoning
+/// Ergo would truncate inside `<think>`.
+pub(crate) const PAID_QUICK_THINKING_OFF_MODEL_ID: &str = DEEPSEEK_V4_1_FLASH_MODEL_ID;
 // K3.1 Pro replaces the retired K3 only as Powerful's existing fallback.
 const PAID_POWERFUL_ALTERNATES: &[&str] = &[KIMI_K3_1_PRO_MODEL_ID];
+// Paid Utility prefers DeepSeek V4.1 Flash (thinking-off capable) and falls
+// back only to models that genuinely honor thinking-off / non-thinking output
+// so tight title and summary caps never truncate inside `<think>`.
+const PAID_UTILITY_ALTERNATES: &[&str] = &[GEMMA4_31B_MODEL_ID, LLAMA3_3_70B_MODEL_ID];
+// Paid Vision prefers Gemma 4 31B and falls back to other vision-capable
+// models when Gemma 4 is unavailable.
+const PAID_VISION_ALTERNATES: &[&str] = &[GLM_5_3_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID];
 const FREE_ALTERNATES: &[&str] = &[];
 
 /// Ordered candidate models for an Auto tier and plan: the alias target first,
@@ -47,6 +61,8 @@ pub(crate) fn auto_model_candidates(
     let alternates = match (mode, plan) {
         (ModelSelectionMode::AutoQuick, ModelPlan::Paid) => PAID_QUICK_ALTERNATES,
         (ModelSelectionMode::AutoPowerful, ModelPlan::Paid) => PAID_POWERFUL_ALTERNATES,
+        (ModelSelectionMode::AutoUtility, ModelPlan::Paid) => PAID_UTILITY_ALTERNATES,
+        (ModelSelectionMode::AutoVision, ModelPlan::Paid) => PAID_VISION_ALTERNATES,
         (_, ModelPlan::Free) => FREE_ALTERNATES,
         (ModelSelectionMode::Explicit, _) => return None,
     };
@@ -65,6 +81,9 @@ pub(crate) enum AutoModelReason {
     RetainedHealthyChoice,
     /// Every earlier candidate was unavailable or incompatible.
     HealthFallback,
+    /// Paid Quick routed an explicit thinking-off (`reasoning_effort: "none"`)
+    /// request to a model that can disable reasoning.
+    ThinkingOffCompatibility,
 }
 
 impl AutoModelReason {
@@ -73,6 +92,7 @@ impl AutoModelReason {
             Self::Primary => "primary",
             Self::RetainedHealthyChoice => "retained_healthy_choice",
             Self::HealthFallback => "health_fallback",
+            Self::ThinkingOffCompatibility => "thinking_off_compatibility",
         }
     }
 }
@@ -161,6 +181,9 @@ pub(crate) struct AutoModelRequirements<'a> {
     /// False when the request carries assistant tool-call history whose ids
     /// are not in the form Kimi models require.
     pub(crate) kimi_tool_history_compatible: bool,
+    /// True when the caller explicitly requested thinking off
+    /// (`reasoning_effort: "none"`).
+    pub(crate) thinking_off: bool,
     pub(crate) prompt_tokens: PromptTokenEstimate<'a>,
 }
 
@@ -232,6 +255,24 @@ pub(crate) fn select_auto_model(
     // Order encodes the reason: a remembered alternate keeps its warmed route
     // while healthy, then the preferred model, then the remaining alternates.
     let excluded_model = input.excluded.map(|excluded| excluded.model_id.as_str());
+    if input.mode == ModelSelectionMode::AutoQuick
+        && input.plan == ModelPlan::Paid
+        && input.requirements.thinking_off
+        && Some(PAID_QUICK_THINKING_OFF_MODEL_ID) != excluded_model
+        && matches!(
+            (input.availability)(PAID_QUICK_THINKING_OFF_MODEL_ID),
+            ModelAvailability::Available(_)
+        )
+    {
+        return Ok(AutoModelDecision {
+            selector,
+            preferred_model_id: preferred,
+            chosen_model_id: PAID_QUICK_THINKING_OFF_MODEL_ID,
+            reason: AutoModelReason::ThinkingOffCompatibility,
+            rejected: Vec::new(),
+            policy_version: AUTO_MODEL_POLICY_VERSION,
+        });
+    }
     let sticky = input
         .sticky_model_id
         .and_then(|sticky| candidates.iter().copied().find(|c| *c == sticky))
@@ -364,7 +405,9 @@ mod tests {
     use super::*;
     use crate::model_config::{
         enabled_api_completion_model_ids, AUTO_POWERFUL_MODEL_ID, AUTO_QUICK_MODEL_ID,
-        DEEPSEEK_V4_1_FLASH_MODEL_ID, GLM_5_3_FLASH_MODEL_ID, GLM_5_3_MODEL_ID, QUICK_MODEL_ID,
+        AUTO_UTILITY_MODEL_ID, AUTO_VISION_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID, ERGO_MODEL_ID,
+        GEMMA4_31B_MODEL_ID, GLM_5_3_FLASH_MODEL_ID, GLM_5_3_MODEL_ID, LLAMA3_3_70B_MODEL_ID,
+        QUICK_MODEL_ID,
     };
     use crate::provider_registry::{ProviderId, PROVIDER_REGISTRY};
     use std::collections::HashMap;
@@ -373,6 +416,7 @@ mod tests {
         AutoModelRequirements {
             vision: false,
             kimi_tool_history_compatible: true,
+            thinking_off: false,
             prompt_tokens: PromptTokenEstimate::Known(1_000),
         }
     }
@@ -434,6 +478,8 @@ mod tests {
             for (mode, selector) in [
                 (ModelSelectionMode::AutoQuick, AUTO_QUICK_MODEL_ID),
                 (ModelSelectionMode::AutoPowerful, AUTO_POWERFUL_MODEL_ID),
+                (ModelSelectionMode::AutoUtility, AUTO_UTILITY_MODEL_ID),
+                (ModelSelectionMode::AutoVision, AUTO_VISION_MODEL_ID),
             ] {
                 let candidates = auto_model_candidates(mode, plan).expect("auto tier");
                 assert_eq!(
@@ -473,7 +519,7 @@ mod tests {
         }
         assert_eq!(
             auto_model_candidates(ModelSelectionMode::AutoQuick, ModelPlan::Paid),
-            Some(vec![DEEPSEEK_V4_1_FLASH_MODEL_ID, GLM_5_3_FLASH_MODEL_ID])
+            Some(vec![ERGO_MODEL_ID, GLM_5_3_FLASH_MODEL_ID])
         );
         assert_eq!(
             auto_model_candidates(ModelSelectionMode::AutoPowerful, ModelPlan::Paid),
@@ -487,37 +533,69 @@ mod tests {
             auto_model_candidates(ModelSelectionMode::AutoPowerful, ModelPlan::Free),
             Some(vec![GLM_5_3_MODEL_ID])
         );
-        assert_eq!(AUTO_MODEL_POLICY_VERSION, "auto-model-v4");
+        assert_eq!(
+            auto_model_candidates(ModelSelectionMode::AutoUtility, ModelPlan::Paid),
+            Some(vec![
+                DEEPSEEK_V4_1_FLASH_MODEL_ID,
+                GEMMA4_31B_MODEL_ID,
+                LLAMA3_3_70B_MODEL_ID,
+            ])
+        );
+        assert_eq!(
+            auto_model_candidates(ModelSelectionMode::AutoUtility, ModelPlan::Free),
+            Some(vec![DEEPSEEK_V4_1_FLASH_MODEL_ID])
+        );
+        assert_eq!(
+            auto_model_candidates(ModelSelectionMode::AutoVision, ModelPlan::Paid),
+            Some(vec![
+                GEMMA4_31B_MODEL_ID,
+                GLM_5_3_FLASH_MODEL_ID,
+                DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            ])
+        );
+        assert_eq!(
+            auto_model_candidates(ModelSelectionMode::AutoVision, ModelPlan::Free),
+            Some(vec![GEMMA4_31B_MODEL_ID])
+        );
+        assert_eq!(AUTO_MODEL_POLICY_VERSION, "auto-model-v6");
     }
 
     /// An uncensored checkpoint is only ever an explicit choice.
     #[test]
     fn uncensored_models_are_never_auto_candidates() {
-        use crate::model_config::DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID;
-        let uncensored = DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID;
-        for plan in [ModelPlan::Free, ModelPlan::Paid] {
-            for mode in [
-                ModelSelectionMode::AutoQuick,
-                ModelSelectionMode::AutoPowerful,
-            ] {
-                let candidates = auto_model_candidates(mode, plan).expect("auto tier");
-                assert!(!candidates.contains(&uncensored), "{mode:?} {plan:?}");
+        use crate::model_config::{
+            DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID, INKLING_2_SMALL_UNCENSORED_MODEL_ID,
+        };
+        for uncensored in [
+            DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
+            INKLING_2_SMALL_UNCENSORED_MODEL_ID,
+        ] {
+            for plan in [ModelPlan::Free, ModelPlan::Paid] {
+                for mode in [
+                    ModelSelectionMode::AutoQuick,
+                    ModelSelectionMode::AutoPowerful,
+                    ModelSelectionMode::AutoUtility,
+                    ModelSelectionMode::AutoVision,
+                ] {
+                    let candidates = auto_model_candidates(mode, plan).expect("auto tier");
+                    assert!(!candidates.contains(&uncensored), "{mode:?} {plan:?}");
+                }
+                assert_eq!(
+                    ModelSelectionMode::from_requested_model(uncensored),
+                    ModelSelectionMode::Explicit
+                );
+                assert_eq!(
+                    ModelAliasTargets::for_plan(plan).resolve(uncensored),
+                    uncensored
+                );
             }
-            assert_eq!(
-                ModelSelectionMode::from_requested_model(uncensored),
-                ModelSelectionMode::Explicit
-            );
-            assert_eq!(
-                ModelAliasTargets::for_plan(plan).resolve(uncensored),
-                uncensored
-            );
         }
     }
 
     #[test]
     fn healthy_preferred_model_wins_without_consulting_alternates() {
         let table = availability(&[
-            (DEEPSEEK_V4_1_FLASH_MODEL_ID, available()),
+            (ERGO_MODEL_ID, available()),
             (GLM_5_3_FLASH_MODEL_ID, unavailable(60)),
         ]);
         let decision = select(
@@ -530,8 +608,8 @@ mod tests {
         .expect("primary");
 
         assert_eq!(decision.selector, AUTO_QUICK_MODEL_ID);
-        assert_eq!(decision.preferred_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
-        assert_eq!(decision.chosen_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
+        assert_eq!(decision.preferred_model_id, ERGO_MODEL_ID);
+        assert_eq!(decision.chosen_model_id, ERGO_MODEL_ID);
         assert_eq!(decision.reason, AutoModelReason::Primary);
         assert!(!decision.changed_model());
         assert!(decision.rejected.is_empty());
@@ -560,7 +638,7 @@ mod tests {
     #[test]
     fn unavailable_preferred_model_falls_back_to_the_approved_alternate() {
         let table = availability(&[
-            (DEEPSEEK_V4_1_FLASH_MODEL_ID, unavailable(45)),
+            (ERGO_MODEL_ID, unavailable(45)),
             (GLM_5_3_FLASH_MODEL_ID, available()),
         ]);
         let decision = select(
@@ -578,7 +656,7 @@ mod tests {
         assert_eq!(
             decision.rejected,
             vec![(
-                DEEPSEEK_V4_1_FLASH_MODEL_ID,
+                ERGO_MODEL_ID,
                 AutoCandidateRejection::Unavailable {
                     retry_after: Duration::from_secs(45)
                 }
@@ -604,7 +682,7 @@ mod tests {
     #[test]
     fn remembered_alternate_is_retained_while_healthy_and_ignored_otherwise() {
         let both_available = availability(&[
-            (DEEPSEEK_V4_1_FLASH_MODEL_ID, available()),
+            (ERGO_MODEL_ID, available()),
             (GLM_5_3_FLASH_MODEL_ID, available()),
         ]);
         let decision = select(
@@ -620,7 +698,7 @@ mod tests {
         assert!(decision.rejected.is_empty());
 
         let alternate_open = availability(&[
-            (DEEPSEEK_V4_1_FLASH_MODEL_ID, available()),
+            (ERGO_MODEL_ID, available()),
             (GLM_5_3_FLASH_MODEL_ID, unavailable(20)),
         ]);
         let decision = select(
@@ -631,7 +709,7 @@ mod tests {
             &alternate_open,
         )
         .expect("primary after sticky opened");
-        assert_eq!(decision.chosen_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
+        assert_eq!(decision.chosen_model_id, ERGO_MODEL_ID);
         assert_eq!(decision.reason, AutoModelReason::Primary);
         assert_eq!(decision.rejected.len(), 1);
 
@@ -639,6 +717,7 @@ mod tests {
         // changes nothing.
         for sticky in [
             Some(KIMI_K3_1_PRO_MODEL_ID),
+            Some(ERGO_MODEL_ID),
             Some(DEEPSEEK_V4_1_FLASH_MODEL_ID),
             Some("unknown"),
         ] {
@@ -650,7 +729,7 @@ mod tests {
                 &both_available,
             )
             .expect("primary");
-            assert_eq!(decision.chosen_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
+            assert_eq!(decision.chosen_model_id, ERGO_MODEL_ID);
             assert_eq!(decision.reason, AutoModelReason::Primary);
         }
     }
@@ -658,15 +737,12 @@ mod tests {
     #[test]
     fn glm_flash_fallback_preserves_vision_and_the_shared_one_million_token_window() {
         let table = availability(&[
-            (DEEPSEEK_V4_1_FLASH_MODEL_ID, unavailable(30)),
+            (ERGO_MODEL_ID, unavailable(30)),
             (GLM_5_3_FLASH_MODEL_ID, available()),
         ]);
         let flash_window = model_context_window(GLM_5_3_FLASH_MODEL_ID);
         assert_eq!(flash_window, 1_048_576);
-        assert_eq!(
-            flash_window,
-            model_context_window(DEEPSEEK_V4_1_FLASH_MODEL_ID)
-        );
+        assert_eq!(flash_window, model_context_window(ERGO_MODEL_ID));
 
         let fits = select(
             ModelSelectionMode::AutoQuick,
@@ -686,14 +762,13 @@ mod tests {
 
     #[test]
     fn smaller_alternate_rejects_a_prompt_at_its_context_boundary() {
-        // Synthetic pairing exercises the generic guard: the current Auto tiers
-        // have equal-size windows, but Kimi is smaller than a 1M preferred model.
+        // Exercise the generic guard with a smaller, synthetic alternate.
         let preferred_window = model_context_window(DEEPSEEK_V4_1_FLASH_MODEL_ID);
-        let candidate_window = model_context_window(KIMI_K3_1_PRO_MODEL_ID);
+        let candidate_window = model_context_window(GLM_5_3_MODEL_ID);
         assert!(candidate_window < preferred_window);
         for tokens in [candidate_window - 1, candidate_window, candidate_window + 1] {
             let rejection = incompatible_alternate(
-                KIMI_K3_1_PRO_MODEL_ID,
+                GLM_5_3_MODEL_ID,
                 preferred_window,
                 &AutoModelRequirements {
                     prompt_tokens: PromptTokenEstimate::Known(tokens),
@@ -716,7 +791,7 @@ mod tests {
         // Synthetic smaller-window pairing keeps the lazy exact-count contract
         // covered without changing the production Auto candidate lists.
         let preferred_window = model_context_window(DEEPSEEK_V4_1_FLASH_MODEL_ID);
-        let candidate_window = model_context_window(KIMI_K3_1_PRO_MODEL_ID);
+        let candidate_window = model_context_window(GLM_5_3_MODEL_ID);
         let calls = std::cell::Cell::new(0usize);
         let exact = || {
             calls.set(calls.get() + 1);
@@ -726,11 +801,12 @@ mod tests {
 
         // A byte bound below the window admits the alternate without counting.
         let rejection = incompatible_alternate(
-            KIMI_K3_1_PRO_MODEL_ID,
+            GLM_5_3_MODEL_ID,
             preferred_window,
             &AutoModelRequirements {
                 vision: false,
                 kimi_tool_history_compatible: true,
+                thinking_off: false,
                 prompt_tokens: PromptTokenEstimate::Bounded {
                     upper_bound: candidate_window - 1,
                     exact: &exact,
@@ -744,11 +820,12 @@ mod tests {
         // Repeated checks above the window share a single exact count.
         for _ in 0..2 {
             let rejection = incompatible_alternate(
-                KIMI_K3_1_PRO_MODEL_ID,
+                GLM_5_3_MODEL_ID,
                 preferred_window,
                 &AutoModelRequirements {
                     vision: false,
                     kimi_tool_history_compatible: true,
+                    thinking_off: false,
                     prompt_tokens: PromptTokenEstimate::Bounded {
                         upper_bound: candidate_window * 3,
                         exact: &exact,
@@ -760,7 +837,7 @@ mod tests {
             assert_eq!(calls.get(), 1);
         }
 
-        // Kimi's window equals GLM 5.3's, so Powerful never counts tokens, and
+        // Kimi's window is larger than GLM 5.3's, so Powerful skips counting, and
         // an unavailable candidate is rejected before any compatibility work.
         calls.set(0);
         let lookup_available = |_: &str| available();
@@ -772,6 +849,7 @@ mod tests {
             requirements: AutoModelRequirements {
                 vision: false,
                 kimi_tool_history_compatible: true,
+                thinking_off: false,
                 prompt_tokens: PromptTokenEstimate::Bounded {
                     upper_bound: usize::MAX,
                     exact: &exact,
@@ -781,7 +859,7 @@ mod tests {
         })
         .expect("powerful");
         let flash_open = availability(&[
-            (DEEPSEEK_V4_1_FLASH_MODEL_ID, available()),
+            (ERGO_MODEL_ID, available()),
             (GLM_5_3_FLASH_MODEL_ID, unavailable(10)),
         ]);
         select(
@@ -791,6 +869,7 @@ mod tests {
             AutoModelRequirements {
                 vision: false,
                 kimi_tool_history_compatible: true,
+                thinking_off: false,
                 prompt_tokens: PromptTokenEstimate::Bounded {
                     upper_bound: usize::MAX,
                     exact: &exact,
@@ -888,7 +967,7 @@ mod tests {
     #[test]
     fn no_eligible_candidate_reports_recovery_only_for_health_rejections() {
         let table = availability(&[
-            (DEEPSEEK_V4_1_FLASH_MODEL_ID, unavailable(90)),
+            (ERGO_MODEL_ID, unavailable(90)),
             (GLM_5_3_FLASH_MODEL_ID, unavailable(40)),
         ]);
         let error = select(
@@ -918,7 +997,7 @@ mod tests {
             ),
             Err(AutoModelError::PreferredModelNotConfigured)
         );
-        let alternate_missing = availability(&[(DEEPSEEK_V4_1_FLASH_MODEL_ID, unavailable(30))]);
+        let alternate_missing = availability(&[(ERGO_MODEL_ID, unavailable(30))]);
         let error = select(
             ModelSelectionMode::AutoQuick,
             ModelPlan::Paid,
@@ -937,7 +1016,7 @@ mod tests {
     #[test]
     fn an_alternate_that_overflowed_is_excluded_from_the_bounded_second_decision() {
         let both_available = availability(&[
-            (DEEPSEEK_V4_1_FLASH_MODEL_ID, available()),
+            (ERGO_MODEL_ID, available()),
             (GLM_5_3_FLASH_MODEL_ID, available()),
         ]);
         // The remembered alternate wins the first decision...
@@ -963,7 +1042,7 @@ mod tests {
             &both_available,
         )
         .expect("preferred after overflow");
-        assert_eq!(second.chosen_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
+        assert_eq!(second.chosen_model_id, ERGO_MODEL_ID);
         assert_eq!(second.reason, AutoModelReason::Primary);
         assert_eq!(
             second.rejected,
@@ -976,7 +1055,7 @@ mod tests {
         // With the preferred model down, the exclusion leaves a health
         // condition with the preferred model's recovery hint.
         let preferred_open = availability(&[
-            (DEEPSEEK_V4_1_FLASH_MODEL_ID, unavailable(25)),
+            (ERGO_MODEL_ID, unavailable(25)),
             (GLM_5_3_FLASH_MODEL_ID, available()),
         ]);
         let error = select_excluding(
@@ -1118,6 +1197,210 @@ mod tests {
                 availability: &lookup,
             }),
             Err(AutoModelError::NotAuto)
+        );
+    }
+
+    #[test]
+    fn paid_quick_thinking_off_routes_to_deepseek_without_affecting_free_or_normal_quick() {
+        let all_healthy = availability(&[
+            (ERGO_MODEL_ID, available()),
+            (GLM_5_3_FLASH_MODEL_ID, available()),
+            (DEEPSEEK_V4_1_FLASH_MODEL_ID, available()),
+        ]);
+        let thinking_off = AutoModelRequirements {
+            thinking_off: true,
+            ..requirements()
+        };
+
+        // Paid Quick + thinking_off selects DeepSeek even when Ergo is healthy
+        // or GLM Flash is sticky.
+        for sticky in [None, Some(GLM_5_3_FLASH_MODEL_ID)] {
+            let decision = select(
+                ModelSelectionMode::AutoQuick,
+                ModelPlan::Paid,
+                sticky,
+                AutoModelRequirements {
+                    thinking_off: true,
+                    ..requirements()
+                },
+                &all_healthy,
+            )
+            .expect("thinking-off compatibility");
+            assert_eq!(decision.preferred_model_id, ERGO_MODEL_ID);
+            assert_eq!(decision.chosen_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
+            assert_eq!(decision.reason, AutoModelReason::ThinkingOffCompatibility);
+        }
+
+        // Free Quick never crosses into Pro DeepSeek even if thinking_off is set.
+        let free = select(
+            ModelSelectionMode::AutoQuick,
+            ModelPlan::Free,
+            None,
+            thinking_off,
+            &all_healthy,
+        )
+        .expect("free quick stays on Ergo");
+        assert_eq!(free.chosen_model_id, ERGO_MODEL_ID);
+        assert_eq!(free.reason, AutoModelReason::Primary);
+
+        // If DeepSeek is unavailable, Paid Quick falls back cleanly to Ergo.
+        let deepseek_down = availability(&[
+            (ERGO_MODEL_ID, available()),
+            (DEEPSEEK_V4_1_FLASH_MODEL_ID, unavailable(30)),
+        ]);
+        let fallback = select(
+            ModelSelectionMode::AutoQuick,
+            ModelPlan::Paid,
+            None,
+            AutoModelRequirements {
+                thinking_off: true,
+                ..requirements()
+            },
+            &deepseek_down,
+        )
+        .expect("falls back to Ergo when DeepSeek is down");
+        assert_eq!(fallback.chosen_model_id, ERGO_MODEL_ID);
+        assert_eq!(fallback.reason, AutoModelReason::Primary);
+    }
+
+    #[test]
+    fn paid_utility_prefers_deepseek_and_falls_back_through_non_thinking_models() {
+        let all_healthy = availability(&[
+            (DEEPSEEK_V4_1_FLASH_MODEL_ID, available()),
+            (GEMMA4_31B_MODEL_ID, available()),
+            (LLAMA3_3_70B_MODEL_ID, available()),
+        ]);
+        let primary = select(
+            ModelSelectionMode::AutoUtility,
+            ModelPlan::Paid,
+            None,
+            AutoModelRequirements {
+                thinking_off: true,
+                ..requirements()
+            },
+            &all_healthy,
+        )
+        .expect("utility primary");
+        assert_eq!(primary.chosen_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
+        assert_eq!(primary.reason, AutoModelReason::Primary);
+
+        let deepseek_down = availability(&[
+            (DEEPSEEK_V4_1_FLASH_MODEL_ID, unavailable(30)),
+            (GEMMA4_31B_MODEL_ID, available()),
+            (LLAMA3_3_70B_MODEL_ID, available()),
+        ]);
+        let first_fallback = select(
+            ModelSelectionMode::AutoUtility,
+            ModelPlan::Paid,
+            None,
+            AutoModelRequirements {
+                thinking_off: true,
+                ..requirements()
+            },
+            &deepseek_down,
+        )
+        .expect("utility first fallback");
+        assert_eq!(first_fallback.chosen_model_id, GEMMA4_31B_MODEL_ID);
+        assert_eq!(first_fallback.reason, AutoModelReason::HealthFallback);
+
+        let deepseek_and_gemma_down = availability(&[
+            (DEEPSEEK_V4_1_FLASH_MODEL_ID, unavailable(30)),
+            (GEMMA4_31B_MODEL_ID, unavailable(45)),
+            (LLAMA3_3_70B_MODEL_ID, available()),
+        ]);
+        let second_fallback = select(
+            ModelSelectionMode::AutoUtility,
+            ModelPlan::Paid,
+            None,
+            AutoModelRequirements {
+                thinking_off: true,
+                ..requirements()
+            },
+            &deepseek_and_gemma_down,
+        )
+        .expect("utility second fallback");
+        assert_eq!(second_fallback.chosen_model_id, LLAMA3_3_70B_MODEL_ID);
+        assert_eq!(second_fallback.reason, AutoModelReason::HealthFallback);
+
+        assert_eq!(
+            select(
+                ModelSelectionMode::AutoUtility,
+                ModelPlan::Free,
+                None,
+                requirements(),
+                &all_healthy,
+            ),
+            Err(AutoModelError::PreferredModelDenied)
+        );
+    }
+
+    #[test]
+    fn paid_vision_prefers_gemma_and_falls_back_through_vision_models() {
+        let vision_req = || AutoModelRequirements {
+            vision: true,
+            thinking_off: true,
+            ..requirements()
+        };
+        let all_healthy = availability(&[
+            (GEMMA4_31B_MODEL_ID, available()),
+            (GLM_5_3_FLASH_MODEL_ID, available()),
+            (DEEPSEEK_V4_1_FLASH_MODEL_ID, available()),
+        ]);
+        let primary = select(
+            ModelSelectionMode::AutoVision,
+            ModelPlan::Paid,
+            None,
+            vision_req(),
+            &all_healthy,
+        )
+        .expect("vision primary");
+        assert_eq!(primary.chosen_model_id, GEMMA4_31B_MODEL_ID);
+        assert_eq!(primary.reason, AutoModelReason::Primary);
+
+        let gemma_down = availability(&[
+            (GEMMA4_31B_MODEL_ID, unavailable(30)),
+            (GLM_5_3_FLASH_MODEL_ID, available()),
+            (DEEPSEEK_V4_1_FLASH_MODEL_ID, available()),
+        ]);
+        let first_fallback = select(
+            ModelSelectionMode::AutoVision,
+            ModelPlan::Paid,
+            None,
+            vision_req(),
+            &gemma_down,
+        )
+        .expect("vision first fallback");
+        assert_eq!(first_fallback.chosen_model_id, GLM_5_3_FLASH_MODEL_ID);
+        assert_eq!(first_fallback.reason, AutoModelReason::HealthFallback);
+
+        let gemma_and_glm_down = availability(&[
+            (GEMMA4_31B_MODEL_ID, unavailable(30)),
+            (GLM_5_3_FLASH_MODEL_ID, unavailable(45)),
+            (DEEPSEEK_V4_1_FLASH_MODEL_ID, available()),
+        ]);
+        let second_fallback = select(
+            ModelSelectionMode::AutoVision,
+            ModelPlan::Paid,
+            None,
+            vision_req(),
+            &gemma_and_glm_down,
+        )
+        .expect("vision second fallback");
+        assert_eq!(
+            second_fallback.chosen_model_id,
+            DEEPSEEK_V4_1_FLASH_MODEL_ID
+        );
+        assert_eq!(second_fallback.reason, AutoModelReason::HealthFallback);
+
+        assert_eq!(
+            select(
+                ModelSelectionMode::AutoVision,
+                ModelPlan::Free,
+                None,
+                vision_req(),
+                &all_healthy,
+            ),
+            Err(AutoModelError::PreferredModelDenied)
         );
     }
 }

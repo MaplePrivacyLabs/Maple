@@ -1,0 +1,4 @@
+interface:
+  display_name: "Develop Maple Proxy"
+  short_description: "Build and test the proxy crate, relay and container"
+  default_prompt: "Use $develop-maple-proxy to implement and verify this proxy change."

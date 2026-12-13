@@ -453,6 +453,13 @@ impl SessionStore {
         Ok(removed)
     }
 
+    pub(crate) fn has_capacity(&self) -> Result<bool, SessionStoreError> {
+        self.sessions
+            .lock()
+            .map(|sessions| sessions.len() < self.capacity.get())
+            .map_err(|_| SessionStoreError::Unavailable)
+    }
+
     pub(crate) fn len(&self) -> Result<usize, SessionStoreError> {
         self.sessions
             .lock()
@@ -471,7 +478,6 @@ mod tests {
     use crate::transport_v2::crypto::{
         derive_client_session, derive_server_session, HandshakeTranscript, X25519_PUBLIC_KEY_BYTES,
     };
-    use rand_core::OsRng;
     use std::sync::Barrier;
     use x25519_dalek::{EphemeralSecret, PublicKey};
 
@@ -482,9 +488,9 @@ mod tests {
     }
 
     fn session_at(now: Instant, marker: u8, lifetime: Duration) -> Arc<Session> {
-        let client_secret = EphemeralSecret::random_from_rng(OsRng);
+        let client_secret = EphemeralSecret::random();
         let client_public = PublicKey::from(&client_secret).to_bytes();
-        let server_secret = EphemeralSecret::random_from_rng(OsRng);
+        let server_secret = EphemeralSecret::random();
         let server_public = PublicKey::from(&server_secret).to_bytes();
         let transcript = HandshakeTranscript::new([marker; 32], client_public, server_public);
         let secrets = derive_server_session(server_secret, &transcript).unwrap();
@@ -597,9 +603,9 @@ mod tests {
     #[test]
     fn response_writer_releases_session_memory_but_keeps_exact_binding() {
         let start = Instant::now();
-        let client_secret = EphemeralSecret::random_from_rng(OsRng);
+        let client_secret = EphemeralSecret::random();
         let client_public = PublicKey::from(&client_secret).to_bytes();
-        let server_secret = EphemeralSecret::random_from_rng(OsRng);
+        let server_secret = EphemeralSecret::random();
         let server_public = PublicKey::from(&server_secret).to_bytes();
         let transcript = HandshakeTranscript::new([7; 32], client_public, server_public);
         let client = derive_client_session(client_secret, &transcript).unwrap();
@@ -654,6 +660,7 @@ mod tests {
             Err(SessionStoreError::Collision)
         );
 
+        assert!(!store.has_capacity().unwrap());
         let second = session_at(start, 2, Duration::from_secs(60));
         assert_eq!(
             store.insert_at(Arc::clone(&second), start),
@@ -685,6 +692,7 @@ mod tests {
         ));
         assert!(Arc::ptr_eq(&held, &first));
 
+        assert!(store.has_capacity().unwrap());
         let second = session_at(start, 2, Duration::from_secs(60));
         store
             .insert_at(Arc::clone(&second), start + Duration::from_secs(10))
@@ -721,9 +729,9 @@ mod tests {
     #[test]
     fn invalid_session_lifetime_is_rejected() {
         let now = Instant::now();
-        let client_secret = EphemeralSecret::random_from_rng(OsRng);
+        let client_secret = EphemeralSecret::random();
         let client_public = PublicKey::from(&client_secret).to_bytes();
-        let server_secret = EphemeralSecret::random_from_rng(OsRng);
+        let server_secret = EphemeralSecret::random();
         let server_public = PublicKey::from(&server_secret).to_bytes();
         let transcript = HandshakeTranscript::new([3; 32], client_public, server_public);
         let secrets = derive_server_session(server_secret, &transcript).unwrap();

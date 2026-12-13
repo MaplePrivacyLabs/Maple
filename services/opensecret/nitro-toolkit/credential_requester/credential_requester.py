@@ -1,17 +1,41 @@
 import socket
-import requests
 import json
 import logging
 import threading
 import argparse
 import boto3
 from botocore.exceptions import ClientError
+import urllib3
 
 # IMDSv2 endpoint
 IMDS_URL = "http://169.254.169.254/latest/meta-data/iam/security-credentials/"
+IMDS_TIMEOUT = urllib3.Timeout(connect=2.0, read=5.0)
+IMDS_HTTP = urllib3.PoolManager(retries=False)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+
+class IMDSHTTPError(urllib3.exceptions.HTTPError):
+    """Raised when IMDSv2 responds with a non-2xx HTTP status."""
+
+    def __init__(self, method, url, status):
+        self.method = method
+        self.url = url
+        self.status = status
+        super().__init__(f"IMDSv2 {method} {url} failed with HTTP {status}")
+
+
+def _imds_request(method, url, headers):
+    response = IMDS_HTTP.request(
+        method,
+        url,
+        headers=headers,
+        timeout=IMDS_TIMEOUT,
+    )
+    if not 200 <= response.status < 300:
+        raise IMDSHTTPError(method, url, response.status)
+    return response.data.decode("utf-8")
 
 class EnclaveRequest:
     def __init__(self, request_type, key_name=None):
@@ -26,20 +50,20 @@ class ParentResponse:
 def get_imdsv2_token():
     headers = {"X-aws-ec2-metadata-token-ttl-seconds": "21600"}
     try:
-        response = requests.put("http://169.254.169.254/latest/api/token", headers=headers)
-        response.raise_for_status()
-        return response.text
-    except requests.RequestException as e:
+        return _imds_request(
+            "PUT",
+            "http://169.254.169.254/latest/api/token",
+            headers=headers,
+        )
+    except (urllib3.exceptions.HTTPError, UnicodeDecodeError) as e:
         logger.error(f"Failed to get IMDSv2 token: {e}")
         return None
 
 def get_credentials(role_name, token):
     headers = {"X-aws-ec2-metadata-token": token}
     try:
-        response = requests.get(f"{IMDS_URL}{role_name}", headers=headers)
-        response.raise_for_status()
-        return json.loads(response.text)
-    except (requests.RequestException, json.JSONDecodeError) as e:
+        return json.loads(_imds_request("GET", f"{IMDS_URL}{role_name}", headers=headers))
+    except (urllib3.exceptions.HTTPError, UnicodeDecodeError, json.JSONDecodeError) as e:
         logger.error(f"Failed to get credentials: {e}")
         return None
 
@@ -64,10 +88,12 @@ def get_secret(secret_name, region_name, aws_access_key_id, aws_secret_access_ke
 def get_region(token):
     headers = {"X-aws-ec2-metadata-token": token}
     try:
-        response = requests.get("http://169.254.169.254/latest/meta-data/placement/region", headers=headers)
-        response.raise_for_status()
-        return response.text
-    except requests.RequestException as e:
+        return _imds_request(
+            "GET",
+            "http://169.254.169.254/latest/meta-data/placement/region",
+            headers=headers,
+        )
+    except (urllib3.exceptions.HTTPError, UnicodeDecodeError) as e:
         logger.error(f"Failed to get region: {e}")
         return None
 
@@ -88,8 +114,8 @@ def handle_client(conn, addr):
             # Get IAM role name
             headers = {"X-aws-ec2-metadata-token": token}
             try:
-                role_name = requests.get(IMDS_URL, headers=headers).text
-            except requests.RequestException as e:
+                role_name = _imds_request("GET", IMDS_URL, headers=headers)
+            except (urllib3.exceptions.HTTPError, UnicodeDecodeError) as e:
                 logger.error(f"Failed to get IAM role name: {e}")
                 response = ParentResponse("error", "Failed to get IAM role name")
                 conn.send(json.dumps(response.__dict__).encode())
@@ -133,8 +159,8 @@ def handle_client(conn, addr):
 
             headers = {"X-aws-ec2-metadata-token": token}
             try:
-                role_name = requests.get(IMDS_URL, headers=headers).text
-            except requests.RequestException as e:
+                role_name = _imds_request("GET", IMDS_URL, headers=headers)
+            except (urllib3.exceptions.HTTPError, UnicodeDecodeError) as e:
                 logger.error(f"Failed to get IAM role name: {e}")
                 response = ParentResponse("error", "Failed to get IAM role name")
                 conn.send(json.dumps(response.__dict__).encode())

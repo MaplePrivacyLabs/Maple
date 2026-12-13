@@ -50,6 +50,28 @@ class NativeLocalizationTests(unittest.TestCase):
             subprocess.run([sys.executable, "-B", str(COMPONENT / "scripts/macos-debug-plist.py"), str(path)], check=True, env=environment)
             self.assert_resources(path, self.base["CFBundleName"])
 
+    def test_flags_override_is_public_managed_debug_config(self):
+        debug = module("debug_plist", "macos-debug-plist.py")
+        environment = {
+            "MAPLE_DEBUG_BUNDLE_ID": "cloud.opensecret.maple.agent.local.test",
+            "XDG_CONFIG_HOME": "/test/config",
+            "XDG_DATA_HOME": "/test/data",
+            "MAPLE_API_KEY": "must-stay-private",
+            "MAPLE_FORCE_FEATURE_FLAGS": "test_feature",
+        }
+        for url in (None, "http://127.0.0.1:41234", "https://flags.example.com"):
+            with self.subTest(url=url):
+                if url is not None:
+                    environment["MAPLE_FLAGS_URL"] = url
+                configured = debug.configure(self.base, environment)
+                public = plistlib.loads(plistlib.dumps(configured))["LSEnvironment"]
+                self.assertEqual(public.get("MAPLE_FLAGS_URL"), url)
+                self.assertEqual(public["MAPLE_API_KEY"], "")
+                self.assertNotIn("MAPLE_FORCE_FEATURE_FLAGS", public)
+
+        # Rebuilding for an unmanaged profile must clear the previous routing.
+        self.assertNotIn("LSEnvironment", debug.configure(configured, {"MAPLE_FLAGS_URL": url}))
+
     def test_release_generator_preserves_language_metadata(self):
         release = module("release_info", "release-info.py")
         with tempfile.TemporaryDirectory(prefix="maple-i18n-native-metadata-") as temporary:

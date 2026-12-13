@@ -61,13 +61,34 @@ impl PlatformPasswordResetRequest {
         .map_err(PlatformPasswordResetError::DatabaseError)
     }
 
-    pub fn mark_as_reset(&self, conn: &mut PgConnection) -> Result<(), PlatformPasswordResetError> {
-        diesel::update(platform_password_reset_requests::table)
-            .filter(platform_password_reset_requests::id.eq(self.id))
-            .set(platform_password_reset_requests::is_reset.eq(true))
-            .execute(conn)
-            .map(|_| ())
-            .map_err(PlatformPasswordResetError::DatabaseError)
+    /// Recheck the exact proof under the account lock. The database clock
+    /// matters here because verification and password hashing precede the lock.
+    pub(crate) fn consume_with_siblings(&self, conn: &mut PgConnection) -> QueryResult<bool> {
+        use platform_password_reset_requests as resets;
+        let claimed = diesel::update(
+            resets::table
+                .filter(resets::id.eq(self.id))
+                .filter(resets::platform_user_id.eq(self.platform_user_id))
+                .filter(resets::hashed_secret.eq(&self.hashed_secret))
+                .filter(resets::encrypted_code.eq(&self.encrypted_code))
+                .filter(resets::is_reset.eq(false))
+                .filter(resets::expiration_time.gt(diesel::dsl::sql::<
+                    diesel::sql_types::Timestamptz,
+                >("clock_timestamp()"))),
+        )
+        .set(resets::is_reset.eq(true))
+        .execute(conn)?;
+        if claimed != 1 {
+            return Ok(false);
+        }
+        diesel::update(
+            resets::table
+                .filter(resets::platform_user_id.eq(self.platform_user_id))
+                .filter(resets::is_reset.eq(false)),
+        )
+        .set(resets::is_reset.eq(true))
+        .execute(conn)?;
+        Ok(true)
     }
 
     pub fn is_expired(&self) -> bool {

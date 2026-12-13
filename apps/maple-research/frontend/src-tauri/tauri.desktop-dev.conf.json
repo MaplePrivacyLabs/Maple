@@ -30,47 +30,6 @@
           ],
           "permissions": [
             "core:default",
-            "fs:default",
-            {
-              "identifier": "fs:allow-read-file",
-              "allow": [
-                {
-                  "path": "$APPCONFIG/**"
-                }
-              ]
-            },
-            {
-              "identifier": "fs:allow-write-file",
-              "allow": [
-                {
-                  "path": "$APPCONFIG/**"
-                }
-              ]
-            },
-            {
-              "identifier": "fs:allow-create",
-              "allow": [
-                {
-                  "path": "$APPCONFIG/**"
-                }
-              ]
-            },
-            {
-              "identifier": "fs:allow-exists",
-              "allow": [
-                {
-                  "path": "$APPCONFIG/**"
-                }
-              ]
-            },
-            {
-              "identifier": "fs:allow-mkdir",
-              "allow": [
-                {
-                  "path": "$APPCONFIG"
-                }
-              ]
-            },
             {
               "identifier": "opener:allow-open-url",
               "allow": [
@@ -100,7 +59,6 @@
                 }
               ]
             },
-            "sign-in-with-apple:default",
             "deep-link:allow-get-current"
           ]
         }

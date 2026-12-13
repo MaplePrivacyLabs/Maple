@@ -6,6 +6,9 @@ license.workspace = true
 publish = false
 description = "Synthetic full-schema Maple local-store regression measurements"
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true

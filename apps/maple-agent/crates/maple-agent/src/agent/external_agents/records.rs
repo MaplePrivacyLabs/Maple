@@ -1,9 +1,7 @@
 //! Each external agent's record in its task's session, which outlives
-//! Maple's process. The agent's own session lives on with its vendor; the
-//! record keeps which agent it belongs to, so after a restart `agent_send`
-//! opens it again instead of the task forgetting the agent. Paseo keeps its
-//! agents the same way. A record is an entry the model and the transcript
-//! never see, and it goes with the task.
+//! Maple's process. The record points to the vendor's session or a Maple
+//! subagent's hidden child task so `agent_send` can reopen it after a restart.
+//! A record stays with the parent and is hidden from the model and transcript.
 
 use std::collections::HashMap;
 use std::path::PathBuf;

@@ -1,6 +1,6 @@
 ---
 name: develop-opensecret
-description: Set up and implement the OpenSecret backend using its pinned component shell, isolated local state, SQL migrations, provider stack, and owned API/provider contracts.
+description: Develop the OpenSecret Rust backend, including local setup, migrations and database ownership.
 ---
 
 # Develop OpenSecret
@@ -17,19 +17,15 @@ From the monorepo root, initialize the public dependency before builds/tests:
 ```sh
 git submodule update --init --recursive -- services/opensecret/privatemode-public
 cd services/opensecret
-OPENSECRET_DEV_CONTAINERS=0 nix develop --no-update-lock-file '.?submodules=1'
+OPENSECRET_DEV_POSTGRES=0 OPENSECRET_DEV_ENV=0 OPENSECRET_DEV_CONTAINERS=0 \
+  nix develop --no-update-lock-file '.?submodules=1'
 ```
 
-This is one Rust package. `nitro-toolkit/` is tracked backend source, not a
-submodule. The shell can reuse/start PostgreSQL, create missing `.env`, and
-change Linux container state. Read [shell controls](../../../services/opensecret/docs/dev-shell.md)
-before pure checks or concurrent startup. Keep private local state ignored;
-never aim local migrations/tests at shared or remote databases.
-
-For pure checks disable all hooks with `OPENSECRET_DEV_POSTGRES=0`,
-`OPENSECRET_DEV_ENV=0`, and `OPENSECRET_DEV_CONTAINERS=0` before `nix develop`.
-The pre-commit hook does this for backend formatting/Clippy/tests; database,
-client, Nix/build, EIF and PCR evidence are separate.
+These guards prevent PostgreSQL reuse or startup, `.env` creation and
+Linux container setup. For pure CI checks use `'.?submodules=1#ci'`.
+See [shell controls](../../../services/opensecret/docs/dev-shell.md)
+before standalone startup. Confirm database ownership separately.
+`nitro-toolkit/` is tracked source.
 
 ## Prepare and run the local stack
 
@@ -38,10 +34,13 @@ and `.env.sample`/startup source. On Linux x86_64, build and run Continuum with
 the [x86_64 proxy recipe](../../../services/opensecret/docs/local-linux-x86_64-proxy.md).
 When state is externally owned, use its
 commands and generated configuration instead of recreating standalone defaults.
-Run `just diesel-migration-run-local` against the identified local DB before
-backend startup. `src/migrations.rs` is application-data logic, not Diesel.
-For schema work create a new reversible migration with the owning recipe and
-regenerate `src/models/schema.rs`; do not rewrite deployed history.
+For standalone setup, [verify the local database](../../../services/opensecret/docs/dev-shell.md#verify-the-local-database)
+before `just diesel-migration-run-local` and backend startup.
+`src/migrations.rs` handles application data separately.
+
+For schema changes, use `just diesel-migration-generate <name>` and write
+reversible up/down SQL. Apply it locally and review the regenerated
+`src/models/schema.rs`. Preserve deployed migration history.
 
 Provider credentials are resolved by explicit service-owned SecretSpec check/
 run recipes; reuse the supported keyring login and never copy values into

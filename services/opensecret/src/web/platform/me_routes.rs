@@ -19,7 +19,7 @@ use tokio::spawn;
 use tracing::error;
 use validator::Validate;
 
-use super::common::{MeResponse, OrgResponse, PlatformUserResponse};
+use super::common::{MeResponse, PlatformUserResponse};
 
 #[derive(Deserialize, Clone, Validate)]
 pub struct PlatformChangePasswordRequest {
@@ -78,37 +78,7 @@ async fn get_platform_user(
         }
     };
 
-    // Get user's organization memberships
-    let memberships = match data
-        .db
-        .get_all_org_memberships_for_platform_user(platform_user.uuid)
-    {
-        Ok(memberships) => memberships,
-        Err(e) => {
-            error!("Error fetching organization memberships: {:?}", e);
-            return Err(ApiError::InternalServerError);
-        }
-    };
-
-    // Create the list of organizations with roles
-    let organizations = memberships
-        .into_iter()
-        .filter_map(|membership| {
-            let org_id = membership.org_id;
-
-            // Fetch the organization details
-            match data.db.get_org_by_id(org_id) {
-                Ok(org) => Some(OrgResponse {
-                    id: org.uuid,
-                    name: org.name,
-                }),
-                Err(e) => {
-                    error!("Error fetching organization {}: {:?}", org_id, e);
-                    None // Skip this organization but continue processing others
-                }
-            }
-        })
-        .collect::<Vec<_>>();
+    let organizations = super::access::organizations(&data, platform_user.uuid)?;
 
     // Create the platform user response object
     let user = PlatformUserResponse {
@@ -207,6 +177,8 @@ pub async fn platform_change_password(
         error!("Platform password change request validation failed");
         return Err(ApiError::BadRequest);
     }
+
+    crate::web::password_policy::validate_password(&change_request.new_password)?;
 
     // Check if user is an OAuth-only user
     if platform_user.password_enc.is_none() {

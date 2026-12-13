@@ -1,9 +1,9 @@
 # Maple Agent import
 
-Maple Agent is the GPUI desktop-v2 prototype under `apps/maple-agent/`.
-Research remains the shipped React/Tauri application under
-`apps/maple-research/`. SDK and proxy source are shared; the two application
-runtimes, state directories, build graphs, and update discovery stay distinct.
+This is a September 2026 import record. For current Maple Work development
+see the [component guide](../apps/maple-agent/AGENTS.md), the
+[SDK consumer policy](sdk-publishing.md#consumer-version-policy) and
+[Work updates](../apps/maple-agent/docs/updates.md).
 
 ## Preserved source boundary
 
@@ -23,37 +23,15 @@ preserves upstream history rather than flattening it into a squash commit.
 
 ## Integration
 
-- The GPUI SDK fork is replaced by the canonical catalog API and its boolean capability
-  contract. Agent now selects the published `maple-sdk` independently while
-  consuming the local `maple-proxy` library. Local SDK links remain supported
-  by the [consumer version policy](sdk-publishing.md#consumer-version-policy);
-  [SDK publication](sdk-publishing.md) has its own protected manual workflow.
-- Keep the GPUI component's Cargo/Nix environment and, at import time, its
-  internal `maple-gpui` binary name (since renamed to package `maple-agent-app`,
-  executable `maple-agent`). Root commands, CI, and agent guidance route to the component.
-  Linux exposes pure Nix packages; macOS uses the Nix development shell plus
-  full Xcode, because the pinned pure Swift/SDK combination cannot build CUA.
-- Root CI replaces the inactive nested workflows. PR builds use read-only
-  tokens and no signing/deployment credentials. Shared Rust runtime changes
-  select both consuming applications.
-- An external workspace manager may provide a launcher, service configuration,
-  and isolated config/data. Preserve its selected paths and lifecycle rather
-  than borrowing a legacy GPUI checkout's state. Only one proxy process may
-  own the selected port.
-- Agent discovers only stable `maple-agent-vX.Y.Z` releases and displays a
-  link. It cannot mistake Research's `vX.Y.Z` releases for Agent updates.
-  Incomplete or failed release scans suppress the banner.
+The import kept GPUI and Research in separate build graphs and retained
+Research's GitHub Release identity. The original proposal to discover Agent
+releases by tag has been superseded. Work uses signed feeds and builds against
+the in-tree SDK and proxy.
 
-The Agent release namespace is reserved, with no publisher activated here.
-Before official distribution, establish packaging/signing and a dedicated
-publisher. Every future Agent release must use `make_latest: false` so it
-does not move Research's global GitHub latest pointer. This import does not
-create releases or change existing Research signing, updater URLs, or Pages.
+## Upstream work at import
 
-## Ongoing upstream work
-
-The initial import includes master only. These source PRs remain separate
-follow-up work; this import does not merge, close, or rewrite them:
+These branches were outside the captured master history. The table records
+their status at import only.
 
 | PR | Branch and dependency | Captured head | Follow-up |
 | --- | --- | --- | --- |

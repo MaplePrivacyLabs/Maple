@@ -289,6 +289,21 @@ for recovery_suite in \
   recovery_count=$((recovery_count + selected_count))
 done
 
+cargo test --locked --all-features email_verification_route_tests::db_ \
+  -- --ignored --list >"$workdir/email-verification-route-tests.list"
+verification_count="$(awk '/^email_verification_route_tests::db_.*: test$/ { count++ }
+  END { print count + 0 }' "$workdir/email-verification-route-tests.list")"
+test "$verification_count" -eq 1
+cargo test --locked --all-features email_verification_route_tests::db_ \
+  -- --ignored --test-threads=1 --nocapture 2>&1 \
+  | tee "$workdir/email-verification-route-tests.log"
+if grep -qi 'skipping:' "$workdir/email-verification-route-tests.log"; then
+  printf 'Email verification route test output contained a skip marker\n' >&2
+  exit 1
+fi
+grep -Eq "test result: ok\\. ${verification_count} passed; 0 failed; 0 ignored;" \
+  "$workdir/email-verification-route-tests.log"
+
 assert_database_identity
 assert_migration_count
 tests_passed=1

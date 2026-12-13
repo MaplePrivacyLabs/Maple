@@ -46,7 +46,8 @@ function CreditBalanceCard({ balance }: { balance: number }) {
           </p>
           <p className="text-xs text-muted-foreground mt-1">
             {!isMobile() && "$1 per 1,000 credits • "}
-            Extends your subscription when plan credits run out
+            Extends your subscription when plan credits run out. Credits don't expire and require an
+            active subscription to use.
           </p>
         </div>
       </div>
@@ -373,7 +374,8 @@ export function ApiCreditsSection({ showSuccessMessage = false }: ApiCreditsSect
         </div>
 
         <p className="text-xs text-muted-foreground mt-3">
-          Minimum purchase: {MIN_PURCHASE_CREDITS.toLocaleString()} credits (${MIN_PURCHASE_AMOUNT})
+          Minimum purchase: {MIN_PURCHASE_CREDITS.toLocaleString()} credits (${MIN_PURCHASE_AMOUNT}
+          ). Extra credits don't expire and require an active subscription to use.
         </p>
       </Card>
     </div>

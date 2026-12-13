@@ -61,7 +61,7 @@ async function digestTranscript(
         transcript.challenge,
         transcript.clientPublicKey,
         transcript.serverPublicKey
-      )
+      ) as BufferSource
     )
   );
 }
@@ -74,9 +74,11 @@ async function hkdf(
   subtle: SubtleCrypto
 ): Promise<Uint8Array> {
   try {
-    const key = await subtle.importKey("raw", inputKeyMaterial, "HKDF", false, ["deriveBits"]);
+    const key = await subtle.importKey("raw", inputKeyMaterial as BufferSource, "HKDF", false, [
+      "deriveBits"
+    ]);
     const bits = await subtle.deriveBits(
-      { name: "HKDF", hash: "SHA-256", salt, info },
+      { name: "HKDF", hash: "SHA-256", salt: salt as BufferSource, info: info as BufferSource },
       key,
       length * 8
     );
@@ -93,12 +95,20 @@ async function hkdfExpandPrk(
 ): Promise<Uint8Array> {
   requireLength(prk, TRAFFIC_KEY_BYTES, "Transport v2 traffic key");
   try {
-    const key = await subtle.importKey("raw", prk, { name: "HMAC", hash: "SHA-256" }, false, [
-      "sign"
-    ]);
+    const key = await subtle.importKey(
+      "raw",
+      prk as BufferSource,
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"]
+    );
     // One SHA-256 block is enough for the 32-byte record subkey. This is
     // RFC 5869 HKDF-Expand T(1) = HMAC(PRK, info || 0x01).
-    const block = await subtle.sign("HMAC", key, concatBytes(info, new Uint8Array([1])));
+    const block = await subtle.sign(
+      "HMAC",
+      key,
+      concatBytes(info, new Uint8Array([1])) as BufferSource
+    );
     return new Uint8Array(block);
   } catch {
     throw new TransportV2ProtocolError("Transport v2 record-key derivation failed.");

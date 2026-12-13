@@ -8,6 +8,20 @@ proves possession of the endpoint Ed25519 key over a versioned fixed-schema
 message. Client and service have matching copies of `remote_registration_v1.json`
 with independent fixture tests; they are not a single shared source file.
 
+All four operations and each new relay admission require a current paid Maple
+subscription. Accounts with email also need a current verified address. Guests
+without email still need the paid subscription. Purchased API credits do not
+qualify a free account, and an exhausted chat allowance does not disable a paid
+account's remote access. Hosted Dev also requires internal access. The backend
+checks eligibility again on every request, including lease refreshes.
+
+The four JWT operations share a separate allowance of 180 requests per account
+in a rolling minute per backend process. Each active device normally renews
+once per minute. An unverified or free account receives 403. Missing billing
+configuration, an unavailable billing service or a two-second plan lookup
+timeout returns 503. The standard application 429 and `Retry-After` apply to
+rate-limited requests. None of these calls consume the inference rate limit.
+
 Device leases expire after 15 minutes; active daemons refresh every minute. A
 pairing window lasts at most five minutes and repeated registration of the same
 window does not extend its saved expiry. Admission handles are random 256-bit
@@ -39,9 +53,18 @@ cloud state from silently enrolling a controller.
 It accepts only a dedicated relay-to-service bearer credential and the
 relay-authenticated endpoint in **`X-Iroh-NodeId`**, the actual header emitted by
 `iroh-relay 1.3.0` (that version's nearby documentation names a different header).
-A current encrypted device lease for that exact key allows admission. Success is
-HTTP 200 with the literal body `true`; all denial paths fail closed. No credential
-means all relay admission is denied. Clients never receive the relay credential.
+The callback requires a current encrypted device lease for that exact key,
+an unambiguous owner in the expected project and the same account eligibility
+as enrollment. It checks at most 64 candidate records and performs at most one
+plan lookup per callback. The two-second callback deadline covers both database
+and service lookups. A lease must still be valid when the check finishes.
+
+Each process admits up to 1,200 authenticated relay callbacks per rolling minute,
+up to 120 per device owner per rolling minute, with up to 16 checks in flight.
+An unauthenticated request cannot spend those allowances. Success is HTTP 200
+with the literal body `true`. Denials, including dependency failure, missing
+configuration and throttling, return HTTP 403 with the literal body `false`.
+Clients never receive the relay credential.
 
 For a future deployment, provision `maple_remote_relay_auth_v1` through the
 existing KMS-encrypted enclave-secret mechanism. Its authenticated plaintext is:

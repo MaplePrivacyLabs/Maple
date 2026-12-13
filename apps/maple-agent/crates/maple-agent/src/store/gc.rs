@@ -184,6 +184,16 @@ impl Store {
             if children {
                 return Err(StoreError::Conflict);
             }
+            // Leave the parent's row until each child's bounded collector
+            // has removed its source and owned files.
+            let has_child: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE parent_task_id=?1)",
+                [task],
+                |row| row.get(0),
+            )?;
+            if has_child {
+                return Err(StoreError::Busy);
+            }
             let rows = tx.execute(
                 "DELETE FROM tasks WHERE id=?1 AND account_id=?2 AND deleted_ms IS NOT NULL",
                 params![task, account.0],

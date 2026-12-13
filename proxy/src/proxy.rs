@@ -6,7 +6,11 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use futures::{future::BoxFuture, Stream, StreamExt};
+use futures_core::Stream;
+use futures_util::{
+    future::{self, BoxFuture, Either},
+    stream, StreamExt,
+};
 use maple_sdk::{
     client::OpenSecretResponseBody, ClientApp, OpenSecretClient, Result as OpenSecretResult,
     TransportV2CacheNamespaceRoot,
@@ -348,47 +352,47 @@ fn is_unsafe_response_header(name: &HeaderName) -> bool {
 }
 
 fn stream_with_timeouts(
-    mut stream: OpenSecretResponseBody,
+    stream: OpenSecretResponseBody,
     stream_idle_timeout: Duration,
     request_deadline: Option<Instant>,
 ) -> Pin<Box<dyn Stream<Item = Result<Bytes, io::Error>> + Send>> {
-    Box::pin(async_stream::stream! {
-        loop {
-            let idle_deadline = tokio::time::sleep(stream_idle_timeout).deadline();
-            let (deadline, message) = match request_deadline {
-                Some(deadline) if deadline <= idle_deadline =>
-                    (deadline, "Maple backend request timed out"),
-                _ => (idle_deadline, "Maple backend response stream timed out"),
-            };
-            let chunk_result = tokio::select! {
-                // An expired total deadline wins even if buffered body data is
-                // ready, including when the downstream consumer resumes late.
-                biased;
-                _ = tokio::time::sleep_until(deadline) => {
-                    error!("{message}");
-                    drop(stream);
-                    yield Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        message,
-                    ));
-                    break;
-                },
-                chunk = stream.next() => match chunk {
-                    Some(chunk_result) => chunk_result,
-                    None => break,
-                },
-            };
-
-            match chunk_result {
-                Ok(bytes) => yield Ok(bytes),
-                Err(error) => {
-                    error!("OpenSecret response stream failed: {}", error);
-                    yield Err(io::Error::other("Maple backend response stream failed"));
-                    break;
-                }
+    Box::pin(stream::unfold(Some(stream), move |state| async move {
+        let mut stream = state?;
+        let idle_deadline = tokio::time::sleep(stream_idle_timeout).deadline();
+        let (deadline, message) = match request_deadline {
+            Some(deadline) if deadline <= idle_deadline => {
+                (deadline, "Maple backend request timed out")
             }
+            _ => (idle_deadline, "Maple backend response stream timed out"),
+        };
+        let next_chunk = {
+            // An expired total deadline wins even if buffered body data is
+            // ready, including when the downstream consumer resumes late.
+            // `future::select` polls its left future first.
+            let sleep = std::pin::pin!(tokio::time::sleep_until(deadline));
+            match future::select(sleep, stream.next()).await {
+                Either::Left(_) => None,
+                Either::Right((chunk, _)) => Some(chunk),
+            }
+        };
+        let Some(chunk) = next_chunk else {
+            error!("{message}");
+            drop(stream);
+            return Some((Err(io::Error::new(io::ErrorKind::TimedOut, message)), None));
+        };
+        match chunk {
+            Some(Ok(bytes)) => Some((Ok(bytes), Some(stream))),
+            Some(Err(error)) => {
+                error!("OpenSecret response stream failed: {}", error);
+                drop(stream);
+                Some((
+                    Err(io::Error::other("Maple backend response stream failed")),
+                    None,
+                ))
+            }
+            None => None,
         }
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -425,12 +429,13 @@ mod tests {
 
     #[test]
     fn host_application_identity_reaches_the_proxy_sdk_client() {
-        use clap::Parser;
-
-        let standalone = Config::try_parse_from(["maple-proxy"]).unwrap();
         let embedded = Config::new("127.0.0.1".into(), 0, "http://localhost:3000".into());
         let cases = [
-            (standalone, Some(ClientApp::Proxy)),
+            #[cfg(feature = "cli")]
+            (
+                <Config as clap::Parser>::try_parse_from(["maple-proxy"]).unwrap(),
+                Some(ClientApp::Proxy),
+            ),
             (embedded.clone(), None),
             (
                 embedded.clone().with_client_app(ClientApp::Chat),
@@ -514,7 +519,7 @@ mod tests {
         headers: &[(&str, &str)],
         chunks: Vec<Bytes>,
     ) -> http::Response<OpenSecretResponseBody> {
-        let body: OpenSecretResponseBody = Box::pin(futures::stream::iter(
+        let body: OpenSecretResponseBody = Box::pin(stream::iter(
             chunks.into_iter().map(Ok::<_, maple_sdk::Error>),
         ));
         let mut response = http::Response::new(body);
@@ -890,11 +895,11 @@ mod tests {
     async fn non_streaming_body_uses_original_request_deadline_and_drops_without_retry() {
         let dropped = Arc::new(AtomicBool::new(false));
         let guard = DropMarker(Arc::clone(&dropped));
-        let body: OpenSecretResponseBody = Box::pin(async_stream::stream! {
+        let body: OpenSecretResponseBody = Box::pin(stream::once(async move {
             let _guard = guard;
             tokio::time::sleep(Duration::from_millis(600)).await;
-            yield Ok(Bytes::from_static(b"{}"));
-        });
+            Ok(Bytes::from_static(b"{}"))
+        }));
         let mut upstream = http::Response::new(body);
         upstream
             .headers_mut()
@@ -935,13 +940,10 @@ mod tests {
     async fn timely_non_streaming_chunks_do_not_extend_the_total_deadline() {
         let dropped = Arc::new(AtomicBool::new(false));
         let guard = DropMarker(Arc::clone(&dropped));
-        let body: OpenSecretResponseBody = Box::pin(async_stream::stream! {
-            let _guard = guard;
-            loop {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                yield Ok(Bytes::from_static(b"chunk"));
-            }
-        });
+        let body: OpenSecretResponseBody = Box::pin(stream::unfold(guard, |guard| async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Some((Ok(Bytes::from_static(b"chunk")), guard))
+        }));
         let mut stream = stream_with_timeouts(
             body,
             Duration::from_secs(5),
@@ -960,7 +962,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn expired_deadline_rejects_ready_body_when_consumer_resumes() {
         let body: OpenSecretResponseBody =
-            Box::pin(futures::stream::iter([Ok(Bytes::from_static(b"ready"))]));
+            Box::pin(stream::iter([Ok(Bytes::from_static(b"ready"))]));
         let mut stream = stream_with_timeouts(
             body,
             Duration::from_secs(5),
@@ -975,12 +977,19 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn sse_remains_incremental_beyond_request_deadline() {
-        let body: OpenSecretResponseBody = Box::pin(async_stream::stream! {
-            for chunk in [b"data: first\n\n".as_slice(), b"data: second\n\n", b"data: [DONE]\n\n"] {
+        let body: OpenSecretResponseBody = Box::pin(stream::unfold(
+            [
+                b"data: first\n\n".as_slice(),
+                b"data: second\n\n",
+                b"data: [DONE]\n\n",
+            ]
+            .into_iter(),
+            |mut iter| async move {
+                let chunk = iter.next()?;
                 tokio::time::sleep(Duration::from_millis(600)).await;
-                yield Ok(Bytes::from_static(chunk));
-            }
-        });
+                Some((Ok(Bytes::from_static(chunk)), iter))
+            },
+        ));
         let mut upstream = http::Response::new(body);
         upstream.headers_mut().insert(
             header::CONTENT_TYPE,
@@ -1004,12 +1013,22 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn default_stream_idle_budget_preserves_backend_timeout_error() {
         let config = Config::new("127.0.0.1".into(), 8080, "http://localhost:3000".into());
-        let body: OpenSecretResponseBody = Box::pin(async_stream::stream! {
-            yield Ok(Bytes::from_static(b"data: {\"choices\":[]}\n\n"));
-            // Backend provider reads may now wait five minutes before reporting failure.
-            tokio::time::sleep(Duration::from_secs(300)).await;
-            yield Ok(Bytes::from_static(b"data: {\"error\":{\"code\":\"upstream_timeout\"}}\n\n"));
-        });
+        let body: OpenSecretResponseBody = Box::pin(stream::unfold(0u8, |step| async move {
+            match step {
+                0 => Some((Ok(Bytes::from_static(b"data: {\"choices\":[]}\n\n")), 1)),
+                1 => {
+                    // Backend provider reads may now wait five minutes before reporting failure.
+                    tokio::time::sleep(Duration::from_secs(300)).await;
+                    Some((
+                        Ok(Bytes::from_static(
+                            b"data: {\"error\":{\"code\":\"upstream_timeout\"}}\n\n",
+                        )),
+                        2,
+                    ))
+                }
+                _ => None,
+            }
+        }));
         let mut upstream = http::Response::new(body);
         upstream
             .headers_mut()
@@ -1038,11 +1057,11 @@ mod tests {
         let config = Config::new("127.0.0.1".into(), 8080, "http://localhost:3000".into());
         let dropped = Arc::new(AtomicBool::new(false));
         let guard = DropMarker(Arc::clone(&dropped));
-        let body: OpenSecretResponseBody = Box::pin(async_stream::stream! {
+        let body: OpenSecretResponseBody = Box::pin(stream::once(async move {
             let _guard = guard;
             std::future::pending::<()>().await;
-            yield Ok(Bytes::new());
-        });
+            Ok(Bytes::new())
+        }));
         let started = Instant::now();
         let mut stream = stream_with_timeouts(body, config.stream_idle_timeout(), None);
         assert_eq!(
@@ -1058,11 +1077,18 @@ mod tests {
     async fn dropping_downstream_body_releases_pending_upstream() {
         let dropped = Arc::new(AtomicBool::new(false));
         let guard = DropMarker(Arc::clone(&dropped));
-        let body: OpenSecretResponseBody = Box::pin(async_stream::stream! {
-            let _guard = guard;
-            yield Ok(Bytes::from_static(b"first"));
-            std::future::pending::<()>().await;
-        });
+        let body: OpenSecretResponseBody = Box::pin(stream::unfold(
+            (Some(guard), false),
+            |(guard, sent)| async move {
+                if !sent {
+                    Some((Ok(Bytes::from_static(b"first")), (guard, true)))
+                } else {
+                    let _guard = guard;
+                    std::future::pending::<()>().await;
+                    None
+                }
+            },
+        ));
         let response = build_downstream_response(
             http::Response::new(body),
             Duration::from_secs(300),
@@ -1169,7 +1195,7 @@ mod tests {
     #[tokio::test]
     async fn response_stream_reports_idle_timeout() {
         let backend_stream: OpenSecretResponseBody =
-            Box::pin(futures::stream::pending::<OpenSecretResult<Bytes>>());
+            Box::pin(stream::pending::<OpenSecretResult<Bytes>>());
         let mut stream = stream_with_timeouts(backend_stream, Duration::from_millis(1), None);
 
         let error = tokio::time::timeout(Duration::from_secs(1), stream.next())

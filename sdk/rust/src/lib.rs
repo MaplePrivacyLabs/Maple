@@ -5,10 +5,13 @@ mod client_app;
 pub mod crypto;
 pub mod error;
 pub mod pcr;
+#[cfg(feature = "push")]
 pub mod push;
+mod release_verification;
 pub mod remote;
 pub mod session;
 pub mod system_one;
+mod tls;
 pub mod types;
 
 mod transport_v2;
@@ -21,6 +24,11 @@ pub use client::{
 pub use client_app::ClientApp;
 pub use error::{Error, Result};
 pub use pcr::{Pcr0Environment, Pcr0TrustPolicy};
+#[cfg(feature = "push")]
 pub use push::*;
+pub use release_verification::{
+    ReleaseBundleSource, ReleaseVerificationIdentity, ReleaseVerificationOutcome,
+    ReleaseVerificationResult, ReleaseVerifier,
+};
 pub use system_one::*;
 pub use types::*;

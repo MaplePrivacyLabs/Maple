@@ -36,6 +36,13 @@ use std::{
 use uuid::Uuid;
 
 const DEFAULT_MAX_KEYS: usize = 10_000;
+/// Bounded number of buckets sampled when evicting under capacity pressure so a
+/// saturated table never performs an O(max_keys) mutex scan. Rust's `HashMap`
+/// uses per-process randomized SipHash order, so taking the first N entries
+/// acts as a uniform sample across keys.
+const EVICTION_SAMPLE_LIMIT: usize = 64;
+/// Minimum interval between full-table expiry sweeps on capacity pressure.
+const EXPIRY_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 
 const INFERENCE_WINDOW: Duration = Duration::from_secs(60);
 const DEFAULT_INFERENCE_RPM: usize = 100;
@@ -55,6 +62,7 @@ const PASSWORD_RESET_REQUEST_POLICY: Policy = Policy {
     window: Duration::from_secs(60 * 60),
     cooldown: None,
     max_keys: PASSWORD_RESET_MAX_KEYS,
+    evict_unblocked_on_full: false,
 };
 
 const PASSWORD_RESET_ATTEMPT_POLICY: Policy = Policy {
@@ -64,6 +72,7 @@ const PASSWORD_RESET_ATTEMPT_POLICY: Policy = Policy {
     // One key per reset request: at most the request limit per account per
     // hour, for a day.
     max_keys: PASSWORD_RESET_MAX_KEYS,
+    evict_unblocked_on_full: false,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -74,8 +83,14 @@ pub(crate) struct Policy {
     /// How long a key stays blocked after it reaches the limit. `None` blocks
     /// only until the oldest admission leaves the window.
     pub(crate) cooldown: Option<Duration>,
-    /// Keys retained at once. A live key is never evicted to admit a new one.
+    /// Keys retained at once.
     pub(crate) max_keys: usize,
+    /// When `true` (best-effort operational limiters), capacity pressure evicts
+    /// a sampled lowest-pressure unblocked bucket (never actively blocked or
+    /// at-limit buckets) so throwaway-account floods cannot lock out callers
+    /// with 503. When `false` (security budgets such as password reset), no
+    /// unexpired bucket—even partially spent—is ever evicted.
+    pub(crate) evict_unblocked_on_full: bool,
 }
 
 /// What a limit is charged to. Deliberately not `Debug`: a scoped key is
@@ -123,11 +138,31 @@ struct Bucket {
     retain_until: Instant,
 }
 
+impl Bucket {
+    fn is_actively_blocked(&self, now: Instant) -> bool {
+        self.blocked_until.is_some_and(|until| until > now)
+    }
+
+    fn live_admissions(&self, now: Instant, window: Duration) -> usize {
+        // Timestamps are appended in monotonic order under the limiter lock.
+        let expired = self
+            .admitted
+            .partition_point(|time| now.saturating_duration_since(*time) >= window);
+        self.admitted.len() - expired
+    }
+}
+
+#[derive(Default)]
+struct TableState {
+    buckets: HashMap<Key, Bucket>,
+    last_sweep: Option<Instant>,
+}
+
 pub(crate) struct Limiter {
     name: &'static str,
     policy: Policy,
     limited: fn(Duration) -> ApiError,
-    buckets: Mutex<HashMap<Key, Bucket>>,
+    state: Mutex<TableState>,
 }
 
 impl Limiter {
@@ -140,7 +175,7 @@ impl Limiter {
             name,
             policy,
             limited: |retry_after| ApiError::RateLimited { retry_after },
-            buckets: Mutex::default(),
+            state: Mutex::default(),
         }
     }
 
@@ -161,22 +196,22 @@ impl Limiter {
     }
 
     fn check_inner(&self, key: Key, charge: bool) -> Result<(), ApiError> {
-        let mut buckets = self
-            .buckets
+        let mut state = self
+            .state
             .lock()
             .map_err(|_| ApiError::InternalServerError)?;
         // Sample time under the lock so concurrent admissions stay ordered.
-        self.admit(&mut buckets, key, Instant::now(), charge)
+        self.admit(&mut state, key, Instant::now(), charge)
     }
 
     fn admit(
         &self,
-        buckets: &mut HashMap<Key, Bucket>,
+        state: &mut TableState,
         key: Key,
         now: Instant,
         charge: bool,
     ) -> Result<(), ApiError> {
-        if !charge && !buckets.contains_key(&key) {
+        if !charge && !state.buckets.contains_key(&key) {
             return Ok(());
         }
         let Policy {
@@ -184,16 +219,50 @@ impl Limiter {
             window,
             cooldown,
             max_keys,
+            evict_unblocked_on_full,
         } = self.policy;
-        if !buckets.contains_key(&key) && buckets.len() >= max_keys {
-            // Reclaim only expired state. Evicting a live bucket would let new
-            // keys reset another key's limit or active block.
-            buckets.retain(|_, bucket| bucket.retain_until > now);
-            if buckets.len() >= max_keys {
-                return Err(ApiError::ServiceUnavailable);
+        if !state.buckets.contains_key(&key) && state.buckets.len() >= max_keys {
+            // Reclaim expired buckets via a rate-limited full sweep.
+            let should_sweep = state
+                .last_sweep
+                .is_none_or(|last| now.saturating_duration_since(last) >= EXPIRY_SWEEP_INTERVAL);
+            if should_sweep {
+                state.buckets.retain(|_, bucket| bucket.retain_until > now);
+                state.last_sweep = Some(now);
+            }
+            if state.buckets.len() >= max_keys {
+                if !evict_unblocked_on_full {
+                    return Err(ApiError::ServiceUnavailable);
+                }
+                // Never evict an actively blocked or at-limit bucket (that would
+                // let a flood reset an active rate limit), but sample a bounded
+                // slice of entries to evict the lowest-pressure unblocked bucket
+                // in O(1) time without scanning the entire map under the mutex.
+                let victim = state
+                    .buckets
+                    .iter()
+                    .take(EVICTION_SAMPLE_LIMIT)
+                    .filter_map(|(&existing_key, bucket)| {
+                        if bucket.is_actively_blocked(now) {
+                            return None;
+                        }
+                        let live = bucket.live_admissions(now, window);
+                        if live >= limit {
+                            return None;
+                        }
+                        Some((existing_key, live, bucket.retain_until))
+                    })
+                    .min_by_key(|&(_, live, retain_until)| (live, retain_until))
+                    .map(|(existing_key, _, _)| existing_key);
+
+                if let Some(victim_key) = victim {
+                    state.buckets.remove(&victim_key);
+                } else {
+                    return Err(ApiError::ServiceUnavailable);
+                }
             }
         }
-        let bucket = buckets.entry(key).or_insert_with(|| Bucket {
+        let bucket = state.buckets.entry(key).or_insert_with(|| Bucket {
             admitted: VecDeque::new(),
             blocked_until: None,
             retain_until: now,
@@ -249,6 +318,19 @@ pub(crate) struct RateLimits {
     /// Authenticated inference POSTs. One account shares one bucket across
     /// every inference route, keys and sessions.
     pub(crate) inference: Arc<Limiter>,
+    /// Background traffic must never consume the chat allowance.
+    pub(crate) model_catalog: Arc<Limiter>,
+    pub(crate) remote: Arc<Limiter>,
+    /// One process-wide budget for authenticated service callbacks, then
+    /// one per verified device owner before consulting billing.
+    pub(crate) relay_service: Arc<Limiter>,
+    pub(crate) relay_account: Arc<Limiter>,
+    pub(crate) tts: Arc<Limiter>,
+    pub(crate) transcription: Arc<Limiter>,
+    pub(crate) web: Arc<Limiter>,
+    pub(crate) platform_public: Arc<Limiter>,
+    pub(crate) platform_login: Arc<Limiter>,
+    pub(crate) platform_requests: Arc<Limiter>,
     /// Password-reset emails, per targeted user account. This also caps how
     /// many reset codes can be live for one account.
     pub(crate) password_reset_request: Arc<Limiter>,
@@ -276,6 +358,18 @@ impl RateLimits {
     }
 
     fn with_inference(rpm: usize, cooldown: Duration) -> Self {
+        let per_minute = |name, limit, max_keys| {
+            Arc::new(Limiter::new(
+                name,
+                Policy {
+                    limit,
+                    window: Duration::from_secs(60),
+                    cooldown: None,
+                    max_keys,
+                    evict_unblocked_on_full: true,
+                },
+            ))
+        };
         Self {
             inference: Arc::new(
                 Limiter::new(
@@ -285,12 +379,24 @@ impl RateLimits {
                         window: INFERENCE_WINDOW,
                         cooldown: Some(cooldown),
                         max_keys: DEFAULT_MAX_KEYS,
+                        evict_unblocked_on_full: true,
                     },
                 )
                 .with_limited_response(|retry_after| {
                     ApiError::InferenceRateLimited { retry_after }
                 }),
             ),
+            model_catalog: per_minute("model_catalog", 60, DEFAULT_MAX_KEYS),
+            // Each of up to 64 devices can refresh its lease once per minute.
+            remote: per_minute("remote", 180, DEFAULT_MAX_KEYS),
+            relay_service: per_minute("relay_service", 1_200, 1),
+            relay_account: per_minute("relay_account", 120, DEFAULT_MAX_KEYS),
+            tts: per_minute("tts", 60, DEFAULT_MAX_KEYS),
+            transcription: per_minute("transcription", 30, DEFAULT_MAX_KEYS),
+            web: per_minute("web", 60, DEFAULT_MAX_KEYS),
+            platform_public: per_minute("platform_public", 120, 1),
+            platform_login: per_minute("platform_login", 20, DEFAULT_MAX_KEYS),
+            platform_requests: per_minute("platform_requests", 120, DEFAULT_MAX_KEYS),
             password_reset_request: Arc::new(Limiter::new(
                 "password_reset_request",
                 PASSWORD_RESET_REQUEST_POLICY,
@@ -368,12 +474,13 @@ mod tests {
                 window,
                 cooldown: None,
                 max_keys,
+                evict_unblocked_on_full: true,
             },
         )
     }
 
     fn check_at(limiter: &Limiter, key: impl Into<Key>, now: Instant) -> Result<(), ApiError> {
-        limiter.admit(&mut limiter.buckets.lock().unwrap(), key.into(), now, true)
+        limiter.admit(&mut limiter.state.lock().unwrap(), key.into(), now, true)
     }
 
     fn inference_retry_seconds(result: Result<(), ApiError>) -> u64 {
@@ -508,6 +615,7 @@ mod tests {
                 window: INFERENCE_WINDOW,
                 cooldown: Some(INFERENCE_WINDOW),
                 max_keys: 1,
+                evict_unblocked_on_full: true,
             },
         );
         limiter.limited = |retry_after| ApiError::InferenceRateLimited { retry_after };
@@ -528,7 +636,7 @@ mod tests {
             30
         );
         check_at(&limiter, another, now + Duration::from_secs(90)).unwrap();
-        assert_eq!(limiter.buckets.lock().unwrap().len(), 1);
+        assert_eq!(limiter.state.lock().unwrap().buckets.len(), 1);
     }
 
     #[test]
@@ -554,7 +662,7 @@ mod tests {
             100
         );
         assert_eq!(
-            limiter.buckets.lock().unwrap()[&Key::account(account)]
+            limiter.state.lock().unwrap().buckets[&Key::account(account)]
                 .admitted
                 .len(),
             100
@@ -568,6 +676,39 @@ mod tests {
         }
         assert_eq!(parse_setting("100", 1000), Some(100));
         assert_eq!(parse_setting("1000", 1000), Some(1000));
+    }
+
+    #[test]
+    fn background_and_platform_limits_are_independent_of_inference() {
+        let limits = RateLimits::with_inference(1, INFERENCE_WINDOW);
+        let user = Uuid::new_v4();
+        let now = Instant::now();
+        for (limiter, limit) in [
+            (&limits.model_catalog, 60),
+            (&limits.remote, 180),
+            (&limits.relay_account, 120),
+            (&limits.tts, 60),
+            (&limits.transcription, 30),
+            (&limits.web, 60),
+            (&limits.platform_login, 20),
+            (&limits.platform_requests, 120),
+        ] {
+            for _ in 0..limit {
+                check_at(limiter, user, now).unwrap();
+            }
+            assert_eq!(retry_seconds(check_at(limiter, user, now)), 60);
+            check_at(limiter, Uuid::new_v4(), now).unwrap();
+        }
+        check_at(&limits.inference, user, now).unwrap();
+        for (limiter, limit) in [
+            (&limits.platform_public, 120),
+            (&limits.relay_service, 1_200),
+        ] {
+            for _ in 0..limit {
+                check_at(limiter, Uuid::nil(), now).unwrap();
+            }
+            assert_eq!(retry_seconds(check_at(limiter, Uuid::nil(), now)), 60);
+        }
     }
 
     #[test]
@@ -610,7 +751,7 @@ mod tests {
         for _ in 0..10 {
             limiter.check_available(key).unwrap();
         }
-        assert!(limiter.buckets.lock().unwrap().is_empty());
+        assert!(limiter.state.lock().unwrap().buckets.is_empty());
         check_at(&limiter, key, now).unwrap();
         for _ in 0..10 {
             limiter.check_available(key).unwrap();
@@ -618,18 +759,157 @@ mod tests {
         check_at(&limiter, key, now).unwrap();
         for _ in 0..2 {
             assert_eq!(
-                retry_seconds(limiter.admit(&mut limiter.buckets.lock().unwrap(), key, now, false)),
+                retry_seconds(limiter.admit(&mut limiter.state.lock().unwrap(), key, now, false)),
                 60
             );
         }
         limiter
             .admit(
-                &mut limiter.buckets.lock().unwrap(),
+                &mut limiter.state.lock().unwrap(),
                 key,
                 now + Duration::from_secs(60),
                 false,
             )
             .unwrap();
         check_at(&limiter, key, now + Duration::from_secs(60)).unwrap();
+    }
+
+    #[test]
+    fn capacity_evicts_lowest_pressure_unblocked_bucket_instead_of_global_503() {
+        let limiter = rolling(5, INFERENCE_WINDOW, 3);
+        let low_old = Uuid::new_v4();
+        let low_newer = Uuid::new_v4();
+        let busy = Uuid::new_v4();
+        let newcomer = Uuid::new_v4();
+        let now = Instant::now();
+
+        // Fill all 3 slots with unblocked buckets of varying pressure/age.
+        check_at(&limiter, low_old, now).unwrap();
+        check_at(&limiter, low_newer, now + Duration::from_secs(1)).unwrap();
+        for _ in 0..4 {
+            check_at(&limiter, busy, now + Duration::from_secs(2)).unwrap();
+        }
+
+        // A new legitimate caller must be admitted by evicting `low_old`
+        // (fewest admissions, earliest expiry) rather than returning 503.
+        check_at(&limiter, newcomer, now + Duration::from_secs(3)).unwrap();
+        let state = limiter.state.lock().unwrap();
+        assert_eq!(state.buckets.len(), 3);
+        assert!(!state.buckets.contains_key(&Key::account(low_old)));
+        assert!(state.buckets.contains_key(&Key::account(low_newer)));
+        assert!(state.buckets.contains_key(&Key::account(busy)));
+        assert!(state.buckets.contains_key(&Key::account(newcomer)));
+    }
+
+    #[test]
+    fn capacity_eviction_never_evicts_at_limit_or_blocked_buckets() {
+        let limiter = rolling(2, INFERENCE_WINDOW, 2);
+        let at_limit = Uuid::new_v4();
+        let unblocked = Uuid::new_v4();
+        let newcomer_a = Uuid::new_v4();
+        let newcomer_b = Uuid::new_v4();
+        let now = Instant::now();
+
+        // `at_limit` reaches its cap (2/2) without yet receiving a 429;
+        // `unblocked` has only 1/2.
+        check_at(&limiter, at_limit, now).unwrap();
+        check_at(&limiter, at_limit, now).unwrap();
+        check_at(&limiter, unblocked, now + Duration::from_secs(1)).unwrap();
+
+        // `newcomer_a` must evict `unblocked`, never `at_limit`.
+        check_at(&limiter, newcomer_a, now + Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            retry_seconds(check_at(&limiter, at_limit, now + Duration::from_secs(2))),
+            58
+        );
+
+        // Once `newcomer_a` also reaches its cap, every slot is protected, so
+        // `newcomer_b` fails closed with 503 rather than resetting a cap.
+        check_at(&limiter, newcomer_a, now + Duration::from_secs(2)).unwrap();
+        assert!(matches!(
+            check_at(&limiter, newcomer_b, now + Duration::from_secs(3)),
+            Err(ApiError::ServiceUnavailable)
+        ));
+    }
+
+    #[test]
+    fn password_reset_partially_spent_budgets_are_never_evicted() {
+        let limits = RateLimits::default();
+        for reset_limiter in [
+            &limits.password_reset_request,
+            &limits.password_reset_attempt,
+            &limits.platform_password_reset_request,
+            &limits.platform_password_reset_attempt,
+        ] {
+            assert!(!reset_limiter.policy.evict_unblocked_on_full);
+        }
+        assert!(limits.inference.policy.evict_unblocked_on_full);
+
+        let strict = Limiter::new(
+            "password_reset_test",
+            Policy {
+                limit: 5,
+                window: PASSWORD_RESET_REQUEST_LIFETIME,
+                cooldown: None,
+                max_keys: 2,
+                evict_unblocked_on_full: false,
+            },
+        );
+        let victim = Key::scoped(Uuid::new_v4(), &[b"req-a"]);
+        let other = Key::scoped(Uuid::new_v4(), &[b"req-b"]);
+        let newcomer = Key::scoped(Uuid::new_v4(), &[b"req-c"]);
+        let now = Instant::now();
+
+        // Spend 4 of 5 attempts on `victim` and 1 of 5 on `other`.
+        for _ in 0..4 {
+            check_at(&strict, victim, now).unwrap();
+        }
+        check_at(&strict, other, now + Duration::from_secs(1)).unwrap();
+
+        // Capacity pressure must fail closed rather than evicting partially
+        // spent reset history.
+        assert!(matches!(
+            check_at(&strict, newcomer, now + Duration::from_secs(2)),
+            Err(ApiError::ServiceUnavailable)
+        ));
+
+        // `victim` must have exactly 1 attempt remaining, not a refilled 5.
+        check_at(&strict, victim, now + Duration::from_secs(3)).unwrap();
+        assert!(matches!(
+            check_at(&strict, victim, now + Duration::from_secs(4)),
+            Err(ApiError::RateLimited { .. })
+        ));
+    }
+
+    #[test]
+    fn bounded_eviction_sample_admits_newcomers_without_evicting_blocked_keys() {
+        let limiter = rolling(2, INFERENCE_WINDOW, 200);
+        let now = Instant::now();
+
+        // Fill 100 keys to their cap (protected) and 100 keys at 1/2 (evictable).
+        let mut protected = Vec::new();
+        for _ in 0..100 {
+            let key = Uuid::new_v4();
+            check_at(&limiter, key, now).unwrap();
+            check_at(&limiter, key, now).unwrap();
+            protected.push(key);
+        }
+        for _ in 0..100 {
+            check_at(&limiter, Uuid::new_v4(), now).unwrap();
+        }
+
+        // Admit 20 newcomers under saturation without tripping 503.
+        for i in 0..20 {
+            check_at(&limiter, Uuid::new_v4(), now + Duration::from_millis(i)).unwrap();
+        }
+        assert_eq!(limiter.state.lock().unwrap().buckets.len(), 200);
+
+        // Every protected key must still be blocked.
+        for key in protected {
+            assert!(matches!(
+                check_at(&limiter, key, now + Duration::from_secs(1)),
+                Err(ApiError::RateLimited { .. })
+            ));
+        }
     }
 }

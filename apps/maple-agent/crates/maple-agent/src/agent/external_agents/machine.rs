@@ -20,8 +20,8 @@ use super::super::config::unix_ms;
 use super::super::permissions::{Refusal, card_action};
 use super::super::runs::next_timeline_revision;
 use super::super::{
-    AgentLiveRowIdentity, AgentPermissionDecision, AgentPermissionMode, AgentQuestion,
-    AgentTimelineItem,
+    ActivityRefusal, ActivityRefusalKind, AgentLiveRowIdentity, AgentPermissionDecision,
+    AgentPermissionMode, AgentQuestion, AgentTimelineItem,
 };
 use super::driver::{self, AgentEvent, AgentItem, AgentReply, AgentRequest, TurnOutcome};
 use super::{
@@ -575,13 +575,6 @@ impl AgentMachine {
         self.activity.pending_permission = self.judging.last().map(|(_, _, label)| label.clone());
     }
 
-    fn busy_message(&self) -> String {
-        format!(
-            "Agent {} is still working on its previous turn. Wait for Maple's notice, or check with {AGENT_STATUS_TOOL}.",
-            self.agent_id
-        )
-    }
-
     fn start(&mut self, call: CallId, spec: StartSpec) {
         if self.shutting_down || matches!(self.phase, Phase::Gone) {
             return self.push(Effect::Started {
@@ -590,7 +583,7 @@ impl AgentMachine {
             });
         }
         if !matches!(self.phase, Phase::Idle) {
-            let busy = self.busy_message();
+            let busy = busy_message(&self.agent_id);
             return self.push(Effect::Started {
                 call,
                 result: Err(busy),
@@ -717,6 +710,29 @@ impl AgentMachine {
         };
         self.messages.clear();
         self.activity.begin_turn();
+        // A one-turn-per-process agent (such as Claude Code) starts a fresh
+        // process on each turn with its defaults unless this turn overrides
+        // them; long-lived threads (Codex, ACP) carry their settings forward.
+        if self.one_turn_per_process {
+            self.activity.model = None;
+            self.activity.effort = None;
+        }
+        if let Some(model) = spec
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+        {
+            self.activity.model = Some(model.to_string());
+        }
+        if let Some(effort) = spec
+            .effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|effort| !effort.is_empty())
+        {
+            self.activity.effort = Some(effort.to_string());
+        }
         let number = self.activity.turns;
         let row_id = spec
             .row_id
@@ -1117,6 +1133,24 @@ impl AgentMachine {
                     self.record();
                 }
             }
+            AgentEvent::ConfigSelected { model, effort } => {
+                let mut changed = false;
+                if let Some(model) = model
+                    && self.activity.model.as_deref() != Some(model.as_str())
+                {
+                    self.activity.model = Some(model);
+                    changed = true;
+                }
+                if let Some(effort) = effort
+                    && self.activity.effort != effort
+                {
+                    self.activity.effort = effort;
+                    changed = true;
+                }
+                if changed {
+                    self.record();
+                }
+            }
             AgentEvent::TurnStarted { turn_id } => {
                 if let Some(turn) = self.turn.as_mut() {
                     turn.turn_id = turn_id;
@@ -1290,10 +1324,11 @@ impl AgentMachine {
             AgentRequest::ModeChange { .. } => {
                 // Maple sets the agent's mode from the task's; the caller
                 // hears that the agent asked.
-                self.activity.declined.push(
-                    "Changing its own mode: Maple keeps the agent in the task's permission mode."
-                        .to_string(),
-                );
+                self.activity.record_refusal(ActivityRefusal {
+                    action: "Changing its own mode".into(),
+                    kind: ActivityRefusalKind::ModeChange,
+                    note: None,
+                });
                 self.emit_row(true);
                 self.push(Effect::Reply {
                     process,
@@ -1383,17 +1418,11 @@ impl AgentMachine {
             .retain(|(asking, asked, _)| !(*asking == process && *asked == id));
         let current = self.turn.as_ref().is_some_and(|open| open.number == turn);
         if current {
-            let declined = match &verdict {
-                Ok(()) | Err(Refusal::Stopped) => None,
-                Err(Refusal::Declined(None)) => Some(format!("{action}: the user declined it.")),
-                Err(Refusal::Declined(Some(note))) => {
-                    Some(format!("{action}: the user declined it and said: {note}"))
-                }
-                Err(Refusal::NobodyToAsk) => Some(format!(
-                    "{action}: it needed the user's approval and no connected interface could ask."
-                )),
-            };
-            self.activity.declined.extend(declined);
+            if let Err(refusal) = &verdict
+                && let Some(refusal) = refusal.for_activity(action.to_owned())
+            {
+                self.activity.record_refusal(refusal);
+            }
             // A command that was not allowed did not run, whether or not the
             // agent says so.
             if verdict.is_err() {
@@ -1568,6 +1597,13 @@ impl AgentMachine {
     }
 }
 
+/// What a caller hears when it gives an agent a turn while one runs.
+pub(super) fn busy_message(agent_id: &str) -> String {
+    format!(
+        "Agent {agent_id} is still working on its previous turn. Wait for Maple's notice, or check with {AGENT_STATUS_TOOL}."
+    )
+}
+
 /// How long the agent has existed at `now`, as its activity says it.
 pub(super) fn elapsed_ms(started: Instant, now: Instant) -> u64 {
     now.duration_since(started)
@@ -1682,13 +1718,34 @@ impl ExternalAgentActivity {
             .collect();
     }
 
-    fn begin_turn(&mut self) {
+    /// Record a refused action in both `declined`, the model's and older
+    /// readers' text, and `refusals`, which the app localizes, so they agree.
+    pub(super) fn record_refusal(&mut self, refusal: ActivityRefusal) {
+        let ActivityRefusal { action, kind, note } = &refusal;
+        let detail = match (kind, note) {
+            (ActivityRefusalKind::Declined, None) => format!("{action}: the user declined it."),
+            (ActivityRefusalKind::Declined, Some(note)) => {
+                format!("{action}: the user declined it and said: {note}")
+            }
+            (ActivityRefusalKind::NoInterface, _) => format!(
+                "{action}: it needed the user's approval and no connected interface could ask."
+            ),
+            (ActivityRefusalKind::ModeChange, _) => {
+                format!("{action}: Maple keeps the agent in the task's permission mode.")
+            }
+        };
+        self.declined.push(detail);
+        self.refusals.push(refusal);
+    }
+
+    pub(super) fn begin_turn(&mut self) {
         self.status = "running".to_string();
         self.text.clear();
         self.questions.clear();
         self.error = None;
         self.pending_permission = None;
         self.declined.clear();
+        self.refusals.clear();
         self.turns = self.turns.saturating_add(1);
     }
 }

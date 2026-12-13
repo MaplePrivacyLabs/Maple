@@ -638,7 +638,7 @@ const ACCEPTED_INSTALL: &str = "settings-remote-it-restarts-when-done-this-updat
 const UNFOLLOWED_INSTALL: &str = "settings-remote-it-restarts-when-done-check-again-once-it-s-back";
 
 pub struct RemoteScreen {
-    locale: fluent_templates::LanguageIdentifier,
+    locale: unic_langid::LanguageIdentifier,
     messages: crate::ui::i18n::MessageCache,
     backend: Arc<AgentBackend>,
     account: String,

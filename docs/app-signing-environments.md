@@ -33,37 +33,18 @@ does not isolate it from other credentials authorized to that job's trusted code
 Agent update manifests use an independent Agent key, separate from Research's
 Tauri key. The same Developer ID publisher signs distinct Agent bundle identities;
 it does not replace Research's identity.
-Agent contributor packaging, Linux compilation, and macOS compilation receive
-no Apple or updater signing secrets. A fresh macOS packaging job downloads the
-binary from the same workflow run and validates its profile and embedded source
-revision against the exact checkout by reading a dedicated Mach-O metadata
-section. It never executes artifact code, including
-before the Apple credential step, and does not restore compilation caches or
-compile the application. The trusted updater-only archive scanner compiles before
-the step receiving Apple credentials. App launches and Swift runtime checks run
-only on verifiers without Apple
-or updater signing secrets. Agent builds upload separately named Actions artifacts.
+Work compiles the app separately from signing. The macOS packaging job
+checks the prebuilt binary's Mach-O profile and revision, signs and notarizes
+the packages, then attests them. The Windows packaging job downloads the
+binary, logs into Azure, then runs the package script with its PE metadata
+checks. It signs the app, NSIS uninstaller and installer and attests the final
+packages. Keep the existing `windows-signing` identity. Work does not use
+Research's Tauri updater key.
 
-Agent Windows Dev/Prod packaging likewise reuses `windows-signing`, its existing
-Azure login identity, Artifact Signing account/profile and generic signing
-helpers. Preserve the environment name and current Azure configuration. The
-signer reads the downloaded executable's bounded PE metadata section and validates
-its profile/source before Azure login; it never runs downloaded app code or
-restores compilation caches. It signs the app, embedded NSIS uninstaller and
-finished installer, then attests the final files. Native installation and CLI
-smoke checks run on a fresh verifier without signing credentials. Agent Windows
-does not consume Research's Tauri updater private key. Windows update publication
-is outside this package workflow.
-
-The macOS signing job has `contents: read`, `id-token: write`, and
-`attestations: write` to mint GitHub build provenance after packaging. Linux
-compilation keeps a read-only token; a separate trusted `master` job has those
-same provenance permissions and downloads the final Linux artifacts to attest
-them. That job does not check out or execute repository code or launch artifacts.
-Fresh verifiers have `contents: read` and `attestations: read` and receive no
-Apple or updater signing secrets. For master packages, they require provenance
-from this workflow, `master`, and the exact source commit. See
-[Agent desktop builds](../apps/maple-agent/docs/desktop-builds.md).
+The trusted Work release job checks out source, downloads the Prod packages,
+attests the Linux artifacts and runs the repository publisher. The workflow
+does not include an independent Windows installation smoke test. Verify
+runtime behavior separately. See [Work desktop builds](../apps/maple-agent/docs/desktop-builds.md).
 
 Require release-owner approval for `pages-production` and
 `auth-pages-production`, with self-review allowed and administrator bypass
@@ -71,22 +52,21 @@ disabled. Preserve the three Pages/updater publishers' `master`-only branch
 policy and the existing SDK and PCR signing reviewer gates.
 Unsigned PR builds and Pages previews keep their automatic behavior.
 
-`updates-production` publishes the original updater metadata and Research
-installer redirects automatically after a successful stable `Release` run.
-Its manual recovery path requires the same successful repository, tag and commit
-proof; it cannot promote an incomplete release. Once that hardened publisher is
-merged, remove this environment's required reviewer while retaining its exact
-`master` branch restriction and environment secrets. This is a one-time rollout
-setting, not a new approval for each release. See the
-[updater rollout checks](../services/updates/README.md).
+Research and Work share the reviewer gate on `updates-production`.
+An eligible stable Research release starts its updater workflow automatically.
+A trusted Work release dispatch starts its own publisher. Verify the pending
+environment, source, version and release authority before any approval.
+Keep the master-only restriction and reviewer in place. Manual Research
+recovery requires the same successful release proof. See
+[Research recovery](../services/updates/README.md#approval-and-recovery) and
+[Work publication](../apps/maple-agent/docs/updates.md).
 
-The independent Agent publisher reuses `updates-production` for manual trusted-master
-reservation, signing and publication, with Agent-specific BWS item-ID variables
-and an existing BWS access credential stored as `AGENT_UPDATES_BWS_ACCESS_TOKEN`.
-The pinned action passes outputs only to the consuming step, without exporting
-them to subsequent steps. This shared access does not isolate the environment's
-secret context or narrow the BWS credential's grants. Agent serialization, keys
-and bucket remain independent; Research's workflow and configuration are unchanged.
+The Work publisher uses the `agent-updates-production` concurrency group
+to serialize jobs. It checks the live version for equality before uploading. Confirm the candidate is
+newer and unused before dispatch. The pinned BWS action uses
+`AGENT_UPDATES_BWS_ACCESS_TOKEN` and Work-specific item IDs to supply the
+publication step. Step-scoped outputs do not narrow the credential's grants
+or isolate the shared environment. Work has its own keys and bucket.
 
 `apple-signing` remains automatic for now because Maple Dev and production iOS
 share its credentials. Gating this environment would also interrupt the

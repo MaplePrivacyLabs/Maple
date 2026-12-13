@@ -1,6 +1,6 @@
 ---
 name: change-opensecret-provider
-description: Change or review OpenSecret inference and web-provider integrations. Use for model catalog entries or aliases, provider routing, Tinfoil or standard-provider transport, credentials, attestation, request or response canonicalization, retries, headers, cache namespaces, usage accounting, audio or embeddings, web search, or extraction.
+description: Change OpenSecret model catalogs, provider routing, retries, attestation, usage or web search adapters.
 ---
 
 # Change an OpenSecret provider
@@ -39,7 +39,7 @@ inventories:
 
 Trace the changed public model or capability through every affected layer and
 its tests. Historical parity notes can explain intent, but current source and
-pinned consumers define the contract.
+the affected clients define the contract.
 
 ## Preserve the public contract
 
@@ -66,38 +66,21 @@ call site's unavailable, timeout, denial, fallback, and success semantics.
 
 ## Preserve routing context
 
-Completion requests use Router V2. Keep image and title helpers on the request's
-authenticated account and plan routing context. A helper candidate identifies
-a public model; resolve its provider through shared routing rather than pinning
-an independently guessed provider. Router retirement does not change the
-public API versions.
+Trace Router V2 from authenticated account, plan and selector through context
+assembly, persistence and the first provider send. Keep title and image helpers
+on that same routing context. Check these decisions against the current tests.
 
-Trace alias resolution separately from model selection and provider selection.
-Router V2 resolves an Auto alias to its tier's preferred model, then
-`src/inference/auto_model.rs` may choose another compiled candidate of that
-tier before context assembly, persistence, and route pinning when every route
-of the preferred model is unavailable under the shared route and capacity gates.
-Explicit selections never change public model, and the chosen model still goes
-through the same-model provider planner and first-send claim. Before any
-provider send, a chosen Auto model that cannot hold the request or loses its
-routes earns exactly one further decision with that model excluded; after the
-first send the logical response stays pinned. Router V2 also
-prefers the account's remembered route from `src/inference/sticky_routes.rs`
-(model and provider, per surface and selector, recorded once the provider
-accepts a request) while it stays eligible and the account has not been idle
-for the sticky window. Do not infer inactive behavior from historical `Shadow`
-type names: active V2 selection consumes health snapshots.
-
-Capacity gates are keyed by provider and upstream model for every provider.
-A 429, 503, or 529 opens only that model's capacity gate; route-health state
-remains separate. Preserve atomic probe claims and lease-fenced recovery so
-ordinary in-flight successes cannot close a gate opened by another request.
-
-Preserve first-send claim handling and later-turn pinning. A claim lost before
-the first send may select another same-model provider; later Responses tool
-turns remain pinned and may fail locally. Neither permits replaying an upstream
-attempt with an ambiguous outcome. Rebuild provider-specific request fields
-when a permitted pre-send selection changes the route.
+- Explicit selections keep the public model. For Auto, check tier eligibility
+  and the single further decision before send, excluding the failed model
+  (`src/inference/auto_model.rs`).
+- Verify same-model failover and the account, surface, selector, acceptance
+  and idle-window rules in `src/inference/sticky_routes.rs`. Health snapshots
+  affect live selection even where types retain historical `Shadow` names.
+- Keep route health separate from per-provider, per-upstream-model capacity.
+  Check 429/503/529 handling, atomic probes and lease-fenced recovery.
+- A lost first-send claim can change provider before send. Rebuild the
+  provider-specific fields. Preserve pinning after send, including later
+  Responses tool turns. Never replay an attempt after ambiguous acceptance.
 
 Validate the affected combinations of explicit/Auto model, Free/Paid access,
 Responses/Chat Completions, and main/title/image execution. Keep live rollout percentages,
@@ -110,6 +93,12 @@ Preserve Tinfoil discovery, attestation, origin-bound TLS, bounded recovery,
 and the no-downgrade rule. A new standard provider needs an explicit endpoint,
 authentication, confidentiality, and error policy; an OpenAI-shaped API alone
 does not establish those properties.
+
+For each new upstream hostname, trace enclave egress from the host mapping
+and VSOCK forwarder in [entrypoint.sh](../../../services/opensecret/entrypoint.sh)
+to the matching parent-side proxy. See the [Tinfoil example](../../../services/opensecret/docs/nitro-deploy.md#vsock-tinfoil-proxies).
+Confirm the operator has provisioned the route and any required credentials
+for the target environment before rollout. Local tests cannot prove either.
 
 Classify custom provider bases and credential forwarding from parsed current
 configuration, not string intuition. Cover exact approved hosts and adversarial
@@ -150,9 +139,9 @@ partial or unterminated response unless the owning contract explicitly defines
 that outcome. Review Responses multi-turn aggregation so a tool loop does not
 duplicate usage.
 
-Audio, transcription, and embeddings have independent payload, provider,
-limit, and retry policies in `src/web/openai.rs` and
-`src/web/audio_utils.rs`; do not generalize chat behavior to them.
+Check speech and embedding policies in `src/web/openai.rs`. For transcription,
+also follow `src/web/transcription.rs`. Each has its own payload, provider,
+limit and retry rules.
 
 ## Keep web content untrusted
 
@@ -169,6 +158,10 @@ Run focused model, routing, transport, route, usage, or web-safety tests while
 iterating, then load `$validate-opensecret`. Live provider probes require
 explicit credential, egress, and cost authorization; keep raw evidence outside
 the repository and redact it.
+
+Use the [Router V2 logging guide](../../../services/opensecret/docs/dev-shell.md#logging)
+to correlate selections with attempt outcomes. INFO omits ordinary primary
+and weighted selections, so include DEBUG when tracing those paths.
 
 Use `docs/tinfoil-rust-sdk-parity.md` for the named Tinfoil live boundary. A
 provider-direct probe, encrypted OpenSecret SDK smoke, and Maple smoke prove
