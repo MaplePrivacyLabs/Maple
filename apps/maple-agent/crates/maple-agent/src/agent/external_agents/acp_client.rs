@@ -1205,6 +1205,15 @@ fn merge_tool_call(state: &mut Session, id: &str, update: &Value) -> Vec<AgentEv
                 }));
             }
         }
+        Some(kind @ ("read" | "search" | "fetch")) if done && !call.finished => {
+            call.finished = true;
+            if call.status.as_deref() == Some("completed") {
+                events.push(AgentEvent::ItemCompleted(AgentItem::Other {
+                    id: id.to_string(),
+                    kind: kind.to_string(),
+                }));
+            }
+        }
         _ => {}
     }
     events

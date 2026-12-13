@@ -1284,3 +1284,58 @@ fn a_wake_carries_the_notice_for_when_nobody_hears_it() {
             if matches!(**report, Effect::ReportEnd { .. })
     )));
 }
+
+#[test]
+fn long_agent_messages_are_retained_full_and_other_tools_are_counted() {
+    let mut machine = machine();
+    running(&mut machine, false);
+    let long = format!(
+        "INTRO_SECTION\n{}\nCONCLUSION_SECTION",
+        "body ".repeat(3_000)
+    );
+    step(
+        &mut machine,
+        Input::Event(AgentEvent::ItemCompleted(AgentItem::Other {
+            id: "r1".into(),
+            kind: "read".into(),
+        })),
+    );
+    step(
+        &mut machine,
+        Input::Event(AgentEvent::ItemCompleted(AgentItem::Other {
+            id: "s1".into(),
+            kind: "search".into(),
+        })),
+    );
+    step(
+        &mut machine,
+        Input::Event(AgentEvent::AgentMessageDelta {
+            item_id: "m1".into(),
+            delta: long.clone(),
+        }),
+    );
+    let activity = machine.view().activity;
+    assert_eq!(activity.text, long);
+    assert_eq!(activity.tool_counts.get("read"), Some(&1));
+    assert_eq!(activity.tool_counts.get("search"), Some(&1));
+}
+
+#[test]
+fn messages_over_512k_bound_activity_preview_while_preserving_full_text() {
+    let mut machine = machine();
+    running(&mut machine, false);
+    let half = "x".repeat(300 * 1024);
+    let huge = format!("HEAD_512K\n{half}\nMIDDLE_512K_MARKER\n{half}\nTAIL_512K");
+    step(
+        &mut machine,
+        Input::Event(AgentEvent::AgentMessageDelta {
+            item_id: "m1".into(),
+            delta: huge.clone(),
+        }),
+    );
+    let view = machine.view();
+    assert_eq!(view.full_text.as_str(), huge);
+    assert!(view.activity.text.contains("HEAD_512K"));
+    assert!(view.activity.text.contains("TAIL_512K"));
+    assert!(!view.activity.text.contains("MIDDLE_512K_MARKER"));
+}

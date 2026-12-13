@@ -34,11 +34,12 @@ use super::records::{AGENT_RECORD_ENTRY, AgentRecord};
 use super::{
     ACTIVITY_KEY, AGENT_START_TOOL, AgentSendParams, AgentStartParams, BACKGROUND_RESULT_MESSAGE,
     CatalogEntry, ExternalAgentActivity, ExternalAgentCall, ExternalAgentRegistry, FileChangeEntry,
-    LIVE_ROW_INTERVAL, MAX_ACTIVITY_TODOS, MAX_RESULT_TEXT_CHARS, NOTICE_RESULT_KEY,
-    NOTICE_ROW_KEY, OTHER_PROVIDER, SubagentContext, TURN_END_ENTRY, TodoEntry, activity_result,
-    activity_row_item, background_guidance, completion_guidance, external_run_id, first_line_label,
-    latest_activity_label, lock, max_depth_reached, render_activity, subagent_row_id, tail_bounded,
-    too_many_agents, unix_ms, unknown_agent,
+    LIVE_ROW_INTERVAL, MAX_ACTIVITY_METADATA_CHARS, MAX_ACTIVITY_TEXT_BYTES, MAX_ACTIVITY_TODOS,
+    NOTICE_RESULT_KEY, NOTICE_ROW_KEY, OTHER_PROVIDER, SubagentContext, TURN_END_ENTRY, TodoEntry,
+    activity_result_with_text, activity_row_item, background_guidance, bounded_activity_text,
+    completion_guidance, external_run_id, first_line_label, latest_activity_label, lock,
+    max_depth_reached, render_activity, subagent_row_id, tail_bounded, too_many_agents, unix_ms,
+    unknown_agent,
 };
 use crate::agent::permissions::{Refusal, card_action};
 use crate::agent::runs::{next_timeline_revision, until_stopped};
@@ -500,6 +501,11 @@ struct NativeTurn {
     options: TurnOptions,
 }
 
+/// Activity preview paired with the turn's original, un-truncated response
+/// text so model-facing tool results and background notices spill from the
+/// full response even when the persisted transcript preview is capped.
+type TurnSnapshot = (ExternalAgentActivity, Arc<String>);
+
 /// What a caller asks of the subagent's owner.
 enum Command {
     Turn {
@@ -515,7 +521,7 @@ enum Command {
     /// activity it ended with, or the activity as it stands without one.
     Stop {
         turn: Option<u32>,
-        reply: oneshot::Sender<ExternalAgentActivity>,
+        reply: oneshot::Sender<TurnSnapshot>,
     },
     /// Deliver a finished nested background subagent's result to this parent
     /// subagent (queued if mid-turn, or starting a background follow-up turn
@@ -533,7 +539,7 @@ enum Command {
 struct Started {
     number: u32,
     activity: ExternalAgentActivity,
-    ended: Option<oneshot::Receiver<ExternalAgentActivity>>,
+    ended: Option<oneshot::Receiver<TurnSnapshot>>,
 }
 
 /// A handle on a Maple subagent and its owner task.
@@ -636,8 +642,8 @@ impl NativeAgent {
         (self.child.clone(), self.active_tools.clone())
     }
 
-    pub(super) fn activity(&self) -> ExternalAgentActivity {
-        self.shared.activity()
+    pub(super) fn activity_with_full_text(&self) -> TurnSnapshot {
+        self.shared.activity_with_full_text()
     }
 
     fn is_working(&self) -> bool {
@@ -665,8 +671,9 @@ impl NativeAgent {
     /// The row of the turn in progress, as it stands.
     pub(super) fn live_row(&self) -> Option<AgentTimelineItem> {
         let mut item = {
-            let view = lock(&self.shared.view);
+            let mut view = lock(&self.shared.view);
             view.running?;
+            view.sync_activity_text();
             self.shared.row(&view, None)
         };
         self.info().decorate_live_item(&mut item);
@@ -711,27 +718,41 @@ impl NativeAgent {
         };
         // A cancelled call stops its turn. It still waits on `ended`, so the
         // turn's end comes back here rather than to the model as a notice.
-        let activity = tokio::select! {
+        let snapshot = tokio::select! {
             biased;
             () = call.cancel_token.cancelled() => {
                 self.stop(Some(started.number)).await;
                 ended.await
             }
-            activity = &mut ended => activity,
+            snapshot = &mut ended => snapshot,
         };
-        let activity = activity.unwrap_or_else(|_| self.activity());
-        Ok(activity_result(&activity, &completion_guidance(&activity)))
+        let (activity, full_text) = snapshot.unwrap_or_else(|_| self.activity_with_full_text());
+        Ok(activity_result_with_text(
+            &activity,
+            &full_text,
+            &completion_guidance(&activity),
+        ))
+    }
+
+    /// Stop the turn in progress, or only turn `turn`, and wait until it
+    /// ended. The session stays for the next turn. Returns the activity and
+    /// full response text the turn ended with, or the state as it stands
+    /// without one.
+    pub(super) async fn stop_with_full_text(&self, turn: Option<u32>) -> TurnSnapshot {
+        let (reply, stopped) = oneshot::channel();
+        if self.inbox.send(Command::Stop { turn, reply }).is_err() {
+            return self.activity_with_full_text();
+        }
+        stopped
+            .await
+            .unwrap_or_else(|_| self.activity_with_full_text())
     }
 
     /// Stop the turn in progress, or only turn `turn`, and wait until it
     /// ended. The session stays for the next turn. Returns the activity the
     /// turn ended with, or the activity as it stands without one.
     pub(super) async fn stop(&self, turn: Option<u32>) -> ExternalAgentActivity {
-        let (reply, stopped) = oneshot::channel();
-        if self.inbox.send(Command::Stop { turn, reply }).is_err() {
-            return self.activity();
-        }
-        stopped.await.unwrap_or_else(|_| self.activity())
+        self.stop_with_full_text(turn).await.0
     }
 
     pub(super) async fn flush(&self) -> Result<(), String> {
@@ -895,6 +916,14 @@ struct Shared {
 
 struct NativeView {
     activity: ExternalAgentActivity,
+    /// Full, un-truncated text of the latest turn's response. `activity.text`
+    /// keeps a 512 KiB preview for transcript persistence; tool results and
+    /// background notices spill from `full_text`.
+    full_text: String,
+    /// True while streamed deltas past `MAX_ACTIVITY_TEXT_BYTES` have not yet
+    /// been re-bounded into `activity.text` (deferred until repaint/read to
+    /// avoid O(N^2) middle-truncation on every token).
+    activity_text_dirty: bool,
     /// The row of the latest turn: the tool call that started it.
     row_id: String,
     /// Whether a turn runs, and whether in the background.
@@ -910,11 +939,14 @@ struct NativeView {
 
 impl Shared {
     fn new(info: AgentInfo, activity: ExternalAgentActivity, child_id: String) -> Self {
+        let full_text = activity.text.clone();
         Self {
             info: Arc::new(info),
             child_id,
             view: Mutex::new(NativeView {
                 activity,
+                full_text,
+                activity_text_dirty: false,
                 row_id: String::new(),
                 running: None,
                 revision: 0,
@@ -929,7 +961,15 @@ impl Shared {
     }
 
     fn activity(&self) -> ExternalAgentActivity {
-        lock(&self.view).activity.clone()
+        let mut view = lock(&self.view);
+        view.sync_activity_text();
+        view.activity.clone()
+    }
+
+    fn activity_with_full_text(&self) -> TurnSnapshot {
+        let mut view = lock(&self.view);
+        view.sync_activity_text();
+        (view.activity.clone(), Arc::new(view.full_text.clone()))
     }
 
     fn elapsed_ms(&self) -> u64 {
@@ -959,6 +999,8 @@ impl Shared {
     ) -> u32 {
         let mut view = lock(&self.view);
         view.activity = activity;
+        view.full_text.clear();
+        view.activity_text_dirty = false;
         let number = view.activity.turns;
         view.row_id =
             row_id.unwrap_or_else(|| format!("external-{}-turn-{number}", self.info.agent_id));
@@ -972,9 +1014,10 @@ impl Shared {
     }
 
     /// End the activity of the turn in progress: how it ended, the
-    /// activity, and the row it belongs to.
-    fn finish(&self, ended: Ended) -> (TurnOutcome, ExternalAgentActivity, String) {
+    /// activity, the full response text, and the row it belongs to.
+    fn finish(&self, ended: Ended) -> (TurnOutcome, ExternalAgentActivity, Arc<String>, String) {
         let mut view = lock(&self.view);
+        view.sync_activity_text();
         view.running = None;
         view.pending_permissions.clear();
         view.activity.pending_permission = None;
@@ -994,14 +1037,19 @@ impl Shared {
         };
         let activity = &mut view.activity;
         activity.status = outcome.status().into();
-        activity.error = error.map(|error| tail_bounded(&error, MAX_RESULT_TEXT_CHARS));
+        activity.error = error.map(|error| tail_bounded(&error, MAX_ACTIVITY_METADATA_CHARS));
         for command in &mut activity.commands {
             if command.status == "running" {
                 command.status = "failed".into();
             }
         }
         activity.elapsed_ms = self.elapsed_ms();
-        (outcome, activity.clone(), view.row_id.clone())
+        (
+            outcome,
+            activity.clone(),
+            Arc::new(view.full_text.clone()),
+            view.row_id.clone(),
+        )
     }
 
     fn on_event(&self, event: &AgentSessionEvent) {
@@ -1052,6 +1100,7 @@ impl Shared {
             }
             view.last_update = Some(now);
             view.revision = next_timeline_revision();
+            view.sync_activity_text();
             view.activity.elapsed_ms = self.elapsed_ms();
             (
                 self.row(&view, result_text),
@@ -1164,9 +1213,9 @@ struct Turn {
     stop: CancellationToken,
     /// The blocking caller, told when the turn ends. With none, or once it
     /// went away, the model hears of the end through a notice instead.
-    caller: Option<oneshot::Sender<ExternalAgentActivity>>,
+    caller: Option<oneshot::Sender<TurnSnapshot>>,
     /// Who waits for Stop to end the turn.
-    stops: Vec<oneshot::Sender<ExternalAgentActivity>>,
+    stops: Vec<oneshot::Sender<TurnSnapshot>>,
     /// Counts the subagent as working for maintenance until the turn's end
     /// is recorded and, when nobody waited on it, delivered.
     working: Working,
@@ -1250,7 +1299,7 @@ impl Owner {
                     current.stops.push(reply);
                 }
                 _ => {
-                    let _ = reply.send(self.shared.activity());
+                    let _ = reply.send(self.shared.activity_with_full_text());
                 }
             },
             Command::DeliverBackgroundResult {
@@ -1432,7 +1481,7 @@ impl Owner {
             Ok(()) => ended,
             Err(error) => Ended::SaveFailed(error),
         };
-        let (outcome, activity, row_id) = self.shared.finish(ended);
+        let (outcome, activity, full_text, row_id) = self.shared.finish(ended);
         log::info!(
             "Maple subagent {} turn ended: {}",
             info.agent_id,
@@ -1455,9 +1504,13 @@ impl Owner {
         self.shared.publish(Some(&result_text), false);
         info.emit_subagent_finished();
         for stop in stops {
-            let _ = stop.send(activity.clone());
+            let _ = stop.send((activity.clone(), Arc::clone(&full_text)));
         }
-        let heard = caller.is_some_and(|caller| caller.send(activity.clone()).is_ok());
+        let heard = caller.is_some_and(|caller| {
+            caller
+                .send((activity.clone(), Arc::clone(&full_text)))
+                .is_ok()
+        });
         if info.cancel.is_cancelled() {
             self.flush_pending_results_as_hidden();
             return;
@@ -1477,7 +1530,7 @@ impl Owner {
             tokio::select! {
                 biased;
                 () = info.cancel.cancelled() => {}
-                () = report(&info, activity, row_id, outcome, working) => {}
+                () = report(&info, activity, full_text, row_id, outcome, working) => {}
             }
         });
     }
@@ -1581,6 +1634,7 @@ async fn keep_row(
 pub(super) async fn report(
     info: &AgentInfo,
     activity: ExternalAgentActivity,
+    full_text: Arc<String>,
     row_id: String,
     outcome: TurnOutcome,
     working: Working,
@@ -1588,10 +1642,19 @@ pub(super) async fn report(
     let Some(runtime) = info.host.runtime.upgrade() else {
         return;
     };
+    let output_dir = runtime.spill_output_dir(&info.session_id);
     let cancelled = outcome == TurnOutcome::Cancelled;
     let left = write_parent(info, |parent| {
         let context = parent.extension_context();
-        let for_model = leave_turn_end(info, &context, activity, row_id, outcome);
+        let for_model = leave_turn_end(
+            info,
+            &context,
+            activity,
+            &full_text,
+            row_id,
+            outcome,
+            output_dir.as_deref().map_err(String::as_str),
+        );
         if cancelled {
             info.append_hidden_message(&context, BACKGROUND_RESULT_MESSAGE, for_model);
             None
@@ -1671,6 +1734,13 @@ enum RowChange {
 }
 
 impl NativeView {
+    fn sync_activity_text(&mut self) {
+        if self.activity_text_dirty {
+            self.activity.text = bounded_activity_text(&self.full_text);
+            self.activity_text_dirty = false;
+        }
+    }
+
     fn apply(&mut self, event: &AgentEvent<SessionMessage>) -> RowChange {
         if self.running.is_none() {
             return RowChange::Unchanged;
@@ -1687,11 +1757,17 @@ impl NativeView {
             } => {
                 let first_delta = !self.streaming_text;
                 if first_delta {
+                    self.full_text.clear();
                     self.activity.text.clear();
+                    self.activity_text_dirty = false;
                     self.streaming_text = true;
                 }
-                self.activity.text.push_str(delta);
-                self.activity.text = tail_bounded(&self.activity.text, MAX_RESULT_TEXT_CHARS);
+                self.full_text.push_str(delta);
+                if self.full_text.len() <= MAX_ACTIVITY_TEXT_BYTES {
+                    self.activity.text.push_str(delta);
+                } else {
+                    self.activity_text_dirty = true;
+                }
                 if first_delta {
                     RowChange::Changed
                 } else {
@@ -1713,7 +1789,9 @@ impl NativeView {
                 if text.is_empty() {
                     return RowChange::Unchanged;
                 }
-                self.activity.text = tail_bounded(&text, MAX_RESULT_TEXT_CHARS);
+                self.activity.text = bounded_activity_text(&text);
+                self.activity_text_dirty = false;
+                self.full_text = text;
                 RowChange::Changed
             }
             AgentEvent::ToolExecutionStart {
@@ -1773,6 +1851,23 @@ impl NativeView {
             };
             return RowChange::Changed;
         }
+        if !is_error {
+            match name {
+                "read" => {
+                    self.activity.record_other_tool("read");
+                    return RowChange::Changed;
+                }
+                "grep" | "find" | "ls" => {
+                    self.activity.record_other_tool("search");
+                    return RowChange::Changed;
+                }
+                "web_search" | "open_url" => {
+                    self.activity.record_other_tool("fetch");
+                    return RowChange::Changed;
+                }
+                _ => {}
+            }
+        }
         let Some(args) = self.tool_args.remove(id).filter(|_| !is_error) else {
             return RowChange::Unchanged;
         };
@@ -1782,7 +1877,7 @@ impl NativeView {
                     return RowChange::Unchanged;
                 };
                 self.activity.record_file_changes(vec![FileChangeEntry {
-                    path: tail_bounded(path, MAX_RESULT_TEXT_CHARS),
+                    path: tail_bounded(path, MAX_ACTIVITY_METADATA_CHARS),
                     kind: "update".into(),
                 }]);
             }
@@ -1797,7 +1892,7 @@ impl NativeView {
                             Some(TodoEntry {
                                 text: tail_bounded(
                                     todo["content"].as_str()?,
-                                    MAX_RESULT_TEXT_CHARS,
+                                    MAX_ACTIVITY_METADATA_CHARS,
                                 ),
                                 completed: todo["status"] == "completed",
                             })
@@ -1841,5 +1936,47 @@ mod tests {
             parse_effort("max_effort").unwrap_err(),
             "Unknown Maple thinking level 'max_effort'. Use one of: off, minimal, low, medium, high, xhigh, max."
         );
+    }
+
+    #[test]
+    fn native_view_preserves_full_text_above_512k_while_bounding_activity_preview() {
+        let mut view = NativeView {
+            activity: ExternalAgentActivity::default(),
+            full_text: String::new(),
+            activity_text_dirty: false,
+            row_id: "row-1".into(),
+            running: Some(false),
+            revision: 0,
+            last_update: None,
+            streaming_text: false,
+            reply_error: None,
+            tool_args: HashMap::new(),
+            pending_permissions: Vec::new(),
+            next_permission_id: 0,
+        };
+        let pad = "n".repeat(300 * 1024);
+        for chunk in [
+            "START_NATIVE_MARKER\n",
+            pad.as_str(),
+            "\nMIDDLE_NATIVE_MARKER_42\n",
+            pad.as_str(),
+            "\nEND_NATIVE_MARKER",
+        ] {
+            view.apply(&AgentEvent::MessageUpdate {
+                event: AssistantMessageEvent::TextDelta {
+                    index: 0,
+                    delta: chunk.into(),
+                },
+            });
+        }
+        assert!(view.activity_text_dirty);
+        view.sync_activity_text();
+        assert!(!view.activity_text_dirty);
+        assert!(view.full_text.len() > MAX_ACTIVITY_TEXT_BYTES);
+        assert!(view.full_text.contains("MIDDLE_NATIVE_MARKER_42"));
+        assert!(view.activity.text.len() <= MAX_ACTIVITY_TEXT_BYTES + 256);
+        assert!(view.activity.text.contains("START_NATIVE_MARKER"));
+        assert!(view.activity.text.contains("END_NATIVE_MARKER"));
+        assert!(!view.activity.text.contains("MIDDLE_NATIVE_MARKER_42"));
     }
 }
