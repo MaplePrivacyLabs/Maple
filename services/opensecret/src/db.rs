@@ -39,9 +39,8 @@ use crate::models::responses::{
     validate_conversation_project_limit, AssistantMessage, Conversation, ConversationProject,
     ConversationProjectFilter, NewAssistantMessage, NewConversation, NewConversationProject,
     NewReasoningItem, NewResponse, NewToolCall, NewToolOutput, NewUserInstruction, NewUserMessage,
-    PersistedResponseWithToolItems, ProjectInstructionUpdate, RawThreadMessage,
-    RawThreadMessageMetadata, ReasoningItem, Response, ResponseStatus, ResponsesError, ToolCall,
-    ToolOutput, UserInstruction, UserMessage,
+    PersistedResponseWithToolItems, ProjectInstructionUpdate, RawThreadMessage, ReasoningItem,
+    Response, ResponseStatus, ResponsesError, ToolCall, ToolOutput, UserInstruction, UserMessage,
 };
 use crate::models::schema::users;
 use crate::models::token_usage::{NewTokenUsage, TokenUsage, TokenUsageError};
@@ -851,17 +850,6 @@ pub trait DBConnection {
     fn get_response_context_messages(
         &self,
         response_id: i64,
-    ) -> Result<Vec<RawThreadMessage>, DBError>;
-
-    // Optimized context reconstruction (metadata-based)
-    fn get_conversation_context_metadata(
-        &self,
-        conversation_id: i64,
-    ) -> Result<Vec<RawThreadMessageMetadata>, DBError>;
-    fn get_messages_by_ids(
-        &self,
-        conversation_id: i64,
-        message_ids: &[(String, i64)],
     ) -> Result<Vec<RawThreadMessage>, DBError>;
 
     // Delete operation for user messages
@@ -3461,26 +3449,6 @@ impl DBConnection for PostgresConnection {
     ) -> Result<Vec<CompactionMarkerMetadata>, DBError> {
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
         CompactionCheckpoint::list_markers(conn, conversation_id, user_id, limit, after, order)
-            .map_err(DBError::from)
-    }
-
-    // Optimized context reconstruction (metadata-based)
-    fn get_conversation_context_metadata(
-        &self,
-        conversation_id: i64,
-    ) -> Result<Vec<RawThreadMessageMetadata>, DBError> {
-        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
-        RawThreadMessageMetadata::get_conversation_context_metadata(conn, conversation_id)
-            .map_err(DBError::from)
-    }
-
-    fn get_messages_by_ids(
-        &self,
-        conversation_id: i64,
-        message_ids: &[(String, i64)],
-    ) -> Result<Vec<RawThreadMessage>, DBError> {
-        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
-        RawThreadMessage::get_messages_by_ids(conn, conversation_id, message_ids)
             .map_err(DBError::from)
     }
 

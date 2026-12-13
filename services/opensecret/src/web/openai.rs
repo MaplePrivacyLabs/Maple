@@ -497,14 +497,14 @@ fn value_kind(value: &Value) -> &'static str {
     }
 }
 
-fn json_value_len(value: &Value) -> usize {
+pub(crate) fn json_value_len(value: &Value) -> usize {
     // Count encoded bytes without allocating another copy of messages or images.
     #[derive(Default)]
     struct Size(usize);
 
     impl std::io::Write for Size {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 += bytes.len();
+            self.0 = self.0.saturating_add(bytes.len());
             Ok(bytes.len())
         }
 
