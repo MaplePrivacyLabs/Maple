@@ -571,3 +571,86 @@ fn sign_out_ignores_preference_failure_but_preserves_runtime_failure(cx: &mut Te
     });
     crate::settings::install_test_settings(crate::settings::AppSettings::default());
 }
+
+fn row(
+    id: &str,
+    item_type: &str,
+    role: Option<&str>,
+    text: Option<&str>,
+) -> maple_agent::agent::AgentTimelineItem {
+    maple_agent::agent::AgentTimelineItem {
+        call_id: None,
+        label: None,
+        persisted: None,
+        live: None,
+        truncated: None,
+        revision: 0,
+        id: id.to_string(),
+        item_type: item_type.to_string(),
+        role: role.map(str::to_string),
+        title: None,
+        text: text.map(str::to_string),
+        status: None,
+        input: None,
+        output: None,
+        created_ms: 0,
+        merge: "replace".to_string(),
+    }
+}
+
+/// A steer sent while the run works stays on screen, in the bubble its
+/// row will replace, until the agent takes it: it never vanishes between
+/// the send and that row. The host holds its reply, so the bubble is read
+/// before admission and after it, in order.
+#[gpui::test]
+fn message_sent_during_a_run_stays_until_its_row_lands(cx: &mut TestAppContext) {
+    use maple_agent::agent::AgentRunEvent;
+    let host = UploadHost::new();
+    let (chat, cx) = chat_window(&host, cx);
+    chat.update(cx, |chat, _| chat.steer_active_run_messages = true);
+
+    type_followup(&chat, cx, "also check the logs", false);
+    wait_for(cx, "steer admission", |_| {
+        host.requests("send_message").len() == 1
+    });
+    let steer = host.requests("send_message")[0].clone();
+    assert_eq!(steer.params[1]["steer"], true);
+    chat.update(cx, |chat, _| {
+        let preview = chat.sending_previews.values().next().expect("feedback");
+        assert!(preview.body_visible(), "the bubble shows at once");
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("pending-send-body").is_some());
+
+    host.reply(&steer, Ok(json!("run-1")));
+    wait_for(cx, "steer acknowledgement", |cx| {
+        chat.update(cx, |chat, _| !chat.send_pending())
+    });
+    chat.update(cx, |chat, cx| {
+        assert!(
+            chat.has_send_feedback(),
+            "admitted, still waiting for its turn"
+        );
+        // The run's own step, before the agent takes the message.
+        let step = row("tool", "tool", None, None);
+        chat.handle_run_event("s1", "run-1", AgentRunEvent::TimelineItem(step), cx);
+        assert!(
+            chat.has_send_feedback(),
+            "a step of the run does not retire the waiting message"
+        );
+        chat.handle_run_event(
+            "s1",
+            "run-1",
+            AgentRunEvent::TimelineItem(row(
+                "sent",
+                "message",
+                Some("user"),
+                Some("also check the logs"),
+            )),
+            cx,
+        );
+        assert!(chat.sending_previews.is_empty(), "its row took over");
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("pending-send-body").is_none());
+}
