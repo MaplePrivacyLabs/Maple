@@ -230,13 +230,16 @@ function PricingFAQ() {
         <FAQItem question="Can I use my subscription for API access?">
           <div className="space-y-2">
             <p>
-              Yes! Pro, Max, and Team plans include API access. Your subscription credits work
-              seamlessly with the API.
+              Yes! An active Pro, Max, or Team subscription includes API access. Your subscription
+              credits work seamlessly with the API.
             </p>
             <ul className="list-disc list-inside space-y-1 ml-4">
               <li>Use your plan credits via the API</li>
               <li>When plan credits run out, extra credits kick in automatically</li>
-              <li>Purchase extra credits to extend your usage anytime</li>
+              <li>
+                Purchase extra credits anytime — they don't expire and require an active
+                subscription to use
+              </li>
             </ul>
           </div>
         </FAQItem>

@@ -1120,7 +1120,7 @@ settings-advanced-your-conversation-text-settings-and-sign-in-are-stored-on-this
 settings-advanced-your-unlock-password-was-changed 157bdb7bf0082791
 settings-advanced-your-unlock-password-was-removed 04b31297fac97971
 settings-agent-instructions e4a2402110ffb375
-settings-api-credits-1-per-1-000-credits-extends-your-plan-when-its-included-usage-run aa54b751189791f3
+settings-api-credits-1-per-1-000-credits-extends-your-plan-when-its-included-usage-run cb29a9ad26930f86
 settings-api-credits-anonymous-accounts-pay-with-bitcoin 2736f360c19e0c62
 settings-api-credits-api-credits f27d1733d7f579dd
 settings-api-credits-balance-unavailable 6c50c79d56864b59
@@ -1960,10 +1960,10 @@ settings-usage-about-auto 278a320502edd7d1
 settings-usage-about-auto-title 87cd465aede241a7
 settings-usage-about-background aa322c0d7030a36a
 settings-usage-about-background-title d0a4fd0939cb27f7
-settings-usage-about-credits-plan c08bc793cd8cab50
-settings-usage-about-credits-team d97f2dd03b97ab08
+settings-usage-about-credits-plan 513377ac3d560217
+settings-usage-about-credits-team 868dc5909c7528cf
 settings-usage-about-credits-title eda99ca4dd9d049f
-settings-usage-about-credits-unnamed 02da107a6adf0d10
+settings-usage-about-credits-unnamed aea663e13e54aad7
 settings-usage-about-free 16300349397b5dc1
 settings-usage-about-free-title 6016e0849d46086e
 settings-usage-about-prices a1dcf1de18363963
