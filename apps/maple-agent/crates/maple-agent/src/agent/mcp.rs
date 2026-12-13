@@ -24,6 +24,8 @@ pub(crate) mod fake_server;
 pub(crate) mod oauth;
 mod task;
 mod tool;
+#[cfg(test)]
+pub(in crate::agent) use tool::convert_result_in;
 
 pub(super) use task::{
     MAX_IDLE_TASKS_WITH_SERVERS, STARTUP_WAIT, TaskMcp, read_saved_servers, servers_for_new_task,

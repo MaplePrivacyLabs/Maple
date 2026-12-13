@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::mem;
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::Value;
@@ -27,9 +28,9 @@ use super::driver::{self, AgentEvent, AgentItem, AgentReply, AgentRequest, TurnO
 use super::{
     AGENT_STATUS_TOOL, ActivityCommand, ActivityFileChange, ActivityQuestion, ActivityTodo,
     ExternalAgentActivity, FileChangeEntry, LIVE_ROW_INTERVAL, MAX_ACTIVITY_COMMAND_CHARS,
-    MAX_ACTIVITY_COMMANDS, MAX_ACTIVITY_FILE_CHANGES, MAX_ACTIVITY_TODOS, MAX_RESULT_TEXT_CHARS,
-    TodoEntry, activity_row_item, bounded_timeline_text, caller_answers, external_run_id,
-    latest_activity_label, question_text, tail_bounded,
+    MAX_ACTIVITY_COMMANDS, MAX_ACTIVITY_FILE_CHANGES, MAX_ACTIVITY_TODOS, MAX_ACTIVITY_TOOL_KINDS,
+    TodoEntry, activity_row_item, bounded_activity_text, bounded_timeline_text, caller_answers,
+    external_run_id, latest_activity_label, question_text,
 };
 
 /// One of the agent's processes. A new process gets a new number, so news
@@ -242,12 +243,18 @@ pub(super) enum Effect {
     /// A turn nobody waited on ended: tell the model.
     ReportEnd {
         activity: ExternalAgentActivity,
+        /// The un-truncated turn response text, before `activity.text`'s
+        /// transcript cap, so background spillover saves the real full output.
+        full_text: Arc<String>,
         row_id: String,
         outcome: TurnOutcome,
     },
     /// The agent asked a question nobody waited on: tell the model.
     ReportQuestion {
         activity: ExternalAgentActivity,
+        /// The un-truncated turn response text, before `activity.text`'s
+        /// transcript cap.
+        full_text: Arc<String>,
     },
     /// Answer a caller's [`Input::Start`] with the turn's number.
     Started {
@@ -278,8 +285,10 @@ pub(super) enum Effect {
 /// What the agent's callers and Maple's interface read of it.
 #[derive(Debug, Clone, Default)]
 pub(super) struct AgentView {
-    /// The agent's activity, as of its owner's last step.
+    /// The agent's activity, as of its owner's last step (transcript-bounded).
     pub(super) activity: ExternalAgentActivity,
+    /// The un-truncated turn response text, for model results and spilling.
+    pub(super) full_text: Arc<String>,
     pub(super) turn: Option<TurnView>,
     pub(super) last_row_revision: u64,
     /// Shut down: its owner is exiting.
@@ -394,6 +403,8 @@ pub(super) struct AgentMachine {
     /// answered once it is.
     prompting: Option<(u32, CallId)>,
     activity: ExternalAgentActivity,
+    /// Un-truncated joined message text for the current turn.
+    full_text: Arc<String>,
     /// Streamed agent messages of the current turn, in order.
     messages: Vec<(String, String)>,
     /// The question that holds the turn; the agent asks one at a time.
@@ -439,6 +450,7 @@ impl AgentMachine {
                 status: "idle".to_string(),
                 ..Default::default()
             },
+            full_text: Arc::new(String::new()),
             messages: Vec::new(),
             question: None,
             queued: VecDeque::new(),
@@ -468,6 +480,7 @@ impl AgentMachine {
             started,
         );
         machine.thread_id = activity.thread_id.clone();
+        machine.full_text = Arc::new(activity.text.clone());
         machine.activity = activity;
         machine
     }
@@ -495,6 +508,7 @@ impl AgentMachine {
     pub(super) fn view(&self) -> AgentView {
         AgentView {
             activity: self.activity.clone(),
+            full_text: Arc::clone(&self.full_text),
             turn: self.turn.as_ref().map(|turn| TurnView {
                 row_id: turn.row_id.clone(),
                 background: turn.background,
@@ -709,6 +723,7 @@ impl AgentMachine {
             return self.rest();
         };
         self.messages.clear();
+        self.full_text = Arc::new(String::new());
         self.activity.begin_turn();
         // A one-turn-per-process agent (such as Claude Code) starts a fresh
         // process on each turn with its defaults unless this turn overrides
@@ -1232,7 +1247,10 @@ impl AgentMachine {
                             .collect();
                         Some("Asked a question".to_string())
                     }
-                    AgentItem::Other { .. } => None,
+                    AgentItem::Other { kind, .. } => {
+                        self.activity.record_other_tool(&kind);
+                        None
+                    }
                 };
                 if let Some(label) = label {
                     self.push(Effect::SubagentActivity(label));
@@ -1391,6 +1409,7 @@ impl AgentMachine {
         self.question = Some(asked);
         let report = (!self.shutting_down).then(|| Effect::ReportQuestion {
             activity: self.activity_now(),
+            full_text: Arc::clone(&self.full_text),
         });
         if waiters.is_empty() {
             self.effects.extend(report);
@@ -1518,6 +1537,7 @@ impl AgentMachine {
         // left to tell.
         let report = (!self.shutting_down).then(|| Effect::ReportEnd {
             activity: self.activity_now(),
+            full_text: Arc::clone(&self.full_text),
             row_id: turn.row_id,
             outcome,
         });
@@ -1571,7 +1591,8 @@ impl AgentMachine {
             .filter(|text| !text.trim().is_empty())
             .collect::<Vec<_>>()
             .join("\n\n");
-        self.activity.text = tail_bounded(&joined, MAX_RESULT_TEXT_CHARS);
+        self.activity.text = bounded_activity_text(&joined);
+        self.full_text = Arc::new(joined);
     }
 
     /// Repaint the turn's row with the activity so far. Streamed text is
@@ -1736,6 +1757,20 @@ impl ExternalAgentActivity {
         };
         self.declined.push(detail);
         self.refusals.push(refusal);
+    }
+
+    pub(super) fn record_other_tool(&mut self, kind: &str) {
+        let normalized = match kind.to_ascii_lowercase().as_str() {
+            "read" => "read",
+            "search" | "filesearch" | "file_search" => "search",
+            "fetch" | "websearch" | "web_search" => "fetch",
+            _ => return,
+        };
+        if let Some(count) = self.tool_counts.get_mut(normalized) {
+            *count = count.saturating_add(1);
+        } else if self.tool_counts.len() < MAX_ACTIVITY_TOOL_KINDS {
+            self.tool_counts.insert(normalized.to_string(), 1);
+        }
     }
 
     pub(super) fn begin_turn(&mut self) {

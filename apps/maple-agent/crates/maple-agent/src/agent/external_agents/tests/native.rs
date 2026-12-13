@@ -1601,9 +1601,11 @@ async fn a_finished_turn_never_reopens_a_closed_task_to_report() {
     };
 
     let working = runtime.external_agents.admission.enter(&task);
+    let full_text = Arc::new(activity.text.clone());
     report(
         &info,
         activity,
+        full_text,
         "row-1".into(),
         TurnOutcome::Completed,
         working,
@@ -1844,9 +1846,11 @@ async fn an_unload_that_starts_during_a_report_takes_nothing_more_from_it() {
     // The report waits for the task first, and the unload's mark second.
     let held = runtime.hold_loaded_sessions_for_test().await;
     let working = runtime.external_agents.admission.enter(&task);
+    let full_text = Arc::new(activity.text.clone());
     let mut reporting = Box::pin(report(
         &info,
         activity,
+        full_text,
         "row-1".into(),
         TurnOutcome::Completed,
         working,
@@ -2940,4 +2944,77 @@ async fn depth_2_approval_card_anchors_to_depth_1_row_with_breadcrumb_and_stop_c
             .is_ok()
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_maple_subagent_output_spills_full_text_to_disk() {
+    let harness = Harness::new().await;
+    let task = maple_task(&harness).await;
+    std::fs::write(harness.project.path().join("notes.txt"), "subagent note").unwrap();
+
+    // > 52 KiB (exceeds TOOL_OUTPUT_MAX_BYTES and the old 4,000-char cut) with
+    // a unique middle marker to verify Maple subagent outputs spill to disk
+    // while keeping full text in the spill file and transcript row.
+    let pad = "n".repeat(32 * 1024);
+    let huge_reply =
+        format!("START_NATIVE_MARKER\n{pad}\nMIDDLE_NATIVE_MARKER_42\n{pad}\nEND_NATIVE_MARKER");
+
+    harness
+        .faux
+        .push_message(vec![start("Write a long report")]);
+    harness
+        .faux
+        .push_tool_call("read", json!({"path": "notes.txt"}));
+    harness.faux.push_text(&huge_reply);
+    harness.faux.push_text("Got the report.");
+
+    let mut run = harness.send(&task, "Delegate report").await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+
+    let requests = harness.faux.requests();
+    let parent_result = &tool_results(requests.last().unwrap())[0];
+    assert!(
+        parent_result.contains("Other tools used: read (1)"),
+        "{parent_result}"
+    );
+    assert!(
+        parent_result.contains("START_NATIVE_MARKER"),
+        "{parent_result}"
+    );
+    assert!(
+        parent_result.contains("END_NATIVE_MARKER"),
+        "{parent_result}"
+    );
+    assert!(
+        !parent_result.contains("MIDDLE_NATIVE_MARKER_42"),
+        "middle should be omitted from inline preview"
+    );
+    let path_marker = "[Full output: ";
+    let saved_path = parent_result
+        .split(path_marker)
+        .nth(1)
+        .and_then(|rest| rest.split(" (read it").next())
+        .expect("oversized Maple subagent result must spill to disk");
+    let spilled = std::fs::read_to_string(saved_path).expect("spilled file must exist");
+    assert!(
+        spilled.contains("MIDDLE_NATIVE_MARKER_42"),
+        "spilled file must contain the original un-truncated middle text"
+    );
+    assert!(spilled.len() > huge_reply.len());
+
+    // Persisted transcript row preserves the full response and tool counts.
+    let detail = harness.handle.load_session(task.clone()).await.unwrap();
+    let row_activity = detail
+        .timeline
+        .iter()
+        .find_map(|item| {
+            item.output
+                .as_ref()?
+                .get("structuredContent")?
+                .get(ACTIVITY_KEY)
+                .and_then(|v| serde_json::from_value::<ExternalAgentActivity>(v.clone()).ok())
+        })
+        .expect("persisted subagent activity row");
+    assert!(row_activity.text.contains("MIDDLE_NATIVE_MARKER_42"));
+    assert_eq!(row_activity.tool_counts.get("read"), Some(&1));
 }

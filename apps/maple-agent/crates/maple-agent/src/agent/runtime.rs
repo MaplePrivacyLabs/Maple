@@ -899,6 +899,12 @@ impl AgentRuntime {
     /// The task's Pi session, built on first use, on `model`. Its skills
     /// and instruction files are read again each time, so a change shows
     /// from the next run.
+    pub(super) fn spill_output_dir(&self, session_id: &str) -> Result<PathBuf, String> {
+        crate::store::spill::SpillRoot::new(self.store.store().paths())
+            .and_then(|spills| spills.output_dir(session_id))
+            .map_err(|error| error.to_string())
+    }
+
     pub(super) async fn task_session(
         &self,
         row: &TaskRow,
@@ -1006,7 +1012,11 @@ impl AgentRuntime {
             switches,
             Some(self.questions.clone()),
         )?;
-        let output_dir = options.tool_options.output_dir.clone();
+        let output_dir = options
+            .tool_options
+            .output_dir
+            .clone()
+            .expect("core session configures output_dir");
         options
             .tools
             .extend(external_agent_tools(ExternalAgentToolsFor {
@@ -1031,8 +1041,11 @@ impl AgentRuntime {
                 .push(tools::python_tool(Arc::clone(&python), python_on));
             options.extensions.push(tools::python_extension(python));
         }
-        let mcp =
-            TaskMcp::new_with_output_dir(Path::new(&row.project_root), search_path, output_dir);
+        let mcp = TaskMcp::new_with_output_dir(
+            Path::new(&row.project_root),
+            search_path,
+            Some(output_dir.clone()),
+        );
         mcp.set_oauth_context(super::mcp::oauth::OAuthAccountContext::new(
             self.store.clone(),
         ));
@@ -1043,6 +1056,11 @@ impl AgentRuntime {
         options
             .extensions
             .push(switch_compaction_extension(self.offered_model()));
+        // Last, so every tool result (including extension rewrites) passes
+        // through the unconditional text bound and disk spiller.
+        options
+            .extensions
+            .push(tools::output_spill_extension(output_dir));
         let session = AgentSession::new(options)
             .await
             .map_err(|error| format!("Failed to start the Agent task: {error}"))?;
@@ -1113,11 +1131,7 @@ impl AgentRuntime {
             },
             switches,
         });
-        tools.options.output_dir = Some(
-            crate::store::spill::SpillRoot::new(self.store.store().paths())
-                .and_then(|spills| spills.output_dir(ids.history))
-                .map_err(|error| error.to_string())?,
-        );
+        tools.options.output_dir = Some(self.spill_output_dir(ids.history)?);
         options.tool_options = tools.options;
         options.builtin_tools = Some(tools.builtin);
         options.tools = tools.maple;
@@ -1318,6 +1332,16 @@ impl AgentRuntime {
         options
             .extensions
             .push(parent.mcp.child_extension(active_tools.clone()));
+        // Last, so every tool result in the subagent (including MCP and nested
+        // subagents) passes through the unconditional text bound and spiller.
+        let output_dir = options
+            .tool_options
+            .output_dir
+            .clone()
+            .expect("core session configures output_dir");
+        options
+            .extensions
+            .push(tools::output_spill_extension(output_dir));
         options.settings.append_system_prompt.get_or_insert_with(String::new).push_str(
             "\n\nYou are a subagent working for another agent. Work from its briefing and finish with a concise report, including any questions or blockers for the calling agent.",
         );

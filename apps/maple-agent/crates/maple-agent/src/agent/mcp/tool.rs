@@ -210,7 +210,7 @@ pub(super) fn convert_result(
     convert_result_in(server, tool, result, None)
 }
 
-pub(super) fn convert_result_in(
+pub(in crate::agent) fn convert_result_in(
     server: &str,
     tool: &str,
     result: CallToolResult,

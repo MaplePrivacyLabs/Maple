@@ -45,9 +45,10 @@ use super::{
     ACTIVITY_KEY, AGENT_SEND_TOOL, AGENT_STATUS_TOOL, BACKGROUND_QUESTION_MESSAGE,
     BACKGROUND_RESULT_MESSAGE, ExternalAgentActivity, ExternalAgentCall, ExternalAgentHost,
     INTERRUPT_REQUEST_TIMEOUT, INTERRUPT_SETTLE_TIMEOUT, LAUNCH_TIMEOUT, NOTICE_RESULT_KEY,
-    NOTICE_ROW_KEY, TURN_END_ENTRY, TurnInput, activity_result, activity_row_item, agent_command,
-    answered_prompt, background_guidance, background_result_message, completion_guidance,
-    external_run_id, latest_activity_label, lock, records, render_activity, subagent_row_id,
+    NOTICE_ROW_KEY, TURN_END_ENTRY, TurnInput, activity_result_with_text, activity_row_item,
+    agent_command, answered_prompt, background_guidance, background_result_message,
+    completion_guidance, external_run_id, latest_activity_label, lock, records, render_activity,
+    render_activity_with_text, subagent_row_id,
 };
 
 /// How long a process that finished its turn gets to exit by itself and
@@ -383,6 +384,11 @@ impl ExternalAgent {
         self.view().activity
     }
 
+    pub(super) fn activity_with_full_text(&self) -> (ExternalAgentActivity, Arc<String>) {
+        let view = self.view();
+        (view.activity, view.full_text)
+    }
+
     /// Whether no turn of the agent ever started.
     pub(super) fn never_ran(&self) -> bool {
         let view = self.view.borrow();
@@ -503,16 +509,21 @@ impl ExternalAgent {
         };
         let wait = self.wait(id, started);
         if input.background {
-            let activity = self.activity();
+            let (activity, full_text) = self.activity_with_full_text();
             // A short turn can be over before this returns; say so rather
             // than promising a notice that already went out.
             if activity.status == "running" {
-                return Ok(AgentToolResult::text(render_activity(
+                return Ok(AgentToolResult::text(render_activity_with_text(
                     &activity,
+                    &full_text,
                     &background_guidance(),
                 )));
             }
-            return Ok(activity_result(&activity, &completion_guidance(&activity)));
+            return Ok(activity_result_with_text(
+                &activity,
+                &full_text,
+                &completion_guidance(&activity),
+            ));
         }
         Ok(self.wait_for_turn(call, wait).await)
     }
@@ -573,8 +584,8 @@ impl ExternalAgent {
                 () = wait.woken() => {}
             }
         }
-        let activity = self.activity();
-        activity_result(&activity, &completion_guidance(&activity))
+        let (activity, full_text) = self.activity_with_full_text();
+        activity_result_with_text(&activity, &full_text, &completion_guidance(&activity))
     }
 
     /// Stop the agent's turn and reclaim its process. The thread stays, and
@@ -814,6 +825,7 @@ impl AgentInfo {
 async fn report_turn_end(
     info: Arc<AgentInfo>,
     activity: ExternalAgentActivity,
+    full_text: Arc<String>,
     row_id: String,
     outcome: TurnOutcome,
 ) {
@@ -837,8 +849,17 @@ async fn report_turn_end(
             return;
         }
     };
+    let output_dir = runtime.spill_output_dir(&info.session_id);
     let context = session.extension_context();
-    let for_model = leave_turn_end(&info, &context, activity, row_id, outcome);
+    let for_model = leave_turn_end(
+        &info,
+        &context,
+        activity,
+        &full_text,
+        row_id,
+        outcome,
+        output_dir.as_deref().map_err(String::as_str),
+    );
     info.deliver(&runtime, &context, BACKGROUND_RESULT_MESSAGE, for_model)
         .await;
 }
@@ -850,19 +871,28 @@ pub(super) fn leave_turn_end(
     info: &AgentInfo,
     context: &ExtensionContext,
     activity: ExternalAgentActivity,
+    full_text: &str,
     row_id: String,
     outcome: TurnOutcome,
+    output_dir: Result<&std::path::Path, &str>,
 ) -> String {
-    let result_text = render_activity(&activity, &completion_guidance(&activity));
+    let guidance = completion_guidance(&activity);
+    // Transcript row and notice keep the bounded activity text; the model
+    // notice spills from the full original response.
+    let result_text = render_activity(&activity, &guidance);
+    let full_result_text = render_activity_with_text(&activity, full_text, &guidance);
+    let spill_prefix = super::super::tools::output_spill::spill_file_prefix(&info.agent_id);
     let for_model = background_result_message(
         "A background agent has finished. Its result is included below; continue the task using this result without fetching it again.",
         &format!("external agent {} ({})", info.agent_id, info.provider),
         outcome.status(),
-        &result_text,
+        &full_result_text,
         &format!(
             "Use {AGENT_STATUS_TOOL}(provider: \"{}\", agent_id: \"{}\") only if you need to inspect its current state again.",
             info.provider, info.agent_id
         ),
+        &spill_prefix,
+        output_dir,
     );
     // The notices first, so a run the result starts follows them.
     context.append_entry(
@@ -923,22 +953,30 @@ pub(super) fn leave_turn_end(
 
 /// A background agent asked a question: hand it to the model that called
 /// the agent, which answers with its next send.
-async fn report_question(info: Arc<AgentInfo>, activity: ExternalAgentActivity) {
+async fn report_question(
+    info: Arc<AgentInfo>,
+    activity: ExternalAgentActivity,
+    full_text: Arc<String>,
+) {
     if info.cancel.is_cancelled() || activity.questions.is_empty() {
         return;
     }
     let Some(runtime) = info.host.runtime.upgrade() else {
         return;
     };
+    let output_dir = runtime.spill_output_dir(&info.session_id);
+    let spill_prefix = super::super::tools::output_spill::spill_file_prefix(&info.agent_id);
     let for_model = background_result_message(
         "A background agent asked a question and is waiting for your answer. Its questions are included below.",
         &format!("external agent {} ({})", info.agent_id, info.provider),
         &activity.status,
-        &render_activity(&activity, &completion_guidance(&activity)),
+        &render_activity_with_text(&activity, &full_text, &completion_guidance(&activity)),
         &format!(
             "Answer with {AGENT_SEND_TOOL}(provider: \"{}\", agent_id: \"{}\").",
             info.provider, info.agent_id
         ),
+        &spill_prefix,
+        output_dir.as_deref().map_err(String::as_str),
     );
     let session = match runtime.side_question_session(&info.session_id).await {
         Ok(session) => session,
@@ -1698,18 +1736,23 @@ impl Owner {
             }
             Effect::ReportEnd {
                 activity,
+                full_text,
                 row_id,
                 outcome,
             } => {
                 tokio::spawn(report_turn_end(
                     Arc::clone(&self.info),
                     activity,
+                    full_text,
                     row_id,
                     outcome,
                 ));
             }
-            Effect::ReportQuestion { activity } => {
-                tokio::spawn(report_question(Arc::clone(&self.info), activity));
+            Effect::ReportQuestion {
+                activity,
+                full_text,
+            } => {
+                tokio::spawn(report_question(Arc::clone(&self.info), activity, full_text));
             }
             _ => {}
         }
