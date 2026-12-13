@@ -167,30 +167,6 @@ impl AgentBackend {
         self.call_presented(method, params).await
     }
 
-    /// Make the fixture host answer context-usage reads with `answer`.
-    #[cfg(test)]
-    pub(crate) fn answer_context_usage_for_test(&self, answer: local::ContextUsageAnswer) {
-        if let BackendClient::InProcess(backend) = &self.client {
-            *backend
-                .context_usage_answer
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()) = Some(answer);
-        }
-    }
-
-    /// The models the fixture host's answered context reads asked about.
-    #[cfg(test)]
-    pub(crate) fn context_usage_asked_for_test(&self) -> Vec<Option<String>> {
-        match &self.client {
-            BackendClient::InProcess(backend) => backend
-                .context_usage_asked
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .clone(),
-            BackendClient::Host(_) => Vec::new(),
-        }
-    }
-
     pub fn store_state(&self) -> maple_agent::store::StoreState {
         match &self.client {
             BackendClient::Host(client) => client.store_state(),
@@ -350,7 +326,9 @@ operations! {
     summarize_tool_call_start(user_id: (&str), session_id: (&str), tool_name: (String), input: (Option<serde_json::Value>)) -> Option<String>;
     summarize_thinking(user_id: (&str), session_id: (&str), thinking_text: (String)) -> Option<String>;
     ask_side_question(user_id: (&str), session_id: (&str), request_id: (String), prior: (Vec<maple_agent::agent::SideQuestionTurn>), question: (String)) -> ();
-    context_usage(user_id: (&str), session_id: (&str), model: (Option<&str>)) -> Option<(i64, i64)>;
+    // Paired controllers from before the composer dropped its context bar
+    // still ask for it; the host answers them.
+    [dispatch_only] context_usage(user_id: (&str), session_id: (&str), model: (Option<&str>)) -> Option<(i64, i64)>;
     [dispatch_only] answer_question(user_id: (&str), request_id: (&str), answer: (String)) -> bool;
     thinking_state(user_id: (&str), session_id: (Option<&str>), model: (&str)) -> maple_agent::agent::AgentThinkingState;
     set_thinking_level(user_id: (&str), session_id: (Option<&str>), model: (&str), level: (maple_agent::agent::ThinkingLevel)) -> maple_agent::agent::AgentThinkingState;

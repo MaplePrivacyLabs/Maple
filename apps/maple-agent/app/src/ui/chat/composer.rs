@@ -33,38 +33,24 @@ use crate::ui::widgets;
 /// from the keyboard once it has an entry here, a rendering, and an action.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ComposerControl {
-    /// `+`: a new task's menu (permissions, integrations, attach), or a
-    /// conversation's attach popover.
+    /// `+`: the attach popover.
     Add,
     Model,
     Dictate,
-    /// The integrations that are on: a conversation's frame, or a new
-    /// task's row once any is on.
+    /// The integrations, in the frame's strip.
     Integrations,
-    /// The permission mode: a conversation's frame, or a new task's row
-    /// once it is not the default.
+    /// The permission mode, in the frame's strip.
     Mode,
-    /// A conversation's Compact, once the window nears its limit.
-    Compact,
 }
 
 impl ComposerControl {
-    /// A conversation's: the box's row, then its frame.
-    const ALL: [Self; 6] = [
+    /// The box's row, then its frame's strip.
+    const ALL: [Self; 5] = [
         Self::Add,
         Self::Model,
         Self::Dictate,
         Self::Integrations,
         Self::Mode,
-        Self::Compact,
-    ];
-    /// A new task's one row, its tokens after the model.
-    const NEW_TASK: [Self; 5] = [
-        Self::Add,
-        Self::Model,
-        Self::Integrations,
-        Self::Mode,
-        Self::Dictate,
     ];
 }
 
@@ -90,57 +76,6 @@ pub(super) enum PrimaryAction {
     /// Something is under way that the button waits for: transcribing,
     /// starting, or files still being prepared.
     Busy,
-}
-
-/// How full the context window is, as the bar colors it: quiet until it
-/// nears the limit.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum ContextLevel {
-    Room,
-    Near,
-    Full,
-}
-
-/// `tokens` of a `limit`-token window in whole percent, rounded down as the
-/// plan bar's is, so it reads 100% only once full. Worked out from the
-/// counts, never a float, so a window one token short of a threshold is
-/// short of it.
-pub(super) fn whole_percent(tokens: u64, limit: u64) -> u32 {
-    if limit == 0 {
-        return 0;
-    }
-    (u128::from(tokens.min(limit)) * 100 / u128::from(limit)) as u32
-}
-
-impl ContextLevel {
-    /// The level of the percentage the bar writes, so "75%" is never quiet
-    /// and "90%" never amber.
-    pub(super) fn of(percent: u32) -> Self {
-        match percent {
-            90.. => Self::Full,
-            75.. => Self::Near,
-            _ => Self::Room,
-        }
-    }
-
-    /// The level's fill: the bar's.
-    pub(super) fn color(self) -> u32 {
-        match self {
-            Self::Room => theme::meter_quiet(),
-            Self::Near => theme::status_warning(),
-            Self::Full => theme::status_error(),
-        }
-    }
-
-    /// The level's words, the percentage and Compact, which small text
-    /// needs to read at 4.5:1 on the tray.
-    pub(super) fn ink(self) -> u32 {
-        match self {
-            Self::Room => theme::text_muted(),
-            Self::Near => theme::status_warning(),
-            Self::Full => theme::context_full_ink(),
-        }
-    }
 }
 
 /// Each mode's icon. None of them means anything else in Maple: `lock` is
@@ -197,12 +132,12 @@ pub(super) const EMPTY_PANE_PADDING_REMS: f32 = 1.5;
 pub(super) struct ComposerFrame {
     /// The composer region: cards, composer box, palette, padding.
     pub(super) region: Option<gpui::Pixels>,
-    /// A conversation's strip: its width, how wide its two groups are at
-    /// each [`StripFit`](super::composer_frame::StripFit), and the words
-    /// they were measured with.
+    /// The strip: its width, how wide its two groups are at each
+    /// [`StripFit`](super::composer_frame::StripFit), and the words they
+    /// were measured with.
     pub(super) strip_width: Option<gpui::Pixels>,
-    pub(super) strip_left: [Option<gpui::Pixels>; 4],
-    pub(super) strip_right: [Option<gpui::Pixels>; 4],
+    pub(super) strip_left: [Option<gpui::Pixels>; super::composer_frame::STRIP_FITS],
+    pub(super) strip_right: [Option<gpui::Pixels>; super::composer_frame::STRIP_FITS],
     pub(super) strip_words: u64,
     /// The height the region takes when expanded.
     pub(super) room: Option<gpui::Pixels>,
@@ -445,47 +380,26 @@ impl ChatScreen {
     }
 
     /// The controls the composer shows now, in application Vim's order:
-    /// left to right as drawn. A new task's tokens sit between the model
-    /// and dictation; a conversation's frame follows the box's row.
+    /// the box's row left to right as drawn, then the frame's strip.
     pub(super) fn composer_controls(&self) -> impl Iterator<Item = ComposerControl> + '_ {
-        let conversation = self.selected_session.is_some();
         let listening = self.recording || self.transcribing;
-        let order: &[ComposerControl] = if conversation {
-            &ComposerControl::ALL
-        } else {
-            &ComposerControl::NEW_TASK
-        };
-        order.iter().copied().filter(move |control| match control {
-            // While dictation listens, its row takes the place of `+`
-            // and the model.
-            ComposerControl::Add | ComposerControl::Model => !listening,
-            // Only while it is drawn: the round button or the mic beside it.
-            ComposerControl::Dictate => self.audio_caps.transcription && self.dictation_drawn,
-            ComposerControl::Integrations => {
-                conversation || (!listening && self.integrations_token_shown())
-            }
-            ComposerControl::Mode => conversation || (!listening && self.mode_token_shown()),
-            ComposerControl::Compact => conversation && self.compact_offered(),
-        })
+        ComposerControl::ALL
+            .iter()
+            .copied()
+            .filter(move |control| match control {
+                // While dictation listens, its row takes the place of `+`
+                // and the model.
+                ComposerControl::Add | ComposerControl::Model => !listening,
+                // Only while it is drawn: the round button or the mic beside it.
+                ComposerControl::Dictate => self.audio_caps.transcription && self.dictation_drawn,
+                ComposerControl::Integrations | ComposerControl::Mode => true,
+            })
     }
 
     /// A new task's integrations have not been listed: their read is on its
     /// way, or failed (`draft_mcp_failed`). None to switch is not known.
     pub(super) fn integrations_unknown(&self) -> bool {
         self.draft && self.selected_session.is_none() && self.draft_mcp_defaults.is_none()
-    }
-
-    /// A new task shows its integrations beside the model once any is on,
-    /// and keeps the token while its menu is open, so switching the last
-    /// one off does not pull the menu away.
-    fn integrations_token_shown(&self) -> bool {
-        self.mcp_enabled_count > 0 || self.popup.is_open(&ChatPopup::Integrations)
-    }
-
-    /// A new task shows its permission mode beside the model once it is not
-    /// Auto, and keeps the token while its menu is open.
-    fn mode_token_shown(&self) -> bool {
-        self.permission_mode != AgentPermissionMode::Auto || self.popup.is_open(&ChatPopup::Mode)
     }
 
     /// Press `control` from the keyboard, as a click would. A menu opens on
@@ -504,50 +418,28 @@ impl ChatScreen {
                 self.refresh_session_mcp(cx);
             }
             ComposerControl::Mode => self.open_permissions(true, cx),
-            ComposerControl::Compact => self.compact_now(cx),
         }
     }
 
-    /// `+`: a new task's menu, or a conversation's attach popover.
+    /// `+`: the attach popover. The task's integrations and permission
+    /// mode live in the frame's strip, not here.
     pub(super) fn open_add(&mut self, cx: &mut Context<Self>) {
-        if self.selected_session.is_some() {
-            // Paste may have been rebound since the popover last opened.
-            *self.attach_paste_key.get_mut() = None;
-            self.popup.open(ChatPopup::Attach, cx);
-        } else {
-            // It opens on its first page at once, however it last turned.
-            self.add_page = None;
-            self.add_page_turned = None;
-            self.popup.open(ChatPopup::Add, cx);
-            // Integrations not listed yet, as after a read that failed,
-            // are asked for again.
-            if self.integrations_unknown() {
-                self.refresh_session_mcp(cx);
-            }
-        }
+        // Paste may have been rebound since the popover last opened.
+        *self.attach_paste_key.get_mut() = None;
+        self.popup.open(ChatPopup::Attach, cx);
     }
 
-    /// The `+` button. A new task's opens the menu with permissions,
-    /// integrations and attach; a conversation keeps those in its frame,
-    /// so its `+` only attaches.
+    /// The `+` button, on a new task and in a conversation alike: it
+    /// attaches, and only attaches.
     fn render_add_button(
         &self,
         selected: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let conversation = self.selected_session.is_some();
-        let popup = if conversation {
-            ChatPopup::Attach
-        } else {
-            ChatPopup::Add
-        };
+        let popup = ChatPopup::Attach;
         let open = self.popup.is_open(&popup);
-        let label = if conversation {
-            tr("chat-attach")
-        } else {
-            tr("chat-add")
-        };
+        let label = tr("chat-attach");
         let button = div()
             .id("composer-add")
             .debug_selector(|| "composer-add".to_string())
@@ -570,11 +462,7 @@ impl ChatScreen {
             .when(!open, |el| el.tooltip(widgets::tooltip(label, None)))
             .child(icon("plus", px(18.), chip_color(open)));
         let menu = self.popup.is_open(&popup).then(|| {
-            let menu = if conversation {
-                self.attach_menu(window, cx)
-            } else {
-                self.add_menu(window, cx)
-            };
+            let menu = self.attach_menu(window, cx);
             self.popup.render(menu, Placement::AboveStart, window, cx)
         });
         vim_mark(
@@ -582,12 +470,9 @@ impl ChatScreen {
                 .relative()
                 // The attach popover names the paste key, and holds the
                 // keyboard while it is open: the key pastes from here too.
-                .when(conversation, |el| {
-                    el.capture_key_down(cx.listener(Self::attach_menu_key_down))
-                })
+                .capture_key_down(cx.listener(Self::attach_menu_key_down))
                 .child(self.popup.trigger(popup, button, cx, |this, _, cx| {
-                    if this.popup.is_open(&ChatPopup::Add) || this.popup.is_open(&ChatPopup::Attach)
-                    {
+                    if this.popup.is_open(&ChatPopup::Attach) {
                         this.popup.close(cx);
                     } else {
                         this.open_add(cx);
@@ -694,77 +579,6 @@ impl ChatScreen {
         )
         // The model's name truncates before the row squeezes Send.
         .min_w_0()
-    }
-
-    /// A new task's quiet tokens beside the model: the integrations once
-    /// any is on, and the permission mode once it is not the default. A
-    /// conversation shows both in its frame instead.
-    fn render_new_task_tokens(
-        &self,
-        selected: Option<ComposerControl>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Vec<gpui::AnyElement> {
-        let mut tokens = Vec::new();
-        if self.integrations_token_shown() {
-            let open = self.popup.is_open(&ChatPopup::Integrations);
-            let button = token_frame("mcp-menu", false, open)
-                .aria_label(self.integrations_count_label())
-                .when(!open, |el| {
-                    el.tooltip(widgets::tooltip(self.integrations_tooltip(), None))
-                })
-                .child(icon("puzzle", px(14.), theme::text_secondary()))
-                .child(self.integrations_count_text());
-            tokens.push(
-                vim_mark(
-                    self.with_menu(
-                        ChatPopup::Integrations,
-                        button,
-                        Placement::AboveStart,
-                        window,
-                        cx,
-                        |this, _, _| this.integrations_menu(),
-                    ),
-                    selected == Some(ComposerControl::Integrations),
-                )
-                .into_any_element(),
-            );
-        }
-        if self.mode_token_shown() {
-            let warm = self.permission_mode == AgentPermissionMode::FullAccess;
-            let open = self.popup.is_open(&ChatPopup::Mode);
-            let ink = if warm {
-                theme::accent_ink()
-            } else {
-                theme::text_secondary()
-            };
-            let button = token_frame("permission-mode-menu", warm, open)
-                .aria_label(tr(mode_chip_label(self.permission_mode)))
-                .when(!open, |el| {
-                    el.tooltip(widgets::tooltip(tr("chat-mode"), None))
-                })
-                .child(icon(mode_icon(self.permission_mode), px(14.), ink))
-                .child(
-                    div()
-                        .whitespace_nowrap()
-                        .child(tr(mode_label(self.permission_mode))),
-                );
-            tokens.push(
-                vim_mark(
-                    self.with_menu(
-                        ChatPopup::Mode,
-                        button,
-                        Placement::AboveStart,
-                        window,
-                        cx,
-                        |this, window, cx| this.permissions_menu(window, cx),
-                    ),
-                    selected == Some(ComposerControl::Mode),
-                )
-                .into_any_element(),
-            );
-        }
-        tokens
     }
 
     /// Dictation is opening the microphone or turning a recording into
@@ -1977,7 +1791,7 @@ impl ChatScreen {
         let reduced = cx.reduce_motion();
         // A hairline at rest; coral while the box has focus or one of its
         // own menus is open.
-        let focused = !disabled && self.composer_focused(conversation, window, cx);
+        let focused = !disabled && self.composer_focused(window, cx);
         let (focus, focus_moving) = self.composer_focus_ring.step(
             if focused { 1. } else { 0. },
             motion::TOGGLE,
@@ -2049,13 +1863,12 @@ impl ChatScreen {
                     })
             });
         let selected_control = self.application_vim_selected_control(window);
-        // While dictation listens its row takes the place of `+`, the
-        // model and the tokens; otherwise they reveal together once the
-        // model is known.
+        // While dictation listens its row takes the place of `+` and the
+        // model; otherwise they reveal together once the model is known.
         let (controls, controls_held) = if listening {
             (self.render_listening(cx).into_any_element(), false)
         } else {
-            let mut controls = vec![
+            let controls = vec![
                 self.render_add_button(selected_control == Some(ComposerControl::Add), window, cx)
                     .into_any_element(),
                 self.render_model_chip(
@@ -2065,9 +1878,6 @@ impl ChatScreen {
                 )
                 .into_any_element(),
             ];
-            if !conversation {
-                controls.extend(self.render_new_task_tokens(selected_control, window, cx));
-            }
             self.reveal_composer_controls(controls)
         };
         // Beside Send or Queue while a draft waits, and beside Stop during a
@@ -2113,11 +1923,6 @@ impl ChatScreen {
                 border
             } else {
                 motion::mix(border, gpui::rgb(theme::composer_focus()).into(), focus)
-            })
-            // A new task's box floats on the page; a conversation's sits
-            // in its frame, which carries the shadow instead.
-            .when(!conversation, |container| {
-                container.shadow(composer_shadow())
             })
             .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
                 if this.composer_hovered != *hovered {
@@ -2304,8 +2109,11 @@ impl ChatScreen {
                     .children(aside)
                     .child(primary_button),
             );
+        // The box sits in its frame on a new task too, so the task's
+        // integrations and mode have one home, the strip.
+        let framed = self.render_composer_frame(composer_box, window, cx);
         if conversation {
-            return self.render_composer_frame(composer_box, window, cx);
+            return framed;
         }
         div()
             .w_full()
@@ -2317,22 +2125,19 @@ impl ChatScreen {
             // there and back, not only once expanded.
             .when(fills, |container| container.flex_1().min_h_0())
             .child(self.render_project_context(window, cx).flex_none())
-            .child(composer_box)
+            .child(framed)
     }
 
     /// Whether the box draws its focus line: its field has focus, or a menu
-    /// opened from inside the box is open (focus is in the menu then). A
-    /// conversation's frame sits outside the box, so its menus do not count.
-    fn composer_focused(&self, conversation: bool, window: &Window, cx: &gpui::App) -> bool {
+    /// opened from inside the box is open (focus is in the menu then). The
+    /// frame's strip sits outside the box, so its menus do not count.
+    fn composer_focused(&self, window: &Window, cx: &gpui::App) -> bool {
         let field = self.composer.as_ref().is_some_and(|input| {
             gpui::Focusable::focus_handle(input.read(cx), cx).contains_focused(window, cx)
         });
-        let own_menu = [ChatPopup::Add, ChatPopup::Attach, ChatPopup::Model]
+        let own_menu = [ChatPopup::Attach, ChatPopup::Model]
             .iter()
-            .any(|popup| self.popup.is_open(popup))
-            || (!conversation
-                && (self.popup.is_open(&ChatPopup::Integrations)
-                    || self.popup.is_open(&ChatPopup::Mode)));
+            .any(|popup| self.popup.is_open(popup));
         field || own_menu
     }
 
@@ -2642,49 +2447,7 @@ pub(super) fn vim_mark(element: Div, selected: bool) -> Div {
     })
 }
 
-/// A new task's token beside the model: a 28 px capsule with a soft fill,
-/// warm for a mode that runs everything without asking.
-fn token_frame(id: &'static str, warm: bool, open: bool) -> crate::ui::motion::HoverBackground {
-    let rest: gpui::Hsla = if warm {
-        gpui::rgb(theme::accent_container()).into()
-    } else {
-        theme::overlay_hover()
-    };
-    let hover: gpui::Hsla = if warm {
-        motion::mix(rest, gpui::rgb(theme::accent()).into(), 0.14)
-    } else {
-        gpui::rgb(theme::bg_sidebar_pill()).into()
-    };
-    div()
-        .id(id)
-        .debug_selector(|| id.to_string())
-        .role(gpui::Role::Button)
-        // A tab stop, so the keyboard reaches it without application Vim.
-        .tab_index(0)
-        .focus_visible(widgets::focus_ring_on(hover))
-        .on_key_down(ChatScreen::sidebar_button_key_down)
-        .flex_none()
-        .h_7()
-        .pl_2()
-        .pr_2p5()
-        .flex()
-        .items_center()
-        .gap_1p5()
-        .rounded(px(14.))
-        .text_xs()
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(gpui::rgb(if warm {
-            theme::accent_ink()
-        } else {
-            theme::text_secondary()
-        }))
-        .bg(if open { hover } else { rest })
-        .hover_bg(hover)
-        .hover(|style| style.cursor_pointer())
-}
-
-/// The lift under a composer that floats on the page: a new task's box,
-/// or a conversation's frame.
+/// The lift under the composer's frame, which floats on the page.
 pub(super) fn composer_shadow() -> Vec<gpui::BoxShadow> {
     let shadow = |alpha: f32, y: f32, blur: f32| gpui::BoxShadow {
         color: if theme::is_light() {

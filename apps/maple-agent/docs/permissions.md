@@ -1,7 +1,7 @@
 # Permission modes
 
-Each task has a mode, set from the composer: a new task's `+` menu, or the
-frame around a task's composer. It says what the task may do without asking.
+Each task has a mode, set from the strip above the composer, on a new task
+and in a conversation alike. It says what the task may do without asking.
 
 | Mode | Runs without asking | Asks about |
 | --- | --- | --- |

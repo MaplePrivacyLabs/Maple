@@ -353,12 +353,11 @@ pub(super) enum ChatPopup {
     /// The model chip's panel: the models a task can use, and under them
     /// the selected model's effort slider. `/model` opens it too.
     Model,
+    /// The integrations, from the frame's strip.
     Integrations,
-    /// The permission modes: a conversation's frame, or a new task's token.
+    /// The permission modes, from the frame's strip.
     Mode,
-    /// A new task's `+`: permissions, integrations and attach.
-    Add,
-    /// A conversation's `+`: attach files or images.
+    /// `+`: attach files or images.
     Attach,
     Settings,
     /// The transcript's right-click menu, at a window position.
@@ -666,16 +665,6 @@ pub struct ChatScreen {
     pending_questions: Vec<PendingQuestion>,
     /// Lazily created answer input for the question card.
     pending_question_input: Option<Entity<TextInput>>,
-    /// Session the usage poller follows, if one is running. A run on a
-    /// newly selected session replaces the poller of the previous one.
-    usage_poller_session: Option<String>,
-    /// Bumped when a poller is replaced; the old task exits at its next
-    /// tick instead of racing the new one.
-    usage_poller_generation: u64,
-    /// Last ledger-confirmed context tokens for the selected session.
-    ledger_context_tokens: i64,
-    /// Context limit used with the estimate above.
-    context_limit: i64,
     composer: Option<Entity<TextInput>>,
     /// Which draft target the text currently in `self.composer` belongs to.
     /// Updated only when the composer swaps or transfers, so intermediate
@@ -906,31 +895,13 @@ pub struct ChatScreen {
     dictation_drawn: bool,
     /// When the last message went out, which lifts Send's arrow away.
     send_launched: Option<std::time::Instant>,
-    /// The context bar's fill, as a share of the window.
-    context_fill: motion::Tween,
     /// The strip's words, written when what they say changes.
     strip_words: composer_frame::StripWords,
-    /// Reads of the selected task's context usage asked for so far, and the
-    /// latest one shown: an older answer arriving after a newer one, or one
-    /// for the model the composer had before, must not replace it.
-    context_reads: std::cell::Cell<u64>,
-    context_read_landed: u64,
     /// Tasks whose run is summarizing their history on its own, until the
     /// summary lands or the compaction fails or stops.
     compacting_runs: HashSet<String>,
     /// The tasks the user asked to compact, until the host answers.
     compaction_requested: HashSet<String>,
-    /// The page a new task's `+` menu is on beyond its first.
-    add_page: Option<composer_frame::AddPage>,
-    /// When the `+` menu last turned a page, which its rows arrive from.
-    add_page_turned: Option<std::time::Instant>,
-    /// When the composer's frame first drew around the first message's
-    /// conversation: it fades in from then. The box itself changes place
-    /// at once.
-    frame_arrived: Option<std::time::Instant>,
-    /// The first message is out and its task's frame has not drawn yet:
-    /// when it does, it fades in.
-    frame_on_landing: bool,
     /// The placeholder the composer shows now, which follows the task: a
     /// new task, a reply between turns, a follow-up queued behind a run.
     composer_placeholder: &'static str,
@@ -1840,10 +1811,6 @@ impl ChatScreen {
             mode_reads: 0,
             pending_questions: Vec::new(),
             pending_question_input: None,
-            usage_poller_session: None,
-            usage_poller_generation: 0,
-            ledger_context_tokens: 0,
-            context_limit: 0,
             composer: None,
             composer_draft_target: crate::settings::ComposerDraftTarget::NewTask,
             composer_drafts: HashMap::new(),
@@ -1947,16 +1914,9 @@ impl ChatScreen {
             mic_aside: motion::Tween::new(0.),
             dictation_drawn: false,
             send_launched: None,
-            context_fill: motion::Tween::new(0.),
             strip_words: Default::default(),
-            context_reads: std::cell::Cell::new(0),
-            context_read_landed: 0,
             compacting_runs: HashSet::new(),
             compaction_requested: HashSet::new(),
-            add_page: None,
-            add_page_turned: None,
-            frame_arrived: None,
-            frame_on_landing: false,
             composer_placeholder: COMPOSER_PLACEHOLDER,
             permission_mode: settings.new_task_permission_mode.unwrap_or_default(),
             new_task_permission_mode: settings.new_task_permission_mode.unwrap_or_default(),
@@ -2269,8 +2229,6 @@ impl ChatScreen {
                 // and unregistered themselves; ask again for what is still
                 // missing.
                 this.summarize_loaded_tools(cx);
-                // So did the opened task's context, which needs the catalog.
-                this.refresh_context_usage(cx);
             },
         );
     }
@@ -3319,8 +3277,6 @@ impl ChatScreen {
     /// draft meanwhile, in the history).
     fn fail_new_session(&mut self, message: UiText, cx: &mut Context<Self>) {
         self.session_setup_pending = false;
-        // The conversation never showed, so its frame has nothing to meet.
-        self.frame_on_landing = false;
         self.first_send_waiting_for_mcp = false;
         self.notice = Some(message);
         if let Some(action) = self.pending_first_send.take() {
@@ -3374,10 +3330,7 @@ impl ChatScreen {
         // so the sidebar never shows the task twice.
         self.upsert_session(session.clone(), cx);
         self.begin_navigation();
-        let landing = self.frame_on_landing;
         self.set_active_session(session, Vec::new(), HashMap::new(), cx);
-        // The draft's frame never drew, so its fade-in waits for this task's.
-        self.frame_on_landing = landing;
         if let Some(action) = self.pending_first_send.take() {
             self.run_first_send(action, cx);
         }
@@ -3808,57 +3761,6 @@ impl ChatScreen {
         cx.notify();
     }
 
-    fn refresh_context_usage(&self, cx: &mut Context<Self>) {
-        let Some(session_id) = self.selected_session.clone() else {
-            return;
-        };
-        let backend = self.backend.clone();
-        let user_id = self.user_id.clone();
-        let model = self.selected_model.clone();
-        let requested = session_id.clone();
-        let asked_with = model.clone();
-        let read = self.context_reads.get() + 1;
-        self.context_reads.set(read);
-        self.call(
-            async move {
-                backend
-                    .context_usage(&user_id, &requested, model.as_deref())
-                    .await
-            },
-            cx,
-            move |this, result, cx| {
-                this.land_context_usage(&session_id, asked_with.as_deref(), read, result, cx);
-            },
-        );
-    }
-
-    /// The answer to context read `read`, asked for `session_id` on
-    /// `model`. It is shown only for the task and model still on screen, and
-    /// only if no later read has been shown: a pick of a model with another
-    /// window meanwhile, or an older answer arriving late, keeps the newer
-    /// limit, share and Compact offer.
-    fn land_context_usage(
-        &mut self,
-        session_id: &str,
-        model: Option<&str>,
-        read: u64,
-        result: Result<Option<(i64, i64)>, String>,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.is_selected(session_id)
-            || self.selected_model.as_deref() != model
-            || read <= self.context_read_landed
-        {
-            return;
-        }
-        match result {
-            Ok(Some((tokens, limit))) => self.apply_context_usage(tokens, limit, cx),
-            Ok(None) => self.apply_context_usage(0, 0, cx),
-            Err(_) => return,
-        }
-        self.context_read_landed = read;
-    }
-
     /// Rebuild the subagent card for the task on screen. A background
     /// subagent outlives the turn that started it, so opening the task
     /// later must still show it.
@@ -3995,69 +3897,6 @@ impl ChatScreen {
         .detach();
     }
 
-    fn apply_context_usage(&mut self, tokens: i64, limit: i64, cx: &mut Context<Self>) {
-        if (self.ledger_context_tokens, self.context_limit) != (tokens, limit) {
-            let hidden = self.ledger_context_tokens <= 0 || self.context_limit <= 0;
-            self.ledger_context_tokens = tokens;
-            self.context_limit = limit;
-            if hidden {
-                // A bar that was not showing, as on opening a task, arrives
-                // at its share; only a share that changes on screen moves.
-                self.context_fill = motion::Tween::new(self.context_used());
-            }
-            cx.notify();
-        }
-    }
-
-    /// Fallback refresh of context usage while the selected session runs.
-    /// Turn boundaries refresh it directly (completed items, Finished);
-    /// this timer only covers a missed event, so it is slow and skips
-    /// ticks where the timeline did not move.
-    fn start_usage_poller(&mut self, session_id: String, cx: &mut Context<Self>) {
-        if !self.is_selected(&session_id) {
-            return;
-        }
-        if self.usage_poller_session.as_deref() == Some(session_id.as_str()) {
-            return;
-        }
-        // A poller for another session may still be alive; it exits at
-        // its next tick because the generation moved.
-        self.usage_poller_generation += 1;
-        let generation = self.usage_poller_generation;
-        self.usage_poller_session = Some(session_id.clone());
-        let target = session_id;
-        let mut last_revision = *self.timeline_revisions.get(&target).unwrap_or(&0);
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(5000))
-                    .await;
-                let keep_going = this
-                    .update(cx, |this: &mut ChatScreen, cx| {
-                        if this.usage_poller_generation != generation {
-                            return false;
-                        }
-                        let running =
-                            this.is_selected(&target) && this.active_runs.contains_key(&target);
-                        let revision = *this.timeline_revisions.get(&target).unwrap_or(&0);
-                        if running && revision != last_revision {
-                            last_revision = revision;
-                            this.refresh_context_usage(cx);
-                        }
-                        if !running {
-                            this.usage_poller_session = None;
-                        }
-                        running
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    return;
-                }
-            }
-        })
-        .detach();
-    }
-
     /// The selected task is compacting, by request or on its own.
     pub(super) fn compacting(&self) -> bool {
         self.selected_session.as_deref().is_some_and(|session_id| {
@@ -4070,8 +3909,8 @@ impl ChatScreen {
     /// loaded, not another task highlighted while it loads; no mode change
     /// for it is on its way, as nothing starts under a mode the chip no
     /// longer shows; and it is not compacting already, since a second
-    /// request would end the first's Compacting on its own answer. The
-    /// strip's Compact and `/compact` both go through this.
+    /// request would end the first's Compacting on its own answer.
+    /// `/compact` goes through this.
     pub(super) fn compact_available(&self) -> bool {
         self.selected_session.is_some()
             && self.loading_session.is_none()
@@ -4110,7 +3949,6 @@ impl ChatScreen {
                     // selected by the time the call returns.
                     if this.is_selected(&compacted) {
                         this.reload_timeline(&compacted, cx);
-                        this.refresh_context_usage(cx);
                     }
                     cx.notify();
                 }
@@ -4152,13 +3990,6 @@ impl ChatScreen {
         if self.btw.is_some() {
             self.close_side_thread(cx);
         }
-        // Another task's context is its own. Compactions are kept by task,
-        // so one under way still shows on coming back.
-        self.frame_on_landing = false;
-        self.frame_arrived = None;
-        self.ledger_context_tokens = 0;
-        self.context_limit = 0;
-        self.forget_context_reads();
         self.subagent_epoch += 1;
         self.subagents.clear();
         self.tool_summaries.clear();
@@ -4276,14 +4107,7 @@ impl ChatScreen {
         }
         self.set_queue(Vec::new());
         self.permission_mode = self.shown_permission_mode(&session);
-        let model = self.selected_model.clone();
         self.apply_session_model(&session, cx);
-        if self.selected_model == model {
-            // Another task's context, or a fresh snapshot of this one, such
-            // as a reconnect's, after which a turn or a compaction may have
-            // moved it; a model change has already asked.
-            self.refresh_context_usage(cx);
-        }
         self.replace_timeline(timeline);
         self.load_attachment_images(cx);
         self.refresh_subagents(cx);
@@ -4292,15 +4116,6 @@ impl ChatScreen {
         // starts on its first step with nothing picked.
         self.reset_question_card(cx);
         self.refresh_session_mcp(cx);
-        // A run already going on this task got no poller while it was off
-        // screen (Started fired for an unselected task).
-        if let Some(session_id) = self
-            .selected_session
-            .clone()
-            .filter(|id| self.active_runs.contains_key(id))
-        {
-            self.start_usage_poller(session_id, cx);
-        }
         self.check_unresolved_sends(cx);
         cx.notify();
     }
@@ -4479,17 +4294,9 @@ impl ChatScreen {
                             }
                         }
                     }
-                    Err(message) if this.first_send_waiting_for_mcp => this.fail_new_session(
-                        UiText::context(
-                            "chat-project-integrations-load-failed",
-                            "error",
-                            message.into(),
-                        ),
-                        cx,
-                    ),
                     Err(message) => {
                         log::debug!("mcp list failed: {message}");
-                        this.draft_mcp_failed = true;
+                        this.draft_mcp_read_failed(message.into(), cx);
                     }
                 }
                 cx.notify();
@@ -4548,6 +4355,19 @@ impl ChatScreen {
         )
     }
 
+    /// A new task's integrations could not be listed: the strip and its
+    /// menu say so until they are asked again, and a first send that
+    /// waited for them fails, keeping its text.
+    pub(super) fn draft_mcp_read_failed(&mut self, message: UiText, cx: &mut Context<Self>) {
+        self.draft_mcp_failed = true;
+        if self.first_send_waiting_for_mcp {
+            self.fail_new_session(
+                UiText::context("chat-project-integrations-load-failed", "error", message),
+                cx,
+            );
+        }
+    }
+
     fn toggle_session_mcp(
         &mut self,
         name: String,
@@ -4555,6 +4375,10 @@ impl ChatScreen {
         enabled: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.loading_session.is_some() {
+            // As for the mode: the switch would reach the task being left.
+            return;
+        }
         let Some(session_id) = self.selected_session.clone() else {
             // The draft: custom choices also become this project's defaults.
             if let Some(server) = self
@@ -4692,6 +4516,11 @@ impl ChatScreen {
         mode: AgentPermissionMode,
         cx: &mut Context<Self>,
     ) {
+        if self.loading_session.is_some() {
+            // The strip still shows the task being left, which the change
+            // would reach instead of the one loading.
+            return;
+        }
         let Some(session_id) = self.selected_session.clone() else {
             self.permission_mode = mode;
             self.new_task_permission_mode = mode;
@@ -5909,12 +5738,7 @@ impl ChatScreen {
                 let queue_id = self.queue_edit.as_ref().map(|edit| edit.queue_id.clone());
                 self.send_to_session(&session_id, text, steer, queue_id, cx);
             }
-            None => {
-                // The frame fades in from its first draw, once the
-                // conversation shows.
-                self.frame_on_landing = !cx.reduce_motion();
-                self.create_for_first_send(FirstSend::Message { text, steer }, cx)
-            }
+            None => self.create_for_first_send(FirstSend::Message { text, steer }, cx),
         }
     }
 
@@ -6993,9 +6817,6 @@ impl ChatScreen {
     /// level unless it is the model already remembered; a task's pick is
     /// the task's alone.
     fn pick_model(&mut self, model: String, cx: &mut Context<Self>) {
-        if self.selected_model.as_deref() != Some(model.as_str()) {
-            self.forget_model_usage(cx);
-        }
         self.selected_model = Some(model.clone());
         if self.selected_session.is_none() {
             if self.default_model.as_deref() != Some(model.as_str()) {
@@ -7018,7 +6839,6 @@ impl ChatScreen {
         self.popup.close(cx);
         cx.notify();
         self.refresh_model_catalog(cx);
-        self.refresh_context_usage(cx);
     }
 
     /// Point the composer at `model` without changing the account default.
@@ -7026,27 +6846,8 @@ impl ChatScreen {
         if self.selected_model == model {
             return;
         }
-        self.forget_model_usage(cx);
         self.selected_model = model;
         self.refresh_model_catalog(cx);
-        self.refresh_context_usage(cx);
-    }
-
-    /// The composer's model is changing: the bar's limit, share and Compact
-    /// offer were the last model's, so they go until the new model's read
-    /// lands. A failed read leaves the bar empty rather than wrong; only a
-    /// refresh for the same task and model keeps what it shows.
-    fn forget_model_usage(&mut self, cx: &mut Context<Self>) {
-        self.forget_context_reads();
-        self.apply_context_usage(0, 0, cx);
-    }
-
-    /// The composer left the task, model or host the context reads on
-    /// their way asked about: none of their answers lands, even when a
-    /// newer read fails, so an answer from before a compaction cannot
-    /// bring its share back.
-    fn forget_context_reads(&mut self) {
-        self.context_read_landed = self.context_reads.get();
     }
 
     /// New Task and drafts use the account default, not the last opened
@@ -7369,7 +7170,6 @@ impl ChatScreen {
         }
         // Cheap gates first so the common streaming chunk does no extra
         // work; the summary checks read the stored item after the merge.
-        let completed = item.status.as_deref() == Some("completed");
         let is_tool = matches!(item.item_type.as_str(), "tool" | "toolCall");
         let is_thinking = matches!(item.item_type.as_str(), "thinking" | "reasoning");
         let new_row = !self.timeline_index.contains_key(&item.id);
@@ -7435,11 +7235,6 @@ impl ChatScreen {
         }
         if !self.unsaved_summaries.is_empty() {
             self.save_summary(index, cx);
-        }
-        if completed {
-            // A finished item marks a turn boundary: the usage ledger has
-            // a new row.
-            self.refresh_context_usage(cx);
         }
     }
 
@@ -7730,9 +7525,6 @@ impl ChatScreen {
         // rather than leave one Compacting until its run ends. One that
         // started since comes back with the buffered events replayed next.
         self.compacting_runs.clear();
-        // Reads asked of the connection before may answer for what the
-        // host had then.
-        self.forget_context_reads();
         self.pending_questions.clear();
         self.question_selected.clear();
         self.sessions = snapshot.bootstrap.sessions;
@@ -7964,14 +7756,7 @@ impl ChatScreen {
             }
             AgentServiceEvent::SessionUpdated { session, .. } => {
                 self.note_reported_session(&session);
-                let selected = self.is_selected(&session.id);
-                let changed = self.upsert_session(session, cx);
-                // A compaction asked for elsewhere, without a run, ends with
-                // this update alone; the task's context may have moved.
-                if selected {
-                    self.refresh_context_usage(cx);
-                }
-                return changed;
+                return self.upsert_session(session, cx);
             }
             AgentServiceEvent::TimelineItem {
                 session_id,
@@ -8138,8 +7923,6 @@ impl ChatScreen {
                 self.run_began(session_id, run_id, cx);
                 // The sections read `active_runs`; keep them in step.
                 self.sync_sidebar(cx);
-                self.start_usage_poller(session_id.to_string(), cx);
-                self.refresh_context_usage(cx);
             }
             AgentRunEvent::TimelineItem(item) => {
                 if self.is_selected(session_id) {
@@ -8205,7 +7988,6 @@ impl ChatScreen {
                 if !self.is_selected(session_id) {
                     return false;
                 }
-                self.refresh_context_usage(cx);
             }
             AgentRunEvent::CompactionStopped => {
                 if !self.compacting_runs.remove(session_id) || !self.is_selected(session_id) {
@@ -8284,7 +8066,6 @@ impl ChatScreen {
                     // Another task finishing must not hide the line for
                     // the send that is still waiting here.
                     self.awaiting_first_token = false;
-                    self.refresh_context_usage(cx);
                     // A run that ended mid-thought leaves the thinking
                     // block newest; the run's end finalizes it.
                     if let Some(last) = self.timeline.len().checked_sub(1) {

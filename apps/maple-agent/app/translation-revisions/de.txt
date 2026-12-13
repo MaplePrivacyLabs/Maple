@@ -2,7 +2,6 @@
 chat-absolute-path a2ba378ac24704c4
 chat-active 196d1c9462f99ad3
 chat-activity-steps a12bb21490dd0f51
-chat-add a0b4a8123b5a3907
 chat-agent-task-cancelled e26bb0917a4c240b
 chat-agents-running 15f7861d7b1f2dc3
 chat-all-settings f521b783e34e05d0
@@ -18,7 +17,6 @@ chat-archived 1e783c21be428a3f
 chat-archived-count 5c49471437e24284
 chat-attach 482e92e0cb47fd17
 chat-attach-drop bf40ed979e9ddc57
-chat-attach-drop-hint 30a8d8becaba523a
 chat-attach-or-drop e1e30f52972bf694
 chat-attach-paste 784e8b6a574bae83
 chat-attachment-failed 3bbd7215066af5dd
@@ -44,7 +42,6 @@ chat-close 13d547f7505df8cd
 chat-command-exit a3d9bacf6a917945
 chat-commands a2c75578d665185b
 chat-commands-help 61cc67a7cd170e6c
-chat-compact 00977aa329dc1135
 chat-compacted 331bf978d751e22a
 chat-compacting d07b6fdb7bc0a7f3
 chat-compaction-failed c70f178b6726ae77
@@ -56,8 +53,6 @@ chat-computer-reconnect 37515de5edce1d1d
 chat-computer-update-required 21dec26b9bb0f70d
 chat-connecting ea49243b1711a3b9
 chat-connections 2e9cd20dc2bd5d91
-chat-context-near-limit 7e92d0de399f0196
-chat-context-used aae530c964a1f1b5
 chat-conversation a79faee049b595cd
 chat-copy fcc0d6c446691565
 chat-copy-link dddbb5b57e95b4a8
@@ -155,10 +150,8 @@ chat-integrations-for-task e472c76488642541
 chat-integrations-loading 44d3c3181da7929c
 chat-integrations-on 9974f184d58cec69
 chat-integrations-on-tooltip 35f140ff6e7e90c5
-chat-integrations-summary-none 1151b27d8c976072
-chat-integrations-summary-on 1cde5f5e5d53a7cd
 chat-integrations-turn-on baef4dc2ccdd7d5d
-chat-integrations-unavailable 20815f7bef8788ef
+chat-integrations-unavailable 9084f2195df91f3a
 chat-invalid-unicode-path 0cf5bb1e83e62293
 chat-jump-latest 7f49bb374f8dbccb
 chat-listening 6a50e1e271b376f9

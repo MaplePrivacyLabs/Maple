@@ -547,8 +547,6 @@ impl<V: 'static, K: Clone + PartialEq + 'static> Popup<V, K> {
             adjust,
             footer,
             pinned,
-            ease_height,
-            height_at_once,
         } = menu;
 
         // What the keyboard needs about each item: its id, its action,
@@ -689,8 +687,8 @@ impl<V: 'static, K: Clone + PartialEq + 'static> Popup<V, K> {
             .max_w(room_width)
             .max_h(max_height)
             // Rows scroll; a footer stays put under them, so only the rows
-            // scroll then, as they do in a panel easing its height.
-            .when(footer.is_none() && !ease_height, |panel| {
+            // scroll then.
+            .when(footer.is_none(), |panel| {
                 panel.overflow_y_scroll().track_scroll(&self.scroll)
             })
             .on_mouse_down_out(cx.listener(move |view, _: &MouseDownEvent, window, cx| {
@@ -768,30 +766,6 @@ impl<V: 'static, K: Clone + PartialEq + 'static> Popup<V, K> {
                 })
             });
         let panel = match footer {
-            // Capped at the panel's room inside its padding and border, so
-            // a page taller than that scrolls its rows under a footer that
-            // stays put, as below.
-            _ if ease_height => panel.child(
-                crate::ui::motion::fit_height(
-                    ElementId::NamedChild(std::sync::Arc::new(id.clone()), "ease-height".into()),
-                    div()
-                        .flex()
-                        .flex_col()
-                        .max_h((max_height - px(10.)).max(px(0.)))
-                        .child(
-                            div()
-                                .id("menu-rows")
-                                .flex()
-                                .flex_col()
-                                .min_h_0()
-                                .overflow_y_scroll()
-                                .track_scroll(&self.scroll)
-                                .children(children),
-                        )
-                        .children(footer),
-                )
-                .instant(height_at_once),
-            ),
             None => panel.children(children),
             Some(footer) => panel
                 .child(
@@ -1127,10 +1101,6 @@ pub(crate) struct Menu<V: 'static> {
     footer: Option<AnyElement>,
     /// Rows held under the scrolling ones, such as a list's "Manage…".
     pinned: Vec<MenuItem<V>>,
-    /// Ease to a new height when the rows change, rather than jump.
-    ease_height: bool,
-    /// Take the new height at once: the keyboard made the change.
-    height_at_once: bool,
 }
 
 enum Entry<V: 'static> {
@@ -1153,24 +1123,7 @@ impl<V: 'static> Menu<V> {
             adjust: None,
             footer: None,
             pinned: Vec::new(),
-            ease_height: false,
-            height_at_once: false,
         }
-    }
-
-    /// Ease the panel to its new height when its rows change, such as a
-    /// menu that turns to another page, instead of jumping to it. A page
-    /// taller than the room still scrolls its rows, under any pinned ones.
-    pub(crate) fn ease_height(mut self) -> Self {
-        self.ease_height = true;
-        self
-    }
-
-    /// With [`Self::ease_height`], take a new height at once instead, for
-    /// a change the keyboard made: keyboard moves in a menu never animate.
-    pub(crate) fn height_at_once(mut self, at_once: bool) -> Self {
-        self.height_at_once = at_once;
-        self
     }
 
     /// A row held under the scrolling rows, after a separator, so it stays
@@ -1271,9 +1224,6 @@ pub(crate) struct MenuItem<V: 'static> {
     enabled: bool,
     keep_open: bool,
     trailing: Option<AnyElement>,
-    /// Marks at the row's end that are part of the row, such as a count
-    /// and a chevron: a press on them picks the row.
-    aside: Option<AnyElement>,
     style: Option<RowStyle>,
     on_select: OnSelect<V>,
     submenu: Option<Box<Submenu<V>>>,
@@ -1305,7 +1255,6 @@ impl<V: 'static> MenuItem<V> {
             enabled: true,
             keep_open: false,
             trailing: None,
-            aside: None,
             style: None,
             on_select: Rc::new(on_select),
             submenu: None,
@@ -1385,13 +1334,6 @@ impl<V: 'static> MenuItem<V> {
         self
     }
 
-    /// Passive marks at the row's end, such as a count and a chevron. Unlike
-    /// [`Self::trailing`], they are the row's: a press on them picks it.
-    pub(crate) fn aside(mut self, element: impl IntoElement) -> Self {
-        self.aside = Some(element.into_any_element());
-        self
-    }
-
     /// Adjust the row, for a font preview or a hover group.
     pub(crate) fn style(
         mut self,
@@ -1446,7 +1388,6 @@ fn item_row<V: 'static, K: Clone + PartialEq + 'static>(
         enabled,
         keep_open,
         trailing,
-        aside,
         style,
         on_select,
         submenu,
@@ -1593,7 +1534,6 @@ fn item_row<V: 'static, K: Clone + PartialEq + 'static>(
                     })),
             ),
         })
-        .children(aside.map(|aside| div().flex_none().child(aside)))
         .children(trailing.map(|trailing| {
             // The row's own control, such as a "…" button. A press on it is
             // the control's alone: the row neither shows as pressed nor

@@ -1462,7 +1462,7 @@ chat-recent-projects = 최근 프로젝트
 chat-scratch-switched-computers = 메시지를 보내지 못했어요. 컴퓨터가 전환됐어요. 계속하려면 다시 보내 주세요.
 chat-no-integrations = 이 작업에 사용할 수 있는 연동이 없어요.
 chat-integrations-loading = 연동을 불러오는 중…
-chat-integrations-unavailable = 연동 목록을 불러오지 못했어요. +를 열어 다시 시도해 주세요.
+chat-integrations-unavailable = 연동 목록을 불러오지 못했어요. 연동을 다시 열어 재시도해 주세요.
 chat-setup-integrations = 설정 → 연동에서 설정
 chat-manage-integrations = 연동 관리…
 # $count is the number of integrations turned on for the task. Shown beside a
@@ -1475,22 +1475,12 @@ chat-integrations-on = { $count ->
 chat-integrations-on-tooltip = 이 작업에서 켜짐: { $names }
 chat-integrations-turn-on = 이 작업에 연동 켜기
 chat-integrations-for-task = 이 작업의 연동
-chat-integrations-summary-none = 없음
-# $count is the number of integrations turned on, beside "Integrations" in the + menu.
-chat-integrations-summary-on = { $count }개 켜짐
-chat-add = 권한, 연동, 파일
-chat-attach-drop-hint = 입력창 아무 곳에나 놓아도 돼요
 chat-attach-drop = 놓으면 첨부돼요
 chat-attach-or-drop = 또는 여기에 놓기
 chat-attach-paste = 이미지 붙여넣기
 chat-queue = 대기열
 chat-listening = 듣는 중
 chat-transcribing = 받아쓰는 중…
-# $percent is how much of the model's context window the task uses, such as 48%.
-chat-context-used = 사용한 컨텍스트: { $percent }
-# $percent is how much of the model's context window the task uses, such as 92%.
-chat-context-near-limit = 컨텍스트 { $percent } 사용, 한도에 가까워요
-chat-compact = 압축
 chat-side-thread-hint = 곁가지 스레드예요. Esc를 누를 때까지 메시지가 여기에 머물러요
 chat-thinking = 생각하는 중…
 chat-subagents = 서브에이전트
@@ -1704,6 +1694,7 @@ chat-no-model-match = “{ $query }”과(와) 일치하는 모델이 없어요
 chat-answer-failed = 답변을 전달하지 못했어요: { $message }
 # $message is the underlying error, which may be untranslated.
 chat-mode-failed = 모드를 변경하지 못했어요: { $message }
+# $message is the underlying error, which may be untranslated.
 chat-mode-unconfirmed = 모드 변경을 확인하지 못했어요: { $message }
 chat-copy-link = 링크 복사
 chat-copy = 복사

@@ -71,13 +71,13 @@ agent runtime; its desktop Agent page points users to Maple Work.
   checked, and a check that cannot reach the server keeps the credentials
   for the next launch; only a refusal from the server signs the user out.
 - Agent chat with streaming Markdown, tool calls, agent questions, image
-  attachments (picker, paste, or drag and drop), a per-message Copy button,
-  and a context-window bar.
-- Each task has a permission mode: Read only, Auto or Full access. A new
-  task sets it from the composer's `+` menu and shows it beside the model
-  once it is not Auto; a task's composer frame shows it with the
-  integrations that are on and the context bar. A System One classifier
-  judges each tool call, and what it does not clear asks the user. See
+  attachments (`+`, paste, or drag and drop), and a per-message Copy button.
+  The composer's frame says when a task is compacting, and nothing else
+  about its context window.
+- Each task has a permission mode: Read only, Auto or Full access. The strip
+  above the composer shows it with the task's integrations, on a new task
+  and in a conversation alike. A System One classifier judges each tool
+  call, and what it does not clear asks the user. See
   [permission modes](docs/permissions.md).
 - A task can switch models between messages: its model menu offers every
   model, a pick applies from the next message, and the transcript notes the
@@ -373,9 +373,8 @@ the same selection state.
 The preview includes `j/k`, `gg/G`, counts, `Enter`, `h/l`, `y`, `/`, `ga`,
 `[a`/`]a`, `gi`, and `Ctrl-W h/j/k/l`. `Ctrl-W j` from the composer reaches its
 button row, where `h/l` (or `j/k`) and `gg/G` move through the box's controls
-(`+`, the model, a new task's integrations and permission mode, and
-dictation), then a conversation's strip above the box (integrations,
-permission mode and Compact), and `Enter` presses one; a menu opens
+(`+`, the model and dictation), then the strip above the box (integrations
+and permission mode), and `Enter` presses one; a menu opens
 on its current choice. In the permissions menu Left and Right step the mode.
 `Space s n` starts a task and `Space ,`
 opens Settings. The Settings page itself is navigable, including its shortcut
@@ -774,7 +773,7 @@ leave two destinations independent.
 | `MAPLE_FORCE_FEATURE_FLAGS` | Comma-separated flag keys to turn on without the flag service, such as `usage_page`. | unset |
 | `MAPLE_CLIENT_ID` | OpenSecret client id (UUID). | Maple's id |
 | `MAPLE_MODEL` | Model to select at start. | Runtime default |
-| `MAPLE_CONTEXT_LIMIT` | Context window in tokens, used instead of the model catalog's for compaction and the context bar. | Catalog value |
+| `MAPLE_CONTEXT_LIMIT` | Context window in tokens, used instead of the model catalog's for compaction. | Catalog value |
 | `MAPLE_SHELL` | The bash the agent's `bash` tool runs. | `/bin/bash`, else `bash` on PATH (Windows: Git Bash; without it, the `powershell` tool) |
 | `MAPLE_DISABLE_UPDATE_CHECK` | `1` turns Agent update checks off. | unset |
 | `RUST_LOG` | Log filter. | `info` |

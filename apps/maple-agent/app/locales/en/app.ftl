@@ -1516,7 +1516,7 @@ chat-recent-projects = Recent projects
 chat-scratch-switched-computers = Message not sent: you switched computers. Send again to continue.
 chat-no-integrations = No integrations available for this task.
 chat-integrations-loading = Loading integrations…
-chat-integrations-unavailable = Could not list integrations. Open + to try again.
+chat-integrations-unavailable = Could not list integrations. Open Integrations again to retry.
 chat-setup-integrations = Set up in Settings → Integrations
 chat-manage-integrations = Manage integrations…
 chat-side-thread-hint = Side thread; messages stay here until Esc
@@ -1558,13 +1558,6 @@ chat-integrations-on-tooltip = On for this task: { $names }
 chat-integrations-turn-on = Turn on integrations for this task
 # Heading of the list of integrations a task can switch on.
 chat-integrations-for-task = Integrations for this task
-# Beside "Integrations" in the + menu when none is on.
-chat-integrations-summary-none = None
-# $count is the number of integrations turned on, beside "Integrations" in the + menu.
-chat-integrations-summary-on = { $count } on
-# The + button of a new task: it holds permissions, integrations and attach.
-chat-add = Permissions, integrations and files
-chat-attach-drop-hint = Or drop them anywhere on the box
 # The attach popover's drop zone, titled with chat-attach: its title while files are over it, and the line under it.
 chat-attach-drop = Drop to attach
 chat-attach-or-drop = or drop them here
@@ -1574,11 +1567,6 @@ chat-attach-paste = Paste an image with
 chat-queue = Queue
 chat-listening = Listening
 chat-transcribing = Transcribing…
-# $percent is how much of the model's context window the task uses, such as 48%.
-chat-context-used = Context used: { $percent }
-# $percent is how much of the model's context window the task uses, such as 92%.
-chat-context-near-limit = Context { $percent } used, near the limit
-chat-compact = Compact
 # $count is the number of running agents.
 chat-agents-running = { $count } running
 chat-folder-choose = Choose a project folder

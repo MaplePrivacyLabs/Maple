@@ -85,7 +85,7 @@ and a plain title.
 | Tooltips | fade, `REVEAL`, after the existing delay | immediate |
 | Dialogs, confirmations and the image preview | scrim fades, card fades and rises, `ENTER` | immediate |
 | Screen change (Chat ↔ Settings) and Settings sections | new content fades in, `REVEAL` | immediate |
-| Empty state ↔ conversation (first message, opening a task, New Task) | the composer changes place at once; on the first message its frame fades in around the box, its tray and strip together, `PANEL` | at once |
+| Empty state ↔ conversation (first message, opening a task, New Task) | the composer changes place at once, its frame with it | at once |
 | Switching tasks | transcript fades in when its snapshot lands, `REVEAL` | immediate |
 | Live transcript rows at the end of the thread (sent message, reply, thinking, tool call, error, stop notice) | height grows from 0 and the row fades in, `ENTER`, so older rows glide up; scrolled up, a fade and 6 px rise | — |
 | Sent message | the composer empties at once and the bubble's slot opens from the height it gave up, so the thread does not drop; the bubble rises in, the real row takes its exact place, and "Sending…" and the turn's line share one slot under it | — |
@@ -106,8 +106,6 @@ and a plain title.
 | The composer's placeholder changing with the task (new task, reply, queue a follow-up) | the new one fades in, `TOGGLE` | — |
 | Integrations turned on or off | only the count's changed characters morph | same |
 | Permission mode | the segmented control's knob slides, `TOGGLE`; the strip's icon cross-fades and scales, `TOGGLE`, and its label morphs | same, reversed |
-| The context bar | fill eases to the new share, `PANEL` | same |
-| The new task's `+` menu turning to Integrations and back | pointer: the panel eases to the page's height, `resize(distance)`, and the page's rows fade in together, `REVEAL`; keyboard: at once | same |
 | The attach popover's well | the tile lightens and the clip tilts on hover, `REVEAL`; files dragged over it swap its text | same, reversed |
 | Switches and checkboxes | knob slides, fill cross-fades, `TOGGLE` | same, reversed |
 | Disclosure chevrons | rotate 90°, `TOGGLE` | same, reversed |

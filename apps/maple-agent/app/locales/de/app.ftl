@@ -1513,7 +1513,7 @@ chat-recent-projects = Zuletzt verwendete Projekte
 chat-scratch-switched-computers = Nachricht nicht gesendet: Du hast den Computer gewechselt. Sende sie erneut, um fortzufahren.
 chat-no-integrations = Für diese Aufgabe sind keine Integrationen verfügbar.
 chat-integrations-loading = Integrationen werden geladen…
-chat-integrations-unavailable = Integrationen konnten nicht aufgelistet werden. Öffne +, um es erneut zu versuchen.
+chat-integrations-unavailable = Integrationen konnten nicht aufgelistet werden. Öffne Integrationen erneut, um es noch einmal zu versuchen.
 chat-setup-integrations = Unter Einstellungen → Integrationen einrichten
 chat-manage-integrations = Integrationen verwalten…
 # $count is the number of integrations turned on for the task. Shown beside a
@@ -1527,22 +1527,12 @@ chat-integrations-on = { $count ->
 chat-integrations-on-tooltip = Für diese Aufgabe aktiv: { $names }
 chat-integrations-turn-on = Integrationen für diese Aufgabe aktivieren
 chat-integrations-for-task = Integrationen für diese Aufgabe
-chat-integrations-summary-none = Keine
-# $count is the number of integrations turned on, beside "Integrations" in the + menu.
-chat-integrations-summary-on = { $count } aktiv
-chat-add = Berechtigungen, Integrationen und Dateien
-chat-attach-drop-hint = Oder zieh sie irgendwo auf das Eingabefeld
 chat-attach-drop = Zum Anhängen loslassen
 chat-attach-or-drop = oder hierher ziehen
 chat-attach-paste = Bild einfügen mit
 chat-queue = Einreihen
 chat-listening = Hört zu
 chat-transcribing = Wird transkribiert…
-# $percent is how much of the model's context window the task uses, such as 48%.
-chat-context-used = Genutzter Kontext: { $percent }
-# $percent is how much of the model's context window the task uses, such as 92%.
-chat-context-near-limit = { $percent } des Kontexts genutzt, fast am Limit
-chat-compact = Komprimieren
 chat-side-thread-hint = Nebengespräch; Nachrichten bleiben bis Esc hier
 chat-thinking = Denkt nach…
 chat-subagents = Subagenten
@@ -1779,6 +1769,7 @@ chat-no-model-match = Kein Modell entspricht „{ $query }“
 chat-answer-failed = Antwort konnte nicht zugestellt werden: { $message }
 # $message is the underlying error, which may be untranslated.
 chat-mode-failed = Modus konnte nicht geändert werden: { $message }
+# $message is the underlying error, which may be untranslated.
 chat-mode-unconfirmed = Die Modusänderung konnte nicht bestätigt werden: { $message }
 chat-copy-link = Link kopieren
 chat-copy = Kopieren
