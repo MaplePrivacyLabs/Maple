@@ -69,8 +69,10 @@ impl ChatScreen {
         }
         // Newer history the window dropped while the reader was further
         // up loads the same way at the bottom, so no bar sits under the
-        // transcript for it.
-        let near_bottom = laid_out && following;
+        // transcript for it. A page that holds its first row stops the
+        // follow, so rows that all fit also count as the bottom.
+        let near_bottom =
+            laid_out && (following || self.list_state.max_offset_for_scrollbar().y <= px(0.));
         if !near_bottom {
             self.pages.bottom_load = None;
         } else if self.pages.after
@@ -427,8 +429,9 @@ impl ChatScreen {
         }
     }
 
-    /// Pill over the bottom edge while the view is scrolled up, so a
-    /// reader can return to the newest message with one click.
+    /// Pill over the bottom edge of the rows while the view is scrolled up
+    /// or the newest rows are not loaded, so a reader can return to the
+    /// newest message with one click or key.
     fn render_jump_to_latest(&self, cx: &mut Context<Self>) -> Div {
         div()
             .absolute()
@@ -440,9 +443,10 @@ impl ChatScreen {
             .child(motion::rise_in(
                 widgets::secondary_button("jump-to-latest")
                     .debug_selector(|| "jump-to-latest".to_string())
+                    // Enter and Space press the pill, not Application Vim.
+                    .key_context("Button")
                     .tab_index(0)
                     .on_key_down(ChatScreen::sidebar_button_key_down)
-                    .focus_visible(widgets::focus_ring)
                     .py_1p5()
                     .gap_1()
                     .shadow_md()
@@ -931,7 +935,8 @@ pub(super) type PaintedRows = Rc<Cell<Option<(usize, usize, Pixels)>>>;
 
 /// A list row that notes when it paints in view: a wheel elsewhere in the
 /// pane reports the rows on screen like the list's own wheel, and a turn
-/// opening its steps holds the first of them where it is.
+/// opening its steps or a newer page landing at the end holds the first of
+/// them where it is.
 fn track_row(row: Div, ix: usize, painted_rows: &PaintedRows) -> Div {
     // Only rows the list places in view are prepainted here; rows
     // measured for overdraw are not, and a focused row kept alive

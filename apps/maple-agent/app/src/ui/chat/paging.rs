@@ -326,13 +326,14 @@ impl ChatScreen {
         }
         let recover_at_tail =
             !older && !self.pages.after && self.pages.has_missed_live() && following_tail;
+        let known: HashSet<_> = self.timeline.iter().map(|item| item.id.as_str()).collect();
+        items.retain(|item| !known.contains(item.id.as_str()));
+        // A page that adds nothing leaves a reader at the end following it.
         let anchor = self.history_page_anchor(recover_at_tail).or_else(|| {
-            (!older && !recover_at_tail)
+            (!older && !recover_at_tail && !items.is_empty())
                 .then(|| self.first_row_on_screen())
                 .flatten()
         });
-        let known: HashSet<_> = self.timeline.iter().map(|item| item.id.as_str()).collect();
-        items.retain(|item| !known.contains(item.id.as_str()));
         if older {
             items.append(&mut self.timeline);
             self.timeline = items;
@@ -916,6 +917,27 @@ mod tests {
         });
     }
 
+    /// The last page can bring nothing new. A reader at the end stays
+    /// there, following the run.
+    #[gpui::test]
+    fn an_empty_last_forward_page_keeps_following_the_tail(cx: &mut gpui::TestAppContext) {
+        let chat = chat_with_task(cx);
+        chat.update(cx, |chat, cx| {
+            chat.replace_timeline(vec![stored(100, "Latest")]);
+            chat.pages.epoch = Some(0);
+            chat.pages.after = true;
+            chat.list_state.set_follow_mode(gpui::FollowMode::Tail);
+            chat.painted_rows.set(Some((0, 1, gpui::px(23.))));
+
+            // Only the row already loaded.
+            chat.apply_history_page(false, "task", history_page(100, None), cx);
+
+            assert_eq!(chat.timeline.len(), 1);
+            assert!(!chat.pages.after);
+            assert!(chat.list_state.is_following_tail());
+        });
+    }
+
     #[gpui::test]
     fn a_newer_page_landing_mid_drag_is_retried_after_release(cx: &mut gpui::TestAppContext) {
         let chat = chat_with_task(cx);
@@ -929,7 +951,18 @@ mod tests {
             chat.apply_history_page(false, "task", history_page(101, Some("more")), cx);
 
             assert_eq!(chat.timeline.len(), 1, "the drag's list is untouched");
+            assert!(chat.pages.after);
             assert_eq!(chat.pages.bottom_load, None, "mouse-up asks again");
+
+            chat.load_history_page(false, cx);
+            assert!(!chat.pages.loading, "no request while the thumb is held");
+
+            chat.list_state.scrollbar_drag_ended();
+            chat.load_history_page(false, cx);
+            assert!(
+                chat.pages.loading,
+                "mouse-up allows the replacement request"
+            );
         });
     }
 
