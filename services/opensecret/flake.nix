@@ -492,6 +492,23 @@
             touch "$out"
           '';
 
+        entrypointDbHosts = pkgs.runCommand
+          "opensecret-entrypoint-db-hosts"
+          {
+            nativeBuildInputs = [
+              pkgs.bash
+              pkgs.coreutils
+              pkgs.gnugrep
+              pkgs.gnused
+              pkgs.python3
+            ];
+          }
+          ''
+            ENTRYPOINT_UNDER_TEST=${./entrypoint.sh} \
+              bash ${./tests/entrypoint_db_hosts.sh}
+            touch "$out"
+          '';
+
         # aws-nitro-util already source-builds this init by default. Keep the
         # same source and build flags explicit while using the current
         # buildGoModule API, so a Nixpkgs refresh cannot revive the deprecated
@@ -640,6 +657,7 @@
             touch "$out"
           '';
           entrypoint-entropy-preflight = entrypointEntropyPreflight;
+          entrypoint-db-hosts = entrypointDbHosts;
           entrypoint-maple-inference-credential = pkgs.runCommand
             "opensecret-entrypoint-maple-inference-credential"
             {

@@ -26,6 +26,21 @@ pub struct ProxyRouter {
     maple_readiness: Option<crate::provider_client::MapleReadiness>,
 }
 
+/// Matches only the exact `https://api.openai.com` origin (no userinfo or
+/// custom port) so substring matches like `https://evil.com/api.openai.com`
+/// cannot claim OpenAI API credentials.
+pub(crate) fn is_openai_api_base(base_url: &str) -> bool {
+    url::Url::parse(base_url).ok().is_some_and(|parsed| {
+        parsed.scheme() == "https"
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.port().is_none()
+            && parsed
+                .host_str()
+                .is_some_and(|host| host.eq_ignore_ascii_case("api.openai.com"))
+    })
+}
+
 impl ProxyRouter {
     pub fn new(openai_base: String, openai_key: Option<String>, tinfoil_base: String) -> Self {
         assert!(
@@ -33,14 +48,11 @@ impl ProxyRouter {
             "Tinfoil API base must be configured"
         );
 
+        let is_openai = is_openai_api_base(&openai_base);
         let default_proxy = ProxyConfig {
-            base_url: openai_base.clone(),
-            api_key: if openai_base.contains("api.openai.com") {
-                openai_key
-            } else {
-                None
-            },
-            provider_name: if openai_base.contains("api.openai.com") {
+            base_url: openai_base,
+            api_key: if is_openai { openai_key } else { None },
+            provider_name: if is_openai {
                 "openai".to_string()
             } else {
                 "continuum".to_string()
@@ -220,6 +232,39 @@ mod tests {
             "continuum"
         );
         assert_eq!(continuum_router.get_default_proxy().api_key, None);
+
+        // Substring, suffix, userinfo, non-HTTPS, and custom-port lookalikes
+        // must never receive the OpenAI API key.
+        for spoofed in [
+            "https://evil.example/api.openai.com",
+            "https://api.openai.com.evil.example",
+            "https://api.openai.com@evil.example",
+            "http://api.openai.com",
+            "https://api.openai.com:8443/v1",
+        ] {
+            let spoofed_router = ProxyRouter::new(
+                spoofed.to_string(),
+                Some("secret-key".to_string()),
+                "http://tinfoil.example.com".to_string(),
+            );
+            assert_eq!(
+                spoofed_router.get_default_proxy().provider_name,
+                "continuum",
+                "spoofed URL {spoofed} should not match OpenAI"
+            );
+            assert_eq!(spoofed_router.get_default_proxy().api_key, None);
+        }
+
+        let with_path = ProxyRouter::new(
+            "https://API.OPENAI.COM/v1".to_string(),
+            Some("test-key".to_string()),
+            "http://tinfoil.example.com".to_string(),
+        );
+        assert_eq!(with_path.get_default_proxy().provider_name, "openai");
+        assert_eq!(
+            with_path.get_default_proxy().api_key,
+            Some("test-key".to_string())
+        );
     }
 
     #[test]

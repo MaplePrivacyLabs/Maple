@@ -2966,6 +2966,62 @@ fn decode_decrypted_url(
     Ok(value)
 }
 
+fn expected_billing_host(app_mode: &AppMode) -> Option<&'static str> {
+    match app_mode {
+        AppMode::Prod => Some("billing.opensecret.cloud"),
+        AppMode::Dev => Some("billing-dev.opensecret.cloud"),
+        _ => None,
+    }
+}
+
+fn expected_os_flags_host(app_mode: &AppMode) -> Option<&'static str> {
+    match app_mode {
+        AppMode::Prod => Some("flags.opensecret.cloud"),
+        AppMode::Dev => Some("flags-dev.opensecret.cloud"),
+        _ => None,
+    }
+}
+
+fn expected_sqs_host(app_mode: &AppMode) -> Option<&'static str> {
+    match app_mode {
+        AppMode::Prod | AppMode::Dev => Some("sqs.us-east-2.amazonaws.com"),
+        _ => None,
+    }
+}
+
+/// Validates a decrypted enclave service URL without echoing its contents on
+/// error. Hosted Dev/Prod modes pin each service to its exact `https://` host
+/// (matching the enclave's `/etc/hosts` allowlist), blocking parent-host URL
+/// substitution to loopback or arbitrary origins.
+fn decode_hosted_service_url(
+    bytes: Vec<u8>,
+    expected_host: Option<&str>,
+    error_message: &'static str,
+) -> Result<String, Error> {
+    let invalid_url = || Error::EncryptionError(error_message.to_string());
+    let value = String::from_utf8(bytes).map_err(|_| invalid_url())?;
+    if value.trim() != value || value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(invalid_url());
+    }
+    let parsed = url::Url::parse(&value).map_err(|_| invalid_url())?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(invalid_url());
+    }
+    let host = parsed.host_str().ok_or_else(invalid_url)?;
+    if let Some(expected) = expected_host {
+        if !host.eq_ignore_ascii_case(expected) {
+            return Err(invalid_url());
+        }
+    }
+    Ok(value)
+}
+
 #[cfg(test)]
 mod decrypted_url_tests {
     use super::*;
@@ -3019,6 +3075,103 @@ mod decrypted_url_tests {
                 assert_eq!(
                     format!("{error:?}"),
                     format!("EncryptionError({message:?})")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hosted_service_url_validation_pins_exact_https_hosts_without_echoing() {
+        assert_eq!(
+            decode_hosted_service_url(
+                b"https://billing.opensecret.cloud".to_vec(),
+                expected_billing_host(&AppMode::Prod),
+                "Invalid billing server URL",
+            )
+            .unwrap(),
+            "https://billing.opensecret.cloud"
+        );
+        assert_eq!(
+            decode_hosted_service_url(
+                b"https://billing-dev.opensecret.cloud/".to_vec(),
+                expected_billing_host(&AppMode::Dev),
+                "Invalid billing server URL",
+            )
+            .unwrap(),
+            "https://billing-dev.opensecret.cloud/"
+        );
+        assert_eq!(
+            decode_hosted_service_url(
+                b"https://flags.opensecret.cloud".to_vec(),
+                expected_os_flags_host(&AppMode::Prod),
+                "Invalid os-flags base URL",
+            )
+            .unwrap(),
+            "https://flags.opensecret.cloud"
+        );
+        assert_eq!(
+            decode_hosted_service_url(
+                b"https://sqs.us-east-2.amazonaws.com/123456789012/maple-events".to_vec(),
+                expected_sqs_host(&AppMode::Prod),
+                "Invalid SQS queue URL",
+            )
+            .unwrap(),
+            "https://sqs.us-east-2.amazonaws.com/123456789012/maple-events"
+        );
+
+        for rejected in [
+            "http://billing.opensecret.cloud",
+            "http://127.0.0.1:8080",
+            "https://billing-dev.opensecret.cloud",
+            "https://billing.opensecret.cloud:8443",
+            "https://billing.opensecret.cloud@evil.example",
+            "https://billing.opensecret.cloud?secret=1",
+            "https://billing.opensecret.cloud#frag",
+            "https://billing.opensecret.cloud\n",
+        ] {
+            let err = decode_hosted_service_url(
+                rejected.as_bytes().to_vec(),
+                expected_billing_host(&AppMode::Prod),
+                "Invalid billing server URL",
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "Encryption error: Invalid billing server URL"
+            );
+        }
+    }
+
+    #[test]
+    fn hosted_sqs_url_validation_rejects_wrong_region_and_http_in_hosted_modes() {
+        let valid_sqs = "https://sqs.us-east-2.amazonaws.com/123456789012/maple-events";
+        for mode in [AppMode::Dev, AppMode::Prod] {
+            assert_eq!(
+                decode_hosted_service_url(
+                    valid_sqs.as_bytes().to_vec(),
+                    expected_sqs_host(&mode),
+                    "Invalid SQS queue URL",
+                )
+                .unwrap(),
+                valid_sqs
+            );
+
+            for rejected in [
+                "https://sqs.us-west-2.amazonaws.com/123456789012/queue",
+                "http://sqs.us-east-2.amazonaws.com/123456789012/maple-events",
+                "https://sqs.us-east-2.amazonaws.com:8443/123456789012/maple-events",
+                "https://sqs.us-east-2.amazonaws.com@evil.example/123456789012/queue",
+            ] {
+                let err = decode_hosted_service_url(
+                    rejected.as_bytes().to_vec(),
+                    expected_sqs_host(&mode),
+                    "Invalid SQS queue URL",
+                )
+                .unwrap_err();
+                assert_eq!(err.to_string(), "Encryption error: Invalid SQS queue URL");
+                assert_eq!(
+                    format!("{err:?}"),
+                    "EncryptionError(\"Invalid SQS queue URL\")"
                 );
             }
         }
@@ -3349,7 +3502,7 @@ fn get_kms_key_id(app_mode: &AppMode) -> String {
 }
 
 fn is_default_openai_domain(domain: &str) -> bool {
-    domain.contains("openai.com")
+    proxy_config::is_openai_api_base(domain)
 }
 
 fn default_os_flags_base_url(app_mode: &AppMode) -> String {
@@ -3450,6 +3603,7 @@ async fn retrieve_billing_api_key(
 }
 
 async fn retrieve_billing_server_url(
+    app_mode: &AppMode,
     aws_credential_manager: Arc<tokio::sync::RwLock<Option<AwsCredentialManager>>>,
     db: Arc<dyn DBConnection + Send + Sync>,
 ) -> Result<Option<String>, Error> {
@@ -3481,10 +3635,12 @@ async fn retrieve_billing_server_url(
         )
         .map_err(|e| Error::EncryptionError(e.to_string()))?;
 
-        // Convert the decrypted bytes to a UTF-8 string
-        String::from_utf8(decrypted_bytes)
-            .map_err(|e| Error::EncryptionError(format!("Failed to decode UTF-8: {}", e)))
-            .map(Some)
+        decode_hosted_service_url(
+            decrypted_bytes,
+            expected_billing_host(app_mode),
+            "Invalid billing server URL",
+        )
+        .map(Some)
     } else {
         tracing::info!("Billing server URL not found in the database");
         Ok(None)
@@ -3530,6 +3686,7 @@ async fn retrieve_os_flags_api_key(
 }
 
 async fn retrieve_os_flags_base_url(
+    app_mode: &AppMode,
     aws_credential_manager: Arc<tokio::sync::RwLock<Option<AwsCredentialManager>>>,
     db: Arc<dyn DBConnection + Send + Sync>,
 ) -> Result<Option<String>, Error> {
@@ -3558,9 +3715,12 @@ async fn retrieve_os_flags_base_url(
         )
         .map_err(|e| Error::EncryptionError(e.to_string()))?;
 
-        String::from_utf8(decrypted_bytes)
-            .map_err(|e| Error::EncryptionError(format!("Failed to decode UTF-8: {}", e)))
-            .map(Some)
+        decode_hosted_service_url(
+            decrypted_bytes,
+            expected_os_flags_host(app_mode),
+            "Invalid os-flags base URL",
+        )
+        .map(Some)
     } else {
         tracing::info!("os-flags base URL not found in the database");
         Ok(None)
@@ -3912,9 +4072,9 @@ async fn main() -> Result<(), Error> {
                 Error::EncryptionError(e.to_string())
             })?;
 
-            Some(decode_decrypted_url(
+            Some(decode_hosted_service_url(
                 url_vec,
-                &["http", "https"],
+                expected_sqs_host(&app_mode),
                 "Invalid SQS queue URL",
             )?)
         } else {
@@ -3935,7 +4095,7 @@ async fn main() -> Result<(), Error> {
 
     let billing_server_url = if app_mode != AppMode::Local {
         // Get from database if in enclave mode
-        retrieve_billing_server_url(aws_credential_manager.clone(), db.clone()).await?
+        retrieve_billing_server_url(&app_mode, aws_credential_manager.clone(), db.clone()).await?
     } else {
         optional_env("BILLING_SERVER_URL")
     };
@@ -3953,7 +4113,9 @@ async fn main() -> Result<(), Error> {
     };
 
     let os_flags_base_url = if app_mode != AppMode::Local {
-        match retrieve_os_flags_base_url(aws_credential_manager.clone(), db.clone()).await? {
+        match retrieve_os_flags_base_url(&app_mode, aws_credential_manager.clone(), db.clone())
+            .await?
+        {
             Some(url) => Some(url),
             None => {
                 let default_url = default_os_flags_base_url(&app_mode);
