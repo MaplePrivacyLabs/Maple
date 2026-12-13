@@ -144,14 +144,64 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(eligible_runs([old, run()], REPO, "frontend-tests.yml"), [run(), old])
 
     def test_only_known_independent_changes_can_reuse(self):
-        for path in ("apps/maple-agent/scripts/macos-release-app.sh", "docs/repository-workflows.md",
+        for path in ("apps/maple-agent/scripts/macos-release-app.sh",
+                     "apps/maple-auth/src/main.tsx",
+                     "apps/maple-research/docs/pdf-ocr.md",
+                     "services/opensecret/pcrDev.json",
+                     "services/updates/package.json",
+                     "services/download-tracking/src/index.ts",
+                     "docs/repository-workflows.md",
                      ".agents/skills/release-maple/scripts/preflight.sh", "AGENTS.md",
                      "scripts/ci/test-release-gates.sh"):
             self.assertTrue(unrelated_path(path), path)
         for path in ("apps/maple-research/frontend/src/app.tsx", "proxy/src/lib.rs", "sdk/src/lib/pcr.ts",
                      "crates/shared/src/lib.rs", "flake.nix", "flake.lock", "scripts/ci/frontend.sh",
-                     ".github/workflows/frontend-tests.yml", "apps/maple-auth/src/main.tsx", "new-input"):
+                     ".github/workflows/frontend-tests.yml", "services/agent-updates/src/index.ts", "new-input"):
             self.assertFalse(unrelated_path(path), path)
+
+    def test_per_workflow_unrelated_paths_match_workflow_boundaries(self):
+        # frontend-tests reads tauri.conf.json for CSP checks, not Rust/proxy files.
+        for path in ("apps/maple-research/frontend/src-tauri/Cargo.lock",
+                     "apps/maple-research/frontend/src-tauri/src/lib.rs",
+                     "proxy/Cargo.toml", "proxy/src/lib.rs", "sdk/rust/src/lib.rs"):
+            self.assertTrue(unrelated_path(path, "frontend-tests.yml"), path)
+            self.assertTrue(unrelated_path(path, "web-build.yml"), path)
+        self.assertFalse(unrelated_path("apps/maple-research/frontend/src-tauri/tauri.conf.json", "frontend-tests.yml"))
+        self.assertTrue(unrelated_path("apps/maple-research/frontend/src-tauri/tauri.conf.json", "web-build.yml"))
+        for wf in ("frontend-tests.yml", "web-build.yml"):
+            for path in ("apps/maple-research/frontend/src/app.tsx",
+                         "apps/maple-research/frontend/package.json",
+                         "sdk/src/lib/pcr.ts", "flake.nix"):
+                self.assertFalse(unrelated_path(path, wf), (wf, path))
+
+        # rust-tests ignores pure frontend UI, TypeScript SDK, and standalone proxy files.
+        for path in ("apps/maple-research/frontend/src/app.tsx",
+                     "apps/maple-research/frontend/public/logo.svg",
+                     "apps/maple-research/frontend/index.html",
+                     "sdk/src/lib/pcr.ts", "proxy/Cargo.lock", "proxy/README.md",
+                     "proxy/tests/health_test.rs"):
+            self.assertTrue(unrelated_path(path, "rust-tests.yml"), path)
+        for path in ("apps/maple-research/frontend/src-tauri/Cargo.lock",
+                     "apps/maple-research/frontend/package.json",
+                     "proxy/Cargo.toml", "proxy/src/lib.rs",
+                     "sdk/rust/src/lib.rs", "flake.lock"):
+            self.assertFalse(unrelated_path(path, "rust-tests.yml"), path)
+
+        # desktop-build ignores standalone proxy files, but builds proxy/Cargo.toml and proxy/src.
+        for path in ("proxy/Cargo.lock", "proxy/README.md", "proxy/tests/health_test.rs", "proxy/Dockerfile"):
+            self.assertTrue(unrelated_path(path, "desktop-build.yml"), path)
+        for path in ("proxy/Cargo.toml", "proxy/src/lib.rs",
+                     "apps/maple-research/frontend/src/app.tsx", "sdk/src/lib/pcr.ts", "sdk/rust/src/lib.rs"):
+            self.assertFalse(unrelated_path(path, "desktop-build.yml"), path)
+
+        # Mobile builds never compile maple-proxy, but still depend on src-tauri, frontend, and both SDKs.
+        for wf in ("android-build.yml", "mobile-build.yml"):
+            for path in ("proxy/Cargo.toml", "proxy/src/lib.rs", "proxy/Cargo.lock"):
+                self.assertTrue(unrelated_path(path, wf), (wf, path))
+            for path in ("apps/maple-research/frontend/src-tauri/Cargo.lock",
+                         "apps/maple-research/frontend/src/app.tsx",
+                         "sdk/src/lib/pcr.ts", "sdk/rust/src/lib.rs"):
+                self.assertFalse(unrelated_path(path, wf), (wf, path))
 
     def test_remote_git_trees_must_be_complete(self):
         with self.assertRaises(EvidenceError):
