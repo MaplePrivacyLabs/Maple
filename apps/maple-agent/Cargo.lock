@@ -5523,7 +5523,7 @@ dependencies = [
 
 [[package]]
 name = "maple-agent"
-version = "0.0.29"
+version = "0.0.30"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -5575,7 +5575,7 @@ dependencies = [
 
 [[package]]
 name = "maple-agent-app"
-version = "0.0.29"
+version = "0.0.30"
 dependencies = [
  "ashpd",
  "axum",
@@ -5644,7 +5644,7 @@ dependencies = [
 
 [[package]]
 name = "maple-agent-kdf"
-version = "0.0.29"
+version = "0.0.30"
 dependencies = [
  "argon2",
  "zeroize",
@@ -5652,7 +5652,7 @@ dependencies = [
 
 [[package]]
 name = "maple-agent-updater"
-version = "0.0.29"
+version = "0.0.30"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5682,7 +5682,7 @@ dependencies = [
 
 [[package]]
 name = "maple-billing"
-version = "0.0.29"
+version = "0.0.30"
 dependencies = [
  "reqwest",
  "serde",
@@ -5692,7 +5692,7 @@ dependencies = [
 
 [[package]]
 name = "maple-code-mode"
-version = "0.0.29"
+version = "0.0.30"
 dependencies = [
  "flate2",
  "libc",
@@ -7492,7 +7492,7 @@ dependencies = [
 
 [[package]]
 name = "pi-agent-core"
-version = "0.0.29"
+version = "0.0.30"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -7505,7 +7505,7 @@ dependencies = [
 
 [[package]]
 name = "pi-ai"
-version = "0.0.29"
+version = "0.0.30"
 dependencies = [
  "async-trait",
  "bytes",
@@ -7522,7 +7522,7 @@ dependencies = [
 
 [[package]]
 name = "pi-coding-agent"
-version = "0.0.29"
+version = "0.0.30"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -9901,7 +9901,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "store-bench"
-version = "0.0.29"
+version = "0.0.30"
 dependencies = [
  "anyhow",
  "maple-agent",
