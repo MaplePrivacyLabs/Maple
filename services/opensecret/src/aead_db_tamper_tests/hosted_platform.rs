@@ -318,6 +318,7 @@ async fn assert_hosted_limits(state: &AppState, owner_token: &str) {
                 window: Duration::from_secs(60),
                 cooldown: None,
                 max_keys: 4,
+                evict_unblocked_on_full: true,
             },
         ))
     };

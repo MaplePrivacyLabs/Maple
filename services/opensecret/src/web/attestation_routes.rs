@@ -64,7 +64,7 @@ async fn get_attestation(
 }
 
 /// Separate NSM admission lanes so unauthenticated `GET /attestation/:nonce`
-/// traffic can never starve `POST /v2/session` handshakes. Total concurrent
+/// traffic cannot exhaust `POST /v2/session` NSM permits. Total concurrent
 /// blocking NSM calls stay capped at 4 (`1 + 3`), matching the previous ceiling.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum NsmLane {
@@ -158,7 +158,7 @@ pub(crate) async fn generate_attestation_document(
 
 /// Runs one synchronous NSM operation on Tokio's blocking pool under its lane's
 /// permit and wait-queue bounds, so the device ioctl never stalls an async
-/// worker thread and public attestation floods cannot starve session handshakes.
+/// worker thread and public attestation floods cannot exhaust session-lane permits.
 async fn run_nsm_blocking<T, F>(lane: NsmLane, operation: F) -> Result<T, ApiError>
 where
     F: FnOnce() -> T + Send + 'static,
