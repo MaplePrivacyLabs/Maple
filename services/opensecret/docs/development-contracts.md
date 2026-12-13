@@ -89,11 +89,15 @@ rate_limit_exceeded`. It grants no automatic replay and requests neither a new
 session nor token refresh. Rejected requests never move a key's deadline.
 
 At most the policy's key capacity is retained, each key with at most its limit
-of timestamps. Expired keys are reclaimed on capacity pressure; a live window or
-block is never evicted to admit a new key. If every key is live, new keys
-receive 503. State is local to the process and resets on restart; routing across
-replicas multiplies the allowance. These are best-effort guardrails, not global
-quotas.
+of timestamps. Expired keys are reclaimed via a rate-limited sweep on capacity
+pressure. Best-effort operational limiters (inference, catalog, media, web,
+remote, and platform traffic) then evict a sampled lowest-pressure unblocked
+bucket—never an actively blocked or at-limit key—so throwaway-key floods cannot
+lock out new callers with 503; if every sampled key is protected, new keys
+receive 503. Security-sensitive password-reset budgets never evict unexpired
+buckets (even partially spent ones) and fail closed with 503 if full. State is
+local to the process and resets on restart; routing across replicas multiplies
+the allowance. These are best-effort guardrails, not global quotas.
 
 #### Inference request admission
 

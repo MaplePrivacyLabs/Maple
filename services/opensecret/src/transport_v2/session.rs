@@ -453,6 +453,13 @@ impl SessionStore {
         Ok(removed)
     }
 
+    pub(crate) fn has_capacity(&self) -> Result<bool, SessionStoreError> {
+        self.sessions
+            .lock()
+            .map(|sessions| sessions.len() < self.capacity.get())
+            .map_err(|_| SessionStoreError::Unavailable)
+    }
+
     pub(crate) fn len(&self) -> Result<usize, SessionStoreError> {
         self.sessions
             .lock()
@@ -653,6 +660,7 @@ mod tests {
             Err(SessionStoreError::Collision)
         );
 
+        assert!(!store.has_capacity().unwrap());
         let second = session_at(start, 2, Duration::from_secs(60));
         assert_eq!(
             store.insert_at(Arc::clone(&second), start),
@@ -684,6 +692,7 @@ mod tests {
         ));
         assert!(Arc::ptr_eq(&held, &first));
 
+        assert!(store.has_capacity().unwrap());
         let second = session_at(start, 2, Duration::from_secs(60));
         store
             .insert_at(Arc::clone(&second), start + Duration::from_secs(10))
