@@ -516,7 +516,7 @@ fn entry_kind(entry: &SessionEntry) -> &'static str {
 }
 
 struct PreparedEntry {
-    projection: super::projector::PreparedProjection,
+    projection: Option<super::projector::PreparedProjection>,
     codec: i64,
     payload: Vec<u8>,
 }
@@ -563,10 +563,15 @@ impl SqliteSessionStore {
         let mut images = self
             .store
             .prepare_entry_images(self.account, &self.uuid, entry)?;
-        images.import_markdown(&self.store);
+        let project_timeline = self.parent.is_none();
+        if project_timeline {
+            images.import_markdown(&self.store);
+        }
         let json = serde_json::to_vec(&images.entry).map_err(|_| StoreError::InvalidInput)?;
         let (codec, payload) = codec::encode(&json)?;
-        let projection = self.prepare_projection(&images.entry, seq)?;
+        let projection = project_timeline
+            .then(|| self.prepare_projection(&images.entry, seq))
+            .transpose()?;
         Ok((
             images,
             PreparedEntry {
@@ -651,8 +656,7 @@ impl SqliteSessionStore {
         if last != self.state.last_seq {
             return Err(StoreError::Conflict);
         }
-        append_tx(tx, self.task, last + 1, self.parent.is_none(), input)
-            .map(|change| (last + 1, change))
+        append_tx(tx, self.task, last + 1, input).map(|change| (last + 1, change))
     }
 
     fn append_one(&mut self, entry: &SessionEntry, base: Option<&SessionBase>) -> StoreResult<()> {
@@ -848,8 +852,12 @@ impl SqliteSessionStore {
         }
         // Only new replies copy their pictures. A stored reply keeps the
         // copies it was saved with, or none: today's file is not its picture.
-        for value in images.entries.iter_mut().skip(stored_len) {
-            value.import_markdown(&self.store);
+        // Hidden child tasks are never projected into timeline_rows.
+        let project_timeline = self.parent.is_none();
+        if project_timeline {
+            for value in images.entries.iter_mut().skip(stored_len) {
+                value.import_markdown(&self.store);
+            }
         }
         let prepared = images
             .entries
@@ -859,8 +867,11 @@ impl SqliteSessionStore {
                 let raw =
                     serde_json::to_vec(&images.entry).map_err(|_| StoreError::InvalidInput)?;
                 let (codec, payload) = codec::encode(&raw)?;
+                let projection = project_timeline
+                    .then(|| self.prepare_projection(&images.entry, start + offset as i64))
+                    .transpose()?;
                 Ok(PreparedEntry {
-                    projection: self.prepare_projection(&images.entry, start + offset as i64)?,
+                    projection,
                     codec,
                     payload,
                 })
@@ -982,7 +993,6 @@ impl SqliteSessionStore {
                     tx,
                     self.task,
                     start + index as i64,
-                    self.parent.is_none(),
                     AppendInput {
                         entry: &entries[index],
                         images: &images.entries[index],
@@ -1016,7 +1026,6 @@ fn append_tx(
     tx: &Transaction<'_>,
     task: TaskKey,
     seq: i64,
-    project_timeline: bool,
     input: AppendInput<'_>,
 ) -> StoreResult<StoreChange> {
     let AppendInput {
@@ -1029,13 +1038,9 @@ fn append_tx(
     } = input;
     tx.execute("INSERT INTO entries(task_id,seq,entry_id,kind,created_ms,flags,codec,bytes,payload) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)", params![task.0,seq,entry.id,entry_kind(entry),entry.timestamp,i64::from(images.has_images()),prepared.codec,prepared.payload.len() as i64,prepared.payload])?;
     images.link(tx, task.0)?;
-    let projection = if project_timeline {
+    let projection = if let Some(projection) = &prepared.projection {
         Some(super::projector::append_prepared(
-            tx,
-            task,
-            seq,
-            entry,
-            &prepared.projection,
+            tx, task, seq, entry, projection,
         )?)
     } else {
         None

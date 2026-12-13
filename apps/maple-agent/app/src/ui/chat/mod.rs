@@ -9355,13 +9355,14 @@ fn head_change_event(event: &notify::Event) -> bool {
         .any(|path| path.file_name().is_some_and(|name| name == "HEAD"))
 }
 
-/// Whether a pending question is an approval card raised by a subagent.
+/// Whether a pending question is an approval card raised by a Maple subagent
+/// or an external CLI agent rather than the parent task's own tool call.
 fn is_subagent_permission(question: &PendingQuestion) -> bool {
     question
         .questions
         .first()
         .and_then(|item| item.permission.as_ref())
-        .is_some_and(|permission| permission.subagent.is_some())
+        .is_some_and(|permission| permission.subagent.is_some() || permission.call_id.is_none())
 }
 
 /// Section heading in the sidebar.

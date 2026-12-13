@@ -1797,6 +1797,25 @@ mod state_tests {
                         }),
                     }],
                 });
+            this.pending_questions
+                .push(crate::backend::PendingQuestion {
+                    session_id: "s1".into(),
+                    request_id: "q-external".into(),
+                    questions: vec![AgentQuestion {
+                        id: "permission".into(),
+                        header: "Allow this action?".into(),
+                        question: "Allow?".into(),
+                        options: Vec::new(),
+                        multi_select: false,
+                        permission: Some(AgentPermissionPrompt {
+                            reason: AgentPermissionReason::Uncertain,
+                            tool: "bash".into(),
+                            action: "git status".into(),
+                            call_id: None,
+                            subagent: None,
+                        }),
+                    }],
+                });
 
             this.handle_run_event(
                 "s1",
@@ -1805,8 +1824,12 @@ mod state_tests {
                 cx,
             );
 
-            assert_eq!(this.pending_questions.len(), 1);
-            assert_eq!(this.pending_questions[0].request_id, "q-subagent");
+            let remaining: Vec<&str> = this
+                .pending_questions
+                .iter()
+                .map(|question| question.request_id.as_str())
+                .collect();
+            assert_eq!(remaining, vec!["q-subagent", "q-external"]);
         });
     }
 

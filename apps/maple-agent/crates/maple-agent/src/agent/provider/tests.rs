@@ -374,6 +374,13 @@ async fn http_errors_become_fixed_messages_pi_classifies() {
             overflow: false,
         },
         Case {
+            status: 429,
+            body: "{\"error\":{\"code\":\"inference_capacity\",\"message\":\"model busy\"}}",
+            text: INFERENCE_CAPACITY_MESSAGE,
+            retryable: true,
+            overflow: false,
+        },
+        Case {
             status: 503,
             body: "upstream connect error",
             text: "Maple server error (status 503)",
@@ -1653,6 +1660,107 @@ async fn system_one_attempt_timeout_does_not_fire_during_reactive_cooldown() {
     assert!(
         before.elapsed() >= Duration::from_millis(100),
         "classifier did not wait for reactive cooldown: {:?}",
+        before.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn inference_capacity_429_on_primary_classifier_falls_back_to_glm() {
+    let allow_reply = r#"{"id":"so_2","model":"glm-5-3-flash","answers":{"reversible":{"type":"noul","noul":0.99,"temperature":1.0,"option_mass":0.99},"contained":{"type":"noul","noul":0.99,"temperature":1.0,"option_mass":0.99},"hazard":{"type":"choice","choice":"none","confidence":0.95,"probabilities":{"none":0.95,"other_destructive":0.05},"temperature":1.0,"option_mass":0.99},"effect":{"type":"choice","choice":"observe","confidence":0.95,"probabilities":{"observe":0.95,"destructive":0.05},"temperature":1.0,"option_mass":0.99}},"usage":{"input_tokens":120,"output_tokens":1,"cached_tokens":0,"requests":1}}"#;
+    let transport = FakeTransport::new(vec![
+        json_reply(
+            429,
+            vec![
+                (ERROR_CODE_HEADER, INFERENCE_CAPACITY_ERROR_CODE),
+                ("retry-after-ms", "5000"),
+            ],
+            r#"{"error":{"code":"inference_capacity","message":"busy"}}"#,
+        ),
+        json_reply(200, Vec::new(), allow_reply),
+    ]);
+    let registry = maple_model_registry(transport.clone(), []);
+    let context = crate::agent::permissions::classifier_context(
+        "read",
+        None,
+        &json!({"path": "README.md"}),
+        "/work",
+    )
+    .unwrap();
+    let before = Instant::now();
+    let verdict = crate::agent::permissions::classify(
+        &registry,
+        crate::agent::AgentPermissionMode::Auto,
+        &context,
+        false,
+        &CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(verdict, Some(crate::agent::permissions::Verdict::Allow));
+    // Fell straight back to glm-5-3-flash without waiting on decision-small's 5s capacity cooldown.
+    assert!(
+        before.elapsed() < Duration::from_secs(2),
+        "fallback stalled on decision-small's capacity cooldown: {:?}",
+        before.elapsed()
+    );
+    let models_sent: Vec<String> = transport
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|req| {
+            req.body
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .collect();
+    assert_eq!(models_sent, vec!["decision-small", SYSTEM_ONE_MODEL_ID]);
+}
+
+#[test]
+fn request_model_skips_other_fields_and_trims() {
+    assert_eq!(
+        request_model(
+            br#"{"messages":[{"role":"user","content":"huge"}],"model":" kimi-k3 ","stream":true}"#
+        ),
+        Some("kimi-k3".to_string())
+    );
+    assert_eq!(request_model(br#"{"model":"   "}"#), None);
+    assert_eq!(request_model(br#"{"messages":[]}"#), None);
+    assert_eq!(request_model(b"not-json"), None);
+}
+
+#[tokio::test]
+async fn rate_limit_cooldown_waits_through_extended_deadline() {
+    let cooldown = Arc::new(RateLimitCooldown::with_default(Duration::from_millis(40)));
+    cooldown.note_rate_limit(
+        Some("kimi-k3"),
+        &[
+            (ERROR_CODE_HEADER.into(), "rate_limit_exceeded".into()),
+            ("retry-after-ms".into(), "60".into()),
+        ],
+        b"{}",
+    );
+    let extender = Arc::clone(&cooldown);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        extender.note_rate_limit(
+            Some("kimi-k3"),
+            &[
+                (ERROR_CODE_HEADER.into(), "rate_limit_exceeded".into()),
+                ("retry-after-ms".into(), "90".into()),
+            ],
+            b"{}",
+        );
+    });
+    let before = Instant::now();
+    cooldown
+        .wait(Some("kimi-k3"), &CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(
+        before.elapsed() >= Duration::from_millis(110),
+        "waiter did not honor extended deadline: {:?}",
         before.elapsed()
     );
 }

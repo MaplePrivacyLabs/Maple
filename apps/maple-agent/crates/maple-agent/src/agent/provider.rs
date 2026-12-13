@@ -67,6 +67,12 @@ const USAGE_LIMIT_ERROR_CODE: &str = "usage_limit_reached";
 pub(crate) const CONTEXT_OVERFLOW_MESSAGE: &str =
     "The request exceeds the context window of this model";
 pub(crate) const RATE_LIMIT_MESSAGE: &str = "Maple rate limit exceeded";
+/// Shown when OpenSecret rejects a request with `inference_capacity` (HTTP 429).
+/// Contains "at capacity" so Pi's chat-completion retry loop treats it as
+/// transient, while staying distinct from [`RATE_LIMIT_MESSAGE`] so the
+/// permission classifier falls back to `glm-5-3-flash` instead of retrying the
+/// saturated decision model.
+pub(crate) const INFERENCE_CAPACITY_MESSAGE: &str = "Maple model is temporarily at capacity";
 pub(crate) const ENDPOINT_NOT_FOUND_MESSAGE: &str = "The Maple inference endpoint was not found";
 pub(crate) const REQUEST_TIMEOUT_MESSAGE: &str = "The Maple request timed out";
 pub(crate) const CONNECT_ERROR_MESSAGE: &str = "Network error: could not connect to Maple";
@@ -666,31 +672,31 @@ impl RateLimitCooldown {
     }
 
     async fn wait(&self, model: Option<&str>, cancel: &CancellationToken) -> Result<(), String> {
-        let mut jittered = false;
+        let mut last_target: Option<Instant> = None;
         loop {
-            let wait = {
-                let now = Instant::now();
+            let now = Instant::now();
+            let target = {
                 let state = self
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let account_wait = state
-                    .account_until
-                    .and_then(|until| until.checked_duration_since(now));
-                let model_wait = model
+                let account = state.account_until.filter(|until| *until > now);
+                let per_model = model
                     .and_then(|id| state.model_until.get(id).copied())
-                    .and_then(|until| until.checked_duration_since(now));
-                account_wait.max(model_wait)
+                    .filter(|until| *until > now);
+                account.max(per_model)
             };
-            let Some(base_wait) = wait.filter(|wait| !wait.is_zero()) else {
+            let Some(target) = target else {
                 return Ok(());
             };
-            let sleep_for = if jittered {
-                base_wait
+            let base_wait = target.duration_since(now);
+            let jitter = if last_target.is_none_or(|prev| target > prev) {
+                last_target = Some(target);
+                rate_limit_jitter(base_wait)
             } else {
-                jittered = true;
-                base_wait + rate_limit_jitter(base_wait)
+                Duration::ZERO
             };
+            let sleep_for = base_wait + jitter;
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(CANCELLED_MESSAGE.to_string()),
@@ -708,8 +714,7 @@ impl RateLimitCooldown {
         }
         let now = Instant::now();
         let target = now + delay;
-        let is_capacity = rate_limit_error_code(headers, body)
-            .is_some_and(|code| code == INFERENCE_CAPACITY_ERROR_CODE);
+        let is_capacity = is_inference_capacity(headers, body);
         let mut state = self
             .state
             .lock()
@@ -737,6 +742,10 @@ fn rate_limit_jitter(base_wait: Duration) -> Duration {
         return Duration::ZERO;
     }
     Duration::from_millis(rand::random::<u64>() % (cap_ms + 1))
+}
+
+fn is_inference_capacity(headers: &[(String, String)], body: &[u8]) -> bool {
+    rate_limit_error_code(headers, body).is_some_and(|code| code == INFERENCE_CAPACITY_ERROR_CODE)
 }
 
 fn rate_limit_error_code(headers: &[(String, String)], body: &[u8]) -> Option<String> {
@@ -775,14 +784,17 @@ fn parse_non_negative_f64(text: &str) -> Option<f64> {
     (value.is_finite() && value >= 0.0).then_some(value)
 }
 
+#[derive(serde::Deserialize)]
+struct ModelOnly {
+    model: Option<String>,
+}
+
 fn request_model(body: &[u8]) -> Option<String> {
-    let payload: Value = serde_json::from_slice(body).ok()?;
-    payload
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::trim)
+    serde_json::from_slice::<ModelOnly>(body)
+        .ok()?
+        .model
+        .map(|id| id.trim().to_string())
         .filter(|id| !id.is_empty())
-        .map(str::to_string)
 }
 
 /// System One classifier wrapper that waits out any reactive 429 cooldown
@@ -1087,6 +1099,13 @@ fn map_inference_error(
             status.as_u16()
         );
         return USAGE_LIMIT_MESSAGE.to_string();
+    }
+    if status == http::StatusCode::TOO_MANY_REQUESTS && is_inference_capacity(headers, body) {
+        log::warn!(
+            "Maple inference request failed (http_status_{})",
+            status.as_u16()
+        );
+        return INFERENCE_CAPACITY_MESSAGE.to_string();
     }
     http_error_message(status, provider_message)
 }
