@@ -17573,30 +17573,112 @@ mod state_tests {
             });
         }
 
-        /// A run that stopped while the app was disconnected put the steer
-        /// back in the queue; recovery must not leave its bubble behind.
+        fn steer(this: &mut ChatScreen, id: &str, run: &str) {
+            this.sending_previews.insert(
+                id.into(),
+                sending::SendPreview::new(Some("s1".into()), "also this", &[])
+                    .capture_timeline(&this.timeline)
+                    .after_current_step(Some(run.into())),
+            );
+        }
+
+        /// Stopping the runtime ends its runs without waiting on their
+        /// terminal events; a steer still waiting goes back in the queue,
+        /// so its bubble goes too.
         #[gpui::test]
-        fn a_steer_whose_run_ended_offline_leaves_no_bubble(cx: &mut TestAppContext) {
+        fn a_steer_whose_runtime_stopped_leaves_no_bubble(cx: &mut TestAppContext) {
+            use maple_agent::agent::AgentRuntimeStatus;
             let chat = screen(cx);
-            chat.update(cx, |this, _| {
+            chat.update(cx, |this, cx| {
                 this.selected_session = Some("s1".into());
                 this.active_runs.insert("s1".into(), "run-1".into());
-                let mut steer = sending::SendPreview::new(Some("s1".into()), "also this", &[])
-                    .capture_timeline(&this.timeline)
-                    .after_current_step();
-                steer.prepare_ack_for_test("run-1");
-                this.sending_previews.insert("steer".into(), steer);
-                this.retire_orphaned_steer_previews();
+                steer(this, "steer", "run-1");
+                this.acknowledge_send_preview("steer", "run-1");
                 assert!(this.has_send_feedback(), "its run still works");
 
-                this.active_runs.remove("s1");
-                this.retire_orphaned_steer_previews();
+                this.handle_service_event(
+                    AgentServiceEvent::RuntimeStatus(AgentRuntimeStatus {
+                        running: false,
+                        project_root: None,
+                        model: None,
+                        active_runs: HashMap::new(),
+                    }),
+                    cx,
+                );
                 assert!(this.sending_previews.is_empty());
             });
         }
 
+        /// "Sends after this step" describes the steer it sits under: not
+        /// another send admitting meanwhile, not a steer still uploading,
+        /// and not one the host started a new run with.
         #[gpui::test]
-        fn queued_or_steering_admission_needs_no_new_user_row(cx: &mut TestAppContext) {
+        fn the_after_step_caption_belongs_to_its_own_steer(cx: &mut TestAppContext) {
+            let chat = screen(cx);
+            chat.update(cx, |this, cx| {
+                this.selected_session = Some("s1".into());
+                this.active_runs.insert("s1".into(), "run-1".into());
+                let status = |this: &ChatScreen, id: &str| {
+                    let (status, label) = this.send_preview_status(&this.sending_previews[id]);
+                    (status, label.to_string())
+                };
+                let after_step = (
+                    UiText::key("chat-sends-after-step"),
+                    tr("chat-sends-after-step").to_string(),
+                );
+
+                steer(this, "steer", "run-1");
+                assert_eq!(
+                    status(this, "steer"),
+                    (
+                        UiText::key("chat-sending"),
+                        tr("chat-sending-message").to_string()
+                    )
+                );
+                this.acknowledge_send_preview("steer", "run-1");
+                assert_eq!(status(this, "steer"), after_step);
+                this.sending_previews.insert(
+                    "chip".into(),
+                    sending::SendPreview::new(Some("s1".into()), "", &[]).status_only(),
+                );
+                assert!(this.send_pending());
+                assert_eq!(
+                    status(this, "steer"),
+                    after_step,
+                    "another admission is not this steer's"
+                );
+                this.sending_previews.clear();
+
+                let drafts = [DraftAttachment::for_test(1, "file.txt", true)];
+                this.sending_previews.insert(
+                    "upload".into(),
+                    sending::SendPreview::new(Some("s1".into()), "with file", &drafts)
+                        .uploading()
+                        .after_current_step(Some("run-1".into())),
+                );
+                drop(this.begin_uploads("upload", "s1", &drafts, cx));
+                let (shown, heard) = status(this, "upload");
+                assert_eq!(heard, shown.resolve(), "screen readers hear the upload");
+                assert_ne!((shown, heard), after_step, "not sent yet");
+                this.sending_previews.clear();
+                this.attachment_uploads.clear();
+
+                // The run ended before the host took it: a new run starts
+                // with this message instead.
+                steer(this, "late", "run-1");
+                this.acknowledge_send_preview("late", "run-2");
+                assert_eq!(
+                    status(this, "late"),
+                    (
+                        UiText::key("chat-waiting-response-progress"),
+                        tr("chat-waiting-response").to_string()
+                    )
+                );
+            });
+        }
+
+        #[gpui::test]
+        fn queued_admission_needs_no_new_user_row(cx: &mut TestAppContext) {
             let chat = screen(cx);
             chat.update(cx, |this, _| {
                 this.sending_previews.insert(

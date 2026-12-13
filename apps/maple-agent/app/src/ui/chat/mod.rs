@@ -5780,11 +5780,12 @@ impl ChatScreen {
         };
         self.sending_previews.insert(
             send_id.clone(),
-            // A steer has nowhere else to show while the run works, so its
-            // bubble stays where its row will land. Other sends during a
-            // run become chips in the queue above the composer.
+            // A new message that steers the run has nowhere else to show
+            // while the run works, so its bubble stays where its row will
+            // land. A queued message, and an action on a queued chip, show
+            // in the queue above the composer.
             if request.steer && request.queue_id.is_none() {
-                preview.after_current_step()
+                preview.after_current_step(self.active_runs.get(&session_id).cloned())
             } else if run_active || request.queue_id.is_some() {
                 preview.status_only()
             } else {
@@ -7430,6 +7431,10 @@ impl ChatScreen {
                         && !status.active_runs.contains_key(session)
                 });
                 self.active_runs = status.active_runs;
+                // A steer still waiting in a run that ended is back in the
+                // queue; drop its bubble here, not on a terminal event that
+                // may not come.
+                self.retire_orphaned_steer_previews();
                 if finalize_thinking && let Some(last) = self.timeline.len().checked_sub(1) {
                     self.maybe_summarize_thinking(last, cx);
                 }

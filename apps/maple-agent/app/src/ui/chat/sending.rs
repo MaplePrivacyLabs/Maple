@@ -8,8 +8,9 @@ pub(super) struct SendPreview {
     text: SharedString,
     attachments: Vec<PreviewAttachment>,
     show_body: bool,
-    /// Sent while a run works: the agent takes it at its next step.
-    after_step: bool,
+    /// The run it was sent into while that run worked: the agent takes it
+    /// at its next step.
+    steers: Option<String>,
     acknowledged_run: Option<String>,
     projected_runs: HashSet<String>,
     baseline_user_rows: HashSet<String>,
@@ -55,7 +56,7 @@ impl SendPreview {
                 })
                 .collect(),
             show_body: true,
-            after_step: false,
+            steers: None,
             acknowledged_run: None,
             projected_runs: HashSet::new(),
             baseline_user_rows: HashSet::new(),
@@ -70,16 +71,17 @@ impl SendPreview {
         self
     }
 
-    #[cfg(test)]
-    pub(super) fn prepare_ack_for_test(&mut self, run: &str) {
-        self.acknowledged_run = Some(run.to_owned());
-    }
-
     /// A message sent while a run works stays on screen, where its row
     /// will land, until the agent takes it at its next step.
-    pub(super) fn after_current_step(mut self) -> Self {
-        self.after_step = true;
+    pub(super) fn after_current_step(mut self, run: Option<String>) -> Self {
+        self.steers = run;
         self
+    }
+
+    /// Taken into the run it was sent into, it waits for that run's next
+    /// step. A run that ended first means the host started a new one.
+    fn waits_for_step(&self) -> bool {
+        self.steers.is_some() && self.steers == self.acknowledged_run
     }
 
     pub(super) fn capture_timeline(mut self, timeline: &[AgentTimelineItem]) -> Self {
@@ -156,8 +158,8 @@ impl ChatScreen {
             return self.first_send_preview.as_ref();
         }
         let session = self.selected_session.as_deref()?;
-        // There can be an acknowledged body waiting for projection plus a
-        // queued/steering admission. Keep the body visible during that call.
+        // There can be a body waiting for its row plus another admission.
+        // Keep the body visible during that call.
         self.sending_previews
             .values()
             .filter(|preview| preview.session.as_deref() == Some(session))
@@ -294,17 +296,18 @@ impl ChatScreen {
             .collect()
     }
 
-    /// After a reconnect, a steer whose run is no longer working was either
-    /// taken (its row came back with the snapshot) or put back in the queue
-    /// as a chip. Either way its bubble no longer stands for anything.
+    /// A steer whose run is no longer working, after a reconnect or a
+    /// runtime stop, was either taken (its row came back with the snapshot)
+    /// or put back in the queue as a chip. Either way its bubble no longer
+    /// stands for anything.
     pub(super) fn retire_orphaned_steer_previews(&mut self) {
         let active = &self.active_runs;
         self.sending_previews.retain(|_, preview| {
-            !preview.after_step
-                || match (&preview.session, &preview.acknowledged_run) {
-                    (Some(session), Some(run)) => active.get(session) == Some(run),
-                    _ => true,
-                }
+            !preview.waits_for_step()
+                || preview
+                    .session
+                    .as_ref()
+                    .is_none_or(|session| active.get(session) == preview.acknowledged_run.as_ref())
         });
     }
 
@@ -388,6 +391,22 @@ impl ChatScreen {
             .retain(|_, preview| !preview.settled());
     }
 
+    /// The line under the message being sent, and what a screen reader
+    /// hears for it: one value, so the two always agree. A steer the host
+    /// took speaks for itself; other sends share the task's status.
+    pub(super) fn send_preview_status(&self, preview: &SendPreview) -> (UiText, SharedString) {
+        let (status, label) = if preview.waits_for_step() {
+            ("chat-sends-after-step", "chat-sends-after-step")
+        } else if let Some((_, upload)) = self.selected_upload() {
+            return (upload.label.clone(), upload.label.resolve());
+        } else if self.send_pending() {
+            ("chat-sending", "chat-sending-message")
+        } else {
+            ("chat-waiting-response-progress", "chat-waiting-response")
+        };
+        (UiText::key(status), tr(label))
+    }
+
     /// The message being sent, under the transcript. Its bubble rises in
     /// from the moment it shows; the status line under it fades in once,
     /// in the slot a turn's line waits in, so the real row that takes over
@@ -400,6 +419,7 @@ impl ChatScreen {
         self.row_motion.preview_body.set(None);
         let preview = self.current_send_preview()?;
         let body_visible = preview.body_visible();
+        let (status, label) = self.send_preview_status(preview);
         let entrance = motion::progress(
             preview.shown,
             motion::ENTER,
@@ -417,13 +437,7 @@ impl ChatScreen {
             .id("pending-send")
             .debug_selector(|| "pending-send".to_string())
             .role(gpui::Role::Status)
-            .aria_label(if self.send_pending() {
-                tr("chat-sending-message")
-            } else if preview.after_step {
-                tr("chat-sends-after-step")
-            } else {
-                tr("chat-waiting-response")
-            })
+            .aria_label(label)
             .flex_none()
             .w_full()
             .max_w(CONTENT_WIDTH)
@@ -508,19 +522,7 @@ impl ChatScreen {
                         px(12.),
                         theme::text_muted(),
                     ))
-                    .child(
-                        self.selected_upload()
-                            .map(|(_, upload)| upload.label.clone())
-                            .unwrap_or_else(|| {
-                                if self.send_pending() {
-                                    UiText::key("chat-sending")
-                                } else if preview.after_step {
-                                    UiText::key("chat-sends-after-step")
-                                } else {
-                                    UiText::key("chat-waiting-response-progress")
-                                }
-                            }),
-                    ),
+                    .child(status),
                 "pending-send-status-reveal",
             ));
         Some(row)
