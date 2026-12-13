@@ -248,8 +248,10 @@ fn resolve_responses_model(
         None if completion_provider_name != "tinfoil" => Ok(requested_model.to_string()),
         None => {
             error!(
-                "Unsupported responses model requested: {}",
-                crate::log_redaction::model(requested_model)
+                route = "responses",
+                reason = "unsupported_model",
+                requested_model = crate::log_redaction::requested_model(requested_model),
+                "Unsupported responses model requested"
             );
             Err(ApiError::BadRequest)
         }
@@ -3240,12 +3242,8 @@ mod tests {
     }
 
     #[test]
-    fn unknown_model_and_tool_logs_never_include_caller_or_provider_text() {
+    fn unknown_tool_logs_never_include_caller_or_provider_text() {
         let logs = super::compaction::telemetry::capture_logs(|| {
-            assert!(matches!(
-                resolve_responses_model("PRIVATE_MODEL", "tinfoil", ModelPlan::Paid),
-                Err(ApiError::BadRequest)
-            ));
             let call = finalize_first_model_tool_call(&[StreamedToolCall {
                 name: Some("PRIVATE_TOOL".into()),
                 arguments: "PRIVATE_INVALID_ARGUMENTS".into(),
@@ -3264,10 +3262,34 @@ mod tests {
             ));
             assert!(result.unwrap_err().contains("PRIVATE_TOOL"));
         });
-        assert!(logs.contains("Unsupported responses model requested"));
         assert!(logs.contains("Failed to parse tool arguments"));
         assert!(logs.contains("Unknown tool requested"));
         assert!(!logs.contains("PRIVATE_"));
+    }
+
+    #[test]
+    fn unsupported_responses_model_logs_bounded_requested_model() {
+        for (input, expected) in [
+            ("kimi-k2-5".to_string(), "requested_model=\"kimi-k2-5\""),
+            (
+                "bad\nforged\r\x1b[31m\0".to_string(),
+                "requested_model=\"bad",
+            ),
+            (format!("{}TAIL", "z".repeat(256)), "...[truncated]\""),
+        ] {
+            let log = super::compaction::telemetry::capture_logs(|| {
+                assert!(matches!(
+                    resolve_responses_model(&input, "tinfoil", ModelPlan::Paid),
+                    Err(ApiError::BadRequest)
+                ));
+            });
+            assert_eq!(log.lines().count(), 1);
+            assert!(!log.lines().next().unwrap().chars().any(char::is_control));
+            assert!(log.contains("route=\"responses\""));
+            assert!(log.contains("reason=\"unsupported_model\""));
+            assert!(log.contains(expected));
+            assert!(!log.contains("TAIL"));
+        }
     }
 
     #[test]

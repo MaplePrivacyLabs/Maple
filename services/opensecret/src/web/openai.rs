@@ -2404,8 +2404,10 @@ fn provider_routing_api_error(error: ProviderRoutingError) -> ApiError {
     match error {
         ProviderRoutingError::UnsupportedModel(model) => {
             error!(
-                "Unsupported completion model requested: {}",
-                crate::log_redaction::model(&model)
+                route = "chat_completions",
+                reason = "unsupported_model",
+                requested_model = crate::log_redaction::requested_model(&model),
+                "Unsupported completion model requested"
             );
             ApiError::BadRequest
         }
@@ -4465,6 +4467,31 @@ mod tests {
             usage_model_label(DEFAULT_EMBEDDING_MODEL),
             DEFAULT_EMBEDDING_MODEL
         );
+    }
+
+    #[test]
+    fn unsupported_model_rejection_logs_bounded_requested_model() {
+        for (input, expected) in [
+            ("kimi-k2-5".to_string(), "requested_model=\"kimi-k2-5\""),
+            (
+                "bad\nforged\r\x1b[31m\0".to_string(),
+                "requested_model=\"bad",
+            ),
+            (format!("{}TAIL", "x".repeat(256)), "...[truncated]\""),
+        ] {
+            let log = capture_info_logs(|| {
+                assert!(matches!(
+                    provider_routing_api_error(ProviderRoutingError::UnsupportedModel(input)),
+                    ApiError::BadRequest
+                ));
+            });
+            assert_eq!(log.lines().count(), 1);
+            assert!(!log.lines().next().unwrap().chars().any(char::is_control));
+            assert!(log.contains("route=\"chat_completions\""));
+            assert!(log.contains("reason=\"unsupported_model\""));
+            assert!(log.contains(expected));
+            assert!(!log.contains("TAIL"));
+        }
     }
 
     #[test]

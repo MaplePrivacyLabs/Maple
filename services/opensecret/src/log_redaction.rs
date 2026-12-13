@@ -4,9 +4,32 @@
 
 use std::fmt;
 
+const MAX_REQUESTED_MODEL_LOG_BYTES: usize = 128;
+
 /// Return a catalog label or a fixed placeholder. Never copy unknown input.
 pub(crate) fn model(value: &str) -> &'static str {
     crate::model_config::resolve_public_model_id(value).unwrap_or("unknown")
+}
+
+/// Escape control characters and cap length for untrusted requested model IDs.
+pub(crate) fn requested_model(value: &str) -> String {
+    let mut out = String::with_capacity(value.len().min(MAX_REQUESTED_MODEL_LOG_BYTES));
+    for ch in value.chars() {
+        let mut buf = [0u8; 4];
+        let escaped;
+        let part = if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+            escaped = ch.escape_default().to_string();
+            escaped.as_str()
+        } else {
+            ch.encode_utf8(&mut buf)
+        };
+        if out.len() + part.len() > MAX_REQUESTED_MODEL_LOG_BYTES {
+            out.push_str("...[truncated]");
+            break;
+        }
+        out.push_str(part);
+    }
+    out
 }
 
 pub(crate) fn tool(value: &str) -> &'static str {
