@@ -1099,3 +1099,358 @@ async fn managed_host_logout_always_clears_local_state_on_401_500_and_recovery_h
         assert_eq!(guest.managed_host_public_key().unwrap(), None);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_tokens_updated_fires_after_refresh_lock_is_released() {
+    let server = MockServer::start().await;
+    let state = TestV2ServerState::new();
+    let signer = test_signer();
+    let fresh_access_1 = encoded_timing_token(4_102_444_800);
+    let fresh_access_2 = encoded_timing_token(4_102_448_400);
+    let fresh_access_3 = encoded_timing_token(4_102_452_000);
+
+    // 1. Proactive preflight refresh during get_models().
+    state.queue_json_response(
+        200,
+        serde_json::json!({
+            "access_token": fresh_access_1,
+            "refresh_token": "mh-refresh-preflight",
+            "inactivity_expires_at": 1_703_000_000i64,
+            "absolute_expires_at": 1_707_776_000i64,
+        }),
+    );
+    state.queue_json_response(
+        200,
+        serde_json::json!({
+            "object": "list",
+            "data": [],
+        }),
+    );
+    // 2. Explicit refresh_token().
+    state.queue_json_response(
+        200,
+        serde_json::json!({
+            "access_token": fresh_access_2,
+            "refresh_token": "mh-refresh-explicit",
+            "inactivity_expires_at": 1_703_100_000i64,
+            "absolute_expires_at": 1_707_776_000i64,
+        }),
+    );
+    // 3. Explicit refresh_managed_host_token().
+    state.queue_json_response(
+        200,
+        serde_json::json!({
+            "access_token": fresh_access_3,
+            "refresh_token": "mh-refresh-direct",
+            "inactivity_expires_at": 1_703_200_000i64,
+            "absolute_expires_at": 1_707_776_000i64,
+        }),
+    );
+
+    Mock::given(method("POST"))
+        .and(path("/v2/session"))
+        .respond_with(SessionResponder {
+            server_secret: [0x6d; 32],
+            state: Some(state.clone()),
+            delay: None,
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v2/request"))
+        .respond_with(state.request_responder())
+        .expect(4)
+        .mount(&server)
+        .await;
+
+    let guest = Arc::new(OpenSecretClient::new(server.uri()).unwrap());
+    let observed: Arc<std::sync::Mutex<Vec<(String, bool)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let guest_for_cb = Arc::clone(&guest);
+    let observed_for_cb = Arc::clone(&observed);
+    let runtime_handle = tokio::runtime::Handle::current();
+    let clear_on_token = fresh_access_3.clone();
+
+    guest
+        .set_on_tokens_updated(Arc::new(move |tokens| {
+            // refresh_lock must NOT be held when on_tokens_updated runs.
+            let refresh_lock_free = guest_for_cb.refresh_lock.try_lock().is_ok();
+            observed_for_cb
+                .lock()
+                .unwrap()
+                .push((tokens.access_token.clone(), refresh_lock_free));
+
+            // On the final refresh, invoke async clear_tokens() (which acquires refresh_lock)
+            // synchronously via a helper thread to prove no deadlock occurs.
+            if tokens.access_token == clear_on_token {
+                let client = Arc::clone(&guest_for_cb);
+                let handle = runtime_handle.clone();
+                std::thread::spawn(move || {
+                    handle.block_on(client.clear_tokens()).unwrap();
+                })
+                .join()
+                .unwrap();
+            }
+        }))
+        .unwrap();
+
+    let expired_access = encoded_timing_token(0);
+    guest
+        .set_managed_host_tokens(
+            expired_access.clone(),
+            Some("mh-refresh-0".to_string()),
+            Arc::clone(&signer) as Arc<dyn ManagedHostPoPSigner>,
+        )
+        .unwrap();
+
+    // 1. Preflight refresh.
+    let _ = guest.get_models().await.unwrap();
+    // 2. Explicit refresh_token().
+    guest.refresh_token().await.unwrap();
+    // 3. Explicit refresh_managed_host_token() (whose callback clears tokens via refresh_lock).
+    let refreshed = guest.refresh_managed_host_token().await.unwrap();
+    assert_eq!(refreshed.access_token, fresh_access_3);
+
+    // Callback's clear_tokens() completed without deadlock.
+    assert!(guest.get_tokens().unwrap().is_none());
+    assert!(!guest.is_managed_host_session().unwrap());
+
+    let entries = observed.lock().unwrap().clone();
+    assert_eq!(
+        entries,
+        vec![
+            (expired_access, true),
+            (fresh_access_1, true),
+            (fresh_access_2, true),
+            (fresh_access_3, true),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn managed_host_refresh_rejects_superseded_credentials_mid_flight() {
+    // Case A: credentials cleared while refresh_managed_host_token() is in flight.
+    {
+        let server = MockServer::start().await;
+        let state = TestV2ServerState::new();
+        state.queue_delayed_json_response(
+            200,
+            serde_json::json!({
+                "access_token": "mh-stale-access",
+                "refresh_token": "mh-stale-refresh",
+                "inactivity_expires_at": 1_703_000_000i64,
+                "absolute_expires_at": 1_707_776_000i64,
+            }),
+            std::time::Duration::from_millis(500),
+        );
+        Mock::given(method("POST"))
+            .and(path("/v2/session"))
+            .respond_with(SessionResponder {
+                server_secret: [0x6e; 32],
+                state: Some(state.clone()),
+                delay: None,
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/request"))
+            .respond_with(state.request_responder())
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let guest = Arc::new(OpenSecretClient::new(server.uri()).unwrap());
+        let observed: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed_for_cb = Arc::clone(&observed);
+        guest
+            .set_managed_host_tokens(
+                "mh-access-1".to_string(),
+                Some("mh-refresh-1".to_string()),
+                test_signer() as Arc<dyn ManagedHostPoPSigner>,
+            )
+            .unwrap();
+        guest
+            .set_on_tokens_updated(Arc::new(move |tokens| {
+                observed_for_cb.lock().unwrap().push(tokens.access_token);
+            }))
+            .unwrap();
+
+        let pending = {
+            let guest = Arc::clone(&guest);
+            tokio::spawn(async move { guest.refresh_managed_host_token().await })
+        };
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if state.captured_requests().len() == 1 {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("managed-host refresh request was not observed");
+
+        guest.session_manager.clear_tokens().unwrap();
+
+        let result = pending.await.unwrap();
+        assert!(matches!(
+            result,
+            Err(Error::Authentication(ref msg))
+                if msg == "Managed-host credentials changed during refresh"
+        ));
+        assert!(guest.get_tokens().unwrap().is_none());
+        assert!(!guest.is_managed_host_session().unwrap());
+        assert!(observed.lock().unwrap().is_empty());
+    }
+
+    // Case B: credentials replaced while refresh_managed_host_token() is in flight.
+    {
+        let server = MockServer::start().await;
+        let state = TestV2ServerState::new();
+        state.queue_delayed_json_response(
+            200,
+            serde_json::json!({
+                "access_token": "mh-stale-access",
+                "refresh_token": "mh-stale-refresh",
+                "inactivity_expires_at": 1_703_000_000i64,
+                "absolute_expires_at": 1_707_776_000i64,
+            }),
+            std::time::Duration::from_millis(500),
+        );
+        Mock::given(method("POST"))
+            .and(path("/v2/session"))
+            .respond_with(SessionResponder {
+                server_secret: [0x6f; 32],
+                state: Some(state.clone()),
+                delay: None,
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/request"))
+            .respond_with(state.request_responder())
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let guest = Arc::new(OpenSecretClient::new(server.uri()).unwrap());
+        let observed: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed_for_cb = Arc::clone(&observed);
+        guest
+            .set_managed_host_tokens(
+                "mh-access-1".to_string(),
+                Some("mh-refresh-1".to_string()),
+                test_signer() as Arc<dyn ManagedHostPoPSigner>,
+            )
+            .unwrap();
+        guest
+            .set_on_tokens_updated(Arc::new(move |tokens| {
+                observed_for_cb.lock().unwrap().push(tokens.access_token);
+            }))
+            .unwrap();
+
+        let pending = {
+            let guest = Arc::clone(&guest);
+            tokio::spawn(async move { guest.refresh_managed_host_token().await })
+        };
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if state.captured_requests().len() == 1 {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("managed-host refresh request was not observed");
+
+        guest
+            .set_tokens(
+                "replacement-access".to_string(),
+                Some("replacement-refresh".to_string()),
+            )
+            .unwrap();
+
+        let result = pending.await.unwrap();
+        assert!(matches!(
+            result,
+            Err(Error::Authentication(ref msg))
+                if msg == "Managed-host credentials changed during refresh"
+        ));
+        let tokens = guest.get_tokens().unwrap().unwrap();
+        assert_eq!(tokens.access_token, "replacement-access");
+        assert_eq!(tokens.refresh_token.as_deref(), Some("replacement-refresh"));
+        assert!(!guest.is_managed_host_session().unwrap());
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec!["replacement-access".to_string()]
+        );
+    }
+}
+
+#[tokio::test]
+async fn complete_password_reset_clears_managed_host_signer() {
+    let server = MockServer::start().await;
+    let state = TestV2ServerState::new();
+    state.queue_json_response(
+        200,
+        serde_json::json!({
+            "message": "Password reset successful.",
+            "access_token": "reset-user-access",
+            "refresh_token": "reset-user-refresh",
+        }),
+    );
+    Mock::given(method("POST"))
+        .and(path("/v2/session"))
+        .respond_with(SessionResponder {
+            server_secret: [0x70; 32],
+            state: Some(state.clone()),
+            delay: None,
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v2/request"))
+        .respond_with(state.request_responder())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = OpenSecretClient::new(server.uri()).unwrap();
+    client
+        .set_managed_host_tokens(
+            "mh-access".to_string(),
+            Some("mh-refresh".to_string()),
+            test_signer() as Arc<dyn ManagedHostPoPSigner>,
+        )
+        .unwrap();
+    assert!(client.is_managed_host_session().unwrap());
+
+    let response = client
+        .complete_password_reset(
+            "user@example.test".to_string(),
+            "ABCD1234".to_string(),
+            "client-reset-secret".to_string(),
+            "new-password".to_string(),
+            Uuid::nil(),
+            PasswordResetCompletion::Destructive {
+                acknowledge_data_loss: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.access_token, "reset-user-access");
+    assert!(!client.is_managed_host_session().unwrap());
+    assert_eq!(client.managed_host_public_key().unwrap(), None);
+    let tokens = client.get_tokens().unwrap().unwrap();
+    assert_eq!(tokens.access_token, "reset-user-access");
+    assert_eq!(tokens.refresh_token.as_deref(), Some("reset-user-refresh"));
+}

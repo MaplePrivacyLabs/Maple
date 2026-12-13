@@ -8,6 +8,7 @@ use crate::models::app_data_migrations::{
 use crate::models::auth_sessions::{
     AuthSessionRow, ManagedHostRefreshOutcome, NewAuthSessionRow, PasswordResetRevocationMode,
     RevokeAnySessionOutcome, RevokeOtherSessionsOutcome, RevokeSessionOutcome, UserRefreshOutcome,
+    UserSessionIssuanceGuard,
 };
 use crate::models::enclave_secrets::{EnclaveSecret, EnclaveSecretError, NewEnclaveSecret};
 use crate::models::invite_codes::{InviteCode, InviteCodeError, NewInviteCode};
@@ -185,11 +186,13 @@ pub trait DBConnection {
         user_id: Uuid,
         now: i64,
     ) -> Result<Vec<AuthSessionRow>, DBError>;
+    #[allow(clippy::too_many_arguments)]
     fn insert_user_auth_session(
         &self,
         deployment: &str,
         enclave_key: &[u8],
         row: &NewAuthSessionRow,
+        guard: UserSessionIssuanceGuard,
         now: i64,
     ) -> Result<AuthSessionRow, DBError>;
     #[allow(clippy::too_many_arguments)]
@@ -1052,10 +1055,11 @@ impl DBConnection for PostgresConnection {
         deployment: &str,
         enclave_key: &[u8],
         row: &NewAuthSessionRow,
+        guard: UserSessionIssuanceGuard,
         now: i64,
     ) -> Result<AuthSessionRow, DBError> {
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
-        AuthSessionRow::insert_user_session(conn, deployment, enclave_key, row, now)
+        AuthSessionRow::insert_user_session(conn, deployment, enclave_key, row, guard, now)
     }
 
     fn redeem_managed_host_auth_session(

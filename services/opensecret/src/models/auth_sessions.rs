@@ -125,11 +125,64 @@ pub enum PasswordResetRevocationMode<'a> {
     Destructive,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserSessionIssuanceGuard {
+    /// Ordinary fresh login, registration, OAuth callback, or post-password-change
+    /// issuance with no prior session or token precondition to re-verify.
+    None,
+    /// Transparent upgrade of a legacy stateless user refresh token into a
+    /// durable `auth_sessions` row; re-verifies `users.legacy_tokens_revoked_before`
+    /// under the locked `users` row so concurrent revocation cannot race.
+    LegacyRefresh { issued_at: Option<i64> },
+    /// Redemption of a short-lived native-handoff grant; re-verifies the
+    /// issuing durable user session (or legacy cutoff + policy when issued
+    /// without a `sid`) under the locked `users` row so concurrent revocation
+    /// cannot race.
+    NativeHandoff {
+        issuing_user_sid: Option<Uuid>,
+        allow_legacy_without_sid: bool,
+        issued_at: Option<i64>,
+    },
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct HostKeyGrantSummary {
     pub any_managed_host_record: bool,
     pub active_owner_user_ids: HashSet<Uuid>,
     pub all_owner_user_ids: HashSet<Uuid>,
+}
+
+impl HostKeyGrantSummary {
+    pub fn from_rows(
+        rows: &[AuthSessionRow],
+        host_public_key: &str,
+        deployment: &str,
+        enclave_key: &[u8],
+        now: i64,
+    ) -> Self {
+        let mut summary = Self::default();
+        for row in rows {
+            let binding = SessionBinding {
+                session_id: row.session_id,
+                user_id: row.user_id,
+                project_id: row.project_id,
+                deployment,
+                category: SessionCategory::ManagedWorkHost,
+            };
+            let Ok(record) = binding.open(enclave_key, &row.ciphertext) else {
+                continue;
+            };
+            if record.host_public_key.as_deref() != Some(host_public_key) {
+                continue;
+            }
+            summary.any_managed_host_record = true;
+            summary.all_owner_user_ids.insert(record.user_id);
+            if record.is_active(now) {
+                summary.active_owner_user_ids.insert(record.user_id);
+            }
+        }
+        summary
+    }
 }
 
 fn map_insert_error(err: diesel::result::Error) -> DBError {
@@ -320,18 +373,41 @@ impl AuthSessionRow {
     }
 
     /// Queries `auth_sessions` globally by `host_public_key` using
-    /// `auth_sessions_host_key_global`. Callers must AEAD-open each row with
-    /// its own `(session_id, user_id, project_id, deployment, ManagedWorkHost)`
-    /// binding before trusting any field.
+    /// `auth_sessions_host_key_global`:
+    /// 1. Loads every unrevoked (`revoked_at IS NULL`) row so no active grant
+    ///    can ever be shadowed by superseded historical rows.
+    /// 2. Loads up to 64 distinct historical owners (`revoked_at IS NOT NULL`,
+    ///    one latest row per `user_id` via `DISTINCT ON (user_id)`) so
+    ///    ownership history and cross-account reuse blocks remain complete
+    ///    even after >128 superseded/revoked grants.
+    ///
+    /// Callers must AEAD-open each row with its own
+    /// `(session_id, user_id, project_id, deployment, ManagedWorkHost)` binding
+    /// before trusting any field.
     pub fn list_by_host_public_key_global(
         conn: &mut PgConnection,
         host_public_key: &str,
     ) -> Result<Vec<Self>, DBError> {
-        auth_sessions::table
+        let mut rows = auth_sessions::table
             .filter(auth_sessions::host_public_key.eq(host_public_key))
-            .limit(128)
-            .load::<Self>(conn)
-            .map_err(Into::into)
+            .filter(auth_sessions::revoked_at.is_null())
+            .load::<Self>(conn)?;
+
+        let mut revoked_owners = auth_sessions::table
+            .filter(auth_sessions::host_public_key.eq(host_public_key))
+            .filter(auth_sessions::revoked_at.is_not_null())
+            .distinct_on(auth_sessions::user_id)
+            .order((
+                auth_sessions::user_id.asc(),
+                auth_sessions::updated_at.desc(),
+                auth_sessions::created_at.desc(),
+                auth_sessions::session_id.asc(),
+            ))
+            .limit(64)
+            .load::<Self>(conn)?;
+
+        rows.append(&mut revoked_owners);
+        Ok(rows)
     }
 
     /// Summarizes all authenticated `managed_work_host` records for
@@ -344,28 +420,13 @@ impl AuthSessionRow {
         now: i64,
     ) -> Result<HostKeyGrantSummary, DBError> {
         let rows = Self::list_by_host_public_key_global(conn, host_public_key)?;
-        let mut summary = HostKeyGrantSummary::default();
-        for row in rows {
-            let binding = SessionBinding {
-                session_id: row.session_id,
-                user_id: row.user_id,
-                project_id: row.project_id,
-                deployment,
-                category: SessionCategory::ManagedWorkHost,
-            };
-            let Ok(record) = binding.open(enclave_key, &row.ciphertext) else {
-                continue;
-            };
-            if record.host_public_key.as_deref() != Some(host_public_key) {
-                continue;
-            }
-            summary.any_managed_host_record = true;
-            summary.all_owner_user_ids.insert(record.user_id);
-            if record.is_active(now) {
-                summary.active_owner_user_ids.insert(record.user_id);
-            }
-        }
-        Ok(summary)
+        Ok(HostKeyGrantSummary::from_rows(
+            &rows,
+            host_public_key,
+            deployment,
+            enclave_key,
+            now,
+        ))
     }
 
     /// Re-verifies inside an active transaction (after locking `users FOR UPDATE`)
@@ -484,19 +545,78 @@ impl AuthSessionRow {
         Ok(active)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_user_session(
         conn: &mut PgConnection,
         deployment: &str,
         enclave_key: &[u8],
         row: &NewAuthSessionRow,
+        guard: UserSessionIssuanceGuard,
         now: i64,
     ) -> Result<Self, DBError> {
         conn.transaction(|conn| {
-            users::table
+            let (db_project_id, legacy_tokens_revoked_before) = users::table
                 .filter(users::uuid.eq(row.user_id))
-                .select(users::id)
+                .select((users::project_id, users::legacy_tokens_revoked_before))
                 .for_update()
-                .first::<i32>(conn)?;
+                .first::<(i32, Option<i64>)>(conn)
+                .optional()?
+                .ok_or(DBError::UserNotFound)?;
+            if db_project_id != row.project_id {
+                return Err(DBError::InvalidSessionState);
+            }
+            match guard {
+                UserSessionIssuanceGuard::None => {}
+                UserSessionIssuanceGuard::LegacyRefresh { issued_at } => {
+                    if let Some(cutoff) = legacy_tokens_revoked_before {
+                        if issued_at.is_none_or(|iat| iat < cutoff) {
+                            return Err(DBError::InvalidSessionState);
+                        }
+                    }
+                }
+                UserSessionIssuanceGuard::NativeHandoff {
+                    issuing_user_sid,
+                    allow_legacy_without_sid,
+                    issued_at,
+                } => {
+                    if let Some(usid) = issuing_user_sid {
+                        let issuing_row = auth_sessions::table
+                            .find(usid)
+                            .for_update()
+                            .first::<Self>(conn)
+                            .optional()?
+                            .ok_or(DBError::InvalidSessionState)?;
+                        if issuing_row.user_id != row.user_id
+                            || issuing_row.project_id != row.project_id
+                            || issuing_row.category != SessionCategory::User.as_str()
+                        {
+                            return Err(DBError::InvalidSessionState);
+                        }
+                        let issuing_binding = SessionBinding {
+                            session_id: usid,
+                            user_id: row.user_id,
+                            project_id: row.project_id,
+                            deployment,
+                            category: SessionCategory::User,
+                        };
+                        let issuing_record = issuing_binding
+                            .open(enclave_key, &issuing_row.ciphertext)
+                            .map_err(|_| DBError::InvalidSessionState)?;
+                        if !issuing_record.is_active(now) {
+                            return Err(DBError::InvalidSessionState);
+                        }
+                    } else {
+                        if !allow_legacy_without_sid {
+                            return Err(DBError::InvalidSessionState);
+                        }
+                        if let Some(cutoff) = legacy_tokens_revoked_before {
+                            if issued_at.is_none_or(|iat| iat < cutoff) {
+                                return Err(DBError::InvalidSessionState);
+                            }
+                        }
+                    }
+                }
+            }
             prune_and_enforce_capacity(
                 conn,
                 row.user_id,

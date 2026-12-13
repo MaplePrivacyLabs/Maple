@@ -1094,16 +1094,26 @@ impl OpenSecretClient {
                     let body = Bytes::from(serde_json::to_vec(&NativeOAuthHandoffRedeemRequest {
                         grant: grant.as_str(),
                     })?);
+                    let mut headers = vec![LogicalHeader::new(
+                        header::CONTENT_TYPE.as_str().to_string(),
+                        "application/json".to_string(),
+                    )
+                    .map_err(transport_error)?];
+                    if let Some(client_app) = self.client_app {
+                        headers.push(
+                            LogicalHeader::new(
+                                "x-maple-client-app".to_string(),
+                                client_app.as_str().to_string(),
+                            )
+                            .map_err(transport_error)?,
+                        );
+                    }
                     let request = LogicalRequest::new(
                         None,
                         None,
                         http::Method::POST,
                         "/auth/native-handoff/redeem".to_string(),
-                        vec![LogicalHeader::new(
-                            header::CONTENT_TYPE.as_str().to_string(),
-                            "application/json".to_string(),
-                        )
-                        .map_err(transport_error)?],
+                        headers,
                         Some(body),
                     )
                     .map_err(transport_error)?;
@@ -1161,7 +1171,7 @@ impl OpenSecretClient {
                 return Err(error.into());
             }
         };
-        let (installed, notification) = {
+        let installed = {
             // The response belongs to the retained session. Do not install it
             // into a client whose session was replaced while redemption was
             // in flight, even if its credential generation is still anonymous.
@@ -1179,11 +1189,11 @@ impl OpenSecretClient {
                         response.refresh_token.clone(),
                     )?
             } else {
-                (false, None)
+                false
             }
         };
-        if let Some(notification) = notification {
-            notification.notify();
+        if installed {
+            self.session_manager.drain_token_notifications();
         }
         if !installed {
             response.access_token.zeroize();
@@ -1350,7 +1360,7 @@ impl OpenSecretClient {
                 return Err(error.into());
             }
         };
-        let (installed, notification) = {
+        let installed = {
             let current = self.transport_session.read().map_err(|_| {
                 Error::Session("Transport V2 session state is unavailable".to_string())
             })?;
@@ -1366,11 +1376,11 @@ impl OpenSecretClient {
                         signer,
                     )?
             } else {
-                (false, None)
+                false
             }
         };
-        if let Some(notification) = notification {
-            notification.notify();
+        if installed {
+            self.session_manager.drain_token_notifications();
         }
         if !installed {
             response.access_token.zeroize();
@@ -1694,12 +1704,20 @@ impl OpenSecretClient {
             return Ok(initial);
         }
 
-        let _refresh_guard = self.refresh_lock.lock().await;
-        let current = self.resolve_auth(auth_mode)?;
-        if current == initial && self.auth_needs_preflight_refresh(&current)? {
-            self.refresh_token_inner().await?;
+        let (refreshed, resolved) = {
+            let _refresh_guard = self.refresh_lock.lock().await;
+            let current = self.resolve_auth(auth_mode)?;
+            let mut refreshed = false;
+            if current == initial && self.auth_needs_preflight_refresh(&current)? {
+                self.refresh_token_inner().await?;
+                refreshed = true;
+            }
+            (refreshed, self.resolve_auth(auth_mode))
+        };
+        if refreshed {
+            self.session_manager.drain_token_notifications();
         }
-        self.resolve_auth(auth_mode)
+        resolved
     }
 
     fn auth_needs_preflight_refresh(&self, auth: &ResolvedAuth) -> Result<bool> {
@@ -2184,8 +2202,14 @@ impl OpenSecretClient {
     /// bound to a pre-allocated Transport V2 `(session_id, request_id)` and
     /// `CredentialKind::Resumption` (`POST /auth/managed-host/refresh`).
     pub async fn refresh_managed_host_token(&self) -> Result<ManagedHostRefreshResponse> {
-        let _refresh_guard = self.refresh_lock.lock().await;
-        self.refresh_managed_host_token_inner().await
+        let result = {
+            let _refresh_guard = self.refresh_lock.lock().await;
+            self.refresh_managed_host_token_inner().await
+        };
+        if result.is_ok() {
+            self.session_manager.drain_token_notifications();
+        }
+        result
     }
 
     async fn refresh_managed_host_token_inner(&self) -> Result<ManagedHostRefreshResponse> {
@@ -2299,12 +2323,18 @@ impl OpenSecretClient {
                 message: String::from_utf8_lossy(&body).into_owned(),
             });
         }
-        let response: ManagedHostRefreshResponse = serde_json::from_slice(&body)?;
-        self.session_manager.set_tokens_if_generation(
+        let mut response: ManagedHostRefreshResponse = serde_json::from_slice(&body)?;
+        if !self.session_manager.set_tokens_if_generation_deferred(
             token_generation,
             response.access_token.clone(),
             Some(response.refresh_token.clone()),
-        )?;
+        )? {
+            response.access_token.zeroize();
+            response.refresh_token.zeroize();
+            return Err(Error::Authentication(
+                "Managed-host credentials changed during refresh".to_string(),
+            ));
+        }
         Ok(response)
     }
 
@@ -2329,7 +2359,7 @@ impl OpenSecretClient {
         // A synchronous set_tokens or a logout/clear may have replaced these
         // credentials while the HTTP refresh was in flight. Drop this stale
         // response instead of reinstalling credentials the caller superseded.
-        self.session_manager.set_tokens_if_generation(
+        self.session_manager.set_tokens_if_generation_deferred(
             expected_token_generation,
             response.access_token,
             Some(response.refresh_token),
@@ -2339,8 +2369,14 @@ impl OpenSecretClient {
     }
 
     pub async fn refresh_token(&self) -> Result<()> {
-        let _refresh_guard = self.refresh_lock.lock().await;
-        self.refresh_token_inner().await
+        let result = {
+            let _refresh_guard = self.refresh_lock.lock().await;
+            self.refresh_token_inner().await
+        };
+        if result.is_ok() {
+            self.session_manager.drain_token_notifications();
+        }
+        result
     }
 
     async fn logout_inner(&self, push_device_id: Option<Uuid>) -> Result<()> {
@@ -2869,7 +2905,7 @@ impl OpenSecretClient {
             .encrypted_api_call("/password-reset/v2/complete", "POST", Some(request))
             .await?;
 
-        if !self.session_manager.set_tokens_if_generation(
+        if !self.session_manager.set_user_tokens_if_generation(
             token_generation,
             response.access_token.clone(),
             Some(response.refresh_token.clone()),

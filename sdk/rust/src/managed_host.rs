@@ -48,7 +48,7 @@ pub const MANAGED_HOST_REFRESH_POP_DOMAIN: &[u8] = b"maple.managed-host.refresh.
 pub const MANAGED_HOST_LOGOUT_POP_DOMAIN: &[u8] = b"maple.managed-host.logout.v1\0";
 
 const MAX_MANAGED_HOST_HANDOFF_GRANT_BYTES: usize = 4 * 1024;
-const MAX_DEVICE_NAME_CHARS: usize = 128;
+const MAX_DEVICE_NAME_BYTES: usize = 128;
 
 /// Little-endian encoding of the Ed25519 prime field modulus `p = 2^255 - 19`.
 const ED25519_FIELD_MODULUS_LE: [u8; 32] = [
@@ -830,13 +830,13 @@ fn decode_canonical_ed25519_signature(value: &str) -> Result<[u8; 64]> {
 }
 
 fn validate_device_name(device_name: &str) -> Result<()> {
-    let char_count = device_name.chars().count();
-    if char_count == 0
-        || char_count > MAX_DEVICE_NAME_CHARS
-        || device_name.chars().any(char::is_control)
+    let trimmed = device_name.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_DEVICE_NAME_BYTES
+        || trimmed.chars().any(char::is_control)
     {
         return Err(Error::Configuration(
-            "Managed-host device_name must be 1..=128 characters with no control characters"
+            "Managed-host device_name must be 1..=128 UTF-8 bytes after trimming with no control characters"
                 .to_string(),
         ));
     }
@@ -1407,10 +1407,26 @@ mod tests {
         req.device_name = Some("bad\nname".to_string());
         assert!(req.validate().is_err());
 
+        req.device_name = Some("   ".to_string());
+        assert!(req.validate().is_err());
+
+        req.device_name = Some("  work-vm-1  ".to_string());
+        assert!(req.validate().is_ok());
+
         req.device_name = Some("a".repeat(129));
         assert!(req.validate().is_err());
 
         req.device_name = Some("a".repeat(128));
+        assert!(req.validate().is_ok());
+
+        // 43 Korean syllables = 129 UTF-8 bytes (> 128 byte limit -> rejected).
+        req.device_name = Some("가".repeat(43));
+        assert_eq!(req.device_name.as_deref().unwrap().len(), 129);
+        assert!(req.validate().is_err());
+
+        // 42 Korean syllables = 126 UTF-8 bytes (<= 128 byte limit -> accepted).
+        req.device_name = Some("가".repeat(42));
+        assert_eq!(req.device_name.as_deref().unwrap().len(), 126);
         assert!(req.validate().is_ok());
 
         req.host_public_key = hex::encode(ED25519_SMALL_ORDER_POINTS[0]);

@@ -359,11 +359,14 @@ let refresh_token = client.get_refresh_token()?;
 // Refresh tokens
 client.refresh_token().await?;
 
-// Clear local tokens (and any managed-host signer) without calling the server
-client.clear_tokens().await?;
-
-// Logout (revokes server session and clears local credentials; the crypto session is reusable)
+// Sign out: call `logout()` to revoke the server session and clear local
+// credentials (the crypto session is reusable), OR call `clear_tokens()` to
+// clear only local tokens (and any managed-host signer) without contacting the
+// server. Do not call `clear_tokens()` before `logout()`, because
+// `clear_tokens()` removes the refresh token `logout()` needs.
 client.logout().await?;
+// Alternative (local-only clear, no server request):
+// client.clear_tokens().await?;
 ```
 
 `with_on_tokens_updated` and `clear_on_tokens_updated` are also available on `OpenSecretClient` (and `set_on_tokens_updated` / `clear_on_tokens_updated` on `SessionManager`).

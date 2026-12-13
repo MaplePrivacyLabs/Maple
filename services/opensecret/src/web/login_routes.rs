@@ -1,6 +1,6 @@
 use crate::auth_sessions::{RevocationReason, SessionCategory};
 use crate::client_app::ClientApp;
-use crate::models::auth_sessions::RevokeSessionOutcome;
+use crate::models::auth_sessions::{RevokeSessionOutcome, UserSessionIssuanceGuard};
 use crate::transport_v2::envelope::{Credential, CredentialKind};
 use crate::web::encryption_middleware::TransportSession;
 use crate::web::password_policy::validate_password;
@@ -357,6 +357,7 @@ async fn login_internal(
                 &authenticated_user.auth_context,
                 &data,
                 client_app,
+                UserSessionIssuanceGuard::None,
             )?;
             let auth_response = AuthResponse {
                 id: authenticated_user.user.get_id(),
@@ -650,10 +651,16 @@ pub async fn refresh_token(
             }
         }
         // Transparently upgrade a legacy stateless user refresh token into a
-        // durable auth_sessions row.
+        // durable auth_sessions row, re-verifying legacy_tokens_revoked_before
+        // inside the locked users transaction so concurrent revocation cannot race.
         let client_app = ClientApp::from_headers(&headers).map(|app| app.as_str().to_owned());
-        let (_sid, access, refresh) =
-            issue_durable_user_tokens(&user, &auth_context, &data, client_app)?;
+        let (_sid, access, refresh) = issue_durable_user_tokens(
+            &user,
+            &auth_context,
+            &data,
+            client_app,
+            UserSessionIssuanceGuard::LegacyRefresh { issued_at },
+        )?;
         (access, refresh)
     } else {
         return Err(ApiError::InvalidJwt);
@@ -1002,8 +1009,13 @@ pub async fn password_reset_v2_complete(
 
     // Tokens are bound to the new password credential and a fresh durable session.
     let client_app = ClientApp::from_headers(&headers).map(|app| app.as_str().to_owned());
-    let (_sid, access_token, refresh_token) =
-        issue_durable_user_tokens(&user, &new_auth_context, &data, client_app)?;
+    let (_sid, access_token, refresh_token) = issue_durable_user_tokens(
+        &user,
+        &new_auth_context,
+        &data,
+        client_app,
+        UserSessionIssuanceGuard::None,
+    )?;
 
     let response = CompletePasswordResetV2Response {
         message: "Password reset successful.".to_string(),

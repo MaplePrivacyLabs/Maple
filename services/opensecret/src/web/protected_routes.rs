@@ -3,6 +3,7 @@ use crate::email::{notify_recovery_code_changed, RecoveryCodeEvent};
 use crate::encrypt;
 use crate::jwt::{issue_durable_user_tokens, validate_jwt, AuthContext, NewToken, TokenType};
 use crate::message_signing::SigningAlgorithm;
+use crate::models::auth_sessions::UserSessionIssuanceGuard;
 use crate::private_key::{
     derive_bip85_mnemonic_from_root, plaintext_user_seed_to_mnemonic, VALID_BIP39_WORD_COUNTS,
 };
@@ -720,8 +721,13 @@ pub async fn change_password(
                 Ok(new_auth_context) => {
                     let client_app =
                         ClientApp::from_headers(&headers).map(|app| app.as_str().to_owned());
-                    let (_sid, access_token, refresh_token) =
-                        issue_durable_user_tokens(&user, &new_auth_context, &data, client_app)?;
+                    let (_sid, access_token, refresh_token) = issue_durable_user_tokens(
+                        &user,
+                        &new_auth_context,
+                        &data,
+                        client_app,
+                        UserSessionIssuanceGuard::None,
+                    )?;
                     let response = json!({
                         "message": "Password changed successfully",
                         "access_token": access_token.token,

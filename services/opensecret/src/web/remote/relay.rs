@@ -1,9 +1,8 @@
 //! Stock iroh-relay 1.3 HTTP admission. This service credential is never in a
 //! desktop build. The relay supplies the endpoint identity it authenticated.
 use crate::{
-    auth_sessions::{SessionBinding, SessionCategory},
     db::DBConnection,
-    models::users::User,
+    models::{auth_sessions::HostKeyGrantSummary, users::User},
     remote_enrollment::Binding,
     web::dev_spend_gate::verified_user_is_internal,
     AppMode, AppState, AwsCredentialManager, Error,
@@ -17,7 +16,7 @@ use axum::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
@@ -127,33 +126,22 @@ pub(crate) fn registered_owner(state: &AppState, endpoint: &str) -> Option<(User
         .db
         .list_auth_sessions_by_host_public_key(endpoint)
         .ok()?;
-    let mut any_managed_host_record = false;
-    let mut all_owner_user_ids: HashSet<Uuid> = HashSet::new();
-    let mut active_owner_user_ids: HashSet<Uuid> = HashSet::new();
-    for session_row in host_sessions {
-        let session_binding = SessionBinding {
-            session_id: session_row.session_id,
-            user_id: session_row.user_id,
-            project_id: session_row.project_id,
-            deployment: &deployment,
-            category: SessionCategory::ManagedWorkHost,
-        };
-        if let Ok(record) = session_binding.open(&state.enclave_key, &session_row.ciphertext) {
-            if record.host_public_key.as_deref() == Some(endpoint) {
-                any_managed_host_record = true;
-                all_owner_user_ids.insert(record.user_id);
-                if record.is_active(now) {
-                    active_owner_user_ids.insert(record.user_id);
-                }
-            }
-        }
-    }
+    let grants = HostKeyGrantSummary::from_rows(
+        &host_sessions,
+        endpoint,
+        &deployment,
+        &state.enclave_key,
+        now,
+    );
 
     let rows = state.db.remote_relay_candidates(endpoint).ok()?;
     let mut leases = rows.iter().filter_map(|row| {
-        if any_managed_host_record
-            && (!active_owner_user_ids.contains(&row.user_id)
-                || all_owner_user_ids.iter().any(|uid| *uid != row.user_id))
+        if grants.any_managed_host_record
+            && (!grants.active_owner_user_ids.contains(&row.user_id)
+                || grants
+                    .all_owner_user_ids
+                    .iter()
+                    .any(|uid| *uid != row.user_id))
         {
             return None;
         }

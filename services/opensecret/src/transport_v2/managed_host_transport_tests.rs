@@ -161,7 +161,9 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
         },
         login_routes::RegisterCredentials,
         models::{
-            auth_sessions::NewAuthSessionRow, org_projects::NewOrgProject, orgs::NewOrg,
+            auth_sessions::{NewAuthSessionRow, UserSessionIssuanceGuard},
+            org_projects::NewOrgProject,
+            orgs::NewOrg,
             schema::auth_sessions,
         },
         web::remote::{register_inner_with_session, relay, types::*},
@@ -1607,6 +1609,7 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
             &fresh_auth.auth_context,
             &app_state,
             Some("chat".into()),
+            UserSessionIssuanceGuard::None,
         )
         .unwrap();
     }
@@ -1721,6 +1724,7 @@ async fn db_managed_host_auth_and_durable_revocation_end_to_end() {
         &fresh_auth.auth_context,
         &app_state,
         Some("work".into()),
+        UserSessionIssuanceGuard::None,
     )
     .unwrap();
     let now_ts = chrono::Utc::now().timestamp();
@@ -1855,7 +1859,9 @@ async fn db_sessions_audit_and_revocation_end_to_end() {
         jwt::{NewToken, TokenType},
         login_routes::RegisterCredentials,
         models::{
-            auth_sessions::NewAuthSessionRow, org_projects::NewOrgProject, orgs::NewOrg,
+            auth_sessions::NewAuthSessionRow,
+            org_projects::NewOrgProject,
+            orgs::NewOrg,
             schema::auth_sessions,
         },
         web::remote::{relay, types::*},
@@ -3179,4 +3185,758 @@ async fn db_user_refresh_reuse_detection_and_multi_tab_grace() {
     )
     .unwrap();
     assert_eq!(post_grace, UserRefreshOutcome::ReuseDetectedRevoked);
+}
+
+/// Verifies that `UserSessionIssuanceGuard` serializes legacy refresh upgrades
+/// and native-handoff redemptions (both durable `usid` and legacy no-`usid`)
+/// inside the locked `users FOR UPDATE` transaction so revocation always fails
+/// closed.
+#[tokio::test]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_user_session_issuance_guards_fail_closed_after_revocation() {
+    use crate::{
+        auth_sessions::{new_user_session_record, RevocationReason, SessionBinding, SessionCategory},
+        db::{setup_test_db, DBError},
+        jwt::{
+            issue_durable_user_tokens, issue_native_handoff_grant, NewToken, TokenType,
+            TRANSPORT_V2_USER_REFRESH,
+        },
+        login_routes::RegisterCredentials,
+        models::{
+            auth_sessions::{NewAuthSessionRow, UserSessionIssuanceGuard},
+            org_projects::NewOrgProject,
+            orgs::NewOrg,
+        },
+        AppMode, AppStateBuilder,
+    };
+    use uuid::Uuid;
+
+    let database_url = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL")
+        .expect("this test requires disposable migrated local Postgres");
+    let database_host = url::Url::parse(&database_url).expect("database URL must parse");
+    assert!(matches!(
+        database_host.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]")
+    ));
+
+    let (billing_url, _billing_server) = spawn_paid_billing_stub().await;
+    let app_state = Arc::new(
+        AppStateBuilder::default()
+            .app_mode(AppMode::Local)
+            .db(setup_test_db(database_url))
+            .enclave_key([42u8; 32].to_vec())
+            .aws_credential_manager(Arc::new(tokio::sync::RwLock::new(None)))
+            .openai_api_base("http://127.0.0.1:9".to_string())
+            .tinfoil_api_base("http://127.0.0.1:9".to_string())
+            .billing_api_key(Some("synthetic-remote-billing".to_string()))
+            .billing_server_url(Some(billing_url))
+            .jwt_secret([24u8; 32].to_vec())
+            .build()
+            .await
+            .unwrap(),
+    );
+
+    let marker = Uuid::new_v4();
+    let org = app_state
+        .db
+        .create_org(NewOrg::new(format!("issuance-guard-m1-{marker}")))
+        .unwrap();
+    let project = app_state
+        .db
+        .create_org_project(NewOrgProject::new(org.id, "issuance-guard-m1".to_string()))
+        .unwrap();
+
+    let email = format!("guard-alice-{marker}@opensecret.cloud");
+    let password = format!("guard-password-{marker}");
+    let alice = app_state
+        .register_user(RegisterCredentials {
+            name: Some("Guard Alice".into()),
+            email: Some(email.clone()),
+            password: password.clone(),
+            client_id: project.client_id,
+        })
+        .await
+        .unwrap();
+    let auth = app_state
+        .authenticate_user(Some(email), None, password, project.id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let deployment = app_state.app_mode.to_string();
+    let make_candidate_row = |now: i64| {
+        let sid = Uuid::new_v4();
+        let rec = new_user_session_record(
+            sid,
+            alice.uuid,
+            project.id,
+            deployment.clone(),
+            Uuid::new_v4(),
+            30 * 24 * 60 * 60,
+            Some("chat".into()),
+        );
+        let binding = SessionBinding {
+            session_id: sid,
+            user_id: alice.uuid,
+            project_id: project.id,
+            deployment: &deployment,
+            category: SessionCategory::User,
+        };
+        let ct = binding.seal(&app_state.enclave_key, &rec).unwrap();
+        let row = NewAuthSessionRow::from_sealed(&rec, ct).unwrap();
+        (sid, row, now)
+    };
+
+    let now = chrono::Utc::now().timestamp();
+
+    // 1. LegacyRefresh guard succeeds before cutoff, then fails closed inside the
+    //    `users FOR UPDATE` transaction once `legacy_tokens_revoked_before` advances.
+    let legacy_refresh = NewToken::new_with_auth_context_and_session(
+        &auth.user,
+        TokenType::TransportV2Refresh,
+        &app_state,
+        &auth.auth_context,
+        None,
+        None,
+    )
+    .unwrap();
+    let (_, legacy_iat) = crate::jwt::validate_token_with_iat(
+        &legacy_refresh.token,
+        &app_state,
+        TRANSPORT_V2_USER_REFRESH,
+    )
+    .unwrap();
+    let legacy_iat_ts = legacy_iat.expect("legacy refresh token must have iat");
+
+    let (ok_legacy_sid, ok_legacy_row, ts) = make_candidate_row(now);
+    app_state
+        .db
+        .insert_user_auth_session(
+            &deployment,
+            &app_state.enclave_key,
+            &ok_legacy_row,
+            UserSessionIssuanceGuard::LegacyRefresh {
+                issued_at: Some(legacy_iat_ts),
+            },
+            ts,
+        )
+        .unwrap();
+    assert!(app_state.db.get_auth_session(ok_legacy_sid).unwrap().is_some());
+
+    // Advance legacy cutoff past legacy_iat_ts.
+    let cutoff = now + 60;
+    app_state
+        .db
+        .bump_legacy_tokens_revoked_before(alice.uuid, cutoff)
+        .unwrap();
+
+    let (blocked_legacy_sid, blocked_legacy_row, ts) = make_candidate_row(now);
+    let err = app_state
+        .db
+        .insert_user_auth_session(
+            &deployment,
+            &app_state.enclave_key,
+            &blocked_legacy_row,
+            UserSessionIssuanceGuard::LegacyRefresh {
+                issued_at: Some(legacy_iat_ts),
+            },
+            ts,
+        )
+        .err()
+        .expect("LegacyRefresh before cutoff must fail closed inside transaction");
+    assert!(matches!(err, DBError::InvalidSessionState));
+    assert!(app_state.db.get_auth_session(blocked_legacy_sid).unwrap().is_none());
+
+    // Missing iat also fails closed once cutoff is set.
+    let (missing_iat_sid, missing_iat_row, ts) = make_candidate_row(now);
+    let err = app_state
+        .db
+        .insert_user_auth_session(
+            &deployment,
+            &app_state.enclave_key,
+            &missing_iat_row,
+            UserSessionIssuanceGuard::LegacyRefresh { issued_at: None },
+            ts,
+        )
+        .err()
+        .expect("LegacyRefresh with missing iat must fail closed once cutoff is set");
+    assert!(matches!(err, DBError::InvalidSessionState));
+    assert!(app_state.db.get_auth_session(missing_iat_sid).unwrap().is_none());
+
+    // 2. NativeHandoff with durable `issuing_user_sid`: succeeds while active,
+    //    then fails closed inside the transaction once `issuing_user_sid` is revoked.
+    let (issuing_sid, _, _) = issue_durable_user_tokens(
+        &auth.user,
+        &auth.auth_context,
+        &app_state,
+        Some("chat".into()),
+        UserSessionIssuanceGuard::None,
+    )
+    .unwrap();
+    let (ok_handoff_sid, ok_handoff_row, ts) = make_candidate_row(now);
+    app_state
+        .db
+        .insert_user_auth_session(
+            &deployment,
+            &app_state.enclave_key,
+            &ok_handoff_row,
+            UserSessionIssuanceGuard::NativeHandoff {
+                issuing_user_sid: Some(issuing_sid),
+                allow_legacy_without_sid: false,
+                issued_at: Some(now),
+            },
+            ts,
+        )
+        .unwrap();
+    assert!(app_state.db.get_auth_session(ok_handoff_sid).unwrap().is_some());
+
+    app_state
+        .db
+        .revoke_auth_session(
+            issuing_sid,
+            alice.uuid,
+            project.id,
+            &deployment,
+            &app_state.enclave_key,
+            SessionCategory::User,
+            RevocationReason::Logout,
+            now,
+        )
+        .unwrap();
+
+    let (revoked_handoff_sid, revoked_handoff_row, ts) = make_candidate_row(now);
+    let err = app_state
+        .db
+        .insert_user_auth_session(
+            &deployment,
+            &app_state.enclave_key,
+            &revoked_handoff_row,
+            UserSessionIssuanceGuard::NativeHandoff {
+                issuing_user_sid: Some(issuing_sid),
+                allow_legacy_without_sid: true,
+                issued_at: Some(cutoff + 10),
+            },
+            ts,
+        )
+        .err()
+        .expect("NativeHandoff from revoked durable session must fail closed inside transaction");
+    assert!(matches!(err, DBError::InvalidSessionState));
+    assert!(app_state.db.get_auth_session(revoked_handoff_sid).unwrap().is_none());
+
+    // 3. NativeHandoff without `usid` (legacy handoff):
+    //    - Rejected when `allow_legacy_without_sid` is false.
+    //    - Rejected when `issued_at < legacy_tokens_revoked_before` or `issued_at` is None.
+    //    - Rejected end-to-end on POST /auth/native-handoff/redeem with 401.
+    //    - Allowed when `allow_legacy_without_sid` is true and `issued_at >= cutoff`.
+    let (disallowed_sid, disallowed_row, ts) = make_candidate_row(now);
+    let err = app_state
+        .db
+        .insert_user_auth_session(
+            &deployment,
+            &app_state.enclave_key,
+            &disallowed_row,
+            UserSessionIssuanceGuard::NativeHandoff {
+                issuing_user_sid: None,
+                allow_legacy_without_sid: false,
+                issued_at: Some(cutoff + 10),
+            },
+            ts,
+        )
+        .err()
+        .expect("legacy NativeHandoff must fail closed when allow_legacy_without_sid is false");
+    assert!(matches!(err, DBError::InvalidSessionState));
+    assert!(app_state.db.get_auth_session(disallowed_sid).unwrap().is_none());
+
+    let (stale_legacy_handoff_sid, stale_legacy_handoff_row, ts) = make_candidate_row(now);
+    let err = app_state
+        .db
+        .insert_user_auth_session(
+            &deployment,
+            &app_state.enclave_key,
+            &stale_legacy_handoff_row,
+            UserSessionIssuanceGuard::NativeHandoff {
+                issuing_user_sid: None,
+                allow_legacy_without_sid: true,
+                issued_at: Some(cutoff - 1),
+            },
+            ts,
+        )
+        .err()
+        .expect("legacy NativeHandoff before cutoff must fail closed inside transaction");
+    assert!(matches!(err, DBError::InvalidSessionState));
+    assert!(app_state
+        .db
+        .get_auth_session(stale_legacy_handoff_sid)
+        .unwrap()
+        .is_none());
+
+    let (none_iat_handoff_sid, none_iat_handoff_row, ts) = make_candidate_row(now);
+    let err = app_state
+        .db
+        .insert_user_auth_session(
+            &deployment,
+            &app_state.enclave_key,
+            &none_iat_handoff_row,
+            UserSessionIssuanceGuard::NativeHandoff {
+                issuing_user_sid: None,
+                allow_legacy_without_sid: true,
+                issued_at: None,
+            },
+            ts,
+        )
+        .err()
+        .expect("legacy NativeHandoff with missing iat must fail closed once cutoff is set");
+    assert!(matches!(err, DBError::InvalidSessionState));
+    assert!(app_state.db.get_auth_session(none_iat_handoff_sid).unwrap().is_none());
+
+    let (fresh_legacy_handoff_sid, fresh_legacy_handoff_row, ts) = make_candidate_row(now);
+    app_state
+        .db
+        .insert_user_auth_session(
+            &deployment,
+            &app_state.enclave_key,
+            &fresh_legacy_handoff_row,
+            UserSessionIssuanceGuard::NativeHandoff {
+                issuing_user_sid: None,
+                allow_legacy_without_sid: true,
+                issued_at: Some(cutoff),
+            },
+            ts,
+        )
+        .unwrap();
+    assert!(app_state
+        .db
+        .get_auth_session(fresh_legacy_handoff_sid)
+        .unwrap()
+        .is_some());
+
+    // Gateway E2E check: legacy refresh upgrade AND legacy no-usid native handoff
+    // both return 401 once `users.legacy_tokens_revoked_before` is ahead of `iat`.
+    let application = crate::transport_v2_application(app_state.clone());
+    let sess = test_session(0xD1);
+    let sessions = Arc::new(SessionStore::new(NonZeroUsize::new(4).unwrap()));
+    sessions.insert(Arc::clone(&sess.server)).unwrap();
+    let gateway = request_router(application, sessions);
+
+    let mut seq = 1u128;
+    let mut next_rid = || {
+        seq += 1;
+        RequestId::from_bytes(seq.to_be_bytes())
+    };
+
+    let (status, _) = gateway_json_request(
+        &gateway,
+        &sess,
+        next_rid(),
+        "POST",
+        "/refresh",
+        None,
+        Some(Credential::new(CredentialKind::Resumption, legacy_refresh.token).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 401);
+
+    let legacy_handoff_rid = next_rid();
+    let legacy_handoff_grant = issue_native_handoff_grant(
+        &auth.user,
+        &auth.auth_context,
+        None,
+        sess.server.id(),
+        legacy_handoff_rid,
+        &app_state,
+    )
+    .unwrap();
+    let (status, _) = gateway_json_request(
+        &gateway,
+        &sess,
+        legacy_handoff_rid,
+        "POST",
+        "/auth/native-handoff/redeem",
+        Some(&serde_json::json!({ "grant": legacy_handoff_grant.grant })),
+        None,
+    )
+    .await;
+    assert_eq!(status, 401);
+
+    // 4. Ordinary UserSessionIssuanceGuard::None still succeeds after cutoff.
+    let (fresh_login_sid, _, _) = issue_durable_user_tokens(
+        &auth.user,
+        &auth.auth_context,
+        &app_state,
+        Some("chat".into()),
+        UserSessionIssuanceGuard::None,
+    )
+    .unwrap();
+    assert!(app_state.db.get_auth_session(fresh_login_sid).unwrap().is_some());
+}
+
+/// Verifies that global host-key grant inspection and relay admission never miss
+/// an active grant or lose ownership history even after >130 superseded/revoked
+/// grants exist for the same `host_public_key`.
+#[tokio::test]
+#[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+async fn db_host_key_lookup_survives_over_130_superseded_grants() {
+    use crate::{
+        auth_sessions::{
+            managed_host_redeem_pop_message, new_managed_host_session_record, HostProofAlgorithm,
+            RevocationReason, SessionBinding, SessionCategory,
+        },
+        db::setup_test_db,
+        login_routes::RegisterCredentials,
+        models::{
+            auth_sessions::NewAuthSessionRow,
+            org_projects::NewOrgProject,
+            orgs::NewOrg,
+            remote_enrollment::Record as RemoteRecord,
+            schema::auth_sessions,
+        },
+        remote_enrollment::Binding as RemoteBinding,
+        web::remote::{relay, types::*},
+        AppMode, AppStateBuilder,
+    };
+    use diesel::RunQueryDsl;
+    use ed25519_dalek::{Signer, SigningKey};
+    use uuid::Uuid;
+
+    let database_url = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL")
+        .expect("this test requires disposable migrated local Postgres");
+    let database_host = url::Url::parse(&database_url).expect("database URL must parse");
+    assert!(matches!(
+        database_host.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]")
+    ));
+
+    let (billing_url, _billing_server) = spawn_paid_billing_stub().await;
+    let app_state = Arc::new(
+        AppStateBuilder::default()
+            .app_mode(AppMode::Local)
+            .db(setup_test_db(database_url))
+            .enclave_key([42u8; 32].to_vec())
+            .aws_credential_manager(Arc::new(tokio::sync::RwLock::new(None)))
+            .openai_api_base("http://127.0.0.1:9".to_string())
+            .tinfoil_api_base("http://127.0.0.1:9".to_string())
+            .billing_api_key(Some("synthetic-remote-billing".to_string()))
+            .billing_server_url(Some(billing_url))
+            .jwt_secret([24u8; 32].to_vec())
+            .build()
+            .await
+            .unwrap(),
+    );
+
+    let marker = Uuid::new_v4();
+    let org = app_state
+        .db
+        .create_org(NewOrg::new(format!("host-history-m1-{marker}")))
+        .unwrap();
+    let project = app_state
+        .db
+        .create_org_project(NewOrgProject::new(org.id, "host-history-m1".to_string()))
+        .unwrap();
+
+    let alice_email = format!("history-alice-{marker}@opensecret.cloud");
+    let bob_email = format!("history-bob-{marker}@opensecret.cloud");
+    let password = format!("history-password-{marker}");
+    let alice = app_state
+        .register_user(RegisterCredentials {
+            name: Some("History Alice".into()),
+            email: Some(alice_email.clone()),
+            password: password.clone(),
+            client_id: project.client_id,
+        })
+        .await
+        .unwrap();
+    let bob = app_state
+        .register_user(RegisterCredentials {
+            name: Some("History Bob".into()),
+            email: Some(bob_email.clone()),
+            password: password.clone(),
+            client_id: project.client_id,
+        })
+        .await
+        .unwrap();
+    verify_test_user_email(&app_state, alice.uuid);
+    verify_test_user_email(&app_state, bob.uuid);
+
+    let application = crate::transport_v2_application(app_state.clone());
+    let alice_sess = test_session(0xC1);
+    let bob_sess = test_session(0xC2);
+    let guest_sess = test_session(0xC3);
+    let sessions = Arc::new(SessionStore::new(NonZeroUsize::new(8).unwrap()));
+    sessions.insert(Arc::clone(&alice_sess.server)).unwrap();
+    sessions.insert(Arc::clone(&bob_sess.server)).unwrap();
+    sessions.insert(Arc::clone(&guest_sess.server)).unwrap();
+    let gateway = request_router(application, sessions);
+
+    let mut seq = 1u128;
+    let mut next_rid = || {
+        seq += 1;
+        RequestId::from_bytes(seq.to_be_bytes())
+    };
+
+    let (st, alice_login) = gateway_json_request(
+        &gateway,
+        &alice_sess,
+        next_rid(),
+        "POST",
+        "/login",
+        Some(&serde_json::json!({
+            "email": alice_email,
+            "password": password,
+            "client_id": project.client_id,
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let alice_access = alice_login["access_token"].as_str().unwrap().to_string();
+
+    let (st, bob_login) = gateway_json_request(
+        &gateway,
+        &bob_sess,
+        next_rid(),
+        "POST",
+        "/login",
+        Some(&serde_json::json!({
+            "email": bob_email,
+            "password": password,
+            "client_id": project.client_id,
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let bob_access = bob_login["access_token"].as_str().unwrap().to_string();
+
+    let host_signing = unique_test_signing_key(marker, "long-history-host");
+    let host_pubkey = hex::encode(host_signing.verifying_key().as_bytes());
+    let deployment = app_state.app_mode.to_string();
+    let now = chrono::Utc::now().timestamp();
+
+    // Seed 135 superseded/revoked managed-host grants for (alice, host_pubkey)
+    // so an unordered `.limit(128)` query would miss a newly added active grant.
+    {
+        let conn = &mut app_state.db.get_pool().get().unwrap();
+        let mut historical_rows = Vec::with_capacity(135);
+        for i in 0..135i64 {
+            let sid = Uuid::new_v4();
+            let mut rec = new_managed_host_session_record(
+                sid,
+                alice.uuid,
+                project.id,
+                deployment.clone(),
+                HostProofAlgorithm::Ed25519,
+                host_pubkey.clone(),
+                Uuid::new_v4(),
+                Some(format!("Historical Sandbox {i}")),
+                now - 3600 + i,
+            );
+            rec.revoked_at = Some(now - 1800 + i);
+            rec.revocation_reason = Some(RevocationReason::UserRevokedHost);
+            rec.revision = 1;
+            let binding = SessionBinding {
+                session_id: sid,
+                user_id: alice.uuid,
+                project_id: project.id,
+                deployment: &deployment,
+                category: SessionCategory::ManagedWorkHost,
+            };
+            let ct = binding.seal(&app_state.enclave_key, &rec).unwrap();
+            historical_rows.push(NewAuthSessionRow::from_sealed(&rec, ct).unwrap());
+        }
+        diesel::insert_into(auth_sessions::table)
+            .values(&historical_rows)
+            .execute(conn)
+            .unwrap();
+    }
+
+    // Mint and redeem 1 fresh active managed-host grant for (alice, host_pubkey).
+    let redeem_rid = next_rid();
+    let (st, grant_resp) = gateway_json_request(
+        &gateway,
+        &alice_sess,
+        next_rid(),
+        "POST",
+        "/auth/managed-host/grant",
+        Some(&serde_json::json!({
+            "target_session_id": guest_sess.server.id().to_string(),
+            "target_request_id": redeem_rid.to_string(),
+            "host_public_key": host_pubkey,
+            "device_name": "Active Sandbox 136",
+        })),
+        Some(Credential::new(CredentialKind::Bearer, alice_access.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let grant_str = grant_resp["grant"].as_str().unwrap().to_string();
+    let active_sid = Uuid::parse_str(grant_resp["session_id"].as_str().unwrap()).unwrap();
+    let pop_msg = managed_host_redeem_pop_message(
+        &grant_str,
+        guest_sess.server.id(),
+        redeem_rid,
+        &host_pubkey,
+    );
+    let pop_sig = hex::encode(host_signing.sign(&pop_msg).to_bytes());
+    let (st, host_auth) = gateway_json_request(
+        &gateway,
+        &guest_sess,
+        redeem_rid,
+        "POST",
+        "/auth/managed-host/redeem",
+        Some(&serde_json::json!({ "grant": grant_str, "signature": pop_sig })),
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let host_access = host_auth["access_token"].as_str().unwrap().to_string();
+
+    let make_reg = |account: Uuid, key: &SigningKey| {
+        let reg = RemoteRegistration {
+            account,
+            project: project.client_id,
+            deployment: "local".into(),
+            channel: "unpackaged".into(),
+            endpoint: hex::encode(key.verifying_key().to_bytes()),
+            name: "Active Sandbox 136".into(),
+            addresses: RemoteAddresses::default(),
+            accepting_connections: true,
+            window: None,
+        };
+        let sig = hex::encode(key.sign(&reg.proof_message().unwrap()).to_bytes());
+        serde_json::to_value(RegisterRemoteDevice {
+            registration: reg,
+            signature: sig,
+        })
+        .unwrap()
+    };
+
+    // Active owner succeeds on POST /v1/remote/devices and relay::registered_owner.
+    let (st, _) = gateway_json_request(
+        &gateway,
+        &guest_sess,
+        next_rid(),
+        "POST",
+        "/v1/remote/devices",
+        Some(&make_reg(alice.uuid, &host_signing)),
+        Some(Credential::new(CredentialKind::Bearer, host_access).unwrap()),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (owner, _) = relay::registered_owner(&app_state, &host_pubkey)
+        .expect("active grant behind >130 revoked grants must still admit relay owner");
+    assert_eq!(owner.uuid, alice.uuid);
+
+    // Different account (Bob) is still rejected on both POST /v1/remote/devices
+    // and /auth/managed-host/redeem.
+    let (st, _) = gateway_json_request(
+        &gateway,
+        &bob_sess,
+        next_rid(),
+        "POST",
+        "/v1/remote/devices",
+        Some(&make_reg(bob.uuid, &host_signing)),
+        Some(Credential::new(CredentialKind::Bearer, bob_access.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(st, 403);
+
+    let bob_redeem_rid = next_rid();
+    let (st, bob_grant) = gateway_json_request(
+        &gateway,
+        &bob_sess,
+        next_rid(),
+        "POST",
+        "/auth/managed-host/grant",
+        Some(&serde_json::json!({
+            "target_session_id": guest_sess.server.id().to_string(),
+            "target_request_id": bob_redeem_rid.to_string(),
+            "host_public_key": host_pubkey,
+        })),
+        Some(Credential::new(CredentialKind::Bearer, bob_access.clone()).unwrap()),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let bob_grant_str = bob_grant["grant"].as_str().unwrap().to_string();
+    let bob_pop_msg = managed_host_redeem_pop_message(
+        &bob_grant_str,
+        guest_sess.server.id(),
+        bob_redeem_rid,
+        &host_pubkey,
+    );
+    let bob_pop_sig = hex::encode(host_signing.sign(&bob_pop_msg).to_bytes());
+    let (st, _) = gateway_json_request(
+        &gateway,
+        &guest_sess,
+        bob_redeem_rid,
+        "POST",
+        "/auth/managed-host/redeem",
+        Some(&serde_json::json!({ "grant": bob_grant_str, "signature": bob_pop_sig })),
+        None,
+    )
+    .await;
+    assert_eq!(st, 403);
+
+    // Revoking Alice's 1 active grant leaves 136 revoked grants and 0 active grants:
+    // both relay admission and POST /v1/remote/devices (even with a planted lease)
+    // must reject.
+    let (st, _) = gateway_json_request(
+        &gateway,
+        &alice_sess,
+        next_rid(),
+        "POST",
+        &format!("/v1/managed-hosts/{active_sid}/revoke"),
+        None,
+        Some(Credential::new(CredentialKind::Bearer, alice_access).unwrap()),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(relay::registered_owner(&app_state, &host_pubkey).is_none());
+
+    let (st, _) = gateway_json_request(
+        &gateway,
+        &bob_sess,
+        next_rid(),
+        "POST",
+        "/v1/remote/devices",
+        Some(&make_reg(bob.uuid, &host_signing)),
+        Some(Credential::new(CredentialKind::Bearer, bob_access).unwrap()),
+    )
+    .await;
+    assert_eq!(st, 403);
+
+    let bob_planted = RemoteDevice {
+        channel: "unpackaged".into(),
+        endpoint: host_pubkey.clone(),
+        name: "Planted After 136 Revoked".into(),
+        addresses: RemoteAddresses::default(),
+        accepting_connections: true,
+        window: None,
+        expires_at: now + 900,
+    };
+    let bob_binding = RemoteBinding {
+        account: bob.uuid,
+        project: bob.project_id,
+        deployment: "local",
+        kind: "device",
+        id: &host_pubkey,
+    };
+    let bob_ct = bob_binding.seal(&app_state.enclave_key, &bob_planted).unwrap();
+    app_state
+        .db
+        .put_remote_enrollment(
+            RemoteRecord {
+                user_id: bob.uuid,
+                project_id: bob.project_id,
+                kind: "device".into(),
+                record_id: host_pubkey.clone(),
+                nonce: Uuid::new_v4(),
+                expires_at: now + 900,
+                ciphertext: bob_ct,
+            },
+            now,
+        )
+        .unwrap();
+    assert!(
+        relay::registered_owner(&app_state, &host_pubkey).is_none(),
+        "revoked host key with 136 historical rows must remain blocked on relay"
+    );
 }

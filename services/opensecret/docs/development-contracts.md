@@ -78,9 +78,12 @@ transport; protected routes are not ordinary plaintext `fetch`, `curl`, or
   the 30d inactivity / 90d absolute cap) until explicitly revoked or expired so
   cloud sandboxes keep running autonomously when the approving app logs out.
 - Managed-host PoP requests, handoff grants, tokens, and session records carry
-  an explicit `proof_algorithm` (default `"ed25519"`), and the `host_public_key`
-  column permits `64..=8192` bytes so future PQ/hybrid proof algorithms can be
-  added without a schema migration.
+  an explicit `proof_algorithm` (default `"ed25519"`). The `host_public_key`
+  column `CHECK` permits `64..=8192` bytes, while PostgreSQL B-tree index
+  entries cap around ~2,704 bytes on 8 KB pages — sufficient for Ed25519;
+  introducing larger PQ/hybrid public keys later will require switching the two
+  `host_public_key` indexes (`auth_sessions_user_host_key` and
+  `auth_sessions_host_key_global`) to a fixed-width digest/hash expression.
 - Password changes and seed-preserving password resets mark active sessions
   revoked with `RevocationReason::PasswordChanged` (preserving 90-day audit
   history), clear only managed-host relay leases/admissions, and advance
@@ -90,9 +93,12 @@ transport; protected routes are not ordinary plaintext `fetch`, `curl`, or
 - `POST /v1/sessions/revoke-others` and legacy stateless `POST /logout` also
   advance `users.legacy_tokens_revoked_before`. `ALLOW_LEGACY_STATELESS_USER_TOKENS`
   controls whether pre-rollout stateless tokens without `sid` are accepted at all
-  (planned to flip to `false` 30–35 days after the last pre-M1 enclave stops
-  serving production, once all pre-rollout 30-day refresh tokens have naturally
-  expired).
+  (default `true`; unrecognized values log a warning and default to `true`
+  rather than failing startup; planned to flip to `false` 30–35 days after the
+  last pre-M1 enclave stops serving production, once all pre-rollout 30-day
+  refresh tokens have naturally expired). Hosted/durable DB auth lookups return
+  `503 ServiceUnavailable` on database lookup failure so clients retain saved
+  credentials rather than treating a transient outage as logout.
 
 ### Request limits
 

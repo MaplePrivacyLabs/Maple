@@ -5,7 +5,7 @@ use crate::auth_sessions::{
 };
 use crate::aws_credentials::AwsCredentialManager;
 use crate::encrypt::generate_random_bytes_from_enclave;
-use crate::models::auth_sessions::NewAuthSessionRow;
+use crate::models::auth_sessions::{NewAuthSessionRow, UserSessionIssuanceGuard};
 use crate::Error;
 use std::sync::Arc;
 
@@ -701,7 +701,7 @@ pub(crate) fn validate_native_handoff_grant(
     expected_session_id: SessionId,
     expected_request_id: RequestId,
     app_state: &AppState,
-) -> Result<(Uuid, AuthContext, Option<Uuid>), ApiError> {
+) -> Result<(Uuid, AuthContext, Option<Uuid>, Option<i64>), ApiError> {
     validate_native_handoff_grant_with_keys(
         grant,
         expected_session_id,
@@ -717,7 +717,7 @@ fn validate_native_handoff_grant_with_keys(
     expected_request_id: RequestId,
     jwt_keys: &JwtKeys,
     now: DateTime<Utc>,
-) -> Result<(Uuid, AuthContext, Option<Uuid>), ApiError> {
+) -> Result<(Uuid, AuthContext, Option<Uuid>, Option<i64>), ApiError> {
     if !is_canonical_compact_jwt(grant) {
         return Err(ApiError::InvalidJwt);
     }
@@ -768,7 +768,8 @@ fn validate_native_handoff_grant_with_keys(
         }
         None => None,
     };
-    Ok((user_id, auth_context, issuing_user_sid))
+    let issued_at = claims.issued_at.map(|ts| ts.timestamp());
+    Ok((user_id, auth_context, issuing_user_sid, issued_at))
 }
 
 pub(crate) fn issue_durable_user_tokens(
@@ -776,6 +777,7 @@ pub(crate) fn issue_durable_user_tokens(
     auth_context: &AuthContext,
     app_state: &AppState,
     client_app: Option<String>,
+    guard: UserSessionIssuanceGuard,
 ) -> Result<(Uuid, NewToken, NewToken), ApiError> {
     if user.project_id != auth_context.project_id || !app_state.allows_project(user.project_id) {
         return Err(ApiError::BadRequest);
@@ -815,10 +817,14 @@ pub(crate) fn issue_durable_user_tokens(
             &deployment,
             &app_state.enclave_key,
             &row,
+            guard,
             record.approved_at,
         )
         .map_err(|err| match err {
             crate::DBError::AuthSessionCapacity => ApiError::TooManyRequests,
+            crate::DBError::InvalidSessionState | crate::DBError::UserNotFound => {
+                ApiError::InvalidJwt
+            }
             _ => ApiError::InternalServerError,
         })?;
 
@@ -1815,7 +1821,7 @@ mod tests {
                 now,
             )
             .unwrap(),
-            (user_id, auth_context, issuing_sid)
+            (user_id, auth_context, issuing_sid, Some(now.timestamp()))
         );
         assert!(validate_native_handoff_grant_with_keys(
             &issued.grant,

@@ -19,6 +19,7 @@ use crate::{encrypt, DBError};
 use crate::{
     jwt::{issue_durable_user_tokens, AuthContext},
     models::{
+        auth_sessions::UserSessionIssuanceGuard,
         project_settings::OAuthProviderSettings,
         users::{NewUser, User},
     },
@@ -1239,6 +1240,7 @@ fn oauth_callback_response(
         &authenticated_user.auth_context,
         app_state,
         client_app,
+        UserSessionIssuanceGuard::None,
     )
     .inspect_err(|_| {
         error!("Failed to generate OAuth session tokens");
