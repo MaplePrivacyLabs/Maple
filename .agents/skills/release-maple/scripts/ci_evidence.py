@@ -36,12 +36,81 @@ def api(repo, path):
     return json.loads(command("gh", "api", f"repos/{repo}/{path}"))
 
 
-def unrelated_path(path):
-    # Deliberately conservative: unknown files, shared CI/Nix, SDK, proxy and
-    # every Research input invalidate reuse. Agent is a separate application.
-    return path.startswith(("apps/maple-agent/", "docs/", ".agents/")) or path in {
-        "AGENTS.md", "scripts/ci/test-release-gates.sh",
-    }
+GLOBAL_UNRELATED_PREFIXES = (
+    "apps/maple-agent/",
+    "apps/maple-auth/",
+    "apps/maple-research/docs/",
+    "services/opensecret/",
+    "services/updates/",
+    "services/download-tracking/",
+    "docs/",
+    ".agents/",
+)
+GLOBAL_UNRELATED_FILES = frozenset({
+    "AGENTS.md",
+    "scripts/ci/test-release-gates.sh",
+})
+PROXY_STANDALONE_PREFIXES = (
+    "proxy/tests/",
+    "proxy/examples/",
+    "proxy/.githooks/",
+)
+PROXY_STANDALONE_FILES = frozenset({
+    "proxy/.env.example",
+    "proxy/.gitignore",
+    "proxy/Cargo.lock",
+    "proxy/Dockerfile",
+    "proxy/LICENSE",
+    "proxy/README.md",
+    "proxy/clippy.toml",
+    "proxy/deny.toml",
+    "proxy/docker-compose.yml",
+    "proxy/flake.lock",
+    "proxy/flake.nix",
+    "proxy/justfile",
+    "proxy/rust-toolchain.toml",
+    "proxy/rustfmt.toml",
+})
+PURE_FRONTEND_PREFIXES = (
+    "apps/maple-research/frontend/public/",
+    "apps/maple-research/frontend/src/",
+)
+PURE_FRONTEND_FILES = frozenset({
+    "apps/maple-research/frontend/icon.svg",
+    "apps/maple-research/frontend/index.html",
+})
+TAURI_PREFIX = "apps/maple-research/frontend/src-tauri/"
+TAURI_CSP_CONFIG = TAURI_PREFIX + "tauri.conf.json"
+
+
+def unrelated_path(path, workflow=None):
+    # Deliberately conservative: unknown files, shared CI/Nix, and every input
+    # the target Research workflow consumes invalidate reuse. Independent
+    # applications and services do not affect Research builds.
+    if path.startswith(GLOBAL_UNRELATED_PREFIXES) or path in GLOBAL_UNRELATED_FILES:
+        return True
+    if workflow is None:
+        return False
+    if workflow == "frontend-tests.yml":
+        # frontend-tests reads tauri.conf.json (tauriCsp.test.ts), not the rest
+        # of src-tauri, proxy, or the Rust SDK.
+        if path == TAURI_CSP_CONFIG:
+            return False
+        return path.startswith((TAURI_PREFIX, "proxy/", "sdk/rust/"))
+    if workflow == "web-build.yml":
+        return path.startswith((TAURI_PREFIX, "proxy/", "sdk/rust/"))
+    if workflow == "rust-tests.yml":
+        if path.startswith(PURE_FRONTEND_PREFIXES) or path in PURE_FRONTEND_FILES:
+            return True
+        if path.startswith("sdk/") and not path.startswith("sdk/rust/"):
+            return True
+        return path.startswith(PROXY_STANDALONE_PREFIXES) or path in PROXY_STANDALONE_FILES
+    if workflow == "desktop-build.yml":
+        return path.startswith(PROXY_STANDALONE_PREFIXES) or path in PROXY_STANDALONE_FILES
+    if workflow in ("android-build.yml", "mobile-build.yml"):
+        # Mobile builds do not compile maple-proxy (desktop-only dependency).
+        return path.startswith("proxy/")
+    return False
 
 
 def jobs_executed(jobs, required):
@@ -110,48 +179,64 @@ def select_codeql(runs, head, get_jobs, ancestor):
     raise EvidenceError("no finished scan of the release commit or an ancestor in the bounded run history")
 
 
-def trees_compatible(before, after):
+def trees_compatible(before, after, workflow=None):
     def entries(tree):
         if tree.get("truncated") is not False:
             raise EvidenceError("Git tree inventory is incomplete")
         return {entry["path"]: (entry["sha"], entry["mode"], entry["type"])
                 for entry in tree["tree"] if entry["type"] != "tree"}
     left, right = entries(before), entries(after)
-    return all(unrelated_path(path) for path in left.keys() | right.keys()
+    return all(unrelated_path(path, workflow) for path in left.keys() | right.keys()
                if left.get(path) != right.get(path))
 
 
 def collect(repo, head):
-    compatibility = {head: True}
+    ancestry = {head: True}
+    diff_paths = {head: ()}
     trees = {}
+    head_local = subprocess.run(
+        ["git", "cat-file", "-e", f"{head}^{{commit}}"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    ).returncode == 0
 
     def tree(sha):
         if sha not in trees:
             trees[sha] = api(repo, f"git/trees/{sha}?recursive=1")
         return trees[sha]
 
-    def compatible(sha):
-        if sha not in compatibility:
-            comparison = api(repo, f"compare/{sha}...{head}")
-            if comparison["status"] not in ("ahead", "identical"):
-                compatibility[sha] = False
-            else:
-                # Never use GitHub compare's truncated 300-file diff. Prefer
-                # local objects, otherwise demand complete recursive Git trees.
-                if subprocess.run(["git", "cat-file", "-e", f"{sha}^{{commit}}"],
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
-                    paths = command("git", "diff", "--name-only", "--no-renames", "-z", sha, head)
-                    compatibility[sha] = all(unrelated_path(path) for path in paths.split("\0") if path)
-                else:
-                    compatibility[sha] = trees_compatible(tree(sha), tree(head))
-        return compatibility[sha]
-
-    ancestry = {head: True}
-
     def ancestor(sha):
         if sha not in ancestry:
             ancestry[sha] = api(repo, f"compare/{sha}...{head}")["status"] in ("ahead", "identical")
         return ancestry[sha]
+
+    def changed_paths(sha):
+        if sha not in diff_paths:
+            # Never use GitHub compare's truncated 300-file diff. Prefer
+            # local objects, otherwise demand complete recursive Git trees.
+            if head_local and subprocess.run(
+                ["git", "cat-file", "-e", f"{sha}^{{commit}}"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ).returncode == 0:
+                raw = command("git", "diff", "--name-only", "--no-renames", "-z", sha, head)
+                diff_paths[sha] = tuple(path for path in raw.split("\0") if path)
+            else:
+                before, after = tree(sha), tree(head)
+                if before.get("truncated") is not False or after.get("truncated") is not False:
+                    raise EvidenceError("Git tree inventory is incomplete")
+                left = {entry["path"]: (entry["sha"], entry["mode"], entry["type"])
+                        for entry in before["tree"] if entry["type"] != "tree"}
+                right = {entry["path"]: (entry["sha"], entry["mode"], entry["type"])
+                         for entry in after["tree"] if entry["type"] != "tree"}
+                diff_paths[sha] = tuple(
+                    path for path in left.keys() | right.keys()
+                    if left.get(path) != right.get(path)
+                )
+        return diff_paths[sha]
+
+    def compatible(workflow, sha):
+        if not ancestor(sha):
+            return False
+        return all(unrelated_path(path, workflow) for path in changed_paths(sha))
 
     evidence = {}
     for workflow, required in WORKFLOWS.items():
@@ -170,7 +255,8 @@ def collect(repo, head):
                     eligible_runs(runs, repo, workflow), head, get_jobs, ancestor)
             else:
                 evidence[workflow] = select_evidence(
-                    eligible_runs(runs, repo, workflow), head, required, get_jobs, compatible)
+                    eligible_runs(runs, repo, workflow), head, required, get_jobs,
+                    lambda sha, wf=workflow: compatible(wf, sha))
         except EvidenceError as error:
             raise EvidenceError(f"{workflow}: {error}") from error
     return evidence

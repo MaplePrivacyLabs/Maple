@@ -1,20 +1,23 @@
 # Developer Platform API
 
-The Developer Platform API allows developers to manage organizations, projects, secrets, and user access within the OpenSecret platform. This API is specifically designed for developers integrating OpenSecret into their applications and platforms.
+These examples use a Local OpenSecret server. Platform registration,
+organization and project creation, invitations and OAuth settings changes
+require Local. Ordinary app sign-up uses a separate API.
+
+Hosted Dev and Prod expose a [limited set of platform operations](https://github.com/MaplePrivacyLabs/Maple/blob/master/services/opensecret/src/web/platform/access.rs)
+for the existing Maple project. Check the route and HTTP method before using
+an SDK method there.
 
 ## `OpenSecretDeveloper`
 
-The `OpenSecretDeveloper` component is the provider for developer-specific platform operations. It requires the URL of the OpenSecret developer API.
+Pass the actual loopback API URL and port for your Local server.
 
 ```tsx
 import { OpenSecretDeveloper } from "@mapleai/sdk";
 
-function App() {
+function App({ localApiUrl }: { localApiUrl: string }) {
   return (
-    <OpenSecretDeveloper
-      apiUrl="https://developer.opensecret.cloud"
-      pcrConfig={{ environment: "production" }} // Optional; production is the default
-    >
+    <OpenSecretDeveloper apiUrl={localApiUrl}>
       <YourApp />
     </OpenSecretDeveloper>
   );
@@ -779,9 +782,9 @@ function DeveloperPortal() {
   );
 }
 
-function App() {
+function App({ localApiUrl }: { localApiUrl: string }) {
   return (
-    <OpenSecretDeveloper apiUrl="https://developer.opensecret.cloud">
+    <OpenSecretDeveloper apiUrl={localApiUrl}>
       <DeveloperPortal />
     </OpenSecretDeveloper>
   );

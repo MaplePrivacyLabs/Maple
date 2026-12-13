@@ -41,6 +41,7 @@ pub(crate) mod computers;
 use computers::{Computer, Destination, Navigate, NavigationChanged};
 mod attachments;
 mod dialogs;
+mod drafts;
 mod effort;
 mod feedback;
 mod navigation;
@@ -580,6 +581,18 @@ pub struct ChatScreen {
     /// Context limit used with the estimate above.
     context_limit: i64,
     composer: Option<Entity<TextInput>>,
+    /// Which draft target the text currently in `self.composer` belongs to.
+    /// Updated only when the composer swaps or transfers, so intermediate
+    /// state transitions (`finish_loading` before `set_active_session`) never
+    /// misattribute one task's text to another.
+    composer_draft_target: crate::settings::ComposerDraftTarget,
+    /// Per-session and new-chat unsent composer text drafts for this computer.
+    composer_drafts: HashMap<crate::settings::ComposerDraftTarget, String>,
+    /// Targets modified locally before initial persisted drafts finish loading.
+    edited_composer_drafts: HashSet<crate::settings::ComposerDraftTarget>,
+    /// True once persisted drafts for this account have been hydrated so edits
+    /// may safely persist without overwriting unread saved drafts.
+    composer_drafts_loaded: bool,
     /// Persisted opt-in for modal editing in this composer only.
     composer_vim_enabled: bool,
     /// Whether new messages steer an active run rather than wait in its queue.
@@ -663,7 +676,7 @@ pub struct ChatScreen {
     host_recovery: HostRecovery,
     notice: Option<UiText>,
     messages: MessageCache,
-    locale: fluent_templates::LanguageIdentifier,
+    locale: unic_langid::LanguageIdentifier,
     booting: bool,
     /// Task being opened whose snapshot has not landed yet, so the pane
     /// can say so instead of showing the previous task.
@@ -795,6 +808,9 @@ pub struct ChatScreen {
     btw_sequence: u64,
     /// Tasks whose pinned plan card shows only its header.
     plan_collapsed: HashSet<String>,
+    /// Tasks whose pinned subagents card is expanded to show each agent row.
+    /// Starts collapsed so the card stack stays compact until opened.
+    subagents_expanded: HashSet<String>,
     /// External agents working for the selected task, pinned above the
     /// composer. Empty unless an external agent is working.
     subagents: Vec<ActiveSubagent>,
@@ -960,10 +976,17 @@ pub struct ChatScreen {
     /// Summary requests in flight by token, each with its row's current
     /// key; caps how many ride at once.
     summary_inflight: HashMap<u64, String>,
+    /// The exact reasoning snapshot and finality of each thinking request.
+    thinking_inflight: HashMap<u64, summaries::ThinkingSummaryInflight>,
     next_summary_token: u64,
     /// Tool rows the host could not summarize from their input; each is
     /// summarized from its output once it completes.
     output_summaries: HashSet<String>,
+    /// Thinking rows whose single early summary was attempted. There are
+    /// deliberately no intermediate refresh requests.
+    streaming_thinking_requests: HashSet<String>,
+    /// Entries in `tool_summaries` that are still memory-only early labels.
+    provisional_summaries: HashSet<String>,
     #[cfg(test)]
     summary_probe: Option<summaries::SummaryProbe>,
     /// Item ids waiting for a free summary slot, oldest first.
@@ -1090,6 +1113,7 @@ impl ChatScreen {
         cx: &mut Context<Self>,
     ) {
         self.selected_session = selected;
+        self.composer_draft_target = self.active_draft_target();
         self.fill_empty_composer(draft, cx);
         self.booting = false;
     }
@@ -1112,7 +1136,8 @@ impl ChatScreen {
     }
 
     pub fn new(backend: Arc<AgentBackend>, user_id: String, cx: &mut Context<Self>) -> Self {
-        let this = Self::new_mounted(backend, user_id, cx);
+        let mut this = Self::new_mounted(backend, user_id, cx);
+        this.load_composer_drafts(cx);
         this.start(cx);
         this
     }
@@ -1574,8 +1599,8 @@ impl ChatScreen {
     /// The composer text moved: refresh the derived state the render path
     /// reads (send button enablement, slash palette rows).
     fn composer_changed(&mut self, composer: &Entity<TextInput>, cx: &mut Context<Self>) {
-        let input = composer.read(cx);
-        let text = input.text_ref();
+        let text = composer.read(cx).text();
+        self.sync_live_composer_draft(&text, text.is_empty());
         let has_text = !text.trim().is_empty();
         let entries = match text.strip_prefix('/') {
             Some(token) if !token.contains(char::is_whitespace) && !token.contains('/') => {
@@ -1658,6 +1683,10 @@ impl ChatScreen {
             ledger_context_tokens: 0,
             context_limit: 0,
             composer: None,
+            composer_draft_target: crate::settings::ComposerDraftTarget::NewTask,
+            composer_drafts: HashMap::new(),
+            edited_composer_drafts: HashSet::new(),
+            composer_drafts_loaded: false,
             composer_vim_enabled: settings.composer_vim_enabled,
             steer_active_run_messages: settings.steer_active_run_messages,
             application_vim_enabled: settings.application_vim_enabled,
@@ -1822,8 +1851,11 @@ impl ChatScreen {
             summary_requests: HashSet::new(),
             unsaved_summaries: HashSet::new(),
             summary_inflight: HashMap::new(),
+            thinking_inflight: HashMap::new(),
             next_summary_token: 0,
             output_summaries: HashSet::new(),
+            streaming_thinking_requests: HashSet::new(),
+            provisional_summaries: HashSet::new(),
             #[cfg(test)]
             summary_probe: None,
             summary_queue: std::collections::VecDeque::new(),
@@ -1835,6 +1867,7 @@ impl ChatScreen {
             btw: None,
             btw_sequence: 0,
             plan_collapsed: HashSet::new(),
+            subagents_expanded: HashSet::new(),
             subagents: Vec::new(),
             subagent_tick_pending: std::cell::Cell::new(false),
             runtime_running_seen: false,
@@ -2225,11 +2258,15 @@ impl ChatScreen {
             // without overriding the newer navigation intent.
             return;
         }
-        self.begin_navigation();
         if self.draft {
+            self.begin_navigation();
             self.sync_sidebar_selection(cx);
         } else {
+            self.abandon_queue_edit(cx);
+            self.begin_navigation();
+            self.loading_session = None;
             self.clear_selected_session_presentation(cx);
+            self.switch_composer_draft(self.active_draft_target(), cx);
         }
         self.set_project_context(Some(project_root), cx);
         // Starting a draft changes no task inventory. Reloading every host's
@@ -2761,10 +2798,12 @@ impl ChatScreen {
         // land on top of the empty screen. It works while the runtime
         // boots too (no task is needed); the boot's own auto-select then
         // yields to it.
+        self.abandon_queue_edit(cx);
         self.begin_navigation();
         self.loading_session = None;
         self.clear_selected_session_presentation(cx);
         self.draft = true;
+        self.switch_composer_draft(self.active_draft_target(), cx);
         // The draft starts from this project's defaults.
         self.permission_mode = self.new_task_permission_mode;
         self.refresh_draft_mcp(cx);
@@ -2960,6 +2999,7 @@ impl ChatScreen {
             .filter(|shown| !shown.trim().is_empty())
             .unwrap_or_else(|| action.text());
         self.remember_prompt(&text);
+        self.set_composer_draft(crate::settings::ComposerDraftTarget::NewTask, "", true);
         if let Some(composer) = self.composer.clone() {
             composer.update(cx, |input, cx| input.clear(cx));
         }
@@ -3398,6 +3438,7 @@ impl ChatScreen {
         if matches!(mode, LoadMode::Select) {
             self.reload_pending = false;
         }
+        let selecting = matches!(mode, LoadMode::Select);
         let generation = match mode {
             LoadMode::Select => {
                 self.project_folder_dialog = None;
@@ -3410,14 +3451,20 @@ impl ChatScreen {
             self.reload_pending = true;
         }
         let revision = *self.timeline_revisions.get(session_id).unwrap_or(&0);
-        if matches!(mode, LoadMode::Select) && !self.is_selected(session_id) {
-            if self.loading_session.as_deref() != Some(session_id) {
-                self.loading_timeline.clear();
-                self.loading_since = Some(motion::now());
-                self.schedule_loading_spinner(cx);
+        if selecting {
+            if !self.is_selected(session_id) {
+                self.abandon_queue_edit(cx);
+                if self.loading_session.as_deref() != Some(session_id) {
+                    self.loading_timeline.clear();
+                    self.loading_since = Some(motion::now());
+                    self.schedule_loading_spinner(cx);
+                }
+                self.loading_session = Some(session_id.to_string());
+                self.loading_generation = self.selection_generation;
+            } else if self.loading_session.is_some() {
+                self.loading_session = None;
             }
-            self.loading_session = Some(session_id.to_string());
-            self.loading_generation = self.selection_generation;
+            self.switch_composer_draft(self.active_draft_target(), cx);
             self.sync_sidebar_selection(cx);
             cx.notify();
         }
@@ -3458,6 +3505,7 @@ impl ChatScreen {
                     Ok(detail) => detail,
                     Err(message) => {
                         this.finish_loading(&session_id);
+                        this.switch_composer_draft(this.active_draft_target(), cx);
                         this.sync_sidebar_selection(cx);
                         this.notice = Some(message.into());
                         cx.notify();
@@ -3536,7 +3584,7 @@ impl ChatScreen {
                         this.set_queue(detail.queue.items);
                     }
                     LoadMode::Reload | LoadMode::Recover => {
-                        this.tool_summaries.extend(summaries);
+                        this.merge_stored_summaries(summaries);
                         this.replace_timeline(detail.timeline);
                         this.warm_markdown(cx);
                         this.load_attachment_images(cx);
@@ -3621,7 +3669,7 @@ impl ChatScreen {
         self.timeline = timeline.into_iter().map(paging::normalize).collect();
         self.pages.weights.clear();
         self.bound_transcript_window(true);
-        self.turns.rebuild(&self.timeline);
+        self.rebuild_turns();
         self.turn_changes.clear();
         self.timeline_index = self
             .timeline
@@ -3905,6 +3953,8 @@ impl ChatScreen {
         self.subagent_epoch += 1;
         self.subagents.clear();
         self.tool_summaries.clear();
+        self.streaming_thinking_requests.clear();
+        self.provisional_summaries.clear();
         self.release_all_pictures();
         self.picture_rows_read.clear();
         self.attachment_requests.clear();
@@ -3917,9 +3967,6 @@ impl ChatScreen {
         self.step_permissions.clear();
         self.turn_changes.clear();
         self.open_changes.clear();
-        if let Some(composer) = self.composer.clone() {
-            composer.update(cx, |input, cx| input.reset_vim_context(cx));
-        }
         // Release the hold while the previous session id is still selected.
         self.abandon_queue_edit(cx);
         self.selected_session = None;
@@ -3950,6 +3997,7 @@ impl ChatScreen {
         // results are dropped and the queue restarts.
         self.summary_generation += 1;
         self.summary_inflight.clear();
+        self.thinking_inflight.clear();
         self.summary_queue.clear();
         self.summary_requests.clear();
         self.unsaved_summaries.clear();
@@ -3975,10 +4023,14 @@ impl ChatScreen {
         stored_summaries: HashMap<String, SharedString>,
         cx: &mut Context<Self>,
     ) {
+        let transferring_first_send = self.pending_first_send.is_some();
+        let changed = self.selected_session.as_deref() != Some(session.id.as_str());
+        if changed && !transferring_first_send {
+            self.abandon_queue_edit(cx);
+        }
         // Every snapshot installation completes the matching open, including
         // recovery and a newly created task. Keep a newer pending open intact.
         self.finish_loading(&session.id);
-        let changed = self.selected_session.as_deref() != Some(session.id.as_str());
         if changed {
             // Everything the previous task showed goes; the new task's own
             // subagents and summaries arrive with the snapshot below.
@@ -3988,7 +4040,7 @@ impl ChatScreen {
             self.abandon_queue_edit(cx);
             self.reset_transcript_view(cx);
         }
-        self.tool_summaries.extend(stored_summaries);
+        self.merge_stored_summaries(stored_summaries);
         let project_root = session.project_root.clone();
         // Opening the task is what reads how its last run ended, so the
         // unread or failed marker goes. Only an explicit settle ever moves
@@ -3998,6 +4050,13 @@ impl ChatScreen {
         }
         self.selected_session = Some(session.id.clone());
         self.draft = false;
+        if transferring_first_send
+            && self.composer_draft_target == crate::settings::ComposerDraftTarget::NewTask
+        {
+            self.transfer_new_task_draft_to_session(&session.id, cx);
+        } else {
+            self.switch_composer_draft(self.active_draft_target(), cx);
+        }
         self.sync_sidebar(cx);
         let previous_root = self.project_root.clone();
         if self.set_project_context(Some(project_root.clone()), cx) && previous_root.is_some() {
@@ -6152,6 +6211,10 @@ impl ChatScreen {
     /// Capture the call and what the encoded answer means to the host before
     /// sending. Neither is committed until `Ok(true)` comes back.
     fn permission_answer_intent(&self, answer: &str) -> Option<(String, bool)> {
+        // A decision about one of the child's calls does not settle its turn.
+        if self.current_permission()?.subagent.is_some() {
+            return None;
+        }
         let call = self
             .waiting_step()
             .and_then(|step| self.timeline.get(step))?
@@ -6241,7 +6304,8 @@ impl ChatScreen {
                 |_this, _result, _cx| {},
             );
         }
-        if let Some(run_id) = self.active_runs.get(&question.session_id).cloned() {
+        let is_subagent = is_subagent_permission(&question);
+        if !is_subagent && let Some(run_id) = self.active_runs.get(&question.session_id).cloned() {
             self.call_semantic(
                 async move {
                     backend
@@ -6646,16 +6710,21 @@ impl ChatScreen {
                     existing.merge = incoming_merge;
                 }
                 if turn::part(&self.timeline[index]) != part {
-                    self.turns.rebuild(&self.timeline);
+                    self.rebuild_turns();
                     // A changed boundary can merge or split an earlier
                     // header. Remeasure without moving the scroll anchor.
                     self.list_state.remeasure_items(0..self.timeline.len());
-                } else if let Some(lead) = self.turns.update_step(
-                    index,
-                    step_before,
-                    turn::step_info(&self.timeline[index]),
-                ) {
-                    self.list_state.remeasure_items(lead..lead + 1);
+                } else {
+                    if let Some(lead) = self.turns.update_step(
+                        index,
+                        step_before,
+                        turn::step_info(&self.timeline[index]),
+                    ) {
+                        self.list_state.remeasure_items(lead..lead + 1);
+                    }
+                    if let Some(lead) = self.refresh_chunk_summary(index) {
+                        self.list_state.remeasure_items(lead..lead + 1);
+                    }
                 }
                 index
             }
@@ -6672,6 +6741,9 @@ impl ChatScreen {
                 let settled = self.turns.tail_reply().filter(|_| turn::starts_turn(&item));
                 self.turns.push(&item);
                 self.timeline.push(item);
+                // The splice measures a new lead. An existing chunk's lead
+                // is remeasured below, after the row count grows.
+                let _ = self.refresh_chunk_summary(index);
                 self.list_state.splice(index..index, 1);
                 if let Some(reply) = settled {
                     self.list_state.remeasure_items(reply..reply + 1);
@@ -6757,6 +6829,7 @@ impl ChatScreen {
     /// the sent message then shows in opens from that height, so the
     /// transcript between them holds still instead of dropping.
     fn clear_composer_for_send(&mut self, cx: &mut Context<Self>) {
+        self.set_composer_draft(self.composer_draft_target.clone(), "", true);
         let Some(composer) = self.composer.clone() else {
             return;
         };
@@ -6785,6 +6858,7 @@ impl ChatScreen {
         // work; the summary checks read the stored item after the merge.
         let completed = item.status.as_deref() == Some("completed");
         let is_tool = matches!(item.item_type.as_str(), "tool" | "toolCall");
+        let is_thinking = matches!(item.item_type.as_str(), "thinking" | "reasoning");
         let new_row = !self.timeline_index.contains_key(&item.id);
         self.load_attachment_images_for(&item, cx);
         let plan = plan_entries(&item);
@@ -6834,6 +6908,12 @@ impl ChatScreen {
                 .is_some_and(|item| matches!(item.item_type.as_str(), "thinking" | "reasoning"))
         {
             self.maybe_summarize_thinking(previous, cx);
+        }
+        // A growing thought gets one early summary after enough Unicode
+        // characters have arrived. Repeated deltas are stopped by cheap
+        // request-state gates before their contents are counted.
+        if is_thinking {
+            self.maybe_summarize_thinking(index, cx);
         }
         // A tool call is summarized from its input as soon as the call
         // starts; the request-once gate makes later updates cheap.
@@ -7028,7 +7108,7 @@ impl ChatScreen {
                         if this.selection_generation == selection
                             && let Some((_, _, _, summaries, _)) = &selected_page
                         {
-                            this.tool_summaries.extend(
+                            this.merge_stored_summaries(
                                 summaries
                                     .iter()
                                     .map(|(key, value)| (key.clone(), value.clone().into())),
@@ -7147,8 +7227,9 @@ impl ChatScreen {
                 self.snapshot_revision = detail.timeline_revision;
                 self.set_active_session(detail.session, detail.timeline, HashMap::new(), cx);
                 self.set_queue(detail.queue.items);
-            } else if self.selected_session.is_some() {
+            } else if let Some(deleted) = self.selected_session.clone() {
                 // The selected task was deleted while this client was away.
+                self.discard_session_draft(&deleted, cx);
                 self.new_session(cx);
             }
         }
@@ -7338,7 +7419,16 @@ impl ChatScreen {
                 if self.active_runs == status.active_runs {
                     return false;
                 }
+                // A status-driven run end can leave a thought at the tail
+                // without a separate terminal event.
+                let finalize_thinking = self.selected_session.as_ref().is_some_and(|session| {
+                    self.active_runs.contains_key(session)
+                        && !status.active_runs.contains_key(session)
+                });
                 self.active_runs = status.active_runs;
+                if finalize_thinking && let Some(last) = self.timeline.len().checked_sub(1) {
+                    self.maybe_summarize_thinking(last, cx);
+                }
                 // Run membership decides the inbox sections: a task woken
                 // from elsewhere moves the moment the snapshot lands.
                 self.sync_sidebar(cx);
@@ -7467,13 +7557,18 @@ impl ChatScreen {
         }
     }
 
-    /// Drop every queued question of a session whose run ended.
+    /// Drop every queued question of a session whose run ended, keeping
+    /// approval cards raised by background subagents that outlive the turn.
     fn clear_session_questions(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        let showing_removed = self.current_question().is_some_and(|current| {
+            current.session_id == session_id && !is_subagent_permission(current)
+        });
         let before = self.pending_questions.len();
-        self.pending_questions
-            .retain(|question| question.session_id != session_id);
+        self.pending_questions.retain(|question| {
+            question.session_id != session_id || is_subagent_permission(question)
+        });
         if self.pending_questions.len() != before {
-            if self.is_selected(session_id) {
+            if self.is_selected(session_id) && showing_removed {
                 self.reset_question_card(cx);
             }
             self.sync_sidebar_activity(cx);
@@ -8188,6 +8283,26 @@ fn embed_cached_view<V: Render>(
         view.cached(style).into_any_element()
     }
 }
+
+/// The empty state's title. It is the pane's one heading, so screen readers
+/// hear it as a level 1 heading. GPUI leaves plain text out of the
+/// accessibility tree, so the label carries the same words.
+fn empty_title(text: SharedString) -> gpui::Stateful<Div> {
+    div()
+        .id("empty-title")
+        .role(gpui::Role::Heading)
+        .aria_level(1)
+        .aria_label(text.clone())
+        .debug_selector(|| "empty-title".to_string())
+        // Its own space and the gap to the composer.
+        .mb_12()
+        .font_family(crate::assets::FONT_DISPLAY)
+        .text_size(px(36.))
+        .line_height(px(48.))
+        .text_color(gpui::rgb(theme::display_text()))
+        .child(text)
+}
+
 fn update_mark(failed: bool) -> Div {
     div()
         .flex_none()
@@ -8898,17 +9013,12 @@ impl ChatScreen {
             };
         let title = (hero > 0.).then(|| {
             fold(
-                div().w_full().flex().flex_col().items_center().child(
-                    div()
-                        .debug_selector(|| "empty-title".to_string())
-                        // Its own space and the gap to the composer.
-                        .mb_12()
-                        .font_family(crate::assets::FONT_DISPLAY)
-                        .text_size(px(36.))
-                        .line_height(px(48.))
-                        .text_color(gpui::rgb(theme::display_text()))
-                        .child(tr("chat-empty-title")),
-                ),
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(empty_title(tr("chat-empty-title"))),
                 measured.title,
                 true,
                 |frame, bounds, _| frame.title = Some(bounds.size.height),
@@ -9245,6 +9355,16 @@ fn head_change_event(event: &notify::Event) -> bool {
         .paths
         .iter()
         .any(|path| path.file_name().is_some_and(|name| name == "HEAD"))
+}
+
+/// Whether a pending question is an approval card raised by a Maple subagent
+/// or an external CLI agent rather than the parent task's own tool call.
+fn is_subagent_permission(question: &PendingQuestion) -> bool {
+    question
+        .questions
+        .first()
+        .and_then(|item| item.permission.as_ref())
+        .is_some_and(|permission| permission.subagent.is_some() || permission.call_id.is_none())
 }
 
 /// Section heading in the sidebar.

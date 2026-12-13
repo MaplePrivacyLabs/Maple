@@ -3,11 +3,19 @@
 Run these commands from `services/opensecret/` in the Maple monorepo. The
 component retains its own `flake.nix`, `flake.lock`, and Rust toolchain.
 
-`nix develop` provides the pinned toolchain and manages optional local state.
-Before starting a cluster, its hook checks `localhost:$PGPORT`; if a server
-responds, that listener is reused even when it does not belong to this
-checkout. Otherwise the hook initializes or starts `$PGDATA`. It creates `.env`
-from `.env.sample` only when `.env` is absent.
+In a managed checkout, use the owner's environment and lifecycle. For pure
+checks, use `#ci`. The three guards are defensive here and disable stateful
+hooks if you switch to the default shell.
+
+```sh
+OPENSECRET_DEV_POSTGRES=0 OPENSECRET_DEV_ENV=0 OPENSECRET_DEV_CONTAINERS=0 \
+  nix develop --no-update-lock-file '.?submodules=1#ci' -c cargo fmt --all -- --check
+```
+
+For the full development toolchain, keep all three guards and omit `#ci`.
+Without guards the default shell reuses **any** responding PostgreSQL server
+on `localhost:$PGPORT` or starts `$PGDATA`. It can create a missing `.env`
+from `.env.sample` and change Linux container configuration.
 
 ## Shell-hook controls
 
@@ -20,25 +28,40 @@ from `.env.sample` only when `.env` is absent.
 | `OPENSECRET_DEV_DATABASE_URL` | Set the database URL written into a newly generated `.env`. |
 | `OPENSECRET_BIND_ADDR` | Select the backend listener instead of `127.0.0.1:3000`. |
 
-For a pure check, disable every stateful hook and avoid changing the lockfile:
-
-```sh
-OPENSECRET_DEV_POSTGRES=0 OPENSECRET_DEV_ENV=0 OPENSECRET_DEV_CONTAINERS=0 \
-  nix develop --no-write-lock-file '.?submodules=1' -c cargo fmt --all -- --check
-```
-
 Backend Rust CI and SDK integration use `'.?submodules=1#ci'`. This shell keeps
 the same pinned Rust compiler and native build environment, PostgreSQL/Diesel
 tools, and Python, without local container, credential, editor, or proxy tools.
 It has no database startup, `.env` creation, container configuration, or secret
-resolution hooks. SDK integration still owns its PostgreSQL service, migrations,
-disposable OAuth/database suites, and encrypted SDK tests. The default shell
-continues to provide the local development environment above.
+resolution hooks. Commands run inside the shell may still write to services.
+See [SDK integration requirements](../../../docs/ci.md#sdk-integration-needs-an-isolated-host).
 
-For concurrent live checkouts, choose distinct `PGDATA`, `PGSOCKETS`, `PGPORT`,
-`DATABASE_URL`, and backend bind addresses. Verify the database identity before
-running migrations or destructive tests; never assume that a responding port
-belongs to the current checkout.
+## Verify the local database
+
+In managed checkouts, use the owner's database identity and lifecycle.
+For concurrent standalone checkouts, choose distinct `PGDATA`, `PGSOCKETS`,
+`PGPORT`, `DATABASE_URL` and backend bind addresses.
+
+Before local startup or `just diesel-migration-run-local`, compare the
+effective `DATABASE_URL` (host, port, role and database) with the intended
+local target. Check for an exported override as well as the component's
+`.env`. Keep the URL private. For a standalone TCP cluster, confirm `PGDATA`
+belongs to this checkout. Use `lsof` to match its PostgreSQL process to
+the loopback listener.
+
+```sh
+pg_ctl status -D "${PGDATA:?}" >/dev/null &&
+  lsof -nP -a -p "$(head -n 1 "$PGDATA/postmaster.pid")" -iTCP:"${PGPORT:?}" -sTCP:LISTEN
+```
+
+Proceed only if the listener matches the URL and the role and database belong
+to this checkout. A successful `pg_isready` alone cannot establish ownership.
+
+For destructive tests use the [disposable database helper](../../../.agents/skills/validate-opensecret/references/checks.md#tier-2-prove-migrations-and-database-backed-tests).
+It sets and checks the test targets. Tamper tests use
+`AEAD_TAMPER_TEST_DATABASE_URL`. Recovery database tests use
+`RECOVERY_TEST_DATABASE_URL` with the tamper URL as fallback. The separate
+smoke below uses `RECOVERY_SMOKE_DATABASE_URL`. Checking `DATABASE_URL`
+alone leaves those targets unverified.
 
 ## Recovery credential smoke
 
@@ -89,9 +112,8 @@ The client uses the backend's transport-v2 crypto/envelope primitives with local
 mock attestation and transcript checks. It does not verify Nitro certificates
 or exercise SDK/GUI integration. Production attestation/PCRs, external provider
 delivery, deployed rate limits, and production log hygiene require separate
-evidence. The migration down/up check runs before recovery enrollment; it does
-not establish populated rollback safety, since the down migration rejects
-existing recovery rows.
+evidence. The private cluster redoes only the latest migration before
+recovery enrollment. This does not prove rollback with populated recovery rows.
 
 ## Logging
 

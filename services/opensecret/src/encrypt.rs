@@ -1,14 +1,13 @@
 use aes_gcm::{
-    aead::{Aead as GcmAead, KeyInit as GcmKeyInit, Payload},
+    aead::{
+        generic_array::{typenum, GenericArray},
+        Aead as GcmAead, KeyInit as GcmKeyInit, Payload,
+    },
     Aes256Gcm, Nonce as GcmNonce,
 };
 use aes_siv::{Aes256SivAead, Nonce as SivNonce};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use generic_array::typenum;
-use generic_array::GenericArray;
 use hkdf::Hkdf;
-use rand_core::RngCore;
-use secp256k1::rand::rngs::OsRng;
 use secp256k1::SecretKey;
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256, Sha512};
@@ -55,10 +54,6 @@ pub async fn encrypt_with_key(encryption_key: &SecretKey, bytes: &[u8]) -> Vec<u
 
 pub fn decrypt_with_key(encryption_key: &SecretKey, bytes: &[u8]) -> Result<Vec<u8>, EncryptError> {
     if bytes.len() < 12 {
-        tracing::error!(
-            "Decrypt failed: Input too short (length {}), minimum 12 bytes required",
-            bytes.len()
-        );
         return Err(EncryptError::BadData);
     }
 
@@ -73,15 +68,9 @@ pub fn decrypt_with_key(encryption_key: &SecretKey, bytes: &[u8]) -> Result<Vec<
         EncryptError::FailedToDecrypt
     })?;
 
-    let result = cipher.decrypt(nonce, ciphertext).map_err(|e| {
-        // Log detailed error without revealing any sensitive data
-        tracing::error!(
-            "AES-GCM decryption failed: {:?}. Input length: {}, nonce length: 12, ciphertext length: {}",
-            e, bytes.len(), ciphertext.len()
-        );
-        EncryptError::FailedToDecrypt
-    })?;
-    Ok(result)
+    cipher
+        .decrypt(nonce, ciphertext)
+        .map_err(|_| EncryptError::FailedToDecrypt)
 }
 
 pub type AeadKey = [u8; 32];
@@ -261,8 +250,9 @@ where
 
     let decrypted_bytes = decrypt_with_key(key, encrypted)?;
 
-    let value = serde_json::from_slice(&decrypted_bytes)
-        .map_err(|e| EncryptError::DeserializationFailed(e.to_string()))?;
+    let value = serde_json::from_slice(&decrypted_bytes).map_err(|e| {
+        EncryptError::DeserializationFailed(crate::log_redaction::JsonErrorSummary(&e).to_string())
+    })?;
 
     Ok(Some(value))
 }
@@ -538,9 +528,7 @@ pub async fn generate_random_enclave<const LENGTH: usize>(
         .expect("should generate random bytes")
     } else {
         // Use OS random if aws_credential_manager is None
-        let mut nonce = [0u8; LENGTH];
-        OsRng.fill_bytes(&mut nonce);
-        nonce.to_vec()
+        generate_random::<LENGTH>().to_vec()
     };
     nonce.try_into().expect("Length mismatch")
 }

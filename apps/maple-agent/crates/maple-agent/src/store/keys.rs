@@ -15,12 +15,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use argon2::{Algorithm, Argon2, Block, Params, Version};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chacha20poly1305::{
     Tag, XChaCha20Poly1305, XNonce,
     aead::{AeadInOut, KeyInit},
 };
+use maple_agent_kdf::{AllocationError, Argon2Scratch};
 use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -594,25 +594,16 @@ fn lower_memory(memory: u32) -> u32 {
 
 fn derive_kek(password: &Password, salt: &[u8; 32], params: KdfParams) -> KeyResult<LockedKey> {
     params.validate()?;
-    // try_reserve avoids Rust's abort-on-allocation-failure path. The matrix is
-    // owned by Maple, and Zeroizing wipes it on success and every error path.
-    let argon_params =
-        Params::new(params.m_kib, params.t, params.p, Some(32)).map_err(|_| KeyError::Damaged)?;
-    let mut memory = Zeroizing::new(Vec::<Block>::new());
-    memory
-        .try_reserve_exact(argon_params.block_count())
-        .map_err(|_| KeyError::NotEnoughMemory {
-            required_mib: params.m_kib.div_ceil(1024),
+    let mut scratch =
+        Argon2Scratch::allocate(params.m_kib, params.t, params.p).map_err(|error| match error {
+            AllocationError::InvalidParameters => KeyError::Damaged,
+            AllocationError::OutOfMemory => KeyError::NotEnoughMemory {
+                required_mib: params.m_kib.div_ceil(1024),
+            },
         })?;
-    memory.resize(argon_params.block_count(), Block::new());
     let mut output = LockedKey::zeroed()?;
-    Argon2::new(Algorithm::Argon2id, Version::V0x13, argon_params)
-        .hash_password_into_with_memory(
-            password.as_str().as_bytes(),
-            salt,
-            output.as_mut_bytes(),
-            memory.as_mut_slice(),
-        )
+    scratch
+        .hash_password_into(password.as_str().as_bytes(), salt, output.as_mut_bytes())
         .map_err(|_| KeyError::Damaged)?;
     Ok(output)
 }

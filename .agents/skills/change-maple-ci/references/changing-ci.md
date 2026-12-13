@@ -267,8 +267,8 @@ selected or nightly; run it yourself after doc edits.
   and needs it (`xcodebuild -downloadComponent MetalToolchain`).
 - Windows lanes need Windows with the toolchain from
   `.github/actions/setup-agent-windows`.
-- `os-sdk-e2e` needs PostgreSQL on `127.0.0.1:5432` with the credentials in
-  `scripts/ci/opensecret-sdk-e2e.sh`.
+- `os-sdk-e2e` needs an [isolated host](../../../../docs/ci.md#sdk-integration-needs-an-isolated-host)
+  because it writes to a fixed local database.
 - `os-helpers` needs Docker that can build `linux/arm64`.
 - `os-eif` needs Linux ARM64 and `EIF_MODE=dev` or `prod`.
 

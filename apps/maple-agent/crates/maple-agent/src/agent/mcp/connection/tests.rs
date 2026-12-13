@@ -42,7 +42,7 @@ fn stdio_config(command: &str) -> AgentMcpServer {
 }
 
 fn server(config: AgentMcpServer) -> McpServer {
-    McpServer::new(config, &std::env::temp_dir(), None, Arc::new(|| {}))
+    McpServer::new(config, &std::env::temp_dir(), None, Arc::new(|_| {}))
 }
 
 fn arguments(value: serde_json::Value) -> JsonObject {
@@ -152,12 +152,7 @@ async fn an_http_server_connects_and_runs_its_tools() {
         .unwrap();
     assert_eq!(failed.is_error, Some(true));
     let unknown = server
-        .call_tool(
-            "missing",
-            JsonObject::new(),
-            CancellationToken::new(),
-            pi_agent_core::ToolUpdates::none(),
-        )
+        .call_unlisted_tool("missing", JsonObject::new())
         .await
         .unwrap_err();
     assert_eq!(
@@ -304,7 +299,7 @@ async fn a_changed_tool_list_on_a_stateless_server_is_heard_on_its_stream() {
     let changed = Arc::new(tokio::sync::Notify::new());
     let tools_changed: ToolsChanged = {
         let changed = Arc::clone(&changed);
-        Arc::new(move || changed.notify_one())
+        Arc::new(move |_| changed.notify_one())
     };
     let server = McpServer::new(
         http_config(&fake.url, 30),
@@ -380,7 +375,8 @@ async fn a_changed_tool_list_is_read_again() {
     let changed = Arc::new(tokio::sync::Notify::new());
     let tools_changed: ToolsChanged = {
         let (changes, changed) = (Arc::clone(&changes), Arc::clone(&changed));
-        Arc::new(move || {
+        Arc::new(move |change| {
+            assert!(matches!(change, ToolsChange::Listed), "{change:?}");
             changes.fetch_add(1, Ordering::SeqCst);
             changed.notify_one();
         })
@@ -508,7 +504,11 @@ done"#;
     let changes = Arc::new(AtomicUsize::new(0));
     let tools_changed: ToolsChanged = {
         let changes = Arc::clone(&changes);
-        Arc::new(move || {
+        Arc::new(move |change| {
+            let ToolsChange::Reopened(listing) = change else {
+                panic!("{change:?}");
+            };
+            assert_eq!(listing.tools[0].name, "work");
             changes.fetch_add(1, Ordering::SeqCst);
         })
     };
@@ -543,7 +543,7 @@ done"#;
     assert_eq!(
         changes.load(Ordering::SeqCst),
         1,
-        "the task reads its tools anew"
+        "the task is told what it offers now"
     );
     server.shutdown().await;
 }

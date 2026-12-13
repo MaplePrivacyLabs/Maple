@@ -1,16 +1,17 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
+    future::Future,
     net::IpAddr,
     pin::Pin,
     str::FromStr,
-    sync::Arc,
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use bytes::{Bytes, BytesMut};
-use futures::{Stream, StreamExt};
-use rand_core::{OsRng, RngCore};
+use futures_core::Stream;
+use futures_util::{stream, StreamExt};
 use reqwest::{header, redirect::Policy, Client, Url};
 use serde::{Deserialize, Serialize};
 use x25519_dalek::{EphemeralSecret, PublicKey};
@@ -20,6 +21,9 @@ use crate::{
     attestation::{AttestationDocument, AttestationVerifier},
     cbor::{self, Value as CborValue},
     pcr::Pcr0TrustPolicy,
+    release_verification::{
+        ReleaseVerificationOutcome, ReleaseVerificationResult, ReleaseVerifier,
+    },
 };
 
 use super::{
@@ -43,11 +47,112 @@ const REQUEST_CONTENT_TYPE: &str = "application/octet-stream";
 pub(crate) type ResponseEventStream =
     Pin<Box<dyn Stream<Item = Result<ResponseEvent>> + Send + 'static>>;
 
+#[cfg(test)]
+type AttestationVerifierForTest = dyn Fn(&str, &[u8]) -> Result<AttestationDocument> + Send + Sync;
+#[cfg(test)]
+type ReleaseObserverForTest = dyn Fn(AttestationDocument) -> futures_util::future::BoxFuture<'static, ReleaseVerificationResult>
+    + Send
+    + Sync;
+
+#[derive(Default)]
+struct ReleaseObservationState {
+    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    last_result: RwLock<Option<ReleaseVerificationResult>>,
+}
+
+#[derive(Default)]
+struct ReleaseObservationOwner {
+    state: Arc<ReleaseObservationState>,
+}
+
+impl ReleaseObservationOwner {
+    fn start(&self, observation: impl Future<Output = ReleaseVerificationResult> + Send + 'static) {
+        let state = Arc::clone(&self.state);
+        let handle = tokio::spawn(async move {
+            let result = observation.await;
+            if let Ok(mut last_result) = state.last_result.write() {
+                *last_result = Some(result.clone());
+            }
+            log_release_result(&result);
+        });
+        let mut tasks = self
+            .state
+            .tasks
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(handle);
+    }
+
+    fn last_result(&self) -> Option<ReleaseVerificationResult> {
+        let last_result = self.state.last_result.read().ok()?;
+        last_result.clone()
+    }
+}
+
+fn log_release_result(result: &ReleaseVerificationResult) {
+    let is_verified = result.outcome == ReleaseVerificationOutcome::Verified;
+    let verified_identity = result.identity.as_ref().filter(|_| is_verified);
+    if let Some(identity) = verified_identity {
+        let environment = identity.environment.release_name();
+        let pcr0 = identity.pcr0.as_str();
+        let repository = identity.repository.as_str();
+        let commit = identity.commit.as_str();
+        let build_run = format!("{}/{}", identity.build_run_id, identity.build_run_attempt);
+        tracing::info!(
+            target: "maple_sdk::release_verification",
+            outcome = ?result.outcome,
+            category = result.category,
+            source = ?result.source,
+            tlog_verified = result.tlog_verified,
+            refresh_error = result.refresh_error,
+            environment,
+            pcr0,
+            repository,
+            commit,
+            build_run = %build_run,
+            log_index = identity.log_index,
+            "release verification observation completed"
+        );
+        return;
+    }
+    tracing::info!(
+        target: "maple_sdk::release_verification",
+        outcome = ?result.outcome,
+        category = result.category,
+        source = ?result.source,
+        tlog_verified = result.tlog_verified,
+        refresh_error = result.refresh_error,
+        "release verification observation completed"
+    );
+}
+
+impl Drop for ReleaseObservationOwner {
+    fn drop(&mut self) {
+        let mut tasks = match self.state.tasks.lock() {
+            Ok(tasks) => tasks,
+            Err(poison) => poison.into_inner(),
+        };
+        for task in tasks.drain(..) {
+            task.abort();
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct TransportV2Client {
     client: Client,
     base_url: String,
     use_mock_attestation: bool,
     pcr0_trust_policy: Pcr0TrustPolicy,
+    /// `None` when the trust policy is a custom allowlist with no official
+    /// Maple release to verify.
+    release_verifier: Option<ReleaseVerifier>,
+    release_observations: Arc<ReleaseObservationOwner>,
+    #[cfg(test)]
+    attestation_verifier_for_test: Option<Arc<AttestationVerifierForTest>>,
+    #[cfg(test)]
+    release_observer_for_test: Option<Arc<ReleaseObserverForTest>>,
 }
 
 pub(crate) struct TransportV2Session {
@@ -131,9 +236,38 @@ struct CreateSessionResponse {
 }
 
 impl TransportV2Client {
+    /// Construct a client with a release verifier of its own for an official
+    /// policy, and none for a custom allowlist.
     pub(crate) fn new(base_url: String, pcr0_trust_policy: Pcr0TrustPolicy) -> Result<Self> {
+        let release_verifier = match pcr0_trust_policy.release_environment() {
+            Some(environment) => {
+                let verifier = ReleaseVerifier::new(environment)
+                    .map_err(|_| TransportV2Error::InvalidConfiguration)?;
+                Some(verifier)
+            }
+            None => None,
+        };
+        Self::with_release_verifier(base_url, pcr0_trust_policy, release_verifier)
+    }
+
+    /// Construct a client that observes releases through `release_verifier`.
+    ///
+    /// The verifier must check the policy's official environment, and a custom
+    /// allowlist, which names no official release, must come without one.
+    pub(crate) fn with_release_verifier(
+        base_url: String,
+        pcr0_trust_policy: Pcr0TrustPolicy,
+        release_verifier: Option<ReleaseVerifier>,
+    ) -> Result<Self> {
+        let verifier_environment = release_verifier.as_ref().map(ReleaseVerifier::environment);
+        let verifier_matches_policy =
+            verifier_environment == pcr0_trust_policy.release_environment();
+        if !verifier_matches_policy {
+            return Err(TransportV2Error::InvalidConfiguration);
+        }
         let (base_url, use_mock_attestation) = canonical_base_url(base_url)?;
         let client = Client::builder()
+            .tls_backend_preconfigured(crate::tls::http2_client_config())
             .redirect(Policy::none())
             .retry(reqwest::retry::never())
             .build()
@@ -143,7 +277,74 @@ impl TransportV2Client {
             base_url,
             use_mock_attestation,
             pcr0_trust_policy,
+            release_verifier,
+            release_observations: Arc::new(ReleaseObservationOwner::default()),
+            #[cfg(test)]
+            attestation_verifier_for_test: None,
+            #[cfg(test)]
+            release_observer_for_test: None,
         })
+    }
+
+    fn authenticate_session_document(
+        &self,
+        document: &str,
+        challenge: &[u8],
+    ) -> Result<AttestationDocument> {
+        #[cfg(test)]
+        if let Some(verifier) = &self.attestation_verifier_for_test {
+            return verifier(document, challenge);
+        }
+        AttestationVerifier::new()
+            .verify_attestation_document_bytes(document, challenge)
+            .map_err(|_| TransportV2Error::AttestationRejected)
+    }
+
+    fn observe_authenticated_document(&self, document: AttestationDocument) {
+        // Checked before the test observer so tests see exactly what a
+        // custom-allowlist session does in production: nothing.
+        let Some(verifier) = &self.release_verifier else {
+            return;
+        };
+        #[cfg(test)]
+        if let Some(observer) = &self.release_observer_for_test {
+            self.release_observations.start(observer(document));
+            return;
+        }
+        let verifier = verifier.clone();
+        self.release_observations
+            .start(async move { verifier.observe(&document).await });
+    }
+
+    #[cfg(test)]
+    fn with_attestation_verifier_for_test(
+        mut self,
+        verifier: impl Fn(&str, &[u8]) -> Result<AttestationDocument> + Send + Sync + 'static,
+    ) -> Self {
+        // Only the test seam can select the authenticated branch for a local
+        // HTTP fixture. Production always uses the real Nitro verifier above.
+        self.use_mock_attestation = false;
+        self.attestation_verifier_for_test = Some(Arc::new(verifier));
+        self
+    }
+
+    #[cfg(test)]
+    fn with_release_observer_for_test<F, O>(mut self, observer: F) -> Self
+    where
+        F: Fn(AttestationDocument) -> O + Send + Sync + 'static,
+        O: Future<Output = ReleaseVerificationResult> + Send + 'static,
+    {
+        self.release_observer_for_test =
+            Some(Arc::new(move |document| Box::pin(observer(document))));
+        self
+    }
+
+    pub(crate) fn last_release_verification(&self) -> Option<ReleaseVerificationResult> {
+        self.release_observations.last_result()
+    }
+
+    pub(crate) fn release_verifier(&self) -> Option<&ReleaseVerifier> {
+        self.release_verifier.as_ref()
     }
 
     /// Establish one session from a single attested X25519 exchange.
@@ -154,7 +355,7 @@ impl TransportV2Client {
         let started_at = Instant::now();
         let challenge = fresh_challenge()?;
         let encoded_routing_key = STANDARD.encode(challenge);
-        let client_secret = EphemeralSecret::random_from_rng(OsRng);
+        let client_secret = EphemeralSecret::random();
         let client_public_key = PublicKey::from(&client_secret).to_bytes();
         let request = CreateSessionRequest {
             version: VERSION,
@@ -185,14 +386,16 @@ impl TransportV2Client {
             return Err(TransportV2Error::InvalidSessionResponse);
         }
 
-        let document = if self.use_mock_attestation {
-            parse_mock_attestation(&response.attestation_document)?
+        let (document, authenticated_document) = if self.use_mock_attestation {
+            (
+                parse_mock_attestation(&response.attestation_document)?,
+                None,
+            )
         } else {
-            let document = AttestationVerifier::new()
-                .verify_attestation_document_bytes(&response.attestation_document, &challenge)
-                .map_err(|_| TransportV2Error::AttestationRejected)?;
+            let document =
+                self.authenticate_session_document(&response.attestation_document, &challenge)?;
             verify_attested_pcr0(&self.pcr0_trust_policy, &document).await?;
-            document
+            (document.clone(), Some(document))
         };
 
         let server_public_key =
@@ -202,6 +405,11 @@ impl TransportV2Client {
         let stated_session_id = SessionId::from_str(&response.session_id)?;
         if secrets.session_id() != stated_session_id {
             return Err(TransportV2Error::InvalidSessionResponse);
+        }
+        if let Some(document) = authenticated_document {
+            // Only the Nitro-authenticated, PCR-authorized branch reaches this
+            // point. Transcript and session-ID checks completed before scheduling.
+            self.observe_authenticated_document(document);
         }
         Ok(TransportV2Session {
             secrets: Arc::new(secrets),
@@ -316,17 +524,43 @@ impl TransportV2Client {
             return Err(TransportV2Error::UntrustedOuterResponse);
         }
 
-        let mut source = response.bytes_stream();
-        let mut decoder = ResponseDecoder::new(sealed.response_opener);
-        let stream = async_stream::try_stream! {
-            while let Some(chunk) = source.next().await {
-                let chunk = chunk.map_err(TransportV2Error::Http)?;
-                for event in decoder.push(&chunk)? {
-                    yield event;
+        let source = response.bytes_stream();
+        let decoder = ResponseDecoder::new(sealed.response_opener);
+        let stream = stream::unfold(
+            (source, decoder, VecDeque::new(), false),
+            |(mut source, mut decoder, mut pending, done)| async move {
+                if let Some(event) = pending.pop_front() {
+                    return Some((Ok(event), (source, decoder, pending, done)));
                 }
-            }
-            yield decoder.finish()?;
-        };
+                if done {
+                    return None;
+                }
+                loop {
+                    match source.next().await {
+                        Some(Ok(chunk)) => match decoder.push(&chunk) {
+                            Ok(events) => {
+                                pending.extend(events);
+                                if let Some(event) = pending.pop_front() {
+                                    return Some((Ok(event), (source, decoder, pending, false)));
+                                }
+                            }
+                            Err(error) => {
+                                return Some((Err(error), (source, decoder, pending, true)));
+                            }
+                        },
+                        Some(Err(error)) => {
+                            return Some((
+                                Err(TransportV2Error::Http(error)),
+                                (source, decoder, pending, true),
+                            ));
+                        }
+                        None => {
+                            return Some((decoder.finish(), (source, decoder, pending, true)));
+                        }
+                    }
+                }
+            },
+        );
         Ok(Box::pin(stream))
     }
 }
@@ -347,9 +581,7 @@ async fn verify_attested_pcr0(
 
 fn fresh_challenge() -> Result<[u8; HANDSHAKE_CHALLENGE_BYTES]> {
     let mut randomness = Zeroizing::new([0_u8; HANDSHAKE_CHALLENGE_BYTES]);
-    OsRng
-        .try_fill_bytes(&mut *randomness)
-        .map_err(|_| TransportV2Error::RandomnessUnavailable)?;
+    getrandom::fill(&mut *randomness).map_err(|_| TransportV2Error::RandomnessUnavailable)?;
     Ok(*randomness)
 }
 
@@ -535,6 +767,7 @@ pub(crate) use tests::{SessionResponder, TestV2ServerState};
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::release_verification::ReleaseBundleSource;
     use crate::transport_v2::{
         crypto::{open_request_for_test, session_from_shared_for_test, HandshakeTranscript},
         envelope::{Credential, CredentialKind, LogicalHeader, LogicalRequest},
@@ -682,6 +915,12 @@ mod tests {
 
     impl Respond for SessionResponder {
         fn respond(&self, request: &Request) -> ResponseTemplate {
+            self.respond_to_request(request)
+        }
+    }
+
+    impl SessionResponder {
+        fn respond_to_request(&self, request: &Request) -> ResponseTemplate {
             let request: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
             let challenge: [u8; 32] = STANDARD
                 .decode(request["challenge"].as_str().unwrap())
@@ -734,6 +973,21 @@ mod tests {
                 Some(delay) => response.set_delay(delay),
                 None => response,
             }
+        }
+    }
+
+    pub(crate) struct MeasuredSessionResponder {
+        pub(crate) server_secret: [u8; 32],
+    }
+
+    impl Respond for MeasuredSessionResponder {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            SessionResponder {
+                server_secret: self.server_secret,
+                state: None,
+                delay: None,
+            }
+            .respond_to_request(request)
         }
     }
 
@@ -928,6 +1182,704 @@ mod tests {
         assert_eq!(
             canonical_base_url("http://10.0.2.2:3000".into()).is_ok(),
             cfg!(target_os = "android")
+        );
+    }
+
+    fn release_pcrs() -> HashMap<usize, Vec<u8>> {
+        [
+            "9caf0196d84084520477ddb71097be01fedcf2fa9aa18c3864891a6c3b833f549e74720697314986cbe439bffdd3c6ce",
+            "fd4f3c58b46537910b09bcc0a8de26f7032d166e9cd6d7ed443405981ec1d4216cbdbee32b5447fc2163622e8fa1734b",
+            "6c717c63612ec1850eb0977a1a95959f4eae0c7fcf80f1e067c1c156677d1e01911f07ae0558176c9ad13cee02d9bb36",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, pcr)| (index, hex::decode(pcr).unwrap()))
+        .collect()
+    }
+
+    fn release_policy(
+        environment: crate::pcr::Pcr0Environment,
+        pcrs: &HashMap<usize, Vec<u8>>,
+    ) -> Pcr0TrustPolicy {
+        let pcr0 = hex::encode(pcrs.get(&0).expect("release fixture supplies PCR0"));
+        Pcr0TrustPolicy::official_for(environment)
+            .with_additional_pcr0s([pcr0])
+            .unwrap()
+            .without_remote_history()
+    }
+
+    fn static_allowlist_policy(pcrs: &HashMap<usize, Vec<u8>>) -> Pcr0TrustPolicy {
+        let pcr0 = hex::encode(pcrs.get(&0).expect("release fixture supplies PCR0"));
+        Pcr0TrustPolicy::from_static_allowlist([pcr0]).unwrap()
+    }
+
+    async fn authenticated_session_client(
+        environment: crate::pcr::Pcr0Environment,
+        pcrs: HashMap<usize, Vec<u8>>,
+    ) -> (
+        TransportV2Client,
+        MockServer,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let policy = release_policy(environment, &pcrs);
+        authenticated_session_client_with_policy(policy, pcrs).await
+    }
+
+    async fn authenticated_session_client_with_policy(
+        policy: Pcr0TrustPolicy,
+        pcrs: HashMap<usize, Vec<u8>>,
+    ) -> (
+        TransportV2Client,
+        MockServer,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let server = measured_session_server().await;
+        let client = TransportV2Client::new(server.uri(), policy).unwrap();
+        let (client, authenticated) = with_fixture_attestation(client, pcrs);
+        (client, server, authenticated)
+    }
+
+    /// An authenticated session client that observes releases through a
+    /// clone of `verifier`, as every client of one application would.
+    async fn authenticated_session_client_sharing(
+        verifier: &ReleaseVerifier,
+        pcrs: HashMap<usize, Vec<u8>>,
+    ) -> (
+        TransportV2Client,
+        MockServer,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let server = measured_session_server().await;
+        let policy = release_policy(verifier.environment(), &pcrs);
+        let client =
+            TransportV2Client::with_release_verifier(server.uri(), policy, Some(verifier.clone()))
+                .unwrap();
+        let (client, authenticated) = with_fixture_attestation(client, pcrs);
+        (client, server, authenticated)
+    }
+
+    async fn measured_session_server() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v2/session"))
+            .respond_with(MeasuredSessionResponder {
+                server_secret: [0x77; 32],
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn with_fixture_attestation(
+        client: TransportV2Client,
+        pcrs: HashMap<usize, Vec<u8>>,
+    ) -> (TransportV2Client, Arc<std::sync::atomic::AtomicBool>) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let authenticated = Arc::new(AtomicBool::new(false));
+        let authenticated_by_verifier = Arc::clone(&authenticated);
+        let client = client.with_attestation_verifier_for_test(move |document, challenge| {
+            let mut document = parse_mock_attestation(document)?;
+            let has_expected_nonce = document.nonce.as_deref() == Some(challenge);
+            if !has_expected_nonce {
+                return Err(TransportV2Error::AttestationRejected);
+            }
+            // This callback represents the successful verifier boundary,
+            // including measurements returned by a real Nitro verifier.
+            // The real PCR0 and transcript gates still run below it.
+            document.pcrs = pcrs.clone();
+            authenticated_by_verifier.store(true, Ordering::Release);
+            Ok(document)
+        });
+        (client, authenticated)
+    }
+
+    fn verified_observer_result() -> ReleaseVerificationResult {
+        ReleaseVerificationResult {
+            outcome: crate::release_verification::ReleaseVerificationOutcome::Verified,
+            category: "verified",
+            source: crate::release_verification::ReleaseBundleSource::Embedded,
+            tlog_verified: true,
+            refresh_error: None,
+            identity: Some(crate::release_verification::ReleaseVerificationIdentity {
+                environment: crate::pcr::Pcr0Environment::Development,
+                pcr0: "9caf0196d84084520477ddb71097be01fedcf2fa9aa18c3864891a6c3b833f549e74720697314986cbe439bffdd3c6ce".to_owned(),
+                repository: "https://github.com/MaplePrivacyLabs/Maple".to_owned(),
+                commit: "3c5a3ea9622b7dcce427395752c4f5ae59d4d116".to_owned(),
+                build_run_id: "46558988768".to_owned(),
+                build_run_attempt: 1,
+                log_index: 225908687,
+            }),
+        }
+    }
+
+    // Bounds every wait in these tests so a broken implementation fails
+    // instead of hanging the suite; each wait ends on a signal or result,
+    // never on elapsed time.
+    const HANG_GUARD: Duration = Duration::from_secs(5);
+    const RESULT_POLL_INTERVAL: Duration = Duration::from_millis(5);
+    // Backstop bound on how long the mock server thread may sit in `respond`
+    // waiting for the gate; normally the test releases it first.
+    const BUNDLE_GATE_TIMEOUT: Duration = Duration::from_secs(10);
+
+    async fn completed_release_result(client: &TransportV2Client) -> ReleaseVerificationResult {
+        tokio::time::timeout(HANG_GUARD, async {
+            loop {
+                if let Some(result) = client.last_release_verification() {
+                    return result;
+                }
+                tokio::time::sleep(RESULT_POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .expect("completed release result becomes readable")
+    }
+
+    #[derive(Clone, Default)]
+    struct CapturedLog(Arc<StdMutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let mut captured = self.0.lock().unwrap();
+            captured.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn release_document() -> AttestationDocument {
+        AttestationDocument {
+            module_id: "local-test".to_owned(),
+            timestamp: 0,
+            digest: "SHA384".to_owned(),
+            pcrs: release_pcrs(),
+            certificate: Vec::new(),
+            cabundle: Vec::new(),
+            public_key: None,
+            user_data: None,
+            nonce: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn verified_release_log_names_the_environment_and_authenticated_pcr0() {
+        let verifier = ReleaseVerifier::new(crate::pcr::Pcr0Environment::Development).unwrap();
+        let result = verifier.observe(&release_document()).await;
+        assert_eq!(
+            result.outcome,
+            crate::release_verification::ReleaseVerificationOutcome::Verified
+        );
+
+        let captured = CapturedLog::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || log_release_result(&result));
+
+        let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let expected_pcr0 = hex::encode(&release_pcrs()[&0]);
+        assert!(logged.contains("release verification observation completed"));
+        assert!(logged.contains("environment=\"development\""));
+        assert!(logged.contains(&format!("pcr0=\"{expected_pcr0}\"")));
+        assert!(logged.contains("source=Embedded"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn authenticated_session_starts_injected_observer_after_checks_without_waiting() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let (client, _server, authenticated) =
+            authenticated_session_client(crate::pcr::Pcr0Environment::Development, release_pcrs())
+                .await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Notify::new());
+        let finish = Arc::new(Notify::new());
+        let observer_calls = Arc::clone(&calls);
+        let observer_started = Arc::clone(&started);
+        let observer_finish = Arc::clone(&finish);
+        let authenticated_before_observer = Arc::clone(&authenticated);
+        let client = client.with_release_observer_for_test(move |_document| {
+            assert!(authenticated_before_observer.load(Ordering::Acquire));
+            observer_calls.fetch_add(1, Ordering::SeqCst);
+            let observer_finish = Arc::clone(&observer_finish);
+            let observer_started = Arc::clone(&observer_started);
+            async move {
+                observer_started.notify_one();
+                observer_finish.notified().await;
+                verified_observer_result()
+            }
+        });
+        // The observer parks on `finish`, which is only notified after the
+        // assertions below, so establishment returning at all is the proof.
+        let session = tokio::time::timeout(HANG_GUARD, client.establish_session())
+            .await
+            .expect("a blocked observer cannot hold establishment past the hang guard")
+            .unwrap();
+        tokio::time::timeout(HANG_GUARD, started.notified())
+            .await
+            .expect("the blocked observer still starts");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(authenticated.load(Ordering::Acquire));
+        assert!(client.last_release_verification().is_none());
+
+        finish.notify_one();
+        let result = completed_release_result(&client).await;
+        assert_eq!(
+            result.outcome,
+            crate::release_verification::ReleaseVerificationOutcome::Verified
+        );
+        drop(session);
+    }
+
+    // Answers the bundle request only after the test releases the gate.
+    // Wiremock calls `respond` synchronously on its own server thread, so
+    // blocking here never starves the test runtime.
+    struct GatedBundleResponder {
+        bundle: Vec<u8>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Respond for GatedBundleResponder {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            let released = self
+                .release
+                .lock()
+                .unwrap()
+                .recv_timeout(BUNDLE_GATE_TIMEOUT)
+                .is_ok();
+            if released {
+                return ResponseTemplate::new(200).set_body_bytes(self.bundle.clone());
+            }
+            ResponseTemplate::new(500)
+        }
+    }
+
+    const DEVELOPMENT_BUNDLE: &[u8] = include_bytes!(
+        "../../assets/release/development/9caf0196d84084520477ddb71097be01fedcf2fa9aa18c3864891a6c3b833f549e74720697314986cbe439bffdd3c6ce.json"
+    );
+
+    fn release_bundle_path() -> String {
+        format!("/{}.json", hex::encode(&release_pcrs()[&0]))
+    }
+
+    /// A bundle host that holds the one expected bundle request until the
+    /// returned sender releases it. Bind the pair as `(server, sender)` so the
+    /// sender drops first on unwind, which unblocks a responder parked in
+    /// `respond` instead of deadlocking `MockServer::drop`.
+    async fn gated_bundle_server() -> (MockServer, std::sync::mpsc::Sender<()>) {
+        let bundle_server = MockServer::start().await;
+        let (release_bundle, bundle_gate) = std::sync::mpsc::channel::<()>();
+        Mock::given(method("GET"))
+            .and(path(release_bundle_path()))
+            .respond_with(GatedBundleResponder {
+                bundle: DEVELOPMENT_BUNDLE.to_vec(),
+                release: std::sync::Mutex::new(bundle_gate),
+            })
+            .expect(1)
+            .mount(&bundle_server)
+            .await;
+        (bundle_server, release_bundle)
+    }
+
+    async fn bundle_requests(bundle_server: &MockServer) -> usize {
+        let requests = bundle_server.received_requests().await;
+        requests.expect("request recording is enabled").len()
+    }
+
+    async fn wait_for_flight_waiters(verifier: &ReleaseVerifier, expected: usize) {
+        let document = release_document();
+        tokio::time::timeout(HANG_GUARD, async {
+            while verifier.flight_waiters(&document) != expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {expected} release observers"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocked_bundle_host_does_not_delay_session_establishment() {
+        let (bundle_server, release_bundle) = gated_bundle_server().await;
+        let verifier =
+            ReleaseVerifier::fetching_for_test(Url::parse(&bundle_server.uri()).unwrap());
+        let (client, _session_server, authenticated) =
+            authenticated_session_client_sharing(&verifier, release_pcrs()).await;
+
+        // The gate stays closed until establish_session has returned, so the
+        // bundle host cannot answer before then; the hang guard fails the
+        // test if establishment somehow waits for it.
+        let session = tokio::time::timeout(HANG_GUARD, client.establish_session())
+            .await
+            .expect("a blocked bundle host cannot hold establishment past the hang guard")
+            .unwrap();
+        assert!(authenticated.load(std::sync::atomic::Ordering::Acquire));
+        assert!(client.last_release_verification().is_none());
+        release_bundle.send(()).expect("release the bundle gate");
+        let result = completed_release_result(&client).await;
+        assert_eq!(result.outcome, ReleaseVerificationOutcome::Verified);
+        assert_eq!(result.source, ReleaseBundleSource::Remote);
+        assert!(result.tlog_verified);
+        drop(session);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clients_sharing_a_verifier_reuse_its_verified_release() {
+        let bundle_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(release_bundle_path()))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(DEVELOPMENT_BUNDLE))
+            .expect(1)
+            .mount(&bundle_server)
+            .await;
+        let verifier =
+            ReleaseVerifier::fetching_for_test(Url::parse(&bundle_server.uri()).unwrap());
+        let (first_client, _first_server, _) =
+            authenticated_session_client_sharing(&verifier, release_pcrs()).await;
+        let (second_client, _second_server, _) =
+            authenticated_session_client_sharing(&verifier, release_pcrs()).await;
+
+        let _first_session = first_client.establish_session().await.unwrap();
+        let first = completed_release_result(&first_client).await;
+        assert_eq!(first.outcome, ReleaseVerificationOutcome::Verified);
+        assert_eq!(first.source, ReleaseBundleSource::Remote);
+
+        let _second_session = second_client.establish_session().await.unwrap();
+        let second = completed_release_result(&second_client).await;
+        assert_eq!(second.outcome, ReleaseVerificationOutcome::Verified);
+        assert_eq!(second.source, ReleaseBundleSource::Cache);
+        assert_eq!(bundle_requests(&bundle_server).await, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn overlapping_clients_share_one_bundle_fetch_and_verification() {
+        let (bundle_server, release_bundle) = gated_bundle_server().await;
+        let worker_starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let verifier =
+            ReleaseVerifier::fetching_for_test(Url::parse(&bundle_server.uri()).unwrap())
+                .with_worker_start_counter(Arc::clone(&worker_starts));
+        let (first_client, _first_server, _) =
+            authenticated_session_client_sharing(&verifier, release_pcrs()).await;
+        let (second_client, _second_server, _) =
+            authenticated_session_client_sharing(&verifier, release_pcrs()).await;
+
+        let _first_session = first_client.establish_session().await.unwrap();
+        wait_for_flight_waiters(&verifier, 1).await;
+        let _second_session = second_client.establish_session().await.unwrap();
+        wait_for_flight_waiters(&verifier, 2).await;
+        release_bundle.send(()).expect("release the bundle gate");
+
+        let first = completed_release_result(&first_client).await;
+        let second = completed_release_result(&second_client).await;
+        assert_eq!(first.outcome, ReleaseVerificationOutcome::Verified);
+        assert_eq!(first.source, ReleaseBundleSource::Remote);
+        assert_eq!(second.outcome, ReleaseVerificationOutcome::Verified);
+        assert_eq!(second.source, ReleaseBundleSource::Cache);
+        assert_eq!(bundle_requests(&bundle_server).await, 1);
+        assert_eq!(worker_starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_one_client_leaves_the_shared_observation_running() {
+        let (bundle_server, release_bundle) = gated_bundle_server().await;
+        let verifier =
+            ReleaseVerifier::fetching_for_test(Url::parse(&bundle_server.uri()).unwrap());
+        let (first_client, _first_server, _) =
+            authenticated_session_client_sharing(&verifier, release_pcrs()).await;
+        let (second_client, _second_server, _) =
+            authenticated_session_client_sharing(&verifier, release_pcrs()).await;
+
+        let first_session = first_client.establish_session().await.unwrap();
+        wait_for_flight_waiters(&verifier, 1).await;
+        let _second_session = second_client.establish_session().await.unwrap();
+        wait_for_flight_waiters(&verifier, 2).await;
+        // Dropping the client that started the fetch aborts its observation.
+        drop(first_session);
+        drop(first_client);
+        wait_for_flight_waiters(&verifier, 1).await;
+        release_bundle.send(()).expect("release the bundle gate");
+
+        let second = completed_release_result(&second_client).await;
+        assert_eq!(second.outcome, ReleaseVerificationOutcome::Verified);
+        assert!(second.tlog_verified);
+        assert_eq!(bundle_requests(&bundle_server).await, 1);
+    }
+
+    #[test]
+    fn release_verifier_for_another_environment_is_rejected() {
+        let verifier = ReleaseVerifier::new(crate::pcr::Pcr0Environment::Development).unwrap();
+        let production = Pcr0TrustPolicy::official_for(crate::pcr::Pcr0Environment::Production);
+        let client = TransportV2Client::with_release_verifier(
+            "https://enclave.example.test".into(),
+            production,
+            Some(verifier),
+        );
+        assert!(matches!(
+            client,
+            Err(TransportV2Error::InvalidConfiguration)
+        ));
+    }
+
+    #[test]
+    fn static_allowlist_cannot_be_paired_with_a_release_verifier() {
+        let verifier = ReleaseVerifier::new(crate::pcr::Pcr0Environment::Development).unwrap();
+        let policy = static_allowlist_policy(&release_pcrs());
+        let client = TransportV2Client::with_release_verifier(
+            "https://enclave.example.test".into(),
+            policy,
+            Some(verifier),
+        );
+        assert!(matches!(
+            client,
+            Err(TransportV2Error::InvalidConfiguration)
+        ));
+    }
+
+    #[test]
+    fn official_policy_cannot_skip_its_release_verifier() {
+        let development = Pcr0TrustPolicy::official_for(crate::pcr::Pcr0Environment::Development);
+        let client = TransportV2Client::with_release_verifier(
+            "https://enclave.example.test".into(),
+            development,
+            None,
+        );
+        assert!(matches!(
+            client,
+            Err(TransportV2Error::InvalidConfiguration)
+        ));
+    }
+
+    #[tokio::test]
+    async fn loopback_session_never_starts_release_observation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v2/session"))
+            .respond_with(MeasuredSessionResponder {
+                server_secret: [0x77; 32],
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let client = TransportV2Client::new(
+            server.uri(),
+            release_policy(crate::pcr::Pcr0Environment::Development, &release_pcrs()),
+        )
+        .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observer_calls = Arc::clone(&calls);
+        let client = client.with_release_observer_for_test(move |_document| {
+            observer_calls.fetch_add(1, Ordering::SeqCst);
+            async { verified_observer_result() }
+        });
+        assert!(client.use_mock_attestation);
+        client.establish_session().await.unwrap();
+        assert!(client
+            .release_observations
+            .state
+            .tasks
+            .lock()
+            .unwrap()
+            .is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(client.last_release_verification().is_none());
+    }
+
+    #[test]
+    fn static_allowlist_client_has_no_release_verifier() {
+        // The release verifier is the only component that contacts the
+        // release bundle host, so without one no bundle request can be made.
+        let policy = static_allowlist_policy(&release_pcrs());
+        let client = TransportV2Client::new("https://enclave.example.test".into(), policy).unwrap();
+        assert!(client.release_verifier.is_none());
+    }
+
+    #[tokio::test]
+    async fn static_allowlist_session_never_starts_release_observation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let pcrs = release_pcrs();
+        let policy = static_allowlist_policy(&pcrs);
+        let (client, _server, authenticated) =
+            authenticated_session_client_with_policy(policy, pcrs).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observer_calls = Arc::clone(&calls);
+        let client = client.with_release_observer_for_test(move |_document| {
+            observer_calls.fetch_add(1, Ordering::SeqCst);
+            async { verified_observer_result() }
+        });
+
+        client.establish_session().await.unwrap();
+
+        assert!(authenticated.load(Ordering::Acquire));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(client
+            .release_observations
+            .state
+            .tasks
+            .lock()
+            .unwrap()
+            .is_empty());
+        assert!(client.last_release_verification().is_none());
+    }
+
+    #[tokio::test]
+    async fn static_allowlist_session_logs_no_release_verification() {
+        let pcrs = release_pcrs();
+        let policy = static_allowlist_policy(&pcrs);
+        let (client, _server, _) = authenticated_session_client_with_policy(policy, pcrs).await;
+        let client =
+            client.with_release_observer_for_test(|_document| async { verified_observer_result() });
+        let captured = CapturedLog::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        // This test runs on a single-threaded runtime, so any observation task
+        // would run on this thread and log through this subscriber.
+        let _log_capture = tracing::subscriber::set_default(subscriber);
+
+        client.establish_session().await.unwrap();
+        // Run anything that was scheduled to completion so a stray observation
+        // has logged before the check below, rather than racing it.
+        let scheduled: Vec<_> = client
+            .release_observations
+            .state
+            .tasks
+            .lock()
+            .unwrap()
+            .drain(..)
+            .collect();
+        for task in scheduled {
+            task.await.unwrap();
+        }
+
+        let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(!logged.contains("release verification"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn last_client_drop_cancels_observation_and_discards_its_pending_result() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::Notify;
+
+        struct CancelSignal {
+            cancelled: Arc<AtomicBool>,
+            signal: Arc<Notify>,
+        }
+        impl Drop for CancelSignal {
+            fn drop(&mut self) {
+                self.cancelled.store(true, Ordering::Release);
+                self.signal.notify_one();
+            }
+        }
+
+        let (client, _server, _) =
+            authenticated_session_client(crate::pcr::Pcr0Environment::Development, release_pcrs())
+                .await;
+        let started = Arc::new(Notify::new());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_signal = Arc::new(Notify::new());
+        let completed = Arc::new(AtomicBool::new(false));
+        let observer_started = Arc::clone(&started);
+        let observer_cancelled = Arc::clone(&cancelled);
+        let observer_cancelled_signal = Arc::clone(&cancelled_signal);
+        let observer_completed = Arc::clone(&completed);
+        let client = client.with_release_observer_for_test(move |_document| {
+            let signal = CancelSignal {
+                cancelled: Arc::clone(&observer_cancelled),
+                signal: Arc::clone(&observer_cancelled_signal),
+            };
+            let observer_started = Arc::clone(&observer_started);
+            let completed = Arc::clone(&observer_completed);
+            async move {
+                let _cancel_on_drop = signal;
+                observer_started.notify_one();
+                std::future::pending::<()>().await;
+                completed.store(true, Ordering::Release);
+                verified_observer_result()
+            }
+        });
+        client.establish_session().await.unwrap();
+        let cloned_client = client.clone();
+        drop(client);
+        tokio::time::timeout(HANG_GUARD, started.notified())
+            .await
+            .expect("another client clone keeps observation alive");
+        let observation_state = Arc::clone(&cloned_client.release_observations.state);
+        drop(cloned_client);
+        tokio::time::timeout(HANG_GUARD, cancelled_signal.notified())
+            .await
+            .expect("last client drop aborts the observation task");
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(!completed.load(Ordering::Acquire));
+        assert!(observation_state.last_result.read().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn authenticated_development_session_stores_verified_release_result() {
+        let (client, _server, _) =
+            authenticated_session_client(crate::pcr::Pcr0Environment::Development, release_pcrs())
+                .await;
+        client.establish_session().await.unwrap();
+        let result = completed_release_result(&client).await;
+        assert_eq!(
+            result.outcome,
+            crate::release_verification::ReleaseVerificationOutcome::Verified
+        );
+        assert_eq!(
+            result.source,
+            crate::release_verification::ReleaseBundleSource::Embedded
+        );
+        assert!(result.tlog_verified);
+    }
+
+    #[tokio::test]
+    async fn authenticated_session_survives_release_measurement_rejection() {
+        let mut pcrs = release_pcrs();
+        pcrs.get_mut(&1).unwrap()[0] ^= 1;
+        let (client, _server, _) =
+            authenticated_session_client(crate::pcr::Pcr0Environment::Development, pcrs).await;
+        client.establish_session().await.unwrap();
+        let result = completed_release_result(&client).await;
+        assert_eq!(
+            result.outcome,
+            crate::release_verification::ReleaseVerificationOutcome::Rejected
+        );
+        assert_eq!(result.category, "statement-measurement-mismatch");
+    }
+
+    #[tokio::test]
+    async fn authenticated_production_session_stores_verified_release_result() {
+        let pcrs = [
+            "1441e85edceb363a853f1ced82ba9d4576ff4fa35651efd22619da6657769dab71cdacc3062a6327f948e7d39cb8da05",
+            "e83dc536d4cf82daf0e0821e7fdbddf25cd76090602cb67bef7c9d5ab2914417ee6a94bd0c9c1e7ed15a3c3c3bfcc0a3",
+            "8ca95eee5f8da7a7d7f8bc806ec3ebc07a23b1aa16fea4074a2214b1a6cf75b07e547bc21a052f887bdd8ad963e33357",
+        ].into_iter().enumerate().map(|(index, pcr)| (index, hex::decode(pcr).unwrap())).collect();
+        let (client, _server, _) =
+            authenticated_session_client(crate::pcr::Pcr0Environment::Production, pcrs).await;
+        client.establish_session().await.unwrap();
+        let result = completed_release_result(&client).await;
+        assert_eq!(
+            result.outcome,
+            crate::release_verification::ReleaseVerificationOutcome::Verified
+        );
+        assert_eq!(
+            result.source,
+            crate::release_verification::ReleaseBundleSource::Embedded
         );
     }
 

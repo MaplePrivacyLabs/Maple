@@ -90,10 +90,7 @@ async fn update_membership(
     Decrypted(update_request): Decrypted<UpdateMembershipRequest>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
-    debug!(
-        "Updating membership for user {} in org {} to role {:?}",
-        user_id, org_id, update_request.role
-    );
+    debug!("Updating membership");
 
     // Get the org by UUID
     let org = match data.db.get_org_by_uuid(org_id) {
@@ -143,10 +140,7 @@ async fn update_membership(
         }
     };
 
-    debug!(
-        "Changing user {} role from '{}' to '{:?}'",
-        user_id, target_membership.role, update_request.role
-    );
+    debug!("Changing membership role to {:?}", update_request.role);
 
     // Update role with transactional owner check
     data.db
@@ -176,10 +170,7 @@ async fn update_membership(
             ApiError::InternalServerError
         })?;
 
-    debug!(
-        "Successfully updated user {} role to '{}'",
-        user_id, membership_with_user.role
-    );
+    debug!("Successfully updated membership role");
 
     let response = MembershipResponse {
         user_id: membership_with_user.platform_user_id,

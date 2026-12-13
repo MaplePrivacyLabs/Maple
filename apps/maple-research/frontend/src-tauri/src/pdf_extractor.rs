@@ -1,7 +1,6 @@
 use crate::pdf_ocr;
 use crate::word_extractor::{self, WordFileType, WORD_PANIC_MESSAGE};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-use once_cell::sync::Lazy;
 use pdf_oxide::extractors::auto::PageKind;
 use pdf_oxide::ocr::OcrEngine;
 use pdf_oxide::rendering::{self, RenderOptions};
@@ -18,7 +17,7 @@ const MAX_OCR_SOURCE_IMAGE_PIXELS: u64 = 24_000_000;
 const MAX_OCR_PAGE_SOURCE_PIXELS: u64 = 64_000_000;
 const MAX_OCR_PAGE_IMAGES: usize = 256;
 const PDF_PANIC_MESSAGE: &str = "Maple couldn't process this PDF because its parser stopped unexpectedly. The app is still running; try a different PDF.";
-static DOCUMENT_JOB_SEMAPHORE: Lazy<Semaphore> = Lazy::new(|| Semaphore::new(1));
+static DOCUMENT_JOB_SEMAPHORE: Semaphore = Semaphore::const_new(1);
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DocumentData {

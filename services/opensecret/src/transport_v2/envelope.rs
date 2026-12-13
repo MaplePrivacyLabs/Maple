@@ -4,7 +4,6 @@ use axum::{
     body::Bytes,
     http::{HeaderName, HeaderValue, Method, Uri},
 };
-use rand_core::{OsRng, RngCore};
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::Zeroize;
 
@@ -63,9 +62,7 @@ impl RequestId {
     }
 
     pub(crate) fn random() -> Self {
-        let mut bytes = [0; REQUEST_ID_BYTES];
-        OsRng.fill_bytes(&mut bytes);
-        Self(bytes)
+        Self(crate::encrypt::generate_random::<REQUEST_ID_BYTES>())
     }
 
     pub(crate) const fn as_bytes(&self) -> &[u8; REQUEST_ID_BYTES] {

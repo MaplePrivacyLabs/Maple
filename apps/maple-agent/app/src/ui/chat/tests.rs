@@ -1711,6 +1711,128 @@ mod state_tests {
         });
     }
 
+    #[gpui::test]
+    fn subagents_card_starts_collapsed_and_toggles_per_session(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        use maple_agent::agent::AgentSubagent;
+
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            this.set_subagents(
+                vec![AgentSubagent {
+                    id: "maple-1".to_string(),
+                    task: "Research protocols".to_string(),
+                    background: true,
+                    elapsed_ms: 1_000,
+                    activity: Some("Searching".to_string()),
+                    external: None,
+                }],
+                cx,
+            );
+            assert!(this.render_subagents_card(cx).is_some());
+            assert!(!this.subagents_card_expanded());
+
+            this.toggle_subagents_expanded(cx);
+            assert!(this.subagents_card_expanded());
+
+            // Another task starts collapsed independently.
+            this.selected_session = Some("s2".to_string());
+            assert!(!this.subagents_card_expanded());
+
+            // Switching back keeps the first task expanded until collapsed again.
+            this.selected_session = Some("s1".to_string());
+            assert!(this.subagents_card_expanded());
+            this.toggle_subagents_expanded(cx);
+            assert!(!this.subagents_card_expanded());
+        });
+    }
+
+    #[gpui::test]
+    fn parent_finish_keeps_background_subagent_approval_cards(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        use maple_agent::agent::{
+            AgentLiveRowIdentity, AgentPermissionPrompt, AgentPermissionReason, AgentQuestion,
+            AgentRunEvent, AgentRunTerminal, AgentSubagentPermission,
+        };
+
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            this.active_runs.insert("s1".into(), "r1".into());
+            this.pending_questions
+                .push(crate::backend::PendingQuestion {
+                    session_id: "s1".into(),
+                    request_id: "q-parent".into(),
+                    questions: vec![AgentQuestion {
+                        id: "q".into(),
+                        header: "Question".into(),
+                        question: "Which file?".into(),
+                        options: Vec::new(),
+                        multi_select: false,
+                        permission: None,
+                    }],
+                });
+            this.pending_questions
+                .push(crate::backend::PendingQuestion {
+                    session_id: "s1".into(),
+                    request_id: "q-subagent".into(),
+                    questions: vec![AgentQuestion {
+                        id: "permission".into(),
+                        header: "Allow this action?".into(),
+                        question: "Allow?".into(),
+                        options: Vec::new(),
+                        multi_select: false,
+                        permission: Some(AgentPermissionPrompt {
+                            reason: AgentPermissionReason::Uncertain,
+                            tool: "bash".into(),
+                            action: "touch file".into(),
+                            call_id: None,
+                            subagent: Some(AgentSubagentPermission {
+                                row: AgentLiveRowIdentity {
+                                    run_id: "external-maple-1".into(),
+                                    occurrence: 1,
+                                },
+                                persisted: None,
+                                name: "Ergo (maple-1)".into(),
+                            }),
+                        }),
+                    }],
+                });
+            this.pending_questions
+                .push(crate::backend::PendingQuestion {
+                    session_id: "s1".into(),
+                    request_id: "q-external".into(),
+                    questions: vec![AgentQuestion {
+                        id: "permission".into(),
+                        header: "Allow this action?".into(),
+                        question: "Allow?".into(),
+                        options: Vec::new(),
+                        multi_select: false,
+                        permission: Some(AgentPermissionPrompt {
+                            reason: AgentPermissionReason::Uncertain,
+                            tool: "bash".into(),
+                            action: "git status".into(),
+                            call_id: None,
+                            subagent: None,
+                        }),
+                    }],
+                });
+
+            this.handle_run_event(
+                "s1",
+                "r1",
+                AgentRunEvent::Finished(AgentRunTerminal::Completed),
+                cx,
+            );
+
+            let remaining: Vec<&str> = this
+                .pending_questions
+                .iter()
+                .map(|question| question.request_id.as_str())
+                .collect();
+            assert_eq!(remaining, vec!["q-subagent", "q-external"]);
+        });
+    }
+
     /// A snapshot describes the moment it was asked for. A row that an
     /// event added while the snapshot was in flight must survive it;
     /// nothing re-creates a wiped row until the task is reopened.
@@ -2324,6 +2446,7 @@ mod state_tests {
                     .to_vec(),
                 permission: Some(maple_agent::agent::AgentPermissionPrompt {
                     call_id: call.map(str::to_owned),
+                    subagent: None,
                     reason: maple_agent::agent::AgentPermissionReason::SendsOut,
                     tool: "bash".to_string(),
                     action: "git push".to_string(),
@@ -2637,6 +2760,97 @@ mod state_tests {
             this.handle_service_event(permission_event("p4", None), cx);
             assert_eq!(this.waiting_step(), None);
             assert_eq!(this.permission_answer_intent("Allow once"), None);
+        });
+    }
+
+    #[gpui::test]
+    fn repeated_child_approvals_mark_the_same_row_without_settling_it(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            this.selected_session = Some("s1".into());
+            let identity = maple_agent::agent::AgentLiveRowIdentity {
+                run_id: "external-maple-1".into(),
+                occurrence: 2,
+            };
+            let stored = maple_agent::agent::AgentPersistedRowIdentity {
+                task_id: "s1".into(),
+                rows_epoch: 1,
+                row_seq: 2,
+                update_seq: 3,
+            };
+            let row = AgentTimelineItem {
+                status: Some("running".into()),
+                live: Some(identity.clone()),
+                ..item("child-turn", "tool", None)
+            };
+            this.replace_timeline(vec![user_item("u1", "Delegate"), row.clone()]);
+            assert!(!this.is_run_active());
+
+            let child_permission = |request_id| {
+                let mut event = permission_event(request_id, None);
+                let AgentServiceEvent::Question { questions, .. } = &mut event else {
+                    unreachable!()
+                };
+                questions[0].permission.as_mut().unwrap().subagent =
+                    Some(maple_agent::agent::AgentSubagentPermission {
+                        row: identity.clone(),
+                        persisted: Some(stored.clone()),
+                        name: "Maple (maple-1)".into(),
+                    });
+                event
+            };
+            this.handle_service_event(child_permission("first"), cx);
+            assert_eq!(this.waiting_step(), Some(1));
+            assert_eq!(
+                this.step_asked(1, this.waiting_step()),
+                Some(step::Asked::Waiting)
+            );
+            let prompt = this.current_permission().unwrap();
+            assert!(
+                transcript::permission_card_label(prompt, &this.messages)
+                    .contains("Maple (maple-1)")
+            );
+            let decision = this.permission_answer_intent("Deny");
+            assert_eq!(decision, None);
+            this.finish_question_answer("first".into(), decision, Ok(true), cx);
+            assert_eq!(this.step_asked(1, this.waiting_step()), None);
+
+            this.apply_incoming_item(
+                "s1",
+                AgentTimelineItem {
+                    persisted: Some(stored.clone()),
+                    ..row
+                },
+                cx,
+            );
+            assert_eq!(this.timeline[1].id, "stored:s1:1:2");
+            // The background launcher's completion also updates the stored
+            // row, using its own live identity and a newer update sequence.
+            this.apply_incoming_item(
+                "s1",
+                AgentTimelineItem {
+                    status: Some("completed".into()),
+                    live: Some(maple_agent::agent::AgentLiveRowIdentity {
+                        run_id: "parent-run".into(),
+                        occurrence: 5,
+                    }),
+                    persisted: Some(maple_agent::agent::AgentPersistedRowIdentity {
+                        update_seq: 4,
+                        ..stored.clone()
+                    }),
+                    ..item("child-turn", "tool", None)
+                },
+                cx,
+            );
+            this.handle_service_event(child_permission("second"), cx);
+            assert_eq!(
+                this.step_asked(1, this.waiting_step()),
+                Some(step::Asked::Waiting)
+            );
+            let decision = this.permission_answer_intent("Allow once");
+            this.finish_question_answer("second".into(), decision, Ok(true), cx);
+            assert!(this.step_permissions.is_empty());
         });
     }
 
@@ -3927,29 +4141,244 @@ mod state_tests {
         });
     }
 
+    const DURABLE_THINKING_ID: &str = "stored:s1:1:5";
+
+    fn durable_thinking(id: &str, text: &str) -> AgentTimelineItem {
+        let mut thought = item(id, "thinking", Some(text));
+        thought.persisted = Some(maple_agent::agent::AgentPersistedRowIdentity {
+            task_id: "s1".to_string(),
+            rows_epoch: 1,
+            row_seq: 5,
+            update_seq: 1,
+        });
+        thought
+    }
+
     #[gpui::test]
-    fn test_thinking_summary_waits_for_a_following_item(cx: &mut TestAppContext) {
+    fn test_streaming_thinking_summary_runs_once_then_finalizes(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let screen = screen(cx);
         screen.update(cx, |this, cx| {
-            this.summaries_enabled = true;
+            probe_summaries(this);
             this.active_runs
                 .insert("s1".to_string(), "run-1".to_string());
-            let long_thought = "x".repeat(600);
-            let index = this
-                .apply_timeline_item("s1", item("th-1", "thinking", Some(&long_thought)))
-                .into_index()
-                .unwrap();
-            // The newest item of an active run is still streaming.
-            this.maybe_summarize_thinking(index, cx);
-            assert!(this.summary_requests.is_empty());
-            // A later item finalizes the block and requests its summary.
+            this.apply_incoming_item(
+                "s1",
+                durable_thinking("th-1", &"思".repeat(299)),
+                cx,
+            );
+            assert!(probe(this).requests.is_empty());
+
+            this.apply_incoming_item(
+                "s1",
+                durable_thinking("th-1", &"思".repeat(300)),
+                cx,
+            );
+            assert_eq!(probe(this).requests.len(), 1);
+            assert!(
+                matches!(&probe(this).requests[0].2, summaries::SummaryAsk::Thinking(text) if text.chars().count() == 300)
+            );
+            let token = probe(this).requests[0].0;
+            assert!(this.thinking_inflight[&token].provisional);
+
+            // More streaming text does not refresh the early summary.
+            this.apply_incoming_item(
+                "s1",
+                durable_thinking("th-1", &"思".repeat(900)),
+                cx,
+            );
+            assert_eq!(probe(this).requests.len(), 1);
+            assert!(this.is_run_active());
+            assert_eq!(this.timeline.len(), 1);
+            assert_eq!(
+                this.thinking_inflight[&token]
+                .source_text
+                .as_deref()
+                .map_or(0, |text| text.chars().count()),
+                300
+            );
+            assert_eq!(
+                this.timeline[0].text.as_deref().map(|text| text.chars().count()),
+                Some(900)
+            );
+            answer(this, token, "Early plan", cx);
+            assert!(this.provisional_summaries.contains(DURABLE_THINKING_ID));
+            assert!(probe(this).saves.is_empty());
+            assert!(!this.summary_requests.contains(DURABLE_THINKING_ID));
+
+            // A following item finalizes the thought and upgrades its label.
             this.apply_incoming_item("s1", item("m-1", "message", Some("done")), cx);
-            assert!(this.summary_requests.contains("th-1"));
-            // A short thought is not worth a model call.
-            this.apply_incoming_item("s1", item("th-2", "thinking", Some("brief")), cx);
-            this.apply_incoming_item("s1", item("m-2", "message", Some("done")), cx);
-            assert!(!this.summary_requests.contains("th-2"));
+            assert_eq!(probe(this).requests.len(), 2);
+            assert!(
+                matches!(&probe(this).requests[1].2, summaries::SummaryAsk::Thinking(text) if text.chars().count() == 900)
+            );
+            let final_token = probe(this).requests[1].0;
+            assert!(!this.thinking_inflight[&final_token].provisional);
+            answer(this, final_token, "Final decision", cx);
+            assert!(!this.provisional_summaries.contains(DURABLE_THINKING_ID));
+            assert_eq!(
+                this.tool_summaries
+                    .get(DURABLE_THINKING_ID)
+                    .map(|s| s.as_ref()),
+                Some("Final decision")
+            );
+            assert_saved_once(this, 5, "Final decision");
+        });
+    }
+
+    #[gpui::test]
+    fn test_unchanged_streaming_snapshot_promotes_to_final(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            probe_summaries(this);
+            this.active_runs
+                .insert("s1".to_string(), "run-1".to_string());
+            this.apply_incoming_item("s1", durable_thinking("th-1", &"p".repeat(300)), cx);
+            assert_eq!(probe(this).requests.len(), 1);
+            let token = probe(this).requests[0].0;
+
+            this.active_runs.clear();
+            this.maybe_summarize_thinking(0, cx);
+            assert_eq!(probe(this).requests.len(), 1);
+            answer(this, token, "Completed thought", cx);
+
+            assert_eq!(probe(this).requests.len(), 1);
+            assert!(!this.provisional_summaries.contains(DURABLE_THINKING_ID));
+            assert_saved_once(this, 5, "Completed thought");
+        });
+    }
+
+    #[gpui::test]
+    fn test_stored_final_summary_replaces_early_without_another_request(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            probe_summaries(this);
+            this.active_runs
+                .insert("s1".to_string(), "run-1".to_string());
+            this.apply_incoming_item("s1", durable_thinking("th-1", &"p".repeat(300)), cx);
+            let token = probe(this).requests[0].0;
+            answer(this, token, "Early plan", cx);
+            assert!(this.provisional_summaries.contains(DURABLE_THINKING_ID));
+            this.active_runs.clear();
+
+            let stored = HashMap::from([(
+                DURABLE_THINKING_ID.to_string(),
+                SharedString::from("Stored final"),
+            )]);
+            this.set_active_session(
+                summary("s1", "A"),
+                vec![durable_thinking("th-1", &"p".repeat(300))],
+                stored,
+                cx,
+            );
+
+            assert!(!this.provisional_summaries.contains(DURABLE_THINKING_ID));
+            assert_eq!(
+                this.tool_summaries
+                    .get(DURABLE_THINKING_ID)
+                    .map(|text| text.as_ref()),
+                Some("Stored final")
+            );
+            assert_eq!(probe(this).requests.len(), 1);
+            assert!(probe(this).saves.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn test_early_response_cannot_replace_a_stored_final_summary(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            probe_summaries(this);
+            this.active_runs
+                .insert("s1".to_string(), "run-1".to_string());
+            this.apply_incoming_item("s1", durable_thinking("th-1", &"p".repeat(300)), cx);
+            let token = probe(this).requests[0].0;
+
+            // Another surface persists its final answer while our early one
+            // is still in flight. The late early response must be ignored.
+            this.merge_stored_summaries(std::iter::once((
+                DURABLE_THINKING_ID.to_string(),
+                SharedString::from("Stored final"),
+            )));
+            this.active_runs.clear();
+            answer(this, token, "Stale early", cx);
+
+            assert_eq!(
+                this.tool_summaries
+                    .get(DURABLE_THINKING_ID)
+                    .map(|text| text.as_ref()),
+                Some("Stored final")
+            );
+            assert!(!this.provisional_summaries.contains(DURABLE_THINKING_ID));
+            assert!(!this.summary_requests.contains(DURABLE_THINKING_ID));
+            assert_eq!(probe(this).requests.len(), 1);
+            assert!(probe(this).saves.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn test_queued_early_thinking_becomes_final_when_it_starts(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            probe_summaries(this);
+            this.active_runs
+                .insert("s1".to_string(), "run-1".to_string());
+            for n in 1..=3 {
+                this.apply_incoming_item("s1", live_tool(n, "running"), cx);
+            }
+            this.apply_incoming_item("s1", durable_thinking("th-1", &"p".repeat(300)), cx);
+            assert_eq!(this.summary_inflight.len(), 3);
+            assert_eq!(this.summary_queue.len(), 1);
+            assert_eq!(probe(this).requests.len(), 3);
+
+            this.active_runs.clear();
+            answer(this, 0, "First tool", cx);
+            assert_eq!(probe(this).requests.len(), 4);
+            let queued_token = probe(this).requests[3].0;
+            assert_eq!(queued_token, 3);
+            assert!(!this.thinking_inflight[&queued_token].provisional);
+            assert!(
+                matches!(&probe(this).requests[3].2, summaries::SummaryAsk::Thinking(text) if text.chars().count() == 300)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn test_streaming_thinking_failure_does_not_start_a_refresh_loop(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            probe_summaries(this);
+            this.active_runs
+                .insert("s1".to_string(), "run-1".to_string());
+            this.apply_incoming_item("s1", durable_thinking("th-1", &"x".repeat(300)), cx);
+            let generation = this.summary_generation;
+            this.finish_summary(0, generation, Err("offline".to_string()), cx);
+            this.apply_incoming_item("s1", durable_thinking("th-1", &"x".repeat(1200)), cx);
+            assert_eq!(probe(this).requests.len(), 1);
+
+            this.active_runs.clear();
+            this.maybe_summarize_thinking(0, cx);
+            assert_eq!(probe(this).requests.len(), 2);
+            assert!(!this.thinking_inflight[&1].provisional);
+        });
+    }
+
+    #[gpui::test]
+    fn test_final_thinking_threshold_counts_unicode_characters(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            probe_summaries(this);
+            this.apply_incoming_item("s1", durable_thinking("th-1", &"思".repeat(199)), cx);
+            assert!(probe(this).requests.is_empty());
+            this.apply_incoming_item("s1", durable_thinking("th-1", &"思".repeat(200)), cx);
+            assert_eq!(probe(this).requests.len(), 1);
+            assert!(!this.thinking_inflight[&0].provisional);
         });
     }
 
@@ -5396,6 +5825,33 @@ mod state_tests {
         });
     }
 
+    /// Screen readers hear the empty screen's title as its level 1 heading,
+    /// named by the words on screen in the chosen language.
+    #[test]
+    fn test_the_empty_title_is_a_level_one_heading_named_by_its_text() {
+        use crate::ui::i18n::{TestLocalizationGuard, apply_preference};
+        use gpui::Element;
+        let _locale = TestLocalizationGuard::enable();
+        let mut names = Vec::new();
+        for locale in ["en", "de"] {
+            apply_preference(Some(locale));
+            let text = tr("chat-empty-title");
+            let title = empty_title(text.clone());
+            // GPUI leaves an element without an id out of the tree.
+            assert_eq!(
+                Element::id(&title),
+                Some(gpui::ElementId::from("empty-title"))
+            );
+            assert_eq!(title.a11y_role(), Some(gpui::Role::Heading), "{locale}");
+            let mut node = gpui::accesskit::Node::new(gpui::Role::Heading);
+            title.write_a11y_info(&mut node);
+            assert_eq!(node.level(), Some(1), "{locale}");
+            assert_eq!(node.label(), Some(text.as_ref()), "{locale}");
+            names.push(text);
+        }
+        assert_ne!(names[0], names[1], "the heading's name follows the locale");
+    }
+
     /// Commands that act on a task, and `/btw`, create the task first on
     /// the empty screen; commands that do not need one run at once.
     #[gpui::test]
@@ -5912,6 +6368,34 @@ mod state_tests {
         let rows = draft_mcp_rows(vec![mcp_server("docs", false)], &[]);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "docs");
+    }
+
+    /// Maple switched on in Settings is on for a new task's draft, with
+    /// nothing to set up, and its row reads in the person's language; off
+    /// in Settings, the draft has no Maple row.
+    #[test]
+    fn test_draft_rows_offer_maple_only_while_settings_enable_it() {
+        use maple_agent::agent::AgentIntegrationAvailability;
+        let _locale = crate::ui::i18n::TestLocalizationGuard::enable();
+        let mut maple =
+            integration_card("maple", AgentIntegrationAvailability::Available, None, true);
+        maple.name = "Maple".to_string();
+        let rows = draft_mcp_rows(Vec::new(), std::slice::from_ref(&maple));
+        let [row] = &rows[..] else {
+            panic!("one Maple row: {rows:?}");
+        };
+        assert_eq!(row.name, "maple");
+        assert_eq!(row.display_name, "Maple");
+        assert_eq!(row.kind, AgentSessionIntegrationKind::ExternalAgent);
+        assert!(row.enabled && row.available);
+        crate::ui::i18n::apply_preference(Some("de"));
+        assert!(
+            crate::ui::chat::composer::composer_integration_description(row)
+                .starts_with("Erlaube einer Aufgabe, Arbeit an ein anderes Maple-Modell")
+        );
+
+        maple.enabled_for_new_tasks = false;
+        assert!(draft_mcp_rows(Vec::new(), &[maple]).is_empty());
     }
 
     /// The integrations chip on the draft goes through the same handler
@@ -9981,6 +10465,9 @@ mod state_tests {
             for key in ["enter", "space"] {
                 chat.update(cx, |this, cx| {
                     this.selected_session = Some("s1".to_string());
+                    this.composer_draft_target = crate::settings::ComposerDraftTarget::Session {
+                        id: "s1".to_string(),
+                    };
                     this.draft = false;
                     this.replace_timeline(vec![user_item("u1", "hi")]);
                     this.sync_sidebar(cx);
@@ -10028,8 +10515,17 @@ mod state_tests {
                     assert_eq!(this.timeline.is_empty(), new_task);
                     assert_eq!(this.sessions.len(), 1);
                     assert_eq!(this.project_root.as_deref(), Some("/work/alpha"));
+                    assert_eq!(
+                        this.composer_draft_for_test(
+                            &crate::settings::ComposerDraftTarget::Session { id: "s1".into() }
+                        ),
+                        Some("Unsent draft")
+                    );
                 });
-                assert_eq!(composer.update(cx, |input, _| input.text()), "Unsent draft");
+                assert_eq!(
+                    composer.update(cx, |input, _| input.text()),
+                    if new_task { "" } else { "Unsent draft" }
+                );
             }
         }
     }
@@ -15437,6 +15933,140 @@ mod state_tests {
             "a thinking summary too long for its row must claim the row's \
              width before truncating (title {thinking_title:?}, card {card:?})"
         );
+    }
+
+    #[gpui::test]
+    fn test_collapsed_chunk_shows_a_summary_without_hiding_outcomes(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        struct ChatHost {
+            chat: Entity<ChatScreen>,
+        }
+        impl Render for ChatHost {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                // Match the production root's definite-size flex column.
+                div()
+                    .w_full()
+                    .h(px(800.))
+                    .flex()
+                    .flex_col()
+                    .child(self.chat.clone())
+            }
+        }
+        let chat = cx.new(|cx| {
+            let _guard = SETTINGS_LOCK.lock();
+            let backend = std::sync::Arc::new(
+                crate::backend::AgentBackend::for_test(
+                    "http://127.0.0.1:9".to_string(),
+                    String::new(),
+                )
+                .expect("backend"),
+            );
+            crate::desktop::register_key_bindings(cx);
+            let mut chat = ChatScreen::new_without_start(backend, "user".to_string(), cx);
+            chat.selected_session = Some("s1".to_string());
+            chat.booting = false;
+            chat.tool_details = false;
+            chat.active_runs
+                .insert("s1".to_string(), "run-1".to_string());
+            chat.replace_timeline(vec![
+                user_item("u1", "Inspect the headers"),
+                AgentTimelineItem {
+                    status: Some("running".to_string()),
+                    input: Some(serde_json::json!({"command": "cargo test"})),
+                    ..item("call", "tool", None)
+                },
+                item("thought", "thinking", Some("The next step is clear")),
+            ]);
+            chat.tool_summaries.insert(
+                "call".to_string(),
+                SharedString::from("Runs the complete test suite"),
+            );
+            chat.tool_summaries.insert(
+                "thought".to_string(),
+                SharedString::from(
+                    "Chooses the latest useful activity summary and truncates it neatly inside the folded header",
+                ),
+            );
+            chat.rebuild_turns();
+            chat
+        });
+        let (_host, cx) = cx.add_window_view(|_window, _cx| ChatHost { chat: chat.clone() });
+        cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+        cx.run_until_parked();
+
+        let toggle = cx
+            .debug_bounds("activity-chunk-call")
+            .expect("the collapsed disclosure renders");
+        let summary = cx
+            .debug_bounds("activity-summary-call")
+            .expect("the latest thinking summary replaces running");
+        assert!(cx.debug_bounds("activity-status-call").is_none());
+        assert!(cx.debug_bounds("tool-title").is_none());
+        assert!(summary.size.height < toggle.size.height);
+        assert!(summary.origin.x >= toggle.origin.x);
+        assert!(
+            summary.right() <= toggle.right(),
+            "summary {summary:?} exceeds disclosure {toggle:?}"
+        );
+
+        chat.update(cx, |chat, cx| {
+            chat.apply_incoming_item(
+                "s1",
+                AgentTimelineItem {
+                    status: Some("failed".to_string()),
+                    ..item("call", "tool", None)
+                },
+                cx,
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("activity-summary-call").is_some());
+        assert!(
+            cx.debug_bounds("activity-status-call").is_some(),
+            "a real failure is not hidden by the summary"
+        );
+
+        cx.simulate_resize(gpui::size(px(640.), px(800.)));
+        cx.run_until_parked();
+        let narrow_toggle = cx.debug_bounds("activity-chunk-call").unwrap();
+        let narrow_summary = cx.debug_bounds("activity-summary-call").unwrap();
+        let narrow_status = cx.debug_bounds("activity-status-call").unwrap();
+        assert_eq!(narrow_toggle.size.height, px(32.));
+        assert!(narrow_summary.size.width > px(0.));
+        assert!(narrow_summary.size.height < narrow_toggle.size.height);
+        assert!(narrow_summary.right() <= narrow_status.origin.x);
+        assert!(narrow_status.right() <= narrow_toggle.right());
+
+        press(cx, "activity-chunk-call");
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("activity-summary-call").is_none(),
+            "expanded chunks keep their per-step headers"
+        );
+        assert!(cx.debug_bounds("tool-title").is_some());
+        assert!(cx.debug_bounds("thinking-title").is_some());
+    }
+
+    #[gpui::test]
+    fn test_new_activity_row_accepts_an_existing_summary(cx: &mut TestAppContext) {
+        let screen = screen(cx);
+        screen.update(cx, |this, _cx| {
+            this.summaries_enabled = false;
+            this.tool_summaries.insert(
+                "new-thought".to_string(),
+                SharedString::from("Already known"),
+            );
+            this.apply_timeline_item("s1", item("new-thought", "thinking", Some("Reasoning")));
+            assert_eq!(
+                this.turns.chunk(0).unwrap().latest_summary().as_deref(),
+                Some("Already known")
+            );
+        });
     }
 
     /// A step says what it acted on beside its title, an edit also what it

@@ -22,10 +22,12 @@ pub fn router(app_state: Arc<AppState>) -> Router {
         // Organization routes
         .route(
             "/platform/orgs",
-            post(create_org).layer(from_fn_with_state(
-                app_state.clone(),
-                decrypt_request::<CreateOrgRequest>,
-            )),
+            super::access::local_provisioning_post(&app_state.app_mode, || {
+                post(create_org).layer(from_fn_with_state(
+                    app_state.clone(),
+                    decrypt_request::<CreateOrgRequest>,
+                ))
+            }),
         )
         .route(
             "/platform/orgs",
@@ -77,35 +79,7 @@ async fn list_orgs(
 ) -> Result<Response, ApiError> {
     debug!("Listing organizations");
 
-    // Get all memberships for the user
-    let memberships = data
-        .db
-        .get_all_org_memberships_for_platform_user(platform_user.uuid)
-        .map_err(|e| {
-            error!("Failed to get org memberships: {:?}", e);
-            ApiError::InternalServerError
-        })?;
-
-    // Get org details for each membership
-    let mut orgs = Vec::new();
-    for membership in memberships {
-        match data.db.get_org_by_id(membership.org_id) {
-            Ok(org) => {
-                orgs.push(OrgResponse {
-                    id: org.uuid,
-                    name: org.name,
-                });
-            }
-            Err(e) => {
-                error!(
-                    "Failed to get org details for org_id {}: {:?}",
-                    membership.org_id, e
-                );
-                // Continue with the next membership
-            }
-        }
-    }
-
+    let orgs = super::access::organizations(&data, platform_user.uuid)?;
     encrypt_response(&data, &session_id, &orgs).await
 }
 

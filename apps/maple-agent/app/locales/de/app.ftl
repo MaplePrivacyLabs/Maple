@@ -297,7 +297,7 @@ settings-api-credits-opened-checkout-in-your-browser-refresh-after-paying-to-see
 settings-api-credits-opened-bitcoin-checkout-in-your-browser-credits-arrive-once-the-p = Bitcoin-Bezahlseite im Browser geöffnet. Guthaben wird nach Bestätigung der Zahlung gutgeschrieben; der Kontostand wird aktualisiert, wenn du zurückkehrst.
 settings-api-credits-api-credits = API-Guthaben
 settings-api-credits-extra-credit-balance = Zusätzliches Guthaben
-settings-api-credits-1-per-1-000-credits-extends-your-plan-when-its-included-usage-run = 1 $ pro 1.000 Guthabenpunkte. Erweitert deinen Tarif, wenn die enthaltene Nutzung aufgebraucht ist.
+settings-api-credits-1-per-1-000-credits-extends-your-plan-when-its-included-usage-run = 1 $ pro 1.000 Guthabenpunkte. Erweitert deinen Tarif, wenn die enthaltene Nutzung aufgebraucht ist. Zusätzliches Guthaben verfällt nicht, erfordert aber ein aktives Abonnement.
 settings-api-credits-custom-amount = Eigener Betrag
 settings-api-credits-buy-credits = Guthaben kaufen
 settings-api-credits-pay-with-card = Mit Karte bezahlen
@@ -835,6 +835,8 @@ settings-integration-cua-name = Computerbedienung
 settings-integration-cua-description = Erlaube Maple, deinen Bildschirm zu sehen und Apps auf diesem Computer für dich zu bedienen: klicken, tippen und scrollen.
 settings-integration-codex-description = Erlaube einer Aufgabe, Arbeit an die auf diesem Computer installierte Codex-CLI mit deren eigenem Konto zu übergeben.
 settings-integration-claude-description = Erlaube einer Aufgabe, Arbeit an die auf diesem Computer installierte Claude-Code-CLI mit deren eigenem Konto zu übergeben.
+settings-integration-maple-description = Erlaube einer Aufgabe, Arbeit an ein anderes Maple-Modell mit eigenem Kontext zu übergeben. Du musst nichts installieren und dich nirgends anmelden.
+settings-integration-built-in = Integriert
 # $date is a formatted date.
 settings-billing-renews = Verlängert sich am { $date }
 # $date is a formatted date.
@@ -1004,11 +1006,11 @@ settings-usage-about-apps-title = Apps und API-Schlüssel
 settings-usage-about-apps = Jede Anfrage wird der App zugerechnet, die sie gesendet hat, auch bei Verwendung eines API-Schlüssels. Das gilt auch für den lokalen Proxy in Chat und die lokale API in Work. Unter „API-Schlüssel“ allein stehen Anfragen ohne App-Namen, etwa direkte API-Aufrufe. Anfragen aus der Zeit, bevor Apps ihren Namen meldeten, zählen als Chat, sofern sie keinen API-Schlüssel verwendeten.
 settings-usage-about-credits-title = Guthabenpunkte
 # $plan is a product name such as Pro, not translated; $allowance is a formatted number.
-settings-usage-about-credits-plan = Guthabenpunkte messen die Nutzung zu unseren API-Listenpreisen: 1.000 Punkte entsprechen 1 $ Nutzung. Dein Tarif { $plan } enthält { $allowance } Guthabenpunkte pro Abrechnungszeitraum. Zusätzliches Guthaben wird erst nach Verbrauch des Tarifguthabens verwendet und verfällt nicht.
+settings-usage-about-credits-plan = Guthabenpunkte messen die Nutzung zu unseren API-Listenpreisen: 1.000 Punkte entsprechen 1 $ Nutzung. Dein Tarif { $plan } enthält { $allowance } Guthabenpunkte pro Abrechnungszeitraum. Zusätzliches Guthaben wird erst nach Verbrauch des Tarifguthabens verwendet. Es verfällt nicht, erfordert aber ein aktives Abonnement.
 # $allowance is a formatted number.
-settings-usage-about-credits-unnamed = Guthabenpunkte messen die Nutzung zu unseren API-Listenpreisen: 1.000 Punkte entsprechen 1 $ Nutzung. Dein Tarif enthält { $allowance } Guthabenpunkte pro Abrechnungszeitraum. Zusätzliches Guthaben wird erst nach Verbrauch des Tarifguthabens verwendet und verfällt nicht.
+settings-usage-about-credits-unnamed = Guthabenpunkte messen die Nutzung zu unseren API-Listenpreisen: 1.000 Punkte entsprechen 1 $ Nutzung. Dein Tarif enthält { $allowance } Guthabenpunkte pro Abrechnungszeitraum. Zusätzliches Guthaben wird erst nach Verbrauch des Tarifguthabens verwendet. Es verfällt nicht, erfordert aber ein aktives Abonnement.
 # $allowance is a formatted number.
-settings-usage-about-credits-team = Guthabenpunkte messen die Nutzung zu unseren API-Listenpreisen: 1.000 Punkte entsprechen 1 $ Nutzung. Dein Team teilt sich { $allowance } Guthabenpunkte pro Abrechnungszeitraum. Zusätzliches Guthaben auf deinem eigenen Konto wird erst nach Verbrauch des Teamguthabens verwendet und verfällt nicht.
+settings-usage-about-credits-team = Guthabenpunkte messen die Nutzung zu unseren API-Listenpreisen: 1.000 Punkte entsprechen 1 $ Nutzung. Dein Team teilt sich { $allowance } Guthabenpunkte pro Abrechnungszeitraum. Zusätzliches Guthaben auf deinem eigenen Konto wird erst nach Verbrauch des Teamguthabens verwendet. Es verfällt nicht, erfordert aber ein aktives Abonnement.
 settings-usage-about-background-title = Hintergrundanfragen
 settings-usage-about-background = Maple stellt auch Anfragen für dich, etwa um Chats zu benennen, Werkzeugergebnisse zusammenzufassen, ein Modell für Auto auszuwählen oder lange Gespräche zu kürzen. Sie laufen auf dem Modell, das Maple für die jeweilige Aufgabe verwendet; dieses kann sich ändern. Sie zählen zu deiner Nutzung und werden unter diesem Modell aufgeführt.
 settings-usage-about-auto-title = Auto, Quick und Powerful
@@ -1514,7 +1516,7 @@ chat-setup-integrations = Unter Einstellungen → Integrationen einrichten
 chat-manage-integrations = Integrationen verwalten…
 chat-side-thread-hint = Nebengespräch; Nachrichten bleiben bis Esc hier
 chat-thinking = Denkt nach…
-chat-external-agents = Externe Agenten
+chat-subagents = Subagenten
 chat-plan = Plan
 chat-starting = Maple wird gestartet…
 chat-opening-task = Aufgabe wird geöffnet…
@@ -1587,6 +1589,7 @@ chat-usage-limit-title = Nutzung aufgebraucht
 chat-usage-limit-body = Unter „Abrechnung“ findest du Optionen, um weiterzuarbeiten.
 chat-question-label = Frage von Maple
 chat-permission-label = Diese Aktion erlauben?
+chat-subagent-permission-label = { $agent } diese Aktion erlauben?
 chat-permission-allow = Einmal erlauben
 chat-permission-deny = Ablehnen
 chat-permission-note-placeholder = Oder sag Maple, was es stattdessen tun soll…
@@ -1927,6 +1930,11 @@ chat-month-11 = Nov
 chat-month-12 = Dez
 # $action is unmodified provider text describing the request.
 chat-external-permission = wartet auf deine Aktion: { $action }
+chat-external-not-approved = Nicht genehmigt
+chat-external-declined = { $action } — Du hast diese Aktion abgelehnt.
+chat-external-declined-with-note = { $action } — Du hast diese Aktion abgelehnt: { $note }
+chat-external-no-approval-interface = { $action } — Keine verbundene App konnte um Erlaubnis fragen.
+chat-external-mode-change-refused = Maple hat den Agenten im Berechtigungsmodus der Aufgabe belassen.
 # $code is a process exit code. Keep the leading space.
 chat-command-exit = { " " }(Exitcode { $code })
 # $month is a translated month name; $day is a number; $time is the time as HH:MM.
@@ -2033,6 +2041,11 @@ runtime-timeline-agent-send = Externer Agent: fortsetzen
 runtime-timeline-agent-status = Externer Agent: Status
 runtime-timeline-agent-cancel = Externer Agent: stoppen
 runtime-timeline-agent-providers = Externer Agent: Anbieter
+runtime-timeline-agent-models = Externer Agent: Modelle
+runtime-timeline-subagent-start = Maple-Subagent: starten
+runtime-timeline-subagent-send = Maple-Subagent: fortsetzen
+runtime-timeline-subagent-status = Maple-Subagent: Status
+runtime-timeline-subagent-cancel = Maple-Subagent: stoppen
 
 # External-agent identifiers and provider names remain unchanged.
 runtime-timeline-external-undelivered = Die Aufgabe konnte nicht fortgesetzt werden. Sende eine Nachricht, um das Ergebnis des Agenten zu lesen.
@@ -2042,6 +2055,12 @@ runtime-timeline-external-completed = Externer Agent { $name } ({ $provider }) a
 runtime-timeline-external-failed = Externer Agent { $name } ({ $provider }) fehlgeschlagen.
 # $name is the external agent name and $provider is its provider. Neither is translated.
 runtime-timeline-external-cancelled = Externer Agent { $name } ({ $provider }) wurde unterbrochen.
+# $name is the Maple subagent ID and $model is its model name. Neither is translated.
+runtime-timeline-subagent-completed = Maple-Subagent { $name } ({ $model }) abgeschlossen.
+# $name is the Maple subagent ID and $model is its model name. Neither is translated.
+runtime-timeline-subagent-failed = Maple-Subagent { $name } ({ $model }) fehlgeschlagen.
+# $name is the Maple subagent ID and $model is its model name. Neither is translated.
+runtime-timeline-subagent-cancelled = Maple-Subagent { $name } ({ $model }) wurde unterbrochen.
 
 runtime-error-host-disconnected-current = Die Verbindung zum Maple-Host wurde getrennt
 
@@ -2425,7 +2444,6 @@ settings-catalog-summary-xcode = Deine Xcode-Projekte bauen und testen
 settings-catalog-summary-vana = Die persönlichen Daten nutzen, die du teilen möchtest
 settings-catalog-summary-home-assistant = Dein Smart Home ansehen und steuern
 settings-catalog-summary-privacy = Deine virtuellen Karten erstellen und verwalten
-settings-catalog-summary-ynab = Mit deinem Budget und deinen Transaktionen arbeiten
 # The field in the pop-up that asks where an app is. Also its screen reader name.
 settings-catalog-address = Adresse
 # Title of that pop-up. $name is the app, such as Home Assistant.

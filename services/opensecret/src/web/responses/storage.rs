@@ -146,8 +146,16 @@ fn create_assistant_message_if_missing(
                 created_at,
             })
             .map(|_| ())
-            .map_err(|e| format!("Failed to create assistant message: {:?}", e)),
-        Err(e) => Err(format!("Failed to look up assistant message: {:?}", e)),
+            .map_err(|e| {
+                format!(
+                    "Failed to create assistant message: {}",
+                    super::compaction::telemetry::db_error_category(&e)
+                )
+            }),
+        Err(e) => Err(format!(
+            "Failed to look up assistant message: {}",
+            super::compaction::telemetry::db_error_category(&e)
+        )),
     }
 }
 
@@ -169,8 +177,8 @@ fn update_terminal_response_status(
         Ok(true) => Ok(Some(requested)),
         Ok(false) => {
             debug!(
-                "Storage: skipped setting response {} ({}) to {:?} after {}; response was no longer in_progress",
-                response_id, response_uuid, status, reason
+                ?status,
+                reason, "Storage: skipped status update because response was no longer in_progress"
             );
             match db.get_response_by_uuid_and_user(response_uuid, user_id) {
                 Ok(response) => match response.status {
@@ -190,16 +198,16 @@ fn update_terminal_response_status(
                     )),
                 },
                 Err(DBError::ResponsesError(ResponsesError::ResponseNotFound)) => {
-                    debug!(
-                        "Response {} ({}) was deleted before terminal persistence completed",
-                        response_id, response_uuid
-                    );
+                    debug!("Response was deleted before terminal persistence completed");
                     Ok(None)
                 }
                 Err(e) => {
                     error!(
                         "Failed to read authoritative response {} ({}) status after {}: {:?}",
-                        response_id, response_uuid, reason, e
+                        response_id,
+                        response_uuid,
+                        reason,
+                        super::compaction::telemetry::db_error_category(&e)
                     );
                     Err("Failed to read authoritative terminal response status".to_string())
                 }
@@ -208,7 +216,11 @@ fn update_terminal_response_status(
         Err(e) => {
             error!(
                 "Failed to update response {} ({}) status to {:?} after {}: {:?}",
-                response_id, response_uuid, status, reason, e
+                response_id,
+                response_uuid,
+                status,
+                reason,
+                super::compaction::telemetry::db_error_category(&e)
             );
             Err("Failed to persist terminal response status".to_string())
         }
@@ -237,7 +249,12 @@ async fn finalize_assistant_message(
         finish_reason,
     )
     .map(|_| ())
-    .map_err(|e| format!("Failed to update assistant message: {:?}", e))
+    .map_err(|e| {
+        format!(
+            "Failed to update assistant message: {}",
+            super::compaction::telemetry::db_error_category(&e)
+        )
+    })
 }
 
 fn create_reasoning_item_if_missing(
@@ -264,8 +281,16 @@ fn create_reasoning_item_if_missing(
                 created_at,
             })
             .map(|_| ())
-            .map_err(|e| format!("Failed to create reasoning item: {:?}", e)),
-        Err(e) => Err(format!("Failed to look up reasoning item: {:?}", e)),
+            .map_err(|e| {
+                format!(
+                    "Failed to create reasoning item: {}",
+                    super::compaction::telemetry::db_error_category(&e)
+                )
+            }),
+        Err(e) => Err(format!(
+            "Failed to look up reasoning item: {}",
+            super::compaction::telemetry::db_error_category(&e)
+        )),
     }
 }
 
@@ -289,7 +314,12 @@ async fn finalize_reasoning_item(
         status.to_string(),
     )
     .map(|_| ())
-    .map_err(|e| format!("Failed to update reasoning item: {:?}", e))
+    .map_err(|e| {
+        format!(
+            "Failed to update reasoning item: {}",
+            super::compaction::telemetry::db_error_category(&e)
+        )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -304,8 +334,12 @@ async fn persist_tool_call(
     arguments: serde_json::Value,
     created_at: chrono::DateTime<chrono::Utc>,
 ) -> Result<(), String> {
-    let arguments_json = serde_json::to_string(&arguments)
-        .map_err(|e| format!("Failed to serialize tool arguments: {:?}", e))?;
+    let arguments_json = serde_json::to_string(&arguments).map_err(|e| {
+        format!(
+            "Failed to serialize tool arguments: {}",
+            crate::log_redaction::JsonErrorSummary(&e)
+        )
+    })?;
     let arguments_enc = encrypt_with_key(user_key, arguments_json.as_bytes()).await;
 
     db.create_tool_call(NewToolCall {
@@ -320,7 +354,12 @@ async fn persist_tool_call(
         created_at,
     })
     .map(|_| ())
-    .map_err(|e| format!("Failed to persist tool_call: {:?}", e))
+    .map_err(|e| {
+        format!(
+            "Failed to persist tool_call: {}",
+            super::compaction::telemetry::db_error_category(&e)
+        )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -351,7 +390,10 @@ async fn persist_tool_call_if_missing(
             )
             .await
         }
-        Err(e) => Err(format!("Failed to look up tool_call: {:?}", e)),
+        Err(e) => Err(format!(
+            "Failed to look up tool_call: {}",
+            super::compaction::telemetry::db_error_category(&e)
+        )),
     }
 }
 
@@ -369,7 +411,12 @@ async fn persist_tool_output(
 ) -> Result<(), String> {
     let tool_call_fk = db
         .get_tool_call_by_uuid(tool_call_id, user_id)
-        .map_err(|e| format!("Tool call not found in database: {:?}", e))?
+        .map_err(|e| {
+            format!(
+                "Tool call not found in database: {}",
+                super::compaction::telemetry::db_error_category(&e)
+            )
+        })?
         .id;
     let output_enc = encrypt_with_key(user_key, output.as_bytes()).await;
 
@@ -386,7 +433,12 @@ async fn persist_tool_output(
         created_at,
     })
     .map(|_| ())
-    .map_err(|e| format!("Failed to persist tool_output: {:?}", e))
+    .map_err(|e| {
+        format!(
+            "Failed to persist tool_output: {}",
+            super::compaction::telemetry::db_error_category(&e)
+        )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -417,7 +469,10 @@ async fn persist_tool_output_if_missing(
             )
             .await
         }
-        Err(e) => Err(format!("Failed to look up tool_output: {:?}", e)),
+        Err(e) => Err(format!(
+            "Failed to look up tool_output: {}",
+            super::compaction::telemetry::db_error_category(&e)
+        )),
     }
 }
 
@@ -677,17 +732,14 @@ async fn persist_terminal_until_authoritative(
             ),
             Err(cleanup_error) => match db.get_response_by_uuid_and_user(response_uuid, user_id) {
                 Err(DBError::ResponsesError(ResponsesError::ResponseNotFound)) => {
-                    debug!(
-                        "Response {} ({}) was deleted while pending item cleanup was retrying",
-                        response_id, response_uuid
-                    );
+                    debug!("Response was deleted while pending item cleanup was retrying");
                     Ok(None)
                 }
                 Ok(_) => Err(cleanup_error),
                 Err(e) => {
                     warn!(
                         "Failed to verify response existence after cleanup error: response_uuid={}, error={:?}",
-                        response_uuid, e
+                        response_uuid, super::compaction::telemetry::db_error_category(&e)
                     );
                     Err(cleanup_error)
                 }
@@ -768,8 +820,8 @@ pub async fn storage_task(
                 finish_reason,
             } => {
                 debug!(
-                    "Storage: message done {} with finish_reason={}",
-                    item_id, finish_reason
+                    finish_reason = crate::log_redaction::finish_reason(&finish_reason),
+                    "Storage: message done"
                 );
                 let (created_at, content) = {
                     let pending = pending_messages.entry(item_id).or_default();
@@ -840,10 +892,7 @@ pub async fn storage_task(
             }
             StorageMessage::ReasoningDone { item_id } => {
                 let reasoning_finalize_started = Instant::now();
-                debug!(
-                    "Storage: finalizing reasoning item {} for response {}",
-                    item_id, response_id
-                );
+                debug!("Storage: finalizing reasoning item");
                 let content = {
                     let pending = pending_reasoning.entry(item_id).or_default();
                     pending.completed = true;
@@ -864,10 +913,8 @@ pub async fn storage_task(
                 } else {
                     pending_reasoning.remove(&item_id);
                     debug!(
-                        "Storage: finalized reasoning item {} for response {} in {} ms",
-                        item_id,
-                        response_id,
-                        reasoning_finalize_started.elapsed().as_millis()
+                        elapsed_ms = reasoning_finalize_started.elapsed().as_millis(),
+                        "Storage: finalized reasoning item"
                     );
                 }
             }
@@ -921,12 +968,9 @@ pub async fn storage_task(
                 name,
                 arguments,
             } => {
-                let tool_name = name.clone();
+                let tool_name = crate::log_redaction::tool(&name);
                 let tool_call_persist_started = Instant::now();
-                debug!(
-                    "Storage: persisting tool_call {} ({}) for response {}",
-                    tool_call_id, tool_name, response_id
-                );
+                debug!(tool_name, "Storage: persisting tool_call");
                 let created_at = allocate_created_at(&mut next_item_created_at);
                 pending_tool_calls.insert(
                     tool_call_id,
@@ -953,11 +997,9 @@ pub async fn storage_task(
                 .await
                 {
                     Ok(()) => debug!(
-                        "Storage: persisted tool_call {} ({}) for response {} in {} ms",
-                        tool_call_id,
                         tool_name,
-                        response_id,
-                        tool_call_persist_started.elapsed().as_millis()
+                        elapsed_ms = tool_call_persist_started.elapsed().as_millis(),
+                        "Storage: persisted tool_call"
                     ),
                     Err(e) => {
                         error!(
@@ -981,10 +1023,7 @@ pub async fn storage_task(
                 output,
             } => {
                 let tool_output_persist_started = Instant::now();
-                debug!(
-                    "Storage: persisting tool_output {} for tool_call {} on response {}",
-                    tool_output_id, tool_call_id, response_id
-                );
+                debug!("Storage: persisting tool_output");
                 let created_at = allocate_created_at(&mut next_item_created_at);
                 if let Some(pending) = pending_tool_calls.get_mut(&tool_call_id) {
                     pending.output_id = tool_output_id;
@@ -1007,11 +1046,8 @@ pub async fn storage_task(
                     Ok(()) => {
                         pending_tool_calls.remove(&tool_call_id);
                         debug!(
-                            "Storage: persisted tool_output {} for tool_call {} on response {} in {} ms",
-                            tool_output_id,
-                            tool_call_id,
-                            response_id,
-                            tool_output_persist_started.elapsed().as_millis()
+                            elapsed_ms = tool_output_persist_started.elapsed().as_millis(),
+                            "Storage: persisted tool_output"
                         );
                         if let Some(ack) = &tool_ack {
                             let _ = ack.send(Ok(())).await;

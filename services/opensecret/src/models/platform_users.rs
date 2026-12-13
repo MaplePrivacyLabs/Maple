@@ -69,6 +69,32 @@ impl std::fmt::Debug for PlatformUser {
 }
 
 impl PlatformUser {
+    /// A hosted write calls this inside the same transaction as the effect.
+    /// Hold the matching membership and verification rows until it commits.
+    pub(crate) fn verified_owner(
+        conn: &mut PgConnection,
+        user: Uuid,
+        org_id: i32,
+    ) -> QueryResult<bool> {
+        use crate::models::schema::{
+            org_memberships as members, platform_email_verifications as verified,
+        };
+
+        members::table
+            .inner_join(
+                verified::table.on(verified::platform_user_id.eq(members::platform_user_id)),
+            )
+            .filter(members::platform_user_id.eq(user))
+            .filter(members::org_id.eq(org_id))
+            .filter(members::role.eq("owner"))
+            .filter(verified::is_verified.eq(true))
+            .select(members::id)
+            .for_share()
+            .first::<i32>(conn)
+            .optional()
+            .map(|id| id.is_some())
+    }
+
     pub fn get_by_id(
         conn: &mut PgConnection,
         lookup_id: i32,

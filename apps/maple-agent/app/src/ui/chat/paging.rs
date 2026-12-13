@@ -315,7 +315,7 @@ impl ChatScreen {
         for row in page.rows {
             let key = format!("stored:{}:{}:{}", target, row.rows_epoch, row.row_seq);
             if let Some(summary) = row.summary.clone() {
-                self.tool_summaries.insert(key, summary.into());
+                self.merge_stored_summaries(std::iter::once((key, summary.into())));
             }
             items.push(normalize(crate::backend::persisted_item(target, row)));
         }
@@ -394,7 +394,6 @@ impl ChatScreen {
             .enumerate()
             .map(|(i, item)| (item.id.clone(), (i, 0)))
             .collect();
-        self.turns.rebuild(&self.timeline);
         self.toggled_chunks
             .retain(|id| self.timeline_index.contains_key(id));
         self.turn_worked
@@ -415,6 +414,11 @@ impl ChatScreen {
             .retain(|id| self.timeline_index.contains_key(id));
         self.output_summaries
             .retain(|id| self.timeline_index.contains_key(id));
+        self.streaming_thinking_requests
+            .retain(|id| self.timeline_index.contains_key(id));
+        self.provisional_summaries
+            .retain(|id| self.timeline_index.contains_key(id));
+        self.rebuild_turns();
         self.pages
             .weights
             .retain(|id| self.timeline_index.contains_key(id));
@@ -573,7 +577,7 @@ impl ChatScreen {
                             this.pages.weights.set(&this.timeline[index]);
                             // Restoring a full todo status can promote or
                             // demote an entire activity step and its chunk.
-                            this.turns.rebuild(&this.timeline);
+                            this.rebuild_turns();
                             this.markdown_cache.clear();
                             this.derived.clear();
                             this.messages = Default::default();

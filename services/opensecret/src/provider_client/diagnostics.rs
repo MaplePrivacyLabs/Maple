@@ -5,7 +5,7 @@
 //! this module; neither a JSON field nor a transport error is a safe log value.
 
 use bytes::Bytes;
-use futures::{Stream, StreamExt};
+use futures_util::{Stream, StreamExt};
 use serde_json::Value;
 use std::time::Duration;
 use tokio::time::{timeout_at, Instant};
@@ -392,7 +392,7 @@ fn summary_for_message(message: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::stream;
+    use futures_util::stream;
     use serde_json::json;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -711,7 +711,7 @@ mod tests {
     async fn caller_cancellation_drops_the_owned_stream() {
         let dropped = Arc::new(AtomicBool::new(false));
         let mut reader = Box::pin(read_error_diagnostic(PendingUntilDropped(dropped.clone())));
-        assert!(futures::poll!(&mut reader).is_pending());
+        assert!(futures_util::poll!(&mut reader).is_pending());
         assert!(!dropped.load(Ordering::SeqCst));
         drop(reader);
         assert!(dropped.load(Ordering::SeqCst));
@@ -721,7 +721,7 @@ mod tests {
     async fn immediately_ready_empty_chunks_cannot_starve_cancellation() {
         let mut reader = Box::pin(read_error_diagnostic(stream::repeat(Ok(Bytes::new()))));
         assert!(
-            futures::poll!(&mut reader).is_pending(),
+            futures_util::poll!(&mut reader).is_pending(),
             "a continuously ready stream must yield so the caller can cancel"
         );
         drop(reader);

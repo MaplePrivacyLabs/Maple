@@ -7,20 +7,10 @@ The directory name does not change shipped application identity.
 
 ## Start here
 
-1. Choose the task's [environment and login path](../../docs/development-environments.md).
-   Preserve externally managed `.env.local`, `.local/tauri-workspace.json`,
-   ports, and processes. Standalone setup applies only to unowned resources.
-2. Follow [Research setup](README.md#quick-start), using pinned Nix, `just install`,
-   and `./setup-hooks.sh`. Create `.env.local` only when absent; never overwrite
-   generated or existing configuration.
-3. Load `$develop-maple` for implementation, `$develop-opensecret-sdk` or
-   `$develop-maple-proxy` for those components, and `$validate-maple` for checks.
-   Use `$review-maple-security` for a trust-boundary change or security review.
-4. Select the runtime that exercises the change: `just dev` is browser-only;
-   `just desktop-dev` includes native desktop behavior. Research iOS recipes
-   are Tauri commands, not instructions for an unrelated native Swift client.
-   These recipes consume existing configuration; for hosted Dev browser work,
-   use the [explicit Dev profile loop](../../docs/development-environments.md#research-hosted-dev-browser-loop).
+Use `$develop-maple` for setup and implementation. Preserve managed
+`.env.local`, `.local/tauri-workspace.json`, ports and processes.
+`just dev` is browser-only. `just desktop-dev` includes the native runtime.
+Production identities and hosted Auth have separate owners.
 
 ## Placement and essential contracts
 
@@ -56,30 +46,13 @@ The directory name does not change shipped application identity.
   TypeScript/Rust transports and coverage differ.
   Use generators for routes/platform projects and inspect generated deltas.
 
-## Validation is proportional evidence
+## Validation and distribution
 
-Use `$validate-maple` to select component checks and the exact runtime scenario.
-For a privileged IPC change without a checked-in integration harness, manually
-exercise the real UI, command, native validation/effect, and a rejection case
-through the exact app. A browser test does not cover Tauri.
+Use `$validate-maple` for affected checks and `$review-maple-security` when
+trust changes. For privileged IPC without an integration harness, exercise
+the UI, command, native effect and rejection in the exact app. PR packaging
+uses hosted Dev endpoints. For Local smoke verify the actual executable,
+listeners, account and API and browser destinations before testing.
 
-The pre-commit hook runs Research frontend format/lint/typecheck/tests and
-Rust formatting/tests when those files are staged. It does not run Research
-Clippy, integration, flake checks, or packaging. `just rust-lint` is a separate
-strict diagnostic; current Research CI is not a strict Clippy gate.
-
-PR packaging scripts replace local endpoints with a fixed hosted Dev profile.
-A configured local-backend smoke uses the preserved local environment and
-`just desktop-dev` (or the appropriate local mobile runtime). Verify effective
-API/auth origins, client ID, account, exact executable/bundle ID, and listeners.
-Debug/simulator/package success alone does not establish Local or runtime proof.
-See [platform and smoke references](../../.agents/skills/validate-maple/SKILL.md).
-
-## Publication authority
-
-Follow the root authority boundary. Routine work does not authorize master
-pushes, signed builds, TestFlight/store uploads, releases, or live changes.
-Use `$release-maple` only for requested release work and the
-[Pages guide](../../docs/pages-deployments.md) for its independent profiles
-and publisher controls. Keep revision-specific findings in the task, and update
-material workflow/contract changes in the owning guide/reference.
+The root publication rules apply. See `$release-maple` for Research and the
+[Pages guide](../../docs/pages-deployments.md) for independent web publishers.

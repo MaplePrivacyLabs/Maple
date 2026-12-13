@@ -3,11 +3,15 @@ use crate::models::schema::{
     tool_calls, tool_outputs, user_instructions, user_messages,
 };
 use chrono::{DateTime, Utc};
+use diesel::deserialize::{self, FromSql, FromSqlRow};
+use diesel::expression::AsExpression;
+use diesel::pg::{Pg, PgValue};
 use diesel::prelude::*;
+use diesel::serialize::{self, IsNull, Output, ToSql};
 use diesel::sql_query;
-use diesel::sql_types::{Array, BigInt, Nullable};
-use diesel_derive_enum::DbEnum;
+use diesel::sql_types::{Array, BigInt};
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -58,8 +62,8 @@ pub enum ConversationProjectFilter {
 }
 
 // Response status enum matching the database enum
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, DbEnum)]
-#[ExistingTypePath = "crate::models::schema::sql_types::ResponseStatus"]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, AsExpression, FromSqlRow)]
+#[diesel(sql_type = crate::models::schema::sql_types::ResponseStatus)]
 #[serde(rename_all = "snake_case")]
 pub enum ResponseStatus {
     Queued,
@@ -67,6 +71,37 @@ pub enum ResponseStatus {
     Completed,
     Failed,
     Cancelled,
+}
+
+impl ToSql<crate::models::schema::sql_types::ResponseStatus, Pg> for ResponseStatus {
+    fn to_sql<'b>(&'b self, out: &mut Output<'b, '_, Pg>) -> serialize::Result {
+        let label: &[u8] = match self {
+            Self::Queued => b"queued",
+            Self::InProgress => b"in_progress",
+            Self::Completed => b"completed",
+            Self::Failed => b"failed",
+            Self::Cancelled => b"cancelled",
+        };
+        out.write_all(label)?;
+        Ok(IsNull::No)
+    }
+}
+
+impl FromSql<crate::models::schema::sql_types::ResponseStatus, Pg> for ResponseStatus {
+    fn from_sql(bytes: PgValue<'_>) -> deserialize::Result<Self> {
+        match bytes.as_bytes() {
+            b"queued" => Ok(Self::Queued),
+            b"in_progress" => Ok(Self::InProgress),
+            b"completed" => Ok(Self::Completed),
+            b"failed" => Ok(Self::Failed),
+            b"cancelled" => Ok(Self::Cancelled),
+            other => Err(format!(
+                "Unrecognized response_status enum variant: {}",
+                String::from_utf8_lossy(other)
+            )
+            .into()),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

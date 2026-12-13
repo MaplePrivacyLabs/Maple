@@ -629,9 +629,6 @@ pub(super) async fn prepare_prompt(
     let preparation = executor.budget.metrics.start_preparation(force);
     let span = tracing::info_span!(
         "responses_compaction",
-        user_uuid = %executor.user.uuid,
-        conversation_id,
-        response_uuid = %current_response_uuid,
         model_id = telemetry::model_id(&executor.body.model),
         forced = force,
     );
@@ -661,6 +658,7 @@ pub(super) async fn prepare_prompt(
         match &result {
             Ok(prompt) => tracing::info!(
                 event = "responses.compaction.prepare_completed",
+                response_uuid = %current_response_uuid,
                 prompt_messages = prompt.messages.len(),
                 estimated_tokens = prompt.estimated_tokens,
                 response_checkpoints = prompt.compactions.len(),
@@ -670,6 +668,7 @@ pub(super) async fn prepare_prompt(
             ),
             Err(error) => tracing::warn!(
                 event = "responses.compaction.prepare_failed",
+                response_uuid = %current_response_uuid,
                 error_category = telemetry::api_error_category(error),
                 helper_calls = executor.budget.calls.load(Ordering::Acquire),
                 elapsed_ms = telemetry::elapsed_ms(started),
@@ -748,10 +747,13 @@ async fn prepare_prompt_inner(
             })?;
         tracing::debug!(
             event = "responses.compaction.metadata_loaded",
-            conversation_uuid = %source.conversation_uuid,
             preparation_step,
             source_items = source.items.len(),
-            source_ciphertext_bytes = source.items.iter().map(|item| u64::try_from(item.encrypted_bytes.max(0)).unwrap_or(u64::MAX)).fold(0u64, u64::saturating_add),
+            source_ciphertext_bytes = source
+                .items
+                .iter()
+                .map(|item| u64::try_from(item.encrypted_bytes.max(0)).unwrap_or(u64::MAX))
+                .fold(0u64, u64::saturating_add),
             active_responses = source.active_response_uuids.len(),
             has_checkpoint = source.checkpoint.is_some(),
             elapsed_ms = telemetry::elapsed_ms(source_started),

@@ -82,7 +82,14 @@ fn the_catalog_lists_cua_then_the_external_agents() {
     let ids: Vec<&str> = cards.iter().map(|card| card.id.as_str()).collect();
     assert_eq!(
         ids,
-        ["cua-driver", "codex", "claude", "grok", "antigravity"]
+        [
+            "cua-driver",
+            "codex",
+            "claude",
+            "grok",
+            "antigravity",
+            "maple"
+        ]
     );
     let cua = &cards[0];
     assert_eq!(cua.name, "Computer use");
@@ -168,6 +175,47 @@ fn codex_is_switched_on_only_when_it_can_run_and_off_always() {
         card(&cards, "codex").availability,
         AgentIntegrationAvailability::SetupRequired
     );
+}
+
+#[test]
+fn maple_is_available_with_nothing_to_install_or_sign_in() {
+    let temporary = tempfile::tempdir().unwrap();
+    let paths = paths(temporary.path());
+    let cards = project_integrations(&paths, "user", &nothing_installed()).unwrap();
+    let maple = card(&cards, "maple");
+    assert_eq!(maple.availability, AgentIntegrationAvailability::Available);
+    assert_eq!(maple.version, None);
+    assert_eq!(maple.detail, None);
+    assert!(maple.permissions.is_none());
+    assert!(!maple.setup_available);
+    assert!(!maple.enabled_for_new_tasks);
+    assert!(maple.is_built_in_agent());
+    assert!(!card(&cards, "codex").is_built_in_agent());
+    assert!(!card(&cards, "cua-driver").is_built_in_agent());
+
+    // Off until switched on, then on with nothing on the device.
+    let cards = set_integration_default(
+        &paths,
+        "user",
+        &request("maple", true),
+        &nothing_installed(),
+    )
+    .unwrap();
+    let maple = card(&cards, "maple");
+    assert!(maple.enabled_for_new_tasks);
+    assert_eq!(maple.availability, AgentIntegrationAvailability::Available);
+    assert_eq!(maple.detail, None);
+    assert_eq!(external_agents_on(&paths, "user"), ["maple"]);
+
+    let cards = set_integration_default(
+        &paths,
+        "user",
+        &request("maple", false),
+        &nothing_installed(),
+    )
+    .unwrap();
+    assert!(!card(&cards, "maple").enabled_for_new_tasks);
+    assert!(external_agents_on(&paths, "user").is_empty());
 }
 
 #[test]

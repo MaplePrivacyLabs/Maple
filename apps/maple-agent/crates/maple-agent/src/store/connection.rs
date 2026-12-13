@@ -196,7 +196,7 @@ mod tests {
                 .unwrap();
             connection.pragma_update(None, "user_version", 1).unwrap();
         } else {
-            schema::migrate(&mut connection, 1).unwrap();
+            schema::migrate_to_version(&mut connection, 1, version).unwrap();
         }
         change(&mut connection);
         let mode: String = connection
@@ -318,6 +318,43 @@ mod tests {
                     .pragma_query_value::<i64, _>(None, "user_version", |row| row.get(0))
                     .unwrap(),
                 schema::VERSION
+            );
+        }
+    }
+
+    #[test]
+    fn plain_and_keyed_v5_migrate_in_place_and_v5_refuses_v6() {
+        const PREVIOUS_VERSION: i64 = 5;
+        for keyed in [false, true] {
+            let (_temp, paths) = fixture(keyed, PREVIOUS_VERSION, |connection| {
+                connection.execute_batch(
+                    "INSERT INTO accounts(id,user_key,user_id,created_ms,last_seen_ms)
+                        VALUES(1,'owner','Owner',1,1);
+                     INSERT INTO projects(id,account_id,root,last_used_ms)
+                        VALUES(1,1,'/kept',1);
+                     INSERT INTO tasks(id,uuid,account_id,project_id,kind,state,title,title_fold,created_ms,updated_ms)
+                        VALUES(1,'kept',1,1,'desktop','settled','Keep me','keep me',1,1);"
+                ).unwrap();
+            });
+            let mut writer =
+                open_initializing_writer(&paths, &|connection| initialize(connection, keyed))
+                    .unwrap();
+            schema::migrate(&mut writer, 2).unwrap();
+            schema::validate(&writer).unwrap();
+            let task: (String, Option<i64>) = writer
+                .query_row(
+                    "SELECT title,parent_task_id FROM tasks WHERE id=1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(task, ("Keep me".into(), None));
+            assert_eq!(
+                schema::preflight_for_version(&writer, false, PREVIOUS_VERSION),
+                Err(StoreError::NewerVersion {
+                    found: 6,
+                    supported: PREVIOUS_VERSION
+                })
             );
         }
     }

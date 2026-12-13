@@ -18,6 +18,9 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
     # Keep dev security tools current without moving the application or Nitro build pin.
     security-tools-nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-26.05-darwin";
+    # Fixed Git from the binary cache. An override of the locked recipe has no
+    # cached build, so every CI job compiled Git and ran its test suite.
+    git-nixpkgs.url = "github:NixOS/nixpkgs/c555305170f8bdcc9d420912c04cdf3d6d61d08c";
     # Pin SecretSpec 0.20 / BWS independently of application and enclave dependencies.
     secrets-nixpkgs.url = "github:NixOS/nixpkgs/e5ead30d0824debba629dcf0720abeddee57b7d6";
     nitro-util = {
@@ -26,7 +29,7 @@
     };
   };
 
-  outputs = { self, nixpkgs, secrets-nixpkgs, security-tools-nixpkgs, flake-utils, rust-overlay, nitro-rust-overlay, nitro-util }:
+  outputs = { self, nixpkgs, git-nixpkgs, secrets-nixpkgs, security-tools-nixpkgs, flake-utils, rust-overlay, nitro-rust-overlay, nitro-util }:
     flake-utils.lib.eachDefaultSystem (system:
       let
         # Nixpkgs 26.05 still packages the libtpms v0.10.2 tag, which predates
@@ -47,14 +50,9 @@
           libtpmsGcc15FixOverlay
         ];
         pkgs = import nixpkgs { inherit system overlays; };
-        # Keep the locked package recipe while using the fixed Git point release.
-        patchedGit = pkgs.git.overrideAttrs (_: {
-          version = "2.54.1";
-          src = pkgs.fetchurl {
-            url = "https://www.kernel.org/pub/software/scm/git/git-2.54.1.tar.xz";
-            hash = "sha256-ypiOua99h3AznffNw4EG/sgkRmT/iGhAdny5vj7w4Ww=";
-          };
-        });
+        # The locked Nixpkgs still ships Git 2.54.0. Use the fixed 2.56.1
+        # that git-nixpkgs serves from the binary cache.
+        patchedGit = git-nixpkgs.legacyPackages.${system}.git;
         # Keep the build framework and enclave kernel pinned while refreshing
         # the root store used by the EIF. NSS 3.131.1 removes the emSign ECC
         # Root CA - G3 trust anchor after the eMudhra intermediate compromise.
@@ -494,6 +492,23 @@
             touch "$out"
           '';
 
+        entrypointDbHosts = pkgs.runCommand
+          "opensecret-entrypoint-db-hosts"
+          {
+            nativeBuildInputs = [
+              pkgs.bash
+              pkgs.coreutils
+              pkgs.gnugrep
+              pkgs.gnused
+              pkgs.python3
+            ];
+          }
+          ''
+            ENTRYPOINT_UNDER_TEST=${./entrypoint.sh} \
+              bash ${./tests/entrypoint_db_hosts.sh}
+            touch "$out"
+          '';
+
         # aws-nitro-util already source-builds this init by default. Keep the
         # same source and build flags explicit while using the current
         # buildGoModule API, so a Nixpkgs refresh cannot revive the deprecated
@@ -537,7 +552,7 @@
           init = "${nitroInit}/bin/init";
         };
 
-        opensecret = appRustPlatform.buildRustPackage {
+        opensecret = appRustPlatform.buildRustPackage rec {
           pname = "opensecret";
           version = "0.1.0";
           src = pkgs.lib.cleanSourceWith {
@@ -566,11 +581,15 @@
                   ))
                 );
           };
+          # Identify only the filtered server source. Embedding its store hash
+          # directly would pull the source tree into the enclave at runtime.
+          OPENSECRET_SOURCE_ID = builtins.hashString "sha256" (baseNameOf (toString src));
+          disallowedRequisites = [ src ];
           cargoLock = {
             lockFile = ./Cargo.lock;
             outputHashes = {
-              "tinfoil-0.2.1-maple.1" = "sha256-vdpdRjBwQ7wyyyuTRZROpRJ7i8OttSrXjJxBG9vBs8s=";
-              "tinfoil-ehbp-0.3.1" = "sha256-BSSob5uyIIOw/Zr5aZFTU0GOM5imxk7KoZ5g+I4+s70=";
+              "tinfoil-0.3.0" = "sha256-rusmdflaHZOP7bta1ICfGwx4JkkyfTkzylmVlmrCNZ0=";
+              "tinfoil-ehbp-0.7.2" = "sha256-qt9yBR6oPEuaFhxzwMbe9H/B/P+ywNFBHnNDwfIlvsk=";
             };
           };
           nativeBuildInputs = [
@@ -638,6 +657,7 @@
             touch "$out"
           '';
           entrypoint-entropy-preflight = entrypointEntropyPreflight;
+          entrypoint-db-hosts = entrypointDbHosts;
           entrypoint-maple-inference-credential = pkgs.runCommand
             "opensecret-entrypoint-maple-inference-credential"
             {

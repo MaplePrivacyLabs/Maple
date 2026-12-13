@@ -253,16 +253,15 @@ fn native_install_lock_rejects_concurrent_writers() {
     // signed/registered public installation precondition.
     let first = open_install_lock(&fixture.root).unwrap();
     let second = open_install_lock(&fixture.root).unwrap();
-    fs2::FileExt::try_lock_exclusive(&first).unwrap();
-    let error = fs2::FileExt::try_lock_exclusive(&second).unwrap_err();
-    assert_eq!(
-        error.raw_os_error(),
-        fs2::lock_contended_error().raw_os_error(),
+    first.try_lock().unwrap();
+    let error = second.try_lock().unwrap_err();
+    assert!(
+        matches!(error, std::fs::TryLockError::WouldBlock),
         "production contention classification must recognize the native error"
     );
-    fs2::FileExt::unlock(&first).unwrap();
-    fs2::FileExt::try_lock_exclusive(&second).unwrap();
-    fs2::FileExt::unlock(&second).unwrap();
+    first.unlock().unwrap();
+    second.try_lock().unwrap();
+    second.unlock().unwrap();
 }
 
 fn write_manual_intent(root: &Path, bundle: &Bundle, executable: &Path) -> Vec<u8> {

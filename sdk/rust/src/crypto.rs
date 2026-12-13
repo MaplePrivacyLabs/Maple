@@ -1,4 +1,3 @@
-use rand_core::{OsRng, RngCore};
 use x25519_dalek::{PublicKey as X25519PublicKey, SharedSecret, StaticSecret};
 
 // Re-export for tests
@@ -11,7 +10,7 @@ pub struct KeyPair {
 }
 
 pub fn generate_key_pair() -> KeyPair {
-    let secret = StaticSecret::random_from_rng(OsRng);
+    let secret = StaticSecret::random();
     let public = X25519PublicKey::from(&secret);
     KeyPair { secret, public }
 }
@@ -22,7 +21,7 @@ pub fn derive_shared_secret(secret: &StaticSecret, their_public: &X25519PublicKe
 
 pub fn generate_random_bytes<const N: usize>() -> [u8; N] {
     let mut bytes = [0u8; N];
-    OsRng.fill_bytes(&mut bytes);
+    getrandom::fill(&mut bytes).expect("OS randomness unavailable");
     bytes
 }
 

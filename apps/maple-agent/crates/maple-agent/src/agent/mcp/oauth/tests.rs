@@ -1087,7 +1087,7 @@ async fn transient_http_bindings_keep_their_static_header_path() {
         config,
         &std::env::temp_dir(),
         None,
-        Arc::new(|| {}),
+        Arc::new(|_| {}),
     )
     .with_oauth_context(Some(context));
     assert!(client.connect().await.is_ok());

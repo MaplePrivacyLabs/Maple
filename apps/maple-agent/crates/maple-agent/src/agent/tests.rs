@@ -25,20 +25,27 @@ mod shell_tests;
 const USER: &str = "slice@example.com";
 
 /// Answers every permission check with the hazard it holds, sure of it, and
-/// counts the requests.
+/// counts and keeps the requests.
 #[derive(Default)]
 pub(crate) struct ScriptedClassifier {
     hazard: Mutex<Option<&'static str>>,
     requests: std::sync::atomic::AtomicUsize,
+    /// What each request judged: the call's tool, input and folder.
+    states: Mutex<Vec<serde_json::Value>>,
 }
 
 impl ScriptedClassifier {
-    fn set_hazard(&self, hazard: Option<&'static str>) {
+    pub(super) fn set_hazard(&self, hazard: Option<&'static str>) {
         *self.hazard.lock().unwrap() = hazard;
     }
 
     fn requests(&self) -> usize {
         self.requests.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn states(&self) -> Vec<serde_json::Value> {
+        self.states.lock().unwrap().clone()
     }
 }
 
@@ -52,6 +59,7 @@ impl pi_ai::ClassifyFn for ScriptedClassifier {
     ) -> pi_ai::ClassifierResult {
         self.requests
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.states.lock().unwrap().push(context.state.clone());
         let hazard = (*self.hazard.lock().unwrap()).unwrap_or("none");
         let mut result = pi_ai::ClassifierResult::empty(model);
         for (name, question) in context.questions {
@@ -785,7 +793,7 @@ async fn a_new_task_gets_a_generated_title_unless_renamed_first() {
 }
 
 #[tokio::test]
-async fn tool_calls_and_thinking_are_summarized_by_auto_quick_without_thinking() {
+async fn tool_calls_and_thinking_are_summarized_by_auto_utility_without_thinking() {
     let harness = Harness::new().await;
     harness.side.push_text("\"Listed the files\"\nextra");
     harness.side.push_text("Lists the files");
@@ -815,7 +823,7 @@ async fn tool_calls_and_thinking_are_summarized_by_auto_quick_without_thinking()
         let body =
             pi_ai::openai::build_request_body(&request.model, &request.context, &request.options)
                 .unwrap();
-        assert_eq!(body["model"], "auto:quick");
+        assert_eq!(body["model"], "auto:utility");
         assert_eq!(body["reasoning_effort"], "none");
         assert_eq!(body["max_tokens"], 48);
         assert!(body.get("tools").is_none());
@@ -1114,6 +1122,33 @@ async fn a_hidden_message_reaches_the_model_but_not_the_timeline() {
     assert_eq!(requests.len(), 6);
     let sent = user_texts(&requests[5]);
     assert_eq!(sent[sent.len() - 2..], ["a stopped result", "Go on"]);
+}
+
+#[tokio::test]
+async fn consecutive_queued_hidden_messages_deliver_together_in_one_turn() {
+    let harness = Harness::new().await;
+    let runtime = harness.service.state.runtime.lock().await.clone().unwrap();
+    let task = harness.create_task().await;
+    harness
+        .faux
+        .push_text("First reply, streamed slowly enough for three results to queue behind it.");
+    harness.faux.push_text("Got all three results at once.");
+    let mut run = harness.send(&task, "Start three").await;
+    for result in ["result one", "result two", "result three"] {
+        runtime
+            .deliver_hidden(&task, "maple.test", result.to_string())
+            .await
+            .unwrap();
+    }
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    let requests = harness.faux.requests();
+    // Initial turn + one combined follow-up turn for all three hidden messages.
+    assert_eq!(requests.len(), 2);
+    let sent = user_texts(&requests[1]);
+    assert_eq!(
+        sent[sent.len() - 3..],
+        ["result one", "result two", "result three"]
+    );
 }
 
 #[tokio::test]
@@ -1758,7 +1793,7 @@ async fn pasted_foreign_file_listing_does_not_poison_later_requests() {
 }
 
 /// The pending permission card of `task`, with what it says.
-async fn permission_card(
+pub(super) async fn permission_card(
     harness: &Harness,
     task: &str,
     seen: usize,
@@ -2528,7 +2563,7 @@ async fn mcp_servers_are_saved_apart_from_the_other_settings() {
     assert!(error.contains("conflicts with another"), "{error}");
 }
 
-fn http_mcp_server(name: &str, url: &str, enabled: bool) -> AgentMcpServer {
+pub(super) fn http_mcp_server(name: &str, url: &str, enabled: bool) -> AgentMcpServer {
     AgentMcpServer {
         name: name.into(),
         description: format!("{name} tools"),
@@ -3268,7 +3303,14 @@ async fn integrations_list_and_refuse_what_cannot_be_enabled() {
     let ids: Vec<&str> = cards.iter().map(|card| card.id.as_str()).collect();
     assert_eq!(
         ids,
-        ["cua-driver", "codex", "claude", "grok", "antigravity"]
+        [
+            "cua-driver",
+            "codex",
+            "claude",
+            "grok",
+            "antigravity",
+            "maple"
+        ]
     );
     // Built-in CUA reads as this device has it: not available without the
     // SDK, and needing setup until every permission is granted.
@@ -4439,4 +4481,19 @@ async fn an_older_builds_saved_model_is_adopted_as_the_pick_once() {
         harness.handle.model_choice().await.unwrap().as_deref(),
         Some("kimi-k3")
     );
+}
+
+#[tokio::test]
+async fn earlier_built_in_defaults_are_not_adopted_as_explicit_picks() {
+    for legacy_default in ["glm-5-3", "deepseek-v4-1-flash", DEFAULT_AGENT_MODEL] {
+        let harness = Harness::new().await;
+        let mut config = harness.handle.load_config().await.unwrap();
+        config.default_model = legacy_default.into();
+        harness.handle.save_config(config).await.unwrap();
+        assert_eq!(
+            harness.handle.model_choice().await.unwrap(),
+            None,
+            "{legacy_default} is a built-in default, not an explicit pick"
+        );
+    }
 }

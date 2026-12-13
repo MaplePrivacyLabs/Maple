@@ -108,6 +108,7 @@ After approved PCR publication, hand the deployment operators the reviewed
 source commit, immutable Nix output directory and EIF SHA-256. The deployment
 side uses the read-only `scripts/pcr_compatibility.py artifact` command to
 check a clean matching checkout, signed approval, measurements and bytes
-before remote operations. It does not rebuild or sign. Source provenance and publication at both public
-URLs remain operator-reviewed gates; the signature does not authenticate a
-commit or the artifact's build provenance.
+before remote operations. It does not rebuild or sign. Review build provenance
+separately and [verify publication](../docs/pcr-compatibility.md#verify-publication-before-deployment)
+at the approved commit and on `master`. The PCR signature alone authenticates
+neither the source commit nor build provenance.

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Develop Maple SDKs"
+  short_description: "Build and verify TypeScript, React and Rust SDKs"
+  default_prompt: "Use $develop-opensecret-sdk to update the SDK and check affected consumers."

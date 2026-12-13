@@ -1,4 +1,4 @@
 interface:
-  display_name: "Release Maple"
-  short_description: "Prepare Maple releases and authorized store handoffs"
-  default_prompt: "Use $release-maple to prepare or verify the explicitly requested Maple release or store handoff."
+  display_name: "Release Maple Research"
+  short_description: "Prepare Research releases and store handoffs"
+  default_prompt: "Use $release-maple to prepare or verify the requested Research release or store handoff."

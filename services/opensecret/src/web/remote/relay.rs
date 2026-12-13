@@ -1,6 +1,9 @@
 //! Stock iroh-relay 1.3 HTTP admission. This service credential is never in a
 //! desktop build. The relay supplies the endpoint identity it authenticated.
-use crate::{db::DBConnection, AppMode, AppState, AwsCredentialManager, Error};
+use crate::{
+    db::DBConnection, models::users::User, remote_enrollment::Binding,
+    web::dev_spend_gate::verified_user_is_internal, AppMode, AppState, AwsCredentialManager, Error,
+};
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
@@ -10,11 +13,15 @@ use axum::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const PURPOSE: &str = "maple-remote-relay-admission-v1";
+const RELAY_TIMEOUT: Duration = Duration::from_secs(2);
+static RELAY_CAPACITY: Semaphore = Semaphore::const_new(16);
 
 pub(crate) fn router(state: Arc<AppState>) -> Router<()> {
     Router::new()
@@ -106,28 +113,58 @@ fn authorized(headers: &HeaderMap, expected: Option<&str>) -> bool {
         )
 }
 
-pub(crate) fn registered(state: &AppState, endpoint: &str) -> bool {
-    if super::public_key(endpoint).is_err() {
-        return false;
+/// Authenticate the bounded candidate set before looking up any account.
+/// The relay proves one endpoint, not which owner to charge if it is ambiguous.
+pub(crate) fn registered_owner(state: &AppState, endpoint: &str) -> Option<(User, i64)> {
+    let rows = state.db.remote_relay_candidates(endpoint).ok()?;
+    let deployment = state.app_mode.to_string();
+    let now = chrono::Utc::now().timestamp();
+    let mut leases = rows.iter().filter_map(|row| {
+        let expected = Binding {
+            account: row.user_id,
+            project: row.project_id,
+            deployment: &deployment,
+            kind: "device",
+            id: endpoint,
+        };
+        let device = expected
+            .open::<super::types::RemoteDevice>(&state.enclave_key, &row.ciphertext)
+            .ok()?;
+        (device.endpoint == endpoint && device.expires_at > now).then_some((
+            row.user_id,
+            row.project_id,
+            device.expires_at,
+        ))
+    });
+    let (owner, project, expires_at) = leases.next()?;
+    if leases.next().is_some() {
+        return None;
     }
-    let Ok(rows) = state.db.remote_relay_candidates(endpoint) else {
+    let user = state.auth_user(owner).ok()?;
+    (user.uuid == owner && user.project_id == project).then_some((user, expires_at))
+}
+
+async fn registered(state: Arc<AppState>, endpoint: String) -> bool {
+    let Ok(permit) = RELAY_CAPACITY.try_acquire() else {
         return false;
     };
-    for row in rows {
-        let Ok(user) = state.db.get_user_by_uuid(row.user_id) else {
-            continue;
-        };
-        let deployment = state.app_mode.to_string();
-        let expected = super::binding(&user, &deployment, "device", endpoint);
-        if let Ok(device) =
-            expected.open::<super::types::RemoteDevice>(&state.enclave_key, &row.ciphertext)
-        {
-            if device.endpoint == endpoint && device.expires_at > chrono::Utc::now().timestamp() {
-                return true;
-            }
-        }
+    // Keep the permit in the blocking task if a slow DB outlives the request.
+    let worker = state.clone();
+    let Ok(Some((user, expires_at, _permit))) = tokio::task::spawn_blocking(move || {
+        let (user, expires_at) = registered_owner(&worker, &endpoint)?;
+        worker.rate_limits.relay_account.check(user.uuid).ok()?;
+        super::require_eligible_account(&worker, &user).ok()?;
+        Some((user, expires_at, permit))
+    })
+    .await
+    else {
+        return false;
+    };
+    if state.app_mode == AppMode::Dev && !verified_user_is_internal(&state, &user).await {
+        return false;
     }
-    false
+    super::require_paid_plan(&state, user.uuid).await.is_ok()
+        && expires_at > chrono::Utc::now().timestamp()
 }
 
 async fn access(
@@ -137,18 +174,19 @@ async fn access(
     if !authorized(
         &headers,
         state.remote_relay_token.as_deref().map(|s| s.as_str()),
-    ) {
+    ) || state.rate_limits.relay_service.check(Uuid::nil()).is_err()
+    {
         return (StatusCode::FORBIDDEN, "false");
     }
     // Pinned to the actual 1.3.0 executable, whose header is X-Iroh-NodeId.
     let Some(endpoint) = headers
         .get("X-Iroh-NodeId")
         .and_then(|v| v.to_str().ok())
-        .map(str::to_owned)
+        .filter(|endpoint| super::public_key(endpoint).is_ok())
     else {
         return (StatusCode::FORBIDDEN, "false");
     };
-    let allowed = tokio::task::spawn_blocking(move || registered(&state, &endpoint))
+    let allowed = tokio::time::timeout(RELAY_TIMEOUT, registered(state, endpoint.to_owned()))
         .await
         .unwrap_or(false);
     if allowed {

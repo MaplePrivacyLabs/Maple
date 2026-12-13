@@ -1,14 +1,14 @@
 //! Thin wrapper around tiktoken for fast, cached token counting.
 
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 use tiktoken_rs::cl100k_base;
 
 use crate::model_config::model_context_window;
 
 /// Cached encoder – created once per process.
 /// No mutex needed: CoreBPE is immutable and thread-safe.
-static ENCODER: Lazy<tiktoken_rs::CoreBPE> =
-    Lazy::new(|| cl100k_base().expect("init cl100k encoder"));
+static ENCODER: LazyLock<tiktoken_rs::CoreBPE> =
+    LazyLock::new(|| cl100k_base().expect("init cl100k encoder"));
 
 /// Longest run without whitespace that is encoded in one go. BPE merging is quadratic in
 /// the length of a run: a 200k-character "word" takes about 16 s unsplit and under 100 ms in
@@ -102,8 +102,9 @@ mod tests {
         assert_eq!(model_max_ctx("gemma4-31b"), 262_144);
         assert_eq!(model_max_ctx("glm-5-3"), 262_144);
         assert_eq!(model_max_ctx("glm-5-3-flash"), 1_048_576);
-        assert_eq!(model_max_ctx("kimi-k3-1-pro"), 262_144);
+        assert_eq!(model_max_ctx("kimi-k3-1-pro"), 1_048_576);
         assert_eq!(model_max_ctx("inkling-2-small"), 524_288);
+        assert_eq!(model_max_ctx("inkling-2-small-uncensored"), 1_048_576);
         assert_eq!(model_max_ctx("deepseek-v4-1-flash"), 1_048_576);
         assert_eq!(model_max_ctx("auto:quick"), 1_048_576);
         assert_eq!(model_max_ctx("auto:powerful"), 262_144);
