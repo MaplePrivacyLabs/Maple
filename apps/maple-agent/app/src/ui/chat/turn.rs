@@ -710,7 +710,7 @@ const QUIET_CHUNK_OPACITY: f32 = 0.5;
 /// around it until the pointer or the keyboard reaches it. One that reports
 /// a state, is open, or belongs to the turn still running stays at full
 /// strength.
-pub(super) fn chunk_rest_opacity(open: bool, state: Option<step::StepState>, live: bool) -> f32 {
+fn chunk_rest_opacity(open: bool, state: Option<step::StepState>, live: bool) -> f32 {
     if open || live || state.is_some() {
         1.
     } else {
@@ -722,16 +722,17 @@ pub(super) fn render_chunk(
     lead: &str,
     chunk: &Chunk,
     open: bool,
+    // The run on screen is working on this chunk's turn.
     live: bool,
-    // A folded header shows a waiting or locally settled call's effective
-    // state, rather than the raw status of an apparently failed refusal.
-    outcome: Option<step::StepState>,
+    // What the folded header reports: a waiting or locally settled call's
+    // effective state, rather than the raw status of an apparently failed
+    // refusal.
+    state: Option<step::StepState>,
     chat: &gpui::WeakEntity<ChatScreen>,
     messages: &MessageCache,
 ) -> Div {
     let label = messages.get("chat-activity-steps", [("count", chunk.count().into())]);
     let summary = (!open).then(|| chunk.latest_summary()).flatten();
-    let state = outcome.or_else(|| chunk.state(live));
     // A real outcome stays visible; only generic running gives way to the
     // model's more useful description of the latest available activity.
     let status = state
@@ -755,7 +756,7 @@ pub(super) fn render_chunk(
                 .text_color(gpui::rgb(ink))
                 .child(gpui::text!(tr(key)))
         });
-    let quiet = Some(chunk_rest_opacity(open, state, live));
+    let quiet = chunk_rest_opacity(open, state, live);
     let debug = format!("activity-chunk-{lead}");
     let target = chat.clone();
     let key = lead.to_owned();
@@ -862,32 +863,29 @@ impl ChatScreen {
     /// Whether the run on screen is working on the turn led by the row at
     /// `lead`. Until a new run's first row lands the last turn is an
     /// earlier one, and the line waits in the slot instead. A window that
-    /// is paged back in history, or still lacks the run's newest rows,
-    /// does not hold the turn the run works on at all.
-    pub(super) fn turn_runs(&self, lead: usize) -> bool {
+    /// is paged back in history does not hold the turn the run works on.
+    pub(super) fn turn_active(&self, lead: usize) -> bool {
         self.turns.tail().is_some_and(|turn| lead >= turn)
             && self.is_run_active()
             && !self.awaiting_first_token
             && !self.pages.after
-            && !self.pages.has_live_gap()
+    }
+
+    /// Whether the run is working on the turn led by the row at `lead` and
+    /// the window holds all of that turn's rows. One that still lacks some
+    /// of the run's rows cannot tell what is still running.
+    pub(super) fn turn_runs(&self, lead: usize) -> bool {
+        self.turn_active(lead) && !self.pages.has_live_gap()
     }
 
     /// The line of the turn led by the row at `lead`.
     pub(super) fn turn_line(&self, lead: usize, still: bool) -> Line {
-        if self.turn_runs(lead) {
-            return self.live_line(still);
-        }
-        if self.turns.tail().is_some_and(|turn| lead >= turn)
-            && self.is_run_active()
-            && !self.awaiting_first_token
-            && !self.pages.after
-            && self.pages.has_live_gap()
-        {
+        if self.turn_active(lead) {
             // The host can omit older live rows while retaining the newest.
-            // Show undetermined active work, not a completed turn with an
-            // unknown duration. A newly Started run still waiting for its
+            // Then show undetermined active work, not a completed turn with
+            // an unknown duration. A newly Started run still waiting for its
             // user row, or a paged-back historical tail, must not borrow it.
-            return self.live_line(true);
+            return self.live_line(still || self.pages.has_live_gap());
         }
         Line::Done {
             worked: self

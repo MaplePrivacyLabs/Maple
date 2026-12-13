@@ -1052,11 +1052,32 @@ pub fn pulse(phase: f32, shift: f32, low: f32, high: f32) -> f32 {
     low + (high - low) * wave
 }
 
-// Background and visibility on one control are separate values with
+// A control's background and its opacity are separate values with
 // separate targets under the same element id.
 struct HoverPlate(Tween);
-struct Reveal(Tween);
-struct QuietRest(Tween);
+struct Opacity(Tween);
+
+/// How a control's opacity moves.
+#[derive(Clone, Copy)]
+enum Fade {
+    /// Shown or hidden, fading between the two.
+    Reveal(bool),
+    /// At this opacity at rest, and full under the pointer.
+    Quiet(f32),
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The opacity each faded control was last painted at, by its id.
+    static PAINTED_OPACITY: RefCell<std::collections::HashMap<String, f32>> =
+        RefCell::default();
+}
+
+/// The opacity the faded control with this id was last painted at.
+#[cfg(test)]
+pub fn painted_opacity(id: &str) -> Option<f32> {
+    PAINTED_OPACITY.with(|painted| painted.borrow().get(id).copied())
+}
 
 /// The color `amount` of the way from `from` to `to`. Premultiplied RGB
 /// avoids a dark flash when fading from transparent.
@@ -1135,8 +1156,7 @@ fn hover_background(
         rest,
         hover,
         highlighted: None,
-        revealed: None,
-        quiet: None,
+        fade: None,
         instant: false,
         #[cfg(test)]
         observed: None,
@@ -1150,9 +1170,7 @@ pub struct HoverBackground {
     rest: gpui::Hsla,
     hover: gpui::Hsla,
     highlighted: Option<bool>,
-    revealed: Option<bool>,
-    /// Opacity at rest; the pointer eases it to full on the hover tween.
-    quiet: Option<f32>,
+    fade: Option<Fade>,
     instant: bool,
     #[cfg(test)]
     observed: Option<std::rc::Rc<RefCell<gpui::Fill>>>,
@@ -1178,17 +1196,18 @@ impl HoverBackground {
     /// Fade visibility in place, keeping the control's hitbox and layout.
     /// Native focus styles can still reveal a keyboard target immediately.
     pub fn revealed(mut self, visible: bool) -> Self {
-        self.revealed = Some(visible);
+        self.fade = Some(Fade::Reveal(visible));
         self
     }
 
     /// Rest at `opacity` and ease to full under the pointer with the
     /// background, for a control that should recede until it is wanted.
     /// A new level eases down on `HOVER` and comes back up at once. Pair it
-    /// with `.focus_visible(|style| style.opacity(1.))` so the keyboard
-    /// finds it at full strength too.
-    pub fn quiet(mut self, opacity: Option<f32>) -> Self {
-        self.quiet = opacity;
+    /// with `.focus_visible(|style| widgets::focus_ring(style).opacity(1.))`
+    /// so the keyboard finds it at full strength too. It replaces
+    /// `revealed`: a control has one opacity.
+    pub fn quiet(mut self, opacity: f32) -> Self {
+        self.fade = Some(Fade::Quiet(opacity));
         self
     }
 
@@ -1303,43 +1322,34 @@ impl Element for HoverBackground {
             },
         );
         self.element.style().background = Some(mix(self.rest, self.hover, amount).into());
-        let quiet_animating = if let Some(target) = self.quiet {
-            let (rest, moving) = window.with_element_state(
-                id.expect("quiet controls have an id"),
-                |state: Option<QuietRest>, _| {
-                    // A control mounts at its level. It recedes on `HOVER`,
-                    // and comes back to full at once: a state worth seeing
-                    // must not trail in.
-                    let mut state = state.unwrap_or_else(|| QuietRest(Tween::new(target)));
-                    if target > state.0.target() {
+        let fading = if let Some(fade) = self.fade {
+            let quiet = matches!(fade, Fade::Quiet(_));
+            let (target, lift) = match fade {
+                Fade::Reveal(visible) => (if visible { 1. } else { 0. }, 0.),
+                Fade::Quiet(level) => (level, amount),
+            };
+            let (opacity, moving) = window.with_element_state(
+                id.expect("faded controls have an id"),
+                |state: Option<Opacity>, _| {
+                    // A control mounts at its opacity rather than fading in.
+                    let mut state = state.unwrap_or_else(|| Opacity(Tween::new(target)));
+                    // A quiet control comes back to full at once, since a
+                    // state worth seeing must not trail in. Under the
+                    // pointer it is full whatever its level, so a new level
+                    // settles there without a frame.
+                    if quiet && (target > state.0.target() || amount >= 1.) {
                         state.0 = Tween::new(target);
                     }
                     let frame = state.0.step(target, HOVER, now, reduced);
                     (frame, state)
                 },
             );
-            self.element.style().opacity = Some(rest + (1. - rest) * amount);
+            self.element.style().opacity = Some(opacity + (1. - opacity) * lift);
             moving
         } else {
             false
         };
-        let reveal_animating = if let Some(visible) = self.revealed {
-            let target = if visible { 1. } else { 0. };
-            let (opacity, animating) = window.with_element_state(
-                id.expect("revealed controls have an id"),
-                |state: Option<Reveal>, _| {
-                    // An initially visible control should not fade in on mount.
-                    let mut state = state.unwrap_or_else(|| Reveal(Tween::new(target)));
-                    let frame = state.0.step(target, HOVER, now, reduced);
-                    (frame, state)
-                },
-            );
-            self.element.style().opacity = Some(opacity);
-            animating
-        } else {
-            false
-        };
-        if animating || reveal_animating || quiet_animating {
+        if animating || fading {
             window.request_animation_frame();
         }
         if self.highlighted.is_none()
@@ -1365,15 +1375,23 @@ impl Element for HoverBackground {
                 .unwrap_or_default();
         }
         #[cfg(test)]
-        if let Some(observed) = &self.observed_opacity {
+        if self.fade.is_some() || self.observed_opacity.is_some() {
             use gpui::InteractiveElement;
-            observed.set(
-                self.element
-                    .interactivity()
-                    .compute_style(id, hitbox.as_ref(), window, cx)
-                    .opacity
-                    .unwrap_or(1.),
-            );
+            let opacity = self
+                .element
+                .interactivity()
+                .compute_style(id, hitbox.as_ref(), window, cx)
+                .opacity
+                .unwrap_or(1.);
+            if let Some(observed) = &self.observed_opacity {
+                observed.set(opacity);
+            }
+            if self.fade.is_some()
+                && let Some(name) = Element::id(&self.element)
+            {
+                PAINTED_OPACITY
+                    .with(|painted| painted.borrow_mut().insert(name.to_string(), opacity));
+            }
         }
     }
 }
@@ -1760,68 +1778,64 @@ mod hover_tests {
         set_test_now(None);
     }
 
+    /// Pins the clock for one test and lets it go after, pass or fail.
+    struct PinnedNow(Instant);
+    impl PinnedNow {
+        fn start() -> Self {
+            let now = Instant::now();
+            set_test_now(Some(now));
+            Self(now)
+        }
+        fn advance(&mut self, by: Duration) {
+            self.0 += by;
+            set_test_now(Some(self.0));
+        }
+    }
+    impl Drop for PinnedNow {
+        fn drop(&mut self) {
+            set_test_now(None);
+        }
+    }
+
     /// A quiet control rests dim, eases to full under the pointer and back
-    /// on the hover tween, and the keyboard finds it at full strength.
+    /// on the hover tween, comes back to full at once for a state worth
+    /// seeing, settles at once under reduced motion, and the keyboard finds
+    /// it at full strength.
     #[gpui::test]
     fn quiet_rests_dim_and_comes_up_under_the_pointer_and_focus(cx: &mut gpui::TestAppContext) {
         use gpui::{Modifiers, div, prelude::*, px};
-        use std::{cell::Cell, rc::Rc};
         struct Host {
             level: f32,
-            now: Instant,
             focus: gpui::FocusHandle,
-            observed: Rc<Cell<f32>>,
         }
         impl gpui::Render for Host {
             fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
-                let mut button = super::super::widgets::secondary_button("quiet-test")
+                let button = super::super::widgets::secondary_button("quiet-test")
                     .debug_selector(|| "quiet-test".into())
                     .track_focus(&self.focus)
-                    .focus_visible(|style| style.opacity(1.))
-                    .quiet(Some(self.level))
+                    .focus_visible(|style| super::super::widgets::focus_ring(style).opacity(1.))
+                    .quiet(self.level)
                     .child("Steps");
-                button.observed_opacity = Some(self.observed.clone());
-                set_test_now(Some(self.now));
                 div().size_full().p(px(20.)).child(button)
             }
         }
-        let observed = Rc::new(Cell::new(0.));
+        let mut clock = PinnedNow::start();
         cx.update(|cx| cx.set_reduce_motion(false));
         let (host, cx) = cx.add_window_view(|_, cx| Host {
             level: 0.5,
-            now: Instant::now(),
             focus: cx.focus_handle(),
-            observed: observed.clone(),
         });
         cx.run_until_parked();
-        assert_eq!(observed.get(), 0.5, "rests dim, with no fade on mount");
-        let frame_after = |duration, cx: &mut gpui::VisualTestContext| {
-            host.update(cx, |host, cx| {
-                host.now += duration;
-                cx.notify();
-            });
-            cx.update(|window, cx| {
-                window.simulate_next_frame(cx);
-            });
+        let opacity = || painted_opacity("quiet-test").unwrap();
+        assert_eq!(opacity(), 0.5, "rests dim, with no fade on mount");
+        // Delivers the frame the last paint asked for, `by` later, and
+        // returns how many it asked for; nothing else repaints.
+        let mut frame_after = |by, cx: &mut gpui::VisualTestContext| {
+            clock.advance(by);
+            let frames = cx.update(|window, cx| window.simulate_next_frame(cx));
             cx.run_until_parked();
+            frames
         };
-        let bounds = cx.debug_bounds("quiet-test").unwrap();
-        cx.simulate_mouse_move(bounds.center(), None, Modifiers::default());
-        assert!(observed.get() < 1., "the pointer eases it up, not a snap");
-        frame_after(HOVER.settle / 4, cx);
-        assert!(observed.get() > 0.5 && observed.get() < 1.);
-        frame_after(HOVER.settle, cx);
-        assert_eq!(observed.get(), 1.);
-        cx.simulate_mouse_move(
-            bounds.bottom_right() + gpui::point(px(40.), px(40.)),
-            None,
-            Modifiers::default(),
-        );
-        frame_after(HOVER.settle * 2, cx);
-        assert_eq!(observed.get(), 0.5, "eases back when the pointer leaves");
-
-        // A state worth seeing brings it to full at once; settling again
-        // recedes on the hover token instead of snapping.
         let set_level = |level, cx: &mut gpui::VisualTestContext| {
             host.update(cx, |host, cx| {
                 host.level = level;
@@ -1829,22 +1843,67 @@ mod hover_tests {
             });
             cx.run_until_parked();
         };
+        let idle = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| window.simulate_next_frame(cx)) == 0
+        };
+        let bounds = cx.debug_bounds("quiet-test").unwrap();
+        let outside = bounds.bottom_right() + gpui::point(px(40.), px(40.));
+        cx.simulate_mouse_move(bounds.center(), None, Modifiers::default());
+        assert!(opacity() < 1., "the pointer eases it up, not a snap");
+        assert!(frame_after(HOVER.settle / 4, cx) > 0);
+        assert!(opacity() > 0.5 && opacity() < 1.);
+        frame_after(HOVER.settle, cx);
+        assert_eq!(opacity(), 1.);
+        assert!(idle(cx));
+
+        // Folded under the pointer it is full either way, so the new level
+        // settles without asking for frames; leaving eases it down.
         set_level(1., cx);
-        assert_eq!(observed.get(), 1., "comes back to full at once");
         set_level(0.5, cx);
-        assert!(observed.get() > 0.5, "recedes without a snap");
-        frame_after(HOVER.settle / 4, cx);
-        assert!(observed.get() > 0.5 && observed.get() < 1.);
+        assert_eq!(opacity(), 1.);
+        assert!(idle(cx), "no frames for a change that does not show");
+        cx.simulate_mouse_move(outside, None, Modifiers::default());
+        assert!(frame_after(HOVER.settle / 4, cx) > 0);
+        assert!(opacity() > 0.5 && opacity() < 1., "eases back as it leaves");
         frame_after(HOVER.settle * 2, cx);
-        assert_eq!(observed.get(), 0.5);
-        assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
+        assert_eq!(opacity(), 0.5);
+        assert!(idle(cx));
+
+        // A state worth seeing brings it to full at once, even mid-way
+        // down; settling again recedes on the hover token by itself.
+        set_level(1., cx);
+        assert_eq!(opacity(), 1., "comes back to full at once");
+        set_level(0.5, cx);
+        assert!(opacity() > 0.5, "recedes without a snap");
+        assert!(
+            frame_after(HOVER.settle / 4, cx) > 0,
+            "the recede asks for frames"
+        );
+        assert!(opacity() > 0.5 && opacity() < 1.);
+        set_level(1., cx);
+        assert_eq!(opacity(), 1., "interrupted, it comes back at once");
+        set_level(0.5, cx);
+        assert!(frame_after(HOVER.settle / 4, cx) > 0);
+        assert!(frame_after(HOVER.settle * 2, cx) > 0);
+        assert_eq!(opacity(), 0.5);
+        assert!(idle(cx), "and goes idle once it arrives");
+
+        // Reduced motion settles every change at once.
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        set_level(1., cx);
+        set_level(0.5, cx);
+        assert_eq!(opacity(), 0.5);
+        cx.simulate_mouse_move(bounds.center(), None, Modifiers::default());
+        assert_eq!(opacity(), 1.);
+        cx.simulate_mouse_move(outside, None, Modifiers::default());
+        assert_eq!(opacity(), 0.5);
+        assert!(idle(cx));
 
         let focus = host.update(cx, |host, _| host.focus.clone());
         cx.simulate_keystrokes("tab");
         cx.update(|window, cx| focus.focus(window, cx));
         cx.run_until_parked();
-        assert_eq!(observed.get(), 1., "keyboard focus shows it at full");
-        set_test_now(None);
+        assert_eq!(opacity(), 1., "keyboard focus shows it at full");
     }
 
     #[gpui::test]

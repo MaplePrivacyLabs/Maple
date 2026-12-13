@@ -141,8 +141,10 @@ appear only after 300 ms, so fast loads never flash a spinner.
   background in the app goes through it. Keep native `.hover()` for the
   cursor and text colour, and native `.active()` for press feedback.
   `motion::reveal(element, visible)` fades a control in and out in place.
-  `.quiet(Some(opacity))` rests a control at that opacity and eases it to
-  full with the hover plate; pair it with `.focus_visible(|s| s.opacity(1.))`.
+  `.quiet(opacity)` rests a control at that opacity and eases it to full
+  with the hover plate; pair it with
+  `.focus_visible(|s| widgets::focus_ring(s).opacity(1.))` so keyboard focus
+  keeps its ring. A control has one opacity: `quiet` or `revealed`.
 - `unfold(id, open, content)` opens content in place: its box eases between
   nothing and the content's height while the content fades, so what follows
   glides, and it folds away the same way. Use it for in-flow content a
