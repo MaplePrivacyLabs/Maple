@@ -510,7 +510,11 @@ impl Drop for OAuthAttemptGuard<'_> {
 impl LocalBackend {
     #[cfg(test)]
     pub(crate) fn isolated_for_test(root: &std::path::Path) -> Self {
-        let api_url = "http://127.0.0.1:1".to_string();
+        Self::isolated_for_test_with_api_url(root, "http://127.0.0.1:1".to_string())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn isolated_for_test_with_api_url(root: &std::path::Path, api_url: String) -> Self {
         let store = Arc::new(
             maple_agent::store::Store::open(maple_agent::store::StorePaths::new(root.join("data")))
                 .unwrap(),

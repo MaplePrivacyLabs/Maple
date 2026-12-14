@@ -1093,4 +1093,345 @@ mod tests {
 
         server_handle.abort();
     }
+
+    /// Full live end-to-end Dev qualification against `https://exe.dev/exec`
+    /// and Dev OpenSecret (`https://enclave.secretgpt.ai`).
+    ///
+    /// Requires compiling with `MAPLE_RELEASE_PROFILE=dev` and
+    /// `VITE_OPEN_SECRET_PCR_ENVIRONMENT=development` and supplying:
+    /// - `EXEDEV_API_KEY` (via secretspec / BWS)
+    /// - `DEV_TEST_EMAIL`, `DEV_TEST_PASSWORD` (via secretspec / BWS)
+    /// - `MAPLE_QUAL_ARTIFACT_URL` (short-lived pre-signed HTTPS URL to CI
+    ///   `maple-agent-dev-linux-x86_64-unsigned` zip)
+    #[tokio::test]
+    #[ignore = "live Dev qualification against exe.dev and enclave.secretgpt.ai"]
+    async fn live_dev_exedev_full_lifecycle() {
+        let exe_token = std::env::var("EXEDEV_API_KEY").expect("EXEDEV_API_KEY env var");
+        let email = std::env::var("DEV_TEST_EMAIL").expect("DEV_TEST_EMAIL env var");
+        let password = std::env::var("DEV_TEST_PASSWORD").expect("DEV_TEST_PASSWORD env var");
+        let artifact_url =
+            std::env::var("MAPLE_QUAL_ARTIFACT_URL").expect("MAPLE_QUAL_ARTIFACT_URL env var");
+        let api_url = std::env::var("MAPLE_API_URL")
+            .unwrap_or_else(|_| "https://enclave.secretgpt.ai".to_owned());
+
+        let temp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(LocalBackend::isolated_for_test_with_api_url(
+            temp.path(),
+            api_url.clone(),
+        ));
+        let store = backend.store().unwrap().clone();
+        let (events, _) = tokio::sync::broadcast::channel(64);
+        let receipts = Arc::new(crate::host::receipts::Receipts::new(Arc::clone(&store)));
+        let remote = RemoteManager::new(Arc::clone(&backend), events, receipts);
+        let manager = Arc::new(Manager::new(Arc::clone(&backend), Arc::clone(&remote)));
+
+        // Step 1: Sign in controller against live Dev Nitro OpenSecret.
+        let login_snap = backend
+            .login(email, password)
+            .await
+            .expect("Dev OpenSecret login failed");
+        let user_id = login_snap.user_id.clone();
+        eprintln!("[qual 1/9] Controller signed in to Dev OpenSecret");
+
+        // Step 2: Save and verify exe.dev token via SandboxManager.
+        let provider_status = manager
+            .exe_save_token(&exe_token)
+            .await
+            .expect("exe_save_token failed");
+        assert!(provider_status.connected);
+        eprintln!(
+            "[qual 2/9] exe.dev verified (mode={:?}, label={:?})",
+            provider_status.auth_mode, provider_status.account_label
+        );
+
+        let cred = ExeDevCredential::from_exe1_token(&exe_token).unwrap();
+        let provider = ExeDevProvider::new(cred).unwrap();
+
+        let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let vm_name = format!("m2-dev-qual-{suffix}");
+        let snap = provider
+            .create_resource(Some(&vm_name))
+            .await
+            .expect("create_resource failed");
+        let resource_key = snap.resource_key.clone();
+        eprintln!(
+            "[qual 3/9] Provisioned exe.dev VM resource_key={resource_key} region={:?}",
+            snap.region_display
+        );
+
+        // Run the rest inside an async block so we ALWAYS destroy the VM in cleanup.
+        let body_result: Result<(), String> = async {
+            provider
+                .wait_for_ssh_ready(&resource_key, Duration::from_secs(90))
+                .await?;
+            // Stage the CI-built Dev Linux x86_64 bundle + systemd unit.
+            let stage_script = format!(
+                r#"set -euo pipefail
+WORK="$(mktemp -d /tmp/maple-qual-XXXXXX)"
+trap 'rm -rf "$WORK"' EXIT
+curl -fsSL {url} -o "$WORK/bundle.zip"
+python3 -c 'import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$WORK/bundle.zip" "$WORK/unpacked"
+cd "$WORK/unpacked"
+sha256sum -c SHA256SUMS
+TAR="$(ls maple-agent-dev-*-linux-x86_64.tar.gz | head -n 1)"
+ROOT="$HOME/.local/share/maple-work"
+mkdir -p "$ROOT/releases"
+STAGE="$(mktemp -d "$ROOT/releases/.stage-XXXXXX")"
+tar -xzf "$TAR" -C "$STAGE"
+APPRUN="$(find "$STAGE" -maxdepth 3 -name AppRun -type f | head -n 1)"
+test -n "$APPRUN"
+chmod +x "$APPRUN"
+RELEASE_DIR="$(dirname "$APPRUN")"
+ln -sfn "$RELEASE_DIR" "$ROOT/current"
+USER_NAME="$(id -un)"
+HOME_DIR="$HOME"
+sudo tee /etc/systemd/system/maple-work-host.service >/dev/null <<UNIT
+[Unit]
+Description=Maple Work Managed Host
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=$USER_NAME
+WorkingDirectory=$HOME_DIR
+Environment="HOME=$HOME_DIR"
+Environment="XDG_DATA_HOME=$HOME_DIR/.local/share"
+Environment="MAPLE_API_URL={api}"
+ExecStart=$HOME_DIR/.local/share/maple-work/current/AppRun host serve
+ExecStop=$HOME_DIR/.local/share/maple-work/current/AppRun host stop
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+sudo systemctl daemon-reload
+"$ROOT/current/AppRun" --version
+"$ROOT/current/AppRun" --build-info
+"#,
+                url = maple_agent::sandbox::bootstrap::shell_quote(&artifact_url),
+                api = api_url,
+            );
+            let out = provider
+                .exec_guest(&resource_key, &stage_script, Duration::from_secs(180))
+                .await?;
+            if out.exit_code != 0 {
+                return Err(format!(
+                    "stage bundle failed (exit {}): stderr={} stdout={}",
+                    out.exit_code, out.stderr, out.stdout
+                ));
+            }
+            eprintln!("[qual 4/9] Staged CI Dev Linux bundle & systemd unit on VM");
+
+            // Discover VM via SandboxManager::list (persists into SQLite).
+            let listed = manager.list().await?;
+            let found = listed
+                .computers
+                .iter()
+                .find(|c| c.resource_key == resource_key)
+                .ok_or_else(|| "VM missing from SandboxManager::list".to_owned())?;
+            if found.power_state != ProviderPowerState::Running {
+                return Err(format!("Expected Running, got {:?}", found.power_state));
+            }
+
+            // Step 5: Two-phase managed-host PoP auth + systemd start + auto CPace pair!
+            let auth_res = manager
+                .action(SandboxActionRequest {
+                    provider_kind: SandboxProviderKind::ExeDev,
+                    resource_key: resource_key.clone(),
+                    action: SandboxAction::Reauthorize,
+                })
+                .await?;
+            let endpoint_id = auth_res
+                .computer
+                .as_ref()
+                .and_then(|c| c.linked_endpoint_id.clone())
+                .ok_or_else(|| "Reauthorize did not link endpoint_id".to_owned())?;
+            eprintln!(
+                "[qual 5/9] Managed-host Ed25519 PoP auth + systemd + CPace pairing succeeded (endpoint={}…)",
+                &endpoint_id[..12]
+            );
+
+            // Verify live encrypted Iroh connection to the exe.dev guest!
+            let peer_info = remote
+                .dispatch(Request {
+                    id: 1,
+                    method: "remote_peer_info".to_owned(),
+                    send_id: None,
+                    params: serde_json::json!([user_id, endpoint_id]),
+                })
+                .await?;
+            eprintln!("[qual 5b/9] Live Iroh remote_peer_info succeeded: {peer_info}");
+
+            // Check managed_work_host session appears in GET /v1/sessions.
+            let session = backend.remote_session(&user_id).await?;
+            let sessions = session
+                .list_sessions()
+                .await
+                .map_err(|e| format!("list_sessions failed: {e}"))?;
+            let managed_session = sessions
+                .iter()
+                .find(|s| {
+                    s.category == "managed_work_host"
+                        && s.revoked_at.is_none()
+                        && s.host_public_key
+                            .as_deref()
+                            .is_some_and(|k| k.eq_ignore_ascii_case(&endpoint_id))
+                })
+                .ok_or_else(|| "managed_work_host session missing from /v1/sessions".to_owned())?;
+            let managed_sid = uuid::Uuid::parse_str(&managed_session.session_id)
+                .map_err(|e| format!("Invalid session_id: {e}"))?;
+            let listed_after_auth = manager.list().await?;
+            let c_auth = listed_after_auth
+                .computers
+                .iter()
+                .find(|c| c.resource_key == resource_key)
+                .ok_or("VM missing after auth")?;
+            if c_auth.reauthorize_needed {
+                return Err("Expected reauthorize_needed == false after auth".into());
+            }
+
+            // Step 6: Pause -> Resume -> live Iroh reconnect.
+            manager
+                .action(SandboxActionRequest {
+                    provider_kind: SandboxProviderKind::ExeDev,
+                    resource_key: resource_key.clone(),
+                    action: SandboxAction::Pause,
+                })
+                .await?;
+            let resumed = manager
+                .action(SandboxActionRequest {
+                    provider_kind: SandboxProviderKind::ExeDev,
+                    resource_key: resource_key.clone(),
+                    action: SandboxAction::Resume,
+                })
+                .await?;
+            // Wait briefly for guest Iroh relay lease after resume.
+            let mut resumed_ok = Err("resume reconnect not attempted".to_owned());
+            for attempt in 0..8 {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                resumed_ok = remote
+                    .dispatch(Request {
+                        id: 2,
+                        method: "remote_peer_info".to_owned(),
+                        send_id: None,
+                        params: serde_json::json!([user_id, endpoint_id]),
+                    })
+                    .await;
+                if resumed_ok.is_ok() {
+                    break;
+                }
+            }
+            resumed_ok?;
+            eprintln!(
+                "[qual 6/9] Pause -> Resume (cold_booted={:?}) -> live Iroh reconnect succeeded",
+                resumed.cold_booted
+            );
+
+            // Step 7: Graceful Restart -> systemd cold-boot restore of managed_work_host PoP creds -> live Iroh reconnect!
+            manager
+                .action(SandboxActionRequest {
+                    provider_kind: SandboxProviderKind::ExeDev,
+                    resource_key: resource_key.clone(),
+                    action: SandboxAction::Restart,
+                })
+                .await?;
+            let mut restart_ok = Err("restart reconnect not attempted".to_owned());
+            for attempt in 0..10 {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                restart_ok = remote
+                    .dispatch(Request {
+                        id: 3,
+                        method: "remote_peer_info".to_owned(),
+                        send_id: None,
+                        params: serde_json::json!([user_id, endpoint_id]),
+                    })
+                    .await;
+                if restart_ok.is_ok() {
+                    break;
+                }
+            }
+            restart_ok?;
+            eprintln!("[qual 7/9] Graceful Restart -> systemd boot + ManagedWorkHost restore -> live Iroh reconnect succeeded");
+
+            // Step 8: Revoke managed-host session -> reauthorize_needed == true -> in-place Reauthorize!
+            session
+                .revoke_session(managed_sid)
+                .await
+                .map_err(|e| format!("revoke_session failed: {e}"))?;
+            let listed_revoked = manager.list().await?;
+            let c_revoked = listed_revoked
+                .computers
+                .iter()
+                .find(|c| c.resource_key == resource_key)
+                .ok_or("VM missing after revoke")?;
+            if !c_revoked.reauthorize_needed {
+                return Err("Expected reauthorize_needed == true after revoking managed-host session".into());
+            }
+            let reauth = manager
+                .action(SandboxActionRequest {
+                    provider_kind: SandboxProviderKind::ExeDev,
+                    resource_key: resource_key.clone(),
+                    action: SandboxAction::Reauthorize,
+                })
+                .await?;
+            let reauth_ep = reauth
+                .computer
+                .as_ref()
+                .and_then(|c| c.linked_endpoint_id.clone())
+                .ok_or("Missing endpoint_id after reauthorize")?;
+            if reauth_ep != endpoint_id {
+                return Err(format!(
+                    "In-place reauthorize changed endpoint_id ({endpoint_id} -> {reauth_ep})"
+                ));
+            }
+            let listed_reauthed = manager.list().await?;
+            let c_reauthed = listed_reauthed
+                .computers
+                .iter()
+                .find(|c| c.resource_key == resource_key)
+                .ok_or("VM missing after reauthorize")?;
+            if c_reauthed.reauthorize_needed {
+                return Err("Expected reauthorize_needed == false after reauthorize".into());
+            }
+            eprintln!("[qual 8/9] Revoke -> reauthorize_needed=true -> in-place Reauthorize (same endpoint) succeeded");
+
+            Ok(())
+        }
+        .await;
+
+        // Step 9: Unconditional teardown (Delete via SandboxManager + fallback provider rm).
+        let delete_res = manager
+            .action(SandboxActionRequest {
+                provider_kind: SandboxProviderKind::ExeDev,
+                resource_key: resource_key.clone(),
+                action: SandboxAction::Delete,
+            })
+            .await;
+        if delete_res.is_err() {
+            let _ = provider.delete_resource(&resource_key).await;
+        }
+        let _ = backend.logout_and_clear(&user_id).await;
+        remote.shutdown().await;
+
+        // Verify zero leftover maple-work VMs matching our test VM.
+        let remaining = provider.list_resources().await.unwrap_or_default();
+        assert!(
+            !remaining.iter().any(|r| r.resource_key == resource_key),
+            "Test VM {resource_key} was not cleaned up!"
+        );
+        eprintln!(
+            "[qual 9/9] Delete & clean teardown verified (remaining maple-work VMs: {})",
+            remaining.len()
+        );
+
+        body_result.expect("Live Dev exe.dev qualification failed");
+        delete_res.expect("SandboxManager Delete failed");
+    }
 }
