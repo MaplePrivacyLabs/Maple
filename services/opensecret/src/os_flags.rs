@@ -359,21 +359,35 @@ mod tests {
     async fn client_refuses_redirects_and_oversized_responses() {
         use axum::http::header;
 
+        let test_user = Uuid::new_v4();
+        let valid_flags =
+            format!(r#"{{"user_uuid":"{test_user}","flags":{{"{TEST_FLAG_KEY}":true}}}}"#);
+        let padded_valid_flags = format!(
+            "{}{}",
+            " ".repeat(MAX_FLAGS_RESPONSE_BYTES + 1 - valid_flags.len()),
+            valid_flags
+        );
+        assert!(padded_valid_flags.len() > MAX_FLAGS_RESPONSE_BYTES);
+        assert!(serde_json::from_str::<UserFlagsResponse>(&padded_valid_flags).is_ok());
+
         let redirect_target_hits = Arc::new(AtomicUsize::new(0));
         let hits = redirect_target_hits.clone();
         let app = Router::new()
             .route(
                 "/v1/users/:user_uuid/flags",
-                get(|Path(user_uuid): Path<Uuid>| async move {
-                    if user_uuid.is_nil() {
-                        (
-                            StatusCode::FOUND,
-                            [(header::LOCATION, "/stolen")],
-                            "redirecting",
-                        )
-                            .into_response()
-                    } else {
-                        (StatusCode::OK, "x".repeat(MAX_FLAGS_RESPONSE_BYTES + 1)).into_response()
+                get(move |Path(user_uuid): Path<Uuid>| {
+                    let padded_valid_flags = padded_valid_flags.clone();
+                    async move {
+                        if user_uuid.is_nil() {
+                            (
+                                StatusCode::FOUND,
+                                [(header::LOCATION, "/stolen")],
+                                "redirecting",
+                            )
+                                .into_response()
+                        } else {
+                            (StatusCode::OK, padded_valid_flags).into_response()
+                        }
                     }
                 }),
             )
@@ -404,10 +418,13 @@ mod tests {
         assert_eq!(redirect_target_hits.load(Ordering::SeqCst), 0);
 
         let big_err = client
-            .get_user_flags(Uuid::new_v4(), Some(&[TEST_FLAG_KEY]))
+            .get_user_flags(test_user, Some(&[TEST_FLAG_KEY]))
             .await
             .unwrap_err();
-        assert!(matches!(big_err, OsFlagsError::InvalidResponse(_)));
+        assert!(
+            matches!(&big_err, OsFlagsError::InvalidResponse(msg) if msg.contains("exceeds")),
+            "expected size-limit error, got {big_err:?}"
+        );
         server.abort();
     }
 

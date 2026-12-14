@@ -171,9 +171,47 @@ mod tests {
 
     #[tokio::test]
     async fn read_body_limited_enforces_exact_byte_bound() {
+        use axum::body::Body;
+        use futures_util::stream;
+
+        // 128 'a' bytes gzip-compressed (24 bytes on the wire -> expands past a
+        // 32-byte limit after reqwest transparent gzip decoding).
+        const GZIP_128_AS: &[u8] = &[
+            0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0x4b, 0x4c, 0x1c, 0x58,
+            0x00, 0x00, 0x8c, 0x36, 0x2b, 0xf1, 0x80, 0x00, 0x00, 0x00,
+        ];
+
         let app = Router::new()
             .route("/exact", get(|| async { "12345" }))
-            .route("/too-big", get(|| async { "123456" }));
+            .route("/too-big", get(|| async { "123456" }))
+            .route(
+                "/chunked-ok",
+                get(|| async {
+                    Body::from_stream(stream::iter([
+                        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"12")),
+                        Ok(bytes::Bytes::from_static(b"345")),
+                    ]))
+                }),
+            )
+            .route(
+                "/chunked-too-big",
+                get(|| async {
+                    Body::from_stream(stream::iter([
+                        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"123")),
+                        Ok(bytes::Bytes::from_static(b"456")),
+                    ]))
+                }),
+            )
+            .route(
+                "/gzip-too-big",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_ENCODING, "gzip")],
+                        GZIP_128_AS,
+                    )
+                }),
+            );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -197,6 +235,35 @@ mod tests {
         assert!(matches!(
             read_body_limited(too_big, 5).await,
             Err(BodyReadError::TooLarge { max_bytes: 5 })
+        ));
+
+        let chunked_ok = client
+            .get(format!("http://{address}/chunked-ok"))
+            .send()
+            .await
+            .unwrap();
+        assert!(chunked_ok.content_length().is_none());
+        assert_eq!(read_body_limited(chunked_ok, 5).await.unwrap(), b"12345");
+
+        let chunked_too_big = client
+            .get(format!("http://{address}/chunked-too-big"))
+            .send()
+            .await
+            .unwrap();
+        assert!(chunked_too_big.content_length().is_none());
+        assert!(matches!(
+            read_body_limited(chunked_too_big, 5).await,
+            Err(BodyReadError::TooLarge { max_bytes: 5 })
+        ));
+
+        let gzip_too_big = client
+            .get(format!("http://{address}/gzip-too-big"))
+            .send()
+            .await
+            .unwrap();
+        assert!(matches!(
+            read_body_limited(gzip_too_big, 32).await,
+            Err(BodyReadError::TooLarge { max_bytes: 32 })
         ));
         server.abort();
     }

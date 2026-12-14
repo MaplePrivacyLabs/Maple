@@ -2729,7 +2729,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn standard_request_strips_hop_headers_and_preserves_opaque_values() {
+    async fn standard_request_forwards_only_allowlisted_headers() {
         let (capture_tx, mut capture_rx) = mpsc::channel(1);
         let app = Router::new().route(
             "/v1/chat/completions",

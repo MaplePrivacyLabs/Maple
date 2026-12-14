@@ -937,16 +937,31 @@ mod tests {
     #[tokio::test]
     async fn v1_check_usage_bounds_response_size_and_redacts_error_bodies() {
         use axum::http::StatusCode;
+        // Valid UsageResponse JSON padded with leading whitespace beyond
+        // MAX_BILLING_RESPONSE_BYTES so this proves size-limit enforcement
+        // rather than JSON parse failure.
+        let valid_usage = r#"{"can_use":true,"is_free":false}"#;
+        let padded_valid_usage = format!(
+            "{}{}",
+            " ".repeat(MAX_BILLING_RESPONSE_BYTES + 1 - valid_usage.len()),
+            valid_usage
+        );
+        assert!(padded_valid_usage.len() > MAX_BILLING_RESPONSE_BYTES);
+        assert!(serde_json::from_str::<UsageResponse>(&padded_valid_usage).is_ok());
+
         let (url, server) = deletion_server(Router::new().route(
             "/v1/admin/check-usage",
-            get(|Query(query): Query<HashMap<String, String>>| async move {
-                if query.contains_key("api") {
-                    (StatusCode::OK, "x".repeat(MAX_BILLING_RESPONSE_BYTES + 1))
-                } else {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "private-v1-service-secret-detail".to_string(),
-                    )
+            get(move |Query(query): Query<HashMap<String, String>>| {
+                let padded_valid_usage = padded_valid_usage.clone();
+                async move {
+                    if query.contains_key("api") {
+                        (StatusCode::OK, padded_valid_usage)
+                    } else {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "private-v1-service-secret-detail".to_string(),
+                        )
+                    }
                 }
             }),
         ))
@@ -954,7 +969,10 @@ mod tests {
         let client = BillingClient::new("synthetic-admin-key".into(), url);
 
         let oversized = client.check_usage(Uuid::new_v4(), true).await.unwrap_err();
-        assert!(matches!(oversized, BillingError::ParseError(_)));
+        assert!(
+            matches!(&oversized, BillingError::ParseError(msg) if msg.contains("exceeds limit")),
+            "expected size-limit error, got {oversized:?}"
+        );
 
         let service_err = client.check_usage(Uuid::new_v4(), false).await.unwrap_err();
         let display = service_err.to_string();
