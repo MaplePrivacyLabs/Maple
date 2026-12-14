@@ -103,15 +103,22 @@ pub fn build_install_script(config: &BootstrapConfig) -> Result<String, String> 
 MANIFEST="$TMPDIR/latest.json"
 curl -fsSL --retry 3 --connect-timeout 15 -o "$MANIFEST" "$MANIFEST_URL"
 read -r TARBALL_URL EXPECTED_SHA < <(python3 -c '
-import json, sys
-m = json.load(open(sys.argv[1]))
-plat = (m.get("platforms") or {{}}).get("linux-x86_64") or m
-url = plat.get("url") or plat.get("tarball_url") or ""
+import json, sys, urllib.parse
+outer = json.load(open(sys.argv[1]))
+m = json.loads(outer["manifest"]) if isinstance(outer.get("manifest"), str) else outer
+plat = (
+    (m.get("artifacts") or {{}}).get("linux-x86_64")
+    or (m.get("downloads") or {{}}).get("linux-bundle")
+    or (m.get("platforms") or {{}}).get("linux-x86_64")
+    or m
+)
+raw_url = plat.get("url") or plat.get("tarball_url") or plat.get("path") or ""
+url = urllib.parse.urljoin(sys.argv[2], raw_url) if raw_url.startswith("/") else raw_url
 sha = (plat.get("sha256") or "").lower()
 if not url.startswith("https://") or len(sha) != 64:
     raise SystemExit("invalid manifest entry")
 print(url, sha)
-' "$MANIFEST")
+' "$MANIFEST" "$MANIFEST_URL")
 ARCHIVE="$TMPDIR/maple-agent.tar.gz"
 curl -fsSL --retry 3 --connect-timeout 15 -o "$ARCHIVE" "$TARBALL_URL"
 printf '%s  %s\n' "$EXPECTED_SHA" "$ARCHIVE" | sha256sum -c - >&2

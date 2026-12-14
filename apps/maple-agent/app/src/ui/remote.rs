@@ -1584,9 +1584,13 @@ impl Render for RemoteScreen {
             )
             .child(self.render_this_computer(cx))
             .child(self.render_discovery(cx))
-            .child(self.render_cloud_sandboxes(cx))
+            .child(self.render_cloud_sandboxes(window, cx))
             .when(
-                self.status.as_ref().is_some_and(|s| !s.peers.is_empty()),
+                self.status.as_ref().is_some_and(|s| {
+                    s.peers
+                        .keys()
+                        .any(|key| !self.sandbox.is_managed_endpoint(key))
+                }),
                 |view| view.child(self.render_paired(window, cx)),
             )
     }
@@ -1918,6 +1922,7 @@ impl RemoteScreen {
                 self.status
                     .iter()
                     .flat_map(|status| status.peers.iter())
+                    .filter(|(key, _)| !self.sandbox.is_managed_endpoint(key))
                     .map(|(key, peer)| self.render_computer(key, peer, window, cx)),
             )
     }
@@ -2032,12 +2037,6 @@ impl RemoteScreen {
                         .text_color(gpui::rgb(theme::text_primary()))
                         .child(name.clone()),
                 )
-                .when(self.sandbox.is_managed_endpoint(key), |row| {
-                    row.child(widgets::status_badge(
-                        tr("settings-sandbox-cloud-badge"),
-                        theme::accent(),
-                    ))
-                })
                 .when_some(badge, |row, (label, tone)| {
                     row.child(widgets::status_badge(tr(label), tone.color()))
                 }),
