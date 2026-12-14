@@ -401,9 +401,12 @@ export function SessionsSettings({
                     {active.map((session) => {
                       const clientLabel = formatClientAppLabel(session);
                       const deviceName = session.device_name?.trim() || null;
-                      const title = deviceName || clientLabel;
-                      const showClientSubtitle = deviceName !== null && deviceName !== clientLabel;
                       const categoryLabel = formatSessionCategoryLabel(session.category);
+                      const title = deviceName || clientLabel;
+                      const showClientSubtitle =
+                        deviceName !== null &&
+                        deviceName !== clientLabel &&
+                        clientLabel !== categoryLabel;
                       const expirySecs = effectiveSessionExpiry(session);
                       const isRevokingThis = revokingSessionId === session.session_id;
                       const isConfirmingThis =
@@ -678,10 +681,12 @@ export function SessionsSettings({
                         {ended.map((session) => {
                           const clientLabel = formatClientAppLabel(session);
                           const deviceName = session.device_name?.trim() || null;
+                          const categoryLabel = formatSessionCategoryLabel(session.category);
                           const title = deviceName || clientLabel;
                           const showClientSubtitle =
-                            deviceName !== null && deviceName !== clientLabel;
-                          const categoryLabel = formatSessionCategoryLabel(session.category);
+                            deviceName !== null &&
+                            deviceName !== clientLabel &&
+                            clientLabel !== categoryLabel;
                           const endedAt = session.revoked_at ?? effectiveSessionExpiry(session);
                           const reasonLabel = formatRevocationReason(session);
 
@@ -715,7 +720,7 @@ export function SessionsSettings({
                                 </div>
                                 <p className="text-xs text-muted-foreground">
                                   Ended {formatRelativeSessionTime(endedAt, nowMs)} (
-                                  {formatCalendarDateTime(endedAt)}) · Signed in{" "}
+                                  {formatCalendarDateTime(endedAt)}) · Signed in on{" "}
                                   {formatCalendarDate(session.approved_at)}
                                 </p>
                               </div>

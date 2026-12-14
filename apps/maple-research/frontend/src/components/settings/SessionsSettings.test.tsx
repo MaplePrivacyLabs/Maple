@@ -6,6 +6,7 @@ import {
   PRE_ROLLOUT_SESSIONS_DISCLAIMER,
   PRE_ROLLOUT_SESSIONS_DISCLAIMER_WITH_PASSWORD,
   formatClientAppLabel,
+  formatRelativeSessionTime,
   formatRevocationReason,
   formatRevokeOthersSummary,
   formatSessionCategoryLabel,
@@ -137,6 +138,7 @@ describe("sessionsFormatting", () => {
 
     expect(formatSessionCategoryLabel("managed_work_host")).toBe("Cloud sandbox");
     expect(formatSessionCategoryLabel("user")).toBe("Device");
+    expect(formatRelativeSessionTime(NOW_SECS - 15, NOW_MS)).toBe("just now");
   });
 
   test("maps revocation reasons and expired sessions to friendly labels", () => {
@@ -330,6 +332,8 @@ describe("SessionsSettings", () => {
     expect(rendered).toContain("Maple Work");
     expect(rendered).toContain("Build Box");
     expect(rendered).toContain("Cloud sandbox");
+    // Named cloud sandboxes shouldn't repeat "Cloud sandbox" as a muted subtitle next to the badge.
+    expect(rendered).not.toContain("Build BoxCloud sandboxCloud sandbox");
     expect(rendered).toContain("Also revoke cloud sandboxes (1)");
     expect(rendered).toContain("all other signed-in Maple apps and personal computers");
     expect(rendered).not.toMatch(/remote computer/i);
