@@ -331,27 +331,36 @@ pub struct AccountRegistryResponse {
     pub scope: String,
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct TinfoilContainer {
     pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub repo: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub config: String,
     #[serde(default)]
     pub config_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub status: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub current_tag: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub domain: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub host_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub ssh_port: u16,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub debug: bool,
     #[serde(default)]
     pub error_message: Option<String>,
@@ -1647,6 +1656,24 @@ mod tests {
         }))
         .unwrap();
         assert!(!perimeter_bunker.is_standalone_bunker());
+
+        let null_fields_row: TinfoilContainer = serde_json::from_value(serde_json::json!({
+            "id": "33333333-3333-4333-8333-333333333333",
+            "name": "ds41-arm-a",
+            "repo": null,
+            "config": null,
+            "config_name": null,
+            "status": "stopped",
+            "current_tag": null,
+            "domain": null,
+            "host_name": null,
+            "ssh_port": null,
+            "debug": null,
+            "network_policy": null
+        }))
+        .unwrap();
+        assert!(!null_fields_row.is_standalone_bunker());
+        assert_eq!(null_fields_row.ssh_port, 0);
 
         let standalone: TinfoilContainer = serde_json::from_value(serde_json::json!({
             "id": "22222222-2222-4222-8222-222222222222",
