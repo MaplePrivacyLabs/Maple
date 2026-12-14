@@ -517,7 +517,7 @@ mod tests {
     };
     use crate::model_config::{
         ModelAliasTargets, ModelPlan, AUTO_POWERFUL_MODEL_ID, AUTO_QUICK_MODEL_ID,
-        DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID, ERGO_MODEL_ID,
+        DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
         GLM_5_3_FLASH_MODEL_ID, GLM_5_3_MODEL_ID, KIMI_K3_1_PRO_MODEL_ID, QUICK_MODEL_ID,
     };
     use crate::provider_registry::{
@@ -728,14 +728,14 @@ mod tests {
 
         let cases = [
             Case {
-                name: "free auto quick dedicated Ergo on i03",
+                name: "free auto quick routes to DeepSeek on shared Tinfoil",
                 selector: AUTO_QUICK_MODEL_ID,
                 plan: ModelPlan::Free,
                 bucket: 73,
                 continuum_available: true,
                 expected_access: true,
                 expected_public_model: QUICK_MODEL_ID,
-                expected_provider: "maple-i03",
+                expected_provider: "tinfoil",
                 expected_provider_model: QUICK_MODEL_ID,
                 expected_source: RouteSelectionSource::StaticSplit,
             },
@@ -752,14 +752,14 @@ mod tests {
                 expected_source: RouteSelectionSource::StaticSplit,
             },
             Case {
-                name: "paid auto quick dedicated Ergo on i03",
+                name: "paid auto quick routes to DeepSeek on shared Tinfoil",
                 selector: AUTO_QUICK_MODEL_ID,
                 plan: ModelPlan::Paid,
                 bucket: 73,
                 continuum_available: true,
                 expected_access: true,
                 expected_public_model: QUICK_MODEL_ID,
-                expected_provider: "maple-i03",
+                expected_provider: "tinfoil",
                 expected_provider_model: QUICK_MODEL_ID,
                 expected_source: RouteSelectionSource::StaticSplit,
             },
@@ -788,15 +788,15 @@ mod tests {
                 expected_source: RouteSelectionSource::StaticSplit,
             },
             Case {
-                name: "explicit Ergo routes exclusively to dedicated i03",
-                selector: ERGO_MODEL_ID,
-                plan: ModelPlan::Paid,
+                name: "explicit stock DeepSeek on Free plan routes 100% to shared Tinfoil",
+                selector: DEEPSEEK_V4_1_FLASH_MODEL_ID,
+                plan: ModelPlan::Free,
                 bucket: 73,
                 continuum_available: true,
                 expected_access: true,
-                expected_public_model: ERGO_MODEL_ID,
-                expected_provider: "maple-i03",
-                expected_provider_model: ERGO_MODEL_ID,
+                expected_public_model: DEEPSEEK_V4_1_FLASH_MODEL_ID,
+                expected_provider: "tinfoil",
+                expected_provider_model: DEEPSEEK_V4_1_FLASH_MODEL_ID,
                 expected_source: RouteSelectionSource::StaticSplit,
             },
             Case {
@@ -1432,9 +1432,9 @@ mod tests {
                 DEEPSEEK_V4_1_FLASH_MODEL_ID,
             ),
             (
-                ProviderId::Maple(MapleInstanceId::I03),
-                QUICK_MODEL_ID,
-                QUICK_MODEL_ID,
+                ProviderId::Maple(MapleInstanceId::I01),
+                DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
+                DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
             ),
             (
                 ProviderId::Continuum,
@@ -1661,7 +1661,7 @@ mod tests {
     }
 
     #[test]
-    fn resolved_free_auto_quick_uses_dedicated_ergo_i03_route() {
+    fn resolved_free_auto_quick_uses_shared_tinfoil_deepseek_route() {
         let router = ProviderRouter::default();
         let proxy_router = proxy_router_with_maple();
 
@@ -1678,19 +1678,10 @@ mod tests {
             .select_active_completion_route(&proxy_router, &request)
             .expect("route");
 
-        assert_eq!(selected.proxy.provider_name, "maple-i03");
-        assert_eq!(
-            selected.public_model_id,
-            crate::model_config::QUICK_MODEL_ID
-        );
-        assert_eq!(
-            selected.provider_model_id,
-            crate::model_config::QUICK_MODEL_ID
-        );
-        assert_eq!(
-            selected.response_model_id,
-            crate::model_config::QUICK_MODEL_ID
-        );
+        assert_eq!(selected.proxy.provider_name, "tinfoil");
+        assert_eq!(selected.public_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
+        assert_eq!(selected.provider_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
+        assert_eq!(selected.response_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
         assert_eq!(selected.bucket, None);
     }
 
@@ -1925,7 +1916,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_quick_uses_dedicated_ergo_then_continuum_flash_then_rejects() {
+    fn auto_quick_uses_shared_deepseek_then_continuum_flash_then_rejects() {
         use crate::inference::auto_model::{
             select_auto_model, AutoModelError, AutoModelReason, AutoModelRequirements,
             AutoModelSelectionInput, PromptTokenEstimate,
@@ -1933,7 +1924,6 @@ mod tests {
         use crate::inference::ModelSelectionMode;
 
         let proxy_router = proxy_router_with_maple();
-        let maple_i03 = ProviderId::Maple(MapleInstanceId::I03);
         for surface in [
             InferenceSurface::ChatCompletions,
             InferenceSurface::Responses,
@@ -1946,8 +1936,10 @@ mod tests {
                 request
             };
             let choose = |sticky_model_id| {
-                let snapshot = router
-                    .model_availability(&proxy_router, &[ERGO_MODEL_ID, GLM_5_3_FLASH_MODEL_ID]);
+                let snapshot = router.model_availability(
+                    &proxy_router,
+                    &[DEEPSEEK_V4_1_FLASH_MODEL_ID, GLM_5_3_FLASH_MODEL_ID],
+                );
                 select_auto_model(AutoModelSelectionInput {
                     mode: ModelSelectionMode::AutoQuick,
                     plan: ModelPlan::Paid,
@@ -1962,39 +1954,39 @@ mod tests {
                     availability: &|model| snapshot[model],
                 })
             };
-            let ergo_route = |sticky| {
-                let decision = choose(sticky).expect("Ergo primary remains eligible");
-                assert_eq!(decision.chosen_model_id, ERGO_MODEL_ID);
+            let deepseek_route = |sticky| {
+                let decision = choose(sticky).expect("DeepSeek primary remains eligible");
+                assert_eq!(decision.chosen_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
                 assert_eq!(decision.reason, AutoModelReason::Primary);
                 let selected = router
                     .select_active_completion_route(
                         &proxy_router,
                         &request_for(AUTO_QUICK_MODEL_ID, decision.chosen_model_id),
                     )
-                    .expect("Ergo provider");
-                assert_eq!(selected.public_model_id, ERGO_MODEL_ID);
-                assert_eq!(selected.provider_model_id, ERGO_MODEL_ID);
-                assert_eq!(selected.response_model_id, ERGO_MODEL_ID);
+                    .expect("DeepSeek provider");
+                assert_eq!(selected.public_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
+                assert_eq!(selected.provider_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
+                assert_eq!(selected.response_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
                 selected
             };
 
-            // Healthy: Quick runs Ergo on dedicated i03.
-            for sticky in [None, Some(ERGO_MODEL_ID)] {
-                let selected = ergo_route(sticky);
-                assert_eq!(selected.provider, maple_i03);
+            // Healthy: Quick runs DeepSeek on shared Tinfoil.
+            for sticky in [None, Some(DEEPSEEK_V4_1_FLASH_MODEL_ID), Some("ergo")] {
+                let selected = deepseek_route(sticky);
+                assert_eq!(selected.provider, ProviderId::Tinfoil);
                 assert_eq!(selected.selection_source, RouteSelectionSource::StaticSplit);
             }
 
-            // Ergo i03 is out: Paid Auto Quick moves to GLM Flash on Continuum.
+            // DeepSeek is out: Paid Auto Quick moves to GLM Flash on Continuum.
             open_route_with_capacity_failure(
                 &router,
-                maple_i03,
-                ERGO_MODEL_ID,
-                ERGO_MODEL_ID,
+                ProviderId::Tinfoil,
+                DEEPSEEK_V4_1_FLASH_MODEL_ID,
+                DEEPSEEK_V4_1_FLASH_MODEL_ID,
                 503,
                 45,
             );
-            for sticky in [None, Some(ERGO_MODEL_ID)] {
+            for sticky in [None, Some(DEEPSEEK_V4_1_FLASH_MODEL_ID)] {
                 let decision = choose(sticky).expect("healthy GLM Flash alternate");
                 assert_eq!(decision.chosen_model_id, GLM_5_3_FLASH_MODEL_ID);
                 assert_eq!(decision.reason, AutoModelReason::HealthFallback);
@@ -2009,15 +2001,15 @@ mod tests {
                 assert_eq!(selected.public_model_id, GLM_5_3_FLASH_MODEL_ID);
                 assert_eq!(selected.response_model_id, GLM_5_3_FLASH_MODEL_ID);
             }
-            // An explicit Ergo request cannot cross models even though
+            // An explicit DeepSeek request cannot cross models even though
             // Flash is still healthy and Auto can select it.
             assert!(matches!(
                 router.select_active_completion_route(
                     &proxy_router,
-                    &request_for(ERGO_MODEL_ID, ERGO_MODEL_ID),
+                    &request_for(DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID),
                 ),
                 Err(ProviderRoutingError::CapacityUnavailable { model, .. })
-                    if model == ERGO_MODEL_ID
+                    if model == DEEPSEEK_V4_1_FLASH_MODEL_ID
             ));
 
             // Every Quick route is out.
@@ -2029,12 +2021,16 @@ mod tests {
                 503,
                 30,
             );
-            for sticky in [None, Some(GLM_5_3_FLASH_MODEL_ID), Some(ERGO_MODEL_ID)] {
+            for sticky in [
+                None,
+                Some(GLM_5_3_FLASH_MODEL_ID),
+                Some(DEEPSEEK_V4_1_FLASH_MODEL_ID),
+            ] {
                 assert!(matches!(
                     choose(sticky),
                     Err(AutoModelError::NoEligibleCandidate {
                         selector: AUTO_QUICK_MODEL_ID,
-                        preferred_model_id: ERGO_MODEL_ID,
+                        preferred_model_id: DEEPSEEK_V4_1_FLASH_MODEL_ID,
                         retry_after: Some(_),
                         ..
                     })
@@ -2357,9 +2353,9 @@ mod tests {
             for (selector, model, previous, expected, route_count) in [
                 (
                     AUTO_QUICK_MODEL_ID,
-                    ERGO_MODEL_ID,
-                    MapleInstanceId::I02,
-                    ProviderId::Maple(MapleInstanceId::I03),
+                    DEEPSEEK_V4_1_FLASH_MODEL_ID,
+                    MapleInstanceId::I03,
+                    ProviderId::Tinfoil,
                     1,
                 ),
                 (
@@ -2474,68 +2470,52 @@ mod tests {
     }
 
     #[test]
-    fn ergo_uses_ready_i03_without_shared_fallback_and_kimi_uses_shared_tinfoil() {
-        let i03 = ProviderId::Maple(MapleInstanceId::I03);
-        let model = ERGO_MODEL_ID;
-        let i03_route = RouteKey {
-            provider: i03,
-            provider_model_id: model.to_owned(),
-        };
-        let i03_only = ConfiguredProviders::none().with_provider(i03);
+    fn retired_ergo_is_unsupported_unpinned_i03_is_not_ready_and_kimi_uses_shared_tinfoil() {
         let shared_only = ConfiguredProviders::none().with_provider(ProviderId::Tinfoil);
-        // i03 with its approved release withheld: the client builds no direct
-        // target or transport for it, so it is never ready, while every other
-        // provider is. Readiness comes from the real target selection.
-        let unconfigured = proxy_router_with_maple().with_maple_readiness(
-            crate::provider_client::MapleReadiness::for_test_endpoints(
-                crate::maple_inference::endpoints_with_unpinned_i03(),
-            ),
-        );
-        for instance in MapleInstanceId::ALL {
-            assert_eq!(
-                unconfigured.get_maple_proxy(instance).is_some(),
-                instance != MapleInstanceId::I03
-            );
-        }
-        // The compiled guests as pinned: i03 is targeted like the others.
-        let ready = proxy_router_with_maple().with_maple_readiness(
+        // Compiled production endpoints: i03 has no approved release, so the
+        // client builds no direct target or transport for it, while i01 and
+        // i02 remain ready.
+        let compiled = proxy_router_with_maple().with_maple_readiness(
             crate::provider_client::MapleReadiness::for_test_endpoints(
                 crate::maple_inference::endpoints(),
             ),
         );
         for instance in MapleInstanceId::ALL {
-            assert!(ready.get_maple_proxy(instance).is_some());
+            assert_eq!(
+                compiled.get_maple_proxy(instance).is_some(),
+                instance != MapleInstanceId::I03
+            );
         }
+        let all_forced_ready = proxy_router_with_maple();
         for surface in [
             InferenceSurface::ChatCompletions,
             InferenceSurface::Responses,
             InferenceSurface::Internal,
         ] {
             let router = ProviderRouter::default();
-            let mut request = intent(model, model);
-            request.account_uuid = uuid_for_bucket(75);
-            request.surface = surface;
+            let mut ergo_request = intent("ergo", "ergo");
+            ergo_request.account_uuid = uuid_for_bucket(75);
+            ergo_request.surface = surface;
 
             let mut kimi_request = intent(KIMI_K3_1_PRO_MODEL_ID, KIMI_K3_1_PRO_MODEL_ID);
             kimi_request.account_uuid = uuid_for_bucket(75);
             kimi_request.surface = surface;
 
-            // Until i03 attests against its approved release, Ergo has no
-            // eligible route, while Kimi serves directly from shared Tinfoil.
             for proxies in [
-                &unconfigured,
+                &compiled,
+                &all_forced_ready,
                 &proxy_router_with_both_providers(),
                 &proxy_router_with_both_providers()
                     .with_maple_api_key(Some("test-key".to_string())),
             ] {
                 assert_eq!(
                     router
-                        .select_active_completion_route(proxies, &request)
+                        .select_active_completion_route(proxies, &ergo_request)
                         .unwrap_err(),
-                    ProviderRoutingError::NoEligibleRoute(model.to_owned())
+                    ProviderRoutingError::UnsupportedModel("ergo".to_owned())
                 );
                 assert_eq!(
-                    router.model_availability(proxies, &[model])[model],
+                    router.model_availability(proxies, &["ergo"])["ergo"],
                     ModelAvailability::NotConfigured
                 );
 
@@ -2550,73 +2530,6 @@ mod tests {
                     ModelAvailability::Available(shared_only)
                 );
             }
-            assert!(router.shadow_health_snapshot(&i03_route).is_some());
-
-            // The same router sees verified readiness without a restart.
-            let dedicated = router
-                .select_active_completion_route(&ready, &request)
-                .unwrap();
-            assert_eq!(dedicated.provider, i03);
-            assert_eq!(dedicated.proxy.provider_name, "maple-i03");
-            assert_eq!(dedicated.proxy.base_url, "https://i03.tfinf.maple.ai");
-            assert_eq!(dedicated.public_model_id, model);
-            assert_eq!(dedicated.provider_model_id, model);
-            assert_eq!(dedicated.response_model_id, model);
-            assert_eq!(dedicated.bucket, None);
-            assert_eq!(
-                dedicated.selection_source,
-                RouteSelectionSource::StaticSplit
-            );
-            assert_eq!(dedicated.identity().route_key(), i03_route);
-            assert_eq!(
-                router.model_availability(&ready, &[model])[model],
-                ModelAvailability::Available(i03_only)
-            );
-            assert_eq!(
-                router
-                    .shadow_completion_plan(&ready, &request)
-                    .unwrap()
-                    .eligible_routes
-                    .len(),
-                1
-            );
-
-            // Even with i03 ready, Kimi stays exclusively on shared Tinfoil.
-            let kimi = router
-                .select_active_completion_route(&ready, &kimi_request)
-                .unwrap();
-            assert_eq!(kimi.provider, ProviderId::Tinfoil);
-            assert_eq!(kimi.selection_source, RouteSelectionSource::StaticSplit);
-            assert_eq!(
-                router.model_availability(&ready, &[KIMI_K3_1_PRO_MODEL_ID])
-                    [KIMI_K3_1_PRO_MODEL_ID],
-                ModelAvailability::Available(shared_only)
-            );
-
-            // Excluding i03 leaves no fallback route for Ergo.
-            assert_eq!(
-                router
-                    .select_active_completion_route_excluding(
-                        &ready,
-                        &request,
-                        &HashSet::from([i03_route.clone()]),
-                    )
-                    .unwrap_err(),
-                ProviderRoutingError::NoEligibleRoute(model.to_owned())
-            );
-
-            // A saturated or failing i03 reports capacity; no shared provider
-            // or other guest stands in for Ergo.
-            open_route_with_capacity_failure(&router, i03, model, model, 503, 60);
-            assert!(matches!(
-                router.select_active_completion_route(&ready, &request),
-                Err(ProviderRoutingError::CapacityUnavailable { model: unavailable, .. })
-                    if unavailable == model
-            ));
-            assert!(matches!(
-                router.model_availability(&ready, &[model])[model],
-                ModelAvailability::Unavailable { .. }
-            ));
         }
     }
 

@@ -37,23 +37,10 @@ const I02_ENDPOINT: MapleEndpoint = MapleEndpoint {
     current_release: Some(&I02_CURRENT_RELEASE),
     staged_releases: &[],
 };
-// i03 serves Amazon Ergo and nothing else. Only that guest's own release is
-// approved here: no other guest's pin applies to it, and its pin approves
-// nothing on another guest.
+// i03 is unpinned while Amazon Ergo is retired and the host is prepared for
+// its next deployment. With no approved release, it gets no verifier policy,
+// target, transport, readiness, or route.
 const I03_ENDPOINT: MapleEndpoint = MapleEndpoint {
-    instance: MapleInstanceId::I03,
-    host: "i03.tfinf.maple.ai",
-    base_url: "https://i03.tfinf.maple.ai",
-    current_release: Some(&I03_CURRENT_RELEASE),
-    staged_releases: &[],
-};
-
-/// i03's identity and address with no approved release, as a new guest is
-/// before its measured release has been reviewed. No production endpoint is in
-/// this state; tests use it to prove such a guest gets no policy, target,
-/// transport, readiness or route.
-#[cfg(test)]
-pub(crate) static UNPINNED_I03_TEST_ENDPOINT: MapleEndpoint = MapleEndpoint {
     instance: MapleInstanceId::I03,
     host: "i03.tfinf.maple.ai",
     base_url: "https://i03.tfinf.maple.ai",
@@ -72,15 +59,6 @@ pub(crate) const fn endpoint(instance: MapleInstanceId) -> &'static MapleEndpoin
 /// Every compiled guest, in instance order.
 pub(crate) fn endpoints() -> [&'static MapleEndpoint; 3] {
     MapleInstanceId::ALL.map(endpoint)
-}
-
-/// The compiled guests with i03's approved release withheld.
-#[cfg(test)]
-pub(crate) fn endpoints_with_unpinned_i03() -> [&'static MapleEndpoint; 3] {
-    endpoints().map(|endpoint| match endpoint.instance {
-        MapleInstanceId::I03 => &UNPINNED_I03_TEST_ENDPOINT,
-        _ => endpoint,
-    })
 }
 
 /// Remove caller-controlled engine policy from Maple's direct vLLM requests.
@@ -188,17 +166,6 @@ const I02_CURRENT_RELEASE: ReleasePin = ReleasePin {
     tag: "v0.9.0",
     digest: "125582e8bae4fb92151672292d0450e7c408051e5544d7bede54e958935a9959",
     snp_launch: "609994ed5c7bd6afaa95fc08eef6d8627c4830347dfa914c0612f9775c84b3795d3fc3cf952361d5ac784bb1d12be305",
-};
-
-// The published, measured artifact that serves Amazon Ergo
-// (Amazon-FMR/Ergo-mxfp8 + Amazon-FMR/Ergo-dspark) as `ergo`. It is the only
-// release i03 may run, and it belongs to no other guest. The guest's former
-// Kimi releases must not become eligible through this route.
-const I03_CURRENT_RELEASE: ReleasePin = ReleasePin {
-    repo: "MaplePrivacyLabs/inference-ergo",
-    tag: "v0.2.0",
-    digest: "8bd7f560a241347cb29753994b7ba54e01e14e5c01c1bb9b54d169bc96171d38",
-    snp_launch: "df4d9565e1d155676493b5ac355ed3348c02d7da4584bb8fdc84a8e0cba891db306903df6e5b083c070ee366c599daa2",
 };
 
 /// One release a guest may run: the repository that published it, the exact
@@ -579,20 +546,25 @@ mod tests {
             let endpoint = endpoint(instance);
             assert_eq!(endpoint.instance, instance);
             assert!(hosts.insert(endpoint.host));
-            // Every production guest has an approved release, so each is configured.
-            assert!(endpoint.current_release.is_some(), "{}", endpoint.host);
-            let policy = endpoint
-                .direct_policy()
-                .expect("compiled current/staged pins must form a valid policy")
-                .expect("every production guest is configured");
-            let serialized = format!("{policy:?}");
-            for pin in pins(endpoint) {
-                assert!(serialized.contains(pin.repo));
-                assert!(serialized.contains(pin.tag));
-                assert!(serialized.contains(pin.digest));
-                assert!(serialized.contains(pin.snp_launch));
-                assert!(approves(&policy, pin));
-                assert!(policy.repos().contains(&pin.repo));
+            if instance == MapleInstanceId::I03 {
+                assert!(endpoint.current_release.is_none(), "{}", endpoint.host);
+                assert!(endpoint.staged_releases.is_empty(), "{}", endpoint.host);
+                assert!(matches!(endpoint.direct_policy(), Ok(None)));
+            } else {
+                assert!(endpoint.current_release.is_some(), "{}", endpoint.host);
+                let policy = endpoint
+                    .direct_policy()
+                    .expect("compiled current/staged pins must form a valid policy")
+                    .expect("pinned guest is configured");
+                let serialized = format!("{policy:?}");
+                for pin in pins(endpoint) {
+                    assert!(serialized.contains(pin.repo));
+                    assert!(serialized.contains(pin.tag));
+                    assert!(serialized.contains(pin.digest));
+                    assert!(serialized.contains(pin.snp_launch));
+                    assert!(approves(&policy, pin));
+                    assert!(policy.repos().contains(&pin.repo));
+                }
             }
             let url = reqwest::Url::parse(endpoint.base_url).unwrap();
             assert_eq!(url.scheme(), "https");
@@ -611,12 +583,10 @@ mod tests {
 
     #[test]
     fn guest_without_an_approved_release_has_no_network_policy() {
-        // The synthetic guest differs from the real i03 only in its release.
-        let unpinned = &UNPINNED_I03_TEST_ENDPOINT;
-        let pinned = endpoint(MapleInstanceId::I03);
-        assert_eq!(unpinned.instance, pinned.instance);
-        assert_eq!(unpinned.host, pinned.host);
-        assert_eq!(unpinned.base_url, pinned.base_url);
+        let unpinned = endpoint(MapleInstanceId::I03);
+        assert_eq!(unpinned.instance, MapleInstanceId::I03);
+        assert_eq!(unpinned.host, "i03.tfinf.maple.ai");
+        assert_eq!(unpinned.base_url, "https://i03.tfinf.maple.ai");
         assert!(unpinned.current_release.is_none());
         assert!(unpinned.staged_releases.is_empty());
         assert!(pins(unpinned).is_empty());
@@ -630,8 +600,8 @@ mod tests {
                 assert!(!approves(&empty, pin));
             }
         }
-        // Pins compiled for this and the other guests do not reach it.
-        for instance in MapleInstanceId::ALL {
+        // Pins compiled for the other guests remain active and do not reach i03.
+        for instance in [MapleInstanceId::I01, MapleInstanceId::I02] {
             assert!(endpoint(instance).direct_policy().unwrap().is_some());
         }
         assert!(matches!(unpinned.direct_policy(), Ok(None)));
@@ -639,10 +609,10 @@ mod tests {
         // Only the empty set is unconfigured: a staged release alone is a policy.
         // Synthetic release identity is local to this test; no endpoint uses it.
         const I03_TEST_STAGE: ReleasePin = ReleasePin {
-            repo: I03_CURRENT_RELEASE.repo,
+            repo: "MaplePrivacyLabs/test-i03-only-stage",
             tag: "test-i03-only-stage",
-            digest: I03_CURRENT_RELEASE.digest,
-            snp_launch: I03_CURRENT_RELEASE.snp_launch,
+            digest: I02_CURRENT_RELEASE.digest,
+            snp_launch: I02_CURRENT_RELEASE.snp_launch,
         };
         const STAGED_ONLY_I03_ENDPOINT: MapleEndpoint = MapleEndpoint {
             instance: MapleInstanceId::I03,
@@ -657,50 +627,27 @@ mod tests {
             .expect("a staged release alone is a policy");
         assert_eq!(staged.approved.len(), 1);
         assert!(approves(&staged, &I03_TEST_STAGE));
-        assert!(!approves(&staged, &I03_CURRENT_RELEASE));
+        assert!(!approves(&staged, &I02_CURRENT_RELEASE));
     }
 
     #[test]
-    fn ergo_i03_approves_only_its_published_release() {
+    fn i03_is_unpinned_and_retired_ergo_pin_is_not_approved_anywhere() {
         let i03 = endpoint(MapleInstanceId::I03);
         assert_eq!(i03.host, "i03.tfinf.maple.ai");
+        assert!(i03.current_release.is_none());
         assert!(i03.staged_releases.is_empty());
-        let policy = i03
-            .direct_policy()
-            .expect("the pin is a well-formed policy")
-            .expect("a pinned guest is configured");
-        assert_eq!(policy.approved.len(), 1);
-        let release = &policy.approved[0];
-        assert_eq!(release.repo, "MaplePrivacyLabs/inference-ergo");
-        assert_eq!(release.tag, "v0.2.0");
-        assert_eq!(
-            release.digest,
-            "8bd7f560a241347cb29753994b7ba54e01e14e5c01c1bb9b54d169bc96171d38"
-        );
-        assert_eq!(
-            release.snp_launch.to_string(),
-            "df4d9565e1d155676493b5ac355ed3348c02d7da4584bb8fdc84a8e0cba891db306903df6e5b083c070ee366c599daa2"
-        );
-        assert_eq!(policy.repos(), ["MaplePrivacyLabs/inference-ergo"]);
-    }
+        assert!(matches!(i03.direct_policy(), Ok(None)));
 
-    /// Copying another guest's pin onto i03, or i03's onto another guest, must
-    /// fail: the Ergo checkpoint has its own artifact and its own measurement.
-    #[test]
-    fn i03_pin_is_not_another_guests_pin() {
-        let i03 = policy_for(endpoint(MapleInstanceId::I03));
+        const RETIRED_ERGO_RELEASE: ReleasePin = ReleasePin {
+            repo: "MaplePrivacyLabs/inference-ergo",
+            tag: "v0.2.0",
+            digest: "8bd7f560a241347cb29753994b7ba54e01e14e5c01c1bb9b54d169bc96171d38",
+            snp_launch: "df4d9565e1d155676493b5ac355ed3348c02d7da4584bb8fdc84a8e0cba891db306903df6e5b083c070ee366c599daa2",
+        };
         for other in [MapleInstanceId::I01, MapleInstanceId::I02] {
             let policy = policy_for(endpoint(other));
             assert!(!policy.approved.is_empty(), "{other:?}");
-            assert!(!approves(&policy, &I03_CURRENT_RELEASE), "{other:?}");
-            for release in &policy.approved {
-                assert_ne!(release.repo, i03.approved[0].repo, "{other:?}");
-                assert_ne!(release.digest, i03.approved[0].digest, "{other:?}");
-                assert_ne!(release.snp_launch, i03.approved[0].snp_launch, "{other:?}");
-            }
-            for pin in pins(endpoint(other)) {
-                assert!(!approves(&i03, pin), "{other:?}");
-            }
+            assert!(!approves(&policy, &RETIRED_ERGO_RELEASE), "{other:?}");
         }
     }
 
@@ -861,12 +808,14 @@ mod tests {
                     (approved.repo, approved.tag),
                     ("MaplePrivacyLabs/inference-deepseek", "v0.1.0")
                 );
+                assert_ne!(approved.repo, "MaplePrivacyLabs/inference-ergo");
                 for retired_digest in [
                     "7f421e8aefdd63181b71b9d202ac6a3b05b976c6ecb156354a20ff691931f5be",
                     "1d92cd06f7b47179bf81612f6a41fdb0a329253affef1803f0cdeb5175cc80c4",
                     "2d69e8544e5b2706d0e6004bc0ac925dc9abd79cb284f9400c26c9d145e25b00",
                     "04f20127da49f217f38ab77811fbc28569d3d3449a3e9d3df60a6d013619df48",
                     "4bc5f2119cb55e125c9cc5c57e3fe120df98f8145dc675c8d201ac01882989ec",
+                    "8bd7f560a241347cb29753994b7ba54e01e14e5c01c1bb9b54d169bc96171d38",
                 ] {
                     assert_ne!(approved.digest, retired_digest);
                 }
@@ -876,6 +825,7 @@ mod tests {
                     "d4d5fd1166413a3229a83899b99c06fb8cb904badb2ed5b9b8e6cb7414ad110628b6780eddaf10c42cbc996909145541",
                     "abf70017eeafe941c049b3b49c04619a7d34d8827fe1ea8026e00205b638d96319fa4525f7aa468e7c4f09650c9deb13",
                     "3f35fb1e92c599564e85e2b9adae8778bf8a9f553a8c936132301f09d4aa31a4a505b1c8f96cef407c53f4df67d23030",
+                    "df4d9565e1d155676493b5ac355ed3348c02d7da4584bb8fdc84a8e0cba891db306903df6e5b083c070ee366c599daa2",
                 ] {
                     assert_ne!(approved.snp_launch.to_string(), retired_launch);
                 }

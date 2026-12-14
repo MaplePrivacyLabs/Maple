@@ -957,23 +957,6 @@ impl ProviderClient {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_test_maple(
-        mut self,
-        instance: MapleInstanceId,
-        base_url: String,
-    ) -> Result<Self, ProviderClientError> {
-        self.maple.insert(
-            instance,
-            TinfoilTransport::Plain {
-                client: test_http_client()?,
-                base_url,
-                api_key: "test-maple-key".to_string(),
-            },
-        );
-        Ok(self)
-    }
-
     pub(crate) fn maple_readiness(&self) -> MapleReadiness {
         MapleReadiness {
             transports: self.maple.clone(),
@@ -1498,14 +1481,14 @@ mod tests {
     }
 
     #[test]
-    fn every_production_guest_has_a_direct_target_on_its_own_host() {
+    fn every_pinned_production_guest_has_a_direct_target_on_its_own_host() {
         let targets = maple_direct_targets(crate::maple_inference::endpoints()).unwrap();
         assert_eq!(
             targets
                 .iter()
                 .map(|(instance, _)| *instance)
                 .collect::<Vec<_>>(),
-            MapleInstanceId::ALL
+            [MapleInstanceId::I01, MapleInstanceId::I02]
         );
         let mut hosts = Vec::new();
         let mut policies = Vec::new();
@@ -1529,33 +1512,25 @@ mod tests {
             hosts.push(*host);
             policies.push(policy);
         }
-        assert_eq!(
-            hosts,
-            [
-                "i01.tfinf.maple.ai",
-                "i02.tfinf.maple.ai",
-                "i03.tfinf.maple.ai"
-            ]
-        );
-        // i03's target carries its own release, which is on no other guest's.
-        let i03 = "MaplePrivacyLabs/inference-ergo";
-        let i03_digest = "8bd7f560a241347cb29753994b7ba54e01e14e5c01c1bb9b54d169bc96171d38";
-        assert!(policies[2].contains(i03) && policies[2].contains(i03_digest));
-        for other in &policies[..2] {
-            assert!(!other.contains(i03) && !other.contains(i03_digest));
-            assert_ne!(other, &policies[2]);
+        assert_eq!(hosts, ["i01.tfinf.maple.ai", "i02.tfinf.maple.ai"]);
+        assert_ne!(policies[0], policies[1]);
+        // Retired Ergo release is not approved on any pinned guest.
+        let retired_ergo = "MaplePrivacyLabs/inference-ergo";
+        let retired_ergo_digest =
+            "8bd7f560a241347cb29753994b7ba54e01e14e5c01c1bb9b54d169bc96171d38";
+        for policy in &policies {
+            assert!(!policy.contains(retired_ergo) && !policy.contains(retired_ergo_digest));
         }
     }
 
     #[tokio::test]
     async fn guest_without_an_approved_release_has_no_target_transport_or_readiness() {
-        let unpinned = &crate::maple_inference::UNPINNED_I03_TEST_ENDPOINT;
+        let unpinned = crate::maple_inference::endpoint(MapleInstanceId::I03);
         assert!(matches!(unpinned.direct_policy(), Ok(None)));
         // Alone it yields no target; among the production guests it is the
         // only one left out.
         assert!(maple_direct_targets([unpinned]).unwrap().is_empty());
-        let targets =
-            maple_direct_targets(crate::maple_inference::endpoints_with_unpinned_i03()).unwrap();
+        let targets = maple_direct_targets(crate::maple_inference::endpoints()).unwrap();
         let targeted = targets
             .iter()
             .map(|(instance, _)| *instance)
@@ -1575,15 +1550,10 @@ mod tests {
             assert_eq!(target_instance, instance);
             assert_eq!(*host, crate::maple_inference::endpoint(*instance).host);
         }
-        let from_targets = MapleReadiness::for_test_endpoints(
-            crate::maple_inference::endpoints_with_unpinned_i03(),
-        );
+        let from_targets = MapleReadiness::for_test_endpoints(crate::maple_inference::endpoints());
         assert!(from_targets.is_ready(MapleInstanceId::I01));
         assert!(from_targets.is_ready(MapleInstanceId::I02));
         assert!(!from_targets.is_ready(unpinned));
-        // With its release approved, the same guest is targeted like the rest.
-        let pinned = MapleReadiness::for_test_endpoints(crate::maple_inference::endpoints());
-        assert!(pinned.is_ready(unpinned));
 
         // Build the client the way the key-bearing constructor does, with
         // loopback transports in place of attestation: one per target only.
@@ -1644,8 +1614,13 @@ mod tests {
 
     #[tokio::test]
     async fn direct_target_factories_keep_each_immutable_host_policy_and_shared_maple_key() {
+        let pinned_instances = [MapleInstanceId::I01, MapleInstanceId::I02];
+        assert!(crate::maple_inference::endpoint(MapleInstanceId::I03)
+            .direct_policy()
+            .unwrap()
+            .is_none());
         let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
-        for instance in MapleInstanceId::ALL {
+        for instance in pinned_instances {
             let observed = Arc::clone(&captured);
             let mut transport = SecureTinfoilTransport::new(
                 "dedicated-test-key".to_owned(),
@@ -1676,8 +1651,8 @@ mod tests {
             assert!(transport.create_client().await.is_err());
         }
         let captured = captured.lock().unwrap();
-        assert_eq!(captured.len(), MapleInstanceId::ALL.len() * 2);
-        for (index, instance) in MapleInstanceId::ALL.into_iter().enumerate() {
+        assert_eq!(captured.len(), pinned_instances.len() * 2);
+        for (index, instance) in pinned_instances.into_iter().enumerate() {
             let first = &captured[index * 2];
             assert_eq!(first, &captured[index * 2 + 1]);
             assert_eq!(first.0, instance);
