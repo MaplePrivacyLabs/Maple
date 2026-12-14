@@ -1608,9 +1608,10 @@ settings-sandbox-badge-ready edb405a70d30c2e4
 settings-sandbox-badge-restarting ecf947d3e0fb6704
 settings-sandbox-badge-resuming 0b69c44b3702899e
 settings-sandbox-badge-upgrading fb2752b58c8c4c5f
-settings-sandbox-card-meta-region 289440ef5f71e792
+settings-sandbox-card-meta-provider 38857b878cdd8162
+settings-sandbox-card-meta-provider-region 7251584fe65c11f6
 settings-sandbox-cloud-computers b4b2d811d53bdf09
-settings-sandbox-cloud-computers-subtitle 26ba8c58a3d5e038
+settings-sandbox-cloud-computers-subtitle fd8da70a4a995c40
 settings-sandbox-confirm-delete 1853076aceaea5da
 settings-sandbox-confirm-disconnect dc9867998efd40eb
 settings-sandbox-connect-provider db20f2b391529062
@@ -1631,13 +1632,10 @@ settings-sandbox-deleting 6607aaa2dc1d980b
 settings-sandbox-disconnect b560b25e9dbe25cc
 settings-sandbox-disconnect-warning 43b6dcc2d9ed0f17
 settings-sandbox-disconnecting 6ffeff723e2ad3ce
-settings-sandbox-dismiss 82c7814c3eaf8966
 settings-sandbox-enter-token 853023e4e1ab3b30
 settings-sandbox-exe-connected-detail 1e306192a75bd986
-settings-sandbox-exe-connected-plain c2f9ae5ccfb4e747
 settings-sandbox-exe-step1 f9d1aff93b038b72
 settings-sandbox-exe-step2 a1db887a2d714513
-settings-sandbox-exe-subtitle a94e305edc2236f7
 settings-sandbox-exe-token-help 0822446c028d6856
 settings-sandbox-exe-token-placeholder ee51b956d320d141
 settings-sandbox-generating-key 4c2d76e6b4521434
@@ -1663,6 +1661,7 @@ settings-sandbox-prefer-token c98d3745c9aa6791
 settings-sandbox-provider-connected 1020c64b8732acae
 settings-sandbox-provider-disconnected 5b573b910f5dfc7e
 settings-sandbox-provider-options 7cd5325c1dd7289b
+settings-sandbox-providers-heading 6ef59676ab0f25ac
 settings-sandbox-reauthorize 3b8459ad662b4b8e
 settings-sandbox-reauthorized-notice 2aea60a2e6bc342a
 settings-sandbox-reauthorizing 1367e23f827f87c1

@@ -2652,10 +2652,10 @@ settings-sessions-reason-session-limit = Signed out (session limit)
 settings-sessions-reason-expired = Expired
 
 settings-sandbox-cloud-computers = Cloud computers
-settings-sandbox-cloud-computers-subtitle = Spin up persistent cloud computers on your own provider account. Provider credentials stay on this computer.
+settings-sandbox-cloud-computers-subtitle = Run persistent Maple Work computers on your own cloud provider account. Provider credentials stay on this computer.
+settings-sandbox-providers-heading = Cloud providers
 settings-sandbox-provider-options = Provider options
 settings-sandbox-refresh = Refresh list
-settings-sandbox-dismiss = Dismiss
 settings-sandbox-loading = Refreshing…
 settings-sandbox-generating-key = Generating setup key…
 settings-sandbox-connecting = Connecting…
@@ -2683,8 +2683,6 @@ settings-sandbox-badge-ready = Ready
 settings-sandbox-connected = Connected
 settings-sandbox-tier-standard-cloud = Standard cloud
 settings-sandbox-tier-confidential-tee = Confidential TEE
-settings-sandbox-exe-subtitle = Run persistent Linux computers on your exe.dev account.
-settings-sandbox-exe-connected-plain = Standard cloud · Credentials stored only on this computer.
 # $account is the verified exe.dev account label (such as email and region).
 settings-sandbox-exe-connected-detail = Standard cloud · { $account }
 settings-sandbox-connect-provider = Connect
@@ -2716,10 +2714,12 @@ settings-sandbox-create-name-placeholder = Optional name (e.g. dev-box)
 settings-sandbox-create-button = Create
 # $name is the display name of the newly created cloud computer.
 settings-sandbox-created = { $name } is ready and paired in your sidebar.
-# $tier is the cloud privacy tier label and $region is the cloud region display name.
-settings-sandbox-card-meta-region = { $tier } · { $region }
+# $provider is the cloud provider name and $tier is the cloud privacy tier label.
+settings-sandbox-card-meta-provider = { $provider } · { $tier }
+# $provider is the cloud provider name, $region is the cloud region display name, and $tier is the cloud privacy tier label.
+settings-sandbox-card-meta-provider-region = { $provider } · { $region } · { $tier }
 settings-sandbox-needs-auth-detail = Choose Authorize to connect Maple Work to this computer. Your files stay intact.
-# $meta is the tier and region metadata summary for a paused cloud computer.
+# $meta is the provider, region, and tier metadata summary for a paused cloud computer.
 settings-sandbox-paused-detail = { $meta } · Resume anytime to pick up where you left off.
 settings-sandbox-power-running = Running
 settings-sandbox-power-paused = Paused

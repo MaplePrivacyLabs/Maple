@@ -1,4 +1,5 @@
-//! Guided cloud sandbox setup and calm lifecycle controls inside Settings → Remote computers.
+//! Guided cloud sandbox provider strip and prominent cloud computer cards
+//! inside Settings → Remote computers.
 
 use crate::sandbox::{
     SandboxAction, SandboxActionRequest, SandboxActionResult, SandboxCreateRequest,
@@ -16,6 +17,9 @@ use maple_agent::sandbox::{
     PrivacyTier, ProviderPowerState, SandboxComputerView, SandboxProviderKind,
     SandboxProviderStatus,
 };
+use std::time::{Duration, Instant};
+
+const NOTICE_TTL: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExeSetupFlow {
@@ -47,10 +51,10 @@ pub(super) struct SandboxUiState {
     pub(super) loaded: bool,
     busy: Option<SandboxBusy>,
     pub(super) error: Option<String>,
-    pub(super) notice: Option<UiText>,
+    notice: Option<(UiText, Instant)>,
     /// Active guided setup flow while connecting `exe.dev` (either/or, never both).
     exe_setup: Option<ExeSetupFlow>,
-    /// Expandable "New cloud computer" strip when connected.
+    /// Expandable "New cloud computer" strip when at least one provider is connected.
     creating_form_open: bool,
     /// Read-only view of the saved `exe0.` public key when already connected.
     show_setup_key: bool,
@@ -117,6 +121,24 @@ impl SandboxUiState {
 
     fn is_busy(&self) -> bool {
         self.busy.is_some()
+    }
+
+    fn set_notice(&mut self, text: UiText) {
+        self.notice = Some((text, Instant::now() + NOTICE_TTL));
+    }
+
+    /// Expire transient success notices on the existing 1-second screen tick.
+    /// Returns `true` when the view should repaint.
+    pub(super) fn tick(&mut self, now: Instant) -> bool {
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|(_, deadline)| *deadline <= now)
+        {
+            self.notice = None;
+            return true;
+        }
+        false
     }
 }
 
@@ -244,8 +266,9 @@ impl RemoteScreen {
                         });
                         screen.upsert_provider_status(status);
                         screen.sandbox.exe_setup = None;
-                        screen.sandbox.notice =
-                            Some(UiText::key("settings-sandbox-provider-connected"));
+                        screen
+                            .sandbox
+                            .set_notice(UiText::key("settings-sandbox-provider-connected"));
                         screen.refresh_sandboxes(cx);
                     }
                     Err(error) => screen.sandbox.error = Some(error),
@@ -283,8 +306,9 @@ impl RemoteScreen {
                         screen.upsert_provider_status(status);
                         screen.sandbox.exe_setup = None;
                         screen.sandbox.show_setup_key = false;
-                        screen.sandbox.notice =
-                            Some(UiText::key("settings-sandbox-connection-verified"));
+                        screen
+                            .sandbox
+                            .set_notice(UiText::key("settings-sandbox-connection-verified"));
                         screen.refresh_sandboxes(cx);
                     }
                     Err(error) => screen.sandbox.error = Some(error),
@@ -324,8 +348,9 @@ impl RemoteScreen {
                         screen.upsert_provider_status(status);
                         screen.sandbox.exe_setup = None;
                         screen.sandbox.show_setup_key = false;
-                        screen.sandbox.notice =
-                            Some(UiText::key("settings-sandbox-provider-disconnected"));
+                        screen
+                            .sandbox
+                            .set_notice(UiText::key("settings-sandbox-provider-disconnected"));
                     }
                     Err(error) => screen.sandbox.error = Some(error),
                 }
@@ -375,7 +400,7 @@ impl RemoteScreen {
                         screen.sandbox.create_name_input.update(cx, |input, cx| {
                             input.clear(cx);
                         });
-                        screen.sandbox.notice = Some(UiText::message(
+                        screen.sandbox.set_notice(UiText::message(
                             "settings-sandbox-created",
                             [("name", computer.display_name.into())],
                         ));
@@ -432,7 +457,7 @@ impl RemoteScreen {
                 screen.sandbox.busy = None;
                 match result {
                     Ok(outcome) => {
-                        screen.sandbox.notice = Some(UiText::key(match outcome.action {
+                        screen.sandbox.set_notice(UiText::key(match outcome.action {
                             SandboxAction::Pause => "settings-sandbox-paused-notice",
                             SandboxAction::Resume if outcome.cold_booted == Some(true) => {
                                 "settings-sandbox-resumed-cold-notice"
@@ -483,7 +508,8 @@ impl RemoteScreen {
             .providers
             .iter()
             .find(|p| p.provider_kind == SandboxProviderKind::ExeDev);
-        let connected = exe_status.is_some_and(|p| p.connected);
+        let any_connected = self.sandbox.providers.iter().any(|p| p.connected);
+        let busy = self.sandbox.is_busy();
         let creating_name = match &self.sandbox.busy {
             Some(SandboxBusy::Creating { name }) => Some(name.clone()),
             _ => None,
@@ -495,57 +521,75 @@ impl RemoteScreen {
             .flex()
             .flex_col()
             .gap_3()
-            .child(div().pt_2().child(setting_copy(
-                tr("settings-sandbox-cloud-computers"),
-                tr("settings-sandbox-cloud-computers-subtitle"),
-            )))
+            // Section header with the single primary "+ New computer" action once
+            // any provider is connected.
+            .child(
+                div()
+                    .pt_2()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(setting_copy(
+                        tr("settings-sandbox-cloud-computers"),
+                        tr("settings-sandbox-cloud-computers-subtitle"),
+                    ))
+                    .when(
+                        any_connected && !busy && !self.sandbox.creating_form_open,
+                        |row| {
+                            row.child(
+                                widgets::default_button("sandbox-open-create-exe")
+                                    .debug_selector(|| "sandbox-open-create-exe".to_owned())
+                                    .aria_label(tr("settings-sandbox-new-computer"))
+                                    .child(tr("settings-sandbox-new-computer"))
+                                    .on_click(cx.listener(|screen, _, window, cx| {
+                                        screen.sandbox.creating_form_open = true;
+                                        screen.sandbox.error = None;
+                                        screen.sandbox.notice = None;
+                                        window.focus(
+                                            &screen.sandbox.create_name_input.focus_handle(cx),
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    })),
+                            )
+                        },
+                    ),
+            )
+            // Quiet, transient inline feedback (no heavy dismissable alert boxes).
             .when_some(self.sandbox.error.as_ref(), |view, error| {
                 view.child(
-                    widgets::card_row()
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(theme::RADIUS_SM)
+                        .border_1()
                         .border_color(gpui::rgb(theme::status_error()))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .child(div().flex_1().text_sm().child(error.clone()))
-                        .child(
-                            widgets::ghost_button("sandbox-dismiss-error")
-                                .aria_label(tr("settings-sandbox-dismiss"))
-                                .child(tr("settings-sandbox-dismiss"))
-                                .on_click(cx.listener(|screen, _, _, cx| {
-                                    screen.sandbox.error = None;
-                                    cx.notify();
-                                })),
-                        ),
+                        .text_xs()
+                        .text_color(gpui::rgb(theme::status_error()))
+                        .child(error.clone()),
                 )
             })
-            .when_some(self.sandbox.notice.as_ref(), |view, notice| {
+            .when_some(self.sandbox.notice.as_ref(), |view, (notice, _)| {
                 view.child(
-                    widgets::card_row()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .child(div().flex_1().text_sm().child(notice.to_string()))
-                        .child(
-                            widgets::ghost_button("sandbox-dismiss-notice")
-                                .aria_label(tr("settings-sandbox-dismiss"))
-                                .child(tr("settings-sandbox-dismiss"))
-                                .on_click(cx.listener(|screen, _, _, cx| {
-                                    screen.sandbox.notice = None;
-                                    cx.notify();
-                                })),
-                        ),
+                    div()
+                        .text_xs()
+                        .text_color(gpui::rgb(theme::status_success()))
+                        .child(notice.to_string()),
                 )
             })
-            .child(self.render_exe_provider_card(exe_status, window, cx))
+            // Visually distinct, compact Providers container (designed to hold
+            // exe.dev + future Tinfoil Bunkers rows cleanly apart from computer cards).
+            .child(self.render_providers_strip(exe_status, window, cx))
+            // Inline create strip (only while creating).
             .when(
-                connected && self.sandbox.creating_form_open && creating_name.is_none(),
+                any_connected && self.sandbox.creating_form_open && creating_name.is_none(),
                 |view| view.child(self.render_create_sandbox_strip(cx)),
             )
             .when_some(creating_name, |view, name| {
                 view.child(self.render_creating_progress_card(name.as_deref()))
             })
+            // Prominent cloud computer cards (clearly distinct from the providers strip).
             .children(
                 self.sandbox
                     .computers
@@ -554,7 +598,41 @@ impl RemoteScreen {
             )
     }
 
-    fn render_exe_provider_card(
+    /// Subtle, compact providers bar — intentionally lighter and flatter than
+    /// computer cards so provider accounts never visually blend with computers.
+    fn render_providers_strip(
+        &self,
+        exe_status: Option<&SandboxProviderStatus>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(gpui::rgb(theme::text_muted()))
+                    .child(tr("settings-sandbox-providers-heading")),
+            )
+            .child(
+                div()
+                    .rounded(theme::RADIUS_MD)
+                    .bg(gpui::rgb(theme::bg_sidebar()))
+                    .border_1()
+                    .border_color(gpui::rgb(theme::border_subtle()))
+                    .px_3()
+                    .py_2()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(self.render_exe_provider_row(exe_status, window, cx)),
+            )
+    }
+
+    fn render_exe_provider_row(
         &self,
         status: Option<&SandboxProviderStatus>,
         window: &mut Window,
@@ -567,7 +645,7 @@ impl RemoteScreen {
             .unwrap_or("https://exe.dev/settings");
         let confirming_disconnect =
             self.sandbox.confirm_disconnect == Some(SandboxProviderKind::ExeDev);
-        let provider_busy_badge = match &self.sandbox.busy {
+        let provider_busy_label = match &self.sandbox.busy {
             Some(SandboxBusy::Refreshing) => Some(tr("settings-sandbox-loading")),
             Some(SandboxBusy::GeneratingKey) => Some(tr("settings-sandbox-generating-key")),
             Some(SandboxBusy::ConnectingProvider) => Some(tr("settings-sandbox-connecting")),
@@ -576,45 +654,44 @@ impl RemoteScreen {
             _ => None,
         };
 
-        let subtitle = if connected {
-            match status.and_then(|s| s.account_label.as_deref()) {
-                Some(label) => tr_args(
-                    "settings-sandbox-exe-connected-detail",
-                    [("account", label.to_owned().into())],
-                )
-                .to_string(),
-                None => tr("settings-sandbox-exe-connected-plain").to_string(),
-            }
+        let dot_color = if provider_busy_label.is_some() {
+            theme::accent()
+        } else if connected {
+            theme::status_success()
         } else {
-            tr("settings-sandbox-exe-subtitle").to_string()
+            theme::text_faint()
         };
 
-        let header_actions = if confirming_disconnect {
+        let tier_summary = match status.and_then(|s| s.account_label.as_deref()) {
+            Some(label) if connected => tr_args(
+                "settings-sandbox-exe-connected-detail",
+                [("account", label.to_owned().into())],
+            )
+            .to_string(),
+            _ => tr("settings-sandbox-tier-standard-cloud").to_string(),
+        };
+
+        let row_actions = if confirming_disconnect {
             div()
         } else if connected {
             let busy = self.sandbox.is_busy();
-            let creating_open = self.sandbox.creating_form_open;
             div()
                 .flex()
                 .flex_none()
                 .items_center()
                 .gap_2()
-                .when(!busy && !creating_open, |row| {
-                    row.child(
-                        widgets::default_button("sandbox-open-create-exe")
-                            .debug_selector(|| "sandbox-open-create-exe".to_owned())
-                            .aria_label(tr("settings-sandbox-new-computer"))
-                            .child(tr("settings-sandbox-new-computer"))
-                            .on_click(cx.listener(|screen, _, window, cx| {
-                                screen.sandbox.creating_form_open = true;
-                                screen.sandbox.error = None;
-                                screen.sandbox.notice = None;
-                                window
-                                    .focus(&screen.sandbox.create_name_input.focus_handle(cx), cx);
-                                cx.notify();
-                            })),
-                    )
-                })
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(gpui::rgb(if provider_busy_label.is_some() {
+                            theme::accent()
+                        } else {
+                            theme::status_success()
+                        }))
+                        .child(
+                            provider_busy_label.unwrap_or_else(|| tr("settings-sandbox-connected")),
+                        ),
+                )
                 .child(self.render_exe_provider_menu(setup_key.is_some(), busy, window, cx))
         } else if self.sandbox.exe_setup.is_some() {
             div().child(
@@ -632,7 +709,7 @@ impl RemoteScreen {
             )
         } else {
             div().child(
-                widgets::default_button("sandbox-connect-exe")
+                widgets::secondary_button("sandbox-connect-exe")
                     .debug_selector(|| "sandbox-connect-exe".to_owned())
                     .aria_label(tr("settings-sandbox-connect-provider"))
                     .child(tr("settings-sandbox-connect-provider"))
@@ -642,67 +719,49 @@ impl RemoteScreen {
             )
         };
 
-        widgets::card_row()
+        div()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_2()
             .child(
                 div()
                     .flex()
                     .items_center()
+                    .justify_between()
                     .gap_3()
-                    .child(cloud_icon_tile(if connected {
-                        theme::text_primary()
-                    } else {
-                        theme::text_secondary()
-                    }))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .flex()
-                            .flex_col()
-                            .gap_1()
+                            .items_center()
+                            .gap_2()
+                            .flex_wrap()
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .flex_wrap()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(gpui::rgb(theme::text_primary()))
-                                            .child("exe.dev"),
-                                    )
-                                    .when_some(provider_busy_badge, |row, label| {
-                                        row.child(widgets::status_badge(label, theme::accent()))
-                                    })
-                                    .when(self.sandbox.busy.is_none() && connected, |row| {
-                                        row.child(widgets::status_badge(
-                                            tr("settings-sandbox-connected"),
-                                            theme::status_success(),
-                                        ))
-                                    })
-                                    .when(self.sandbox.busy.is_none() && !connected, |row| {
-                                        row.child(widgets::status_badge(
-                                            tr("settings-sandbox-tier-standard-cloud"),
-                                            theme::text_muted(),
-                                        ))
-                                    }),
+                                    .size(px(7.))
+                                    .rounded_full()
+                                    .flex_none()
+                                    .bg(gpui::rgb(dot_color)),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(gpui::rgb(theme::text_primary()))
+                                    .child("exe.dev"),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(gpui::rgb(theme::text_secondary()))
-                                    .child(subtitle),
+                                    .text_color(gpui::rgb(theme::text_muted()))
+                                    .child(tier_summary),
                             ),
                     )
-                    .child(header_actions),
+                    .child(row_actions),
             )
-            .when(confirming_disconnect, |card| {
-                card.child(
+            .when(confirming_disconnect, |row| {
+                row.child(
                     div()
                         .pt_2()
                         .border_t_1()
@@ -751,18 +810,18 @@ impl RemoteScreen {
             })
             .when(
                 !connected && self.sandbox.exe_setup == Some(ExeSetupFlow::SetupKey),
-                |card| card.child(self.render_exe_setup_key_flow(setup_key, setup_url, cx)),
+                |row| row.child(self.render_exe_setup_key_flow(setup_key, setup_url, cx)),
             )
             .when(
                 !connected && self.sandbox.exe_setup == Some(ExeSetupFlow::ApiToken),
-                |card| card.child(self.render_exe_token_flow(cx)),
+                |row| row.child(self.render_exe_token_flow(cx)),
             )
             .when(
                 connected && self.sandbox.show_setup_key && setup_key.is_some(),
-                |card| {
+                |row| {
                     let key_str = setup_key.unwrap_or_default().to_owned();
                     let key_for_copy = key_str.clone();
-                    card.child(
+                    row.child(
                         div()
                             .pt_2()
                             .border_t_1()
@@ -809,8 +868,9 @@ impl RemoteScreen {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
                                                 key_for_copy.clone(),
                                             ));
-                                            screen.sandbox.notice =
-                                                Some(UiText::key("settings-sandbox-key-copied"));
+                                            screen.sandbox.set_notice(UiText::key(
+                                                "settings-sandbox-key-copied",
+                                            ));
                                             cx.notify();
                                         })),
                                 ),
@@ -956,8 +1016,9 @@ impl RemoteScreen {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         key_for_copy.clone(),
                                     ));
-                                    screen.sandbox.notice =
-                                        Some(UiText::key("settings-sandbox-key-copied"));
+                                    screen
+                                        .sandbox
+                                        .set_notice(UiText::key("settings-sandbox-key-copied"));
                                     cx.notify();
                                 })),
                         )
@@ -1014,9 +1075,6 @@ impl RemoteScreen {
                     .pt_1()
                     .border_t_1()
                     .border_color(gpui::rgb(theme::border_subtle()))
-                    .flex()
-                    .items_center()
-                    .justify_between()
                     .child(
                         widgets::ghost_button("sandbox-switch-to-token")
                             .debug_selector(|| "sandbox-switch-to-token".to_owned())
@@ -1210,6 +1268,10 @@ impl RemoteScreen {
             ProviderPowerState::Paused | ProviderPowerState::Stopped
         );
 
+        let provider_name = match computer.provider_kind {
+            SandboxProviderKind::ExeDev => "exe.dev",
+            SandboxProviderKind::TinfoilBunker => "Tinfoil",
+        };
         let tier_label = match computer.capabilities.privacy_tier {
             PrivacyTier::StandardCloud => tr("settings-sandbox-tier-standard-cloud"),
             PrivacyTier::ConfidentialTee => tr("settings-sandbox-tier-confidential-tee"),
@@ -1220,14 +1282,22 @@ impl RemoteScreen {
             .or(computer.region.as_deref())
         {
             Some(region) => tr_args(
-                "settings-sandbox-card-meta-region",
+                "settings-sandbox-card-meta-provider-region",
                 [
-                    ("tier", tier_label.to_string().into()),
+                    ("provider", provider_name.to_owned().into()),
                     ("region", region.to_owned().into()),
+                    ("tier", tier_label.to_string().into()),
                 ],
             )
             .to_string(),
-            None => tier_label.to_string(),
+            None => tr_args(
+                "settings-sandbox-card-meta-provider",
+                [
+                    ("provider", provider_name.to_owned().into()),
+                    ("tier", tier_label.to_string().into()),
+                ],
+            )
+            .to_string(),
         };
 
         let (badge_label, badge_color, status_note): (SharedString, u32, String) =

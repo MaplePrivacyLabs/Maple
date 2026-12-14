@@ -744,10 +744,12 @@ impl RemoteScreen {
                                 "Pairing code expired. Show a new code when you are ready.".into(),
                             );
                         }
-                        if counting {
+                        let now = Instant::now();
+                        let expired_sandbox_notice = screen.sandbox.tick(now);
+                        if counting || expired_sandbox_notice {
                             cx.notify();
                         }
-                        screen.follow_installs(Instant::now(), cx);
+                        screen.follow_installs(now, cx);
                     })
                     .is_err()
                 {
