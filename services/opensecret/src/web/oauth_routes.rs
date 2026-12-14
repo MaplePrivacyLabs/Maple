@@ -1,5 +1,6 @@
 use crate::apple_signin::{generate_apple_client_secret, validate_apple_native_token};
 use crate::client_app::ClientApp;
+use crate::http_client::{read_body_limited, BodyReadError};
 use crate::log_redaction::JsonErrorSummary;
 #[cfg(test)]
 use crate::models::oauth::NewUserOAuthConnection;
@@ -41,8 +42,27 @@ use oauth2::{
 use reqwest::header::AUTHORIZATION;
 use secp256k1::SecretKey;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 use tracing::{debug, error};
+
+const OAUTH_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const OAUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_OAUTH_RESPONSE_BYTES: usize = 256 * 1024;
+
+static OAUTH_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    crate::http_client::client_builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .connect_timeout(OAUTH_CONNECT_TIMEOUT)
+        .timeout(OAUTH_REQUEST_TIMEOUT)
+        .build()
+        .expect("failed to build OAuth HTTP client")
+});
+
+fn oauth_http_client() -> reqwest::Client {
+    OAUTH_HTTP_CLIENT.clone()
+}
 use uuid::Uuid;
 
 pub fn router(app_state: Arc<AppState>) -> Router {
@@ -642,8 +662,7 @@ pub async fn oauth_callback(
         // Perform the token exchange
         let token_url = "https://appleid.apple.com/auth/token";
 
-        // Let's try a custom approach matching your successful Postman request
-        let client = crate::http_client::client();
+        let client = oauth_http_client();
 
         // Get the parameters from the OAuth client
         let client_id = oauth_client.client_id().as_str();
@@ -778,20 +797,23 @@ pub async fn oauth_callback(
             return Err(ApiError::InternalServerError);
         }
 
-        // Parse the successful response
-        let token_json = response.text().await.map_err(|_| {
-            error!("Failed to read Apple token response");
-            ApiError::InternalServerError
-        })?;
+        // Parse the successful response with a bounded reader
+        let token_bytes = read_body_limited(response, MAX_OAUTH_RESPONSE_BYTES)
+            .await
+            .map_err(|_| {
+                error!("Failed to read Apple token response");
+                ApiError::InternalServerError
+            })?;
 
         // Parse the JSON using our custom AppleTokenResponse struct
-        let apple_token: AppleTokenResponse = serde_json::from_str(&token_json).map_err(|e| {
-            error!(
-                "Failed to parse Apple token response: {}",
-                JsonErrorSummary(&e)
-            );
-            ApiError::InternalServerError
-        })?;
+        let apple_token: AppleTokenResponse =
+            serde_json::from_slice(&token_bytes).map_err(|e| {
+                error!(
+                    "Failed to parse Apple token response: {}",
+                    JsonErrorSummary(&e)
+                );
+                ApiError::InternalServerError
+            })?;
 
         debug!("Successfully parsed Apple token response");
 
@@ -804,16 +826,8 @@ pub async fn oauth_callback(
         // Return both the token and the ID token
         (token, Some(id_token))
     } else {
-        // For other providers, use the standard OAuth client
-        let http_client = crate::http_client::client_builder()
-            // OAuth token endpoints must not follow redirects: doing so could
-            // send client credentials to an attacker-controlled destination.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| {
-                error!("Failed to build OAuth HTTP client");
-                ApiError::InternalServerError
-            })?;
+        // For other providers, use the shared hardened OAuth client
+        let http_client = oauth_http_client();
         // The code is exchanged only with this session's PKCE verifier.
         let exchange = oauth_client
             .exchange_code(AuthorizationCode::new(callback_request.code.clone()))
@@ -828,14 +842,18 @@ pub async fn oauth_callback(
                     for (name, value) in request.headers() {
                         builder = builder.header(name, value);
                     }
-                    let response = builder.body(request.into_body()).send().await?;
+                    let response = builder
+                        .body(request.into_body())
+                        .send()
+                        .await
+                        .map_err(BodyReadError::Transport)?;
                     let status = response.status();
                     let headers = response.headers().clone();
-                    let body = response.bytes().await?.to_vec();
+                    let body = read_body_limited(response, MAX_OAUTH_RESPONSE_BYTES).await?;
                     let mut http_response = oauth2::http::Response::new(body);
                     *http_response.status_mut() = status;
                     *http_response.headers_mut() = headers;
-                    Ok::<oauth2::HttpResponse, reqwest::Error>(http_response)
+                    Ok::<oauth2::HttpResponse, BodyReadError>(http_response)
                 }
             })
             .await
@@ -1019,7 +1037,7 @@ async fn fetch_github_user(
     access_token: &str,
     github_provider: &GithubProvider,
 ) -> Result<GithubUser, ApiError> {
-    let client = crate::http_client::client();
+    let client = oauth_http_client();
     let user_url = &github_provider.user_info_url;
 
     debug!("Sending request to GitHub API");
@@ -1046,12 +1064,14 @@ async fn fetch_github_user(
         return Err(ApiError::InternalServerError);
     }
 
-    let user_body = response.text().await.map_err(|_| {
-        error!("Failed to read GitHub user response body");
-        ApiError::InternalServerError
-    })?;
+    let user_body = read_body_limited(response, MAX_OAUTH_RESPONSE_BYTES)
+        .await
+        .map_err(|_| {
+            error!("Failed to read GitHub user response body");
+            ApiError::InternalServerError
+        })?;
 
-    let mut github_user: GithubUser = serde_json::from_str(&user_body).map_err(|e| {
+    let mut github_user: GithubUser = serde_json::from_slice(&user_body).map_err(|e| {
         error!("Failed to parse GitHub user JSON: {}", JsonErrorSummary(&e));
         ApiError::InternalServerError
     })?;
@@ -1087,7 +1107,7 @@ async fn fetch_github_user(
         return Ok(github_user);
     }
 
-    let emails_body = match emails_response.text().await {
+    let emails_body = match read_body_limited(emails_response, MAX_OAUTH_RESPONSE_BYTES).await {
         Ok(body) => body,
         Err(_) => {
             error!("Failed to read GitHub emails response body");
@@ -1095,7 +1115,7 @@ async fn fetch_github_user(
         }
     };
 
-    let emails: Vec<GithubEmail> = match serde_json::from_str(&emails_body) {
+    let emails: Vec<GithubEmail> = match serde_json::from_slice(&emails_body) {
         Ok(emails) => emails,
         Err(e) => {
             error!(
@@ -1135,7 +1155,7 @@ async fn fetch_google_user(
     access_token: &str,
     google_provider: &GoogleProvider,
 ) -> Result<GoogleUser, ApiError> {
-    let client = crate::http_client::client();
+    let client = oauth_http_client();
     let user_url = &google_provider.user_info_url;
 
     debug!("Sending request to Google API");
@@ -1155,7 +1175,14 @@ async fn fetch_google_user(
         return Err(ApiError::InternalServerError);
     }
 
-    let google_user: GoogleUser = response.json().await.map_err(|_| {
+    let body = read_body_limited(response, MAX_OAUTH_RESPONSE_BYTES)
+        .await
+        .map_err(|_| {
+            error!("Failed to read Google user response body");
+            ApiError::InternalServerError
+        })?;
+
+    let google_user: GoogleUser = serde_json::from_slice(&body).map_err(|_| {
         error!("Failed to parse Google user JSON");
         ApiError::InternalServerError
     })?;

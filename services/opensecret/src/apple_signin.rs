@@ -1,3 +1,4 @@
+use crate::http_client::{read_body_limited, BodyReadError};
 use crate::ApiError;
 use chrono::Utc;
 use jsonwebtoken::{
@@ -7,7 +8,8 @@ use reqwest::Client;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, error, info};
 
 // Custom deserializer for boolean values that might come as strings "true"/"false"
@@ -67,11 +69,19 @@ where
 
 const APPLE_JWKS_URL: &str = "https://appleid.apple.com/auth/keys";
 const APPLE_ISSUER: &str = "https://appleid.apple.com";
+const JWKS_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+const JWKS_REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
+const JWKS_EMPTY_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
+const JWKS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const JWKS_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_JWKS_RESPONSE_BYTES: usize = 64 * 1024;
 
-// Cache of Apple's public keys, with timestamp for refresh logic
+// Cache of Apple's public keys, with monotonic timestamps for TTL and refresh
+// cooldown enforcement.
 pub struct AppleJwksCache {
     keys: HashMap<String, AppleKey>,
-    last_updated: chrono::DateTime<chrono::Utc>,
+    last_updated: Option<Instant>,
+    last_refresh_attempt: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,17 +129,35 @@ pub struct AppleIdTokenClaims {
 // Manager for Apple JWT verification that handles JWKS caching
 pub struct AppleJwtVerifier {
     http_client: Client,
+    jwks_url: String,
     jwks_cache: Arc<RwLock<AppleJwksCache>>,
+    refresh_lock: Arc<Mutex<()>>,
+    refresh_cooldown: Duration,
 }
 
 impl AppleJwtVerifier {
     pub fn new() -> Self {
+        Self::with_url_and_cooldown(APPLE_JWKS_URL.to_string(), JWKS_REFRESH_COOLDOWN)
+    }
+
+    fn with_url_and_cooldown(jwks_url: String, refresh_cooldown: Duration) -> Self {
+        let http_client = crate::http_client::client_builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .connect_timeout(JWKS_CONNECT_TIMEOUT)
+            .timeout(JWKS_REQUEST_TIMEOUT)
+            .build()
+            .expect("failed to build Apple JWKS HTTP client");
         Self {
-            http_client: crate::http_client::client(),
+            http_client,
+            jwks_url,
             jwks_cache: Arc::new(RwLock::new(AppleJwksCache {
                 keys: HashMap::new(),
-                last_updated: chrono::Utc::now() - chrono::Duration::hours(2), // Force initial fetch
+                last_updated: None,
+                last_refresh_attempt: None,
             })),
+            refresh_lock: Arc::new(Mutex::new(())),
+            refresh_cooldown,
         }
     }
 
@@ -219,36 +247,63 @@ impl AppleJwtVerifier {
         Ok(token_data.claims)
     }
 
-    // Get the appropriate key for the given kid, refreshing from Apple if needed
+    // Get the appropriate key for the given kid, refreshing from Apple with
+    // singleflight serialization and a refresh cooldown to prevent unknown-kid
+    // outbound amplification.
     async fn get_key_for_kid(&self, kid: &str) -> Result<DecodingKey, ApiError> {
-        // First try to get the key without refreshing
+        let now = Instant::now();
         {
             let cache = self.jwks_cache.read().await;
             if let Some(key) = cache.keys.get(kid) {
-                if chrono::Utc::now() - cache.last_updated <= chrono::Duration::hours(1) {
-                    // Key exists and cache is fresh, return it
+                if cache
+                    .last_updated
+                    .is_some_and(|updated| now.saturating_duration_since(updated) <= JWKS_CACHE_TTL)
+                {
                     return key.to_decoding_key();
                 }
-                // Cache is stale but key exists, continue
             }
-            // Either key doesn't exist or cache is stale
         }
 
-        // Key not found or cache is stale, refresh the cache
-        debug!("Refreshing Apple JWKS cache");
-        self.refresh_jwks().await?;
+        // Serialize concurrent misses so only one outbound JWKS refresh runs
+        // at a time.
+        let _refresh_guard = self.refresh_lock.lock().await;
 
-        // Now try to get the key with a fresh cache
+        let now = Instant::now();
+        let should_refresh = {
+            let cache = self.jwks_cache.read().await;
+            if let Some(key) = cache.keys.get(kid) {
+                if cache
+                    .last_updated
+                    .is_some_and(|updated| now.saturating_duration_since(updated) <= JWKS_CACHE_TTL)
+                {
+                    return key.to_decoding_key();
+                }
+            }
+            let cooldown = if cache.keys.is_empty() {
+                self.refresh_cooldown.min(JWKS_EMPTY_RETRY_COOLDOWN)
+            } else {
+                self.refresh_cooldown
+            };
+            cache
+                .last_refresh_attempt
+                .is_none_or(|attempt| now.saturating_duration_since(attempt) >= cooldown)
+        };
+
+        if should_refresh {
+            debug!("Refreshing Apple JWKS cache");
+            self.refresh_jwks().await?;
+        }
+
         let cache = self.jwks_cache.read().await;
         let key = cache.keys.get(kid).ok_or_else(|| {
-            error!("Apple signing key not found after JWKS refresh");
+            error!("Apple signing key not found after JWKS check");
             ApiError::InvalidJwt
         })?;
 
         key.to_decoding_key()
     }
 
-    // Fetch fresh keys from Apple's JWKS endpoint
+    // Fetch fresh keys from Apple's JWKS endpoint (caller holds `refresh_lock`)
     async fn refresh_jwks(&self) -> Result<(), ApiError> {
         #[derive(Deserialize)]
         struct JwksResponse {
@@ -266,10 +321,16 @@ impl AppleJwtVerifier {
             e: String,
         }
 
+        let attempt_time = Instant::now();
+        {
+            let mut cache = self.jwks_cache.write().await;
+            cache.last_refresh_attempt = Some(attempt_time);
+        }
+
         info!("Fetching Apple JWKS");
         let response = self
             .http_client
-            .get(APPLE_JWKS_URL)
+            .get(&self.jwks_url)
             .send()
             .await
             .map_err(|_| {
@@ -282,10 +343,29 @@ impl AppleJwtVerifier {
             return Err(ApiError::InternalServerError);
         }
 
-        let jwks: JwksResponse = response.json().await.map_err(|_| {
+        let body = read_body_limited(response, MAX_JWKS_RESPONSE_BYTES)
+            .await
+            .map_err(|err| {
+                match err {
+                    BodyReadError::TooLarge { max_bytes } => {
+                        error!("Apple JWKS response exceeded {max_bytes} bytes");
+                    }
+                    BodyReadError::Transport(_) => {
+                        error!("Failed to read Apple JWKS response body");
+                    }
+                }
+                ApiError::InternalServerError
+            })?;
+
+        let jwks: JwksResponse = serde_json::from_slice(&body).map_err(|_| {
             error!("Failed to parse Apple JWKS response");
             ApiError::InternalServerError
         })?;
+
+        if jwks.keys.is_empty() {
+            error!("Apple JWKS response contained zero keys");
+            return Err(ApiError::InternalServerError);
+        }
 
         let mut cache = self.jwks_cache.write().await;
         cache.keys.clear();
@@ -304,7 +384,7 @@ impl AppleJwtVerifier {
             );
         }
 
-        cache.last_updated = chrono::Utc::now();
+        cache.last_updated = Some(Instant::now());
         debug!("Apple JWKS cache refreshed with {} keys", cache.keys.len());
         Ok(())
     }
@@ -623,7 +703,7 @@ mod tests {
         let verifier = AppleJwtVerifier::new();
         {
             let mut cache = verifier.jwks_cache.write().await;
-            cache.last_updated = Utc::now();
+            cache.last_updated = Some(Instant::now());
             cache.keys.insert(
                 "native-test".to_string(),
                 AppleKey {
@@ -727,5 +807,124 @@ mod tests {
             .verify_token_for_audiences(&dev_token, &legacy.native_client_ids(), Some("raw-nonce"))
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn jwks_unknown_kid_flood_is_singleflighted_and_cooldown_bounded() {
+        use axum::{routing::get, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let (_, modulus, exponent) = generate_test_rsa_key_material();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let observed = hits.clone();
+        let app = Router::new().route(
+            "/auth/keys",
+            get(move || {
+                let observed = observed.clone();
+                let modulus = modulus.clone();
+                let exponent = exponent.clone();
+                async move {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    Json(serde_json::json!({
+                        "keys": [{
+                            "kty": "RSA",
+                            "kid": "real-apple-kid",
+                            "use": "sig",
+                            "alg": "RS256",
+                            "n": modulus,
+                            "e": exponent
+                        }]
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let verifier = Arc::new(AppleJwtVerifier::with_url_and_cooldown(
+            format!("http://{address}/auth/keys"),
+            Duration::from_secs(60),
+        ));
+
+        // 20 concurrent unknown-kid lookups must trigger at most one outbound fetch.
+        let mut tasks = Vec::new();
+        for i in 0..20 {
+            let verifier = verifier.clone();
+            tasks.push(tokio::spawn(async move {
+                verifier.get_key_for_kid(&format!("fake-kid-{i}")).await
+            }));
+        }
+        for task in tasks {
+            assert!(matches!(task.await.unwrap(), Err(ApiError::InvalidJwt)));
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Subsequent unknown-kid misses within cooldown must not refetch, while
+        // the real cached key still succeeds.
+        assert!(matches!(
+            verifier.get_key_for_kid("another-fake-kid").await,
+            Err(ApiError::InvalidJwt)
+        ));
+        assert!(verifier.get_key_for_kid("real-apple-kid").await.is_ok());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn jwks_refuses_redirects_and_oversized_bodies() {
+        use axum::{
+            http::{header, StatusCode},
+            routing::get,
+            Router,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let hits = target_hits.clone();
+        let app = Router::new()
+            .route(
+                "/redirect",
+                get(|| async { (StatusCode::FOUND, [(header::LOCATION, "/target")]) }),
+            )
+            .route(
+                "/target",
+                get(move || {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    async { StatusCode::OK }
+                }),
+            )
+            .route(
+                "/oversized",
+                get(|| async { (StatusCode::OK, "x".repeat(MAX_JWKS_RESPONSE_BYTES + 1)) }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let redirect_verifier = AppleJwtVerifier::with_url_and_cooldown(
+            format!("http://{address}/redirect"),
+            Duration::from_secs(60),
+        );
+        assert!(matches!(
+            redirect_verifier.get_key_for_kid("any").await,
+            Err(ApiError::InternalServerError)
+        ));
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+
+        let big_verifier = AppleJwtVerifier::with_url_and_cooldown(
+            format!("http://{address}/oversized"),
+            Duration::from_secs(60),
+        );
+        assert!(matches!(
+            big_verifier.get_key_for_kid("any").await,
+            Err(ApiError::InternalServerError)
+        ));
+
+        server.abort();
     }
 }

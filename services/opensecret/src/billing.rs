@@ -121,11 +121,18 @@ pub struct BillingClient {
     base_url: String,
 }
 
+const BILLING_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const BILLING_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_BILLING_RESPONSE_BYTES: usize = 4096;
+
 impl BillingClient {
     pub fn new(api_key: String, base_url: String) -> Self {
         Self {
             client: crate::http_client::client_builder()
                 .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .connect_timeout(BILLING_CONNECT_TIMEOUT)
+                .timeout(BILLING_REQUEST_TIMEOUT)
                 .retry(reqwest::retry::never())
                 .build()
                 .expect("failed to build billing HTTP client"),
@@ -143,7 +150,7 @@ impl BillingClient {
         user_id: Uuid,
     ) -> Result<(), AccountDeletionError> {
         tokio::time::timeout(Duration::from_secs(10), async {
-            let mut response = self
+            let response = self
                 .client
                 .post(format!(
                     "{}/v1/admin/account-deletions",
@@ -153,21 +160,29 @@ impl BillingClient {
                 .json(&AccountDeletionRequest { user_id })
                 .send()
                 .await
-                .map_err(|_| AccountDeletionError::Transport)?;
+                .map_err(|err| {
+                    if err.is_timeout() {
+                        AccountDeletionError::Timeout
+                    } else {
+                        AccountDeletionError::Transport
+                    }
+                })?;
             if response.status() != reqwest::StatusCode::OK {
                 return Err(AccountDeletionError::HttpStatus(response.status().as_u16()));
             }
-            let mut body = Vec::new();
-            while let Some(chunk) = response
-                .chunk()
+            let body = crate::http_client::read_body_limited(response, MAX_BILLING_RESPONSE_BYTES)
                 .await
-                .map_err(|_| AccountDeletionError::Transport)?
-            {
-                if body.len().saturating_add(chunk.len()) > 4096 {
-                    return Err(AccountDeletionError::InvalidResponse);
-                }
-                body.extend_from_slice(&chunk);
-            }
+                .map_err(|err| match err {
+                    crate::http_client::BodyReadError::Transport(e) if e.is_timeout() => {
+                        AccountDeletionError::Timeout
+                    }
+                    crate::http_client::BodyReadError::Transport(_) => {
+                        AccountDeletionError::Transport
+                    }
+                    crate::http_client::BodyReadError::TooLarge { .. } => {
+                        AccountDeletionError::InvalidResponse
+                    }
+                })?;
             let ready: AccountDeletionResponse =
                 serde_json::from_slice(&body).map_err(|_| AccountDeletionError::InvalidResponse)?;
             if ready.user_id != user_id || ready.status != "ready" {
@@ -199,18 +214,24 @@ impl BillingClient {
 
         let response = request.send().await?;
 
-        if response.status().is_success() {
-            response
-                .json::<UsageResponse>()
-                .await
-                .map_err(|e| BillingError::ParseError(e.to_string()))
-        } else {
-            let error = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            Err(BillingError::ServiceError(error))
+        if response.status() != reqwest::StatusCode::OK {
+            // Do not read or propagate raw upstream service error bodies.
+            return Err(BillingError::ServiceError(format!(
+                "billing usage v1 returned HTTP {}",
+                response.status().as_u16()
+            )));
         }
+
+        let body = crate::http_client::read_body_limited(response, MAX_BILLING_RESPONSE_BYTES)
+            .await
+            .map_err(|err| match err {
+                crate::http_client::BodyReadError::Transport(e) => BillingError::RequestFailed(e),
+                crate::http_client::BodyReadError::TooLarge { .. } => {
+                    BillingError::ParseError("billing usage v1 response exceeds limit".into())
+                }
+            })?;
+        serde_json::from_slice(&body)
+            .map_err(|_| BillingError::ParseError("invalid billing usage v1 response".into()))
     }
 
     /// `None` means an older Billing deployment does not expose this endpoint.
@@ -218,7 +239,7 @@ impl BillingClient {
     /// denial, dependency failure, or invalid response is authoritative for this
     /// attempt. The caller's existing total deadline covers both versions.
     async fn check_usage_v2(&self, user_id: Uuid) -> Result<Option<UsageResponseV2>, BillingError> {
-        let mut response = self
+        let response = self
             .client
             .get(format!(
                 "{}/v2/admin/check-usage",
@@ -247,15 +268,14 @@ impl BillingClient {
             }
         }
 
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            if body.len().saturating_add(chunk.len()) > 4096 {
-                return Err(BillingError::ParseError(
-                    "billing usage v2 response exceeds limit".into(),
-                ));
-            }
-            body.extend_from_slice(&chunk);
-        }
+        let body = crate::http_client::read_body_limited(response, MAX_BILLING_RESPONSE_BYTES)
+            .await
+            .map_err(|err| match err {
+                crate::http_client::BodyReadError::Transport(e) => BillingError::RequestFailed(e),
+                crate::http_client::BodyReadError::TooLarge { .. } => {
+                    BillingError::ParseError("billing usage v2 response exceeds limit".into())
+                }
+            })?;
         serde_json::from_slice(&body)
             .map(Some)
             .map_err(|_| BillingError::ParseError("invalid billing usage v2 response".into()))
@@ -911,6 +931,35 @@ mod tests {
         .expect("billing request must respect its total deadline");
         assert_eq!(result, Err(AccountDeletionError::Timeout));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn v1_check_usage_bounds_response_size_and_redacts_error_bodies() {
+        use axum::http::StatusCode;
+        let (url, server) = deletion_server(Router::new().route(
+            "/v1/admin/check-usage",
+            get(|Query(query): Query<HashMap<String, String>>| async move {
+                if query.contains_key("api") {
+                    (StatusCode::OK, "x".repeat(MAX_BILLING_RESPONSE_BYTES + 1))
+                } else {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "private-v1-service-secret-detail".to_string(),
+                    )
+                }
+            }),
+        ))
+        .await;
+        let client = BillingClient::new("synthetic-admin-key".into(), url);
+
+        let oversized = client.check_usage(Uuid::new_v4(), true).await.unwrap_err();
+        assert!(matches!(oversized, BillingError::ParseError(_)));
+
+        let service_err = client.check_usage(Uuid::new_v4(), false).await.unwrap_err();
+        let display = service_err.to_string();
+        assert!(display.contains("500"));
+        assert!(!display.contains("private-v1-service-secret-detail"));
         server.abort();
     }
 }
