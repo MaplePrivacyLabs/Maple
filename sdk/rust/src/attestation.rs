@@ -206,6 +206,7 @@ impl AttestationVerifier {
             nonce: None,
         };
 
+        let mut has_public_key = false;
         for (key, value) in map {
             let key_str = match key {
                 CborValue::Text(s) => s.as_str(),
@@ -312,9 +313,20 @@ impl AttestationVerifier {
                     }
                 }
                 "public_key" => {
+                    if has_public_key {
+                        return Err(Error::AttestationVerificationFailed(
+                            "Repeated public_key in attestation document".to_string(),
+                        ));
+                    }
+                    has_public_key = true;
                     doc.public_key = match value {
                         CborValue::Bytes(b) => Some(b.clone()),
-                        _ => None,
+                        CborValue::Null => None,
+                        _ => {
+                            return Err(Error::AttestationVerificationFailed(
+                                "Invalid public_key in attestation document".to_string(),
+                            ))
+                        }
                     };
                 }
                 "user_data" => {
@@ -333,6 +345,11 @@ impl AttestationVerifier {
             }
         }
 
+        if !has_public_key {
+            return Err(Error::AttestationVerificationFailed(
+                "Missing public_key in attestation document".to_string(),
+            ));
+        }
         Ok(doc)
     }
 
@@ -903,6 +920,41 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(error, Error::AttestationVerificationFailed(_)));
+    }
+}
+
+#[cfg(test)]
+mod document_tests {
+    use super::*;
+
+    #[test]
+    fn public_key_is_required_and_must_be_null_or_bytes() {
+        let verifier = AttestationVerifier::new();
+        let key = CborValue::Text("public_key".into());
+        for (value, expected) in [
+            (CborValue::Null, None),
+            (CborValue::Bytes(vec![1, 2]), Some(vec![1, 2])),
+        ] {
+            let cbor = CborValue::Map(vec![(key.clone(), value)]);
+            assert_eq!(
+                verifier
+                    .parse_attestation_document(&cbor)
+                    .unwrap()
+                    .public_key,
+                expected
+            );
+        }
+
+        for cbor in [
+            CborValue::Map(vec![]),
+            CborValue::Map(vec![(key.clone(), CborValue::Integer(1.into()))]),
+            CborValue::Map(vec![(key.clone(), CborValue::Null), (key, CborValue::Null)]),
+        ] {
+            assert!(matches!(
+                verifier.parse_attestation_document(&cbor),
+                Err(Error::AttestationVerificationFailed(_))
+            ));
+        }
     }
 }
 

@@ -72,9 +72,8 @@ async fn controller_create_list_and_revoke_managed_host_round_trip() {
     );
 
     Mock::given(method("POST"))
-        .and(path("/v2/session"))
+        .and(path("/v3/session"))
         .respond_with(SessionResponder {
-            server_secret: [0x61; 32],
             state: Some(state.clone()),
             delay: None,
         })
@@ -196,9 +195,8 @@ async fn managed_host_handoff_prepare_and_redeem_verifies_pop_over_exact_transpo
         }),
     );
     Mock::given(method("POST"))
-        .and(path("/v2/session"))
+        .and(path("/v3/session"))
         .respond_with(SessionResponder {
-            server_secret: [0x62; 32],
             state: Some(state.clone()),
             delay: None,
         })
@@ -286,9 +284,8 @@ async fn managed_host_handoff_requires_anonymous_client_and_guards_against_races
     let server = MockServer::start().await;
     let state = TestV2ServerState::new();
     Mock::given(method("POST"))
-        .and(path("/v2/session"))
+        .and(path("/v3/session"))
         .respond_with(SessionResponder {
-            server_secret: [0x63; 32],
             state: Some(state.clone()),
             delay: None,
         })
@@ -361,9 +358,8 @@ async fn managed_host_explicit_refresh_signs_pop_with_resumption_credential() {
         }),
     );
     Mock::given(method("POST"))
-        .and(path("/v2/session"))
+        .and(path("/v3/session"))
         .respond_with(SessionResponder {
-            server_secret: [0x64; 32],
             state: Some(state.clone()),
             delay: None,
         })
@@ -466,9 +462,8 @@ async fn managed_host_preflight_refresh_coalesces_concurrent_requests_with_pop()
         );
     }
     Mock::given(method("POST"))
-        .and(path("/v2/session"))
+        .and(path("/v3/session"))
         .respond_with(SessionResponder {
-            server_secret: [0x65; 32],
             state: Some(state.clone()),
             delay: None,
         })
@@ -535,9 +530,8 @@ async fn managed_host_refresh_clears_state_on_401_and_never_replays_on_recovery_
         let state = TestV2ServerState::new();
         state.queue_json_response(401, serde_json::json!({ "error": "InvalidJwt" }));
         Mock::given(method("POST"))
-            .and(path("/v2/session"))
+            .and(path("/v3/session"))
             .respond_with(SessionResponder {
-                server_secret: [0x66; 32],
                 state: Some(state.clone()),
                 delay: None,
             })
@@ -574,9 +568,8 @@ async fn managed_host_refresh_clears_state_on_401_and_never_replays_on_recovery_
         let server = MockServer::start().await;
         let state = TestV2ServerState::new();
         Mock::given(method("POST"))
-            .and(path("/v2/session"))
+            .and(path("/v3/session"))
             .respond_with(SessionResponder {
-                server_secret: [0x67; 32],
                 state: Some(state.clone()),
                 delay: None,
             })
@@ -690,9 +683,8 @@ async fn controller_list_revoke_and_revoke_other_sessions_round_trip() {
     );
 
     Mock::given(method("POST"))
-        .and(path("/v2/session"))
+        .and(path("/v3/session"))
         .respond_with(SessionResponder {
-            server_secret: [0x61; 32],
             state: Some(state.clone()),
             delay: None,
         })
@@ -790,9 +782,8 @@ async fn on_tokens_updated_fires_on_proactive_and_explicit_refresh_without_deadl
     );
 
     Mock::given(method("POST"))
-        .and(path("/v2/session"))
+        .and(path("/v3/session"))
         .respond_with(SessionResponder {
-            server_secret: [0x68; 32],
             state: Some(state.clone()),
             delay: None,
         })
@@ -909,9 +900,8 @@ async fn managed_host_logout_signs_logout_pop_and_clears_local_state() {
         }),
     );
     Mock::given(method("POST"))
-        .and(path("/v2/session"))
+        .and(path("/v3/session"))
         .respond_with(SessionResponder {
-            server_secret: [0x69; 32],
             state: Some(state.clone()),
             delay: None,
         })
@@ -985,9 +975,8 @@ async fn managed_host_logout_always_clears_local_state_on_401_500_and_recovery_h
         let state = TestV2ServerState::new();
         state.queue_json_response(401, serde_json::json!({ "error": "InvalidJwt" }));
         Mock::given(method("POST"))
-            .and(path("/v2/session"))
+            .and(path("/v3/session"))
             .respond_with(SessionResponder {
-                server_secret: [0x6a; 32],
                 state: Some(state.clone()),
                 delay: None,
             })
@@ -1022,9 +1011,8 @@ async fn managed_host_logout_always_clears_local_state_on_401_500_and_recovery_h
         let state = TestV2ServerState::new();
         state.queue_json_response(500, serde_json::json!({ "error": "InternalServerError" }));
         Mock::given(method("POST"))
-            .and(path("/v2/session"))
+            .and(path("/v3/session"))
             .respond_with(SessionResponder {
-                server_secret: [0x6b; 32],
                 state: Some(state.clone()),
                 delay: None,
             })
@@ -1060,9 +1048,8 @@ async fn managed_host_logout_always_clears_local_state_on_401_500_and_recovery_h
         let server = MockServer::start().await;
         let state = TestV2ServerState::new();
         Mock::given(method("POST"))
-            .and(path("/v2/session"))
+            .and(path("/v3/session"))
             .respond_with(SessionResponder {
-                server_secret: [0x6c; 32],
                 state: Some(state.clone()),
                 delay: None,
             })
@@ -1148,9 +1135,8 @@ async fn on_tokens_updated_fires_after_refresh_lock_is_released() {
     );
 
     Mock::given(method("POST"))
-        .and(path("/v2/session"))
+        .and(path("/v3/session"))
         .respond_with(SessionResponder {
-            server_secret: [0x6d; 32],
             state: Some(state.clone()),
             delay: None,
         })
@@ -1245,9 +1231,8 @@ async fn managed_host_refresh_rejects_superseded_credentials_mid_flight() {
             std::time::Duration::from_millis(500),
         );
         Mock::given(method("POST"))
-            .and(path("/v2/session"))
+            .and(path("/v3/session"))
             .respond_with(SessionResponder {
-                server_secret: [0x6e; 32],
                 state: Some(state.clone()),
                 delay: None,
             })
@@ -1322,9 +1307,8 @@ async fn managed_host_refresh_rejects_superseded_credentials_mid_flight() {
             std::time::Duration::from_millis(500),
         );
         Mock::given(method("POST"))
-            .and(path("/v2/session"))
+            .and(path("/v3/session"))
             .respond_with(SessionResponder {
-                server_secret: [0x6f; 32],
                 state: Some(state.clone()),
                 delay: None,
             })
@@ -1408,9 +1392,8 @@ async fn complete_password_reset_clears_managed_host_signer() {
         }),
     );
     Mock::given(method("POST"))
-        .and(path("/v2/session"))
+        .and(path("/v3/session"))
         .respond_with(SessionResponder {
-            server_secret: [0x70; 32],
             state: Some(state.clone()),
             delay: None,
         })

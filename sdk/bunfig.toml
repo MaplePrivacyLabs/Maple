@@ -4,6 +4,8 @@ frozenLockfile = true
 ignoreScripts = true
 auto = "disable"
 minimumReleaseAge = 604800
+# V3 pre-design scan (D-001) reviewed the Noble releases before the seven-day window.
+minimumReleaseAgeExcludes = ["@noble/post-quantum", "@noble/hashes", "@noble/curves"]
 
 [test]
 preload = [
