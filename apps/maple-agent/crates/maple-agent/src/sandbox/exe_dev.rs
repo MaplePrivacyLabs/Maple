@@ -880,6 +880,10 @@ impl SandboxProvider for ExeDevProvider {
         Ok(outcome)
     }
 
+    async fn start_resource(&self, _resource_key: &str) -> Result<(), String> {
+        Err("exe.dev does not support Start; use Resume instead.".into())
+    }
+
     async fn stop_resource(&self, _resource_key: &str) -> Result<(), String> {
         Err("exe.dev does not support Stop; use Pause instead.".into())
     }

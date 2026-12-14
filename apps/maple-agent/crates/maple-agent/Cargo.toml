@@ -44,6 +44,13 @@ zxcvbn = { version = "=3.1.1", default-features = false }
 zstd = "0.13.6"
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.10"
+hex = "0.4"
+httparse = "1"
+# Native Tinfoil Bunker offline attestation (SEV-SNP/TDX + Sigstore) and pure-Rust SSH.
+# Pinned to tinfoilsh/tinfoil-rs v0.3.1 (releases are git tags, not published to crates.io).
+tinfoil-verifier = { git = "https://github.com/tinfoilsh/tinfoil-rs.git", rev = "f700e45458f6927f02213d3234fae16ec16588c6", package = "tinfoil-verifier" }
+russh = { version = "0.66.1", default-features = false, features = ["aws-lc-rs", "cipher-aes-gcm", "cipher-aes-ctr", "kex-ecdh", "kex-mlkem", "key-ecdsa"] }
+spki = { version = "0.7", default-features = false, features = ["alloc"] }
 tempfile = "3"
 maple-sdk = { workspace = true }
 pulldown-cmark = { version = "0.13.6", default-features = false }

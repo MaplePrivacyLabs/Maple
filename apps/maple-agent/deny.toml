@@ -35,6 +35,13 @@ ignore = [
     # curve25519_dalek_backend cfg or AVX-512 target features. Remove when
     # pake-cpace moves to curve25519-dalek 5.
     { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3: the AVX-512 backend needs nightly; Agent builds on stable" },
+    # tinfoil-verifier 0.3.1 (offline SEV-SNP/TDX + Sigstore attestation verifier)
+    # depends on rsa 0.9.10 and p256/p384 0.13 (crypto-bigint 0.5.5) exclusively for
+    # public-key signature verification (x509/key.rs: RsaPublicKey + VerifyingKey only;
+    # zero private keys, signing, or RSA decryption exist in tinfoil-verifier or maple-agent).
+    # Remove when upstream tinfoil-verifier upgrades to rsa 0.10 and p256/p384 0.14.
+    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9.10 via tinfoil-verifier: Marvin Attack targets RSA private-key decryption; tinfoil-verifier performs public-key signature verification only" },
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 via tinfoil-verifier (p256/p384 0.13): timing variability affects secret integers; tinfoil-verifier operates exclusively on public attestation quotes and certificates" },
 ]
 
 [bans]

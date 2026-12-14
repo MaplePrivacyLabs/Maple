@@ -1,9 +1,9 @@
-//! Guided cloud sandbox provider strip and prominent cloud computer cards
-//! inside Settings → Remote computers.
+//! Guided cloud sandbox provider strip (`exe.dev` + Tinfoil confidential TEE)
+//! and prominent cloud computer cards inside Settings → Remote computers.
 
 use crate::sandbox::{
     SandboxAction, SandboxActionRequest, SandboxActionResult, SandboxCreateRequest,
-    SandboxListResponse,
+    SandboxListResponse, TinfoilRecoveryExportResponse, TinfoilRecoveryImportResponse,
 };
 use crate::ui::i18n::{UiText, tr, tr_args};
 use crate::ui::icons::icon;
@@ -29,6 +29,20 @@ enum ExeSetupFlow {
     ApiToken,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TinfoilSetupFlow {
+    /// Browser Clerk OAuth PKCE (`S256`) flow when client ID is registered/configured.
+    OAuth,
+    /// Direct `admin_...` Admin API key flow (works immediately out of the box).
+    ApiKey,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TinfoilRecoveryDrawer {
+    Export,
+    Import,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SandboxBusy {
     Refreshing,
@@ -36,6 +50,8 @@ enum SandboxBusy {
     ConnectingProvider,
     VerifyingProvider,
     DisconnectingProvider,
+    ExportingRecovery,
+    ImportingRecovery,
     Creating {
         name: Option<String>,
     },
@@ -58,13 +74,22 @@ pub(super) struct SandboxUiState {
     notice: Option<(UiText, Instant)>,
     /// Active guided setup flow while connecting `exe.dev` (either/or, never both).
     exe_setup: Option<ExeSetupFlow>,
+    /// Active guided setup flow while connecting Tinfoil.
+    tinfoil_setup: Option<TinfoilSetupFlow>,
+    /// Active recovery export/import drawer under the Tinfoil provider row.
+    tinfoil_recovery: Option<TinfoilRecoveryDrawer>,
     /// Expandable "New cloud computer" strip when at least one provider is connected.
     creating_form_open: bool,
+    /// Selected provider in the "+ New computer" strip when multiple providers are connected.
+    selected_create_provider: SandboxProviderKind,
     /// Read-only view of the saved `exe0.` public key when already connected.
     show_setup_key: bool,
     confirm_disconnect: Option<SandboxProviderKind>,
     confirm_delete: Option<String>,
     token_input: Entity<TextInput>,
+    tinfoil_key_input: Entity<TextInput>,
+    recovery_passphrase_input: Entity<TextInput>,
+    recovery_bundle_input: Entity<TextInput>,
     create_name_input: Entity<TextInput>,
 }
 
@@ -84,6 +109,25 @@ impl SandboxUiState {
                     });
                 })
         });
+        let weak_tf_key = cx.entity().downgrade();
+        let tinfoil_key_input = cx.new(|cx| {
+            TextInput::localized("settings-sandbox-tinfoil-api-key-placeholder", cx)
+                .masked()
+                .on_enter(move |_, _, cx| {
+                    let weak = weak_tf_key.clone();
+                    cx.defer(move |cx| {
+                        weak.update(cx, |screen: &mut RemoteScreen, cx| {
+                            screen.sandbox_save_tinfoil_api_key(cx)
+                        })
+                        .ok();
+                    });
+                })
+        });
+        let recovery_passphrase_input = cx.new(|cx| {
+            TextInput::localized("settings-sandbox-recovery-passphrase-placeholder", cx).masked()
+        });
+        let recovery_bundle_input =
+            cx.new(|cx| TextInput::localized("settings-sandbox-recovery-bundle-placeholder", cx));
         let weak_create = cx.entity().downgrade();
         let create_name_input = cx.new(|cx| {
             TextInput::localized("settings-sandbox-create-name-placeholder", cx).on_enter(
@@ -91,7 +135,8 @@ impl SandboxUiState {
                     let weak = weak_create.clone();
                     cx.defer(move |cx| {
                         weak.update(cx, |screen: &mut RemoteScreen, cx| {
-                            screen.sandbox_create_computer(SandboxProviderKind::ExeDev, cx)
+                            let kind = screen.active_create_provider();
+                            screen.sandbox_create_computer(kind, cx)
                         })
                         .ok();
                     });
@@ -108,11 +153,17 @@ impl SandboxUiState {
             error: None,
             notice: None,
             exe_setup: None,
+            tinfoil_setup: None,
+            tinfoil_recovery: None,
             creating_form_open: false,
+            selected_create_provider: SandboxProviderKind::TinfoilBunker,
             show_setup_key: false,
             confirm_disconnect: None,
             confirm_delete: None,
             token_input,
+            tinfoil_key_input,
+            recovery_passphrase_input,
+            recovery_bundle_input,
             create_name_input,
         }
     }
@@ -207,6 +258,27 @@ impl RemoteScreen {
         task::retain(&self.bridges, bridge);
     }
 
+    fn connected_providers(&self) -> Vec<SandboxProviderKind> {
+        self.sandbox
+            .providers
+            .iter()
+            .filter(|p| p.connected)
+            .map(|p| p.provider_kind)
+            .collect()
+    }
+
+    fn active_create_provider(&self) -> SandboxProviderKind {
+        let connected = self.connected_providers();
+        if connected.contains(&self.sandbox.selected_create_provider) {
+            self.sandbox.selected_create_provider
+        } else {
+            connected
+                .first()
+                .copied()
+                .unwrap_or(SandboxProviderKind::ExeDev)
+        }
+    }
+
     pub(super) fn refresh_sandboxes(&mut self, cx: &mut Context<Self>) {
         if !self.sandbox.is_enabled() || self.sandbox.is_busy() {
             return;
@@ -246,6 +318,8 @@ impl RemoteScreen {
         }
         self.sandbox.error = None;
         self.sandbox.notice = None;
+        self.sandbox.tinfoil_setup = None;
+        self.sandbox.tinfoil_recovery = None;
         self.sandbox.exe_setup = Some(ExeSetupFlow::SetupKey);
         let already_has_key = self
             .sandbox
@@ -259,6 +333,29 @@ impl RemoteScreen {
         } else {
             cx.notify();
         }
+    }
+
+    fn start_tinfoil_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sandbox.is_busy() {
+            return;
+        }
+        self.sandbox.error = None;
+        self.sandbox.notice = None;
+        self.sandbox.exe_setup = None;
+        self.sandbox.tinfoil_recovery = None;
+        let oauth_ready = self
+            .sandbox
+            .providers
+            .iter()
+            .find(|p| p.provider_kind == SandboxProviderKind::TinfoilBunker)
+            .is_some_and(|p| p.oauth_available);
+        if oauth_ready {
+            self.sandbox.tinfoil_setup = Some(TinfoilSetupFlow::OAuth);
+        } else {
+            self.sandbox.tinfoil_setup = Some(TinfoilSetupFlow::ApiKey);
+            window.focus(&self.sandbox.tinfoil_key_input.focus_handle(cx), cx);
+        }
+        cx.notify();
     }
 
     fn sandbox_init_exe_key(&mut self, regenerate: bool, cx: &mut Context<Self>) {
@@ -344,6 +441,220 @@ impl RemoteScreen {
         cx.notify();
     }
 
+    fn sandbox_save_tinfoil_api_key(&mut self, cx: &mut Context<Self>) {
+        if self.sandbox.is_busy() {
+            return;
+        }
+        let key = self
+            .sandbox
+            .tinfoil_key_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_owned();
+        if key.is_empty() {
+            self.sandbox.error = Some(tr("settings-sandbox-enter-tinfoil-key").to_string());
+            cx.notify();
+            return;
+        }
+        self.sandbox.busy = Some(SandboxBusy::ConnectingProvider);
+        self.sandbox.error = None;
+        self.sandbox.notice = None;
+        let backend = self.backend.clone();
+        let bridge = task::call(
+            &self.backend,
+            async move {
+                backend
+                    .sandbox_setting::<SandboxProviderStatus>(
+                        "sandbox_tinfoil_save_api_key",
+                        serde_json::json!([key]),
+                    )
+                    .await
+            },
+            cx,
+            move |screen, result, cx| {
+                screen.sandbox.busy = None;
+                match result {
+                    Ok(status) => {
+                        screen.sandbox.tinfoil_key_input.update(cx, |input, cx| {
+                            input.clear(cx);
+                        });
+                        screen.upsert_provider_status(status);
+                        screen.sandbox.tinfoil_setup = None;
+                        screen
+                            .sandbox
+                            .set_notice(UiText::key("settings-sandbox-tinfoil-connected"));
+                        screen.refresh_sandboxes(cx);
+                    }
+                    Err(error) => screen.sandbox.error = Some(error),
+                }
+                cx.notify();
+            },
+        );
+        task::retain(&self.bridges, bridge);
+        cx.notify();
+    }
+
+    fn sandbox_start_tinfoil_oauth(&mut self, cx: &mut Context<Self>) {
+        if self.sandbox.is_busy() {
+            return;
+        }
+        self.sandbox.busy = Some(SandboxBusy::ConnectingProvider);
+        self.sandbox.error = None;
+        self.sandbox.notice = None;
+        let backend = self.backend.clone();
+        let bridge = task::call(
+            &self.backend,
+            async move {
+                backend
+                    .sandbox_setting::<SandboxProviderStatus>("sandbox_tinfoil_oauth_start", ())
+                    .await
+            },
+            cx,
+            move |screen, result, cx| {
+                screen.sandbox.busy = None;
+                match result {
+                    Ok(status) => {
+                        screen.upsert_provider_status(status);
+                        screen.sandbox.tinfoil_setup = None;
+                        screen
+                            .sandbox
+                            .set_notice(UiText::key("settings-sandbox-tinfoil-connected"));
+                        screen.refresh_sandboxes(cx);
+                    }
+                    Err(error) => screen.sandbox.error = Some(error),
+                }
+                cx.notify();
+            },
+        );
+        task::retain(&self.bridges, bridge);
+        cx.notify();
+    }
+
+    fn sandbox_export_tinfoil_recovery(&mut self, cx: &mut Context<Self>) {
+        if self.sandbox.is_busy() {
+            return;
+        }
+        let passphrase = self
+            .sandbox
+            .recovery_passphrase_input
+            .read(cx)
+            .text()
+            .to_owned();
+        if passphrase.len() < 8 {
+            self.sandbox.error = Some(tr("settings-sandbox-enter-recovery-passphrase").to_string());
+            cx.notify();
+            return;
+        }
+        self.sandbox.busy = Some(SandboxBusy::ExportingRecovery);
+        self.sandbox.error = None;
+        self.sandbox.notice = None;
+        let backend = self.backend.clone();
+        let bridge = task::call(
+            &self.backend,
+            async move {
+                backend
+                    .sandbox_setting::<TinfoilRecoveryExportResponse>(
+                        "sandbox_tinfoil_export_recovery",
+                        serde_json::json!([passphrase]),
+                    )
+                    .await
+            },
+            cx,
+            move |screen, result, cx| {
+                screen.sandbox.busy = None;
+                match result {
+                    Ok(exported) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(exported.bundle_json));
+                        screen
+                            .sandbox
+                            .recovery_passphrase_input
+                            .update(cx, |i, cx| i.clear(cx));
+                        screen.sandbox.tinfoil_recovery = None;
+                        screen.sandbox.set_notice(UiText::message(
+                            "settings-sandbox-export-recovery-copied",
+                            [("count", exported.bunker_count.to_string().into())],
+                        ));
+                    }
+                    Err(error) => screen.sandbox.error = Some(error),
+                }
+                cx.notify();
+            },
+        );
+        task::retain(&self.bridges, bridge);
+        cx.notify();
+    }
+
+    fn sandbox_import_tinfoil_recovery(&mut self, cx: &mut Context<Self>) {
+        if self.sandbox.is_busy() {
+            return;
+        }
+        let bundle = self
+            .sandbox
+            .recovery_bundle_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_owned();
+        if bundle.is_empty() {
+            self.sandbox.error = Some(tr("settings-sandbox-enter-recovery-bundle").to_string());
+            cx.notify();
+            return;
+        }
+        let passphrase = self
+            .sandbox
+            .recovery_passphrase_input
+            .read(cx)
+            .text()
+            .to_owned();
+        if passphrase.is_empty() {
+            self.sandbox.error = Some(tr("settings-sandbox-enter-recovery-passphrase").to_string());
+            cx.notify();
+            return;
+        }
+        self.sandbox.busy = Some(SandboxBusy::ImportingRecovery);
+        self.sandbox.error = None;
+        self.sandbox.notice = None;
+        let backend = self.backend.clone();
+        let bridge = task::call(
+            &self.backend,
+            async move {
+                backend
+                    .sandbox_setting::<TinfoilRecoveryImportResponse>(
+                        "sandbox_tinfoil_import_recovery",
+                        serde_json::json!([bundle, passphrase]),
+                    )
+                    .await
+            },
+            cx,
+            move |screen, result, cx| {
+                screen.sandbox.busy = None;
+                match result {
+                    Ok(imported) => {
+                        screen
+                            .sandbox
+                            .recovery_bundle_input
+                            .update(cx, |i, cx| i.clear(cx));
+                        screen
+                            .sandbox
+                            .recovery_passphrase_input
+                            .update(cx, |i, cx| i.clear(cx));
+                        screen.sandbox.tinfoil_recovery = None;
+                        screen.sandbox.set_notice(UiText::message(
+                            "settings-sandbox-import-recovery-done",
+                            [("count", imported.imported_bunkers.to_string().into())],
+                        ));
+                        screen.refresh_sandboxes(cx);
+                    }
+                    Err(error) => screen.sandbox.error = Some(error),
+                }
+                cx.notify();
+            },
+        );
+        task::retain(&self.bridges, bridge);
+        cx.notify();
+    }
+
     fn sandbox_verify_provider(&mut self, kind: SandboxProviderKind, cx: &mut Context<Self>) {
         if self.sandbox.is_busy() {
             return;
@@ -369,6 +680,7 @@ impl RemoteScreen {
                     Ok(status) => {
                         screen.upsert_provider_status(status);
                         screen.sandbox.exe_setup = None;
+                        screen.sandbox.tinfoil_setup = None;
                         screen.sandbox.show_setup_key = false;
                         screen
                             .sandbox
@@ -391,6 +703,7 @@ impl RemoteScreen {
         self.sandbox.busy = Some(SandboxBusy::DisconnectingProvider);
         self.sandbox.confirm_disconnect = None;
         self.sandbox.creating_form_open = false;
+        self.sandbox.tinfoil_recovery = None;
         self.sandbox.error = None;
         self.sandbox.notice = None;
         let backend = self.backend.clone();
@@ -409,12 +722,17 @@ impl RemoteScreen {
                 screen.sandbox.busy = None;
                 match result {
                     Ok(status) => {
+                        let notice_key = match status.provider_kind {
+                            SandboxProviderKind::ExeDev => "settings-sandbox-provider-disconnected",
+                            SandboxProviderKind::TinfoilBunker => {
+                                "settings-sandbox-tinfoil-disconnected"
+                            }
+                        };
                         screen.upsert_provider_status(status);
                         screen.sandbox.exe_setup = None;
+                        screen.sandbox.tinfoil_setup = None;
                         screen.sandbox.show_setup_key = false;
-                        screen
-                            .sandbox
-                            .set_notice(UiText::key("settings-sandbox-provider-disconnected"));
+                        screen.sandbox.set_notice(UiText::key(notice_key));
                     }
                     Err(error) => screen.sandbox.error = Some(error),
                 }
@@ -522,6 +840,9 @@ impl RemoteScreen {
                 match result {
                     Ok(outcome) => {
                         screen.sandbox.set_notice(UiText::key(match outcome.action {
+                            SandboxAction::Start => "settings-sandbox-started-notice",
+                            SandboxAction::Stop => "settings-sandbox-stopped-notice",
+                            SandboxAction::Unlock => "settings-sandbox-unlocked-notice",
                             SandboxAction::Pause => "settings-sandbox-paused-notice",
                             SandboxAction::Resume if outcome.cold_booted == Some(true) => {
                                 "settings-sandbox-resumed-cold-notice"
@@ -535,7 +856,10 @@ impl RemoteScreen {
                         screen.refresh_sandboxes(cx);
                         if matches!(
                             outcome.action,
-                            SandboxAction::Reauthorize | SandboxAction::Delete
+                            SandboxAction::Start
+                                | SandboxAction::Unlock
+                                | SandboxAction::Reauthorize
+                                | SandboxAction::Delete
                         ) {
                             screen.refresh(false, cx);
                         }
@@ -572,6 +896,11 @@ impl RemoteScreen {
             .providers
             .iter()
             .find(|p| p.provider_kind == SandboxProviderKind::ExeDev);
+        let tinfoil_status = self
+            .sandbox
+            .providers
+            .iter()
+            .find(|p| p.provider_kind == SandboxProviderKind::TinfoilBunker);
         let any_connected = self.sandbox.providers.iter().any(|p| p.connected);
         let busy = self.sandbox.is_busy();
         let creating_name = match &self.sandbox.busy {
@@ -607,6 +936,8 @@ impl RemoteScreen {
                                     .aria_label(tr("settings-sandbox-new-computer"))
                                     .child(tr("settings-sandbox-new-computer"))
                                     .on_click(cx.listener(|screen, _, window, cx| {
+                                        screen.sandbox.selected_create_provider =
+                                            screen.active_create_provider();
                                         screen.sandbox.creating_form_open = true;
                                         screen.sandbox.error = None;
                                         screen.sandbox.notice = None;
@@ -642,9 +973,9 @@ impl RemoteScreen {
                         .child(notice.to_string()),
                 )
             })
-            // Visually distinct, compact Providers container (designed to hold
-            // exe.dev + future Tinfoil Bunkers rows cleanly apart from computer cards).
-            .child(self.render_providers_strip(exe_status, window, cx))
+            // Visually distinct, compact Providers container holding Tinfoil + exe.dev
+            // cleanly apart from computer cards below.
+            .child(self.render_providers_strip(tinfoil_status, exe_status, window, cx))
             // Inline create strip (only while creating).
             .when(
                 any_connected && self.sandbox.creating_form_open && creating_name.is_none(),
@@ -666,6 +997,7 @@ impl RemoteScreen {
     /// computer cards so provider accounts never visually blend with computers.
     fn render_providers_strip(
         &self,
+        tinfoil_status: Option<&SandboxProviderStatus>,
         exe_status: Option<&SandboxProviderStatus>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -692,7 +1024,562 @@ impl RemoteScreen {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(self.render_exe_provider_row(exe_status, window, cx)),
+                    .child(self.render_tinfoil_provider_row(tinfoil_status, window, cx))
+                    .child(
+                        div()
+                            .border_t_1()
+                            .border_color(gpui::rgb(theme::border_subtle()))
+                            .pt_2()
+                            .child(self.render_exe_provider_row(exe_status, window, cx)),
+                    ),
+            )
+    }
+
+    fn render_tinfoil_provider_row(
+        &self,
+        status: Option<&SandboxProviderStatus>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let connected = status.is_some_and(|s| s.connected);
+        let oauth_available = status.is_some_and(|s| s.oauth_available);
+        let setup_url = status
+            .and_then(|s| s.setup_url.as_deref())
+            .unwrap_or("https://dash.tinfoil.sh");
+        let confirming_disconnect =
+            self.sandbox.confirm_disconnect == Some(SandboxProviderKind::TinfoilBunker);
+        let provider_busy_label = match &self.sandbox.busy {
+            Some(SandboxBusy::Refreshing) => Some(tr("settings-sandbox-loading")),
+            Some(SandboxBusy::ConnectingProvider) => Some(tr("settings-sandbox-connecting")),
+            Some(SandboxBusy::VerifyingProvider) => Some(tr("settings-sandbox-testing")),
+            Some(SandboxBusy::DisconnectingProvider) => Some(tr("settings-sandbox-disconnecting")),
+            Some(SandboxBusy::ExportingRecovery) => Some(tr("settings-sandbox-exporting-recovery")),
+            Some(SandboxBusy::ImportingRecovery) => Some(tr("settings-sandbox-importing-recovery")),
+            _ => None,
+        };
+
+        let dot_color = if provider_busy_label.is_some() {
+            theme::accent()
+        } else if connected {
+            theme::status_success()
+        } else {
+            theme::text_faint()
+        };
+
+        let tier_summary = match status.and_then(|s| s.account_label.as_deref()) {
+            Some(label) if connected => tr_args(
+                "settings-sandbox-tinfoil-connected-detail",
+                [("account", label.to_owned().into())],
+            )
+            .to_string(),
+            _ => tr("settings-sandbox-tier-confidential-tee").to_string(),
+        };
+
+        let row_actions = if confirming_disconnect {
+            div()
+        } else if connected {
+            let busy = self.sandbox.is_busy();
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(gpui::rgb(if provider_busy_label.is_some() {
+                            theme::accent()
+                        } else {
+                            theme::status_success()
+                        }))
+                        .child(
+                            provider_busy_label.unwrap_or_else(|| tr("settings-sandbox-connected")),
+                        ),
+                )
+                .child(self.render_tinfoil_provider_menu(busy, window, cx))
+        } else if self.sandbox.tinfoil_setup.is_some() {
+            div().child(
+                widgets::ghost_button("sandbox-cancel-tinfoil-setup")
+                    .aria_label(tr("settings-remote-cancel"))
+                    .child(tr("settings-remote-cancel"))
+                    .on_click(cx.listener(|screen, _, _, cx| {
+                        if !screen.sandbox.is_busy() {
+                            screen.sandbox.tinfoil_setup = None;
+                            screen.sandbox.error = None;
+                            screen
+                                .sandbox
+                                .tinfoil_key_input
+                                .update(cx, |i, cx| i.clear(cx));
+                            cx.notify();
+                        }
+                    })),
+            )
+        } else {
+            div().child(
+                widgets::secondary_button("sandbox-connect-tinfoil")
+                    .debug_selector(|| "sandbox-connect-tinfoil".to_owned())
+                    .aria_label(tr("settings-sandbox-connect-provider"))
+                    .child(tr("settings-sandbox-connect-provider"))
+                    .on_click(cx.listener(|screen, _, window, cx| {
+                        screen.start_tinfoil_setup(window, cx);
+                    })),
+            )
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .size(px(7.))
+                                    .rounded_full()
+                                    .flex_none()
+                                    .bg(gpui::rgb(dot_color)),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(gpui::rgb(theme::text_primary()))
+                                    .child("Tinfoil"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(gpui::rgb(theme::text_muted()))
+                                    .child(tier_summary),
+                            ),
+                    )
+                    .child(row_actions),
+            )
+            .when(confirming_disconnect, |row| {
+                row.child(
+                    div()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(gpui::rgb(theme::border_subtle()))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(gpui::rgb(theme::text_secondary()))
+                                .child(tr("settings-sandbox-tinfoil-disconnect-warning")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    widgets::danger_button("sandbox-confirm-disconnect-tinfoil")
+                                        .debug_selector(|| {
+                                            "sandbox-confirm-disconnect-tinfoil".to_owned()
+                                        })
+                                        .aria_label(tr("settings-sandbox-confirm-disconnect"))
+                                        .child(tr("settings-sandbox-confirm-disconnect"))
+                                        .on_click(cx.listener(|screen, _, _, cx| {
+                                            screen.sandbox_disconnect_provider(
+                                                SandboxProviderKind::TinfoilBunker,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    widgets::ghost_button("sandbox-cancel-disconnect-tinfoil")
+                                        .aria_label(tr("settings-remote-cancel"))
+                                        .child(tr("settings-remote-cancel"))
+                                        .on_click(cx.listener(|screen, _, _, cx| {
+                                            screen.sandbox.confirm_disconnect = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            .when(
+                !connected && self.sandbox.tinfoil_setup == Some(TinfoilSetupFlow::OAuth),
+                |row| row.child(self.render_tinfoil_oauth_flow(cx)),
+            )
+            .when(
+                !connected && self.sandbox.tinfoil_setup == Some(TinfoilSetupFlow::ApiKey),
+                |row| row.child(self.render_tinfoil_api_key_flow(oauth_available, setup_url, cx)),
+            )
+            .when(
+                connected && self.sandbox.tinfoil_recovery == Some(TinfoilRecoveryDrawer::Export),
+                |row| row.child(self.render_tinfoil_export_recovery(cx)),
+            )
+            .when(
+                connected && self.sandbox.tinfoil_recovery == Some(TinfoilRecoveryDrawer::Import),
+                |row| row.child(self.render_tinfoil_import_recovery(cx)),
+            )
+    }
+
+    fn render_tinfoil_provider_menu(
+        &self,
+        busy: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let menu_key = "sandbox-provider:tinfoil_bunker".to_owned();
+        let open = self.popup.is_open(&menu_key);
+        let menu = open.then(|| {
+            let menu = Menu::new("sandbox-provider-menu-tinfoil", px(230.))
+                .label(tr("settings-sandbox-provider-options"))
+                .item(
+                    MenuItem::new(
+                        "sandbox-tf-menu-refresh",
+                        tr("settings-sandbox-refresh"),
+                        move |screen: &mut Self, _, cx| screen.refresh_sandboxes(cx),
+                    )
+                    .icon("rotate-cw")
+                    .enabled(!busy),
+                )
+                .item(
+                    MenuItem::new(
+                        "sandbox-tf-menu-verify",
+                        tr("settings-sandbox-test-connection"),
+                        move |screen: &mut Self, _, cx| {
+                            screen.sandbox_verify_provider(SandboxProviderKind::TinfoilBunker, cx)
+                        },
+                    )
+                    .icon("shield-check")
+                    .enabled(!busy),
+                )
+                .separator()
+                .item(
+                    MenuItem::new(
+                        "sandbox-tf-menu-export-recovery",
+                        tr("settings-sandbox-export-recovery"),
+                        move |screen: &mut Self, window, cx| {
+                            screen.sandbox.tinfoil_recovery = Some(TinfoilRecoveryDrawer::Export);
+                            screen.sandbox.error = None;
+                            window.focus(
+                                &screen.sandbox.recovery_passphrase_input.focus_handle(cx),
+                                cx,
+                            );
+                            cx.notify();
+                        },
+                    )
+                    .icon("download")
+                    .enabled(!busy),
+                )
+                .item(
+                    MenuItem::new(
+                        "sandbox-tf-menu-import-recovery",
+                        tr("settings-sandbox-import-recovery"),
+                        move |screen: &mut Self, window, cx| {
+                            screen.sandbox.tinfoil_recovery = Some(TinfoilRecoveryDrawer::Import);
+                            screen.sandbox.error = None;
+                            window
+                                .focus(&screen.sandbox.recovery_bundle_input.focus_handle(cx), cx);
+                            cx.notify();
+                        },
+                    )
+                    .icon("upload")
+                    .enabled(!busy),
+                )
+                .separator()
+                .item(
+                    MenuItem::new(
+                        "sandbox-tf-menu-disconnect",
+                        tr("settings-sandbox-disconnect"),
+                        move |screen: &mut Self, _, cx| {
+                            screen.sandbox.confirm_disconnect =
+                                Some(SandboxProviderKind::TinfoilBunker);
+                            cx.notify();
+                        },
+                    )
+                    .icon("trash-2")
+                    .enabled(!busy),
+                );
+            self.popup.render(menu, Placement::BelowEnd, window, cx)
+        });
+        let toggle = menu_key.clone();
+        div()
+            .relative()
+            .flex_none()
+            .child(
+                self.popup.trigger(
+                    menu_key,
+                    widgets::icon_button(
+                        "sandbox-provider-more-tinfoil",
+                        "ellipsis",
+                        tr("settings-sandbox-provider-options"),
+                        px(16.),
+                        theme::text_secondary(),
+                    )
+                    .debug_selector(|| "sandbox-provider-more-tinfoil".to_owned()),
+                    cx,
+                    move |screen, _, cx| {
+                        screen.popup.toggle(toggle.clone(), cx);
+                    },
+                ),
+            )
+            .children(menu)
+    }
+
+    fn render_tinfoil_oauth_flow(&self, cx: &mut Context<Self>) -> Div {
+        let busy = self.sandbox.is_busy();
+        div()
+            .pt_2()
+            .border_t_1()
+            .border_color(gpui::rgb(theme::border_subtle()))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(gpui::rgb(theme::text_secondary()))
+                    .child(tr("settings-sandbox-tinfoil-oauth-help")),
+            )
+            .when(!busy, |flow| {
+                flow.child(
+                    div().flex().items_center().gap_2().child(
+                        widgets::default_button("sandbox-tinfoil-oauth-btn")
+                            .debug_selector(|| "sandbox-tinfoil-oauth-btn".to_owned())
+                            .aria_label(tr("settings-sandbox-tinfoil-oauth-button"))
+                            .child(tr("settings-sandbox-tinfoil-oauth-button"))
+                            .on_click(cx.listener(|screen, _, _, cx| {
+                                screen.sandbox_start_tinfoil_oauth(cx);
+                            })),
+                    ),
+                )
+            })
+            .child(
+                div()
+                    .pt_1()
+                    .border_t_1()
+                    .border_color(gpui::rgb(theme::border_subtle()))
+                    .child(
+                        widgets::ghost_button("sandbox-tinfoil-switch-to-key")
+                            .aria_label(tr("settings-sandbox-tinfoil-prefer-api-key"))
+                            .child(tr("settings-sandbox-tinfoil-prefer-api-key"))
+                            .on_click(cx.listener(|screen, _, window, cx| {
+                                if !screen.sandbox.is_busy() {
+                                    screen.sandbox.tinfoil_setup = Some(TinfoilSetupFlow::ApiKey);
+                                    screen.sandbox.error = None;
+                                    window.focus(
+                                        &screen.sandbox.tinfoil_key_input.focus_handle(cx),
+                                        cx,
+                                    );
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            )
+    }
+
+    fn render_tinfoil_api_key_flow(
+        &self,
+        oauth_available: bool,
+        setup_url: &str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let busy = self.sandbox.is_busy();
+        let url_for_open = setup_url.to_owned();
+        div()
+            .pt_2()
+            .border_t_1()
+            .border_color(gpui::rgb(theme::border_subtle()))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(gpui::rgb(theme::text_secondary()))
+                    .child(tr("settings-sandbox-tinfoil-api-key-help")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        widgets::input_frame()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.sandbox.tinfoil_key_input.clone()),
+                    )
+                    .when(!busy, |row| {
+                        row.child(
+                            widgets::default_button("sandbox-save-tinfoil-key")
+                                .debug_selector(|| "sandbox-save-tinfoil-key".to_owned())
+                                .aria_label(tr("settings-sandbox-connect-provider"))
+                                .child(tr("settings-sandbox-connect-provider"))
+                                .on_click(cx.listener(|screen, _, _, cx| {
+                                    screen.sandbox_save_tinfoil_api_key(cx);
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        widgets::ghost_button("sandbox-open-tinfoil-console")
+                            .aria_label(tr("settings-sandbox-open-tinfoil-console"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(tr("settings-sandbox-open-tinfoil-console"))
+                                    .child(widgets::external_mark(theme::text_muted())),
+                            )
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.open_url(&url_for_open);
+                            })),
+                    )
+                    .when(oauth_available, |row| {
+                        row.child(
+                            widgets::ghost_button("sandbox-tinfoil-switch-to-oauth")
+                                .aria_label(tr("settings-sandbox-tinfoil-prefer-oauth"))
+                                .child(tr("settings-sandbox-tinfoil-prefer-oauth"))
+                                .on_click(cx.listener(|screen, _, _, cx| {
+                                    if !screen.sandbox.is_busy() {
+                                        screen.sandbox.tinfoil_setup =
+                                            Some(TinfoilSetupFlow::OAuth);
+                                        screen.sandbox.error = None;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                    }),
+            )
+    }
+
+    fn render_tinfoil_export_recovery(&self, cx: &mut Context<Self>) -> Div {
+        let busy = self.sandbox.is_busy();
+        div()
+            .pt_2()
+            .border_t_1()
+            .border_color(gpui::rgb(theme::border_subtle()))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(setting_copy(
+                tr("settings-sandbox-export-recovery-title"),
+                tr("settings-sandbox-export-recovery-help"),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        widgets::input_frame()
+                            .flex_1()
+                            .min_w(px(220.))
+                            .child(self.sandbox.recovery_passphrase_input.clone()),
+                    )
+                    .when(!busy, |row| {
+                        row.child(
+                            widgets::default_button("sandbox-tinfoil-export-submit")
+                                .aria_label(tr("settings-sandbox-export-copy-button"))
+                                .child(tr("settings-sandbox-export-copy-button"))
+                                .on_click(cx.listener(|screen, _, _, cx| {
+                                    screen.sandbox_export_tinfoil_recovery(cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        widgets::ghost_button("sandbox-tinfoil-export-cancel")
+                            .aria_label(tr("settings-remote-cancel"))
+                            .child(tr("settings-remote-cancel"))
+                            .on_click(cx.listener(|screen, _, _, cx| {
+                                screen.sandbox.tinfoil_recovery = None;
+                                screen
+                                    .sandbox
+                                    .recovery_passphrase_input
+                                    .update(cx, |i, cx| i.clear(cx));
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
+    fn render_tinfoil_import_recovery(&self, cx: &mut Context<Self>) -> Div {
+        let busy = self.sandbox.is_busy();
+        div()
+            .pt_2()
+            .border_t_1()
+            .border_color(gpui::rgb(theme::border_subtle()))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(setting_copy(
+                tr("settings-sandbox-import-recovery-title"),
+                tr("settings-sandbox-import-recovery-help"),
+            ))
+            .child(
+                widgets::input_frame()
+                    .w_full()
+                    .child(self.sandbox.recovery_bundle_input.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        widgets::input_frame()
+                            .flex_1()
+                            .min_w(px(220.))
+                            .child(self.sandbox.recovery_passphrase_input.clone()),
+                    )
+                    .when(!busy, |row| {
+                        row.child(
+                            widgets::default_button("sandbox-tinfoil-import-submit")
+                                .aria_label(tr("settings-sandbox-import-button"))
+                                .child(tr("settings-sandbox-import-button"))
+                                .on_click(cx.listener(|screen, _, _, cx| {
+                                    screen.sandbox_import_tinfoil_recovery(cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        widgets::ghost_button("sandbox-tinfoil-import-cancel")
+                            .aria_label(tr("settings-remote-cancel"))
+                            .child(tr("settings-remote-cancel"))
+                            .on_click(cx.listener(|screen, _, _, cx| {
+                                screen.sandbox.tinfoil_recovery = None;
+                                screen
+                                    .sandbox
+                                    .recovery_bundle_input
+                                    .update(cx, |i, cx| i.clear(cx));
+                                screen
+                                    .sandbox
+                                    .recovery_passphrase_input
+                                    .update(cx, |i, cx| i.clear(cx));
+                                cx.notify();
+                            })),
+                    ),
             )
     }
 
@@ -1212,14 +2099,53 @@ impl RemoteScreen {
     }
 
     fn render_create_sandbox_strip(&self, cx: &mut Context<Self>) -> Div {
+        let connected = self.connected_providers();
+        let selected = self.active_create_provider();
+        let subtitle = match selected {
+            SandboxProviderKind::ExeDev => tr("settings-sandbox-create-subtitle"),
+            SandboxProviderKind::TinfoilBunker => tr("settings-sandbox-tinfoil-create-subtitle"),
+        };
+
         widgets::card_row()
             .flex()
             .flex_col()
-            .gap_2()
-            .child(setting_copy(
-                tr("settings-sandbox-create-title"),
-                tr("settings-sandbox-create-subtitle"),
-            ))
+            .gap_3()
+            .child(setting_copy(tr("settings-sandbox-create-title"), subtitle))
+            .when(connected.len() > 1, |card| {
+                card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(gpui::rgb(theme::text_muted()))
+                                .child(tr("settings-sandbox-provider-picker-label")),
+                        )
+                        .child(provider_choice_button(
+                            "sandbox-pick-tinfoil",
+                            "Tinfoil · Confidential TEE",
+                            selected == SandboxProviderKind::TinfoilBunker,
+                            cx.listener(|screen, _, _, cx| {
+                                screen.sandbox.selected_create_provider =
+                                    SandboxProviderKind::TinfoilBunker;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(provider_choice_button(
+                            "sandbox-pick-exe",
+                            "exe.dev · Standard cloud",
+                            selected == SandboxProviderKind::ExeDev,
+                            cx.listener(|screen, _, _, cx| {
+                                screen.sandbox.selected_create_provider =
+                                    SandboxProviderKind::ExeDev;
+                                cx.notify();
+                            }),
+                        )),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -1237,8 +2163,8 @@ impl RemoteScreen {
                             .debug_selector(|| "sandbox-create-exe".to_owned())
                             .aria_label(tr("settings-sandbox-create-button"))
                             .child(tr("settings-sandbox-create-button"))
-                            .on_click(cx.listener(|screen, _, _, cx| {
-                                screen.sandbox_create_computer(SandboxProviderKind::ExeDev, cx);
+                            .on_click(cx.listener(move |screen, _, _, cx| {
+                                screen.sandbox_create_computer(selected, cx);
                             })),
                     )
                     .child(
@@ -1327,10 +2253,12 @@ impl RemoteScreen {
         };
         let any_busy = self.sandbox.is_busy();
         let needs_auth = computer.reauthorize_needed || computer.linked_endpoint_id.is_none();
-        let is_paused = matches!(
+        let is_paused = computer.power_state == ProviderPowerState::Paused;
+        let is_stopped = matches!(
             computer.power_state,
-            ProviderPowerState::Paused | ProviderPowerState::Stopped
+            ProviderPowerState::Stopped | ProviderPowerState::Error
         );
+        let is_locked = computer.power_state == ProviderPowerState::WaitingForUnlock;
 
         let provider_name = match computer.provider_kind {
             SandboxProviderKind::ExeDev => "exe.dev",
@@ -1367,6 +2295,21 @@ impl RemoteScreen {
         let (badge_label, badge_color, status_note): (SharedString, u32, String) =
             if let Some(action) = card_busy_action {
                 match action {
+                    SandboxAction::Start => (
+                        tr("settings-sandbox-badge-starting"),
+                        theme::accent(),
+                        tr("settings-sandbox-starting").to_string(),
+                    ),
+                    SandboxAction::Stop => (
+                        tr("settings-sandbox-badge-stopping"),
+                        theme::accent(),
+                        tr("settings-sandbox-stopping").to_string(),
+                    ),
+                    SandboxAction::Unlock => (
+                        tr("settings-sandbox-badge-unlocking"),
+                        theme::accent(),
+                        tr("settings-sandbox-unlocking").to_string(),
+                    ),
                     SandboxAction::Pause => (
                         tr("settings-sandbox-badge-pausing"),
                         theme::accent(),
@@ -1398,6 +2341,16 @@ impl RemoteScreen {
                         tr("settings-sandbox-deleting").to_string(),
                     ),
                 }
+            } else if is_locked {
+                (
+                    tr("settings-sandbox-power-locked"),
+                    theme::status_warning(),
+                    tr_args(
+                        "settings-sandbox-locked-detail",
+                        [("meta", location_line.into())],
+                    )
+                    .to_string(),
+                )
             } else if needs_auth {
                 (
                     tr("settings-sandbox-badge-action-needed"),
@@ -1406,11 +2359,20 @@ impl RemoteScreen {
                 )
             } else {
                 match computer.power_state {
-                    ProviderPowerState::Paused | ProviderPowerState::Stopped => (
+                    ProviderPowerState::Paused => (
                         tr("settings-sandbox-power-paused"),
                         theme::text_muted(),
                         tr_args(
                             "settings-sandbox-paused-detail",
+                            [("meta", location_line.into())],
+                        )
+                        .to_string(),
+                    ),
+                    ProviderPowerState::Stopped => (
+                        tr("settings-sandbox-power-stopped"),
+                        theme::text_muted(),
+                        tr_args(
+                            "settings-sandbox-stopped-detail",
                             [("meta", location_line.into())],
                         )
                         .to_string(),
@@ -1450,9 +2412,9 @@ impl RemoteScreen {
 
         let icon_color = if card_busy_action.is_some() {
             theme::accent()
-        } else if needs_auth {
+        } else if is_locked || needs_auth {
             theme::status_warning()
-        } else if is_paused {
+        } else if is_paused || is_stopped {
             theme::text_muted()
         } else {
             theme::text_primary()
@@ -1465,7 +2427,27 @@ impl RemoteScreen {
                 .flex_none()
                 .items_center()
                 .gap_2()
-                .when(!any_busy && needs_auth, |row| {
+                .when(!any_busy && is_locked, |row| {
+                    let key = resource_key.clone();
+                    row.child(
+                        widgets::default_button(SharedString::from(format!(
+                            "sandbox-unlock-{resource_key}"
+                        )))
+                        .aria_label(tr("settings-sandbox-unlock"))
+                        .child(tr("settings-sandbox-unlock"))
+                        .on_click(cx.listener(
+                            move |screen, _, _, cx| {
+                                screen.sandbox_run_action(
+                                    provider_kind,
+                                    key.clone(),
+                                    SandboxAction::Unlock,
+                                    cx,
+                                );
+                            },
+                        )),
+                    )
+                })
+                .when(!any_busy && !is_locked && needs_auth, |row| {
                     row.child(
                         widgets::default_button(SharedString::from(format!(
                             "sandbox-authorize-{resource_key}"
@@ -1484,8 +2466,13 @@ impl RemoteScreen {
                         )),
                     )
                 })
+                // exe.dev: Pause / Resume
                 .when(
-                    !any_busy && !needs_auth && computer.capabilities.supports_pause && is_paused,
+                    !any_busy
+                        && !is_locked
+                        && !needs_auth
+                        && computer.capabilities.supports_pause
+                        && is_paused,
                     |row| {
                         let key = resource_key.clone();
                         row.child(
@@ -1508,7 +2495,11 @@ impl RemoteScreen {
                     },
                 )
                 .when(
-                    !any_busy && !needs_auth && computer.capabilities.supports_pause && !is_paused,
+                    !any_busy
+                        && !is_locked
+                        && !needs_auth
+                        && computer.capabilities.supports_pause
+                        && !is_paused,
                     |row| {
                         let key = resource_key.clone();
                         row.child(
@@ -1523,6 +2514,63 @@ impl RemoteScreen {
                                         provider_kind,
                                         key.clone(),
                                         SandboxAction::Pause,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                    },
+                )
+                // Tinfoil: Start / Stop (never Pause/Resume)
+                .when(
+                    !any_busy
+                        && !is_locked
+                        && !needs_auth
+                        && !computer.capabilities.supports_pause
+                        && computer.capabilities.supports_stop
+                        && is_stopped,
+                    |row| {
+                        let key = resource_key.clone();
+                        row.child(
+                            widgets::default_button(SharedString::from(format!(
+                                "sandbox-start-{resource_key}"
+                            )))
+                            .aria_label(tr("settings-sandbox-start"))
+                            .child(tr("settings-sandbox-start"))
+                            .on_click(cx.listener(
+                                move |screen, _, _, cx| {
+                                    screen.sandbox_run_action(
+                                        provider_kind,
+                                        key.clone(),
+                                        SandboxAction::Start,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                    },
+                )
+                .when(
+                    !any_busy
+                        && !is_locked
+                        && !needs_auth
+                        && !computer.capabilities.supports_pause
+                        && computer.capabilities.supports_stop
+                        && !is_stopped,
+                    |row| {
+                        let key = resource_key.clone();
+                        row.child(
+                            widgets::secondary_button(SharedString::from(format!(
+                                "sandbox-stop-{resource_key}"
+                            )))
+                            .aria_label(tr("settings-sandbox-stop"))
+                            .child(tr("settings-sandbox-stop"))
+                            .on_click(cx.listener(
+                                move |screen, _, _, cx| {
+                                    screen.sandbox_run_action(
+                                        provider_kind,
+                                        key.clone(),
+                                        SandboxAction::Stop,
                                         cx,
                                     );
                                 },
@@ -1571,7 +2619,7 @@ impl RemoteScreen {
                                 div()
                                     .text_xs()
                                     .text_color(gpui::rgb(
-                                        if needs_auth && card_busy_action.is_none() {
+                                        if (is_locked || needs_auth) && card_busy_action.is_none() {
                                             theme::status_warning()
                                         } else {
                                             theme::text_secondary()
@@ -1659,6 +2707,25 @@ impl RemoteScreen {
                 )
                 .to_string(),
             );
+            if computer.capabilities.requires_owner_unlock {
+                let key = resource_key.clone();
+                menu = menu.item(
+                    MenuItem::new(
+                        SharedString::from(format!("sandbox-menu-unlock-{resource_key}")),
+                        tr("settings-sandbox-unlock"),
+                        move |screen: &mut Self, _, cx| {
+                            screen.sandbox_run_action(
+                                provider_kind,
+                                key.clone(),
+                                SandboxAction::Unlock,
+                                cx,
+                            );
+                        },
+                    )
+                    .icon("lock")
+                    .enabled(!busy),
+                );
+            }
             if computer.capabilities.supports_restart {
                 let key = resource_key.clone();
                 menu = menu.item(
@@ -1757,6 +2824,20 @@ impl RemoteScreen {
             )
             .children(menu)
     }
+}
+
+fn provider_choice_button(
+    id: &'static str,
+    label: &'static str,
+    selected: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let base = if selected {
+        widgets::default_button(id)
+    } else {
+        widgets::secondary_button(id)
+    };
+    base.aria_label(label).child(label).on_click(on_click)
 }
 
 fn cloud_icon_tile(color: u32) -> Div {
