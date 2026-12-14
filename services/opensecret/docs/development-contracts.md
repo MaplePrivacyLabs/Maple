@@ -178,7 +178,7 @@ including a correct one, since successful confirmation consumes its request.
 
 ### Responses context scope
 
-`responses_compaction` must never widen what a model can see. Each request's
+Responses compaction must never widen what a model can see. Each request's
 active context is the sliding window's own boundary: its newest metadata rows,
 model budget, instructions, required current input, and complete tool
 relationships. Source outside that boundary stays in canonical storage for
