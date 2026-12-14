@@ -40,6 +40,7 @@ pub(super) enum GeneralTarget {
     ApplicationVim,
     Voice,
     SpeechSpeed,
+    CommandLine,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -212,6 +213,10 @@ impl SettingsScreen {
                 SettingsTarget::PromptClear,
                 SettingsTarget::PromptSave,
             ])
+            .chain(
+                self.command_line_action()
+                    .map(|_| SettingsTarget::General(GeneralTarget::CommandLine)),
+            )
             .collect(),
             Section::Appearance => [
                 AppearanceTarget::Theme(crate::ui::theme::Preference::System),
@@ -567,6 +572,7 @@ impl SettingsScreen {
             }
             GeneralTarget::Voice => self.toggle_setting_menu(SettingMenu::Voice, cx),
             GeneralTarget::SpeechSpeed => self.toggle_setting_menu(SettingMenu::SpeechSpeed, cx),
+            GeneralTarget::CommandLine => self.run_command_line_action(cx),
         }
     }
 

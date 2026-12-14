@@ -39,6 +39,7 @@ mod advanced;
 mod api_credits;
 mod api_keys;
 mod billing;
+mod command_line;
 mod general;
 use general::{font_label, voice_label};
 mod catalog;
@@ -57,6 +58,7 @@ use self::account::AccountState;
 use self::acp::AcpUiState;
 use self::api_keys::ApiKeysState;
 use self::billing::BillingState;
+use self::command_line::CommandLineState;
 #[cfg(feature = "proxy")]
 use self::local_api::LocalApiUiState;
 use self::mcp::{McpSecretAction, McpSecretField, definition_edit, name_collides};
@@ -364,6 +366,7 @@ pub struct SettingsScreen {
     application_anchor: ScrollAnchor,
     advanced: advanced::AdvancedState,
     advanced_subscriptions: Vec<Subscription>,
+    command_line: CommandLineState,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -730,6 +733,7 @@ impl SettingsScreen {
             application_anchor,
             advanced: advanced_state,
             advanced_subscriptions: Vec::new(),
+            command_line: CommandLineState::default(),
         };
         this.load_account(cx);
         this.load_account_sessions(cx);
@@ -741,6 +745,7 @@ impl SettingsScreen {
         this.load_integrations(cx);
         this.load_tools(cx);
         this.load_advanced_status(cx);
+        this.load_command_line(cx);
         #[cfg(feature = "proxy")]
         let this = {
             let mut this = this;

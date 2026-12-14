@@ -67,7 +67,7 @@ settings-group-account = Account & System
 settings-filter-placeholder = Filter settings…
 settings-filter-empty = No matching sections.
 # Hidden filter terms per section: former page names and the controls that moved there. Comma-separated, matched as plain substrings.
-settings-keywords-general = defaults, language, notifications, vim, voice, speech, agent instructions, system prompt
+settings-keywords-general = defaults, language, notifications, vim, voice, speech, agent instructions, system prompt, command line, cli, maple-agent
 settings-keywords-appearance = theme, dark, light, system, motion, font, text size, tool details, summaries
 settings-keywords-shortcuts = keyboard, bindings, hotkeys
 settings-keywords-integrations = mcp, servers, coding agents, computer use, custom server
@@ -2793,3 +2793,44 @@ settings-sandbox-enter-recovery-passphrase = Enter a recovery passphrase (at lea
 settings-sandbox-enter-recovery-bundle = Paste an encrypted recovery bundle first.
 settings-sandbox-exporting-recovery = Encrypting recovery bundle…
 settings-sandbox-importing-recovery = Decrypting and restoring recovery bundle…
+settings-command-line = Command line
+settings-command-line-tool = Command line tool
+settings-command-line-checking = Checking…
+settings-command-line-install = Install
+settings-command-line-installing = Installing…
+settings-command-line-update = Update
+settings-command-line-updating = Updating…
+settings-command-line-remove = Remove
+settings-command-line-removing = Removing…
+# $command is the CLI command name (for example maple-agent); $dir is the folder where it will be installed.
+settings-command-line-missing = Add { $command } to { $dir } so terminals and ACP clients such as Zed or Paseo can run “{ $command } acp”.
+# $command is the CLI command name; $path is the installed launcher path; $dir is its parent folder.
+settings-command-line-installed-off-path = Installed at { $path }, but { $dir } is not on your shell’s PATH. Add it to PATH to run { $command } from a terminal.
+# $command is the CLI command name; $path is the installed launcher path.
+settings-command-line-installed = { $command } runs this app from { $path }. ACP clients can start it with “{ $command } acp”.
+# $path is the existing launcher path that points to another copy of Maple Work.
+settings-command-line-stale = { $path } runs a different copy of Maple Work. Update it to run this one.
+# $path is the existing file path that Maple Work did not create.
+settings-command-line-foreign = { $path } already exists and was not created by Maple Work. Remove or rename it to install the command.
+settings-command-line-unavailable-unpackaged = Available in installed builds of Maple Work. Development builds run through their own launcher.
+settings-command-line-unavailable-no-home = Could not find your home folder.
+settings-command-line-unavailable-locate-app = Could not locate Maple Work.
+settings-command-line-unavailable-macos-location = Move Maple Work to Applications and open it from there to install the command.
+settings-command-line-unavailable-flatpak = Not available in the Flatpak build.
+settings-command-line-unavailable-windows = Not available on Windows yet. Run maple-agent.exe from the Maple Work install folder.
+settings-command-line-unavailable-platform = Not available on this platform.
+settings-command-line-unavailable-check-failed = Could not check the command.
+settings-command-line-unavailable-non-utf8 = Maple Work’s install path is not valid UTF-8.
+settings-command-line-error-cancelled = Cancelled; nothing was changed.
+settings-command-line-error-admin-prompt = Could not ask for administrator rights.
+settings-command-line-error-admin-change = Could not change /usr/local/bin with administrator rights.
+settings-command-line-error-admin-unavailable = Administrator rights are not available here.
+# $dir is the system directory whose ownership or permissions prevent privileged installation.
+settings-command-line-error-unsafe-dir = { $dir } does not have safe root-only permissions; nothing was changed.
+# $path is the file path that Maple Work did not create.
+settings-command-line-error-foreign = { $path } was not created by Maple Work; nothing was changed.
+# $path is the launcher path; $detail is the OS error text.
+settings-command-line-error-write = Could not write { $path }: { $detail }
+# $path is the launcher path; $detail is the OS error text.
+settings-command-line-error-remove = Could not remove { $path }: { $detail }
+settings-command-line-error-invalid-path = The command path is invalid.
