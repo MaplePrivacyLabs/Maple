@@ -273,6 +273,7 @@ async function authorityFor(
   pcrConfig: PcrConfig,
   target: string,
   apiKey: string | undefined,
+  clientApp: ClientApp | undefined,
   dependencies: CustomFetchDependencies
 ): Promise<{
   credential?: TransportV2Credential;
@@ -288,7 +289,10 @@ async function authorityFor(
     if (new URL(target, "https://logical.invalid").pathname === "/v1/models") return {};
     throw new Error("A fresh transport v2 sign-in or API key is required.");
   }
-  const authority = await dependencies.auth.authority(apiUrl, pcrConfig, "user");
+  const authority =
+    clientApp !== undefined
+      ? await dependencies.auth.authority(apiUrl, pcrConfig, "user", clientApp)
+      : await dependencies.auth.authority(apiUrl, pcrConfig, "user");
   return { credential: authority.credential, authority };
 }
 
@@ -344,6 +348,7 @@ export function createCustomFetchWithDependencies(
         pcrConfig,
         target,
         configuredApiKey,
+        clientApp,
         dependencies
       );
       assertExpectedAccount();
@@ -387,7 +392,11 @@ export function createCustomFetchWithDependencies(
           ? result.response
           : guardAccountResponse(result.response, assertExpectedAccount);
       if (authority) {
-        dependencies.auth.noteResponse(response, apiUrl, pcrConfig, "user", authority);
+        if (clientApp !== undefined) {
+          dependencies.auth.noteResponse(response, apiUrl, pcrConfig, "user", authority, clientApp);
+        } else {
+          dependencies.auth.noteResponse(response, apiUrl, pcrConfig, "user", authority);
+        }
       }
       const capacityError = inferenceCapacityError(response, inferenceSendCount);
       if (capacityError) {

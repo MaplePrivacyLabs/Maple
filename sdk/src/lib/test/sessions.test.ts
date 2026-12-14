@@ -3,8 +3,10 @@ import { encodeURLSafe } from "@stablelib/base64";
 import type { PcrConfig } from "../pcr";
 import {
   fetchSessions,
+  getApiClientApp,
   getApiPcrConfig,
   getApiUrl,
+  refreshToken,
   revokeOtherSessions,
   revokeSession,
   setApiUrl,
@@ -25,6 +27,7 @@ const userId = "11111111-1111-4111-8111-111111111111";
 
 const originalApiUrl = getApiUrl();
 const originalApiPcrConfig = getApiPcrConfig();
+const originalApiClientApp = getApiClientApp();
 const originalRuntimeRequest = transportV2Runtime.request;
 
 function segment(value: unknown): string {
@@ -70,7 +73,7 @@ afterEach(() => {
   transportV2Runtime.request = originalRuntimeRequest;
   transportV2Runtime.clear();
   clearTransportV2Credentials(apiUrl);
-  setApiUrl(originalApiUrl, originalApiPcrConfig);
+  setApiUrl(originalApiUrl, originalApiPcrConfig, originalApiClientApp);
   globalThis.localStorage.clear();
   globalThis.sessionStorage.clear();
 });
@@ -123,6 +126,21 @@ test("fetchSessions calls GET /v1/sessions over Transport V2 and returns active 
         absolute_expires_at: null,
         revoked_at: 1_769_600_000,
         revocation_reason: "user_revoked_session"
+      },
+      {
+        session_id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+        category: "user",
+        is_current: false,
+        is_active: false,
+        client_app: "chat",
+        device_name: null,
+        host_public_key: null,
+        approved_at: 1_768_000_000,
+        last_refreshed_at: 1_768_500_000,
+        inactivity_expires_at: 1_771_092_000,
+        absolute_expires_at: null,
+        revoked_at: 1_768_600_000,
+        revocation_reason: "session_limit_evicted"
       }
     ]
   };
@@ -294,4 +312,30 @@ test("revokeOtherSessions propagates server error messages and respects expected
   await expect(
     revokeOtherSessions({ include_managed_hosts: false }, "22222222-2222-4222-8222-222222222222")
   ).rejects.toThrow();
+});
+
+test("refreshToken forwards configured x-maple-client-app on POST /refresh for legacy upgrades", async () => {
+  setApiUrl(apiUrl, pcrConfig, "chat");
+  installUserCredentials();
+
+  const upgradedAccess = token("urn:opensecret:internal:transport-v2:user:access-token", userId);
+  const upgradedRefresh = token("urn:opensecret:internal:transport-v2:user:refresh-token", userId);
+  let seen: TransportV2RuntimeRequest | undefined;
+  transportV2Runtime.request = mock(async (input) => {
+    seen = input;
+    return exchange(
+      Response.json({ access_token: upgradedAccess, refresh_token: upgradedRefresh })
+    );
+  });
+
+  await expect(refreshToken()).resolves.toEqual({
+    access_token: upgradedAccess,
+    refresh_token: upgradedRefresh
+  });
+  expect(seen?.request).toMatchObject({
+    method: "POST",
+    target: "/refresh",
+    headers: [{ name: "x-maple-client-app", value: "chat" }],
+    credential: { kind: "resumption" }
+  });
 });

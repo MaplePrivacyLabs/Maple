@@ -44,6 +44,7 @@ pub(super) struct SessionsState {
     pub(super) include_managed_hosts: bool,
     pub(super) show_ended: bool,
     pub(super) loading: bool,
+    pub(super) load_generation: u64,
     pub(super) load_error: Option<UiText>,
     pub(super) auth_rejected: bool,
     pub(super) confirm_revoke_id: Option<String>,
@@ -64,6 +65,7 @@ impl SessionsState {
             include_managed_hosts: false,
             show_ended: false,
             loading: false,
+            load_generation: 0,
             load_error: None,
             auth_rejected: false,
             confirm_revoke_id: None,
@@ -85,6 +87,81 @@ impl SessionsState {
     /// pre-rollout legacy tokens via `users.legacy_tokens_revoked_before`.
     pub(super) fn can_revoke_others(&self) -> bool {
         !self.active.is_empty()
+    }
+
+    /// Whether the server identified a durable session row for this device.
+    /// When `false`, the caller is still on a pre-rollout legacy token, so
+    /// `POST /v1/sessions/revoke-others` advances
+    /// `legacy_tokens_revoked_before` and will sign out this device too.
+    pub(super) fn has_current_session(&self) -> bool {
+        self.active.iter().any(|row| row.is_current)
+    }
+
+    pub(super) fn revoke_others_title(&self) -> SharedString {
+        if self.has_current_session() {
+            tr("settings-sessions-revoke-others-title")
+        } else {
+            tr("settings-sessions-revoke-all-legacy-title")
+        }
+    }
+
+    pub(super) fn revoke_others_subtitle(&self) -> SharedString {
+        if self.has_current_session() {
+            tr("settings-sessions-revoke-others-subtitle")
+        } else {
+            tr("settings-sessions-revoke-all-legacy-subtitle")
+        }
+    }
+
+    pub(super) fn revoke_others_button_label(&self) -> SharedString {
+        if self.revoking_others {
+            tr("settings-sessions-revoking-others")
+        } else if self.confirm_revoke_others {
+            if self.has_current_session() {
+                tr("settings-sessions-confirm-revoke-others")
+            } else {
+                tr("settings-sessions-confirm-revoke-all-legacy")
+            }
+        } else if self.has_current_session() {
+            tr("settings-sessions-revoke-others")
+        } else {
+            tr("settings-sessions-revoke-all-legacy")
+        }
+    }
+
+    /// Start a new sessions list load and return its monotonic generation.
+    /// Supersedes any older in-flight read so a post-revoke reload is never
+    /// dropped or overwritten by an earlier refresh response.
+    pub(super) fn begin_load(&mut self) -> u64 {
+        self.load_generation = self.load_generation.wrapping_add(1);
+        self.loading = true;
+        self.load_error = None;
+        self.clear_confirmations();
+        self.load_generation
+    }
+
+    /// Apply a sessions list response only if it matches the latest
+    /// generation. Returns `false` when the response is stale and was ignored.
+    pub(super) fn finish_load(
+        &mut self,
+        generation: u64,
+        result: Result<Vec<MapleAccountSession>, Failure>,
+        messages: &MessageCache,
+    ) -> bool {
+        if generation != self.load_generation {
+            return false;
+        }
+        self.loading = false;
+        match result {
+            Ok(sessions) => {
+                self.set_sessions(sessions, messages);
+            }
+            Err(failure) => {
+                self.auth_rejected = is_auth_rejected_failure(&failure);
+                self.load_error = Some(failure.into());
+            }
+        }
+        true
     }
 
     pub(super) fn set_sessions(
@@ -210,6 +287,7 @@ pub(super) fn revocation_reason_label(
         Some("password_changed") => tr("settings-sessions-reason-password-changed"),
         Some("refresh_reuse_detected") => tr("settings-sessions-reason-security-revoked"),
         Some("account_deleted") => tr("settings-sessions-reason-account-deleted"),
+        Some("session_limit_evicted") => tr("settings-sessions-reason-session-limit"),
         _ => tr("settings-sessions-reason-revoked"),
     }
 }
@@ -343,12 +421,7 @@ impl SettingsScreen {
     }
 
     pub(super) fn load_account_sessions(&mut self, cx: &mut Context<Self>) {
-        if self.sessions.loading {
-            return;
-        }
-        self.sessions.loading = true;
-        self.sessions.load_error = None;
-        self.sessions.clear_confirmations();
+        let generation = self.sessions.begin_load();
         let backend = self.backend.clone();
         let user_id = self.user_id.clone();
         self.call_presented(
@@ -361,16 +434,12 @@ impl SettingsScreen {
                     .await
             },
             cx,
-            |this, result, cx| {
-                this.sessions.loading = false;
-                match result {
-                    Ok(sessions) => {
-                        this.sessions.set_sessions(sessions, &this.messages);
-                    }
-                    Err(failure) => {
-                        this.sessions.auth_rejected = is_auth_rejected_failure(&failure);
-                        this.sessions.load_error = Some(failure.into());
-                    }
+            move |this, result, cx| {
+                if !this
+                    .sessions
+                    .finish_load(generation, result, &this.messages)
+                {
+                    return;
                 }
                 if this.settings.application_vim_enabled {
                     this.reconcile_application_vim_target();
@@ -896,8 +965,8 @@ impl SettingsScreen {
                 .flex_col()
                 .gap_2()
                 .child(super::setting_copy(
-                    tr("settings-sessions-revoke-others-title"),
-                    tr("settings-sessions-revoke-others-subtitle"),
+                    self.sessions.revoke_others_title(),
+                    self.sessions.revoke_others_subtitle(),
                 ));
 
         if self.sessions.has_active_managed_hosts {
@@ -922,13 +991,7 @@ impl SettingsScreen {
             );
         }
 
-        let button_label = text!(if self.sessions.revoking_others {
-            tr("settings-sessions-revoking-others")
-        } else if is_confirming {
-            tr("settings-sessions-confirm-revoke-others")
-        } else {
-            tr("settings-sessions-revoke-others")
-        });
+        let button_label = text!(self.sessions.revoke_others_button_label());
         let revoke_others_btn = if is_confirming || self.sessions.revoking_others {
             let mut button = widgets::danger_button("account-sessions-revoke-others")
                 .debug_selector(|| "account-sessions-revoke-others".into())
@@ -1212,6 +1275,10 @@ mod tests {
             revocation_reason_label(Some(10), Some("account_deleted")).as_ref(),
             "Account deleted"
         );
+        assert_eq!(
+            revocation_reason_label(Some(10), Some("session_limit_evicted")).as_ref(),
+            "Signed out (session limit)"
+        );
         assert_eq!(revocation_reason_label(None, None).as_ref(), "Expired");
     }
 
@@ -1381,5 +1448,158 @@ mod tests {
 
         let other = Failure::Host(HostFailure::new("sessions-load-status", "failed"));
         assert!(!is_auth_rejected_failure(&other));
+    }
+
+    #[test]
+    fn revoke_others_copy_warns_legacy_caller_without_current_session() {
+        let _guard = TestLocalizationGuard::enable();
+        let now = chrono::Utc::now().timestamp();
+        let messages = MessageCache::default();
+        let mut state = SessionsState::new();
+
+        // Caller with a durable current session gets the standard "other devices" copy.
+        state.set_sessions(
+            vec![
+                sample_session(
+                    "current-work",
+                    "user",
+                    true,
+                    Some("work"),
+                    now - 10,
+                    now + 3600,
+                    None,
+                    None,
+                ),
+                sample_session(
+                    "other-chat",
+                    "user",
+                    false,
+                    Some("chat"),
+                    now - 20,
+                    now + 3600,
+                    None,
+                    None,
+                ),
+            ],
+            &messages,
+        );
+        assert!(state.has_current_session());
+        assert_eq!(
+            state.revoke_others_title().as_ref(),
+            "Sign out other devices"
+        );
+        assert!(
+            state
+                .revoke_others_subtitle()
+                .contains("keeping this device signed in")
+        );
+        assert_eq!(
+            state.revoke_others_button_label().as_ref(),
+            "Sign out other devices"
+        );
+        state.confirm_revoke_others = true;
+        assert_eq!(
+            state.revoke_others_button_label().as_ref(),
+            "Confirm sign out"
+        );
+
+        // Legacy pre-M1 caller (active rows exist, but none has is_current == true)
+        // must explicitly warn that this device will also be signed out.
+        state.set_sessions(
+            vec![sample_session(
+                "other-chat",
+                "user",
+                false,
+                Some("chat"),
+                now - 20,
+                now + 3600,
+                None,
+                None,
+            )],
+            &messages,
+        );
+        assert!(!state.has_current_session());
+        assert!(state.can_revoke_others());
+        assert_eq!(
+            state.revoke_others_title().as_ref(),
+            "Sign out all devices (including this one)"
+        );
+        assert!(
+            state
+                .revoke_others_subtitle()
+                .contains("including this one")
+        );
+        assert!(
+            !state
+                .revoke_others_subtitle()
+                .contains("keeping this device signed in")
+        );
+        assert_eq!(
+            state.revoke_others_button_label().as_ref(),
+            "Sign out all devices (including this one)"
+        );
+        state.confirm_revoke_others = true;
+        assert_eq!(
+            state.revoke_others_button_label().as_ref(),
+            "Confirm sign out (including this device)"
+        );
+    }
+
+    #[test]
+    fn stale_load_response_is_ignored_after_post_revoke_reload() {
+        let _guard = TestLocalizationGuard::enable();
+        let now = chrono::Utc::now().timestamp();
+        let messages = MessageCache::default();
+        let mut state = SessionsState::new();
+
+        let current = sample_session(
+            "current-work",
+            "user",
+            true,
+            Some("work"),
+            now - 10,
+            now + 3600,
+            None,
+            None,
+        );
+        let revoked_other = sample_session(
+            "other-chat",
+            "user",
+            false,
+            Some("chat"),
+            now - 20,
+            now + 3600,
+            None,
+            None,
+        );
+
+        // Start an earlier manual refresh (gen 1), then supersede it with a
+        // post-revoke reload (gen 2) while gen 1 is still in flight.
+        let gen1 = state.begin_load();
+        assert!(state.loading);
+        let gen2 = state.begin_load();
+        assert!(gen2 > gen1);
+        assert!(state.loading);
+
+        // If gen 1 arrives first with pre-revoke data, it must be ignored and
+        // keep loading == true while gen 2 is still in flight.
+        assert!(!state.finish_load(
+            gen1,
+            Ok(vec![current.clone(), revoked_other.clone()]),
+            &messages,
+        ));
+        assert!(state.loading);
+        assert!(state.active.is_empty());
+
+        // Gen 2 arrives with post-revoke truth.
+        assert!(state.finish_load(gen2, Ok(vec![current.clone()]), &messages));
+        assert!(!state.loading);
+        assert_eq!(state.active.len(), 1);
+        assert_eq!(state.active[0].session_id, "current-work");
+
+        // Even a late gen 1 arrival after gen 2 finishes cannot overwrite gen 2.
+        assert!(!state.finish_load(gen1, Ok(vec![current, revoked_other]), &messages));
+        assert_eq!(state.active.len(), 1);
+        assert_eq!(state.active[0].session_id, "current-work");
     }
 }

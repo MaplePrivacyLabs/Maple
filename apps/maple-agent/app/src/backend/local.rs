@@ -945,6 +945,64 @@ impl PersistedAuthStore {
         self.save_claim(&mut state, snapshot, Some(restored.owner.clone()))
     }
 
+    /// Persist a token rotation that happened during startup validation before
+    /// profile validation failed transiently (e.g. 503 or timeout). CASes
+    /// strictly against the exact loaded `restored` record so a concurrent
+    /// sign-out or replacement session can never be overwritten or resurrected.
+    fn persist_rotated_for_record(
+        &self,
+        access_token: &str,
+        refresh_token: Option<&str>,
+        restored: &PersistedAuthRecord,
+    ) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if restored.api_url != self.api_url
+            || !state.live.as_ref().is_some_and(|(user, session)| {
+                user == &restored.user_id && session == &restored.owner.session_id
+            })
+            || !state.owner.as_ref().is_some_and(|owner| {
+                owner.user_id == restored.user_id && owner.durable == restored.owner
+            })
+        {
+            return false;
+        }
+        let Some(store) = self.store.as_ref() else {
+            return false;
+        };
+        let Some(next_revision) = restored.owner.revision.checked_add(1) else {
+            return false;
+        };
+        let tokens = maple_agent::store::records::CredentialTokens {
+            access_token: maple_agent::store::records::SecretString::new(access_token.to_owned()),
+            refresh_token: refresh_token
+                .map(|token| maple_agent::store::records::SecretString::new(token.to_owned())),
+        };
+        match store.replace_credentials(
+            Some(&restored.owner),
+            restored.owner.account,
+            &self.api_url,
+            &restored.owner.session_id,
+            next_revision,
+            &tokens,
+            Self::now_ms(),
+        ) {
+            Ok(durable) => {
+                state.owner = Some(PersistedAuthOwner {
+                    user_id: restored.user_id.clone(),
+                    durable,
+                });
+                true
+            }
+            Err(error) => {
+                log::error!("Cannot save rotated credentials from validation: {error}");
+                false
+            }
+        }
+    }
+
     fn save_claim(
         &self,
         state: &mut PersistedAuthState,
@@ -1835,31 +1893,33 @@ impl LocalBackend {
             access_token: request_record.access_token.clone(),
             refresh_token: request_record.refresh_token.clone(),
         };
-        let result = match tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            self.auth.set_auth(self.auth_sink(), request),
-        )
-        .await
-        {
-            Ok(Ok(snapshot)) => Ok(snapshot),
-            Ok(Err(error)) => Err(error),
-            Err(_) => Err("timeout".to_string()),
-        };
+        let result = self.auth.set_auth_detailed(self.auth_sink(), request).await;
         match result {
             Ok(snapshot) => {
                 self.persisted_auth.persist_restored(&snapshot, &persisted);
                 RestoreOutcome::Valid(snapshot.user_id)
             }
-            Err(error) if maple_agent::maple_api::is_auth_rejection(&error) => {
-                log::debug!("persisted auth rejected: {error:?}");
+            Err(error) if maple_agent::maple_api::is_auth_rejection(&error.message) => {
+                log::debug!("persisted auth rejected: {:?}", error.message);
                 let _ = self.service.sign_out(&persisted.user_id).await;
                 self.persisted_auth.clear_record_if_unchanged(&persisted);
                 RestoreOutcome::Rejected
             }
             Err(error) => {
                 // Offline, timeout, or a server fault: the credentials may
-                // still be good, so keep them for the next launch.
-                log::warn!("persisted auth could not be validated: {error}");
+                // still be good, so keep them for the next launch. If a
+                // preflight refresh rotated the token pair before validation
+                // failed transiently, persist the rotated pair against the
+                // exact loaded record so the next launch does not replay a
+                // spent refresh token.
+                if let Some(rotated) = error.rotated_tokens {
+                    self.persisted_auth.persist_rotated_for_record(
+                        &rotated.access_token,
+                        rotated.refresh_token.as_deref(),
+                        &persisted,
+                    );
+                }
+                log::warn!("persisted auth could not be validated: {}", error.message);
                 RestoreOutcome::Unavailable
             }
         }
@@ -5458,6 +5518,129 @@ mod tests {
         assert!(store.clear_if_owned(&new));
         assert!(store.read_record().is_none());
         database.close().unwrap();
+    }
+
+    struct RotatingTransientValidator {
+        rotated_access: String,
+        rotated_refresh: String,
+        error: String,
+        entered: Option<Arc<tokio::sync::Notify>>,
+        release: Option<Arc<tokio::sync::Notify>>,
+    }
+
+    impl maple_agent::maple_api::MapleApiCredentialValidator for RotatingTransientValidator {
+        fn validate<'a>(
+            &'a self,
+            client: &'a OpenSecretClient,
+            _expected_user_id: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                client
+                    .set_tokens(
+                        self.rotated_access.clone(),
+                        Some(self.rotated_refresh.clone()),
+                    )
+                    .map_err(|error| error.to_string())?;
+                if let Some(entered) = &self.entered {
+                    entered.notify_one();
+                }
+                if let Some(release) = &self.release {
+                    release.notified().await;
+                }
+                Err(self.error.clone())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn validate_persisted_auth_persists_rotated_tokens_on_transient_503() {
+        let root = tempfile::tempdir().unwrap();
+        let mut backend = LocalBackend::isolated_for_test(root.path());
+        let verifier = backend.auth.release_verifier().clone();
+        backend.auth = MapleApiAuthState::with_validator(
+            Arc::new(RotatingTransientValidator {
+                rotated_access: "access-r1".to_string(),
+                rotated_refresh: "refresh-r1".to_string(),
+                error: "Maple API authentication failed".to_string(),
+                entered: None,
+                release: None,
+            }),
+            verifier,
+        );
+        let initial = MapleApiAuthSnapshot {
+            user_id: "user-a".to_string(),
+            access_token: "access-r0".to_string(),
+            refresh_token: Some("refresh-r0".to_string()),
+            native_instance_id: "native-test".to_string(),
+            session_id: "session-0".to_string(),
+            revision: 1,
+        };
+        assert!(backend.persisted_auth.claim_and_persist(&initial));
+
+        let outcome = backend.validate_persisted_auth().await;
+        assert_eq!(outcome, RestoreOutcome::Unavailable);
+
+        let saved = backend
+            .persisted_auth
+            .read_record()
+            .expect("rotated credentials must remain persisted");
+        assert_eq!(saved.user_id, "user-a");
+        assert_eq!(saved.owner.session_id, "session-0");
+        assert_eq!(saved.owner.revision, 2);
+        assert_eq!(saved.access_token, "access-r1");
+        assert_eq!(saved.refresh_token.as_deref(), Some("refresh-r1"));
+        backend.store.as_ref().unwrap().close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn validate_persisted_auth_concurrent_sign_out_prevents_persisting_rotated_tokens() {
+        let root = tempfile::tempdir().unwrap();
+        let mut backend = LocalBackend::isolated_for_test(root.path());
+        let verifier = backend.auth.release_verifier().clone();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        backend.auth = MapleApiAuthState::with_validator(
+            Arc::new(RotatingTransientValidator {
+                rotated_access: "access-r1".to_string(),
+                rotated_refresh: "refresh-r1".to_string(),
+                error: "Maple API authentication failed".to_string(),
+                entered: Some(Arc::clone(&entered)),
+                release: Some(Arc::clone(&release)),
+            }),
+            verifier,
+        );
+        let initial = MapleApiAuthSnapshot {
+            user_id: "user-a".to_string(),
+            access_token: "access-r0".to_string(),
+            refresh_token: Some("refresh-r0".to_string()),
+            native_instance_id: "native-test".to_string(),
+            session_id: "session-0".to_string(),
+            revision: 1,
+        };
+        assert!(backend.persisted_auth.claim_and_persist(&initial));
+
+        let backend = Arc::new(backend);
+        let validate_backend = Arc::clone(&backend);
+        let validate_task =
+            tokio::spawn(async move { validate_backend.validate_persisted_auth().await });
+
+        entered.notified().await;
+        // Concurrent sign-out bumps clear_epoch while validation is in flight.
+        backend.auth.clear_auth("user-a").await.unwrap();
+        release.notify_one();
+
+        let outcome = validate_task.await.unwrap();
+        assert_eq!(outcome, RestoreOutcome::Unavailable);
+
+        let saved = backend
+            .persisted_auth
+            .read_record()
+            .expect("original record remains untouched when clear_epoch bumped");
+        assert_eq!(saved.access_token, "access-r0");
+        assert_eq!(saved.refresh_token.as_deref(), Some("refresh-r0"));
+        assert_eq!(saved.owner.revision, 1);
+        backend.store.as_ref().unwrap().close().unwrap();
     }
 
     #[test]

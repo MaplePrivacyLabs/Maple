@@ -178,7 +178,12 @@ export async function fetchGuestSignUp(
 }
 
 export async function refreshToken(): Promise<RefreshResponse> {
-  const refreshed = await transportV2AuthRuntime.refresh(apiUrl, apiPcrConfig, "user");
+  const refreshed = await transportV2AuthRuntime.refresh(
+    apiUrl,
+    apiPcrConfig,
+    "user",
+    apiClientApp
+  );
   return {
     access_token: refreshed.accessToken,
     refresh_token: refreshed.refreshToken
@@ -3270,6 +3275,7 @@ export type RevocationReason =
   | "user_revoked_host"
   | "password_changed"
   | "refresh_reuse_detected"
+  | "session_limit_evicted"
   | "account_deleted";
 
 export type SessionSummary = {

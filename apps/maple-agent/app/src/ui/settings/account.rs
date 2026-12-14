@@ -261,7 +261,11 @@ impl SettingsScreen {
                 focus_input(&self.account.password.confirm, window, cx)
             }
             AccountTarget::PasswordSave => self.submit_password_change(cx),
-            AccountTarget::SessionsRefresh => self.load_account_sessions(cx),
+            AccountTarget::SessionsRefresh => {
+                if !self.sessions.loading {
+                    self.load_account_sessions(cx);
+                }
+            }
             AccountTarget::SessionsSignInAgain => cx.emit(SignOutRequested),
             AccountTarget::SessionCancelRevoke(_) => self.cancel_revoke_account_session(cx),
             AccountTarget::SessionRevoke(session_id) => self.revoke_account_session(session_id, cx),
