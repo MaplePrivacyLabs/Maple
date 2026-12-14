@@ -111,7 +111,7 @@ export function formatRelativeSessionTime(unixSecs: number, nowMs: number): stri
 
   if (diffSecs <= 0) {
     const elapsed = Math.abs(diffSecs);
-    if (elapsed < 60) return "Just now";
+    if (elapsed < 60) return "just now";
     if (elapsed < 3600) {
       const minutes = Math.floor(elapsed / 60);
       return minutes === 1 ? "1 minute ago" : `${minutes} minutes ago`;

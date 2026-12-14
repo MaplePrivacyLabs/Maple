@@ -758,6 +758,7 @@ impl SettingsScreen {
         let is_revoking = self.sessions.revoking_id.as_deref() == Some(row.session_id.as_str());
         let action_disabled = self.sessions.revoking_id.is_some() || self.sessions.revoking_others;
 
+        let (primary_label, secondary_label) = session_row_labels(row);
         let mut title_row = div().flex().items_center().flex_wrap().gap_2().child(
             div()
                 .text_sm()
@@ -765,17 +766,17 @@ impl SettingsScreen {
                 .text_color(gpui::rgb(theme::text_primary()))
                 .child(text!(
                     id = format!("session-client-{}", row.session_id),
-                    row.client_label.clone()
+                    primary_label
                 )),
         );
-        if let Some(device_name) = &row.device_name {
+        if let Some(subtitle) = secondary_label {
             title_row = title_row.child(
                 div()
                     .text_sm()
                     .text_color(gpui::rgb(theme::text_secondary()))
                     .child(text!(
                         id = format!("session-device-{}", row.session_id),
-                        device_name.clone()
+                        subtitle
                     )),
             );
         }
@@ -1101,6 +1102,7 @@ impl SettingsScreen {
     }
 
     fn render_ended_session_row(&self, row: &SessionDisplayRow) -> gpui::AnyElement {
+        let (primary_label, secondary_label) = session_row_labels(row);
         let mut title_row = div().flex().items_center().flex_wrap().gap_2().child(
             div()
                 .text_sm()
@@ -1108,17 +1110,17 @@ impl SettingsScreen {
                 .text_color(gpui::rgb(theme::text_secondary()))
                 .child(text!(
                     id = format!("session-ended-client-{}", row.session_id),
-                    row.client_label.clone()
+                    primary_label
                 )),
         );
-        if let Some(device_name) = &row.device_name {
+        if let Some(subtitle) = secondary_label {
             title_row = title_row.child(
                 div()
                     .text_sm()
                     .text_color(gpui::rgb(theme::text_muted()))
                     .child(text!(
                         id = format!("session-ended-device-{}", row.session_id),
-                        device_name.clone()
+                        subtitle
                     )),
             );
         }
@@ -1159,6 +1161,18 @@ impl SettingsScreen {
             .child(title_row)
             .child(dates_row)
             .into_any_element()
+    }
+}
+
+/// Chooses the primary title and optional muted subtitle for a session row,
+/// avoiding duplicating the category pill label (e.g. "Cloud sandbox") right
+/// next to a named cloud sandbox.
+fn session_row_labels(row: &SessionDisplayRow) -> (SharedString, Option<SharedString>) {
+    match &row.device_name {
+        Some(device_name) if row.client_label == row.category_label => (device_name.clone(), None),
+        Some(device_name) if device_name == &row.client_label => (device_name.clone(), None),
+        Some(device_name) => (device_name.clone(), Some(row.client_label.clone())),
+        None => (row.client_label.clone(), None),
     }
 }
 
@@ -1601,5 +1615,81 @@ mod tests {
         assert!(!state.finish_load(gen1, Ok(vec![current, revoked_other]), &messages));
         assert_eq!(state.active.len(), 1);
         assert_eq!(state.active[0].session_id, "current-work");
+    }
+
+    #[test]
+    fn session_row_labels_omit_duplicate_cloud_sandbox_subtitle() {
+        let _guard = TestLocalizationGuard::enable();
+        let now = 1_750_000_000;
+        let messages = MessageCache::default();
+        let mut state = SessionsState::new();
+        let mut named_work = sample_session(
+            "named-work",
+            "user",
+            false,
+            Some("work"),
+            now - 10,
+            now + 3600,
+            None,
+            None,
+        );
+        named_work.device_name = Some("Studio Mac".to_owned());
+        state.raw = Some(vec![
+            named_work,
+            sample_session(
+                "host-named",
+                CATEGORY_MANAGED_WORK_HOST,
+                false,
+                Some(CATEGORY_MANAGED_WORK_HOST),
+                now - 20,
+                now + 3600,
+                None,
+                None,
+            ),
+            sample_session(
+                "plain-research",
+                "user",
+                true,
+                Some("chat"),
+                now - 30,
+                now + 3600,
+                None,
+                None,
+            ),
+        ]);
+        state.rebuild_rows_at(now, &messages);
+
+        let host_row = state
+            .active
+            .iter()
+            .find(|r| r.session_id == "host-named")
+            .unwrap();
+        assert_eq!(
+            session_row_labels(host_row),
+            (SharedString::from("Work Sandbox"), None)
+        );
+
+        let named_work_row = state
+            .active
+            .iter()
+            .find(|r| r.session_id == "named-work")
+            .unwrap();
+        assert_eq!(
+            session_row_labels(named_work_row),
+            (
+                SharedString::from("Studio Mac"),
+                Some(SharedString::from("Maple Work"))
+            )
+        );
+
+        let plain_row = state
+            .active
+            .iter()
+            .find(|r| r.session_id == "plain-research")
+            .unwrap();
+        assert_eq!(
+            session_row_labels(plain_row),
+            (SharedString::from("Maple Research"), None)
+        );
     }
 }
