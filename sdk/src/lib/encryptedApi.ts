@@ -262,13 +262,24 @@ async function performTransportV2Call<T, U>(
       ? guardAccountResponse(exchange.response, assertAccount)
       : exchange.response;
     if (authority) {
-      dependencies.auth.noteResponse(
-        response,
-        resolved.apiUrl,
-        resolved.pcrConfig,
-        resolved.kind,
-        authority
-      );
+      if (resolved.clientApp !== undefined) {
+        dependencies.auth.noteResponse(
+          response,
+          resolved.apiUrl,
+          resolved.pcrConfig,
+          resolved.kind,
+          authority,
+          resolved.clientApp
+        );
+      } else {
+        dependencies.auth.noteResponse(
+          response,
+          resolved.apiUrl,
+          resolved.pcrConfig,
+          resolved.kind,
+          authority
+        );
+      }
     }
     if (!response.ok) {
       const error = await readError(response, errorFallback);
@@ -384,11 +395,15 @@ async function performAuthenticatedApiCall<T, U>(
     }
   };
   assertAccount();
-  const authority = await dependencies.auth.authority(
-    resolved.apiUrl,
-    resolved.pcrConfig,
-    resolved.kind
-  );
+  const authority =
+    resolved.clientApp !== undefined
+      ? await dependencies.auth.authority(
+          resolved.apiUrl,
+          resolved.pcrConfig,
+          resolved.kind,
+          resolved.clientApp
+        )
+      : await dependencies.auth.authority(resolved.apiUrl, resolved.pcrConfig, resolved.kind);
   assertAccount();
   if (expectedPrincipal !== undefined)
     assertExpectedAccountPrincipal(expectedPrincipal, authority.credentials.principalId);
@@ -539,7 +554,15 @@ export async function openAiAuthenticatedApiCallWithDependencies<T, U>(
     if (!apiKey) throw new Error("API key cannot be empty");
     credential = { kind: "api_key", value: apiKey };
   } else {
-    authority = await dependencies.auth.authority(resolved.apiUrl, resolved.pcrConfig, "user");
+    authority =
+      resolved.clientApp !== undefined
+        ? await dependencies.auth.authority(
+            resolved.apiUrl,
+            resolved.pcrConfig,
+            "user",
+            resolved.clientApp
+          )
+        : await dependencies.auth.authority(resolved.apiUrl, resolved.pcrConfig, "user");
     credential = authority.credential;
   }
   const root = getOrCreateTransportV2CacheRoot(resolved.apiUrl);
@@ -592,11 +615,15 @@ export async function encryptedApiCallWithDependencies<T, U>(
   } else if (!anonymousPath(resolved.kind, resolved.target)) {
     const stored = dependencies.readCredentials(resolved.apiUrl, resolved.kind);
     if (stored) {
-      authority = await dependencies.auth.authority(
-        resolved.apiUrl,
-        resolved.pcrConfig,
-        resolved.kind
-      );
+      authority =
+        resolved.clientApp !== undefined
+          ? await dependencies.auth.authority(
+              resolved.apiUrl,
+              resolved.pcrConfig,
+              resolved.kind,
+              resolved.clientApp
+            )
+          : await dependencies.auth.authority(resolved.apiUrl, resolved.pcrConfig, resolved.kind);
       credential = authority.credential;
     }
   }
