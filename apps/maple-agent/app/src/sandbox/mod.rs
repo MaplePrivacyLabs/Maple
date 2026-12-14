@@ -2519,37 +2519,24 @@ sudo systemctl daemon-reload
             .unwrap_or_else(|_| "https://enclave.secretgpt.ai".to_owned());
 
         let temp = tempfile::tempdir().unwrap();
-        let backend = Arc::new(LocalBackend::isolated_for_test(temp.path()));
+        let backend = Arc::new(LocalBackend::isolated_for_test_with_api_url(
+            temp.path(),
+            api_url.clone(),
+        ));
         let store = backend.store().unwrap().clone();
-
-        // Step 1: Sign in to Dev Nitro OpenSecret.
-        let login_client = maple_sdk::OpenSecretClient::new(&api_url).expect("sdk client");
-        login_client
-            .perform_attestation_handshake()
-            .await
-            .expect("Dev Nitro PCR0 handshake");
-        let login = login_client
-            .login(email.clone(), password.clone(), uuid::Uuid::nil())
-            .await
-            .expect("Dev OpenSecret login");
-        let user_id = login.id.to_string();
-        let account = store.upsert_account(&user_id, 1000).unwrap();
-        let tokens = maple_agent::store::records::CredentialTokens {
-            access_token: maple_agent::store::records::SecretString::new(login.access_token),
-            refresh_token: Some(maple_agent::store::records::SecretString::new(
-                login.refresh_token,
-            )),
-        };
-        store
-            .replace_credentials(None, account, &api_url, "qual-tf", 1, &tokens, 1000)
-            .unwrap();
-        let _ = backend.validate_persisted_auth().await;
-        eprintln!("[tf-qual 1/7] Signed in to Dev Nitro OpenSecret ({api_url})");
-
         let (events, _) = tokio::sync::broadcast::channel(32);
         let receipts = Arc::new(crate::host::receipts::Receipts::new(Arc::clone(&store)));
         let remote = RemoteManager::new(Arc::clone(&backend), events, receipts);
         let manager = Arc::new(Manager::new(Arc::clone(&backend), Arc::clone(&remote)));
+
+        // Step 1: Sign in controller against live Dev Nitro OpenSecret.
+        let login_snap = backend
+            .login(email, password)
+            .await
+            .expect("Dev OpenSecret login failed");
+        let user_id = login_snap.user_id.clone();
+        let account = store.account_id(&user_id).unwrap().unwrap();
+        eprintln!("[tf-qual 1/7] Signed in to Dev Nitro OpenSecret ({api_url})");
 
         // Step 2: Connect Tinfoil with Admin API key & verify registry + container access.
         let status = manager
@@ -2617,10 +2604,10 @@ sudo systemctl daemon-reload
             // Step 4: Live encrypted Iroh RPC to the Bunker.
             let peer_info = remote
                 .dispatch(Request {
-                    id: 0,
+                    id: 1,
                     method: "remote_peer_info".to_owned(),
                     send_id: None,
-                    params: serde_json::json!([endpoint_id]),
+                    params: serde_json::json!([user_id, endpoint_id]),
                 })
                 .await
                 .map_err(|e| format!("remote_peer_info failed: {e}"))?;
@@ -2645,13 +2632,13 @@ sudo systemctl daemon-reload
                 .map_err(|e| format!("Start + re-unlock failed: {e}"))?;
 
             let mut reconnected = false;
-            for _ in 0..8 {
+            for _ in 0..10 {
                 if remote
                     .dispatch(Request {
-                        id: 0,
+                        id: 2,
                         method: "remote_peer_info".to_owned(),
                         send_id: None,
-                        params: serde_json::json!([endpoint_id]),
+                        params: serde_json::json!([user_id, endpoint_id]),
                     })
                     .await
                     .is_ok()
@@ -2668,13 +2655,61 @@ sudo systemctl daemon-reload
             }
             eprintln!("[tf-qual 5/7] Stop -> Start + re-attest + re-unlock + Iroh reconnect OK");
 
-            // Step 6: 4-item encrypted recovery export check.
+            // Step 6: 4-item encrypted recovery export check + Revoke/Reauthorize check.
             let exported = manager.tinfoil_export_recovery("qual-recovery-pass-42")?;
             if exported.bunker_count == 0 {
                 return Err("Recovery export did not include the created Bunker".into());
             }
+            let session = backend.remote_session(&user_id).await?;
+            let sessions = session
+                .list_sessions()
+                .await
+                .map_err(|e| format!("list_sessions failed: {e}"))?;
+            let managed = sessions
+                .iter()
+                .find(|s| {
+                    s.category == "managed_work_host"
+                        && s.revoked_at.is_none()
+                        && s.host_public_key
+                            .as_deref()
+                            .is_some_and(|k| k.eq_ignore_ascii_case(&endpoint_id))
+                })
+                .ok_or("managed_work_host session missing from /v1/sessions")?;
+            let managed_sid = uuid::Uuid::parse_str(&managed.session_id)
+                .map_err(|e| format!("Invalid session_id: {e}"))?;
+            session
+                .revoke_managed_host(managed_sid)
+                .await
+                .map_err(|e| format!("revoke_managed_host failed: {e}"))?;
+            let listed_revoked = manager.list().await?;
+            let c_rev = listed_revoked
+                .computers
+                .iter()
+                .find(|c| c.resource_key == container_id)
+                .ok_or("Bunker missing after revoke")?;
+            if !c_rev.reauthorize_needed {
+                return Err("Expected reauthorize_needed == true after revoke".into());
+            }
+            let reauth = manager
+                .action(SandboxActionRequest {
+                    provider_kind: SandboxProviderKind::TinfoilBunker,
+                    resource_key: container_id.clone(),
+                    action: SandboxAction::Reauthorize,
+                })
+                .await
+                .map_err(|e| format!("Reauthorize failed: {e}"))?;
+            let reauth_ep = reauth
+                .computer
+                .as_ref()
+                .and_then(|c| c.linked_endpoint_id.as_deref())
+                .unwrap_or("");
+            if !reauth_ep.eq_ignore_ascii_case(&endpoint_id) {
+                return Err(format!(
+                    "Expected same endpoint_id {endpoint_id} after reauthorize, got {reauth_ep}"
+                ));
+            }
             eprintln!(
-                "[tf-qual 6/7] 4-item encrypted recovery bundle exported ({} bunker(s))",
+                "[tf-qual 6/7] 4-item recovery export ({} bunker) + Revoke -> Reauthorize (same endpoint) OK",
                 exported.bunker_count
             );
 

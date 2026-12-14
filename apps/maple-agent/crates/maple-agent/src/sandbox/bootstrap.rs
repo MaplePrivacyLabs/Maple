@@ -255,7 +255,27 @@ trap 'rm -rf "$TMPDIR"' EXIT
 {fetch_block}
 REL_DIR="$ROOT/releases/$(date -u +%Y%m%dT%H%M%SZ)-$$"
 mkdir -p "$REL_DIR"
-if file "$ARCHIVE" | grep -qi 'gzip\|tar'; then
+ARCHIVE_KIND="$(python3 -c '
+import sys, tarfile, zipfile
+p = sys.argv[1]
+if zipfile.is_zipfile(p):
+    print("zip")
+elif tarfile.is_tarfile(p):
+    print("tar")
+else:
+    print("bin")
+' "$ARCHIVE")"
+if [ "$ARCHIVE_KIND" = "zip" ]; then
+  ZIP_DIR="$TMPDIR/zip"
+  mkdir -p "$ZIP_DIR"
+  python3 -c 'import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$ARCHIVE" "$ZIP_DIR"
+  INNER_TAR="$(find "$ZIP_DIR" -maxdepth 2 -name '*.tar.gz' -type f | head -n 1 || true)"
+  if [ -n "$INNER_TAR" ]; then
+    ARCHIVE="$INNER_TAR"
+    ARCHIVE_KIND="tar"
+  fi
+fi
+if [ "$ARCHIVE_KIND" = "tar" ]; then
   tar -xzf "$ARCHIVE" -C "$REL_DIR"
   if [ ! -x "$REL_DIR/AppRun" ]; then
     SUB="$(find "$REL_DIR" -maxdepth 3 -name AppRun -type f | head -n 1 || true)"

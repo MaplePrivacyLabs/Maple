@@ -31,6 +31,7 @@ use russh::keys::ssh_key::public::{EcdsaPublicKey, Ed25519PublicKey, KeyData};
 use russh::keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::{ChannelMsg, Disconnect};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use spki::der::Decode as _;
 use spki::{ObjectIdentifier, SubjectPublicKeyInfoRef};
 use std::collections::HashMap;
@@ -57,7 +58,8 @@ pub const SANDBOX_WORKSPACE_SLOT: &str = "workspace";
 pub const SANDBOX_LOGIN_USER: &str = "sandbox";
 pub const SANDBOX_OWNER_SOCKET: &str = "/run/workspace/owner.sock";
 pub const ATTESTED_HOST_KEY_ID: &str = "host-ssh";
-pub const DEFAULT_WORKSPACE_SIZE_GB: u32 = 30;
+/// Controlplane requires workspace_size_gb to be one of: 2, 4, 8, 16, 32, or 64.
+pub const DEFAULT_WORKSPACE_SIZE_GB: u32 = 16;
 
 const OID_EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
 const OID_ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
@@ -335,6 +337,10 @@ pub struct TinfoilContainer {
     pub name: String,
     #[serde(default)]
     pub repo: String,
+    #[serde(default)]
+    pub config: String,
+    #[serde(default)]
+    pub config_name: Option<String>,
     #[serde(default)]
     pub status: String,
     #[serde(default)]
@@ -827,7 +833,8 @@ impl TinfoilProvider {
         }
 
         let registry_id = self.credential.read().await.registry_id.clone();
-        verify_bunker_attestation_bytes(&doc_bytes, &nonce, registry_id.as_deref())
+        let pin = build_attestation_pin(container)?;
+        verify_bunker_attestation_bytes(&doc_bytes, &nonce, &pin, registry_id.as_deref())
     }
 
     /// Open a native `russh` session to a running standalone Bunker, pinned
@@ -1150,11 +1157,44 @@ impl russh::client::Handler for PinnedHostHandler {
     }
 }
 
+/// Build the exact `tinfoil_verifier::Pin` for a Bunker container.
+///
+/// Managed Bunkers published through Tinfoil's config registry carry
+/// `config_name` (`/<org>/<project>/<revision>`) and the measured YAML `config`.
+/// Following `tinfoil-cli`'s `parseConnectionDescriptor`, pin the exact project,
+/// revision, and SHA-256 digest of `config`: `<org>/<project>@<revision>@sha256:<hex>`.
+pub fn build_attestation_pin(container: &TinfoilContainer) -> Result<Pin, String> {
+    if let Some(config_name) = container
+        .config_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if container.config.is_empty() {
+            return Err("Bunker container is missing its measured config body.".into());
+        }
+        let digest = hex::encode(Sha256::digest(container.config.as_bytes()));
+        let trimmed = config_name.trim_start_matches('/');
+        let (identity, revision) = trimmed
+            .rsplit_once('/')
+            .ok_or_else(|| format!("Invalid Tinfoil config_name reference '{config_name}'."))?;
+        if identity.is_empty() || revision.is_empty() {
+            return Err(format!(
+                "Invalid Tinfoil config_name reference '{config_name}'."
+            ));
+        }
+        let project_ref = format!("{identity}@{revision}@sha256:{digest}");
+        return Ok(Pin::project(project_ref));
+    }
+    Ok(Pin::repo(DEFAULT_SANDBOX_REPO))
+}
+
 /// Offline verify a Tinfoil v3 attestation document and extract its endorsed
 /// `host-ssh` SPKI public key.
 pub fn verify_bunker_attestation_bytes(
     document: &[u8],
     nonce: &[u8],
+    pin: &Pin,
     private_registry_id: Option<&str>,
 ) -> Result<AttestedBunker, String> {
     let config_trust = match private_registry_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1166,7 +1206,7 @@ pub fn verify_bunker_attestation_bytes(
     let verifier = Verifier::new(config_trust, Policy::default())
         .map_err(|e| format!("Could not construct Tinfoil attestation verifier: {e}"))?;
     let report = verifier
-        .verify_v3(document, nonce, &Pin::repo(DEFAULT_SANDBOX_REPO))
+        .verify_v3(document, nonce, pin)
         .map_err(|e| format!("Tinfoil Bunker attestation verification failed: {e}"))?;
     let facts = report
         .verified_facts()
@@ -1612,6 +1652,8 @@ mod tests {
             "id": "22222222-2222-4222-8222-222222222222",
             "name": "maple-bunker-1",
             "repo": DEFAULT_SANDBOX_REPO,
+            "config": "cvm-version: 0.15.8\n",
+            "config_name": "/maple/maple-bunker-1/rev-1",
             "status": "running",
             "host_name": "titanium-4",
             "domain": "maple-bunker-1.bunkers.tinfoil.dev",
@@ -1623,6 +1665,12 @@ mod tests {
         }))
         .unwrap();
         assert!(standalone.is_standalone_bunker());
+        let pin = build_attestation_pin(&standalone).unwrap();
+        let expected_digest = hex::encode(Sha256::digest(b"cvm-version: 0.15.8\n"));
+        assert_eq!(
+            pin.project.as_deref(),
+            Some(format!("maple/maple-bunker-1@rev-1@sha256:{expected_digest}").as_str())
+        );
         let meta = standalone.to_metadata(None, Some("/maple".to_owned()));
         assert_eq!(meta.instance_id, "660e8400-e29b-41d4-a716-446655440001");
         assert_eq!(
