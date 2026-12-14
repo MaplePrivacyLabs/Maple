@@ -8301,6 +8301,11 @@ fn empty_title(text: SharedString) -> gpui::Stateful<Div> {
         .child(text)
 }
 
+/// Screen readers skip plain text, so the privacy note is static text with an id.
+fn empty_private_note(text: SharedString) -> gpui::Text {
+    gpui::text!(id = "empty-private", text)
+}
+
 fn update_mark(failed: bool) -> Div {
     div()
         .flex_none()
@@ -9033,7 +9038,7 @@ impl ChatScreen {
                         .text_xs()
                         .text_color(gpui::rgb(theme::text_muted()))
                         .child(icon("lock", px(12.), theme::text_muted()))
-                        .child(tr("chat-empty-private")),
+                        .child(empty_private_note(tr("chat-empty-private"))),
                 ),
                 measured.privacy,
                 false,
