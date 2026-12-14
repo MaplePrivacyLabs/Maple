@@ -531,6 +531,18 @@ impl AgentBackend {
         self.call(method, params).await
     }
 
+    #[cfg(any(feature = "desktop", test))]
+    pub async fn sandbox_setting<R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: impl Serialize,
+    ) -> Result<R, String> {
+        if !method.starts_with("sandbox_") || self.remote_host.is_some() {
+            return Err("Cloud sandbox settings require the local desktop".into());
+        }
+        self.call(method, params).await
+    }
+
     async fn call<R: DeserializeOwned>(
         &self,
         method: &str,

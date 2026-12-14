@@ -30,6 +30,7 @@ use std::{
 };
 
 mod presentation;
+mod sandbox;
 #[cfg(test)]
 mod tests;
 
@@ -659,6 +660,7 @@ pub struct RemoteScreen {
     install_confirmation: Option<InstallConfirmation>,
     /// One overflow menu per paired computer, keyed by its endpoint.
     popup: Popup<RemoteScreen, String>,
+    sandbox: sandbox::SandboxUiState,
     bridges: RefCell<Vec<gpui::Task<()>>>,
 }
 impl EventEmitter<ComputersChanged> for RemoteScreen {}
@@ -718,9 +720,13 @@ impl RemoteScreen {
             next_update_generation: 0,
             install_confirmation: None,
             popup: Popup::new(|this| &mut this.popup, cx),
+            sandbox: sandbox::SandboxUiState::new(cx),
             bridges: RefCell::new(Vec::new()),
         };
         screen.refresh(false, cx);
+        if screen.active {
+            screen.refresh_sandboxes(cx);
+        }
         let timer = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
@@ -771,6 +777,9 @@ impl RemoteScreen {
         self.active = active;
         if active {
             self.refresh_peer_versions(cx);
+            if !self.sandbox.loaded {
+                self.refresh_sandboxes(cx);
+            }
         } else {
             self.install_confirmation = None;
         }
@@ -1575,6 +1584,7 @@ impl Render for RemoteScreen {
             )
             .child(self.render_this_computer(cx))
             .child(self.render_discovery(cx))
+            .child(self.render_cloud_sandboxes(cx))
             .when(
                 self.status.as_ref().is_some_and(|s| !s.peers.is_empty()),
                 |view| view.child(self.render_paired(window, cx)),
@@ -2022,6 +2032,12 @@ impl RemoteScreen {
                         .text_color(gpui::rgb(theme::text_primary()))
                         .child(name.clone()),
                 )
+                .when(self.sandbox.is_managed_endpoint(key), |row| {
+                    row.child(widgets::status_badge(
+                        tr("settings-sandbox-cloud-badge"),
+                        theme::accent(),
+                    ))
+                })
                 .when_some(badge, |row, (label, tone)| {
                     row.child(widgets::status_badge(tr(label), tone.color()))
                 }),

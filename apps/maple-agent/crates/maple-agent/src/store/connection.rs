@@ -352,7 +352,44 @@ mod tests {
             assert_eq!(
                 schema::preflight_for_version(&writer, false, PREVIOUS_VERSION),
                 Err(StoreError::NewerVersion {
-                    found: 6,
+                    found: schema::VERSION,
+                    supported: PREVIOUS_VERSION
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn plain_and_keyed_v6_migrate_in_place_and_v6_refuses_v7() {
+        const PREVIOUS_VERSION: i64 = 6;
+        for keyed in [false, true] {
+            let (_temp, paths) = fixture(keyed, PREVIOUS_VERSION, |connection| {
+                connection
+                    .execute_batch(
+                        "INSERT INTO accounts(id,user_key,user_id,created_ms,last_seen_ms)
+                            VALUES(1,'owner','Owner',1,1);
+                         INSERT INTO credentials(slot,account_id,api_url,session_id,revision,access_token,refresh_token,updated_ms)
+                            VALUES(1,1,'https://api.example','sess-1',1,X'0102',X'0304',1);",
+                    )
+                    .unwrap();
+            });
+            let mut writer =
+                open_initializing_writer(&paths, &|connection| initialize(connection, keyed))
+                    .unwrap();
+            schema::migrate(&mut writer, 2).unwrap();
+            schema::validate(&writer).unwrap();
+            let auth_kind: String = writer
+                .query_row(
+                    "SELECT auth_kind FROM credentials WHERE slot=1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(auth_kind, "user");
+            assert_eq!(
+                schema::preflight_for_version(&writer, false, PREVIOUS_VERSION),
+                Err(StoreError::NewerVersion {
+                    found: schema::VERSION,
                     supported: PREVIOUS_VERSION
                 })
             );

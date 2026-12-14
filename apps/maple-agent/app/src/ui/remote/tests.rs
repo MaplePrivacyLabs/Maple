@@ -36,6 +36,7 @@ fn screen(cx: &mut TestAppContext) -> Entity<RemoteScreen> {
         next_update_generation: 0,
         install_confirmation: None,
         popup: Popup::new(|this| &mut this.popup, cx),
+        sandbox: sandbox::SandboxUiState::new(cx),
         bridges: RefCell::new(Vec::new()),
     })
 }
@@ -2108,4 +2109,39 @@ fn a_follow_that_takes_too_long_asks_for_a_manual_check(cx: &mut TestAppContext)
         assert_eq!(update.action, CardAction::None);
         assert_eq!(note(update), Some(tr(ACCEPTED_INSTALL).as_ref()));
     });
+}
+
+#[gpui::test]
+fn cloud_sandbox_ui_renders_provider_setup_and_reauthorize_state(cx: &mut TestAppContext) {
+    let screen = screen(cx);
+    let (_window, visual) = cx.add_window_view(|_, _| UpdateHost(screen.clone()));
+    screen.update(visual, |screen, cx| {
+        screen.sandbox.providers = vec![maple_agent::sandbox::SandboxProviderStatus {
+            provider_kind: maple_agent::sandbox::SandboxProviderKind::ExeDev,
+            capabilities: maple_agent::sandbox::exe_dev::exe_dev_capabilities(),
+            connected: true,
+            auth_mode: Some("exe0_key".into()),
+            account_label: Some("tester@maple.ai".into()),
+            setup_public_key: Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA test".into()),
+            setup_url: Some("https://exe.dev/settings".into()),
+        }];
+        screen.sandbox.computers = vec![maple_agent::sandbox::SandboxComputerView {
+            provider_kind: maple_agent::sandbox::SandboxProviderKind::ExeDev,
+            capabilities: maple_agent::sandbox::exe_dev::exe_dev_capabilities(),
+            resource_key: "pool-1:dev-box".into(),
+            display_name: "Dev Box".into(),
+            vm_name: "dev-box".into(),
+            region: Some("us-east".into()),
+            region_display: Some("US East".into()),
+            power_state: maple_agent::sandbox::ProviderPowerState::Running,
+            linked_endpoint_id: Some("aa".repeat(32)),
+            reauthorize_needed: true,
+            created_ms: 1000,
+            updated_ms: 1000,
+        }];
+        assert!(screen.sandbox.is_managed_endpoint(&"aa".repeat(32)));
+        assert!(!screen.sandbox.is_managed_endpoint(&"bb".repeat(32)));
+        cx.notify();
+    });
+    visual.refresh().unwrap();
 }

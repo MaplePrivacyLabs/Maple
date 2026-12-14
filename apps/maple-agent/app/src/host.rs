@@ -1662,7 +1662,16 @@ impl OwnerContext {
                 }
             };
         }
-        if method.starts_with("remote_") {
+        if method.starts_with("sandbox_") {
+            let sandbox = Arc::new(crate::sandbox::Manager::new(
+                remote.backend(),
+                Arc::clone(remote),
+            ));
+            sandbox
+                .dispatch(request.into_request())
+                .await
+                .map_err(HostFailure::from)
+        } else if method.starts_with("remote_") {
             remote
                 .dispatch(request.into_request())
                 .await

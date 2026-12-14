@@ -226,6 +226,8 @@ impl Store {
                 ("mcp_servers", "length(CAST(key AS BLOB))+length(CAST(definition AS BLOB))"),
                 ("send_receipts", "length(CAST(id AS BLOB))+length(fingerprint)+length(CAST(task_uuid AS BLOB))+coalesce(length(CAST(result AS BLOB)),0)"),
                 ("remote_identities", "length(CAST(scope AS BLOB))+length(secret)+coalesce(length(CAST(name AS BLOB)),0)+length(CAST(record AS BLOB))"),
+                ("sandbox_provider_credentials", "length(CAST(provider_kind AS BLOB))+length(CAST(generation AS BLOB))+coalesce(length(payload),0)"),
+                ("sandbox_provider_resources", "length(CAST(provider_kind AS BLOB))+length(CAST(resource_key AS BLOB))+length(CAST(display_name AS BLOB))+length(CAST(metadata AS BLOB))+coalesce(length(secret_blob),0)"),
                 ("credentials", "length(access_token)+length(refresh_token)+length(CAST(api_url AS BLOB))+coalesce(length(CAST(session_id AS BLOB)),0)"),
             ] {
                 if let Some(progress) = delete_rowid_batch(tx, table, "account_id", account.0,

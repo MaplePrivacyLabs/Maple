@@ -719,6 +719,38 @@ impl MapleApiSession {
         })
     }
 
+    /// Mint a 5-minute single-use managed-host handoff grant for a cloud
+    /// sandbox (`POST /auth/managed-host/grant`, controller user session only).
+    pub async fn create_managed_host_grant(
+        &self,
+        request: maple_sdk::ManagedHostGrantRequest,
+    ) -> Result<maple_sdk::ManagedHostGrantResponse, MapleAccountError> {
+        let snapshot = self.client_snapshot().await?;
+        let response = snapshot.client.create_managed_host_grant(request).await;
+        self.finish_account_response(&snapshot, response).await
+    }
+
+    /// List managed-host grants belonging to the authenticated user
+    /// (`GET /v1/managed-hosts`, controller user session only).
+    pub async fn list_managed_hosts(
+        &self,
+    ) -> Result<maple_sdk::ManagedHostListResponse, MapleAccountError> {
+        let snapshot = self.client_snapshot().await?;
+        let response = snapshot.client.list_managed_hosts().await;
+        self.finish_account_response(&snapshot, response).await
+    }
+
+    /// Revoke a managed-host grant and its active relay lease
+    /// (`POST /v1/managed-hosts/:session_id/revoke`, controller user session only).
+    pub async fn revoke_managed_host(
+        &self,
+        session_id: uuid::Uuid,
+    ) -> Result<maple_sdk::RevokeManagedHostResponse, MapleAccountError> {
+        let snapshot = self.client_snapshot().await?;
+        let response = snapshot.client.revoke_managed_host(session_id).await;
+        self.finish_account_response(&snapshot, response).await
+    }
+
     /// Tell OpenSecret about the sign-out (`POST /logout` for user sessions,
     /// `POST /auth/managed-host/logout` for managed hosts) so the server
     /// durably revokes this session's access and refresh tokens (or advances
@@ -943,6 +975,7 @@ pub(crate) fn test_maple_api_session(user_id: &str) -> Arc<MapleApiSession> {
         &test_release_verifier(),
         "test-access-token".to_string(),
         None,
+        None,
     )
     .unwrap();
     Arc::new(
@@ -1133,11 +1166,25 @@ fn normalize_api_url(api_url: &str) -> Result<String, String> {
     Ok(url.as_str().trim_end_matches('/').to_string())
 }
 
+/// Construct an unauthenticated OpenSecret client configured with Maple Work's
+/// URL policy, release verifier, and `ClientApp::Work` identity. Used by
+/// headless managed-host bootstrap (`maple-agent host authorize-managed`).
+pub fn build_anonymous_client(
+    api_url: &str,
+    release_verifier: &ReleaseVerifier,
+) -> Result<OpenSecretClient, String> {
+    let api_url = normalize_api_url(api_url)?;
+    OpenSecretClient::new_with_release_verifier(&api_url, release_verifier.clone())
+        .map_err(map_sdk_error)
+        .map(|client| client.with_client_app(ClientApp::Work))
+}
+
 fn build_client(
     api_url: &str,
     release_verifier: &ReleaseVerifier,
     access_token: String,
     refresh_token: Option<String>,
+    managed_host_signer: Option<Arc<dyn maple_sdk::ManagedHostPoPSigner>>,
 ) -> Result<Arc<OpenSecretClient>, String> {
     if access_token.trim().is_empty() {
         return Err("Maple API access token is missing".to_string());
@@ -1146,9 +1193,14 @@ fn build_client(
     let client = OpenSecretClient::new_with_release_verifier(api_url, release_verifier.clone())
         .map_err(map_sdk_error)?
         .with_client_app(ClientApp::Work);
-    client
-        .set_tokens(access_token, refresh_token)
-        .map_err(map_sdk_error)?;
+    match managed_host_signer {
+        Some(signer) => client
+            .set_managed_host_tokens(access_token, refresh_token, signer)
+            .map_err(map_sdk_error)?,
+        None => client
+            .set_tokens(access_token, refresh_token)
+            .map_err(map_sdk_error)?,
+    }
     Ok(Arc::new(client))
 }
 
@@ -1296,13 +1348,35 @@ impl MapleApiAuthState {
         event_sink: Arc<dyn MapleApiAuthEventSink>,
         request: MapleApiAuthRequest,
     ) -> Result<MapleApiAuthSnapshot, MapleApiSetAuthError> {
-        self.set_auth_with_sink(event_sink, request).await
+        self.set_auth_with_signer(event_sink, request, None).await
     }
 
+    /// Validate managed-host credentials together with their Ed25519 PoP
+    /// signer and install the session in managed-host mode.
+    pub async fn set_managed_host_auth_detailed(
+        &self,
+        event_sink: Arc<dyn MapleApiAuthEventSink>,
+        request: MapleApiAuthRequest,
+        signer: Arc<dyn maple_sdk::ManagedHostPoPSigner>,
+    ) -> Result<MapleApiAuthSnapshot, MapleApiSetAuthError> {
+        self.set_auth_with_signer(event_sink, request, Some(signer))
+            .await
+    }
+
+    #[cfg(test)]
     async fn set_auth_with_sink(
         &self,
         event_sink: Arc<dyn MapleApiAuthEventSink>,
         request: MapleApiAuthRequest,
+    ) -> Result<MapleApiAuthSnapshot, MapleApiSetAuthError> {
+        self.set_auth_with_signer(event_sink, request, None).await
+    }
+
+    async fn set_auth_with_signer(
+        &self,
+        event_sink: Arc<dyn MapleApiAuthEventSink>,
+        request: MapleApiAuthRequest,
+        managed_host_signer: Option<Arc<dyn maple_sdk::ManagedHostPoPSigner>>,
     ) -> Result<MapleApiAuthSnapshot, MapleApiSetAuthError> {
         let user_id = normalized_user_id(&request.user_id).map_err(MapleApiSetAuthError::plain)?;
         let requested_scope = account_scope(&user_id).map_err(MapleApiSetAuthError::plain)?;
@@ -1320,6 +1394,7 @@ impl MapleApiAuthState {
             &self.release_verifier,
             request.access_token,
             request.refresh_token,
+            managed_host_signer,
         )
         .map_err(MapleApiSetAuthError::plain)?;
         // Validate without holding `mutation`: validation can take up to
@@ -1450,10 +1525,32 @@ mod tests {
             &test_release_verifier(),
             "fixture-access".into(),
             None,
+            None,
         )
         .unwrap();
         assert_eq!(client.client_app(), Some(ClientApp::Work));
         assert!(client.get_tokens().unwrap().is_some());
+        assert!(!client.is_managed_host_session().unwrap());
+    }
+
+    #[test]
+    fn managed_host_clients_bind_ed25519_signer_and_report_work() {
+        let signer = Arc::new(maple_sdk::Ed25519ManagedHostKey::from_seed([0x42; 32]).unwrap());
+        let expected_key = signer.host_public_key_hex();
+        let client = build_client(
+            "http://127.0.0.1:3000",
+            &test_release_verifier(),
+            "fixture-access".into(),
+            Some("fixture-refresh".into()),
+            Some(signer),
+        )
+        .unwrap();
+        assert_eq!(client.client_app(), Some(ClientApp::Work));
+        assert!(client.is_managed_host_session().unwrap());
+        assert_eq!(
+            client.managed_host_public_key().unwrap().as_deref(),
+            Some(expected_key.as_str())
+        );
     }
 
     #[test]
