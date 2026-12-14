@@ -1390,6 +1390,28 @@ impl Manager {
                 let session = self.backend.remote_session(&user_id).await?;
                 let display_name = saved.display_name.clone();
                 let api_url = self.sandbox_api_url();
+                // If an earlier Create was interrupted before Maple Work finished
+                // installing on the guest, self-heal by installing before authorizing.
+                let bin_check_script = format!("test -x \"{}\"", layout.bin_link_expr());
+                let bin_present = provider_box
+                    .exec_guest(&req.resource_key, &bin_check_script, DRAIN_TIMEOUT)
+                    .await
+                    .is_ok_and(|out| out.exit_code == 0);
+                if !bin_present {
+                    let install_cfg =
+                        BootstrapConfig::from_env(api_url.clone()).with_layout(layout);
+                    let install_script = build_install_script(&install_cfg)?;
+                    let install_out = provider_box
+                        .exec_guest(&req.resource_key, &install_script, INSTALL_TIMEOUT)
+                        .await?;
+                    if install_out.exit_code != 0 {
+                        return Err(format!(
+                            "Could not install Maple Work inside the cloud computer (exit {}): {}",
+                            install_out.exit_code,
+                            summarize_stderr(&install_out.stderr, &install_out.stdout)
+                        ));
+                    }
+                }
                 let endpoint_id = self
                     .authorize_and_pair_guest(
                         provider_box.as_ref(),

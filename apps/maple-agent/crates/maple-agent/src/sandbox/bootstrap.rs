@@ -46,6 +46,13 @@ impl GuestLayout {
         }
     }
 
+    pub fn bin_link_expr(self) -> &'static str {
+        match self {
+            Self::StandardHome => "$HOME/.local/share/maple-work/current/AppRun",
+            Self::WorkspaceRoot => "/workspace/.local/share/maple-work/current/AppRun",
+        }
+    }
+
     fn working_dir_expr(self) -> &'static str {
         match self {
             Self::StandardHome => "$HOME_DIR",
