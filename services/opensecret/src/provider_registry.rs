@@ -6,13 +6,13 @@
 
 use crate::model_config::{
     DECISION_LARGE_MODEL_ID, DECISION_MEDIUM_MODEL_ID, DECISION_SMALL_MODEL_ID,
-    DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID, ERGO_MODEL_ID,
-    GLM_5_3_FLASH_MODEL_ID, GLM_5_3_MODEL_ID, GPT_OSS_120B_MODEL_ID, INKLING_2_SMALL_MODEL_ID,
+    DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID, GLM_5_3_FLASH_MODEL_ID,
+    GLM_5_3_MODEL_ID, GPT_OSS_120B_MODEL_ID, INKLING_2_SMALL_MODEL_ID,
     INKLING_2_SMALL_UNCENSORED_MODEL_ID, KIMI_K3_1_PRO_MODEL_ID,
 };
 
 pub(crate) const SHADOW_ROUTING_POLICY_VERSION: &str = "routing-v2-weighted-v8";
-pub(crate) const MAPLE_ROUTING_POLICY_VERSION: &str = "routing-v2-maple-instances-v13";
+pub(crate) const MAPLE_ROUTING_POLICY_VERSION: &str = "routing-v2-maple-instances-v14";
 
 /// A backend-owned dedicated inference deployment. Its identity is internal to
 /// routing; customer pricing and accounting continue to use the Maple family.
@@ -209,16 +209,6 @@ const KIMI_K3_1_PRO_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
     enabled: true,
 }];
 
-// Amazon Ergo is served exclusively by dedicated i03; no shared provider serves
-// this checkpoint, so there is no fallback route.
-const ERGO_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
-    provider: ProviderId::Maple(MapleInstanceId::I03),
-    provider_model_id: ERGO_MODEL_ID,
-    response_model_id: ERGO_MODEL_ID,
-    weight: 100,
-    enabled: true,
-}];
-
 // Combined with the provider weights, 30 * 693 : 70 * 3 allocates healthy
 // GLM 5.3 account buckets 99% to Continuum and 1% to Tinfoil. The one Tinfoil
 // bucket keeps that route's health and circuit state exercised, so it stays a
@@ -249,8 +239,9 @@ const GLM_5_3_FLASH_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
     enabled: true,
 }];
 
-// Stock DeepSeek V4.1 Flash routes 100% to shared Tinfoil while dedicated i02
-// is drained for reprovisioning. i01 serves uncensored only.
+// Stock DeepSeek V4.1 Flash routes 100% to shared Tinfoil while dedicated i03
+// is drained for reprovisioning. i01 serves uncensored DeepSeek and i02 serves
+// uncensored Inkling.
 const DEEPSEEK_V4_1_FLASH_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
     provider: ProviderId::Tinfoil,
     provider_model_id: DEEPSEEK_V4_1_FLASH_MODEL_ID,
@@ -383,7 +374,6 @@ const INKLING_2_SMALL_UNCENSORED_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
 const COMPLETION_MODELS: &[CompletionModelSpec] = &[
     completion_model(GPT_OSS_120B_MODEL_ID, GPT_OSS_120B_ROUTES),
     completion_model("gemma4-31b", GEMMA4_31B_ROUTES),
-    completion_model(ERGO_MODEL_ID, ERGO_ROUTES),
     completion_model(KIMI_K3_1_PRO_MODEL_ID, KIMI_K3_1_PRO_ROUTES),
     completion_model(INKLING_2_SMALL_MODEL_ID, INKLING_2_SMALL_ROUTES),
     completion_model(
@@ -474,16 +464,9 @@ mod tests {
     }
 
     #[test]
-    fn ergo_routes_exclusively_to_dedicated_i03_and_kimi_uses_shared_tinfoil() {
+    fn retired_ergo_has_no_route_i03_serves_nothing_and_kimi_uses_shared_tinfoil() {
         let i03 = ProviderId::Maple(MapleInstanceId::I03);
-        let ergo = PROVIDER_REGISTRY.completion_model(ERGO_MODEL_ID).unwrap();
-        assert_eq!(ergo.routes.len(), 1);
-        let route = ergo.routes[0];
-        assert_eq!(route.provider, i03);
-        assert_eq!(route.provider_model_id, ERGO_MODEL_ID);
-        assert_eq!(route.response_model_id, ERGO_MODEL_ID);
-        assert_eq!(route.weight, 100);
-        assert!(route.enabled);
+        assert!(PROVIDER_REGISTRY.completion_model("ergo").is_none());
 
         let kimi = PROVIDER_REGISTRY
             .completion_model(KIMI_K3_1_PRO_MODEL_ID)
@@ -498,12 +481,12 @@ mod tests {
         assert_eq!(kimi.routes[0].provider_model_id, KIMI_K3_1_PRO_MODEL_ID);
         assert_eq!(kimi.routes[0].response_model_id, KIMI_K3_1_PRO_MODEL_ID);
 
-        // i03 serves Amazon Ergo and nothing else.
+        // Unpinned i03 serves no completion model.
         for model in PROVIDER_REGISTRY.completion_models() {
-            let is_ergo = model.public_model_id == ERGO_MODEL_ID;
-            assert_eq!(
-                model.routes.iter().any(|route| route.provider == i03),
-                is_ergo
+            assert!(
+                model.routes.iter().all(|route| route.provider != i03),
+                "{}",
+                model.public_model_id
             );
         }
     }
@@ -597,7 +580,6 @@ mod tests {
             vec![
                 GPT_OSS_120B_MODEL_ID,
                 "gemma4-31b",
-                ERGO_MODEL_ID,
                 KIMI_K3_1_PRO_MODEL_ID,
                 INKLING_2_SMALL_MODEL_ID,
                 INKLING_2_SMALL_UNCENSORED_MODEL_ID,
@@ -654,12 +636,6 @@ mod tests {
                     ProviderId::Tinfoil,
                     "gemma4-31b",
                     "gemma4-31b"
-                ),
-                (
-                    ERGO_MODEL_ID,
-                    ProviderId::Maple(MapleInstanceId::I03),
-                    ERGO_MODEL_ID,
-                    ERGO_MODEL_ID
                 ),
                 (
                     KIMI_K3_1_PRO_MODEL_ID,
@@ -759,11 +735,11 @@ mod tests {
         use crate::inference::ModelSelectionMode;
         use crate::model_config::{ModelAliasTargets, ModelPlan};
         let paid = ModelAliasTargets::for_plan(ModelPlan::Paid);
-        assert_eq!(paid.resolve("auto:quick"), ERGO_MODEL_ID);
+        assert_eq!(paid.resolve("auto:quick"), DEEPSEEK_V4_1_FLASH_MODEL_ID);
         assert_eq!(paid.resolve("auto:powerful"), GLM_5_3_MODEL_ID);
         assert_eq!(
             auto_model_candidates(ModelSelectionMode::AutoQuick, ModelPlan::Paid).unwrap(),
-            [ERGO_MODEL_ID, GLM_5_3_FLASH_MODEL_ID]
+            [DEEPSEEK_V4_1_FLASH_MODEL_ID, GLM_5_3_FLASH_MODEL_ID]
         );
         assert_eq!(
             auto_model_candidates(ModelSelectionMode::AutoPowerful, ModelPlan::Paid).unwrap(),

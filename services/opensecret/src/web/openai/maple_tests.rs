@@ -131,15 +131,17 @@ fn maple_instance_routes_keep_shared_cache_namespace_and_billing_identity() {
     assert_eq!(route_keys.len(), 2);
 }
 
-/// Dedicated Ergo on i03 and stock Kimi on shared Tinfoil, end to end through
-/// the request rewrite a send applies and the usage event billing prices.
+/// Dedicated uncensored models on i01/i02 and stock Kimi on shared Tinfoil,
+/// end to end through the request rewrite a send applies and the usage event
+/// billing prices.
 #[test]
-fn ergo_i03_and_stock_kimi_routes_rewrite_and_bill_their_own_provider_family() {
-    let ergo = crate::model_config::ERGO_MODEL_ID;
+fn dedicated_maple_and_stock_kimi_routes_rewrite_and_bill_their_own_provider_family() {
+    let deepseek_uncensored = crate::model_config::DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID;
+    let inkling_uncensored = crate::model_config::INKLING_2_SMALL_UNCENSORED_MODEL_ID;
     let kimi = crate::model_config::KIMI_K3_1_PRO_MODEL_ID;
-    assert_eq!(ergo, "ergo");
     assert_eq!(kimi, "kimi-k3-1-pro");
-    let i03 = ProviderId::Maple(MapleInstanceId::I03);
+    let i01 = ProviderId::Maple(MapleInstanceId::I01);
+    let i02 = ProviderId::Maple(MapleInstanceId::I02);
     let proxies = ProxyRouter::new(
         "http://continuum.invalid".to_owned(),
         None,
@@ -147,11 +149,12 @@ fn ergo_i03_and_stock_kimi_routes_rewrite_and_bill_their_own_provider_family() {
     )
     .with_maple_api_key(Some("synthetic-maple-key".to_owned()))
     .with_maple_readiness(crate::provider_client::MapleReadiness::for_test_instances(
-        &[MapleInstanceId::I03],
+        &[MapleInstanceId::I01, MapleInstanceId::I02],
     ));
 
     for (model, user, expected_provider, top_p) in [
-        (ergo, Uuid::from_u128(17), i03, 0.99),
+        (deepseek_uncensored, Uuid::from_u128(17), i01, 1.0),
+        (inkling_uncensored, Uuid::from_u128(17), i02, 1.0),
         (kimi, Uuid::from_u128(17), ProviderId::Tinfoil, 0.95),
     ] {
         let cache = CompletionCachePolicy(derive_provider_cache_namespaces(
