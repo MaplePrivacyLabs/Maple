@@ -16,6 +16,14 @@ pub enum ClientApp {
 }
 
 impl ClientApp {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Proxy => "proxy",
+            Self::Work => "work",
+        }
+    }
+
     /// Accept exactly one canonical logical header. Unrecognized telemetry is
     /// omitted rather than rejecting an otherwise valid authenticated request.
     pub(crate) fn from_headers(headers: &HeaderMap) -> Option<Self> {

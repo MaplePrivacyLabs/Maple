@@ -196,3 +196,49 @@ fn client_app_wire_values_are_canonical_and_reject_unknown_values() {
         assert!(serde_json::from_value::<ClientApp>(json!(invalid)).is_err());
     }
 }
+
+#[tokio::test]
+async fn native_oauth_handoff_redeem_includes_configured_client_app_only_inside_envelope() {
+    let login_payload = json!({
+        "id": Uuid::nil(),
+        "email": "user@example.com",
+        "access_token": "native-access",
+        "refresh_token": "native-refresh",
+    });
+
+    // Configured ClientApp::Work sends x-maple-client-app inside the encrypted request.
+    let (server, state) = server_with_responses(vec![login_payload.clone()]).await;
+    let client = OpenSecretClient::new(server.uri())
+        .unwrap()
+        .with_client_app(ClientApp::Work);
+    let prepared = client.prepare_native_oauth_handoff().await.unwrap();
+    let grant = crate::NativeOAuthHandoffGrant::new("e30.e30.Z3JhbnQ").unwrap();
+    let response = client
+        .redeem_native_oauth_handoff(prepared, grant)
+        .await
+        .unwrap();
+    assert_eq!(response.access_token, "native-access");
+
+    let logical = state.captured_requests();
+    assert_eq!(logical.len(), 1);
+    assert_eq!(logical[0]["target"], "/auth/native-handoff/redeem");
+    assert_eq!(app_headers(&logical[0]), vec!["work"]);
+    for request in server.received_requests().await.unwrap() {
+        assert!(!request.headers.contains_key("x-maple-client-app"));
+    }
+
+    // Unconfigured client omits x-maple-client-app on native handoff redemption.
+    let (server_unconfigured, state_unconfigured) =
+        server_with_responses(vec![login_payload]).await;
+    let client_unconfigured = OpenSecretClient::new(server_unconfigured.uri()).unwrap();
+    let prepared_unconfigured = client_unconfigured
+        .prepare_native_oauth_handoff()
+        .await
+        .unwrap();
+    let grant_unconfigured = crate::NativeOAuthHandoffGrant::new("e30.e30.Z3JhbnQ").unwrap();
+    client_unconfigured
+        .redeem_native_oauth_handoff(prepared_unconfigured, grant_unconfigured)
+        .await
+        .unwrap();
+    assert!(app_headers(&state_unconfigured.captured_requests()[0]).is_empty());
+}

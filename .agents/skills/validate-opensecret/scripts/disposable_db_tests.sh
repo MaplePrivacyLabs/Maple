@@ -268,7 +268,13 @@ recovery_count=0
 for recovery_suite in \
   recovery_db_tests::=12 \
   recovery_route_tests::=30 \
-  transport_v2::gateway::tests::db_recovery_=1; do
+  transport_v2::gateway::tests::db_recovery_=1 \
+  transport_v2::gateway::tests::db_managed_host_auth_and_durable_revocation_end_to_end=1 \
+  transport_v2::gateway::tests::db_sessions_audit_and_revocation_end_to_end=1 \
+  transport_v2::gateway::tests::db_cross_account_stolen_host_key_cannot_bypass_relay_revocation=1 \
+  transport_v2::gateway::tests::db_user_refresh_reuse_detection_and_multi_tab_grace=1 \
+  transport_v2::gateway::tests::db_user_session_issuance_guards_fail_closed_after_revocation=1 \
+  transport_v2::gateway::tests::db_host_key_lookup_survives_over_130_superseded_grants=1; do
   recovery_filter="${recovery_suite%=*}"
   expected_count="${recovery_suite##*=}"
   cargo test --locked --all-features "$recovery_filter" \
