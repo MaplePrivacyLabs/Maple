@@ -341,17 +341,23 @@ impl Store {
         self.write(Durability::Durable, |tx| {
             writable_account(tx, account)?;
             tx.execute(
-                "WITH RECURSIVE subtree(id) AS (
-                    SELECT child.id FROM tasks child
+                "WITH RECURSIVE subtree(id, depth) AS (
+                    SELECT child.id, 0 FROM tasks child
                     JOIN tasks parent ON child.parent_task_id=parent.id
                     WHERE child.account_id=?1 AND child.uuid=?2 AND child.deleted_ms IS NULL
                       AND parent.account_id=?1 AND parent.uuid=?3
                     UNION ALL
-                    SELECT t.id FROM tasks t JOIN subtree s ON t.parent_task_id=s.id
-                    WHERE t.account_id=?1 AND t.deleted_ms IS NULL
+                    SELECT t.id, s.depth + 1 FROM tasks t JOIN subtree s ON t.parent_task_id=s.id
+                    WHERE t.account_id=?1 AND t.deleted_ms IS NULL AND s.depth < ?5
                  )
                  UPDATE tasks SET deleted_ms=?4 WHERE id IN (SELECT id FROM subtree)",
-                params![account.0, uuid, parent, pi_ai::now_ms()],
+                params![
+                    account.0,
+                    uuid,
+                    parent,
+                    pi_ai::now_ms(),
+                    i64::from(super::MAX_SUBAGENT_TREE_DEPTH)
+                ],
             )?;
             Ok(())
         })

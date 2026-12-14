@@ -646,38 +646,49 @@ impl AgentInfo {
         }
     }
 
-    pub(super) fn emit_subagent_started(&self, background: bool, model: Option<String>) {
-        if !self.is_top_level_child() {
-            return;
+    /// Row ID in the desktop `Subagents` card: unique across sibling depth-2+
+    /// subagents that may share the same local `agent_id` after restart.
+    pub(super) fn subagent_card_id(&self) -> String {
+        if self.is_top_level_child() {
+            subagent_row_id(&self.agent_id)
+        } else {
+            subagent_row_id(&self.lineage_path())
         }
+    }
+
+    /// Agent identifier shown in the `Subagents` card and passed to its Stop
+    /// button (`maple-1` for depth 1, `maple-1 › maple-2` for depth >= 2).
+    pub(super) fn subagent_card_agent_id(&self) -> String {
+        if self.is_top_level_child() {
+            self.agent_id.clone()
+        } else {
+            self.lineage_path()
+        }
+    }
+
+    pub(super) fn emit_subagent_started(&self, background: bool, model: Option<String>) {
         self.emit_run_event(AgentRunEvent::SubagentStarted {
-            id: subagent_row_id(&self.agent_id),
+            id: self.subagent_card_id(),
             task: self.task.clone(),
             background,
             external: Some(ExternalAgentRef {
                 provider: self.provider.clone(),
-                agent_id: self.agent_id.clone(),
+                agent_id: self.subagent_card_agent_id(),
                 model,
             }),
         });
     }
 
     pub(super) fn emit_subagent_activity(&self, tool: String) {
-        if !self.is_top_level_child() {
-            return;
-        }
         self.emit_run_event(AgentRunEvent::SubagentActivity {
-            id: subagent_row_id(&self.agent_id),
+            id: self.subagent_card_id(),
             tool,
         });
     }
 
     pub(super) fn emit_subagent_finished(&self) {
-        if !self.is_top_level_child() {
-            return;
-        }
         self.emit_run_event(AgentRunEvent::SubagentFinished {
-            id: subagent_row_id(&self.agent_id),
+            id: self.subagent_card_id(),
         });
     }
 
@@ -685,8 +696,8 @@ impl AgentInfo {
         emit_agent_event(
             &self.host.events,
             AgentServiceEvent::Run {
-                session_id: self.session_id.clone(),
-                run_id: external_run_id(&self.agent_id),
+                session_id: self.root_task_id.clone(),
+                run_id: external_run_id(&self.subagent_card_agent_id()),
                 event,
             },
         );
@@ -1439,13 +1450,16 @@ impl Owner {
         exit
     }
 
-    /// Working, for maintenance, while the machine works or its records
-    /// and what waits on them are not through yet.
+    /// Working, for maintenance, while the machine works, a start is queued
+    /// behind `notice_exit`, or its records and what waits on them are not
+    /// through yet.
     fn update_working(&mut self) {
-        let working =
-            self.machine.working() || self.written < self.recorded || !self.held.is_empty();
+        let working = self.machine.working()
+            || self.written < self.recorded
+            || !self.held.is_empty()
+            || !self.starts.is_empty();
         match (working, self.working.is_some()) {
-            (true, false) => self.working = Some(self.admission.enter(&self.info.session_id)),
+            (true, false) => self.working = Some(self.admission.enter(&self.info.root_task_id)),
             (false, true) => self.working = None,
             _ => {}
         }

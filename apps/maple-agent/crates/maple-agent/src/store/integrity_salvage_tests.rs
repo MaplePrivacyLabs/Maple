@@ -1122,3 +1122,29 @@ fn nested_children_salvage_while_over_depth_cycles_and_foreign_parents_drop() {
         ]
     );
 }
+
+#[test]
+fn live_child_under_deleted_parent_drops_while_deleted_child_tombstone_survives() {
+    let (_directory, store, account) = fixture();
+    let deleted_root = task(&store, account, 1);
+    let live_orphan = child(&store, account, &deleted_root, 2);
+    let deleted_child = child(&store, account, &deleted_root, 3);
+    store
+        .mark_task_deleted(account, &deleted_root.uuid, 50)
+        .unwrap();
+
+    // Corrupt live_orphan so it appears live under a tombstoned parent.
+    let source = Connection::open(store.paths().database()).unwrap();
+    source
+        .execute(
+            "UPDATE tasks SET deleted_ms=NULL WHERE id=?1",
+            [live_orphan],
+        )
+        .unwrap();
+    drop(source);
+
+    let source = super::super::open_readonly(store.paths(), None).unwrap();
+    let (scan, destination) = candidate(&source);
+    assert_eq!(dropped_tasks(&scan), [live_orphan]);
+    assert_eq!(task_ids(&destination), [deleted_root.key.0, deleted_child]);
+}

@@ -11,7 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
@@ -38,8 +38,7 @@ use super::{
     NOTICE_RESULT_KEY, NOTICE_ROW_KEY, OTHER_PROVIDER, SubagentContext, TURN_END_ENTRY, TodoEntry,
     activity_result_with_text, activity_row_item, background_guidance, bounded_activity_text,
     completion_guidance, external_run_id, first_line_label, latest_activity_label, lock,
-    max_depth_reached, render_activity, subagent_row_id, tail_bounded, too_many_agents, unix_ms,
-    unknown_agent,
+    max_depth_reached, render_activity, tail_bounded, too_many_agents, unix_ms, unknown_agent,
 };
 use crate::agent::permissions::{Refusal, card_action};
 use crate::agent::runs::{next_timeline_revision, until_stopped};
@@ -78,6 +77,9 @@ impl ExternalAgentRegistry {
             .find_native_by_child_id(&call.session_id)
             .await
             .ok_or("Parent subagent is closed")?;
+        if native_parent.is_stopping() || native_parent.info().cancel.is_cancelled() {
+            return Err(START_CANCELLED.into());
+        }
         Ok(SubagentParent {
             session: native_parent.session(),
             mcp: root.mcp,
@@ -140,6 +142,18 @@ impl ExternalAgentRegistry {
             let mut sessions = self.sessions.lock().await;
             if call.cancel_token.is_cancelled() || self.host.lifetime.is_cancelled() {
                 return Err(START_CANCELLED.into());
+            }
+            if call.subagent.depth >= 1 {
+                let stopping = sessions
+                    .values()
+                    .flat_map(|session| session.native.values())
+                    .find(|agent| agent.child_id() == call.session_id)
+                    .is_none_or(|parent| {
+                        parent.is_stopping() || parent.info().cancel.is_cancelled()
+                    });
+                if stopping {
+                    return Err(START_CANCELLED.into());
+                }
             }
             let session = sessions.entry(call.session_id.clone()).or_default();
             let info = AgentInfo {
@@ -293,6 +307,9 @@ impl ExternalAgentRegistry {
             () = call.cancel_token.cancelled() => return Err(START_CANCELLED.into()),
             () = self.host.lifetime.cancelled() => return Err(SHUT_DOWN.into()),
         };
+        // Reconcile any nested children whose turns were left running before a
+        // restart so this restored subagent sees them as interrupted.
+        self.reconcile_hidden(&child.session, &child_id).await;
         let _parent = runtime
             .lock_subagent_parent(call.root_task_id(), &parent.load)
             .await
@@ -504,7 +521,7 @@ struct NativeTurn {
 /// Activity preview paired with the turn's original, un-truncated response
 /// text so model-facing tool results and background notices spill from the
 /// full response even when the persisted transcript preview is capped.
-type TurnSnapshot = (ExternalAgentActivity, Arc<String>);
+pub(super) type TurnSnapshot = (ExternalAgentActivity, Arc<String>);
 
 /// What a caller asks of the subagent's owner.
 enum Command {
@@ -650,19 +667,30 @@ impl NativeAgent {
         lock(&self.shared.view).running.is_some()
     }
 
+    pub(super) fn is_stopping(&self) -> bool {
+        self.shared.is_stopping()
+    }
+
+    /// Hold a stop fence on this subagent and immediately cancel any active
+    /// turn token so it cannot resume LLM/tool/spawn work or wake on late
+    /// child reports while its subtree stops.
+    pub(super) fn begin_stop(&self) -> StopGuard {
+        self.shared.begin_stop()
+    }
+
     /// The subagent's line above the composer, while a turn runs.
     pub(super) fn subagent_row(&self) -> Option<AgentSubagent> {
         let view = lock(&self.shared.view);
         let background = view.running?;
         Some(AgentSubagent {
-            id: subagent_row_id(&self.info().agent_id),
+            id: self.info().subagent_card_id(),
             task: self.info().task.clone(),
             background,
             elapsed_ms: self.shared.elapsed_ms(),
             activity: latest_activity_label(&view.activity),
             external: Some(ExternalAgentRef {
                 provider: self.info().provider.clone(),
-                agent_id: self.info().agent_id.clone(),
+                agent_id: self.info().subagent_card_agent_id(),
                 model: view.activity.model.clone(),
             }),
         })
@@ -835,7 +863,11 @@ impl SubagentApprovalTarget {
         };
         let (row, row_id) = {
             let view = lock(&anchor.view);
-            view.running?;
+            if self.root_row.is_none() {
+                view.running?;
+            } else if view.row_id.is_empty() || view.activity.turns == 0 {
+                return None;
+            }
             (
                 anchor.live_identity(view.activity.turns),
                 view.row_id.clone(),
@@ -906,11 +938,25 @@ impl SubagentApprovalTarget {
     }
 }
 
+/// Keeps a parent subagent from spawning new children or waking on late
+/// background reports while a stop traverses its subtree.
+pub(super) struct StopGuard {
+    shared: Arc<Shared>,
+}
+
+impl Drop for StopGuard {
+    fn drop(&mut self) {
+        self.shared.stop_depth.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// What the owner, the session's events and callers share: who the subagent
 /// is, and what it is doing.
 struct Shared {
     info: Arc<AgentInfo>,
     child_id: String,
+    stop_depth: AtomicUsize,
+    active_turn_stop: Mutex<Option<CancellationToken>>,
     view: Mutex<NativeView>,
 }
 
@@ -930,6 +976,7 @@ struct NativeView {
     running: Option<bool>,
     revision: u64,
     last_update: Option<Instant>,
+    last_emitted_activity: Option<String>,
     streaming_text: bool,
     reply_error: Option<String>,
     tool_args: HashMap<String, Value>,
@@ -943,6 +990,8 @@ impl Shared {
         Self {
             info: Arc::new(info),
             child_id,
+            stop_depth: AtomicUsize::new(0),
+            active_turn_stop: Mutex::new(None),
             view: Mutex::new(NativeView {
                 activity,
                 full_text,
@@ -951,6 +1000,7 @@ impl Shared {
                 running: None,
                 revision: 0,
                 last_update: None,
+                last_emitted_activity: None,
                 streaming_text: false,
                 reply_error: None,
                 tool_args: HashMap::new(),
@@ -958,6 +1008,25 @@ impl Shared {
                 next_permission_id: 0,
             }),
         }
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.stop_depth.load(Ordering::Acquire) > 0
+    }
+
+    fn begin_stop(self: &Arc<Self>) -> StopGuard {
+        self.stop_depth.fetch_add(1, Ordering::AcqRel);
+        if let Some(stop) = lock(&self.active_turn_stop).as_ref() {
+            stop.cancel();
+        }
+        StopGuard {
+            shared: Arc::clone(self),
+        }
+    }
+
+    fn current_row_id(&self) -> Option<String> {
+        let row_id = lock(&self.view).row_id.clone();
+        (!row_id.is_empty()).then_some(row_id)
     }
 
     fn activity(&self) -> ExternalAgentActivity {
@@ -1005,6 +1074,7 @@ impl Shared {
         view.row_id =
             row_id.unwrap_or_else(|| format!("external-{}-turn-{number}", self.info.agent_id));
         view.running = Some(background);
+        view.last_emitted_activity = None;
         view.streaming_text = false;
         view.reply_error = None;
         view.tool_args.clear();
@@ -1102,13 +1172,26 @@ impl Shared {
             view.revision = next_timeline_revision();
             view.sync_activity_text();
             view.activity.elapsed_ms = self.elapsed_ms();
-            (
-                self.row(&view, result_text),
-                latest_activity_label(&view.activity),
-            )
+            let next_activity = if streamed {
+                None
+            } else {
+                match latest_activity_label(&view.activity) {
+                    Some(text) if view.last_emitted_activity.as_deref() != Some(text.as_str()) => {
+                        view.last_emitted_activity = Some(text.clone());
+                        Some(text)
+                    }
+                    None if view.last_emitted_activity.is_some() => {
+                        let fallback = "Working".to_string();
+                        view.last_emitted_activity = Some(fallback.clone());
+                        Some(fallback)
+                    }
+                    _ => None,
+                }
+            };
+            (self.row(&view, result_text), next_activity)
         };
         self.info.emit_item(item);
-        if !streamed && let Some(label) = label {
+        if let Some(label) = label {
             self.info.emit_subagent_activity(label);
         }
     }
@@ -1248,7 +1331,7 @@ impl Owner {
             let _ = turn.prompting.as_mut().await;
             self.end_turn(Ended::Stopped).await;
         }
-        self.flush_pending_results_as_hidden();
+        self.flush_pending_results_as_hidden().await;
         while self.reports.join_next().await.is_some() {}
         self.child.unsubscribe(listener);
         self.child.shutdown().await;
@@ -1299,6 +1382,9 @@ impl Owner {
                     current.stops.push(reply);
                 }
                 _ => {
+                    // Drain any already-spawned report tasks before returning
+                    // so a late child report cannot wake a parent after Stop.
+                    while self.reports.join_next().await.is_some() {}
                     let _ = reply.send(self.shared.activity_with_full_text());
                 }
             },
@@ -1307,10 +1393,14 @@ impl Owner {
                 text,
                 working,
             } => {
-                if self.turn.is_some() {
+                if self.shared.info.cancel.is_cancelled() || self.shared.is_stopping() {
+                    self.pending_results.push_back((custom_type, text));
+                    self.flush_pending_results_as_hidden().await;
+                } else if self.turn.is_some() {
                     self.pending_results.push_back((custom_type, text));
                 } else {
-                    self.start_background_followup(vec![(custom_type, text)], working)
+                    let _ = self
+                        .start_background_followup(vec![(custom_type, text)], working)
                         .await;
                 }
             }
@@ -1318,8 +1408,12 @@ impl Owner {
     }
 
     /// Leave any queued nested-child results in this subagent's session without
-    /// waking it (used when stopping or shutting down).
-    fn flush_pending_results_as_hidden(&mut self) {
+    /// waking it (used when stopping or shutting down), and flush them to the
+    /// hidden store so they survive restarts.
+    async fn flush_pending_results_as_hidden(&mut self) {
+        if self.pending_results.is_empty() {
+            return;
+        }
         let context = self.child.extension_context();
         while let Some((custom_type, text)) = self.pending_results.pop_front() {
             context.send_message(
@@ -1332,17 +1426,25 @@ impl Owner {
                 Delivery::Append,
             );
         }
+        let _ = flush_session(&self.child).await;
     }
 
     /// Wake an idle parent subagent in a background turn to process one or more
-    /// completed nested background subagent results.
+    /// completed nested background subagent results, reusing its existing row ID
+    /// so follow-ups do not emit titleless orphan rows in the desktop timeline.
+    /// Returns `true` if the follow-up turn started.
     async fn start_background_followup(
         &mut self,
         results: Vec<(&'static str, String)>,
         working: Working,
-    ) {
-        if results.is_empty() || self.shared.info.cancel.is_cancelled() {
-            return;
+    ) -> bool {
+        if results.is_empty() {
+            return false;
+        }
+        if self.shared.info.cancel.is_cancelled() || self.shared.is_stopping() {
+            self.pending_results.extend(results);
+            self.flush_pending_results_as_hidden().await;
+            return false;
         }
         let combined = results
             .iter()
@@ -1350,17 +1452,22 @@ impl Owner {
             .collect::<Vec<_>>()
             .join("\n\n");
         let caller = self.shared.info.cancel.child_token();
+        let row_id = self.shared.current_row_id();
         let turn = NativeTurn {
             prompt: combined,
             background: true,
             options: TurnOptions::default(),
         };
-        if self.begin_turn(turn, None, &caller, working).await.is_err() {
-            for item in results {
-                self.pending_results.push_back(item);
-            }
-            self.flush_pending_results_as_hidden();
+        if self
+            .begin_turn(turn, row_id, &caller, working)
+            .await
+            .is_err()
+        {
+            self.pending_results.extend(results);
+            self.flush_pending_results_as_hidden().await;
+            return false;
         }
+        true
     }
 
     async fn begin_turn(
@@ -1376,7 +1483,7 @@ impl Owner {
         if self.turn.is_some() {
             return Err(busy_message(&info.agent_id));
         }
-        if caller.is_cancelled() {
+        if caller.is_cancelled() || self.shared.is_stopping() {
             return Err(START_CANCELLED.to_string());
         }
         // Settings → Tools as it is now, in case it changed while the
@@ -1420,9 +1527,10 @@ impl Owner {
         info.emit_subagent_started(turn.background, model_label);
         self.shared.publish(None, false);
         let stop = info.cancel.child_token();
-        if caller.is_cancelled() {
+        if caller.is_cancelled() || self.shared.is_stopping() {
             stop.cancel();
         }
+        *lock(&self.shared.active_turn_stop) = Some(stop.clone());
         // A blocking turn stops with its caller; a background turn, once
         // accepted, works on without it.
         let blocking_caller = (!turn.background).then(|| caller.clone());
@@ -1462,6 +1570,7 @@ impl Owner {
         let Some(turn) = self.turn.take() else {
             return;
         };
+        lock(&self.shared.active_turn_stop).take();
         let Turn {
             stop,
             caller,
@@ -1490,9 +1599,13 @@ impl Owner {
         let result_text = render_activity(&activity, &completion_guidance(&activity));
         let caller = caller.filter(|caller| !caller.is_closed());
         let waited_on = caller.is_some();
+        let will_followup = !info.cancel.is_cancelled()
+            && !self.shared.is_stopping()
+            && outcome == TurnOutcome::Completed
+            && !self.pending_results.is_empty();
         let writes = async {
             record(&self.shared, &activity).await;
-            if waited_on {
+            if waited_on || will_followup {
                 keep_row(&info, &activity, &row_id, &result_text).await;
             }
         };
@@ -1503,36 +1616,97 @@ impl Owner {
         }
         self.shared.publish(Some(&result_text), false);
         info.emit_subagent_finished();
-        for stop in stops {
-            let _ = stop.send((activity.clone(), Arc::clone(&full_text)));
-        }
         let heard = caller.is_some_and(|caller| {
             caller
                 .send((activity.clone(), Arc::clone(&full_text)))
                 .is_ok()
         });
-        if info.cancel.is_cancelled() {
-            self.flush_pending_results_as_hidden();
+        if info.cancel.is_cancelled() || self.shared.is_stopping() {
+            self.flush_pending_results_as_hidden().await;
+            if !heard && !info.cancel.is_cancelled() {
+                if stops.is_empty() {
+                    let report_info = Arc::clone(&info);
+                    let report_activity = activity.clone();
+                    let report_text = Arc::clone(&full_text);
+                    self.reports.spawn(async move {
+                        tokio::select! {
+                            biased;
+                            () = report_info.cancel.cancelled() => {}
+                            () = report(&report_info, report_activity, report_text, row_id, outcome, working) => {}
+                        }
+                    });
+                } else {
+                    tokio::select! {
+                        biased;
+                        () = info.cancel.cancelled() => {}
+                        () = report(&info, activity.clone(), Arc::clone(&full_text), row_id, outcome, working) => {}
+                    }
+                }
+            }
+            if !stops.is_empty() {
+                while self.reports.join_next().await.is_some() {}
+            }
+            for stop in stops {
+                let _ = stop.send((activity.clone(), Arc::clone(&full_text)));
+            }
             return;
         }
-        if outcome == TurnOutcome::Completed && !self.pending_results.is_empty() {
+        let mut fallback_working = Some(working);
+        if will_followup {
             let queued = self.pending_results.drain(..).collect::<Vec<_>>();
-            self.start_background_followup(queued, working).await;
-            return;
-        }
-        if outcome != TurnOutcome::Completed {
-            self.flush_pending_results_as_hidden();
+            if let Some(working) = fallback_working.take()
+                && self.start_background_followup(queued, working).await
+            {
+                for stop in stops {
+                    let _ = stop.send((activity.clone(), Arc::clone(&full_text)));
+                }
+                return;
+            }
+            if !heard && !info.cancel.is_cancelled() {
+                fallback_working = info
+                    .host
+                    .runtime
+                    .upgrade()
+                    .map(|runtime| runtime.external_agents.admission.enter(&info.root_task_id));
+            }
+        } else if outcome != TurnOutcome::Completed {
+            self.flush_pending_results_as_hidden().await;
         }
         if heard {
+            if !stops.is_empty() {
+                while self.reports.join_next().await.is_some() {}
+            }
+            for stop in stops {
+                let _ = stop.send((activity.clone(), Arc::clone(&full_text)));
+            }
             return;
         }
-        self.reports.spawn(async move {
-            tokio::select! {
-                biased;
-                () = info.cancel.cancelled() => {}
-                () = report(&info, activity, full_text, row_id, outcome, working) => {}
+        if let Some(working) = fallback_working {
+            if stops.is_empty() {
+                let report_info = Arc::clone(&info);
+                let report_activity = activity.clone();
+                let report_text = Arc::clone(&full_text);
+                self.reports.spawn(async move {
+                    tokio::select! {
+                        biased;
+                        () = report_info.cancel.cancelled() => {}
+                        () = report(&report_info, report_activity, report_text, row_id, outcome, working) => {}
+                    }
+                });
+            } else {
+                tokio::select! {
+                    biased;
+                    () = info.cancel.cancelled() => {}
+                    () = report(&info, activity.clone(), Arc::clone(&full_text), row_id, outcome, working) => {}
+                }
             }
-        });
+        }
+        if !stops.is_empty() {
+            while self.reports.join_next().await.is_some() {}
+        }
+        for stop in stops {
+            let _ = stop.send((activity.clone(), Arc::clone(&full_text)));
+        }
     }
 }
 
@@ -1948,6 +2122,7 @@ mod tests {
             running: Some(false),
             revision: 0,
             last_update: None,
+            last_emitted_activity: None,
             streaming_text: false,
             reply_error: None,
             tool_args: HashMap::new(),

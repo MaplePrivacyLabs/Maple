@@ -68,8 +68,14 @@ enum Action {
 /// A task's external agent tools, registered but not declared until
 /// [`sync_external_agent_tools`] finds a provider the task may use.
 pub(crate) fn external_agent_tools(task: ExternalAgentToolsFor) -> Vec<RegisteredTool> {
+    let max_depth = if task.subagent.depth == 0 {
+        task.registry.max_subagent_depth()
+    } else {
+        task.subagent.max_depth
+    };
+    let caller_depth = task.subagent.depth;
     let task = Arc::new(task);
-    declarations()
+    declarations(max_depth, caller_depth)
         .into_iter()
         .map(|(action, declaration, snippet)| RegisteredTool {
             tool: Arc::new(ExternalAgentTool {
@@ -225,11 +231,11 @@ fn enabled(providers: &[String], provider: &str) -> Result<(), String> {
     }
 }
 
-fn declarations() -> [(Action, Tool, String); 6] {
+fn declarations(max_depth: u8, caller_depth: u8) -> [(Action, Tool, String); 6] {
     let names = super::catalog::example_names();
     let ids = super::catalog::example_ids();
     let cli_names = super::catalog::cli_names();
-    let built_in = super::catalog::built_in_summaries();
+    let built_in = super::catalog::built_in_summaries_for_depth(max_depth, caller_depth);
     let reference = || {
         json!({
             "type": "object",

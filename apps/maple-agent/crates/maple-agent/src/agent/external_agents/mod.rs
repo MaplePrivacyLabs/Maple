@@ -659,6 +659,25 @@ impl ExternalAgentRegistry {
         session: &pi_coding_agent::AgentSession,
         session_id: &str,
     ) {
+        self.reconcile_inner(session, session_id, true).await;
+    }
+
+    /// Reconcile interrupted nested children inside a restored hidden subagent
+    /// session (`depth >= 1`) without emitting desktop timeline notices.
+    pub(super) async fn reconcile_hidden(
+        &self,
+        session: &pi_coding_agent::AgentSession,
+        session_id: &str,
+    ) {
+        self.reconcile_inner(session, session_id, false).await;
+    }
+
+    async fn reconcile_inner(
+        &self,
+        session: &pi_coding_agent::AgentSession,
+        session_id: &str,
+        emit_notice: bool,
+    ) {
         let live: Vec<String> = self
             .sessions
             .lock()
@@ -714,43 +733,45 @@ impl ExternalAgentRegistry {
             if let Ok(data) = serde_json::to_value(&record) {
                 context.append_entry(records::AGENT_RECORD_ENTRY, Some(data));
             }
-            // The same notice as a turn Stop ends, shown at once and kept.
-            let id = format!("external-{agent_id}-restart-{}", unix_ms());
-            let (text, label) = if entry.is_some_and(CatalogEntry::is_built_in) {
-                let detail = record.activity.model.clone().unwrap_or(name);
-                (
-                    format!("Maple subagent {agent_id} ({detail}) was interrupted."),
-                    AgentTimelineLabel {
-                        kind: "subagent-cancelled".to_string(),
-                        name: Some(agent_id.clone()),
-                        detail: Some(detail),
+            if emit_notice {
+                // The same notice as a turn Stop ends, shown at once and kept.
+                let id = format!("external-{agent_id}-restart-{}", unix_ms());
+                let (text, label) = if entry.is_some_and(CatalogEntry::is_built_in) {
+                    let detail = record.activity.model.clone().unwrap_or(name);
+                    (
+                        format!("Maple subagent {agent_id} ({detail}) was interrupted."),
+                        AgentTimelineLabel {
+                            kind: "subagent-cancelled".to_string(),
+                            name: Some(agent_id.clone()),
+                            detail: Some(detail),
+                        },
+                    )
+                } else {
+                    (
+                        format!("External agent {agent_id} ({name}) was interrupted."),
+                        AgentTimelineLabel {
+                            kind: "external-cancelled".to_string(),
+                            name: Some(agent_id.clone()),
+                            detail: Some(name.clone()),
+                        },
+                    )
+                };
+                context.append_entry(
+                    MAPLE_NOTICE_ENTRY,
+                    Some(json!({"id": id, "text": text, "label": label})),
+                );
+                let mut item = notice_item(id, "Agent notice", &text, pi_ai::now_ms());
+                item.label = Some(label);
+                item.revision = super::runs::next_timeline_revision();
+                emit_agent_event(
+                    &self.host.events,
+                    AgentServiceEvent::TimelineItem {
+                        session_id: session_id.to_string(),
+                        run_id: None,
+                        item,
                     },
-                )
-            } else {
-                (
-                    format!("External agent {agent_id} ({name}) was interrupted."),
-                    AgentTimelineLabel {
-                        kind: "external-cancelled".to_string(),
-                        name: Some(agent_id.clone()),
-                        detail: Some(name.clone()),
-                    },
-                )
-            };
-            context.append_entry(
-                MAPLE_NOTICE_ENTRY,
-                Some(json!({"id": id, "text": text, "label": label})),
-            );
-            let mut item = notice_item(id, "Agent notice", &text, pi_ai::now_ms());
-            item.label = Some(label);
-            item.revision = super::runs::next_timeline_revision();
-            emit_agent_event(
-                &self.host.events,
-                AgentServiceEvent::TimelineItem {
-                    session_id: session_id.to_string(),
-                    run_id: None,
-                    item,
-                },
-            );
+                );
+            }
             let named = format!("{agent_id} (provider: \"{provider}\")");
             if record.activity.thread_id.is_some() {
                 resumable.push(named);
@@ -888,17 +909,22 @@ impl ExternalAgentRegistry {
                     .as_deref()
                     .map(|id| format!(" ({id})"))
                     .unwrap_or_default();
+                let built_in_summary = catalog::built_in_summary_for_depth(
+                    entry,
+                    call.subagent.max_depth,
+                    call.subagent.depth,
+                );
                 if summary.available.is_empty() {
                     let _ = writeln!(
                         out,
                         "- {}: {}, built in. {} Pass a Maple catalog model or omit `model` to use your current model{current}. Use `effort` to choose a supported thinking level.",
-                        entry.id, entry.name, entry.summary
+                        entry.id, entry.name, built_in_summary
                     );
                 } else {
                     let _ = writeln!(
                         out,
                         "- {}: {}, built in. {} Pass one of the Maple model IDs below in `model`, or omit `model` to use your current model{current}. Use `effort` to choose a supported thinking level.",
-                        entry.id, entry.name, entry.summary
+                        entry.id, entry.name, built_in_summary
                     );
                     let _ = writeln!(out, "  Available Maple models:");
                     for model in summary.available {
@@ -1138,8 +1164,7 @@ impl ExternalAgentRegistry {
             let native = self
                 .native_of(call, &params.provider, &params.agent_id)
                 .await?;
-            self.stop_native_turns(native.child_id()).await;
-            native.stop_with_full_text(None).await
+            self.stop_native_agent(&native).await
         } else {
             let agent = self
                 .agent_of(call, &params.provider, &params.agent_id)
@@ -1157,22 +1182,30 @@ impl ExternalAgentRegistry {
     /// Stop the agent's current turn and, for a CLI agent, its process. The
     /// agent stays: a CLI agent's next send starts a fresh process on the
     /// same thread, and a Maple subagent's continues its session. Stopping a
-    /// Maple subagent stops any nested subagents bottom-up first.
+    /// Maple subagent signals parents first and drains nested subagents
+    /// bottom-up so parents cannot resume or wake on late child reports.
     pub(crate) async fn cancel(
         &self,
         session_id: &str,
         agent_id: &str,
     ) -> Result<ExternalAgentActivity, String> {
-        let native = self
-            .sessions
-            .lock()
-            .await
-            .get(session_id)
-            .and_then(|session| session.native.get(agent_id.trim()))
-            .cloned();
+        let trimmed = agent_id.trim();
+        let native = {
+            let sessions = self.sessions.lock().await;
+            sessions
+                .get(session_id)
+                .and_then(|session| session.native.get(trimmed).cloned())
+                .or_else(|| {
+                    let layers = collect_native_subtree_layers(&sessions, session_id);
+                    layers.into_iter().flatten().find_map(|(_, agent)| {
+                        (agent.info().lineage_path() == trimmed
+                            || agent.info().subagent_card_agent_id() == trimmed)
+                            .then_some(agent)
+                    })
+                })
+        };
         if let Some(native) = native {
-            self.stop_native_turns(native.child_id()).await;
-            return Ok(native.stop(None).await);
+            return Ok(self.stop_native_agent(&native).await.0);
         }
         let Some(agent) = self.agent(session_id, agent_id).await else {
             return Err(unknown_agent(agent_id));
@@ -1181,23 +1214,56 @@ impl ExternalAgentRegistry {
         Ok(agent.activity())
     }
 
+    /// Stop one Maple subagent and its nested subtree: fence and cancel the
+    /// parent and every ancestor first, then await stops bottom-up so no
+    /// parent can resume LLM/tool/spawn work or wake on a late child report.
+    async fn stop_native_agent(&self, root: &Arc<native::NativeAgent>) -> native::TurnSnapshot {
+        let _root_guard = root.begin_stop();
+        self.stop_native_turns(root.child_id()).await;
+        root.stop_with_full_text(None).await
+    }
+
     /// Stop every running Maple subagent turn in `session_id` and its nested
-    /// subtree bottom-up, keeping their sessions open for later follow-ups.
-    /// CLI external agents are left alone.
+    /// subtree, cancelling parents first before awaiting children bottom-up,
+    /// keeping their sessions open for later follow-ups. CLI external agents
+    /// are left alone.
     pub(crate) async fn stop_native_turns(&self, session_id: &str) {
         let layers = {
             let sessions = self.sessions.lock().await;
             collect_native_subtree_layers(&sessions, session_id)
         };
-        for layer in layers {
+        // Signal parents top-down (reverse of bottom-up `layers`) before
+        // awaiting child stops so blocked parents abort immediately and cannot
+        // spawn new children or wake on late child reports.
+        let mut guards = Vec::new();
+        for layer in layers.iter().rev() {
+            for (_, agent) in layer {
+                guards.push(agent.begin_stop());
+            }
+        }
+        for layer in &layers {
             futures_util::future::join_all(layer.iter().map(|(_, agent)| agent.stop(None))).await;
         }
+        drop(guards);
     }
 
-    /// The agents of a task that are still working, for a caller that
-    /// opens the task after the run that started them ended.
+    /// The agents of a task (including nested depth >= 2 Maple subagents) that
+    /// are still working, for `store_activity()` and for a caller that opens
+    /// the task after the run that started them ended.
     pub(crate) async fn snapshot(&self, session_id: &str) -> Vec<AgentSubagent> {
-        let (agents, native) = self.live_agents(session_id).await;
+        let (agents, native) = {
+            let sessions = self.sessions.lock().await;
+            let agents = sessions
+                .get(session_id)
+                .map(|session| session.agents.values().cloned().collect::<Vec<_>>())
+                .unwrap_or_default();
+            let native = collect_native_subtree_layers(&sessions, session_id)
+                .into_iter()
+                .flatten()
+                .map(|(_, agent)| agent)
+                .collect::<Vec<_>>();
+            (agents, native)
+        };
         let mut rows = agents
             .iter()
             .filter_map(|agent| agent.subagent_row())
@@ -1265,27 +1331,28 @@ impl ExternalAgentRegistry {
         end_agents(removed, SESSION_SHUTDOWN_TIMEOUT).await;
     }
 
-    /// Drain a task's Maple subagents (and any nested descendants) bottom-up on
-    /// unload. Keep their sessions available for a save retry if persistence fails.
+    /// Drain a task's Maple subagents (and any nested descendants) on unload.
+    /// Cancel every parent before draining children bottom-up so no parent can
+    /// resume or spawn during teardown, and drain layers as a `Vec` so sibling
+    /// depth-2+ children sharing a local `agent_id` never collide. Keep their
+    /// sessions available for a save retry if persistence fails.
     pub(crate) async fn end_subagents(&self, session_id: &str) -> Result<(), String> {
         let layers = {
             let sessions = self.sessions.lock().await;
             collect_native_subtree_layers(&sessions, session_id)
         };
+        for layer in layers.iter().rev() {
+            for (_, agent) in layer {
+                agent.info().cancel.cancel();
+            }
+        }
         let mut postorder = Vec::new();
         for layer in layers {
-            let native_map = layer
+            let native_agents = layer
                 .iter()
-                .map(|(_, agent)| (agent.info().agent_id.clone(), Arc::clone(agent)))
-                .collect();
-            end_agents(
-                [SessionAgents {
-                    agents: HashMap::new(),
-                    native: native_map,
-                }],
-                SESSION_SHUTDOWN_TIMEOUT,
-            )
-            .await;
+                .map(|(_, agent)| Arc::clone(agent))
+                .collect::<Vec<_>>();
+            end_agent_lists(Vec::new(), native_agents, SESSION_SHUTDOWN_TIMEOUT).await;
             postorder.extend(layer);
         }
         self.flush_native(postorder).await
@@ -1369,6 +1436,14 @@ async fn end_agents(sessions: impl IntoIterator<Item = SessionAgents>, timeout: 
         agents.extend(session.agents.into_values());
         native.extend(session.native.into_values());
     }
+    end_agent_lists(agents, native, timeout).await;
+}
+
+async fn end_agent_lists(
+    agents: Vec<Arc<ExternalAgent>>,
+    native: Vec<Arc<native::NativeAgent>>,
+    timeout: Duration,
+) {
     for agent in &agents {
         agent.cancel.cancel();
     }
