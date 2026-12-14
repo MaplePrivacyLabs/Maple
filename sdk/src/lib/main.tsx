@@ -1002,11 +1002,19 @@ export function OpenSecretProvider({
     const attempted = snapshotTransportV2Auth(capturedScope.apiUrl, "user");
     let authority: Awaited<ReturnType<typeof transportV2AuthRuntime.authority>> | undefined;
     try {
-      authority = await transportV2AuthRuntime.authority(
-        capturedScope.apiUrl,
-        capturedScope.pcrConfig,
-        "user"
-      );
+      authority =
+        clientApp !== undefined
+          ? await transportV2AuthRuntime.authority(
+              capturedScope.apiUrl,
+              capturedScope.pcrConfig,
+              "user",
+              clientApp
+            )
+          : await transportV2AuthRuntime.authority(
+              capturedScope.apiUrl,
+              capturedScope.pcrConfig,
+              "user"
+            );
       const user = await api.fetchUserWithTransportV2Authority(
         capturedScope.apiUrl,
         capturedScope.pcrConfig,

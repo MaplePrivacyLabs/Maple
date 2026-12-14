@@ -1695,6 +1695,50 @@ mod tests {
                     .contains(&SettingsTarget::Account(AccountTarget::SessionsSignInAgain))
             );
         });
+
+        // Legacy pre-M1 caller (active sessions present, none marked is_current)
+        // renders the revoke-others card with explicit self-sign-out warning copy.
+        settings.update(cx, |this, cx| {
+            this.account.info = Some(crate::backend::MapleAccount {
+                user_id: "user-1".into(),
+                email: Some("user@example.com".into()),
+                name: None,
+                email_verified: true,
+                login_method: crate::backend::MapleLoginMethod::Email,
+                created_at: "2025-01-01T00:00:00Z".into(),
+            });
+            this.account.auth_rejected = false;
+            this.sessions.auth_rejected = false;
+            let now = chrono::Utc::now().timestamp();
+            this.sessions.set_sessions(
+                vec![crate::backend::MapleAccountSession {
+                    session_id: "other-chat".into(),
+                    category: "user".into(),
+                    is_current: false,
+                    is_active: Some(true),
+                    client_app: Some("chat".into()),
+                    device_name: None,
+                    host_public_key: None,
+                    approved_at: now - 7200,
+                    last_refreshed_at: now - 120,
+                    inactivity_expires_at: now + 86_400,
+                    absolute_expires_at: None,
+                    revoked_at: None,
+                    revocation_reason: None,
+                }],
+                &this.messages,
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("account-sessions-revoke-others").is_some());
+        settings.read_with(cx, |this, _| {
+            assert!(!this.sessions.has_current_session());
+            assert_eq!(
+                this.sessions.revoke_others_button_label().as_ref(),
+                "Sign out all devices (including this one)"
+            );
+        });
     }
 
     #[gpui::test]

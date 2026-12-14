@@ -97,6 +97,8 @@ export function formatRevocationReason(
       return "Password changed";
     case "refresh_reuse_detected":
       return "Security revoked";
+    case "session_limit_evicted":
+      return "Signed out (session limit)";
     case "account_deleted":
       return "Account deleted";
     default:

@@ -1624,6 +1624,7 @@ settings-sessions-client-proxy 748cb7f4950aa5c9
 settings-sessions-client-unknown 1a3644016fef26eb
 settings-sessions-client-work 4f616a7ce3df138f
 settings-sessions-confirm-revoke cf17a1453c22f1a3
+settings-sessions-confirm-revoke-all-legacy c0136574bd13fb38
 settings-sessions-confirm-revoke-others db2d057ff629d7f6
 settings-sessions-current-badge db4313bad19b9094
 settings-sessions-empty 81d75f6a71cb7b2f
@@ -1640,9 +1641,13 @@ settings-sessions-reason-logout dfe36ab222e0b413
 settings-sessions-reason-password-changed dfec0b5a6da3ee72
 settings-sessions-reason-revoked 7f26f7389f9254fb
 settings-sessions-reason-security-revoked fef8bea476ceb4fc
+settings-sessions-reason-session-limit 0d03b355646b7581
 settings-sessions-refresh 637020e84c0715c2
 settings-sessions-refreshing 54c2db6a1d1d892e
 settings-sessions-revoke 4378fa47d1ca168c
+settings-sessions-revoke-all-legacy c2afb6e5f549c157
+settings-sessions-revoke-all-legacy-subtitle 76b231e012c79392
+settings-sessions-revoke-all-legacy-title b683a99b7027d3fa
 settings-sessions-revoke-others e842ec481526acd0
 settings-sessions-revoke-others-subtitle 3cdf0ecd7ebc46dd
 settings-sessions-revoke-others-title f9cfe4c96b0f6887

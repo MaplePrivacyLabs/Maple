@@ -33,6 +33,7 @@ export type SessionsApi = {
   revokeOtherSessions: (
     request?: RevokeOtherSessionsRequest
   ) => Promise<RevokeOtherSessionsResponse>;
+  refreshAccessToken?: () => Promise<unknown>;
 };
 
 type PendingConfirmation = { kind: "session"; sessionId: string } | { kind: "others" } | null;
@@ -49,6 +50,17 @@ function isUnauthorizedSessionError(error: unknown): boolean {
       message.includes("no access token available") ||
       message.includes("status 401")
     );
+  }
+  return false;
+}
+
+function isNotFoundSessionError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const candidate = error as { status?: unknown; message?: unknown };
+  if (candidate.status === 404) return true;
+  if (typeof candidate.message === "string") {
+    const message = candidate.message.toLowerCase();
+    return message.includes("status 404") || message.includes("404 not found");
   }
   return false;
 }
@@ -83,6 +95,7 @@ export function SessionsSettings({
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [sessionExpired, setSessionExpired] = useState(false);
+  const [sessionsUnavailable, setSessionsUnavailable] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmation>(null);
   const [revokingSessionId, setRevokingSessionId] = useState<string | null>(null);
@@ -93,8 +106,11 @@ export function SessionsSettings({
   const alive = useRef(true);
   const apiRef = useRef(api);
   apiRef.current = api;
+  const nowRef = useRef(now);
+  nowRef.current = now;
   const requestRevision = useRef(0);
   const mutationInFlight = useRef(false);
+  const legacyUpgradeAttempted = useRef(false);
 
   useEffect(() => {
     alive.current = true;
@@ -114,17 +130,62 @@ export function SessionsSettings({
     try {
       const result = await apiRef.current.fetchSessions();
       if (!alive.current || revision !== requestRevision.current) return;
-      setSessions(result.sessions);
+      let nextSessions = result.sessions;
+      const initialActive = partitionSessions(
+        nextSessions,
+        Math.floor(nowRef.current() / 1000)
+      ).active;
+      const hasCurrent = initialActive.some((session) => session.is_current);
+
+      if (!hasCurrent && !legacyUpgradeAttempted.current && apiRef.current.refreshAccessToken) {
+        legacyUpgradeAttempted.current = true;
+        try {
+          await apiRef.current.refreshAccessToken();
+          if (!alive.current || revision !== requestRevision.current) return;
+          const refreshedResult = await apiRef.current.fetchSessions();
+          if (!alive.current || revision !== requestRevision.current) return;
+          nextSessions = refreshedResult.sessions;
+        } catch (upgradeError) {
+          if (!alive.current || revision !== requestRevision.current) return;
+          console.error("Failed to upgrade legacy session:", upgradeError);
+          if (isUnauthorizedSessionError(upgradeError)) {
+            setSessionExpired(true);
+            setSessionsUnavailable(false);
+            setError(null);
+            setNotice(null);
+            return;
+          }
+          if (isNotFoundSessionError(upgradeError)) {
+            setSessions(null);
+            setSessionsUnavailable(true);
+            setSessionExpired(false);
+            setError(null);
+            setNotice(null);
+            return;
+          }
+        }
+      }
+
+      setSessions(nextSessions);
       setSessionExpired(false);
+      setSessionsUnavailable(false);
       setError(null);
     } catch (fetchError) {
       if (!alive.current || revision !== requestRevision.current) return;
       console.error("Failed to fetch sessions:", fetchError);
       if (isUnauthorizedSessionError(fetchError)) {
         setSessionExpired(true);
+        setSessionsUnavailable(false);
+        setError(null);
+        setNotice(null);
+      } else if (isNotFoundSessionError(fetchError)) {
+        setSessions(null);
+        setSessionsUnavailable(true);
+        setSessionExpired(false);
         setError(null);
         setNotice(null);
       } else {
+        setSessionsUnavailable(false);
         setError("Unable to load your sessions right now. Please try again.");
       }
     } finally {
@@ -142,11 +203,12 @@ export function SessionsSettings({
   const nowMs = now();
   const nowSecs = Math.floor(nowMs / 1000);
   const { active, ended } = partitionSessions(sessions ?? [], nowSecs);
+  const hasCurrentSession = active.some((s) => s.is_current);
   const activeManagedHosts = active.filter((s) => s.category === "managed_work_host");
   const activeManagedHostCount = activeManagedHosts.length;
   const effectiveIncludeManagedHosts = activeManagedHostCount > 0 && includeManagedHosts;
   const anyMutationBusy = revokingSessionId !== null || revokingOthers;
-  const showRevokeOthersCard = active.length > 0;
+  const showRevokeOthersCard = sessions !== null;
   const isConfirmingOthers = pendingConfirm?.kind === "others";
 
   useEffect(() => {
@@ -187,8 +249,11 @@ export function SessionsSettings({
       setPendingConfirm(null);
       if (isUnauthorizedSessionError(revokeError)) {
         setSessionExpired(true);
+        setSessionsUnavailable(false);
         setError(null);
         setNotice(null);
+      } else if (isNotFoundSessionError(revokeError)) {
+        setError("That session no longer exists.");
       } else {
         setError("Failed to revoke that session. Please refresh and try again.");
       }
@@ -224,6 +289,12 @@ export function SessionsSettings({
       setPendingConfirm(null);
       if (isUnauthorizedSessionError(revokeError)) {
         setSessionExpired(true);
+        setSessionsUnavailable(false);
+        setError(null);
+        setNotice(null);
+      } else if (isNotFoundSessionError(revokeError)) {
+        setSessionsUnavailable(true);
+        setSessionExpired(false);
         setError(null);
         setNotice(null);
       } else {
@@ -262,6 +333,13 @@ export function SessionsSettings({
               </Button>
             )}
           </div>
+        ) : sessionsUnavailable ? (
+          <p
+            role="status"
+            className="rounded-lg border border-border/70 bg-muted/20 p-4 text-sm text-muted-foreground"
+          >
+            Session management is not available on this server version yet.
+          </p>
         ) : (
           <>
             {error && (
@@ -467,12 +545,16 @@ export function SessionsSettings({
                       <div className="space-y-2">
                         <div>
                           <p className="text-sm font-medium text-foreground">
-                            Sign out other devices
+                            {hasCurrentSession ? "Sign out other devices" : "Sign out all devices"}
                           </p>
                           <p className="text-xs leading-relaxed text-muted-foreground">
-                            {activeManagedHostCount > 0
-                              ? "Signs out all other signed-in Maple apps and personal computers while keeping your current session signed in. Cloud sandboxes are only revoked if the box below is checked."
-                              : "Signs out all other signed-in Maple apps and personal computers while keeping your current session signed in. Cloud sandboxes are not revoked unless you choose to include them."}
+                            {hasCurrentSession
+                              ? activeManagedHostCount > 0
+                                ? "Signs out all other signed-in Maple apps and personal computers while keeping your current session signed in. Cloud sandboxes are only revoked if the box below is checked."
+                                : "Signs out all other signed-in Maple apps and personal computers while keeping your current session signed in. Cloud sandboxes are not revoked unless you choose to include them."
+                              : activeManagedHostCount > 0
+                                ? "This device hasn't upgraded to a durable session yet, so this action will sign out this device too along with all other signed-in Maple apps and personal computers. Cloud sandboxes are only revoked if the box below is checked."
+                                : "This device hasn't upgraded to a durable session yet, so this action will sign out this device too along with all other signed-in Maple apps and personal computers. Cloud sandboxes are not revoked unless you choose to include them."}
                           </p>
                         </div>
                         {activeManagedHostCount > 0 && (
@@ -507,7 +589,7 @@ export function SessionsSettings({
                             setNotice(null);
                           }}
                         >
-                          Sign out other devices
+                          {hasCurrentSession ? "Sign out other devices" : "Sign out all devices"}
                         </Button>
                       )}
                     </div>
@@ -515,16 +597,26 @@ export function SessionsSettings({
                     {isConfirmingOthers && (
                       <div className="mt-3 rounded-lg border border-destructive/35 bg-destructive/5 p-3">
                         <p className="text-sm font-medium text-destructive">
-                          {effectiveIncludeManagedHosts
-                            ? "Sign out other devices and revoke cloud sandboxes?"
-                            : "Sign out other devices?"}
+                          {hasCurrentSession
+                            ? effectiveIncludeManagedHosts
+                              ? "Sign out other devices and revoke cloud sandboxes?"
+                              : "Sign out other devices?"
+                            : effectiveIncludeManagedHosts
+                              ? "Sign out all devices (including this one) and revoke cloud sandboxes?"
+                              : "Sign out all devices (including this one)?"}
                         </p>
                         <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-                          {effectiveIncludeManagedHosts
-                            ? "This signs out all other signed-in Maple apps and personal computers and revokes your active cloud sandboxes. Your current session will stay signed in."
-                            : activeManagedHostCount > 0
-                              ? "This signs out all other signed-in Maple apps and personal computers while keeping your current session signed in. Cloud sandboxes are only revoked if the box above is checked."
-                              : "This signs out all other signed-in Maple apps and personal computers while keeping your current session signed in."}
+                          {hasCurrentSession
+                            ? effectiveIncludeManagedHosts
+                              ? "This signs out all other signed-in Maple apps and personal computers and revokes your active cloud sandboxes. Your current session will stay signed in."
+                              : activeManagedHostCount > 0
+                                ? "This signs out all other signed-in Maple apps and personal computers while keeping your current session signed in. Cloud sandboxes are only revoked if the box above is checked."
+                                : "This signs out all other signed-in Maple apps and personal computers while keeping your current session signed in."
+                            : effectiveIncludeManagedHosts
+                              ? "This device hasn't upgraded to a durable session yet, so this device will also be signed out along with all other signed-in Maple apps, personal computers, and your active cloud sandboxes. You will need to sign in again."
+                              : activeManagedHostCount > 0
+                                ? "This device hasn't upgraded to a durable session yet, so this device will also be signed out along with all other signed-in Maple apps and personal computers. You will need to sign in again. Cloud sandboxes are only revoked if the box above is checked."
+                                : "This device hasn't upgraded to a durable session yet, so this device will also be signed out along with all other signed-in Maple apps and personal computers. You will need to sign in again."}
                         </p>
                         <div className="mt-3 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
                           <Button
@@ -547,7 +639,9 @@ export function SessionsSettings({
                               ? "Signing out..."
                               : effectiveIncludeManagedHosts
                                 ? "Confirm sign out & revoke"
-                                : "Confirm sign out"}
+                                : hasCurrentSession
+                                  ? "Confirm sign out"
+                                  : "Confirm sign out all"}
                           </Button>
                         </div>
                       </div>

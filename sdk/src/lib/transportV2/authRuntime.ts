@@ -1,3 +1,4 @@
+import { snapshotClientApp, withClientAppHeader, type ClientApp } from "../clientApp";
 import { serializePcrConfig, snapshotPcrConfig, type PcrConfig } from "../pcr";
 import {
   TransportV2AuthorityChangedError,
@@ -33,6 +34,7 @@ export interface TransportV2Authority {
 export interface TransportV2AuthRuntimeDependencies {
   runtime: TransportV2Runtime;
   nowUnixSeconds(): number;
+  getClientApp?: () => ClientApp | undefined;
 }
 
 const defaultDependencies: TransportV2AuthRuntimeDependencies = {
@@ -99,7 +101,8 @@ export class TransportV2AuthRuntime {
     apiUrl: string,
     pcrConfig: PcrConfig | undefined,
     kind: TransportV2AuthKind,
-    credentials: StoredTransportV2Credentials
+    credentials: StoredTransportV2Credentials,
+    clientApp?: ClientApp
   ): Promise<StoredTransportV2Credentials> {
     const snapshot: TransportV2AuthSnapshot = {
       apiOrigin: credentials.apiOrigin,
@@ -111,6 +114,11 @@ export class TransportV2AuthRuntime {
       throw new Error("Transport v2 authentication state changed before refresh.");
     }
     const policy = snapshotPcrConfig(pcrConfig);
+    const resolvedClientApp =
+      kind === "user"
+        ? snapshotClientApp(clientApp ?? this.#dependencies.getClientApp?.())
+        : undefined;
+    const headers = withClientAppHeader(undefined, resolvedClientApp);
     const scope = `${canonicalizeTransportV2ApiUrl(apiUrl)}\n${serializePcrConfig(policy)}\n${credentials.apiOrigin}\n${kind}\n${credentials.revision}`;
     let pending = this.#refreshes.get(scope);
     if (!pending) {
@@ -127,6 +135,7 @@ export class TransportV2AuthRuntime {
           request: {
             method: "POST",
             target,
+            ...(headers ? { headers } : {}),
             credential: { kind: "resumption", value: credentials.refreshToken }
           }
         });
@@ -168,7 +177,8 @@ export class TransportV2AuthRuntime {
   async authority(
     apiUrl: string,
     pcrConfig: PcrConfig | undefined,
-    kind: TransportV2AuthKind
+    kind: TransportV2AuthKind,
+    clientApp?: ClientApp
   ): Promise<TransportV2Authority> {
     let credentials = readTransportV2Credentials(apiUrl, kind);
     if (!credentials) {
@@ -183,7 +193,7 @@ export class TransportV2AuthRuntime {
       // This happens before the application request is sent. A transient
       // refresh failure is returned to the caller and the original request is
       // never transmitted under a token known locally to be near expiry.
-      credentials = await this.#refreshSnapshot(apiUrl, pcrConfig, kind, credentials);
+      credentials = await this.#refreshSnapshot(apiUrl, pcrConfig, kind, credentials, clientApp);
     }
     const snapshot: TransportV2AuthSnapshot = {
       apiOrigin: credentials.apiOrigin,
@@ -206,11 +216,12 @@ export class TransportV2AuthRuntime {
   async refresh(
     apiUrl: string,
     pcrConfig: PcrConfig | undefined,
-    kind: TransportV2AuthKind
+    kind: TransportV2AuthKind,
+    clientApp?: ClientApp
   ): Promise<StoredTransportV2Credentials> {
     const credentials = readTransportV2Credentials(apiUrl, kind);
     if (!credentials) throw new Error("No refresh token available");
-    return this.#refreshSnapshot(apiUrl, pcrConfig, kind, credentials);
+    return this.#refreshSnapshot(apiUrl, pcrConfig, kind, credentials, clientApp);
   }
 
   /**
@@ -222,10 +233,11 @@ export class TransportV2AuthRuntime {
     apiUrl: string,
     pcrConfig: PcrConfig | undefined,
     kind: TransportV2AuthKind,
-    sent: TransportV2Authority
+    sent: TransportV2Authority,
+    clientApp?: ClientApp
   ): void {
     if (!responseHasAccessExpired(response)) return;
-    void this.#refreshSnapshot(apiUrl, pcrConfig, kind, sent.credentials).catch(() => {
+    void this.#refreshSnapshot(apiUrl, pcrConfig, kind, sent.credentials, clientApp).catch(() => {
       // The original authenticated 401 is authoritative for this operation.
       // Refresh failure is deliberately not substituted for it.
     });

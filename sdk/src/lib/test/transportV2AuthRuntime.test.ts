@@ -355,4 +355,96 @@ describe("Transport V2 authentication runtime", () => {
     expect(await original.text()).toBe("the original operation expired");
     expect(harness.request).toHaveBeenCalledTimes(1);
   });
+
+  test("attaches configured x-maple-client-app on user /refresh requests and omits it on /platform/refresh", async () => {
+    const userApi = apiUrl("client-app-user");
+    const initial = credentialPair("user", "user-1", NOW + 10, 21);
+    const refreshed1 = credentialPair("user", "user-1", NOW + 3_600, 22);
+    const refreshed2 = credentialPair("user", "user-1", NOW + 7_200, 23);
+    const refreshed3 = credentialPair("user", "user-1", NOW + 10_800, 24);
+    const responses = [refreshed1, refreshed2, refreshed3];
+    let callIndex = 0;
+    const harness = runtimeWith(async () => {
+      const next = responses[callIndex++];
+      return Response.json({ access_token: next.access, refresh_token: next.refresh });
+    });
+    const auth = new TransportV2AuthRuntime({
+      runtime: harness.runtime,
+      nowUnixSeconds: () => NOW,
+      getClientApp: () => "proxy"
+    });
+    installTransportV2Credentials(userApi, "user", initial.access, initial.refresh);
+
+    // 1. Proactive refresh via authority() with explicit clientApp ("work")
+    const sent = await auth.authority(userApi, { remoteAttestation: false }, "user", "work");
+    expect(harness.request.mock.calls[0][0].request).toEqual({
+      method: "POST",
+      target: "/refresh",
+      headers: [{ name: "x-maple-client-app", value: "work" }],
+      credential: { kind: "resumption", value: initial.refresh }
+    });
+
+    // 2. Reactive refresh via noteResponse() with explicit clientApp ("chat")
+    auth.noteResponse(
+      new Response("expired", {
+        status: 401,
+        headers: {
+          "x-opensecret-error-contract": "1",
+          "x-opensecret-error-code": "access_token_expired"
+        }
+      }),
+      userApi,
+      { remoteAttestation: false },
+      "user",
+      sent,
+      "chat"
+    );
+    await waitFor(
+      () => readTransportV2Credentials(userApi, "user")?.accessToken === refreshed2.access
+    );
+    expect(harness.request.mock.calls[1][0].request).toEqual({
+      method: "POST",
+      target: "/refresh",
+      headers: [{ name: "x-maple-client-app", value: "chat" }],
+      credential: { kind: "resumption", value: refreshed1.refresh }
+    });
+
+    // 3. Explicit refresh() falls back to configured getClientApp ("proxy")
+    await auth.refresh(userApi, { remoteAttestation: false }, "user");
+    expect(harness.request.mock.calls[2][0].request).toEqual({
+      method: "POST",
+      target: "/refresh",
+      headers: [{ name: "x-maple-client-app", value: "proxy" }],
+      credential: { kind: "resumption", value: refreshed2.refresh }
+    });
+
+    // 4. Platform refresh never sends x-maple-client-app even when configured
+    const platformApi = apiUrl("client-app-platform");
+    const platformInitial = credentialPair("platform", "platform-1", NOW + 10, 25);
+    const platformRefreshed = credentialPair("platform", "platform-1", NOW + 3_600, 26);
+    const platformHarness = runtimeWith(async () =>
+      Response.json({
+        access_token: platformRefreshed.access,
+        refresh_token: platformRefreshed.refresh
+      })
+    );
+    const platformAuth = new TransportV2AuthRuntime({
+      runtime: platformHarness.runtime,
+      nowUnixSeconds: () => NOW,
+      getClientApp: () => "chat"
+    });
+    installTransportV2Credentials(
+      platformApi,
+      "platform",
+      platformInitial.access,
+      platformInitial.refresh
+    );
+
+    await platformAuth.refresh(platformApi, { remoteAttestation: false }, "platform", "chat");
+    expect(platformHarness.request.mock.calls[0][0].request).toEqual({
+      method: "POST",
+      target: "/platform/refresh",
+      credential: { kind: "resumption", value: platformInitial.refresh }
+    });
+  });
 });

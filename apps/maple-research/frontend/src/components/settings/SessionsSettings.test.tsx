@@ -155,6 +155,9 @@ describe("sessionsFormatting", () => {
     expect(
       formatRevocationReason({ revoked_at: NOW_SECS, revocation_reason: "refresh_reuse_detected" })
     ).toBe("Security revoked");
+    expect(
+      formatRevocationReason({ revoked_at: NOW_SECS, revocation_reason: "session_limit_evicted" })
+    ).toBe("Signed out (session limit)");
     expect(formatRevocationReason({ revoked_at: null, revocation_reason: null })).toBe("Expired");
   });
 
@@ -752,5 +755,297 @@ describe("SessionsSettings", () => {
     expect(baseApi.fetchSessions).toHaveBeenCalledTimes(1);
     expect(text(view!.root)).toContain("Active sessions (1)");
     expect(text(view!.root)).not.toContain("Loading sessions...");
+  });
+
+  test("renders session_limit_evicted reason badge in ended sessions", async () => {
+    const api = createMockApi([
+      makeSession({ session_id: "s-current", is_current: true, is_active: true }),
+      makeSession({
+        session_id: "s-evicted",
+        is_current: false,
+        is_active: false,
+        client_app: "work",
+        revoked_at: NOW_SECS - 3_600,
+        revocation_reason: "session_limit_evicted"
+      })
+    ]);
+
+    await act(async () => {
+      view = create(<SessionsSettings api={api} now={() => NOW_MS} />);
+    });
+
+    const toggle = view!.root
+      .findAllByType("button")
+      .find((btn) => text(btn).includes("Recent / Ended sessions (1)"))!;
+    await act(async () => {
+      toggle.props.onClick();
+    });
+
+    expect(text(view!.root)).toContain("Signed out (session limit)");
+  });
+
+  test("handles zero durable rows without upgrade by warning that this device will also be signed out", async () => {
+    const api = createMockApi([]);
+
+    await act(async () => {
+      view = create(<SessionsSettings api={api} now={() => NOW_MS} />);
+    });
+
+    const rendered = text(view!.root);
+    expect(rendered).toContain("Active sessions (0)");
+    expect(rendered).toContain("No active durable sessions found yet.");
+    expect(rendered).toContain("Sign out all devices");
+    expect(rendered).toContain("This device hasn't upgraded to a durable session yet");
+    expect(rendered).not.toMatch(/keeping your current session signed in|stay signed in/i);
+
+    await act(async () => {
+      findButton(view!.root, "Sign out all devices")!.props.onClick();
+    });
+
+    const confirming = text(view!.root);
+    expect(confirming).toContain("Sign out all devices (including this one)?");
+    expect(confirming).toContain("this device will also be signed out");
+    expect(confirming).not.toMatch(/keeping your current session signed in|stay signed in/i);
+
+    await act(async () => {
+      await findButton(view!.root, "Confirm sign out all")!.props.onClick();
+    });
+    expect(api.revokeOtherSessions).toHaveBeenCalledWith({ include_managed_hosts: false });
+  });
+
+  test("silently upgrades a zero-durable-rows legacy caller once when refreshAccessToken is available", async () => {
+    const api = createMockApi([]);
+    const upgradedCurrent = makeSession({
+      session_id: "s-upgraded",
+      is_current: true,
+      is_active: true,
+      client_app: "chat"
+    });
+    const refreshAccessToken = mock(async () => {
+      api.setNextSessions([upgradedCurrent]);
+      return { access_token: "new-access", refresh_token: "new-refresh" };
+    });
+    api.refreshAccessToken = refreshAccessToken;
+
+    await act(async () => {
+      view = create(<SessionsSettings api={api} now={() => NOW_MS} />);
+    });
+
+    expect(refreshAccessToken).toHaveBeenCalledTimes(1);
+    expect(api.fetchSessions).toHaveBeenCalledTimes(2);
+    const rendered = text(view!.root);
+    expect(rendered).toContain("Active sessions (1)");
+    expect(rendered).toContain("Current session");
+    expect(rendered).toContain("Sign out other devices");
+    expect(rendered).toContain("keeping your current session signed in");
+  });
+
+  test("warns when one other durable row exists and caller is not is_current (legacy session cannot upgrade)", async () => {
+    const other = makeSession({
+      session_id: "s-other",
+      is_current: false,
+      is_active: true,
+      client_app: "work",
+      device_name: "Other Mac"
+    });
+    const api = createMockApi([other]);
+    const refreshAccessToken = mock(async () => {
+      // Simulate server still returning no is_current row after refresh
+      return { access_token: "still-legacy", refresh_token: "still-legacy" };
+    });
+    api.refreshAccessToken = refreshAccessToken;
+
+    await act(async () => {
+      view = create(<SessionsSettings api={api} now={() => NOW_MS} />);
+    });
+
+    expect(refreshAccessToken).toHaveBeenCalledTimes(1);
+    expect(api.fetchSessions).toHaveBeenCalledTimes(2);
+
+    const rendered = text(view!.root);
+    expect(rendered).toContain("Active sessions (1)");
+    expect(rendered).toContain("Other Mac");
+    expect(rendered).not.toContain("Current session");
+    expect(rendered).toContain("Sign out all devices");
+    expect(rendered).toContain("This device hasn't upgraded to a durable session yet");
+    expect(rendered).not.toMatch(/keeping your current session signed in|stay signed in/i);
+    expect(findButton(view!.root, "Sign out other devices")).toBeUndefined();
+
+    // Opening confirmation warns explicitly about this device too
+    await act(async () => {
+      findButton(view!.root, "Sign out all devices")!.props.onClick();
+    });
+    const confirming = text(view!.root);
+    expect(confirming).toContain("Sign out all devices (including this one)?");
+    expect(confirming).toContain("this device will also be signed out");
+    expect(confirming).not.toMatch(/keeping your current session signed in|stay signed in/i);
+
+    await act(async () => {
+      await findButton(view!.root, "Confirm sign out all")!.props.onClick();
+    });
+    expect(api.revokeOtherSessions).toHaveBeenCalledWith({ include_managed_hosts: false });
+    // Refresh after revoke does not re-attempt legacy upgrade
+    expect(refreshAccessToken).toHaveBeenCalledTimes(1);
+  });
+
+  test("upgrades a legacy caller with an existing other durable row to a durable current session before confirming", async () => {
+    const other = makeSession({
+      session_id: "s-other",
+      is_current: false,
+      is_active: true,
+      client_app: "work",
+      device_name: "Studio Mac"
+    });
+    const upgradedCurrent = makeSession({
+      session_id: "s-current-upgraded",
+      is_current: true,
+      is_active: true,
+      client_app: "chat"
+    });
+    const api = createMockApi([other]);
+    const refreshAccessToken = mock(async () => {
+      api.setNextSessions([upgradedCurrent, other]);
+      return { access_token: "upgraded-access", refresh_token: "upgraded-refresh" };
+    });
+    api.refreshAccessToken = refreshAccessToken;
+
+    await act(async () => {
+      view = create(<SessionsSettings api={api} now={() => NOW_MS} />);
+    });
+
+    expect(refreshAccessToken).toHaveBeenCalledTimes(1);
+    expect(api.fetchSessions).toHaveBeenCalledTimes(2);
+
+    const rendered = text(view!.root);
+    expect(rendered).toContain("Active sessions (2)");
+    expect(rendered).toContain("Current session");
+    expect(rendered).toContain("Sign out other devices");
+    expect(rendered).toContain("keeping your current session signed in");
+
+    await act(async () => {
+      findButton(view!.root, "Sign out other devices")!.props.onClick();
+    });
+    expect(text(view!.root)).toContain("Sign out other devices?");
+    await act(async () => {
+      await findButton(view!.root, "Confirm sign out")!.props.onClick();
+    });
+    expect(api.revokeOtherSessions).toHaveBeenCalledWith({ include_managed_hosts: false });
+    expect(refreshAccessToken).toHaveBeenCalledTimes(1);
+  });
+
+  test("handles cloud sandbox opt-in cleanly for a non-upgraded legacy caller", async () => {
+    const host = makeSession({
+      session_id: "s-host",
+      category: "managed_work_host",
+      is_current: false,
+      is_active: true,
+      client_app: "managed_work_host",
+      device_name: "Cloud Runner",
+      host_public_key: "d".repeat(64)
+    });
+    const api = createMockApi([host]);
+
+    await act(async () => {
+      view = create(<SessionsSettings api={api} now={() => NOW_MS} />);
+    });
+
+    expect(text(view!.root)).toContain("Also revoke cloud sandboxes (1)");
+    expect(text(view!.root)).toContain("This device hasn't upgraded to a durable session yet");
+    expect(text(view!.root)).not.toMatch(/keeping your current session signed in|stay signed in/i);
+
+    await act(async () => {
+      view!.root.findByProps({ id: "sessions-include-managed-hosts" }).props.onCheckedChange(true);
+    });
+    await act(async () => {
+      findButton(view!.root, "Sign out all devices")!.props.onClick();
+    });
+
+    const confirming = text(view!.root);
+    expect(confirming).toContain(
+      "Sign out all devices (including this one) and revoke cloud sandboxes?"
+    );
+    expect(confirming).toContain("this device will also be signed out");
+    expect(confirming).not.toMatch(/keeping your current session signed in|stay signed in/i);
+
+    await act(async () => {
+      await findButton(view!.root, "Confirm sign out & revoke")!.props.onClick();
+    });
+    expect(api.revokeOtherSessions).toHaveBeenCalledWith({ include_managed_hosts: true });
+  });
+
+  test("distinguishes collection 404 (server unavailable) from single-session 404 (session no longer exists)", async () => {
+    // 1. Collection 404 on fetchSessions -> clear unavailable message, no Try again button
+    const apiLoad404 = createMockApi([]);
+    apiLoad404.fetchSessions = mock(async () => {
+      throw Object.assign(new Error("Not Found"), { status: 404 });
+    });
+
+    await act(async () => {
+      view = create(<SessionsSettings api={apiLoad404} now={() => NOW_MS} />);
+    });
+
+    expect(text(view!.root)).toContain(
+      "Session management is not available on this server version yet."
+    );
+    expect(text(view!.root)).not.toContain("Unable to load your sessions right now");
+    expect(findButton(view!.root, "Try again")).toBeUndefined();
+
+    // 2. Collection 404 on revokeOtherSessions -> clear unavailable message
+    act(() => view!.unmount());
+    view = undefined;
+
+    const apiRevokeOthers404 = createMockApi([
+      makeSession({ session_id: "s-current", is_current: true, is_active: true }),
+      makeSession({ session_id: "s-other", is_current: false, is_active: true, client_app: "work" })
+    ]);
+    apiRevokeOthers404.revokeOtherSessions = mock(async () => {
+      throw Object.assign(new Error("Not Found"), { status: 404 });
+    });
+
+    await act(async () => {
+      view = create(<SessionsSettings api={apiRevokeOthers404} now={() => NOW_MS} />);
+    });
+
+    await act(async () => {
+      findButton(view!.root, "Sign out other devices")!.props.onClick();
+    });
+    await act(async () => {
+      await findButton(view!.root, "Confirm sign out")!.props.onClick();
+    });
+
+    expect(text(view!.root)).toContain(
+      "Session management is not available on this server version yet."
+    );
+    expect(text(view!.root)).not.toContain("Failed to sign out other devices");
+
+    // 3. Single-session 404 on revokeSession -> "That session no longer exists."
+    act(() => view!.unmount());
+    view = undefined;
+
+    const apiRevokeOne404 = createMockApi([
+      makeSession({ session_id: "s-current", is_current: true, is_active: true }),
+      makeSession({ session_id: "s-other", is_current: false, is_active: true, client_app: "work" })
+    ]);
+    apiRevokeOne404.revokeSession = mock(async () => {
+      throw Object.assign(new Error("Not Found"), { status: 404 });
+    });
+
+    await act(async () => {
+      view = create(<SessionsSettings api={apiRevokeOne404} now={() => NOW_MS} />);
+    });
+
+    await act(async () => {
+      findButton(view!.root, "Revoke")!.props.onClick();
+    });
+    await act(async () => {
+      await findButton(view!.root, "Revoke session")!.props.onClick();
+    });
+
+    const single404Text = text(view!.root);
+    expect(single404Text).toContain("That session no longer exists.");
+    expect(single404Text).not.toContain(
+      "Session management is not available on this server version yet."
+    );
+    expect(single404Text).toContain("Active sessions (2)");
   });
 });
