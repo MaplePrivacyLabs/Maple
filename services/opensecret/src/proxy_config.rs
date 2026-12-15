@@ -114,6 +114,17 @@ impl ProxyRouter {
             .then(|| proxy.clone())
     }
 
+    /// Whether this Maple guest has both a dedicated credential and a pinned
+    /// direct transport configured, even if its direct attestation is currently
+    /// unready or renewing.
+    pub(crate) fn has_configured_maple_route(&self, instance: MapleInstanceId) -> bool {
+        self.maple_proxies.contains_key(&instance)
+            && self
+                .maple_readiness
+                .as_ref()
+                .is_some_and(|readiness| readiness.has_transport(instance))
+    }
+
     #[cfg(test)]
     pub(crate) fn maple_is_available(&self) -> bool {
         self.maple_is_configured()

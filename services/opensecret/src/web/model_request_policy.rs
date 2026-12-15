@@ -238,11 +238,12 @@ fn rename_developer_role(body: &mut Map<String, Value>) {
 mod tests {
     use super::*;
     use crate::model_config::{
-        DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
-        GLM_5_3_FLASH_MODEL_ID, GLM_5_3_MODEL_ID, GPT_OSS_120B_MODEL_ID, KIMI_K3_1_PRO_MODEL_ID,
+        DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID,
+        DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID, GLM_5_3_FLASH_MODEL_ID, GLM_5_3_MODEL_ID,
+        GPT_OSS_120B_MODEL_ID, KIMI_K3_1_PRO_MODEL_ID,
     };
 
-    const REASONING_MODELS: [&str; 8] = [
+    const REASONING_MODELS: [&str; 9] = [
         GPT_OSS_120B_MODEL_ID,
         "gpt-oss-safeguard-120b",
         "gemma4-31b",
@@ -250,6 +251,7 @@ mod tests {
         GLM_5_3_MODEL_ID,
         GLM_5_3_FLASH_MODEL_ID,
         DEEPSEEK_V4_1_FLASH_MODEL_ID,
+        DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
         DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
     ];
 
@@ -386,6 +388,8 @@ mod tests {
             (KIMI_K3_1_PRO_MODEL_ID, "xhigh", "max"),
             (DEEPSEEK_V4_1_FLASH_MODEL_ID, "minimal", "low"),
             (DEEPSEEK_V4_1_FLASH_MODEL_ID, "medium", "high"),
+            (DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, "minimal", "low"),
+            (DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, "medium", "high"),
             ("gemma4-31b", "none", "none"),
             ("gemma4-31b", "medium", "medium"),
         ] {
@@ -538,6 +542,7 @@ mod tests {
     fn optional_models_keep_their_thinking_switches() {
         for model in [
             DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
             DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
             "gemma4-31b",
         ] {

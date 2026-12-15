@@ -83,10 +83,10 @@ pub use types::*;
 
 /// The model a new task starts on when the user has not picked one and the
 /// catalog suggests none it offers.
-const DEFAULT_AGENT_MODEL: &str = "deepseek-v4-1-flash";
+const DEFAULT_AGENT_MODEL: &str = "deepseek-v4-1-flash-1214";
 /// Earlier built-in defaults; a saved legacy `defaultModel` equal to one of
 /// these was not an explicit pick.
-const PREVIOUS_BUILT_IN_AGENT_MODELS: &[&str] = &["glm-5-3", "ergo"];
+const PREVIOUS_BUILT_IN_AGENT_MODELS: &[&str] = &["glm-5-3", "ergo", "deepseek-v4-1-flash"];
 /// Earlier defaults; an account still saved with one moves to the current one.
 const LEGACY_AGENT_DEFAULT_MODEL: &str = "auto:powerful";
 const PREVIOUS_RECOMMENDED_AGENT_MODEL: &str = "glm-5-2";

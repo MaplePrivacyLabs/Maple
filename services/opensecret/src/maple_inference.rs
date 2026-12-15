@@ -9,8 +9,31 @@
 //! guest runs a signed release of the pinned repository. [`MaplePolicy`] then
 //! narrows that to the exact releases approved here.
 
+use crate::inference::{InferenceSurface, WorkloadClass};
 use crate::provider_registry::MapleInstanceId;
-use tinfoil::verifier::{Measurement, Register, VerifiedFacts};
+use hmac::{Hmac, Mac};
+use sha2::{Digest, Sha256};
+use std::fmt;
+use tinfoil::verifier::{Measurement, ReferenceSource, Register, VerifiedFacts};
+use tinfoil::Trust;
+use uuid::Uuid;
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// Domain separation label for intra-node data-parallel rank affinity on
+/// dedicated Maple DEP deployments (e.g. DEP4 on i03/i04).
+const MAPLE_DP_RANK_V1_LABEL: &[u8] = b"opensecret/maple-dp-rank/v1";
+
+/// Maximum bytes hashed from each leading message when deriving a stateless
+/// chat-completions prefix affinity key. Keeps CPU overhead bounded to a few
+/// microseconds even on 1M-context agentic prompts.
+const MAX_DP_PREFIX_HASH_BYTES_PER_MESSAGE: usize = 8192;
+
+/// Upper bound on `max_tokens` / `max_completion_tokens` for explicit
+/// thinking-off (`reasoning_effort: "none"`) stateless helper calls (e.g.
+/// title/summary generation) left unpinned so vLLM's least-loaded DP balancer
+/// spreads them across idle ranks.
+const STATELESS_TINY_HELPER_MAX_TOKENS: u64 = 256;
 
 /// Backend-owned identity, address, and approved release set for one guest.
 /// Each guest has an independent verifier/client even when its release pins are
@@ -19,6 +42,10 @@ pub(crate) struct MapleEndpoint {
     pub(crate) instance: MapleInstanceId,
     pub(crate) host: &'static str,
     pub(crate) base_url: &'static str,
+    /// Intra-node data-parallel rank count for sticky `X-data-parallel-rank`
+    /// routing on DEP deployments (`Some(4)` for DEP4), or `None` for TP-only
+    /// deployments where all GPUs share one KV cache.
+    pub(crate) dp_ranks: Option<u8>,
     current_release: Option<&'static ReleasePin>,
     staged_releases: &'static [ReleasePin],
 }
@@ -27,6 +54,7 @@ const I01_ENDPOINT: MapleEndpoint = MapleEndpoint {
     instance: MapleInstanceId::I01,
     host: "i01.tfinf.maple.ai",
     base_url: "https://i01.tfinf.maple.ai",
+    dp_ranks: None,
     current_release: Some(&I01_CURRENT_RELEASE),
     staged_releases: &[],
 };
@@ -34,17 +62,28 @@ const I02_ENDPOINT: MapleEndpoint = MapleEndpoint {
     instance: MapleInstanceId::I02,
     host: "i02.tfinf.maple.ai",
     base_url: "https://i02.tfinf.maple.ai",
+    dp_ranks: None,
     current_release: Some(&I02_CURRENT_RELEASE),
     staged_releases: &[],
 };
-// i03 is unpinned while Amazon Ergo is retired and the host is prepared for
-// its next deployment. With no approved release, it gets no verifier policy,
-// target, transport, readiness, or route.
+// i03 and i04 are dedicated 4x B300 DEP4 (`TP1+DP4+EP4`) replicas for
+// `deepseek-v4-1-flash-1214` (`MaplePrivacyLabs/inference-deepseek@v0.2.0`,
+// `cvm-version: 0.15.9+gpu`, FORMAT_V3 `Trust::EmbeddedConfig`). Each guest
+// holds its own independent release pin constant below.
 const I03_ENDPOINT: MapleEndpoint = MapleEndpoint {
     instance: MapleInstanceId::I03,
     host: "i03.tfinf.maple.ai",
     base_url: "https://i03.tfinf.maple.ai",
-    current_release: None,
+    dp_ranks: Some(4),
+    current_release: Some(&I03_CURRENT_RELEASE),
+    staged_releases: &[],
+};
+const I04_ENDPOINT: MapleEndpoint = MapleEndpoint {
+    instance: MapleInstanceId::I04,
+    host: "i04.tfinf.maple.ai",
+    base_url: "https://i04.tfinf.maple.ai",
+    dp_ranks: Some(4),
+    current_release: Some(&I04_CURRENT_RELEASE),
     staged_releases: &[],
 };
 
@@ -53,11 +92,12 @@ pub(crate) const fn endpoint(instance: MapleInstanceId) -> &'static MapleEndpoin
         MapleInstanceId::I01 => &I01_ENDPOINT,
         MapleInstanceId::I02 => &I02_ENDPOINT,
         MapleInstanceId::I03 => &I03_ENDPOINT,
+        MapleInstanceId::I04 => &I04_ENDPOINT,
     }
 }
 
 /// Every compiled guest, in instance order.
-pub(crate) fn endpoints() -> [&'static MapleEndpoint; 3] {
+pub(crate) fn endpoints() -> [&'static MapleEndpoint; 4] {
     MapleInstanceId::ALL.map(endpoint)
 }
 
@@ -136,21 +176,240 @@ pub(crate) fn sanitize_completion_request(body: &mut serde_json::Value) {
     }
 }
 
-struct ReleasePin {
-    repo: &'static str,
-    tag: &'static str,
-    digest: &'static str,
-    /// The AMD SEV-SNP launch measurement of the release. Every guest is an
-    /// AMD host; a TDX guest is never approved, so no TDX registers are pinned.
-    snp_launch: &'static str,
+/// Source key used to compute a tenant-salted sticky `X-data-parallel-rank`
+/// header for dedicated Maple DEP guests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DpRoutingKey<'a> {
+    ConversationId(Uuid),
+    PromptCacheKey(&'a str),
+    PrefixHash([u8; 32]),
+    AccountOnly,
 }
 
-// Keep each guest's release pins independent, even while both run the same
+/// Computes the server-owned `X-data-parallel-rank` (`0..dp_ranks`) for a
+/// dedicated Maple DEP guest, or `None` when the request should stay unpinned
+/// (letting vLLM's least-loaded `DPLBAsyncMPClient` pick the least-busy rank).
+///
+/// Unpinned (`None`) cases:
+/// - Non-DP guests (`dp_ranks` is `None` or `<= 1`, e.g. TP-only `i01`/`i02`).
+/// - Background/internal helpers (`auto:utility`, `auto:vision`, title/summary,
+///   compaction, image description) so stateless helpers never queue behind a
+///   busy session rank.
+/// - Explicit thinking-off tiny helpers (`reasoning_effort == "none"` with
+///   `max_tokens` or `max_completion_tokens <= 256`).
+///
+/// Sticky affinity hierarchy (ALWAYS salted with `account_uuid` via
+/// HMAC-SHA256 so two tenants never correlate onto the same DP rank):
+/// 1. Responses API `conversation_id`
+/// 2. Non-empty request `prompt_cache_key`
+/// 3. SHA-256 of the leading conversation prefix (first system/developer
+///    message + first non-system message, bounded to 8 KiB each) so Turn 1 and
+///    Turn 2..N of the same Chat Completions session hit the same rank while
+///    concurrent sessions of the same account spread across ranks
+/// 4. Account UUID fallback
+pub(crate) fn select_data_parallel_rank(
+    instance: MapleInstanceId,
+    account_uuid: Uuid,
+    surface: InferenceSurface,
+    workload_class: WorkloadClass,
+    conversation_id: Option<Uuid>,
+    request_body: &serde_json::Value,
+) -> Option<u8> {
+    let dp_ranks = endpoint(instance).dp_ranks.filter(|&ranks| ranks > 1)?;
+    if workload_class == WorkloadClass::Background || surface == InferenceSurface::Internal {
+        return None;
+    }
+    let body_obj = request_body.as_object();
+    if body_obj.is_some_and(is_stateless_tiny_helper) {
+        return None;
+    }
+
+    let key = if let Some(conversation_id) = conversation_id {
+        DpRoutingKey::ConversationId(conversation_id)
+    } else if let Some(cache_key) = body_obj
+        .and_then(|obj| obj.get("prompt_cache_key"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        DpRoutingKey::PromptCacheKey(cache_key)
+    } else if let Some(prefix_hash) = body_obj.and_then(leading_messages_prefix_hash) {
+        DpRoutingKey::PrefixHash(prefix_hash)
+    } else {
+        DpRoutingKey::AccountOnly
+    };
+
+    Some(derive_dp_rank(account_uuid, &key, dp_ranks))
+}
+
+fn is_stateless_tiny_helper(body: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let thinking_off = body
+        .get("reasoning_effort")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|effort| effort.eq_ignore_ascii_case("none"));
+    if !thinking_off {
+        return false;
+    }
+    let token_cap = body
+        .get("max_completion_tokens")
+        .or_else(|| body.get("max_tokens"))
+        .and_then(serde_json::Value::as_u64);
+    token_cap.is_some_and(|cap| cap <= STATELESS_TINY_HELPER_MAX_TOKENS)
+}
+
+fn leading_messages_prefix_hash(
+    body: &serde_json::Map<String, serde_json::Value>,
+) -> Option<[u8; 32]> {
+    let messages = body.get("messages")?.as_array()?;
+    let mut first_system: Option<&serde_json::Map<String, serde_json::Value>> = None;
+    let mut first_non_system: Option<&serde_json::Map<String, serde_json::Value>> = None;
+
+    for message in messages {
+        let Some(obj) = message.as_object() else {
+            continue;
+        };
+        let role = obj
+            .get("role")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if matches!(role, "system" | "developer") {
+            if first_system.is_none() && first_non_system.is_none() {
+                first_system = Some(obj);
+            }
+        } else {
+            first_non_system = Some(obj);
+            break;
+        }
+    }
+
+    // Require at least one non-system message so different chats sharing the
+    // same app system prompt spread across ranks; fall back to account-only
+    // if the payload has no non-system turn yet.
+    let first_non_system = first_non_system?;
+    let mut hasher = Sha256::new();
+    for msg in first_system
+        .into_iter()
+        .chain(std::iter::once(first_non_system))
+    {
+        let role = msg
+            .get("role")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        hasher.update(role.as_bytes());
+        hasher.update([0]);
+        let mut remaining = MAX_DP_PREFIX_HASH_BYTES_PER_MESSAGE;
+        if let Some(content) = msg.get("content") {
+            hash_content_bounded(&mut hasher, content, &mut remaining);
+        }
+        hasher.update([0xff]);
+    }
+    Some(hasher.finalize().into())
+}
+
+fn hash_content_bounded(hasher: &mut Sha256, content: &serde_json::Value, remaining: &mut usize) {
+    if *remaining == 0 {
+        return;
+    }
+    match content {
+        serde_json::Value::String(text) => {
+            let take = text.len().min(*remaining);
+            hasher.update(&text.as_bytes()[..take]);
+            *remaining -= take;
+        }
+        serde_json::Value::Array(parts) => {
+            for part in parts {
+                if *remaining == 0 {
+                    break;
+                }
+                if let Some(obj) = part.as_object() {
+                    if let Some(text) = obj.get("text").and_then(serde_json::Value::as_str) {
+                        let take = text.len().min(*remaining);
+                        hasher.update(&text.as_bytes()[..take]);
+                        *remaining -= take;
+                    } else if let Some(part_type) =
+                        obj.get("type").and_then(serde_json::Value::as_str)
+                    {
+                        let take = part_type.len().min(*remaining);
+                        hasher.update(&part_type.as_bytes()[..take]);
+                        *remaining -= take;
+                    }
+                } else if let Some(text) = part.as_str() {
+                    let take = text.len().min(*remaining);
+                    hasher.update(&text.as_bytes()[..take]);
+                    *remaining -= take;
+                }
+                hasher.update([0x1f]);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn derive_dp_rank(account_uuid: Uuid, key: &DpRoutingKey<'_>, dp_ranks: u8) -> u8 {
+    let mut hmac = HmacSha256::new_from_slice(MAPLE_DP_RANK_V1_LABEL)
+        .expect("HMAC-SHA256 accepts keys of any length");
+    hmac.update(account_uuid.as_bytes());
+    hmac.update(&[0]);
+    match key {
+        DpRoutingKey::ConversationId(id) => {
+            hmac.update(b"conv\0");
+            hmac.update(id.as_bytes());
+        }
+        DpRoutingKey::PromptCacheKey(cache_key) => {
+            hmac.update(b"cache_key\0");
+            hmac.update(cache_key.as_bytes());
+        }
+        DpRoutingKey::PrefixHash(hash) => {
+            hmac.update(b"prefix\0");
+            hmac.update(hash);
+        }
+        DpRoutingKey::AccountOnly => {
+            hmac.update(b"account\0");
+        }
+    }
+    let digest = hmac.finalize().into_bytes();
+    let sample = u64::from_be_bytes(digest[..8].try_into().expect("SHA-256 digest is 32 bytes"));
+    (sample % u64::from(dp_ranks)) as u8
+}
+
+enum ReleasePin {
+    /// Legacy `attestation-collaterals/v2` GitHub release pin (i01/i02).
+    LegacyV2 {
+        repo: &'static str,
+        tag: &'static str,
+        digest: &'static str,
+        /// The AMD SEV-SNP launch measurement of the release. Every guest is an
+        /// AMD host; a TDX guest is never approved, so no TDX registers are pinned.
+        snp_launch: &'static str,
+    },
+    /// `attestation-collaterals/v3` embedded canonical config pin (0.15.9+gpu
+    /// deployments such as i03/i04). The verifier binds `HOST_DATA` to
+    /// `canonical_config`, verifies the CVM runtime manifest, and authenticates
+    /// every container image's GHCR Sigstore provenance from the config itself.
+    EmbeddedConfigV3 {
+        /// Versioned config identity in `/org/project/revision` form.
+        name: &'static str,
+        /// Exact canonical JSON bytes of the deployed `tinfoil-config.json`.
+        canonical_config: &'static [u8],
+        /// Lowercase SHA-256 hex digest of `canonical_config` (`HOST_DATA`).
+        config_digest: &'static str,
+        /// Pinned Tinfoil CVM runtime repository (`tinfoilsh/cvmimage`).
+        runtime_repo: &'static str,
+        /// Pinned Tinfoil CVM runtime tag (e.g. `v0.15.9`).
+        runtime_tag: &'static str,
+        /// Lowercase SHA-256 hex digest of the runtime manifest.
+        runtime_digest: &'static str,
+        /// The AMD SEV-SNP launch measurement of the release. TDX is never approved.
+        snp_launch: &'static str,
+    },
+}
+
+// Keep each guest's release pins independent, even while replicas run the same
 // artifact. A staged i02 update must never broaden i01's attestation policy.
 // These identify the published artifact and its launch measurement, not a
 // cached live quote. Remove retired entries after rollout completes.
 // i01 serves uncensored DeepSeek; i02 independently serves uncensored Inkling 2 Small.
-const I01_CURRENT_RELEASE: ReleasePin = ReleasePin {
+const I01_CURRENT_RELEASE: ReleasePin = ReleasePin::LegacyV2 {
     repo: "MaplePrivacyLabs/inference-deepseek-uncensored",
     tag: "v0.1.0+b300",
     digest: "6a8e906bc31caaccf5b6bbe84dec99c7213ec1d77aa360df464d531744590ac2",
@@ -161,21 +420,101 @@ const I01_CURRENT_RELEASE: ReleasePin = ReleasePin {
 // (`benthecarman/Inkling-2-Small-uncensored@71d34fec...`) as `inkling-2-small-uncensored`.
 // It is the only release i02 may run, and it belongs to no other guest. Former stock
 // DeepSeek releases must not become eligible through this route.
-const I02_CURRENT_RELEASE: ReleasePin = ReleasePin {
+const I02_CURRENT_RELEASE: ReleasePin = ReleasePin::LegacyV2 {
     repo: "MaplePrivacyLabs/inference-inkling-2-small-uncensored",
     tag: "v0.9.0",
     digest: "125582e8bae4fb92151672292d0450e7c408051e5544d7bede54e958935a9959",
     snp_launch: "609994ed5c7bd6afaa95fc08eef6d8627c4830347dfa914c0612f9775c84b3795d3fc3cf952361d5ac784bb1d12be305",
 };
 
-/// One release a guest may run: the repository that published it, the exact
-/// artifact, and the launch measurement the hardware must report.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ApprovedRelease {
-    repo: &'static str,
-    tag: &'static str,
-    digest: &'static str,
-    snp_launch: Register,
+// Dedicated 4x B300 DEP4 (`TP1+DP4+EP4`) release serving
+// `deepseek-ai/DeepSeek-V4.1-Flash-1214` as `deepseek-v4-1-flash-1214`
+// (`MaplePrivacyLabs/inference-deepseek@v0.2.0`, `cvm-version: 0.15.9+gpu`).
+// i03 and i04 hold separate pins so a staged update on one never widens the other.
+const I03_CURRENT_RELEASE: ReleasePin = ReleasePin::EmbeddedConfigV3 {
+    name: "/mapleprivacylabs/inference-deepseek/v0.2.0",
+    canonical_config: include_bytes!(
+        "maple_inference_configs/inference-deepseek-v0.2.0.canonical.json"
+    ),
+    config_digest: "64f6dac80d8f27e5b04876dcd3efb4176de5eb38761ae6230cc030e12d004b02",
+    runtime_repo: "tinfoilsh/cvmimage",
+    runtime_tag: "v0.15.9",
+    runtime_digest: "f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c",
+    snp_launch: "12d98a61423b818fe31df99ebc4b952a235e087e0c0d8bf3febb7a0aaa9b37b722589f7ac060b9d140236963553680a4",
+};
+
+const I04_CURRENT_RELEASE: ReleasePin = ReleasePin::EmbeddedConfigV3 {
+    name: "/mapleprivacylabs/inference-deepseek/v0.2.0",
+    canonical_config: include_bytes!(
+        "maple_inference_configs/inference-deepseek-v0.2.0.canonical.json"
+    ),
+    config_digest: "64f6dac80d8f27e5b04876dcd3efb4176de5eb38761ae6230cc030e12d004b02",
+    runtime_repo: "tinfoilsh/cvmimage",
+    runtime_tag: "v0.15.9",
+    runtime_digest: "f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c",
+    snp_launch: "12d98a61423b818fe31df99ebc4b952a235e087e0c0d8bf3febb7a0aaa9b37b722589f7ac060b9d140236963553680a4",
+};
+
+/// One release a guest may run: either a legacy V2 GitHub release or a V3
+/// embedded canonical config, together with the launch measurement the hardware
+/// must report.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum ApprovedRelease {
+    LegacyV2 {
+        repo: &'static str,
+        tag: &'static str,
+        digest: &'static str,
+        snp_launch: Register,
+    },
+    EmbeddedConfigV3 {
+        name: &'static str,
+        canonical_config: &'static [u8],
+        config_digest: &'static str,
+        runtime_repo: &'static str,
+        runtime_tag: &'static str,
+        runtime_digest: &'static str,
+        snp_launch: Register,
+    },
+}
+
+impl fmt::Debug for ApprovedRelease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LegacyV2 {
+                repo,
+                tag,
+                digest,
+                snp_launch,
+            } => f
+                .debug_struct("LegacyV2")
+                .field("repo", repo)
+                .field("tag", tag)
+                .field("digest", digest)
+                .field("snp_launch", snp_launch)
+                .finish(),
+            Self::EmbeddedConfigV3 {
+                name,
+                canonical_config,
+                config_digest,
+                runtime_repo,
+                runtime_tag,
+                runtime_digest,
+                snp_launch,
+            } => f
+                .debug_struct("EmbeddedConfigV3")
+                .field("name", name)
+                .field(
+                    "canonical_config",
+                    &format_args!("[{} bytes]", canonical_config.len()),
+                )
+                .field("config_digest", config_digest)
+                .field("runtime_repo", runtime_repo)
+                .field("runtime_tag", runtime_tag)
+                .field("runtime_digest", runtime_digest)
+                .field("snp_launch", snp_launch)
+                .finish(),
+        }
+    }
 }
 
 /// The complete set of releases one guest may run. It is built once from the
@@ -195,60 +534,188 @@ pub(crate) struct InvalidMaplePolicy;
 #[error("verified release is not approved for this guest")]
 pub(crate) struct ReleaseNotApproved;
 
+fn is_lower_hex_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_versioned_config_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('/') else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    let (Some(org), Some(project), Some(rev), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let is_slug = |part: &str| {
+        !part.is_empty()
+            && part.len() <= 63
+            && part.split('-').all(|group| {
+                !group.is_empty()
+                    && group
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+            })
+    };
+    let is_revision = !rev.is_empty()
+        && rev.len() <= 128
+        && rev
+            .bytes()
+            .next()
+            .is_some_and(|first| first.is_ascii_alphanumeric())
+        && rev
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    is_slug(org) && is_slug(project) && is_revision
+}
+
 impl MaplePolicy {
     fn new(
         pins: impl IntoIterator<Item = &'static ReleasePin>,
     ) -> Result<Self, InvalidMaplePolicy> {
         let approved = pins
             .into_iter()
-            .map(|pin| {
-                let well_formed = !pin.repo.is_empty()
-                    && !pin.tag.is_empty()
-                    && pin.digest.len() == 64
-                    && pin
-                        .digest
-                        .bytes()
-                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
-                let snp_launch = pin.snp_launch.parse::<Register>();
-                match (well_formed, snp_launch) {
-                    (true, Ok(snp_launch)) => Ok(ApprovedRelease {
-                        repo: pin.repo,
-                        tag: pin.tag,
-                        digest: pin.digest,
-                        snp_launch,
-                    }),
-                    _ => Err(InvalidMaplePolicy),
+            .map(|pin| match pin {
+                ReleasePin::LegacyV2 {
+                    repo,
+                    tag,
+                    digest,
+                    snp_launch,
+                } => {
+                    let well_formed =
+                        !repo.is_empty() && !tag.is_empty() && is_lower_hex_sha256(digest);
+                    let snp_launch = snp_launch.parse::<Register>();
+                    match (well_formed, snp_launch) {
+                        (true, Ok(snp_launch)) => Ok(ApprovedRelease::LegacyV2 {
+                            repo,
+                            tag,
+                            digest,
+                            snp_launch,
+                        }),
+                        _ => Err(InvalidMaplePolicy),
+                    }
+                }
+                ReleasePin::EmbeddedConfigV3 {
+                    name,
+                    canonical_config,
+                    config_digest,
+                    runtime_repo,
+                    runtime_tag,
+                    runtime_digest,
+                    snp_launch,
+                } => {
+                    let digest_matches_bytes = !canonical_config.is_empty()
+                        && is_lower_hex_sha256(config_digest)
+                        && hex::encode(Sha256::digest(canonical_config)) == *config_digest;
+                    let well_formed = is_versioned_config_name(name)
+                        && digest_matches_bytes
+                        && !runtime_repo.is_empty()
+                        && !runtime_tag.is_empty()
+                        && is_lower_hex_sha256(runtime_digest);
+                    let snp_launch = snp_launch.parse::<Register>();
+                    match (well_formed, snp_launch) {
+                        (true, Ok(snp_launch)) => Ok(ApprovedRelease::EmbeddedConfigV3 {
+                            name,
+                            canonical_config,
+                            config_digest,
+                            runtime_repo,
+                            runtime_tag,
+                            runtime_digest,
+                            snp_launch,
+                        }),
+                        _ => Err(InvalidMaplePolicy),
+                    }
                 }
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self { approved })
     }
 
-    /// The repositories to verify the guest against, in approval order and
-    /// without repeats. The verifier pins one repository per attempt.
+    /// Trust configurations to attempt when verifying this guest, in approval
+    /// order and without duplicates. Legacy V2 releases use `Trust::repo`; V3
+    /// embedded-config releases use `Trust::EmbeddedConfig`.
+    pub(crate) fn trust_modes(&self) -> Vec<Trust> {
+        let mut seen_repos: Vec<&'static str> = Vec::new();
+        let mut seen_configs: Vec<(&'static str, &'static str)> = Vec::new();
+        let mut modes = Vec::new();
+        for release in &self.approved {
+            match release {
+                ApprovedRelease::LegacyV2 { repo, .. } => {
+                    if !seen_repos.contains(repo) {
+                        seen_repos.push(*repo);
+                        modes.push(Trust::repo(*repo));
+                    }
+                }
+                ApprovedRelease::EmbeddedConfigV3 {
+                    name,
+                    canonical_config,
+                    config_digest,
+                    ..
+                } => {
+                    let key = (*name, *config_digest);
+                    if !seen_configs.contains(&key) {
+                        seen_configs.push(key);
+                        modes.push(Trust::EmbeddedConfig {
+                            name: Some((*name).to_owned()),
+                            bytes: canonical_config.to_vec(),
+                        });
+                    }
+                }
+            }
+        }
+        modes
+    }
+
+    /// Legacy V2 repositories in approval order, without duplicates.
+    #[cfg(test)]
     pub(crate) fn repos(&self) -> Vec<&'static str> {
         let mut repos = Vec::new();
         for release in &self.approved {
-            if !repos.contains(&release.repo) {
-                repos.push(release.repo);
+            if let ApprovedRelease::LegacyV2 { repo, .. } = release {
+                if !repos.contains(repo) {
+                    repos.push(*repo);
+                }
             }
         }
         repos
     }
 
-    /// Accept a verification only when repository, tag, digest and the
-    /// launch measurement the hardware signed all belong to one approved
-    /// release. Fields of two different releases never combine.
+    /// Accept a verification only when the complete identity tuple and the
+    /// SEV-SNP launch measurement the hardware signed all belong to one
+    /// approved release. Fields of two different releases never combine, and
+    /// V2 and V3 documents never cross-match.
     pub(crate) fn check(&self, verified: &VerifiedFacts) -> Result<(), ReleaseNotApproved> {
         let Measurement::SevSnp { launch } = verified.enclave_measurement() else {
             return Err(ReleaseNotApproved);
         };
-        self.check_identity(
-            verified.config_repo(),
-            verified.code_tag(),
-            verified.code_digest(),
-            launch,
-        )
+        if let Some(config) = verified.config() {
+            let Some(runtime) = verified.runtime() else {
+                return Err(ReleaseNotApproved);
+            };
+            self.check_embedded_v3_identity(
+                config.source,
+                config.name.as_deref(),
+                &config.digest,
+                runtime.repo.as_deref(),
+                runtime.tag.as_deref(),
+                &runtime.digest,
+                verified.config_repo(),
+                verified.code_tag(),
+                verified.code_digest(),
+                launch,
+            )
+        } else {
+            self.check_identity(
+                verified.config_repo(),
+                verified.code_tag(),
+                verified.code_digest(),
+                launch,
+            )
+        }
     }
 
     fn check_identity(
@@ -261,11 +728,73 @@ impl MaplePolicy {
         let digest = digest.strip_prefix("sha256:").unwrap_or(digest);
         self.approved
             .iter()
-            .any(|release| {
-                release.repo == repo
-                    && release.tag == tag
-                    && release.digest == digest
-                    && release.snp_launch == *snp_launch
+            .any(|release| match release {
+                ApprovedRelease::LegacyV2 {
+                    repo: approved_repo,
+                    tag: approved_tag,
+                    digest: approved_digest,
+                    snp_launch: approved_launch,
+                } => {
+                    *approved_repo == repo
+                        && *approved_tag == tag
+                        && *approved_digest == digest
+                        && approved_launch == snp_launch
+                }
+                ApprovedRelease::EmbeddedConfigV3 { .. } => false,
+            })
+            .then_some(())
+            .ok_or(ReleaseNotApproved)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_embedded_v3_identity(
+        &self,
+        config_source: ReferenceSource,
+        config_name: Option<&str>,
+        config_digest: &str,
+        runtime_repo: Option<&str>,
+        runtime_tag: Option<&str>,
+        runtime_digest: &str,
+        verified_repo: &str,
+        verified_tag: &str,
+        verified_digest: &str,
+        snp_launch: &Register,
+    ) -> Result<(), ReleaseNotApproved> {
+        if config_source != ReferenceSource::Embedded {
+            return Err(ReleaseNotApproved);
+        }
+        let config_digest = config_digest
+            .strip_prefix("sha256:")
+            .unwrap_or(config_digest);
+        let runtime_digest = runtime_digest
+            .strip_prefix("sha256:")
+            .unwrap_or(runtime_digest);
+        let verified_digest = verified_digest
+            .strip_prefix("sha256:")
+            .unwrap_or(verified_digest);
+        self.approved
+            .iter()
+            .any(|release| match release {
+                ApprovedRelease::EmbeddedConfigV3 {
+                    name: approved_name,
+                    config_digest: approved_config_digest,
+                    runtime_repo: approved_runtime_repo,
+                    runtime_tag: approved_runtime_tag,
+                    runtime_digest: approved_runtime_digest,
+                    snp_launch: approved_launch,
+                    ..
+                } => {
+                    config_name == Some(*approved_name)
+                        && *approved_config_digest == config_digest
+                        && runtime_repo == Some(*approved_runtime_repo)
+                        && runtime_tag == Some(*approved_runtime_tag)
+                        && *approved_runtime_digest == runtime_digest
+                        && *approved_runtime_repo == verified_repo
+                        && *approved_runtime_tag == verified_tag
+                        && *approved_runtime_digest == verified_digest
+                        && approved_launch == snp_launch
+                }
+                ApprovedRelease::LegacyV2 { .. } => false,
             })
             .then_some(())
             .ok_or(ReleaseNotApproved)
@@ -293,6 +822,19 @@ pub(crate) fn empty_policy_for_test() -> MaplePolicy {
     MaplePolicy {
         approved: Vec::new(),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn unpinned_endpoint_for_test() -> &'static MapleEndpoint {
+    static UNPINNED: MapleEndpoint = MapleEndpoint {
+        instance: MapleInstanceId::I04,
+        host: "i04.tfinf.maple.ai",
+        base_url: "https://i04.tfinf.maple.ai",
+        dp_ranks: Some(4),
+        current_release: None,
+        staged_releases: &[],
+    };
+    &UNPINNED
 }
 
 #[cfg(test)]
@@ -529,14 +1071,43 @@ mod tests {
     }
 
     fn approves(policy: &MaplePolicy, pin: &ReleasePin) -> bool {
-        policy
-            .check_identity(
-                pin.repo,
-                pin.tag,
-                pin.digest,
-                &pin.snp_launch.parse().expect("test launch measurement"),
-            )
-            .is_ok()
+        match pin {
+            ReleasePin::LegacyV2 {
+                repo,
+                tag,
+                digest,
+                snp_launch,
+            } => policy
+                .check_identity(
+                    repo,
+                    tag,
+                    digest,
+                    &snp_launch.parse().expect("test launch measurement"),
+                )
+                .is_ok(),
+            ReleasePin::EmbeddedConfigV3 {
+                name,
+                config_digest,
+                runtime_repo,
+                runtime_tag,
+                runtime_digest,
+                snp_launch,
+                ..
+            } => policy
+                .check_embedded_v3_identity(
+                    ReferenceSource::Embedded,
+                    Some(name),
+                    config_digest,
+                    Some(runtime_repo),
+                    Some(runtime_tag),
+                    runtime_digest,
+                    runtime_repo,
+                    runtime_tag,
+                    runtime_digest,
+                    &snp_launch.parse().expect("test launch measurement"),
+                )
+                .is_ok(),
+        }
     }
 
     #[test]
@@ -546,25 +1117,54 @@ mod tests {
             let endpoint = endpoint(instance);
             assert_eq!(endpoint.instance, instance);
             assert!(hosts.insert(endpoint.host));
-            if instance == MapleInstanceId::I03 {
-                assert!(endpoint.current_release.is_none(), "{}", endpoint.host);
-                assert!(endpoint.staged_releases.is_empty(), "{}", endpoint.host);
-                assert!(matches!(endpoint.direct_policy(), Ok(None)));
+            if matches!(instance, MapleInstanceId::I03 | MapleInstanceId::I04) {
+                assert_eq!(endpoint.dp_ranks, Some(4), "{}", endpoint.host);
             } else {
-                assert!(endpoint.current_release.is_some(), "{}", endpoint.host);
-                let policy = endpoint
-                    .direct_policy()
-                    .expect("compiled current/staged pins must form a valid policy")
-                    .expect("pinned guest is configured");
-                let serialized = format!("{policy:?}");
-                for pin in pins(endpoint) {
-                    assert!(serialized.contains(pin.repo));
-                    assert!(serialized.contains(pin.tag));
-                    assert!(serialized.contains(pin.digest));
-                    assert!(serialized.contains(pin.snp_launch));
-                    assert!(approves(&policy, pin));
-                    assert!(policy.repos().contains(&pin.repo));
+                assert_eq!(endpoint.dp_ranks, None, "{}", endpoint.host);
+            }
+            assert!(endpoint.current_release.is_some(), "{}", endpoint.host);
+            let policy = endpoint
+                .direct_policy()
+                .expect("compiled current/staged pins must form a valid policy")
+                .expect("pinned guest is configured");
+            let serialized = format!("{policy:?}");
+            for pin in pins(endpoint) {
+                match pin {
+                    ReleasePin::LegacyV2 {
+                        repo,
+                        tag,
+                        digest,
+                        snp_launch,
+                    } => {
+                        assert!(serialized.contains(repo));
+                        assert!(serialized.contains(tag));
+                        assert!(serialized.contains(digest));
+                        assert!(serialized.contains(snp_launch));
+                        assert!(policy.repos().contains(repo));
+                    }
+                    ReleasePin::EmbeddedConfigV3 {
+                        name,
+                        canonical_config,
+                        config_digest,
+                        runtime_repo,
+                        runtime_tag,
+                        runtime_digest,
+                        snp_launch,
+                    } => {
+                        assert!(serialized.contains(name));
+                        assert!(serialized.contains(config_digest));
+                        assert!(serialized.contains(runtime_repo));
+                        assert!(serialized.contains(runtime_tag));
+                        assert!(serialized.contains(runtime_digest));
+                        assert!(serialized.contains(snp_launch));
+                        assert!(serialized.contains(&format!("[{} bytes]", canonical_config.len())));
+                        // Raw config bytes are never dumped into Debug logs.
+                        assert!(!serialized.contains("docker-compose"));
+                        assert!(policy.repos().is_empty());
+                        assert_eq!(policy.trust_modes().len(), 1);
+                    }
                 }
+                assert!(approves(&policy, pin));
             }
             let url = reqwest::Url::parse(endpoint.base_url).unwrap();
             assert_eq!(url.scheme(), "https");
@@ -575,18 +1175,20 @@ mod tests {
         assert_eq!(endpoint(MapleInstanceId::I01).host, "i01.tfinf.maple.ai");
         assert_eq!(endpoint(MapleInstanceId::I02).host, "i02.tfinf.maple.ai");
         assert_eq!(endpoint(MapleInstanceId::I03).host, "i03.tfinf.maple.ai");
+        assert_eq!(endpoint(MapleInstanceId::I04).host, "i04.tfinf.maple.ai");
         assert_eq!(
             endpoint(MapleInstanceId::I03).base_url,
             "https://i03.tfinf.maple.ai"
+        );
+        assert_eq!(
+            endpoint(MapleInstanceId::I04).base_url,
+            "https://i04.tfinf.maple.ai"
         );
     }
 
     #[test]
     fn guest_without_an_approved_release_has_no_network_policy() {
-        let unpinned = endpoint(MapleInstanceId::I03);
-        assert_eq!(unpinned.instance, MapleInstanceId::I03);
-        assert_eq!(unpinned.host, "i03.tfinf.maple.ai");
-        assert_eq!(unpinned.base_url, "https://i03.tfinf.maple.ai");
+        let unpinned = unpinned_endpoint_for_test();
         assert!(unpinned.current_release.is_none());
         assert!(unpinned.staged_releases.is_empty());
         assert!(pins(unpinned).is_empty());
@@ -595,29 +1197,46 @@ mod tests {
         // An empty set is never a policy that approves everything.
         let empty = empty_policy_for_test();
         assert!(empty.repos().is_empty());
+        assert!(empty.trust_modes().is_empty());
         for instance in MapleInstanceId::ALL {
             for pin in pins(endpoint(instance)) {
                 assert!(!approves(&empty, pin));
             }
         }
-        // Pins compiled for the other guests remain active and do not reach i03.
-        for instance in [MapleInstanceId::I01, MapleInstanceId::I02] {
+        // All compiled production guests have active policies.
+        for instance in MapleInstanceId::ALL {
             assert!(endpoint(instance).direct_policy().unwrap().is_some());
         }
-        assert!(matches!(unpinned.direct_policy(), Ok(None)));
 
         // Only the empty set is unconfigured: a staged release alone is a policy.
         // Synthetic release identity is local to this test; no endpoint uses it.
-        const I03_TEST_STAGE: ReleasePin = ReleasePin {
+        let ReleasePin::LegacyV2 {
+            digest: i02_digest,
+            snp_launch: i02_launch,
+            ..
+        } = I02_CURRENT_RELEASE
+        else {
+            panic!("i02 uses LegacyV2");
+        };
+        const I03_TEST_STAGE: ReleasePin = ReleasePin::LegacyV2 {
             repo: "MaplePrivacyLabs/test-i03-only-stage",
             tag: "test-i03-only-stage",
-            digest: I02_CURRENT_RELEASE.digest,
-            snp_launch: I02_CURRENT_RELEASE.snp_launch,
+            digest: "125582e8bae4fb92151672292d0450e7c408051e5544d7bede54e958935a9959",
+            snp_launch: "609994ed5c7bd6afaa95fc08eef6d8627c4830347dfa914c0612f9775c84b3795d3fc3cf952361d5ac784bb1d12be305",
         };
+        assert_eq!(
+            i02_digest,
+            "125582e8bae4fb92151672292d0450e7c408051e5544d7bede54e958935a9959"
+        );
+        assert_eq!(
+            i02_launch,
+            "609994ed5c7bd6afaa95fc08eef6d8627c4830347dfa914c0612f9775c84b3795d3fc3cf952361d5ac784bb1d12be305"
+        );
         const STAGED_ONLY_I03_ENDPOINT: MapleEndpoint = MapleEndpoint {
             instance: MapleInstanceId::I03,
             host: "i03.tfinf.maple.ai",
             base_url: "https://i03.tfinf.maple.ai",
+            dp_ranks: Some(4),
             current_release: None,
             staged_releases: &[I03_TEST_STAGE],
         };
@@ -631,52 +1250,67 @@ mod tests {
     }
 
     #[test]
-    fn i03_is_unpinned_and_retired_ergo_pin_is_not_approved_anywhere() {
-        let i03 = endpoint(MapleInstanceId::I03);
-        assert_eq!(i03.host, "i03.tfinf.maple.ai");
-        assert!(i03.current_release.is_none());
-        assert!(i03.staged_releases.is_empty());
-        assert!(matches!(i03.direct_policy(), Ok(None)));
+    fn i03_and_i04_approve_only_deepseek_v0_2_0_and_retired_ergo_is_not_approved_anywhere() {
+        for instance in [MapleInstanceId::I03, MapleInstanceId::I04] {
+            let policy = policy_for(endpoint(instance));
+            assert_eq!(policy.approved.len(), 1);
+            assert!(approves(&policy, &I03_CURRENT_RELEASE));
+            assert!(approves(&policy, &I04_CURRENT_RELEASE));
+            assert!(!approves(&policy, &I01_CURRENT_RELEASE));
+            assert!(!approves(&policy, &I02_CURRENT_RELEASE));
+        }
 
-        const RETIRED_ERGO_RELEASE: ReleasePin = ReleasePin {
+        const RETIRED_ERGO_RELEASE: ReleasePin = ReleasePin::LegacyV2 {
             repo: "MaplePrivacyLabs/inference-ergo",
             tag: "v0.2.0",
             digest: "8bd7f560a241347cb29753994b7ba54e01e14e5c01c1bb9b54d169bc96171d38",
             snp_launch: "df4d9565e1d155676493b5ac355ed3348c02d7da4584bb8fdc84a8e0cba891db306903df6e5b083c070ee366c599daa2",
         };
-        for other in [MapleInstanceId::I01, MapleInstanceId::I02] {
-            let policy = policy_for(endpoint(other));
-            assert!(!policy.approved.is_empty(), "{other:?}");
-            assert!(!approves(&policy, &RETIRED_ERGO_RELEASE), "{other:?}");
+        for instance in MapleInstanceId::ALL {
+            let policy = policy_for(endpoint(instance));
+            assert!(!policy.approved.is_empty(), "{instance:?}");
+            assert!(!approves(&policy, &RETIRED_ERGO_RELEASE), "{instance:?}");
         }
     }
 
     #[test]
     fn a_release_is_approved_only_as_a_whole() {
         let policy = policy_for(endpoint(MapleInstanceId::I02));
-        let pin = &I02_CURRENT_RELEASE;
-        let launch: Register = pin.snp_launch.parse().unwrap();
-        let other_launch: Register = I01_CURRENT_RELEASE.snp_launch.parse().unwrap();
+        let ReleasePin::LegacyV2 {
+            repo: pin_repo,
+            tag: pin_tag,
+            digest: pin_digest,
+            snp_launch: pin_launch,
+        } = I02_CURRENT_RELEASE
+        else {
+            panic!("i02 uses LegacyV2");
+        };
+        let ReleasePin::LegacyV2 {
+            repo: i01_repo,
+            digest: i01_digest,
+            snp_launch: i01_launch,
+            ..
+        } = I01_CURRENT_RELEASE
+        else {
+            panic!("i01 uses LegacyV2");
+        };
+        let launch: Register = pin_launch.parse().unwrap();
+        let other_launch: Register = i01_launch.parse().unwrap();
 
         assert!(policy
-            .check_identity(pin.repo, pin.tag, pin.digest, &launch)
+            .check_identity(pin_repo, pin_tag, pin_digest, &launch)
             .is_ok());
         // The verifier may report the digest with its algorithm prefix.
         assert!(policy
-            .check_identity(
-                pin.repo,
-                pin.tag,
-                &format!("sha256:{}", pin.digest),
-                &launch
-            )
+            .check_identity(pin_repo, pin_tag, &format!("sha256:{pin_digest}"), &launch)
             .is_ok());
 
         for (repo, tag, digest, launch) in [
-            (I01_CURRENT_RELEASE.repo, pin.tag, pin.digest, &launch),
-            (pin.repo, "v0.1.1", pin.digest, &launch),
-            (pin.repo, pin.tag, I01_CURRENT_RELEASE.digest, &launch),
-            (pin.repo, pin.tag, pin.digest, &other_launch),
-            (pin.repo, pin.tag, "", &launch),
+            (i01_repo, pin_tag, pin_digest, &launch),
+            (pin_repo, "v0.1.1", pin_digest, &launch),
+            (pin_repo, pin_tag, i01_digest, &launch),
+            (pin_repo, pin_tag, pin_digest, &other_launch),
+            (pin_repo, pin_tag, "", &launch),
             ("", "", "", &launch),
         ] {
             assert_eq!(
@@ -688,43 +1322,418 @@ mod tests {
 
     #[test]
     fn malformed_pins_are_a_policy_error_and_no_pins_are_no_policy() {
-        const BAD_LAUNCH: ReleasePin = ReleasePin {
-            repo: I02_CURRENT_RELEASE.repo,
-            tag: I02_CURRENT_RELEASE.tag,
-            digest: I02_CURRENT_RELEASE.digest,
+        const BAD_LAUNCH: ReleasePin = ReleasePin::LegacyV2 {
+            repo: "MaplePrivacyLabs/inference-inkling-2-small-uncensored",
+            tag: "v0.9.0",
+            digest: "125582e8bae4fb92151672292d0450e7c408051e5544d7bede54e958935a9959",
             snp_launch: "not-a-measurement",
         };
-        const BAD_DIGEST: ReleasePin = ReleasePin {
-            repo: I02_CURRENT_RELEASE.repo,
-            tag: I02_CURRENT_RELEASE.tag,
+        const BAD_DIGEST: ReleasePin = ReleasePin::LegacyV2 {
+            repo: "MaplePrivacyLabs/inference-inkling-2-small-uncensored",
+            tag: "v0.9.0",
             digest: "sha256:4bc5f2119cb55e125c9cc5c57e3fe120df98f8145dc675c8d201ac01882989ec",
-            snp_launch: I02_CURRENT_RELEASE.snp_launch,
+            snp_launch: "609994ed5c7bd6afaa95fc08eef6d8627c4830347dfa914c0612f9775c84b3795d3fc3cf952361d5ac784bb1d12be305",
         };
-        const NO_REPO: ReleasePin = ReleasePin {
+        const NO_REPO: ReleasePin = ReleasePin::LegacyV2 {
             repo: "",
-            tag: I02_CURRENT_RELEASE.tag,
-            digest: I02_CURRENT_RELEASE.digest,
-            snp_launch: I02_CURRENT_RELEASE.snp_launch,
+            tag: "v0.9.0",
+            digest: "125582e8bae4fb92151672292d0450e7c408051e5544d7bede54e958935a9959",
+            snp_launch: "609994ed5c7bd6afaa95fc08eef6d8627c4830347dfa914c0612f9775c84b3795d3fc3cf952361d5ac784bb1d12be305",
         };
-        for pin in [&BAD_LAUNCH, &BAD_DIGEST, &NO_REPO] {
+        const V3_BYTES: &[u8] = br#"{"cvm-version":"0.15.9+gpu@sha256:f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c"}"#;
+        const V3_BAD_CONFIG_DIGEST: ReleasePin = ReleasePin::EmbeddedConfigV3 {
+            name: "/MaplePrivacyLabs/inference-deepseek/v0.2.0",
+            canonical_config: V3_BYTES,
+            // Valid hex, but does NOT match SHA-256(V3_BYTES).
+            config_digest: "0000000000000000000000000000000000000000000000000000000000000000",
+            runtime_repo: "tinfoilsh/cvmimage",
+            runtime_tag: "v0.15.9",
+            runtime_digest: "f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c",
+            snp_launch: "609994ed5c7bd6afaa95fc08eef6d8627c4830347dfa914c0612f9775c84b3795d3fc3cf952361d5ac784bb1d12be305",
+        };
+        const V3_BAD_NAME: ReleasePin = ReleasePin::EmbeddedConfigV3 {
+            // Missing leading slash / 3-part versioned format required by tinfoil-rs.
+            name: "MaplePrivacyLabs/inference-deepseek",
+            canonical_config: V3_BYTES,
+            config_digest: "0000000000000000000000000000000000000000000000000000000000000000",
+            runtime_repo: "tinfoilsh/cvmimage",
+            runtime_tag: "v0.15.9",
+            runtime_digest: "f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c",
+            snp_launch: "609994ed5c7bd6afaa95fc08eef6d8627c4830347dfa914c0612f9775c84b3795d3fc3cf952361d5ac784bb1d12be305",
+        };
+        for pin in [
+            &BAD_LAUNCH,
+            &BAD_DIGEST,
+            &NO_REPO,
+            &V3_BAD_CONFIG_DIGEST,
+            &V3_BAD_NAME,
+        ] {
             assert_eq!(MaplePolicy::new([pin]), Err(InvalidMaplePolicy));
         }
         assert!(MaplePolicy::new([]).unwrap().repos().is_empty());
     }
 
     #[test]
+    fn embedded_v3_policy_verifies_complete_tuple_and_never_cross_matches_v2() {
+        const CONFIG_BYTES: &[u8] = br#"{"cvm-version":"0.15.9+gpu@sha256:f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c"}"#;
+        let expected_digest = hex::encode(Sha256::digest(CONFIG_BYTES));
+        let digest_static: &'static str = Box::leak(expected_digest.into_boxed_str());
+        let launch_str = "609994ed5c7bd6afaa95fc08eef6d8627c4830347dfa914c0612f9775c84b3795d3fc3cf952361d5ac784bb1d12be305";
+        let other_launch: Register = "9e01436661dff4702b622a51a7bbcb83ce0a61d0c2bdc2de5a2492fc1dec70bb1997df829147a154e11fdfc6dbe044fe"
+            .parse()
+            .unwrap();
+        let launch: Register = launch_str.parse().unwrap();
+        let pin: &'static ReleasePin = Box::leak(Box::new(ReleasePin::EmbeddedConfigV3 {
+            name: "/mapleprivacylabs/inference-deepseek/v0.2.0",
+            canonical_config: CONFIG_BYTES,
+            config_digest: digest_static,
+            runtime_repo: "tinfoilsh/cvmimage",
+            runtime_tag: "v0.15.9",
+            runtime_digest: "f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c",
+            snp_launch: launch_str,
+        }));
+        // Uppercase org names fail tinfoil-verifier's slug rule and must be rejected upfront.
+        let uppercase_pin: &'static ReleasePin =
+            Box::leak(Box::new(ReleasePin::EmbeddedConfigV3 {
+                name: "/MaplePrivacyLabs/inference-deepseek/v0.2.0",
+                canonical_config: CONFIG_BYTES,
+                config_digest: digest_static,
+                runtime_repo: "tinfoilsh/cvmimage",
+                runtime_tag: "v0.15.9",
+                runtime_digest: "f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c",
+                snp_launch: launch_str,
+            }));
+        assert_eq!(MaplePolicy::new([uppercase_pin]), Err(InvalidMaplePolicy));
+        let policy = MaplePolicy::new([pin]).expect("valid embedded V3 policy");
+        let modes = policy.trust_modes();
+        assert_eq!(modes.len(), 1);
+        assert!(matches!(
+            &modes[0],
+            Trust::EmbeddedConfig { name: Some(n), bytes }
+                if n == "/mapleprivacylabs/inference-deepseek/v0.2.0" && bytes == CONFIG_BYTES
+        ));
+        // Debug output never dumps raw canonical config JSON bytes.
+        let rendered = format!("{policy:?}");
+        assert!(!rendered.contains("cvm-version"), "{rendered}");
+        assert!(rendered.contains(digest_static), "{rendered}");
+
+        assert!(approves(&policy, pin));
+        // Prefixed sha256: digests are accepted symmetrically with V2.
+        assert!(policy
+            .check_embedded_v3_identity(
+                ReferenceSource::Embedded,
+                Some("/mapleprivacylabs/inference-deepseek/v0.2.0"),
+                &format!("sha256:{digest_static}"),
+                Some("tinfoilsh/cvmimage"),
+                Some("v0.15.9"),
+                "sha256:f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c",
+                "tinfoilsh/cvmimage",
+                "v0.15.9",
+                "sha256:f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c",
+                &launch,
+            )
+            .is_ok());
+
+        // Reject any single tampered field or non-Embedded reference source.
+        assert_eq!(
+            policy.check_embedded_v3_identity(
+                ReferenceSource::Endorsement,
+                Some("/mapleprivacylabs/inference-deepseek/v0.2.0"),
+                digest_static,
+                Some("tinfoilsh/cvmimage"),
+                Some("v0.15.9"),
+                "f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c",
+                "tinfoilsh/cvmimage",
+                "v0.15.9",
+                "f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c",
+                &launch,
+            ),
+            Err(ReleaseNotApproved)
+        );
+        assert_eq!(
+            policy.check_embedded_v3_identity(
+                ReferenceSource::Embedded,
+                Some("/mapleprivacylabs/inference-deepseek/v0.2.1"),
+                digest_static,
+                Some("tinfoilsh/cvmimage"),
+                Some("v0.15.9"),
+                "f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c",
+                "tinfoilsh/cvmimage",
+                "v0.15.9",
+                "f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c",
+                &launch,
+            ),
+            Err(ReleaseNotApproved)
+        );
+        assert_eq!(
+            policy.check_embedded_v3_identity(
+                ReferenceSource::Embedded,
+                Some("/mapleprivacylabs/inference-deepseek/v0.2.0"),
+                "125582e8bae4fb92151672292d0450e7c408051e5544d7bede54e958935a9959",
+                Some("tinfoilsh/cvmimage"),
+                Some("v0.15.9"),
+                "f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c",
+                "tinfoilsh/cvmimage",
+                "v0.15.9",
+                "f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c",
+                &launch,
+            ),
+            Err(ReleaseNotApproved)
+        );
+        assert_eq!(
+            policy.check_embedded_v3_identity(
+                ReferenceSource::Embedded,
+                Some("/mapleprivacylabs/inference-deepseek/v0.2.0"),
+                digest_static,
+                Some("tinfoilsh/cvmimage"),
+                Some("v0.15.8"),
+                "f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c",
+                "tinfoilsh/cvmimage",
+                "v0.15.8",
+                "f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c",
+                &launch,
+            ),
+            Err(ReleaseNotApproved)
+        );
+        assert_eq!(
+            policy.check_embedded_v3_identity(
+                ReferenceSource::Embedded,
+                Some("/mapleprivacylabs/inference-deepseek/v0.2.0"),
+                digest_static,
+                Some("tinfoilsh/cvmimage"),
+                Some("v0.15.9"),
+                "f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c",
+                "tinfoilsh/cvmimage",
+                "v0.15.9",
+                "f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c",
+                &other_launch,
+            ),
+            Err(ReleaseNotApproved)
+        );
+        // V3 policy rejects V2 documents; V2 policy rejects V3 documents.
+        assert!(!approves(&policy, &I02_CURRENT_RELEASE));
+        assert!(!approves(&policy_for(endpoint(MapleInstanceId::I02)), pin));
+    }
+
+    #[test]
+    fn dp_rank_affinity_is_sticky_tenant_salted_and_unpinned_for_helpers_and_tp_guests() {
+        let user_a = Uuid::from_u128(101);
+        let user_b = Uuid::from_u128(202);
+        let conv_1 = Uuid::from_u128(1001);
+        let conv_2 = Uuid::from_u128(1002);
+
+        let body_turn1 = json!({
+            "model": "deepseek-v4-1-flash-1214",
+            "messages": [
+                {"role": "system", "content": "Shared Maple Work system prompt."},
+                {"role": "user", "content": "Refactor the billing module."}
+            ]
+        });
+        let body_turn2 = json!({
+            "model": "deepseek-v4-1-flash-1214",
+            "messages": [
+                {"role": "system", "content": "Shared Maple Work system prompt."},
+                {"role": "user", "content": "Refactor the billing module."},
+                {"role": "assistant", "content": "Inspecting src/billing.rs..."},
+                {"role": "user", "content": "Now update the unit tests too."}
+            ]
+        });
+
+        // TP-only guests (i01/i02) never receive X-data-parallel-rank.
+        for tp_instance in [MapleInstanceId::I01, MapleInstanceId::I02] {
+            assert_eq!(
+                select_data_parallel_rank(
+                    tp_instance,
+                    user_a,
+                    InferenceSurface::ChatCompletions,
+                    WorkloadClass::Interactive,
+                    Some(conv_1),
+                    &body_turn1,
+                ),
+                None
+            );
+        }
+
+        // DEP4 guests (i03/i04) return deterministic 0..4 ranks for interactive turns.
+        for dep_instance in [MapleInstanceId::I03, MapleInstanceId::I04] {
+            let r1 = select_data_parallel_rank(
+                dep_instance,
+                user_a,
+                InferenceSurface::Responses,
+                WorkloadClass::Interactive,
+                Some(conv_1),
+                &body_turn1,
+            )
+            .expect("DEP4 interactive request gets a DP rank");
+            assert!(r1 < 4);
+            // Same conversation stays pinned to the exact same rank across turns.
+            assert_eq!(
+                select_data_parallel_rank(
+                    dep_instance,
+                    user_a,
+                    InferenceSurface::Responses,
+                    WorkloadClass::Interactive,
+                    Some(conv_1),
+                    &body_turn2,
+                ),
+                Some(r1)
+            );
+
+            // Chat Completions without conversation_id: Turn 1 and Turn 2..N
+            // of the same conversation produce the exact same prefix hash & rank.
+            let chat_t1 = select_data_parallel_rank(
+                dep_instance,
+                user_a,
+                InferenceSurface::ChatCompletions,
+                WorkloadClass::Interactive,
+                None,
+                &body_turn1,
+            )
+            .expect("chat turn 1 rank");
+            let chat_t2 = select_data_parallel_rank(
+                dep_instance,
+                user_a,
+                InferenceSurface::ChatCompletions,
+                WorkloadClass::Interactive,
+                None,
+                &body_turn2,
+            )
+            .expect("chat turn 2 rank");
+            assert_eq!(chat_t1, chat_t2);
+
+            // prompt_cache_key overrides message-prefix hashing when present.
+            let keyed_a = json!({"prompt_cache_key": "agent-loop-42", "messages": [{"role": "user", "content": "turn 1"}]});
+            let keyed_b = json!({"prompt_cache_key": "agent-loop-42", "messages": [{"role": "user", "content": "different text"}]});
+            assert_eq!(
+                select_data_parallel_rank(
+                    dep_instance,
+                    user_a,
+                    InferenceSurface::ChatCompletions,
+                    WorkloadClass::Interactive,
+                    None,
+                    &keyed_a,
+                ),
+                select_data_parallel_rank(
+                    dep_instance,
+                    user_a,
+                    InferenceSurface::ChatCompletions,
+                    WorkloadClass::Interactive,
+                    None,
+                    &keyed_b,
+                )
+            );
+
+            // Background workloads (auto:utility, auto:vision) and internal
+            // surfaces (title/summary/compaction/image-describe) stay unpinned.
+            assert_eq!(
+                select_data_parallel_rank(
+                    dep_instance,
+                    user_a,
+                    InferenceSurface::ChatCompletions,
+                    WorkloadClass::Background,
+                    Some(conv_1),
+                    &body_turn1,
+                ),
+                None
+            );
+            assert_eq!(
+                select_data_parallel_rank(
+                    dep_instance,
+                    user_a,
+                    InferenceSurface::Internal,
+                    WorkloadClass::Interactive,
+                    Some(conv_1),
+                    &body_turn1,
+                ),
+                None
+            );
+
+            // Explicit thinking-off tiny helpers (reasoning_effort="none",
+            // max_tokens/max_completion_tokens <= 256) stay unpinned.
+            for tiny in [
+                json!({"reasoning_effort": "none", "max_tokens": 128, "messages": [{"role": "user", "content": "Title this"}]}),
+                json!({"reasoning_effort": "none", "max_completion_tokens": 256, "messages": [{"role": "user", "content": "Summarize"}]}),
+            ] {
+                assert_eq!(
+                    select_data_parallel_rank(
+                        dep_instance,
+                        user_a,
+                        InferenceSurface::ChatCompletions,
+                        WorkloadClass::Interactive,
+                        None,
+                        &tiny,
+                    ),
+                    None
+                );
+            }
+            // Larger thinking-off interactive chats stay sticky.
+            let large_thinking_off = json!({
+                "reasoning_effort": "none",
+                "max_tokens": 4096,
+                "messages": [{"role": "user", "content": "Write a full module."}]
+            });
+            assert!(select_data_parallel_rank(
+                dep_instance,
+                user_a,
+                InferenceSurface::ChatCompletions,
+                WorkloadClass::Interactive,
+                None,
+                &large_thinking_off,
+            )
+            .is_some());
+        }
+
+        // Tenant salting & uniform spread: across 64 conversations, both users
+        // hit all 4 ranks and do not collapse onto identical rank sequences.
+        let mut user_a_ranks = Vec::new();
+        let mut user_b_ranks = Vec::new();
+        for i in 0..64u128 {
+            let cid = Uuid::from_u128(5000 + i);
+            user_a_ranks.push(
+                select_data_parallel_rank(
+                    MapleInstanceId::I03,
+                    user_a,
+                    InferenceSurface::Responses,
+                    WorkloadClass::Interactive,
+                    Some(cid),
+                    &body_turn1,
+                )
+                .unwrap(),
+            );
+            user_b_ranks.push(
+                select_data_parallel_rank(
+                    MapleInstanceId::I03,
+                    user_b,
+                    InferenceSurface::Responses,
+                    WorkloadClass::Interactive,
+                    Some(cid),
+                    &body_turn1,
+                )
+                .unwrap(),
+            );
+        }
+        let unique_a: std::collections::BTreeSet<u8> = user_a_ranks.iter().copied().collect();
+        let unique_b: std::collections::BTreeSet<u8> = user_b_ranks.iter().copied().collect();
+        assert_eq!(unique_a, std::collections::BTreeSet::from([0, 1, 2, 3]));
+        assert_eq!(unique_b, std::collections::BTreeSet::from([0, 1, 2, 3]));
+        assert_ne!(user_a_ranks, user_b_ranks, "must be salted by account_uuid");
+        let _ = conv_2;
+    }
+
+    #[test]
     fn staging_i02_release_does_not_approve_it_for_i01() {
         // Synthetic release identity is local to this test; no endpoint uses it.
-        const I02_TEST_STAGE: ReleasePin = ReleasePin {
+        const I02_TEST_STAGE: ReleasePin = ReleasePin::LegacyV2 {
             repo: "MaplePrivacyLabs/test-i02-only-stage",
             tag: "test-i02-only-stage",
-            digest: I02_CURRENT_RELEASE.digest,
-            snp_launch: I02_CURRENT_RELEASE.snp_launch,
+            digest: "125582e8bae4fb92151672292d0450e7c408051e5544d7bede54e958935a9959",
+            snp_launch: "609994ed5c7bd6afaa95fc08eef6d8627c4830347dfa914c0612f9775c84b3795d3fc3cf952361d5ac784bb1d12be305",
         };
         const STAGED_I02_ENDPOINT: MapleEndpoint = MapleEndpoint {
             instance: MapleInstanceId::I02,
             host: "i02.tfinf.maple.ai",
             base_url: "https://i02.tfinf.maple.ai",
+            dp_ranks: None,
             current_release: Some(&I02_CURRENT_RELEASE),
             staged_releases: &[I02_TEST_STAGE],
         };
@@ -738,7 +1747,10 @@ mod tests {
         // The current release stays first, so it is the first one verified.
         assert_eq!(
             staged_i02.repos(),
-            [I02_CURRENT_RELEASE.repo, I02_TEST_STAGE.repo]
+            [
+                "MaplePrivacyLabs/inference-inkling-2-small-uncensored",
+                "MaplePrivacyLabs/test-i02-only-stage",
+            ]
         );
         assert!(approves(&staged_i02, &I02_TEST_STAGE));
         assert!(approves(&staged_i02, &I02_CURRENT_RELEASE));
@@ -750,18 +1762,26 @@ mod tests {
     fn inkling_uncensored_i02_approves_only_its_new_release() {
         let policy = policy_for(endpoint(MapleInstanceId::I02));
         assert_eq!(policy.approved.len(), 1);
-        let release = &policy.approved[0];
+        let ApprovedRelease::LegacyV2 {
+            repo,
+            tag,
+            digest,
+            snp_launch,
+        } = &policy.approved[0]
+        else {
+            panic!("i02 uses LegacyV2");
+        };
         assert_eq!(
-            release.repo,
+            *repo,
             "MaplePrivacyLabs/inference-inkling-2-small-uncensored"
         );
-        assert_eq!(release.tag, "v0.9.0");
+        assert_eq!(*tag, "v0.9.0");
         assert_eq!(
-            release.digest,
+            *digest,
             "125582e8bae4fb92151672292d0450e7c408051e5544d7bede54e958935a9959"
         );
         assert_eq!(
-            release.snp_launch.to_string(),
+            snp_launch.to_string(),
             "609994ed5c7bd6afaa95fc08eef6d8627c4830347dfa914c0612f9775c84b3795d3fc3cf952361d5ac784bb1d12be305"
         );
         assert_eq!(
@@ -778,18 +1798,23 @@ mod tests {
     fn uncensored_i01_approves_only_its_new_release() {
         let policy = policy_for(endpoint(MapleInstanceId::I01));
         assert_eq!(policy.approved.len(), 1);
-        let release = &policy.approved[0];
+        let ApprovedRelease::LegacyV2 {
+            repo,
+            tag,
+            digest,
+            snp_launch,
+        } = &policy.approved[0]
+        else {
+            panic!("i01 uses LegacyV2");
+        };
+        assert_eq!(*repo, "MaplePrivacyLabs/inference-deepseek-uncensored");
+        assert_eq!(*tag, "v0.1.0+b300");
         assert_eq!(
-            release.repo,
-            "MaplePrivacyLabs/inference-deepseek-uncensored"
-        );
-        assert_eq!(release.tag, "v0.1.0+b300");
-        assert_eq!(
-            release.digest,
+            *digest,
             "6a8e906bc31caaccf5b6bbe84dec99c7213ec1d77aa360df464d531744590ac2"
         );
         assert_eq!(
-            release.snp_launch.to_string(),
+            snp_launch.to_string(),
             "9e01436661dff4702b622a51a7bbcb83ce0a61d0c2bdc2de5a2492fc1dec70bb1997df829147a154e11fdfc6dbe044fe"
         );
         assert_eq!(
@@ -804,11 +1829,26 @@ mod tests {
         for instance in MapleInstanceId::ALL {
             assert!(endpoint(instance).staged_releases.is_empty());
             for approved in policy_for(endpoint(instance)).approved {
+                let (repo, tag, digest, snp_launch) = match approved {
+                    ApprovedRelease::LegacyV2 {
+                        repo,
+                        tag,
+                        digest,
+                        snp_launch,
+                    } => (repo, tag, digest, snp_launch),
+                    ApprovedRelease::EmbeddedConfigV3 {
+                        runtime_repo,
+                        runtime_tag,
+                        config_digest,
+                        snp_launch,
+                        ..
+                    } => (runtime_repo, runtime_tag, config_digest, snp_launch),
+                };
                 assert_ne!(
-                    (approved.repo, approved.tag),
+                    (repo, tag),
                     ("MaplePrivacyLabs/inference-deepseek", "v0.1.0")
                 );
-                assert_ne!(approved.repo, "MaplePrivacyLabs/inference-ergo");
+                assert_ne!(repo, "MaplePrivacyLabs/inference-ergo");
                 for retired_digest in [
                     "7f421e8aefdd63181b71b9d202ac6a3b05b976c6ecb156354a20ff691931f5be",
                     "1d92cd06f7b47179bf81612f6a41fdb0a329253affef1803f0cdeb5175cc80c4",
@@ -817,7 +1857,7 @@ mod tests {
                     "4bc5f2119cb55e125c9cc5c57e3fe120df98f8145dc675c8d201ac01882989ec",
                     "8bd7f560a241347cb29753994b7ba54e01e14e5c01c1bb9b54d169bc96171d38",
                 ] {
-                    assert_ne!(approved.digest, retired_digest);
+                    assert_ne!(digest, retired_digest);
                 }
                 for retired_launch in [
                     "f645aa2a679cf7ed575bb5d9d2fa18104d24ae545950d6c3669b6af1d81328f099f3437f9129c608ac9ff5a97927d365",
@@ -827,7 +1867,7 @@ mod tests {
                     "3f35fb1e92c599564e85e2b9adae8778bf8a9f553a8c936132301f09d4aa31a4a505b1c8f96cef407c53f4df67d23030",
                     "df4d9565e1d155676493b5ac355ed3348c02d7da4584bb8fdc84a8e0cba891db306903df6e5b083c070ee366c599daa2",
                 ] {
-                    assert_ne!(approved.snp_launch.to_string(), retired_launch);
+                    assert_ne!(snp_launch.to_string(), retired_launch);
                 }
             }
         }
