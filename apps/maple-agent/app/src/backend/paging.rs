@@ -163,6 +163,7 @@ pub fn summary_to_session(summary: TaskSummary) -> AgentSessionSummary {
             .thinking_level
             .as_deref()
             .and_then(maple_agent::agent::ThinkingLevel::parse),
+        config_revision: summary.config_revision,
     }
 }
 

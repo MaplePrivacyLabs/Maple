@@ -743,6 +743,101 @@ pub struct AgentSetSessionPermissionModeRequest {
     pub mode: AgentPermissionMode,
 }
 
+/// The configuration values covered by a task's settings revision.
+/// Additional task settings (`model`, `thinking_level`, `session_mcp`, etc.)
+/// extend this struct while riding the same Strict CAS and conditional
+/// retirement protocol.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskSettingsValues {
+    pub permission_mode: AgentPermissionMode,
+}
+
+/// Authoritative host snapshot of a task's configuration resource.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskSettingsSnapshot {
+    pub incarnation: String,
+    pub revision: u64,
+    pub settings: TaskSettingsValues,
+}
+
+/// Partial update to a task's configuration resource under Strict CAS.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskSettingsPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<AgentPermissionMode>,
+}
+
+impl TaskSettingsPatch {
+    pub fn permission_mode(mode: AgentPermissionMode) -> Self {
+        Self {
+            permission_mode: Some(mode),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.permission_mode.is_none()
+    }
+}
+
+/// Strict optimistic-concurrency update for a task's configuration resource.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentUpdateTaskSettingsRequest {
+    pub session_id: String,
+    pub expected_incarnation: String,
+    pub base_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    pub patch: TaskSettingsPatch,
+}
+
+/// Conditional revision retirement for an uncertain (timed-out or
+/// disconnected) task settings update.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentResolveTaskSettingsRequest {
+    pub session_id: String,
+    pub expected_incarnation: String,
+    pub lost_base_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskSettingsRejectionReason {
+    RevisionConflict,
+    IncarnationMismatch,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum AgentUpdateTaskSettingsResult {
+    Applied {
+        snapshot: TaskSettingsSnapshot,
+        session: AgentSessionSummary,
+    },
+    Conflict {
+        reason: TaskSettingsRejectionReason,
+        current: TaskSettingsSnapshot,
+        session: AgentSessionSummary,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentResolveTaskSettingsResult {
+    pub snapshot: TaskSettingsSnapshot,
+    pub session: AgentSessionSummary,
+    /// True when the host matched `(expected_incarnation, lost_base_revision)`
+    /// and advanced `revision += 1` without changing settings so a delayed
+    /// write for `lost_base_revision` fails Strict CAS.
+    pub retired: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentQueuedMessage {
@@ -1128,6 +1223,10 @@ pub struct AgentSessionSummary {
         deserialize_with = "known_thinking_level"
     )]
     pub thinking_level: Option<ThinkingLevel>,
+    /// Authoritative task configuration revision (`0` before the first
+    /// settings update). `None` from a host predating versioned task settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_revision: Option<u64>,
 }
 
 /// A level a newer host names must not cost this build the whole summary.

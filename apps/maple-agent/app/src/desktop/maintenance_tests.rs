@@ -72,6 +72,7 @@ fn selected_task() -> AgentSessionSummary {
         permission_mode: Default::default(),
         state: AgentTaskState::Active,
         acp: false,
+        config_revision: None,
     }
 }
 

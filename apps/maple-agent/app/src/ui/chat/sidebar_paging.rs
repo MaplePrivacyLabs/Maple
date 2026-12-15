@@ -37,6 +37,7 @@ mod tests {
             permission_mode: Default::default(),
             state,
             acp: false,
+            config_revision: None,
         }
     }
 

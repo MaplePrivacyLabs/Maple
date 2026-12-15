@@ -35,6 +35,7 @@ mod state_tests {
             message_count: 1,
             model: None,
             thinking_level: None,
+            config_revision: None,
         }
     }
 

@@ -20,7 +20,6 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
 
 use pi_agent_core::BeforeToolCallResult;
 use pi_ai::{
@@ -185,34 +184,110 @@ pub(in crate::agent) enum ProviderReview {
     Bypass,
 }
 
-/// A task's mode, read at each tool call, so a change applies to the next
-/// call of a running task.
-#[derive(Clone)]
-pub(super) struct TaskPermissions(Arc<AtomicU8>);
+/// Authoritative in-memory snapshot held by a task's [`TaskGate`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::agent) struct TaskGateState {
+    pub(in crate::agent) incarnation: String,
+    pub(in crate::agent) revision: u64,
+    pub(in crate::agent) mode: AgentPermissionMode,
+}
 
-impl TaskPermissions {
-    pub(super) fn new(mode: AgentPermissionMode) -> Self {
-        Self(Arc::new(AtomicU8::new(encode(mode))))
+/// A task's live configuration gate, shared between durable settings commits,
+/// send admission, tool-call permission checks, and external-agent turns.
+///
+/// Writers acquire [`Self::write_owned`] and hold the guard across the single
+/// `BEGIN IMMEDIATE` database transaction so persisted settings and live
+/// enforcement never diverge. Readers acquire the shared lock only long enough
+/// to read or run synchronous admission checks—never across classifier calls,
+/// user prompts, or run startup.
+#[derive(Clone)]
+pub(in crate::agent) struct TaskGate(Arc<tokio::sync::RwLock<Option<TaskGateState>>>);
+
+impl TaskGate {
+    pub(in crate::agent) fn uninitialized() -> Self {
+        Self(Arc::new(tokio::sync::RwLock::new(None)))
     }
 
-    pub(super) fn get(&self) -> AgentPermissionMode {
-        match self.0.load(Ordering::Acquire) {
-            0 => AgentPermissionMode::ReadOnly,
-            1 => AgentPermissionMode::Auto,
-            _ => AgentPermissionMode::FullAccess,
+    pub(in crate::agent) fn same_as(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    #[cfg(test)]
+    pub(in crate::agent) fn for_test(mode: AgentPermissionMode) -> Self {
+        Self(Arc::new(tokio::sync::RwLock::new(Some(TaskGateState {
+            incarnation: "test-incarnation".to_owned(),
+            revision: 0,
+            mode,
+        }))))
+    }
+
+    pub(in crate::agent) async fn read(
+        &self,
+    ) -> tokio::sync::RwLockReadGuard<'_, Option<TaskGateState>> {
+        self.0.read().await
+    }
+
+    pub(in crate::agent) async fn write(
+        &self,
+    ) -> tokio::sync::RwLockWriteGuard<'_, Option<TaskGateState>> {
+        self.0.write().await
+    }
+
+    pub(in crate::agent) async fn write_owned(
+        &self,
+    ) -> tokio::sync::OwnedRwLockWriteGuard<Option<TaskGateState>> {
+        Arc::clone(&self.0).write_owned().await
+    }
+
+    /// The task's current permission mode, read under the shared lock so a
+    /// change in progress finishes committing before the next call is judged.
+    pub(in crate::agent) async fn mode(&self) -> AgentPermissionMode {
+        match self.0.read().await.as_ref() {
+            Some(state) => state.mode,
+            None => {
+                debug_assert!(false, "TaskGate read before initialization");
+                AgentPermissionMode::ReadOnly
+            }
         }
     }
 
-    pub(super) fn set(&self, mode: AgentPermissionMode) {
-        self.0.store(encode(mode), Ordering::Release);
+    #[cfg(test)]
+    pub(in crate::agent) async fn set_mode(&self, mode: AgentPermissionMode) {
+        let mut guard = self.0.write().await;
+        match guard.as_mut() {
+            Some(state) => {
+                state.mode = mode;
+                state.revision = state.revision.saturating_add(1);
+            }
+            None => {
+                *guard = Some(TaskGateState {
+                    incarnation: "test-incarnation".to_owned(),
+                    revision: 0,
+                    mode,
+                });
+            }
+        }
     }
-}
 
-fn encode(mode: AgentPermissionMode) -> u8 {
-    match mode {
-        AgentPermissionMode::ReadOnly => 0,
-        AgentPermissionMode::Auto => 1,
-        AgentPermissionMode::FullAccess => 2,
+    #[cfg(test)]
+    pub(in crate::agent) fn set_mode_sync(&self, mode: AgentPermissionMode) {
+        let mut guard = self
+            .0
+            .try_write()
+            .expect("test helper expects uncontended TaskGate");
+        match guard.as_mut() {
+            Some(state) => {
+                state.mode = mode;
+                state.revision = state.revision.saturating_add(1);
+            }
+            None => {
+                *guard = Some(TaskGateState {
+                    incarnation: "test-incarnation".to_owned(),
+                    revision: 0,
+                    mode,
+                });
+            }
+        }
     }
 }
 
@@ -701,7 +776,7 @@ impl Refusal {
 #[derive(Clone)]
 pub(super) struct PermissionGate {
     pub(super) session_id: String,
-    pub(super) mode: TaskPermissions,
+    pub(super) mode: TaskGate,
     /// The account's models: a task's own registry has no classifiers.
     pub(super) models: ModelRegistry,
     pub(super) questions: QuestionBroker,
@@ -717,7 +792,7 @@ impl PermissionGate {
         cancel: &CancellationToken,
         native: Option<&SubagentApprovalTarget>,
     ) -> Result<(), Refusal> {
-        let mode = self.mode.get();
+        let mode = self.mode.mode().await;
         if mode == AgentPermissionMode::FullAccess
             || USER_FACING_TOOLS.contains(&call.tool_name.as_str())
         {
@@ -757,7 +832,7 @@ impl PermissionGate {
         review: ProviderReview,
         cancel: &CancellationToken,
     ) -> Result<(), Refusal> {
-        let mode = self.mode.get();
+        let mode = self.mode.mode().await;
         if mode == AgentPermissionMode::FullAccess {
             return Ok(());
         }

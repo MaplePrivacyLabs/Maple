@@ -386,7 +386,7 @@ fn gate(
     (
         PermissionGate {
             session_id: "task".to_string(),
-            mode: TaskPermissions::new(mode),
+            mode: TaskGate::for_test(mode),
             models,
             questions,
         },
@@ -550,7 +550,7 @@ async fn stopping_the_run_blocks_a_call_waiting_on_the_card() {
     let questions = QuestionBroker::new(AgentEventDispatcher::new(Arc::new(Silent)));
     let gate = PermissionGate {
         session_id: "task".to_string(),
-        mode: TaskPermissions::new(AUTO),
+        mode: TaskGate::for_test(AUTO),
         models,
         questions: questions.clone(),
     };
@@ -574,9 +574,9 @@ async fn stopping_the_run_blocks_a_call_waiting_on_the_card() {
 async fn a_new_mode_applies_to_the_next_call() {
     let (gate, classifier, _) = gate(AgentPermissionMode::FullAccess, Vec::new(), CARD_DENY);
     assert_eq!(check(&gate, &bash("ls")).await, None);
-    gate.mode.set(AUTO);
+    gate.mode.set_mode(AUTO).await;
     assert!(check(&gate, &bash("ls")).await.unwrap().block);
-    assert_eq!(gate.mode.get(), AUTO);
+    assert_eq!(gate.mode.mode().await, AUTO);
     assert!(!classifier.asked.lock().unwrap().is_empty());
 }
 
@@ -706,7 +706,7 @@ async fn provider_review_provenance_survives_mid_turn_mode_changes() {
         vec![reply(answers(NO_HAZARD, OBSERVE))],
         CARD_DENY,
     );
-    tightened.mode.set(READ_ONLY);
+    tightened.mode.set_mode(READ_ONLY).await;
     assert_eq!(
         agent_request(&tightened, ProviderReview::AutoReviewed).await,
         Err(Refusal::Declined(None))
@@ -728,7 +728,7 @@ async fn provider_review_provenance_survives_mid_turn_mode_changes() {
         vec![reply(answers(NO_HAZARD, "project_change"))],
         CARD_DENY,
     );
-    widened.mode.set(AUTO);
+    widened.mode.set_mode(AUTO).await;
     assert_eq!(
         agent_request(&widened, ProviderReview::Default).await,
         Ok(())

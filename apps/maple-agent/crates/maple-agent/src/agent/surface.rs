@@ -361,6 +361,7 @@ impl AgentRuntimeHandle {
                         .thinking_level
                         .as_deref()
                         .and_then(super::ThinkingLevel::parse),
+                    config_revision: summary.config_revision,
                 },
                 timeline,
                 mcp_errors: Vec::new(),

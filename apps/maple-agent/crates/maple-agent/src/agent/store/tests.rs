@@ -303,3 +303,301 @@ fn construction_accepts_a_locked_host_handle_without_opening_another_store() {
     assert!(adapter.get(&id(1)).is_err());
     assert!(!source.paths().database().exists());
 }
+
+#[tokio::test]
+async fn strict_cas_update_task_settings_advances_revision_and_rejects_stale_or_wrong_incarnation()
+{
+    let (_directory, store) = store();
+    let store = Arc::new(store);
+    store.insert(&row(1, "one", 10)).unwrap();
+    let incarnation = store.incarnation();
+    assert!(!incarnation.is_empty());
+
+    // Empty patch is rejected.
+    let empty = store
+        .update_task_settings(AgentUpdateTaskSettingsRequest {
+            session_id: id(1),
+            expected_incarnation: incarnation.clone(),
+            base_revision: 0,
+            operation_id: Some("op-empty".into()),
+            patch: super::super::types::TaskSettingsPatch::default(),
+        })
+        .await;
+    assert!(empty.is_err());
+
+    // Nonexistent task returns an error and does not retain an uninitialized gate.
+    let missing = store
+        .update_task_settings(AgentUpdateTaskSettingsRequest {
+            session_id: id(999),
+            expected_incarnation: incarnation.clone(),
+            base_revision: 0,
+            operation_id: None,
+            patch: super::super::types::TaskSettingsPatch::permission_mode(
+                AgentPermissionMode::ReadOnly,
+            ),
+        })
+        .await;
+    assert!(missing.is_err());
+    assert!(!store.gates.lock().unwrap().contains_key(&id(999)));
+
+    // Matching (incarnation, base_revision = 0) commits ReadOnly at revision 1.
+    let applied = store
+        .update_task_settings(AgentUpdateTaskSettingsRequest {
+            session_id: id(1),
+            expected_incarnation: incarnation.clone(),
+            base_revision: 0,
+            operation_id: Some("op-1".into()),
+            patch: super::super::types::TaskSettingsPatch::permission_mode(
+                AgentPermissionMode::ReadOnly,
+            ),
+        })
+        .await
+        .unwrap();
+    let AgentUpdateTaskSettingsResult::Applied { snapshot, session } = applied else {
+        panic!("expected Applied");
+    };
+    assert_eq!(snapshot.incarnation, incarnation);
+    assert_eq!(snapshot.revision, 1);
+    assert_eq!(
+        snapshot.settings.permission_mode,
+        AgentPermissionMode::ReadOnly
+    );
+    assert_eq!(session.permission_mode, AgentPermissionMode::ReadOnly);
+    assert_eq!(session.config_revision, Some(1));
+    assert_eq!(
+        store.gate(&id(1)).mode().await,
+        AgentPermissionMode::ReadOnly
+    );
+
+    // Stale base_revision fails Strict CAS and hands back authoritative truth.
+    let stale = store
+        .update_task_settings(AgentUpdateTaskSettingsRequest {
+            session_id: id(1),
+            expected_incarnation: incarnation.clone(),
+            base_revision: 0,
+            operation_id: Some("op-2".into()),
+            patch: super::super::types::TaskSettingsPatch::permission_mode(
+                AgentPermissionMode::FullAccess,
+            ),
+        })
+        .await
+        .unwrap();
+    let AgentUpdateTaskSettingsResult::Conflict {
+        reason,
+        current,
+        session,
+    } = stale
+    else {
+        panic!("expected Conflict");
+    };
+    assert_eq!(reason, TaskSettingsRejectionReason::RevisionConflict);
+    assert_eq!(current, snapshot);
+    assert_eq!(session.permission_mode, AgentPermissionMode::ReadOnly);
+    assert_eq!(session.config_revision, Some(1));
+
+    // Wrong incarnation returns IncarnationMismatch without changing state.
+    let wrong_inc = store
+        .update_task_settings(AgentUpdateTaskSettingsRequest {
+            session_id: id(1),
+            expected_incarnation: "stale-incarnation".into(),
+            base_revision: 1,
+            operation_id: Some("op-3".into()),
+            patch: super::super::types::TaskSettingsPatch::permission_mode(
+                AgentPermissionMode::Auto,
+            ),
+        })
+        .await
+        .unwrap();
+    let AgentUpdateTaskSettingsResult::Conflict {
+        reason, current, ..
+    } = wrong_inc
+    else {
+        panic!("expected IncarnationMismatch Conflict");
+    };
+    assert_eq!(reason, TaskSettingsRejectionReason::IncarnationMismatch);
+    assert_eq!(current, snapshot);
+    assert_eq!(
+        store.gate(&id(1)).mode().await,
+        AgentPermissionMode::ReadOnly
+    );
+}
+
+#[tokio::test]
+async fn conditional_revision_retirement_is_idempotent_and_blocks_delayed_writes() {
+    let (_directory, store) = store();
+    let store = Arc::new(store);
+    store.insert(&row(1, "one", 10)).unwrap();
+    let incarnation = store.incarnation();
+
+    let first = store
+        .resolve_task_settings_change(AgentResolveTaskSettingsRequest {
+            session_id: id(1),
+            expected_incarnation: incarnation.clone(),
+            lost_base_revision: 0,
+            operation_id: Some("op-lost".into()),
+        })
+        .await
+        .unwrap();
+    assert!(first.retired);
+    assert_eq!(first.snapshot.revision, 1);
+    assert_eq!(
+        first.snapshot.settings.permission_mode,
+        AgentPermissionMode::Auto
+    );
+    assert_eq!(first.session.config_revision, Some(1));
+
+    // Delayed write for lost_base_revision = 0 is now permanently rejected.
+    let delayed = store
+        .update_task_settings(AgentUpdateTaskSettingsRequest {
+            session_id: id(1),
+            expected_incarnation: incarnation.clone(),
+            base_revision: 0,
+            operation_id: Some("op-lost".into()),
+            patch: super::super::types::TaskSettingsPatch::permission_mode(
+                AgentPermissionMode::FullAccess,
+            ),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        delayed,
+        AgentUpdateTaskSettingsResult::Conflict {
+            reason: TaskSettingsRejectionReason::RevisionConflict,
+            ..
+        }
+    ));
+    assert_eq!(store.gate(&id(1)).mode().await, AgentPermissionMode::Auto);
+
+    // Repeating resolution for lost_base_revision = 0 is idempotent (no further bump).
+    let repeat = store
+        .resolve_task_settings_change(AgentResolveTaskSettingsRequest {
+            session_id: id(1),
+            expected_incarnation: incarnation.clone(),
+            lost_base_revision: 0,
+            operation_id: Some("op-lost".into()),
+        })
+        .await
+        .unwrap();
+    assert!(!repeat.retired);
+    assert_eq!(repeat.snapshot.revision, 1);
+
+    // Resolution with a stale incarnation never bumps revision.
+    let wrong_inc = store
+        .resolve_task_settings_change(AgentResolveTaskSettingsRequest {
+            session_id: id(1),
+            expected_incarnation: "older-incarnation".into(),
+            lost_base_revision: 1,
+            operation_id: None,
+        })
+        .await
+        .unwrap();
+    assert!(!wrong_inc.retired);
+    assert_eq!(wrong_inc.snapshot.revision, 1);
+}
+
+#[tokio::test]
+async fn concurrent_strict_cas_writers_have_one_winner_and_gate_matches_store() {
+    let (_directory, store) = store();
+    let store = Arc::new(store);
+    store.insert(&row(1, "one", 10)).unwrap();
+    let incarnation = store.incarnation();
+
+    let (left, right) = tokio::join!(
+        store.update_task_settings(AgentUpdateTaskSettingsRequest {
+            session_id: id(1),
+            expected_incarnation: incarnation.clone(),
+            base_revision: 0,
+            operation_id: Some("left".into()),
+            patch: super::super::types::TaskSettingsPatch::permission_mode(
+                AgentPermissionMode::ReadOnly,
+            ),
+        }),
+        store.update_task_settings(AgentUpdateTaskSettingsRequest {
+            session_id: id(1),
+            expected_incarnation: incarnation.clone(),
+            base_revision: 0,
+            operation_id: Some("right".into()),
+            patch: super::super::types::TaskSettingsPatch::permission_mode(
+                AgentPermissionMode::FullAccess,
+            ),
+        }),
+    );
+    let results = [left.unwrap(), right.unwrap()];
+    let applied: Vec<_> = results
+        .iter()
+        .filter_map(|result| match result {
+            AgentUpdateTaskSettingsResult::Applied { snapshot, .. } => Some(snapshot.clone()),
+            _ => None,
+        })
+        .collect();
+    let conflicts: Vec<_> = results
+        .iter()
+        .filter_map(|result| match result {
+            AgentUpdateTaskSettingsResult::Conflict {
+                reason, current, ..
+            } => Some((*reason, current.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(applied.len(), 1);
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(
+        conflicts[0].0,
+        TaskSettingsRejectionReason::RevisionConflict
+    );
+    assert_eq!(conflicts[0].1, applied[0]);
+    assert_eq!(applied[0].revision, 1);
+
+    let saved = store.get(&id(1)).unwrap().unwrap();
+    assert_eq!(saved.config_revision(), 1);
+    assert_eq!(saved.permission_mode(), applied[0].settings.permission_mode);
+    assert_eq!(
+        store.gate(&id(1)).mode().await,
+        applied[0].settings.permission_mode
+    );
+}
+
+#[tokio::test]
+async fn seed_gate_never_clobbers_newer_committed_settings_and_transactional_rename_coexists() {
+    let (_directory, store) = store();
+    let store = Arc::new(store);
+    store.insert(&row(1, "one", 10)).unwrap();
+    let stale_row = store.get(&id(1)).unwrap().unwrap();
+    assert_eq!(stale_row.permission_mode(), AgentPermissionMode::Auto);
+    assert_eq!(stale_row.config_revision(), 0);
+
+    let applied = store
+        .update_task_settings(AgentUpdateTaskSettingsRequest {
+            session_id: id(1),
+            expected_incarnation: store.incarnation(),
+            base_revision: 0,
+            operation_id: None,
+            patch: super::super::types::TaskSettingsPatch::permission_mode(
+                AgentPermissionMode::ReadOnly,
+            ),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        applied,
+        AgentUpdateTaskSettingsResult::Applied { .. }
+    ));
+
+    // Seeding with an older TaskRow snapshot must keep the committed gate state.
+    let gate = store.seed_gate(&stale_row).await;
+    assert_eq!(gate.mode().await, AgentPermissionMode::ReadOnly);
+
+    // Transactional metadata updates keep the committed permission mode and revision.
+    let (renamed, changed) = store
+        .update_transactional(&id(1), |row| {
+            row.title = "Renamed".into();
+            row.title_user_set = true;
+            true
+        })
+        .unwrap()
+        .unwrap();
+    assert!(changed);
+    assert_eq!(renamed.title, "Renamed");
+    assert_eq!(renamed.permission_mode(), AgentPermissionMode::ReadOnly);
+    assert_eq!(renamed.config_revision(), 1);
+}

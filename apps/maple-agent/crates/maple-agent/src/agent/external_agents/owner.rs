@@ -474,7 +474,7 @@ impl ExternalAgent {
         if let Some(runtime) = self.host.runtime.upgrade() {
             runtime.host.cancel_integrity_check();
         }
-        let mode = call.permissions.mode.get();
+        let mode = call.permissions.mode.mode().await;
         let spec = StartSpec {
             prompt: input.prompt,
             background: input.background,

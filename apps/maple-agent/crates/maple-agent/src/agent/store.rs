@@ -14,15 +14,37 @@ use pi_coding_agent::SessionMessage;
 use pi_coding_agent::session::{EntryKind, SessionManager};
 use serde_json::{Value, json};
 
-use super::types::{AgentPermissionMode, AgentSessionSummary, AgentTaskState, AgentTimelineItem};
+use super::permissions::{TaskGate, TaskGateState};
+use super::types::{
+    AgentPermissionMode, AgentResolveTaskSettingsRequest, AgentResolveTaskSettingsResult,
+    AgentSessionSummary, AgentTaskState, AgentTimelineItem, AgentUpdateTaskSettingsRequest,
+    AgentUpdateTaskSettingsResult, TaskSettingsRejectionReason, TaskSettingsSnapshot,
+    TaskSettingsValues,
+};
 use crate::store::{
-    AccountId, NewTask, SourceReceipts, Store, StoreError, TaskPatch, TaskRecord,
-    WeakSourceReceipts,
+    AccountId, MAX_CONFIG_REVISION, NewTask, SourceReceipts, Store, StoreError, TaskPatch,
+    TaskRecord, TaskUpdateDecision, WeakSourceReceipts,
 };
 
 const PROVISIONAL: &str = "surfaceProvisional";
 pub(crate) const PERMISSION_MODE: &str = "permissionMode";
+pub(crate) const CONFIG_REVISION: &str = "configRevision";
 const PAGE_SIZE: u16 = 200;
+
+fn permission_mode_from_settings(settings: &Value) -> AgentPermissionMode {
+    AgentPermissionMode::from_saved(settings.get(PERMISSION_MODE).map(|mode| {
+        // Anything but text is as unknown as an unknown mode.
+        mode.as_str().unwrap_or_default()
+    }))
+}
+
+fn config_revision_from_settings(settings: &Value) -> u64 {
+    settings
+        .get(CONFIG_REVISION)
+        .and_then(Value::as_u64)
+        .filter(|revision| *revision <= MAX_CONFIG_REVISION)
+        .unwrap_or(0)
+}
 
 /// Which surface created a task.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,10 +112,7 @@ impl TaskRow {
 
     /// What the task may do without asking.
     pub(crate) fn permission_mode(&self) -> AgentPermissionMode {
-        AgentPermissionMode::from_saved(self.settings.get(PERMISSION_MODE).map(|mode| {
-            // Anything but text is as unknown as an unknown mode.
-            mode.as_str().unwrap_or_default()
-        }))
+        permission_mode_from_settings(&self.settings)
     }
 
     pub(crate) fn set_permission_mode(&mut self, mode: AgentPermissionMode) {
@@ -101,6 +120,18 @@ impl TaskRow {
             self.settings = Value::Object(Default::default());
         }
         self.settings[PERMISSION_MODE] = json!(mode.as_str());
+    }
+
+    /// Authoritative configuration revision for this task (`0` before the
+    /// first settings update). Matches `navigation.rs` SQLite projection parity.
+    pub(crate) fn config_revision(&self) -> u64 {
+        config_revision_from_settings(&self.settings)
+    }
+
+    pub(crate) fn settings_values(&self) -> TaskSettingsValues {
+        TaskSettingsValues {
+            permission_mode: self.permission_mode(),
+        }
     }
 
     pub(crate) fn summary(&self) -> AgentSessionSummary {
@@ -117,6 +148,7 @@ impl TaskRow {
             state: self.state,
             acp: self.kind == TaskKind::Acp,
             thinking_level: self.thinking_level,
+            config_revision: Some(self.config_revision()),
         }
     }
 }
@@ -160,6 +192,10 @@ pub(crate) struct TaskStore {
     store_generation: Option<String>,
     revoked: AtomicBool,
     sources: Mutex<HashMap<String, WeakSourceReceipts>>,
+    /// Per-task live configuration gates, shared across settings commits,
+    /// send admission, and runtime permission enforcement. Cleared on delete
+    /// and when this adapter is revoked on account drain / store replacement.
+    gates: Mutex<HashMap<String, TaskGate>>,
 }
 
 impl TaskStore {
@@ -172,6 +208,62 @@ impl TaskStore {
             store_generation,
             revoked: AtomicBool::new(false),
             sources: Mutex::new(HashMap::new()),
+            gates: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Opaque incarnation of the open SQLite store handle. Rotates on store
+    /// reopen, unlock, reset, or restore; stays constant across normal
+    /// transport reconnects.
+    pub(crate) fn incarnation(&self) -> String {
+        self.store.incarnation()
+    }
+
+    /// Return the strong per-task configuration gate, creating an unseeded
+    /// slot if absent. Never performs blocking I/O under the map lock.
+    pub(super) fn gate(&self, id: &str) -> TaskGate {
+        let mut gates = self.gates.lock().unwrap_or_else(|error| error.into_inner());
+        gates
+            .entry(id.to_owned())
+            .or_insert_with(TaskGate::uninitialized)
+            .clone()
+    }
+
+    /// Return the task's gate, seeding it from `row` only if it has not yet
+    /// been initialized by a committed settings update or an earlier load.
+    /// Never overwrites an already-seeded gate with a potentially stale row.
+    pub(super) async fn seed_gate(&self, row: &TaskRow) -> TaskGate {
+        let gate = self.gate(&row.id);
+        let initialized = gate.read().await.is_some();
+        if initialized {
+            return gate;
+        }
+        let mut guard = gate.write().await;
+        if guard.is_none() {
+            *guard = Some(TaskGateState {
+                incarnation: self.incarnation(),
+                revision: row.config_revision(),
+                mode: row.permission_mode(),
+            });
+        }
+        drop(guard);
+        gate
+    }
+
+    fn evict_gate(&self, id: &str) {
+        self.gates
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(id);
+    }
+
+    fn evict_uninitialized_gate(&self, id: &str, gate: &TaskGate, state: &Option<TaskGateState>) {
+        if state.is_some() {
+            return;
+        }
+        let mut gates = self.gates.lock().unwrap_or_else(|error| error.into_inner());
+        if gates.get(id).is_some_and(|existing| existing.same_as(gate)) {
+            gates.remove(id);
         }
     }
 
@@ -199,6 +291,10 @@ impl TaskStore {
     pub(crate) fn revoke(&self) {
         self.revoked.store(true, Ordering::Release);
         self.sources
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+        self.gates
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clear();
@@ -349,6 +445,299 @@ impl TaskStore {
             .map_err(|error| error.to_string())?
             .map(|record| self.row(record))
             .transpose()
+    }
+
+    /// Transactional metadata update running inside one `BEGIN IMMEDIATE`
+    /// transaction. Reads the latest row inside SQLite so independent updates
+    /// (such as title generation, renames, state changes, or MCP choices)
+    /// never collide with concurrent `update_task_settings` commits.
+    ///
+    /// Returns `Ok(None)` when the task does not exist, or `Ok(Some((row, changed)))`
+    /// where `changed` reports whether the closure requested a commit.
+    pub(crate) fn update_transactional(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut TaskRow) -> bool,
+    ) -> Result<Option<(TaskRow, bool)>, String> {
+        self.ensure_current().map_err(|error| error.to_string())?;
+        let mut change = Some(change);
+        let outcome = self
+            .store
+            .update_task_with(self.account, id, |record, project_root| {
+                let before = task_row(record.clone(), project_root.to_owned());
+                let mut after = before.clone();
+                let should_commit =
+                    change.take().expect("transactional closure runs once")(&mut after);
+                if !should_commit {
+                    return Ok(TaskUpdateDecision::Noop(false));
+                }
+                if before.id != after.id
+                    || before.kind != after.kind
+                    || before.created_ms != after.created_ms
+                    || before.updated_ms != after.updated_ms
+                    || before.message_count != after.message_count
+                    || (before.model != after.model && after.model.is_none())
+                {
+                    return Err(StoreError::InvalidInput);
+                }
+                let patch = TaskPatch {
+                    title: (before.title != after.title).then_some(after.title),
+                    title_user_set: (before.title_user_set != after.title_user_set)
+                        .then_some(after.title_user_set),
+                    project_root: (before.project_root != after.project_root)
+                        .then_some(after.project_root),
+                    state: (before.state != after.state).then_some(store_state(after.state)),
+                    provisional: (provisional(&before.settings) != provisional(&after.settings))
+                        .then_some(provisional(&after.settings)),
+                    web_enabled: (before.web_enabled != after.web_enabled)
+                        .then_some(after.web_enabled),
+                    settings: (stored_settings(&before.settings)
+                        != stored_settings(&after.settings))
+                    .then(|| stored_settings(&after.settings)),
+                    model: if before.model != after.model {
+                        after.model
+                    } else {
+                        None
+                    },
+                };
+                Ok(TaskUpdateDecision::Commit {
+                    patch,
+                    output: true,
+                })
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(
+            outcome
+                .map(|(record, project_root, changed)| (task_row(record, project_root), changed)),
+        )
+    }
+
+    /// Strict Optimistic Concurrency update for a task's configuration
+    /// resource. Moves the `OwnedRwLockWriteGuard` into `spawn_blocking` so a
+    /// cancelled caller never tears persisted state and live `TaskGate` state.
+    pub(crate) async fn update_task_settings(
+        self: &Arc<Self>,
+        request: AgentUpdateTaskSettingsRequest,
+    ) -> Result<AgentUpdateTaskSettingsResult, String> {
+        if request.patch.is_empty() {
+            return Err("Task settings update must specify at least one setting".to_string());
+        }
+        self.ensure_current().map_err(|error| error.to_string())?;
+        let gate = self.gate(&request.session_id);
+        let mut guard = gate.write_owned().await;
+        let this = Arc::clone(self);
+        let gate_ref = gate.clone();
+        tokio::task::spawn_blocking(move || {
+            this.ensure_current().map_err(|error| error.to_string())?;
+            let incarnation = this.incarnation();
+            if incarnation.is_empty() {
+                return Err(StoreError::Locked.to_string());
+            }
+            enum CasOutcome {
+                Applied,
+                Conflict(TaskSettingsRejectionReason),
+            }
+            let updated = this
+                .store
+                .update_task_with(this.account, &request.session_id, |record, _| {
+                    if request.expected_incarnation != incarnation {
+                        return Ok(TaskUpdateDecision::Noop(CasOutcome::Conflict(
+                            TaskSettingsRejectionReason::IncarnationMismatch,
+                        )));
+                    }
+                    let current_rev = config_revision_from_settings(&record.settings);
+                    if request.base_revision != current_rev {
+                        return Ok(TaskUpdateDecision::Noop(CasOutcome::Conflict(
+                            TaskSettingsRejectionReason::RevisionConflict,
+                        )));
+                    }
+                    let next_rev = current_rev
+                        .checked_add(1)
+                        .filter(|revision| *revision <= MAX_CONFIG_REVISION)
+                        .ok_or(StoreError::InvalidInput)?;
+                    let mut settings = stored_settings(&record.settings);
+                    if !settings.is_object() {
+                        settings = Value::Object(Default::default());
+                    }
+                    if let Some(mode) = request.patch.permission_mode {
+                        settings[PERMISSION_MODE] = json!(mode.as_str());
+                    }
+                    settings[CONFIG_REVISION] = json!(next_rev);
+                    Ok(TaskUpdateDecision::Commit {
+                        patch: TaskPatch {
+                            settings: Some(settings),
+                            ..TaskPatch::default()
+                        },
+                        output: CasOutcome::Applied,
+                    })
+                })
+                .map_err(|error| error.to_string())?;
+            let Some((record, project_root, outcome)) = updated else {
+                this.evict_uninitialized_gate(&request.session_id, &gate_ref, &guard);
+                return Err(format!(
+                    "Failed to load Agent task: {} was not found",
+                    request.session_id
+                ));
+            };
+            let row = task_row(record, project_root);
+            let snapshot = TaskSettingsSnapshot {
+                incarnation: incarnation.clone(),
+                revision: row.config_revision(),
+                settings: row.settings_values(),
+            };
+            *guard = Some(TaskGateState {
+                incarnation,
+                revision: snapshot.revision,
+                mode: snapshot.settings.permission_mode,
+            });
+            let session = row.summary();
+            Ok(match outcome {
+                CasOutcome::Applied => AgentUpdateTaskSettingsResult::Applied { snapshot, session },
+                CasOutcome::Conflict(reason) => AgentUpdateTaskSettingsResult::Conflict {
+                    reason,
+                    current: snapshot,
+                    session,
+                },
+            })
+        })
+        .await
+        .map_err(|error| format!("Task settings worker did not complete: {error}"))?
+    }
+
+    /// Conditional revision retirement for an uncertain (timed-out or
+    /// disconnected) task settings write. If the store incarnation and current
+    /// revision still match `lost_base_revision`, advances `configRevision` by
+    /// one without changing any setting so any delayed write fails Strict CAS.
+    /// Idempotent across repeated calls.
+    pub(crate) async fn resolve_task_settings_change(
+        self: &Arc<Self>,
+        request: AgentResolveTaskSettingsRequest,
+    ) -> Result<AgentResolveTaskSettingsResult, String> {
+        self.ensure_current().map_err(|error| error.to_string())?;
+        let gate = self.gate(&request.session_id);
+        let mut guard = gate.write_owned().await;
+        let this = Arc::clone(self);
+        let gate_ref = gate.clone();
+        tokio::task::spawn_blocking(move || {
+            this.ensure_current().map_err(|error| error.to_string())?;
+            let incarnation = this.incarnation();
+            if incarnation.is_empty() {
+                return Err(StoreError::Locked.to_string());
+            }
+            let resolved = this
+                .store
+                .update_task_with(this.account, &request.session_id, |record, _| {
+                    let current_rev = config_revision_from_settings(&record.settings);
+                    if request.expected_incarnation == incarnation
+                        && current_rev == request.lost_base_revision
+                    {
+                        let next_rev = current_rev
+                            .checked_add(1)
+                            .filter(|revision| *revision <= MAX_CONFIG_REVISION)
+                            .ok_or(StoreError::InvalidInput)?;
+                        let mut settings = stored_settings(&record.settings);
+                        if !settings.is_object() {
+                            settings = Value::Object(Default::default());
+                        }
+                        settings[CONFIG_REVISION] = json!(next_rev);
+                        Ok(TaskUpdateDecision::Commit {
+                            patch: TaskPatch {
+                                settings: Some(settings),
+                                ..TaskPatch::default()
+                            },
+                            output: true,
+                        })
+                    } else {
+                        Ok(TaskUpdateDecision::Noop(false))
+                    }
+                })
+                .map_err(|error| error.to_string())?;
+            let Some((record, project_root, retired)) = resolved else {
+                this.evict_uninitialized_gate(&request.session_id, &gate_ref, &guard);
+                return Err(format!(
+                    "Failed to load Agent task: {} was not found",
+                    request.session_id
+                ));
+            };
+            let row = task_row(record, project_root);
+            let snapshot = TaskSettingsSnapshot {
+                incarnation: incarnation.clone(),
+                revision: row.config_revision(),
+                settings: row.settings_values(),
+            };
+            *guard = Some(TaskGateState {
+                incarnation,
+                revision: snapshot.revision,
+                mode: snapshot.settings.permission_mode,
+            });
+            Ok(AgentResolveTaskSettingsResult {
+                snapshot,
+                session: row.summary(),
+                retired,
+            })
+        })
+        .await
+        .map_err(|error| format!("Task settings resolution worker did not complete: {error}"))?
+    }
+
+    /// Unconditional local permission mode setter used by legacy internal
+    /// callers. Still routes through `TaskGate` and increments `configRevision`
+    /// atomically so Strict CAS callers and live tool checks stay coherent.
+    pub(crate) async fn set_permission_mode_unconditional(
+        self: &Arc<Self>,
+        session_id: String,
+        mode: AgentPermissionMode,
+    ) -> Result<TaskRow, String> {
+        self.ensure_current().map_err(|error| error.to_string())?;
+        let gate = self.gate(&session_id);
+        let mut guard = gate.write_owned().await;
+        let this = Arc::clone(self);
+        let gate_ref = gate.clone();
+        tokio::task::spawn_blocking(move || {
+            this.ensure_current().map_err(|error| error.to_string())?;
+            let incarnation = this.incarnation();
+            if incarnation.is_empty() {
+                return Err(StoreError::Locked.to_string());
+            }
+            let updated = this
+                .store
+                .update_task_with(this.account, &session_id, |record, _| {
+                    let current_rev = config_revision_from_settings(&record.settings);
+                    let next_rev = current_rev
+                        .checked_add(1)
+                        .filter(|revision| *revision <= MAX_CONFIG_REVISION)
+                        .ok_or(StoreError::InvalidInput)?;
+                    let mut settings = stored_settings(&record.settings);
+                    if !settings.is_object() {
+                        settings = Value::Object(Default::default());
+                    }
+                    settings[PERMISSION_MODE] = json!(mode.as_str());
+                    settings[CONFIG_REVISION] = json!(next_rev);
+                    Ok(TaskUpdateDecision::Commit {
+                        patch: TaskPatch {
+                            settings: Some(settings),
+                            ..TaskPatch::default()
+                        },
+                        output: (),
+                    })
+                })
+                .map_err(|error| error.to_string())?;
+            let Some((record, project_root, ())) = updated else {
+                this.evict_uninitialized_gate(&session_id, &gate_ref, &guard);
+                return Err(format!(
+                    "Failed to load Agent task: {session_id} was not found"
+                ));
+            };
+            let row = task_row(record, project_root);
+            *guard = Some(TaskGateState {
+                incarnation,
+                revision: row.config_revision(),
+                mode: row.permission_mode(),
+            });
+            Ok(row)
+        })
+        .await
+        .map_err(|error| format!("Task permission worker did not complete: {error}"))?
     }
 
     /// Source appends update caches atomically. Facts computed from an older
@@ -514,6 +903,7 @@ impl TaskStore {
         if !marked {
             return Ok(false);
         }
+        self.evict_gate(id);
         self.collect_hidden_task(id)?;
         Ok(true)
     }
@@ -527,6 +917,7 @@ impl TaskStore {
         if !marked {
             return Ok(false);
         }
+        self.evict_gate(id);
         self.collect_hidden_task(id)?;
         Ok(true)
     }

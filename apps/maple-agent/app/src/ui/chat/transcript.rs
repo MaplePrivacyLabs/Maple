@@ -3899,6 +3899,7 @@ mod motion_tests {
                     message_count: 1,
                     model: None,
                     thinking_level: None,
+                    config_revision: None,
                 },
                 vec![
                     item("a2", "message", Some("more")),

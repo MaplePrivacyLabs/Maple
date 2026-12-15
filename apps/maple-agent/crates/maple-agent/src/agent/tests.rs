@@ -4568,3 +4568,89 @@ async fn earlier_built_in_defaults_are_not_adopted_as_explicit_picks() {
         );
     }
 }
+
+#[tokio::test]
+async fn update_task_settings_does_not_wait_on_loaded_sessions_and_completes_if_caller_cancels() {
+    let harness = Harness::new().await;
+    harness.start().await;
+    let task = harness.create_task().await;
+    let incarnation = harness.handle.store_incarnation().unwrap();
+    let runtime = harness.handle.runtime().await.unwrap();
+
+    // Even while `runtime.sessions` is held exclusively (e.g. during another
+    // task's session load), updating task settings completes immediately.
+    let held_sessions = runtime.hold_loaded_sessions_for_test().await;
+    let applied = tokio::time::timeout(
+        Duration::from_secs(5),
+        harness
+            .handle
+            .update_task_settings(AgentUpdateTaskSettingsRequest {
+                session_id: task.clone(),
+                expected_incarnation: incarnation.clone(),
+                base_revision: 0,
+                operation_id: Some("op-unlocked".into()),
+                patch: TaskSettingsPatch::permission_mode(AgentPermissionMode::ReadOnly),
+            }),
+    )
+    .await
+    .expect("update_task_settings must not block on runtime.sessions")
+    .unwrap();
+    drop(held_sessions);
+    assert!(matches!(
+        applied,
+        AgentUpdateTaskSettingsResult::Applied { ref snapshot, .. }
+            if snapshot.revision == 1
+                && snapshot.settings.permission_mode == AgentPermissionMode::ReadOnly
+    ));
+
+    // Dropping a caller future mid-commit still finishes the host-owned
+    // commit, updates the live TaskGate, and broadcasts SessionUpdated.
+    let mut events = harness.handle.subscribe();
+    let mut cancelled = Box::pin(harness.handle.update_task_settings(
+        AgentUpdateTaskSettingsRequest {
+            session_id: task.clone(),
+            expected_incarnation: incarnation,
+            base_revision: 1,
+            operation_id: Some("op-cancel".into()),
+            patch: TaskSettingsPatch::permission_mode(AgentPermissionMode::FullAccess),
+        },
+    ));
+    // Poll once to schedule the host-owned task, then drop the caller future.
+    let _ = tokio::time::timeout(Duration::from_nanos(1), &mut cancelled).await;
+    drop(cancelled);
+
+    let store = harness.handle.store().unwrap();
+    eventually(|| {
+        store.get(&task).ok().flatten().is_some_and(|row| {
+            row.config_revision() == 2 && row.permission_mode() == AgentPermissionMode::FullAccess
+        })
+    })
+    .await;
+    assert_eq!(
+        store.gate(&task).mode().await,
+        AgentPermissionMode::FullAccess
+    );
+    let mut saw_update = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(100), events.recv()).await {
+            Ok(Ok(AgentServiceEvent::SessionUpdated {
+                session_id,
+                session,
+                ..
+            })) if session_id == task
+                && session.config_revision == Some(2)
+                && session.permission_mode == AgentPermissionMode::FullAccess =>
+            {
+                saw_update = true;
+                break;
+            }
+            Ok(Ok(_)) => continue,
+            _ => break,
+        }
+    }
+    assert!(
+        saw_update,
+        "host-owned commit must still broadcast SessionUpdated after caller cancellation"
+    );
+}

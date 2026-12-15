@@ -17,7 +17,6 @@ use pi_coding_agent::settings::{RetrySettings, Settings};
 use pi_coding_agent::{AgentSession, AgentSessionOptions, ModelRegistry};
 use tokio_util::sync::CancellationToken;
 
-use super::AgentPermissionMode;
 use super::config::path_string;
 use super::cua::{self, TaskCua};
 use super::external_agents::{
@@ -28,7 +27,7 @@ use super::integrations::{CUA_NAME, external_agents_on};
 use super::mcp::{
     MAX_IDLE_TASKS_WITH_SERVERS, STARTUP_WAIT, TaskMcp, read_saved_servers, task_servers,
 };
-use super::permissions::{PermissionGate, SubagentCalls, TaskPermissions, permission_extension};
+use super::permissions::{PermissionGate, SubagentCalls, TaskGate, permission_extension};
 use super::provider::{
     CatalogEntry, catalog_entry, maple_model, maple_model_registry, recommended_thinking_level,
 };
@@ -93,7 +92,11 @@ struct LoadedTask {
     mcp: Arc<TaskMcp>,
     cua: Arc<TaskCua>,
     agents: TaskProviders,
-    permissions: TaskPermissions,
+    /// Keeps the task's live gate handle referenced alongside its loaded
+    /// session; writes go directly through `TaskStore::gates` without
+    /// acquiring `AgentRuntime::sessions`.
+    #[cfg_attr(not(all(test, unix)), allow(dead_code))]
+    permissions: TaskGate,
     /// The session's shell tool, which the shell's switch turns on.
     shell: &'static str,
     last_used: Instant,
@@ -391,13 +394,6 @@ impl AgentRuntime {
     }
 
     /// A loaded session, if it is available and not being evicted.
-    /// Apply a task's new mode from its next tool call, if it is loaded.
-    pub(super) async fn set_permission_mode(&self, session_id: &str, mode: AgentPermissionMode) {
-        if let Some(task) = self.sessions.lock().await.get(session_id) {
-            task.permissions.set(mode);
-        }
-    }
-
     pub(super) async fn loaded_session(&self, session_id: &str) -> Option<AgentSession> {
         let mut sessions = self.sessions.lock().await;
         let task = sessions.get_mut(session_id)?;
@@ -757,15 +753,16 @@ impl AgentRuntime {
                     return;
                 }
             };
-            let mut renamed = false;
-            let updated = store.update(&session_id, |row| {
+            let updated = store.update_transactional(&session_id, |row| {
                 if !row.title_user_set && row.title == fallback {
                     row.title = title;
-                    renamed = true;
+                    true
+                } else {
+                    false
                 }
             });
             match updated {
-                Ok(Some(row)) if renamed => emit_agent_event(
+                Ok(Some((row, true))) => emit_agent_event(
                     &events,
                     AgentServiceEvent::SessionUpdated {
                         session_id: session_id.clone(),
@@ -921,10 +918,12 @@ impl AgentRuntime {
         model: Model,
     ) -> Result<(AgentSession, Option<(String, AgentTimelineItem)>), String> {
         // Read before the sessions are locked: the first read asks a shell,
-        // and the resources come from disk.
+        // and the resources come from disk. Seed the task's live gate here too
+        // so `runtime.sessions` is never held across a settings write lock.
         let search_path = login_path::login_search_path().await;
         let resources = self.resources(&row.project_root).await;
         let agents_on = external_agents_on(&self.host.paths, &self.user_id);
+        let permissions = self.store.seed_gate(row).await;
         let mut sessions = self.sessions.lock().await;
         // Shutdown closes the loaded sessions; none is built after it.
         if self.lifetime.is_cancelled() {
@@ -935,7 +934,6 @@ impl AgentRuntime {
         if let Some(LoadedTask {
             session,
             agents,
-            permissions,
             last_used,
             unloading,
             ..
@@ -952,7 +950,6 @@ impl AgentRuntime {
             } else {
                 None
             };
-            permissions.set(row.permission_mode());
             // The external agents may have changed since the last run; the
             // switches of Settings → Tools reach the session as they change.
             sync_external_agent_tools(session, agents, providers);
@@ -979,7 +976,6 @@ impl AgentRuntime {
         };
         let agents = TaskProviders::default();
         // One gate judges the task's own calls and what its agents ask to do.
-        let permissions = TaskPermissions::new(row.permission_mode());
         let gate = PermissionGate {
             session_id: row.id.clone(),
             mode: permissions.clone(),
