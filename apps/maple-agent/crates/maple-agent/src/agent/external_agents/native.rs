@@ -143,18 +143,7 @@ impl ExternalAgentRegistry {
             if call.cancel_token.is_cancelled() || self.host.lifetime.is_cancelled() {
                 return Err(START_CANCELLED.into());
             }
-            if call.subagent.depth >= 1 {
-                let stopping = sessions
-                    .values()
-                    .flat_map(|session| session.native.values())
-                    .find(|agent| agent.child_id() == call.session_id)
-                    .is_none_or(|parent| {
-                        parent.is_stopping() || parent.info().cancel.is_cancelled()
-                    });
-                if stopping {
-                    return Err(START_CANCELLED.into());
-                }
-            }
+            let parent_shared = parent_shared_if_running(&sessions, &call)?;
             let session = sessions.entry(call.session_id.clone()).or_default();
             let info = AgentInfo {
                 entry,
@@ -177,12 +166,13 @@ impl ExternalAgentRegistry {
                 ..Default::default()
             };
             let child_id = pending.id().to_owned();
-            let shared = Shared::new(info, activity, child_id);
+            let shared = Shared::new(info, activity, child_id, parent_shared);
             let agent = Arc::new(NativeAgent::spawn(
                 shared,
                 child,
                 Some(pending),
                 permissions,
+                false,
             ));
             session.native.insert(agent_id, Arc::clone(&agent));
             agent
@@ -307,9 +297,6 @@ impl ExternalAgentRegistry {
             () = call.cancel_token.cancelled() => return Err(START_CANCELLED.into()),
             () = self.host.lifetime.cancelled() => return Err(SHUT_DOWN.into()),
         };
-        // Reconcile any nested children whose turns were left running before a
-        // restart so this restored subagent sees them as interrupted.
-        self.reconcile_hidden(&child.session, &child_id).await;
         let _parent = runtime
             .lock_subagent_parent(call.root_task_id(), &parent.load)
             .await
@@ -318,6 +305,7 @@ impl ExternalAgentRegistry {
         if call.cancel_token.is_cancelled() || self.host.lifetime.is_cancelled() {
             return Err(START_CANCELLED.into());
         }
+        let parent_shared = parent_shared_if_running(&sessions, call)?;
         let agents = &mut sessions.entry(call.session_id.clone()).or_default().native;
         let agent = agents.entry(agent_id.to_owned()).or_insert_with(|| {
             let info = AgentInfo {
@@ -334,8 +322,8 @@ impl ExternalAgentRegistry {
                 cancel: self.host.lifetime.child_token(),
                 host: self.host.clone(),
             };
-            let shared = Shared::new(info, activity, child_id);
-            Arc::new(NativeAgent::spawn(shared, child, None, permissions))
+            let shared = Shared::new(info, activity, child_id, parent_shared);
+            Arc::new(NativeAgent::spawn(shared, child, None, permissions, true))
         });
         Ok(Arc::clone(agent))
     }
@@ -580,6 +568,7 @@ impl NativeAgent {
         child: SubagentSession,
         pending: Option<PendingChild>,
         permissions: SubagentApprovalTarget,
+        reconcile_on_start: bool,
     ) -> Self {
         let shared = Arc::new(shared);
         // Each child session gets a fresh target, bound only when its owner starts.
@@ -600,6 +589,7 @@ impl NativeAgent {
             active_tools: active_tools.clone(),
             inbox: commands,
             pending,
+            reconcile_on_start,
             turn: None,
             pending_results: VecDeque::new(),
             reports: JoinSet::new(),
@@ -680,18 +670,26 @@ impl NativeAgent {
 
     /// The subagent's line above the composer, while a turn runs.
     pub(super) fn subagent_row(&self) -> Option<AgentSubagent> {
-        let view = lock(&self.shared.view);
-        let background = view.running?;
+        let (local_background, activity, model) = {
+            let view = lock(&self.shared.view);
+            let background = view.running?;
+            (
+                background,
+                latest_activity_label(&view.activity),
+                view.activity.model.clone(),
+            )
+        };
+        let background = self.shared.is_detached_from_root(local_background);
         Some(AgentSubagent {
             id: self.info().subagent_card_id(),
             task: self.info().task.clone(),
             background,
             elapsed_ms: self.shared.elapsed_ms(),
-            activity: latest_activity_label(&view.activity),
+            activity,
             external: Some(ExternalAgentRef {
                 provider: self.info().provider.clone(),
                 agent_id: self.info().subagent_card_agent_id(),
-                model: view.activity.model.clone(),
+                model,
             }),
         })
     }
@@ -950,11 +948,35 @@ impl Drop for StopGuard {
     }
 }
 
+/// Verify the calling parent subagent (`depth >= 1`) is still open and not
+/// stopping/cancelled, and return a weak handle to its `Shared` state for
+/// tracking whether nested children are detached from the root desktop run.
+fn parent_shared_if_running(
+    sessions: &HashMap<String, super::SessionAgents>,
+    call: &ExternalAgentCall,
+) -> Result<Option<Weak<Shared>>, String> {
+    if call.subagent.depth == 0 {
+        return Ok(None);
+    }
+    let Some(parent) = sessions
+        .values()
+        .flat_map(|session| session.native.values())
+        .find(|agent| agent.child_id() == call.session_id)
+    else {
+        return Err(START_CANCELLED.into());
+    };
+    if parent.is_stopping() || parent.info().cancel.is_cancelled() {
+        return Err(START_CANCELLED.into());
+    }
+    Ok(Some(Arc::downgrade(&parent.shared)))
+}
+
 /// What the owner, the session's events and callers share: who the subagent
 /// is, and what it is doing.
 struct Shared {
     info: Arc<AgentInfo>,
     child_id: String,
+    parent: Option<Weak<Shared>>,
     stop_depth: AtomicUsize,
     active_turn_stop: Mutex<Option<CancellationToken>>,
     view: Mutex<NativeView>,
@@ -985,11 +1007,17 @@ struct NativeView {
 }
 
 impl Shared {
-    fn new(info: AgentInfo, activity: ExternalAgentActivity, child_id: String) -> Self {
+    fn new(
+        info: AgentInfo,
+        activity: ExternalAgentActivity,
+        child_id: String,
+        parent: Option<Weak<Shared>>,
+    ) -> Self {
         let full_text = activity.text.clone();
         Self {
             info: Arc::new(info),
             child_id,
+            parent,
             stop_depth: AtomicUsize::new(0),
             active_turn_stop: Mutex::new(None),
             view: Mutex::new(NativeView {
@@ -1010,15 +1038,32 @@ impl Shared {
         }
     }
 
+    /// Whether this subagent's turn is detached from the top-level desktop run
+    /// (either started with `background: true`, or running under a background
+    /// ancestor) so depth-0 finishing does not evict it from the `Subagents`
+    /// card.
+    fn is_detached_from_root(&self, local_background: bool) -> bool {
+        if local_background {
+            return true;
+        }
+        let Some(parent) = self.parent.as_ref().and_then(Weak::upgrade) else {
+            return false;
+        };
+        let parent_bg = lock(&parent.view).running.unwrap_or(true);
+        parent.is_detached_from_root(parent_bg)
+    }
+
     fn is_stopping(&self) -> bool {
         self.stop_depth.load(Ordering::Acquire) > 0
     }
 
     fn begin_stop(self: &Arc<Self>) -> StopGuard {
+        let active = lock(&self.active_turn_stop);
         self.stop_depth.fetch_add(1, Ordering::AcqRel);
-        if let Some(stop) = lock(&self.active_turn_stop).as_ref() {
+        if let Some(stop) = active.as_ref() {
             stop.cancel();
         }
+        drop(active);
         StopGuard {
             shared: Arc::clone(self),
         }
@@ -1277,6 +1322,7 @@ struct Owner {
     active_tools: ActiveToolsLock,
     inbox: mpsc::UnboundedReceiver<Command>,
     pending: Option<PendingChild>,
+    reconcile_on_start: bool,
     turn: Option<Turn>,
     /// Background results from nested children that arrived while this parent
     /// subagent was mid-turn; drained as a background follow-up turn once the
@@ -1309,6 +1355,18 @@ impl Owner {
         let shared = Arc::clone(&self.shared);
         let listener = self.child.subscribe(move |event| shared.on_event(event));
         let cancel = self.shared.info.cancel.clone();
+        if self.reconcile_on_start
+            && !cancel.is_cancelled()
+            && let Some(runtime) = self.shared.info.host.runtime.upgrade()
+        {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {}
+                () = runtime
+                    .external_agents
+                    .reconcile_hidden(&self.child, &self.shared.child_id) => {}
+            }
+        }
         loop {
             // Commands before the prompt: a Stop that came while the turn was
             // being set up fires its token before the prompt is first
@@ -1382,9 +1440,13 @@ impl Owner {
                     current.stops.push(reply);
                 }
                 _ => {
-                    // Drain any already-spawned report tasks before returning
-                    // so a late child report cannot wake a parent after Stop.
-                    while self.reports.join_next().await.is_some() {}
+                    // Only drain report tasks for nested subagents (their
+                    // `report()` is a non-blocking channel send to the parent
+                    // subagent). Top-level reports call `deliver_hidden`, which
+                    // can wait on the caller's own desktop run and deadlock.
+                    if !self.shared.info.is_top_level_child() {
+                        while self.reports.join_next().await.is_some() {}
+                    }
                     let _ = reply.send(self.shared.activity_with_full_text());
                 }
             },
@@ -1523,14 +1585,18 @@ impl Owner {
             pending.keep();
         }
         let number = self.shared.begin(row_id, turn.background, activity.clone());
+        let card_background = self.shared.is_detached_from_root(turn.background);
         log::info!("Maple subagent {} turn starts", info.agent_id);
-        info.emit_subagent_started(turn.background, model_label);
+        info.emit_subagent_started(card_background, model_label);
         self.shared.publish(None, false);
         let stop = info.cancel.child_token();
-        if caller.is_cancelled() || self.shared.is_stopping() {
-            stop.cancel();
+        {
+            let mut active = lock(&self.shared.active_turn_stop);
+            if caller.is_cancelled() || self.shared.is_stopping() {
+                stop.cancel();
+            }
+            *active = Some(stop.clone());
         }
-        *lock(&self.shared.active_turn_stop) = Some(stop.clone());
         // A blocking turn stops with its caller; a background turn, once
         // accepted, works on without it.
         let blocking_caller = (!turn.background).then(|| caller.clone());
@@ -1581,7 +1647,8 @@ impl Owner {
         let info = Arc::clone(&self.shared.info);
         // Stop, or the subagent's end, fired the token: however the prompt
         // returned, the turn was stopped.
-        let ended = if stop.is_cancelled() {
+        let stopped_by_token = stop.is_cancelled();
+        let ended = if stopped_by_token {
             Ended::Stopped
         } else {
             ended
@@ -1601,6 +1668,8 @@ impl Owner {
         let waited_on = caller.is_some();
         let will_followup = !info.cancel.is_cancelled()
             && !self.shared.is_stopping()
+            && !stopped_by_token
+            && stops.is_empty()
             && outcome == TurnOutcome::Completed
             && !self.pending_results.is_empty();
         let writes = async {
@@ -1621,10 +1690,18 @@ impl Owner {
                 .send((activity.clone(), Arc::clone(&full_text)))
                 .is_ok()
         });
-        if info.cancel.is_cancelled() || self.shared.is_stopping() {
+        let stopping = self.shared.is_stopping() || stopped_by_token || !stops.is_empty();
+        let drain_nested_reports = !info.is_top_level_child() && !stops.is_empty();
+        if info.cancel.is_cancelled() || stopping {
             self.flush_pending_results_as_hidden().await;
             if !heard && !info.cancel.is_cancelled() {
-                if stops.is_empty() {
+                if drain_nested_reports {
+                    tokio::select! {
+                        biased;
+                        () = info.cancel.cancelled() => {}
+                        () = report_inner(&info, activity.clone(), Arc::clone(&full_text), row_id, outcome, working, true) => {}
+                    }
+                } else {
                     let report_info = Arc::clone(&info);
                     let report_activity = activity.clone();
                     let report_text = Arc::clone(&full_text);
@@ -1632,18 +1709,12 @@ impl Owner {
                         tokio::select! {
                             biased;
                             () = report_info.cancel.cancelled() => {}
-                            () = report(&report_info, report_activity, report_text, row_id, outcome, working) => {}
+                            () = report_inner(&report_info, report_activity, report_text, row_id, outcome, working, true) => {}
                         }
                     });
-                } else {
-                    tokio::select! {
-                        biased;
-                        () = info.cancel.cancelled() => {}
-                        () = report(&info, activity.clone(), Arc::clone(&full_text), row_id, outcome, working) => {}
-                    }
                 }
             }
-            if !stops.is_empty() {
+            if drain_nested_reports {
                 while self.reports.join_next().await.is_some() {}
             }
             for stop in stops {
@@ -1657,9 +1728,6 @@ impl Owner {
             if let Some(working) = fallback_working.take()
                 && self.start_background_followup(queued, working).await
             {
-                for stop in stops {
-                    let _ = stop.send((activity.clone(), Arc::clone(&full_text)));
-                }
                 return;
             }
             if !heard && !info.cancel.is_cancelled() {
@@ -1673,39 +1741,20 @@ impl Owner {
             self.flush_pending_results_as_hidden().await;
         }
         if heard {
-            if !stops.is_empty() {
-                while self.reports.join_next().await.is_some() {}
-            }
-            for stop in stops {
-                let _ = stop.send((activity.clone(), Arc::clone(&full_text)));
-            }
             return;
         }
         if let Some(working) = fallback_working {
-            if stops.is_empty() {
-                let report_info = Arc::clone(&info);
-                let report_activity = activity.clone();
-                let report_text = Arc::clone(&full_text);
-                self.reports.spawn(async move {
-                    tokio::select! {
-                        biased;
-                        () = report_info.cancel.cancelled() => {}
-                        () = report(&report_info, report_activity, report_text, row_id, outcome, working) => {}
-                    }
-                });
-            } else {
+            let suppress_wakeup = self.shared.is_stopping();
+            let report_info = Arc::clone(&info);
+            let report_activity = activity.clone();
+            let report_text = Arc::clone(&full_text);
+            self.reports.spawn(async move {
                 tokio::select! {
                     biased;
-                    () = info.cancel.cancelled() => {}
-                    () = report(&info, activity.clone(), Arc::clone(&full_text), row_id, outcome, working) => {}
+                    () = report_info.cancel.cancelled() => {}
+                    () = report_inner(&report_info, report_activity, report_text, row_id, outcome, working, suppress_wakeup) => {}
                 }
-            }
-        }
-        if !stops.is_empty() {
-            while self.reports.join_next().await.is_some() {}
-        }
-        for stop in stops {
-            let _ = stop.send((activity.clone(), Arc::clone(&full_text)));
+            });
         }
     }
 }
@@ -1805,6 +1854,7 @@ async fn keep_row(
 /// Tell the model that a turn nobody waited on ended, with the result entry,
 /// notice and hidden message a CLI agent's report leaves. A stopped turn
 /// leaves its result for the next user prompt instead of waking an idle task.
+#[cfg(test)]
 pub(super) async fn report(
     info: &AgentInfo,
     activity: ExternalAgentActivity,
@@ -1813,11 +1863,23 @@ pub(super) async fn report(
     outcome: TurnOutcome,
     working: Working,
 ) {
+    report_inner(info, activity, full_text, row_id, outcome, working, false).await;
+}
+
+async fn report_inner(
+    info: &AgentInfo,
+    activity: ExternalAgentActivity,
+    full_text: Arc<String>,
+    row_id: String,
+    outcome: TurnOutcome,
+    working: Working,
+    suppress_wakeup: bool,
+) {
     let Some(runtime) = info.host.runtime.upgrade() else {
         return;
     };
     let output_dir = runtime.spill_output_dir(&info.session_id);
-    let cancelled = outcome == TurnOutcome::Cancelled;
+    let quiet = outcome == TurnOutcome::Cancelled || suppress_wakeup;
     let left = write_parent(info, |parent| {
         let context = parent.extension_context();
         let for_model = leave_turn_end(
@@ -1829,7 +1891,7 @@ pub(super) async fn report(
             outcome,
             output_dir.as_deref().map_err(String::as_str),
         );
-        if cancelled {
+        if quiet {
             info.append_hidden_message(&context, BACKGROUND_RESULT_MESSAGE, for_model);
             None
         } else {

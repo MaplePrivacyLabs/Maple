@@ -3382,3 +3382,233 @@ async fn subagent_approval_label_clears_to_working_when_no_prior_tool_ran() {
         "expected Working to clear approval label, got {activities:?}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn foreground_depth_two_under_background_depth_one_stays_detached_from_root_card() {
+    let harness = Harness::new().await;
+    let task = maple_task(&harness).await;
+    let runtime = harness.runtime().await;
+    runtime.external_agents.set_max_subagent_depth(2);
+
+    let hold = harness.project.path().join("hold-fg-depth2");
+    std::fs::write(&hold, b"wait").unwrap();
+    let hold_cmd = format!(
+        "while [ -e '{}' ]; do sleep 0.02; done; echo done",
+        hold.display()
+    );
+    for _ in 0..8 {
+        let hold_cmd = hold_cmd.clone();
+        harness.faux.push_fn(move |request| {
+            let users = user_texts(request);
+            let results = tool_results(request);
+            if users.iter().any(|text| text.contains("Depth-1 rolled up.")) {
+                return faux_message(vec![AssistantContent::text("Root done.")]);
+            }
+            if results.iter().any(|text| text.contains("Depth-2 fg done.")) {
+                return faux_message(vec![AssistantContent::text("Depth-1 rolled up.")]);
+            }
+            if results.iter().any(|text| text.contains("done")) {
+                return faux_message(vec![AssistantContent::text("Depth-2 fg done.")]);
+            }
+            if last_user_text(request) == "Fg depth-2 under bg depth-1" {
+                return faux_message(vec![faux_tool_call("bash", json!({"command": hold_cmd}))]);
+            }
+            if last_user_text(request) == "Bg depth-1 parent" {
+                return faux_message(vec![faux_tool_call(
+                    AGENT_START_TOOL,
+                    json!({
+                        "provider": "maple",
+                        "prompt": "Fg depth-2 under bg depth-1",
+                        "background": false
+                    }),
+                )]);
+            }
+            if results
+                .iter()
+                .any(|text| text.starts_with("Status: running"))
+            {
+                return faux_message(vec![AssistantContent::text("Root finished.")]);
+            }
+            faux_message(vec![faux_tool_call(
+                AGENT_START_TOOL,
+                json!({
+                    "provider": "maple",
+                    "prompt": "Bg depth-1 parent",
+                    "background": true
+                }),
+            )])
+        });
+    }
+
+    let mut run = harness
+        .send(&task, "Start bg depth-1 with fg depth-2")
+        .await;
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+    eventually(|| {
+        harness
+            .faux
+            .requests()
+            .iter()
+            .any(|req| last_user_text(req) == "Fg depth-2 under bg depth-1")
+    })
+    .await;
+
+    // Both the live SubagentStarted event and snapshot() must mark depth-2 as
+    // background (detached from depth-0) even though depth-1 started it in foreground.
+    let started_bg = harness
+        .recorder
+        .events()
+        .into_iter()
+        .find_map(|event| match event {
+            AgentServiceEvent::Run {
+                event:
+                    AgentRunEvent::SubagentStarted {
+                        background,
+                        external: Some(ext),
+                        ..
+                    },
+                ..
+            } if ext.agent_id.contains(" › ") => Some(background),
+            _ => None,
+        });
+    assert_eq!(
+        started_bg,
+        Some(true),
+        "foreground depth-2 under background depth-1 must emit background=true"
+    );
+    let snapshot = runtime.external_agents.snapshot(&task).await;
+    let depth2 = snapshot
+        .iter()
+        .find(|row| {
+            row.external
+                .as_ref()
+                .is_some_and(|ext| ext.agent_id.contains(" › "))
+        })
+        .expect("depth-2 row in snapshot");
+    assert!(
+        depth2.background,
+        "foreground depth-2 under background depth-1 must report background=true in snapshot"
+    );
+
+    std::fs::remove_file(&hold).unwrap();
+    eventually(|| {
+        !runtime.runs.is_running(&task)
+            && runtime
+                .external_agents
+                .while_session_idle(&task, || Ok(()))
+                .is_ok()
+    })
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_depth_one_while_report_waits_on_active_desktop_run_does_not_deadlock() {
+    let harness = Harness::new().await;
+    let task = maple_task(&harness).await;
+    let runtime = harness.runtime().await;
+
+    let hold_bg = harness.project.path().join("hold-bg-report");
+    let hold_r0 = harness.project.path().join("hold-r0-run");
+    std::fs::write(&hold_bg, b"wait").unwrap();
+    std::fs::write(&hold_r0, b"wait").unwrap();
+    let bg_cmd = format!(
+        "while [ -e '{}' ]; do sleep 0.02; done; echo bg-done",
+        hold_bg.display()
+    );
+    let r0_cmd = format!(
+        "while [ -e '{}' ]; do sleep 0.02; done; echo r0-done",
+        hold_r0.display()
+    );
+
+    for _ in 0..8 {
+        let bg_cmd = bg_cmd.clone();
+        let r0_cmd = r0_cmd.clone();
+        harness.faux.push_fn(move |request| {
+            let results = tool_results(request);
+            if last_user_text(request) == "Bg job" {
+                if results.iter().any(|text| text.contains("bg-done")) {
+                    return faux_message(vec![AssistantContent::text("Bg finished.")]);
+                }
+                return faux_message(vec![faux_tool_call("bash", json!({"command": bg_cmd}))]);
+            }
+            if last_user_text(request) == "Hold R0" {
+                if results.iter().any(|text| text.contains("r0-done")) {
+                    return faux_message(vec![AssistantContent::text("R0 done.")]);
+                }
+                return faux_message(vec![faux_tool_call("bash", json!({"command": r0_cmd}))]);
+            }
+            if results
+                .iter()
+                .any(|text| text.starts_with("Status: running"))
+            {
+                return faux_message(vec![AssistantContent::text("Started bg.")]);
+            }
+            faux_message(vec![faux_tool_call(
+                AGENT_START_TOOL,
+                json!({"provider": "maple", "prompt": "Bg job", "background": true}),
+            )])
+        });
+    }
+
+    // Start maple-1 in background; depth-0 finishes turn 1.
+    let mut run1 = harness.send(&task, "Kick off bg").await;
+    assert_eq!(finished(&mut run1).await, AgentRunTerminal::Completed);
+    eventually(|| {
+        harness
+            .faux
+            .requests()
+            .iter()
+            .any(|req| last_user_text(req) == "Bg job")
+    })
+    .await;
+
+    // Start a second desktop run R0 that stays active while maple-1 finishes
+    // and spawns its `deliver_hidden` report task waiting on R0.
+    let mut run2 = harness.send(&task, "Hold R0").await;
+    eventually(|| {
+        harness
+            .faux
+            .requests()
+            .iter()
+            .any(|req| last_user_text(req) == "Hold R0")
+    })
+    .await;
+    std::fs::remove_file(&hold_bg).unwrap();
+    eventually(|| {
+        harness.recorder.events().iter().any(|event| {
+            matches!(
+                event,
+                AgentServiceEvent::Run {
+                    event: AgentRunEvent::SubagentFinished { .. },
+                    ..
+                }
+            )
+        })
+    })
+    .await;
+
+    // Cancelling R0 (which calls `stop_native_turns` while R0 is unstageable
+    // and `deliver_hidden` is waiting on R0) must complete promptly without
+    // deadlocking on `maple-1`'s in-flight `self.reports`.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        harness
+            .handle
+            .cancel_desktop_run(run2.run_id.clone())
+            .await
+            .expect("cancel_desktop_run should not deadlock");
+    })
+    .await
+    .expect("cancel_run deadlocked waiting on depth-1 report task");
+    let _ = std::fs::remove_file(&hold_r0);
+    let _ = finished(&mut run2).await;
+    eventually(|| {
+        !runtime.runs.is_running(&task)
+            && runtime
+                .external_agents
+                .while_session_idle(&task, || Ok(()))
+                .is_ok()
+    })
+    .await;
+}

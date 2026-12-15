@@ -1228,19 +1228,20 @@ impl ExternalAgentRegistry {
     /// keeping their sessions open for later follow-ups. CLI external agents
     /// are left alone.
     pub(crate) async fn stop_native_turns(&self, session_id: &str) {
-        let layers = {
+        // Collect the subtree and fence/cancel parents top-down while still
+        // holding `self.sessions` so no concurrent `start_native` or
+        // `restore_native` can insert a child that escapes this stop.
+        let (layers, guards) = {
             let sessions = self.sessions.lock().await;
-            collect_native_subtree_layers(&sessions, session_id)
-        };
-        // Signal parents top-down (reverse of bottom-up `layers`) before
-        // awaiting child stops so blocked parents abort immediately and cannot
-        // spawn new children or wake on late child reports.
-        let mut guards = Vec::new();
-        for layer in layers.iter().rev() {
-            for (_, agent) in layer {
-                guards.push(agent.begin_stop());
+            let layers = collect_native_subtree_layers(&sessions, session_id);
+            let mut guards = Vec::new();
+            for layer in layers.iter().rev() {
+                for (_, agent) in layer {
+                    guards.push(agent.begin_stop());
+                }
             }
-        }
+            (layers, guards)
+        };
         for layer in &layers {
             futures_util::future::join_all(layer.iter().map(|(_, agent)| agent.stop(None))).await;
         }

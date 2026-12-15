@@ -1454,10 +1454,14 @@ impl Owner {
     /// behind `notice_exit`, or its records and what waits on them are not
     /// through yet.
     fn update_working(&mut self) {
+        let pending_start = self
+            .inputs
+            .iter()
+            .any(|input| matches!(input, Input::Start { .. }));
         let working = self.machine.working()
             || self.written < self.recorded
             || !self.held.is_empty()
-            || !self.starts.is_empty();
+            || pending_start;
         match (working, self.working.is_some()) {
             (true, false) => self.working = Some(self.admission.enter(&self.info.root_task_id)),
             (false, true) => self.working = None,
