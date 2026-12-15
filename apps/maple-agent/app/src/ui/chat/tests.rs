@@ -1796,6 +1796,7 @@ mod state_tests {
                                 persisted: None,
                                 name: "Ergo (maple-1)".into(),
                             }),
+                            mode: None,
                         }),
                     }],
                 });
@@ -1815,6 +1816,7 @@ mod state_tests {
                             action: "git status".into(),
                             call_id: None,
                             subagent: None,
+                            mode: None,
                         }),
                     }],
                 });
@@ -2452,6 +2454,7 @@ mod state_tests {
                     reason: maple_agent::agent::AgentPermissionReason::SendsOut,
                     tool: "bash".to_string(),
                     action: "git push".to_string(),
+                    mode: None,
                 }),
             }],
         }

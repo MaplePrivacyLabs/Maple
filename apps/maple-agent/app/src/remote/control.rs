@@ -934,6 +934,7 @@ mod tests {
                 persisted: None,
                 name: "Maple (maple-1)".into(),
             }),
+            mode: Some(maple_agent::agent::AgentPermissionMode::ReadOnly),
         };
         let event = AgentServiceEvent::Question {
             session_id: "01234567-89ab-7def-8123-456789abcdef".into(),

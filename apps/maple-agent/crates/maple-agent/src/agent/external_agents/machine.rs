@@ -18,7 +18,7 @@ use std::time::Instant;
 use serde_json::Value;
 
 use super::super::config::unix_ms;
-use super::super::permissions::{Refusal, card_action};
+use super::super::permissions::{ProviderReview, Refusal, card_action};
 use super::super::runs::next_timeline_revision;
 use super::super::{
     ActivityRefusal, ActivityRefusalKind, AgentLiveRowIdentity, AgentPermissionDecision,
@@ -59,10 +59,9 @@ pub(super) struct StartSpec {
     pub(super) mode_args: Vec<String>,
     /// The caller's transcript row, which the turn's progress joins.
     pub(super) row_id: Option<String>,
-    /// Whether the agent's requests go to the task's permission gate, as its
-    /// catalog entry's `approvals` say. Otherwise they are accepted once and
-    /// the agent's own settings govern.
-    pub(super) gated: bool,
+    /// How the provider reviews actions for this turn, derived from its
+    /// actual catalog launch/config settings for `mode`.
+    pub(super) review: ProviderReview,
 }
 
 /// What a turn's options and prompt go to the agent with.
@@ -93,6 +92,10 @@ pub(super) enum StopScope {
     Start(CallId),
     /// This turn: a caller waiting on it gave up.
     Turn(u32),
+    /// Any in-flight launch or turn running in provider `Bypass` mode
+    /// (for example Grok `--always-approve`) after the task tightened away
+    /// from FullAccess.
+    Bypass,
 }
 
 /// Why a caller waiting on a turn stops waiting.
@@ -221,6 +224,7 @@ pub(super) enum Effect {
     Judge {
         process: ProcessId,
         turn: u32,
+        review: ProviderReview,
         id: Value,
         item_id: String,
         action: String,
@@ -372,6 +376,8 @@ struct Turn {
     row_id: String,
     turn_id: Option<String>,
     background: bool,
+    /// How the provider itself reviews actions during this turn.
+    review: ProviderReview,
     /// Callers waiting on the turn. A turn nobody waits on reports its end
     /// to the model as a notice.
     waiters: Vec<CallId>,
@@ -411,7 +417,6 @@ pub(super) struct AgentMachine {
     question: Option<Asked>,
     /// Questions asked while another waits.
     queued: VecDeque<Asked>,
-    gated: bool,
     /// Requests the gate is judging: the process that asked, its id, and
     /// what the row says the agent waits for.
     judging: Vec<(ProcessId, Value, String)>,
@@ -454,7 +459,6 @@ impl AgentMachine {
             messages: Vec::new(),
             question: None,
             queued: VecDeque::new(),
-            gated: false,
             judging: Vec::new(),
             shutting_down: false,
             stop_calls: Vec::new(),
@@ -580,6 +584,13 @@ impl AgentMachine {
                     .is_some_and(|turn| turn.started_by == call),
             },
             StopScope::Turn(number) => self.turn.as_ref().is_some_and(|turn| turn.number == number),
+            StopScope::Bypass => match &self.phase {
+                Phase::Starting { spec, .. } => spec.review == ProviderReview::Bypass,
+                _ => self
+                    .turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.review == ProviderReview::Bypass),
+            },
         }
     }
 
@@ -603,7 +614,6 @@ impl AgentMachine {
                 result: Err(busy),
             });
         }
-        self.gated = spec.gated;
         let step = match &self.process {
             Some(process) if process.mode_args == spec.mode_args => {
                 let turn = turn_spec(&spec, &process.thread_id);
@@ -759,6 +769,7 @@ impl AgentMachine {
             row_id,
             turn_id: None,
             background: spec.background,
+            review: spec.review,
             // A blocking call waits from the start, so a turn that ends at
             // once is not also reported as a notice.
             waiters: if spec.background {
@@ -1300,7 +1311,11 @@ impl AgentMachine {
                 ..
             } => {
                 // A request after its turn, or while it stops, is refused.
-                let Some(number) = self.turn.as_ref().map(|turn| turn.number).filter(|_| open)
+                let Some((number, review)) = self
+                    .turn
+                    .as_ref()
+                    .map(|turn| (turn.number, turn.review))
+                    .filter(|_| open)
                 else {
                     return self.push(Effect::Reply {
                         process,
@@ -1308,7 +1323,7 @@ impl AgentMachine {
                         reply: AgentReply::Decision(AgentPermissionDecision::Cancel),
                     });
                 };
-                if !self.gated {
+                if review == ProviderReview::AgentManaged {
                     log::info!(
                         "External agent {} approval accepted for {tool_name}",
                         self.agent_id
@@ -1332,6 +1347,7 @@ impl AgentMachine {
                 self.push(Effect::Judge {
                     process,
                     turn: number,
+                    review,
                     id,
                     item_id,
                     action,

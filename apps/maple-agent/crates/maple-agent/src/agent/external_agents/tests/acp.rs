@@ -770,6 +770,54 @@ async fn a_cancelled_acp_turn_resumes_its_session_in_a_new_process() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalidate_bypass_turns_stops_grok_full_access_but_keeps_antigravity_running() {
+    let grok = Harness::new("acp-slow");
+    grok.install_fixture("grok", "acp-slow");
+    grok.gate.mode.set(FULL_ACCESS);
+    let grok_registry = Arc::clone(&grok.registry);
+    let grok_call = grok.call("acp-bypass", "row-1");
+    let grok_turn = tokio::spawn(async move {
+        grok_registry
+            .start(grok_call, acp_start("grok", "Run a long command"))
+            .await
+    });
+    wait_for(|| grok.log().contains("session/prompt").then_some(())).await;
+    grok.registry.invalidate_bypass_turns("acp-bypass").await;
+    let grok_result = tokio::time::timeout(WAIT, grok_turn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        result_text(&grok_result).starts_with("Status: cancelled"),
+        "Grok Bypass turn must be cancelled on tighten: {}",
+        result_text(&grok_result)
+    );
+    grok.registry.shutdown_all(Duration::from_secs(5)).await;
+
+    // Antigravity runs with `auto` review even under FullAccess, so
+    // `invalidate_bypass_turns` leaves it running while tightening takes effect
+    // on its next escalated approval request.
+    let agy = Harness::new("acp-slow");
+    agy.install_fixture("agy", "acp-slow");
+    agy.gate.mode.set(FULL_ACCESS);
+    let agy_registry = Arc::clone(&agy.registry);
+    let agy_call = agy.call("acp-agy", "row-1");
+    let agy_turn = tokio::spawn(async move {
+        agy_registry
+            .start(agy_call, acp_start("antigravity", "Run a long command"))
+            .await
+    });
+    wait_for(|| agy.log().contains("session/prompt").then_some(())).await;
+    agy.registry.invalidate_bypass_turns("acp-agy").await;
+    assert!(
+        !agy_turn.is_finished(),
+        "Antigravity AutoReviewed turn must not be killed by bypass invalidation"
+    );
+    agy.registry.shutdown_all(Duration::from_secs(5)).await;
+    let _ = tokio::time::timeout(WAIT, agy_turn).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_models_probes_per_model_acp_efforts_restores_default_and_closes_session() {
     let harness = Harness::new("acp-per-model-efforts");
     harness.install_fixture("agy", "acp-per-model-efforts");

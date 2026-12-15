@@ -1274,6 +1274,16 @@ impl ExternalAgentRegistry {
         rows
     }
 
+    /// Stop every external CLI agent of `session_id` that is launching or
+    /// running a turn in provider `Bypass` mode (e.g. Grok `--always-approve`)
+    /// after the task's permission mode tightened away from `FullAccess`.
+    /// Agents running in `Default`, `AutoReviewed`, or `AgentManaged` mode are
+    /// unaffected.
+    pub(crate) async fn invalidate_bypass_turns(&self, session_id: &str) {
+        let (agents, _) = self.live_agents(session_id).await;
+        futures_util::future::join_all(agents.iter().map(|agent| agent.stop_bypass())).await;
+    }
+
     /// The task's agents, taken out of the lock so none is read under it.
     async fn live_agents(
         &self,

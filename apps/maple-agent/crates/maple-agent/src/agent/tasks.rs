@@ -816,6 +816,12 @@ impl AgentRuntimeHandle {
             .ok_or_else(|| format!("Failed to load Agent task: {session_id} was not found"))?;
         if let Some(runtime) = self.current_runtime().await? {
             runtime.set_permission_mode(&session_id, request.mode).await;
+            if request.mode != super::AgentPermissionMode::FullAccess {
+                runtime
+                    .external_agents
+                    .invalidate_bypass_turns(&session_id)
+                    .await;
+            }
         }
         // Every window showing the task follows, here and on paired computers.
         let summary = row.summary();

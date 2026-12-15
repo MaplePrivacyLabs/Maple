@@ -160,6 +160,31 @@ const EFFECTS: [(&str, &str); 8] = [
     ),
 ];
 
+/// How an external provider reviewed an action before asking Maple for
+/// approval. Carried from the actual provider launch/config metadata rather
+/// than inferred from the task's current permission mode, because the task's
+/// mode can change mid-turn and providers differ in which modes use an auto
+/// reviewer versus always-approve bypass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(in crate::agent) enum ProviderReview {
+    /// The provider governs its own approvals (e.g. Codex, Claude Code);
+    /// Maple accepts requests once without routing through the task gate.
+    AgentManaged,
+    /// The provider asks Maple before acting without running its own auto
+    /// reviewer first (e.g. Grok `default`, Antigravity `default`).
+    Default,
+    /// The provider ran its own auto reviewer and only escalated actions it
+    /// did not clear (e.g. Grok `auto`, Antigravity `auto`, including
+    /// Antigravity launched under `FullAccess`). Unless the task is currently
+    /// in `FullAccess`, Maple never auto-allows an escalated request.
+    AutoReviewed,
+    /// The provider was launched in an always-approve bypass mode (e.g. Grok
+    /// `--always-approve`). Tightening the task away from `FullAccess` must
+    /// actively stop any in-flight `Bypass` launch or turn.
+    Bypass,
+}
+
 /// A task's mode, read at each tool call, so a change applies to the next
 /// call of a running task.
 #[derive(Clone)]
@@ -529,12 +554,13 @@ enum PermissionSource<'a> {
 }
 
 /// The question's plain text is a fallback for interfaces that do not read
-/// the structured permission prompt.
+/// the structured permission prompt. `mode` is the one the call was judged in.
 fn card_question(
     tool: &str,
     input: &Value,
     source: PermissionSource<'_>,
     reason: AgentPermissionReason,
+    mode: AgentPermissionMode,
 ) -> Result<AgentQuestion, Refusal> {
     let action = card_action(tool, input);
     let (call_id, subagent) = match source {
@@ -562,6 +588,7 @@ fn card_question(
             action,
             call_id,
             subagent,
+            mode: Some(mode),
         }),
     })
 }
@@ -713,25 +740,28 @@ impl PermissionGate {
         .await
     }
 
-    /// Gate what an external agent asks to do. The agent runs in its own
-    /// mode matching the task's, so in Auto its own auto review has already
-    /// let through what it judged safe: what it still asks about goes to the
-    /// user, and the classifier only names the reason. Read only clears what
-    /// is clearly harmless first, as for the task's own calls. The request
-    /// is the agent's, not a call of the model's, so it names no call.
+    /// Gate what an external agent asks to do. `review` records how the
+    /// external provider itself reviewed the action for this turn, independent
+    /// of any mid-turn task mode change: when the provider ran its own auto
+    /// review (`ProviderReview::AutoReviewed`), anything it escalated goes to
+    /// the user (with the classifier only naming a reason) unless the task is
+    /// currently in `FullAccess`. When the provider asked without an auto
+    /// review (`ProviderReview::Default`), Maple's classifier judges it under
+    /// the task's current mode.
     pub(super) async fn check_request(
         &self,
         tool: &str,
         description: Option<&str>,
         input: &Value,
         cwd: &str,
+        review: ProviderReview,
         cancel: &CancellationToken,
     ) -> Result<(), Refusal> {
         let mode = self.mode.get();
         if mode == AgentPermissionMode::FullAccess {
             return Ok(());
         }
-        let reviewed = mode == AgentPermissionMode::Auto;
+        let reviewed = review == ProviderReview::AutoReviewed;
         self.judge(
             mode,
             tool,
@@ -774,7 +804,7 @@ impl PermissionGate {
         if cancel.is_cancelled() {
             return Err(Refusal::Stopped);
         }
-        let question = card_question(tool, input, source, reason)?;
+        let question = card_question(tool, input, source, reason, mode)?;
         let _waiting = match (
             source,
             question

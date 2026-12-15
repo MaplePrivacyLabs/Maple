@@ -411,6 +411,29 @@ pub struct AgentPermissionPrompt {
     /// The parent transcript row and the name of the child asking about its own call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent: Option<AgentSubagentPermission>,
+    /// The mode the call was judged in, the one the card says asked; the
+    /// task's mode may change while the request waits. None from a host
+    /// from before this field, and for a mode this build does not know.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_permission_mode"
+    )]
+    pub mode: Option<AgentPermissionMode>,
+}
+
+/// A mode a newer host names, or anything else this build cannot read as
+/// one, must not cost this build the whole request.
+fn known_permission_mode<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<AgentPermissionMode>, D::Error> {
+    let mode = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match mode.as_ref().and_then(serde_json::Value::as_str) {
+        Some("readOnly") => Some(AgentPermissionMode::ReadOnly),
+        Some("auto") => Some(AgentPermissionMode::Auto),
+        Some("fullAccess") => Some(AgentPermissionMode::FullAccess),
+        _ => None,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

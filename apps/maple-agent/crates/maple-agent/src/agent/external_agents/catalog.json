@@ -68,18 +68,21 @@
           "args": [
             "--permission-mode",
             "default"
-          ]
+          ],
+          "review": "default"
         },
         "auto": {
           "args": [
             "--permission-mode",
             "auto"
-          ]
+          ],
+          "review": "auto-reviewed"
         },
         "fullAccess": {
           "args": [
             "--always-approve"
-          ]
+          ],
+          "review": "bypass"
         }
       }
     },
@@ -112,13 +115,16 @@
       "startupSeconds": 20,
       "modes": {
         "readOnly": {
-          "option": "default"
+          "option": "default",
+          "review": "default"
         },
         "auto": {
-          "option": "auto"
+          "option": "auto",
+          "review": "auto-reviewed"
         },
         "fullAccess": {
-          "option": "auto"
+          "option": "auto",
+          "review": "auto-reviewed"
         }
       }
     },
