@@ -1200,7 +1200,7 @@ impl AgentMachine {
                     }
                     AgentItem::TodoList { items, .. } => {
                         self.activity.record_todos(items);
-                        None
+                        Some("Updating plan".to_string())
                     }
                     AgentItem::FileChange { changes, .. } => {
                         let label = changes
@@ -1225,7 +1225,10 @@ impl AgentMachine {
                             None => self.messages.push((id, text)),
                         }
                         self.refresh_text();
-                        None
+                        let show_working = self.activity.commands.is_empty()
+                            && self.activity.file_changes.is_empty()
+                            && !self.activity.text.trim().is_empty();
+                        show_working.then(|| "Working".to_string())
                     }
                     AgentItem::CommandExecution {
                         id,
@@ -1246,7 +1249,7 @@ impl AgentMachine {
                     }
                     AgentItem::TodoList { items, .. } => {
                         self.activity.record_todos(items);
-                        None
+                        Some("Updated plan".to_string())
                     }
                     AgentItem::AsyncQuestion { questions, .. } => {
                         // The question rides the agent's message and does not
@@ -1260,7 +1263,7 @@ impl AgentMachine {
                     }
                     AgentItem::Other { kind, .. } => {
                         self.activity.record_other_tool(&kind);
-                        None
+                        Some(other_tool_activity_label(&kind).to_string())
                     }
                 };
                 if let Some(label) = label {
@@ -1798,6 +1801,15 @@ impl ExternalAgentActivity {
         self.declined.clear();
         self.refusals.clear();
         self.turns = self.turns.saturating_add(1);
+    }
+}
+
+fn other_tool_activity_label(kind: &str) -> &'static str {
+    match kind.to_ascii_lowercase().as_str() {
+        "read" => "Read files",
+        "search" | "filesearch" | "file_search" => "Searched files",
+        "fetch" | "websearch" | "web_search" => "Fetched web",
+        _ => "Working",
     }
 }
 

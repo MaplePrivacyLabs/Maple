@@ -3612,3 +3612,101 @@ async fn stopping_depth_one_while_report_waits_on_active_desktop_run_does_not_de
     })
     .await;
 }
+
+fn subagent_activities(harness: &Harness) -> Vec<String> {
+    harness
+        .recorder
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            AgentServiceEvent::Run {
+                event: AgentRunEvent::SubagentActivity { tool, .. },
+                ..
+            } => Some(tool),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_shell_subagent_emits_activity_labels_and_updates_subagent_snapshot() {
+    let harness = Harness::new().await;
+    let task = maple_task(&harness).await;
+    std::fs::write(harness.project.path().join("notes.txt"), "research notes").unwrap();
+    load(&harness, &task).await;
+    let runtime = harness.runtime().await;
+    let registry = &runtime.external_agents;
+
+    harness
+        .faux
+        .push_tool_call("read", json!({"path": "notes.txt"}));
+    harness.faux.push_tool_call(
+        "todo_write",
+        json!({"todos": [{"content": "Summarize notes", "status": "in_progress"}]}),
+    );
+    harness.faux.push_hang();
+
+    let started = registry
+        .start(
+            direct_call(&harness, &task, "row-1").await,
+            maple_start("Research notes", true),
+        )
+        .await;
+    assert!(result_text(&started).starts_with("Status: running"));
+
+    // Wait until both non-shell tools ran and the third child model request is in flight.
+    eventually(|| harness.faux.requests().len() == 4).await;
+
+    let working = harness.handle.session_subagents(&task).await;
+    assert_eq!(working.len(), 1);
+    assert_eq!(working[0].activity.as_deref(), Some("Updated plan"));
+
+    let activities = subagent_activities(&harness);
+    for expected in [
+        "Reading: notes.txt",
+        "Read: notes.txt",
+        "Updating plan",
+        "Updated plan",
+    ] {
+        assert!(
+            activities.iter().any(|label| label == expected),
+            "missing '{expected}' in {activities:?}"
+        );
+    }
+
+    registry.cancel(&task, "maple-1").await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn denied_subagent_permission_clears_waiting_label_back_to_working() {
+    let harness = Harness::new().await;
+    let task = maple_task(&harness).await;
+    child_asks_to_write(&harness);
+    harness.faux.push_hang();
+
+    let mut run = harness.send(&task, "Delegate").await;
+    deny_the_childs_first_card(&harness, &task).await;
+
+    // Wait until the child is back in the model after the refusal.
+    eventually(|| harness.faux.requests().len() == 3).await;
+
+    let working = harness.handle.session_subagents(&task).await;
+    assert_eq!(working.len(), 1);
+    assert_eq!(working[0].activity.as_deref(), Some("Working"));
+
+    let activities = subagent_activities(&harness);
+    let waiting = activities
+        .iter()
+        .position(|label| label == "Waiting for you to approve touch denied.txt");
+    assert!(
+        waiting.is_some_and(|at| activities[at + 1..].iter().any(|label| label == "Working")),
+        "{activities:?}"
+    );
+
+    harness
+        .handle
+        .cancel_desktop_run(run.run_id.clone())
+        .await
+        .unwrap();
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Cancelled);
+}
