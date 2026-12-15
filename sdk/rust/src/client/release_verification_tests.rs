@@ -12,19 +12,17 @@ use wiremock::{
     Mock, MockServer, Request, Respond, ResponseTemplate,
 };
 
-const DEVELOPMENT_PCR0: &str =
+const SAMPLE_PCR0: &str =
     "9caf0196d84084520477ddb71097be01fedcf2fa9aa18c3864891a6c3b833f549e74720697314986cbe439bffdd3c6ce";
-const DEVELOPMENT_PCR1: &str =
-    "fd4f3c58b46537910b09bcc0a8de26f7032d166e9cd6d7ed443405981ec1d4216cbdbee32b5447fc2163622e8fa1734b";
-const DEVELOPMENT_PCR2: &str =
-    "6c717c63612ec1850eb0977a1a95959f4eae0c7fcf80f1e067c1c156677d1e01911f07ae0558176c9ad13cee02d9bb36";
 
 fn development_release_pcrs() -> HashMap<usize, Vec<u8>> {
-    [DEVELOPMENT_PCR0, DEVELOPMENT_PCR1, DEVELOPMENT_PCR2]
-        .into_iter()
-        .enumerate()
-        .map(|(index, pcr)| (index, hex::decode(pcr).unwrap()))
-        .collect()
+    crate::release_verification::test_support::embedded_release_pcr_bytes(
+        Pcr0Environment::Development,
+    )
+    .into_iter()
+    .enumerate()
+    .map(|(index, pcr)| (index, pcr.to_vec()))
+    .collect()
 }
 
 fn release_verification_headers(request: &Value) -> Vec<&str> {
@@ -45,7 +43,7 @@ fn release_verification_headers(request: &Value) -> Vec<&str> {
 #[test]
 fn all_constructors_default_to_fallback_mode() {
     let url = "https://enclave.example.test";
-    let static_policy = Pcr0TrustPolicy::from_static_allowlist([DEVELOPMENT_PCR0]).unwrap();
+    let static_policy = Pcr0TrustPolicy::from_static_allowlist([SAMPLE_PCR0]).unwrap();
     let verifier = ReleaseVerifier::new(Pcr0Environment::Development).unwrap();
 
     let clients = [
@@ -76,7 +74,7 @@ fn all_constructors_default_to_fallback_mode() {
 #[test]
 fn require_release_verification_rejects_static_allowlist_with_configuration_error() {
     let url = "https://enclave.example.test";
-    let static_policy = Pcr0TrustPolicy::from_static_allowlist([DEVELOPMENT_PCR0]).unwrap();
+    let static_policy = Pcr0TrustPolicy::from_static_allowlist([SAMPLE_PCR0]).unwrap();
 
     let err = OpenSecretClient::new_with_pcr0_trust_policy(url, static_policy.clone())
         .unwrap()

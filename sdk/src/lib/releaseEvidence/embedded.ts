@@ -1,13 +1,17 @@
 import type { PcrEnvironment } from "../pcr";
 import development from "./published/development.sigstore.json?raw";
+import developmentPcr0 from "./published/development.pcr0?raw";
 import production from "./published/production.sigstore.json?raw";
+import productionPcr0 from "./published/production.pcr0?raw";
 
 /*
  * Release bundles shipped with the SDK, so a session can verify its release
  * without network access. Each file under published/ is the exact text the
  * bundle host served, kept out of the formatter, with its SHA-256 in the
- * .sha256 file beside it; tests check both. A measurement that is not listed
- * here is still verified through a runtime fetch.
+ * .sha256 file beside it; tests check both. The .pcr0 file beside each bundle
+ * carries the measurement it approves, so a refresh replaces data files only.
+ * A measurement that is not listed here is still verified through a runtime
+ * fetch.
  */
 export interface EmbeddedBundle {
   environment: PcrEnvironment;
@@ -20,12 +24,12 @@ export interface EmbeddedBundle {
 export const EMBEDDED_BUNDLES: readonly EmbeddedBundle[] = [
   {
     environment: "development",
-    pcr0: "9caf0196d84084520477ddb71097be01fedcf2fa9aa18c3864891a6c3b833f549e74720697314986cbe439bffdd3c6ce",
+    pcr0: developmentPcr0.trim(),
     bundleText: development
   },
   {
     environment: "production",
-    pcr0: "1441e85edceb363a853f1ced82ba9d4576ff4fa35651efd22619da6657769dab71cdacc3062a6327f948e7d39cb8da05",
+    pcr0: productionPcr0.trim(),
     bundleText: production
   }
 ];

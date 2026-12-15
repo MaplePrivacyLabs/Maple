@@ -1,3 +1,6 @@
+// The bundles the SDK currently embeds. They are replaced on every release
+// refresh, so these tests read their measurements from the bundles and pin
+// nothing about any particular release.
 import { beforeEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -6,22 +9,16 @@ import { approvalKeyPem } from "../releaseEvidence/approvalKeys";
 import { EMBEDDED_BUNDLES, findEmbeddedBundle } from "../releaseEvidence/embedded";
 import { observeReleaseEvidence, resetReleaseEvidenceState } from "../releaseEvidence/observe";
 import { embeddedTrustedRoot } from "../releaseEvidence/trustedRoot";
-import { verifyReleaseBundle, type ExpectedMeasurements } from "../releaseEvidence/verification";
+import { verifyReleaseBundle } from "../releaseEvidence/verification";
+import { embeddedRelease } from "./embeddedBundles";
 
-const measurements: ExpectedMeasurements[] = [
-  {
-    environment: "development",
-    pcr0: "9caf0196d84084520477ddb71097be01fedcf2fa9aa18c3864891a6c3b833f549e74720697314986cbe439bffdd3c6ce",
-    pcr1: "fd4f3c58b46537910b09bcc0a8de26f7032d166e9cd6d7ed443405981ec1d4216cbdbee32b5447fc2163622e8fa1734b",
-    pcr2: "6c717c63612ec1850eb0977a1a95959f4eae0c7fcf80f1e067c1c156677d1e01911f07ae0558176c9ad13cee02d9bb36"
-  },
-  {
-    environment: "production",
-    pcr0: "1441e85edceb363a853f1ced82ba9d4576ff4fa35651efd22619da6657769dab71cdacc3062a6327f948e7d39cb8da05",
-    pcr1: "e83dc536d4cf82daf0e0821e7fdbddf25cd76090602cb67bef7c9d5ab2914417ee6a94bd0c9c1e7ed15a3c3c3bfcc0a3",
-    pcr2: "8ca95eee5f8da7a7d7f8bc806ec3ebc07a23b1aa16fea4074a2214b1a6cf75b07e547bc21a052f887bdd8ad963e33357"
-  }
-];
+const SDK_ROOT = resolve(import.meta.dir, "../../..");
+const PUBLISHED_DIR = resolve(SDK_ROOT, "src/lib/releaseEvidence/published");
+const RUST_ASSETS_DIR = resolve(SDK_ROOT, "rust/assets/release");
+
+const environments = ["development", "production"] as const;
+const embedded = environments.map((environment) => embeddedRelease(environment));
+
 const keyCases = [
   { environment: "development", keyEnvironment: "development", accepted: true },
   { environment: "development", keyEnvironment: "production", accepted: false },
@@ -32,7 +29,7 @@ const keyCases = [
 beforeEach(resetReleaseEvidenceState);
 
 test.each(keyCases)("$environment bundle under $keyEnvironment key", async (entry) => {
-  const expected = measurements.find((value) => value.environment === entry.environment)!;
+  const expected = embeddedRelease(entry.environment);
   const bundle = findEmbeddedBundle(expected.environment, expected.pcr0, EMBEDDED_BUNDLES)!;
   const result = await verifyReleaseBundle(
     bundle.bundleText,
@@ -43,7 +40,19 @@ test.each(keyCases)("$environment bundle under $keyEnvironment key", async (entr
   expect(result.ok).toBe(entry.accepted);
 });
 
-test.each(measurements)(
+test.each(embedded)("$environment statement is bound to its own environment", async (expected) => {
+  const other = expected.environment === "development" ? "production" : "development";
+  const bundle = findEmbeddedBundle(expected.environment, expected.pcr0, EMBEDDED_BUNDLES)!;
+  const result = await verifyReleaseBundle(
+    bundle.bundleText,
+    approvalKeyPem(expected.environment),
+    embeddedTrustedRoot(),
+    { ...expected, environment: other }
+  );
+  expect(result).toEqual({ ok: false, category: "statement-environment-mismatch" });
+});
+
+test.each(embedded)(
   "$environment embedded bundle verifies offline and caches in its own environment",
   async (expected) => {
     const fetchImpl = async () => {
@@ -63,14 +72,14 @@ test.each(measurements)(
     });
     const other = expected.environment === "development" ? "production" : "development";
     expect(findEmbeddedBundle(other, expected.pcr0, EMBEDDED_BUNDLES)).toBeUndefined();
+  }
+);
+
+test.each(embedded)(
+  "a $environment bundle served to the other environment fails closed",
+  async (expected) => {
+    const other = expected.environment === "development" ? "production" : "development";
     const bundle = findEmbeddedBundle(expected.environment, expected.pcr0, EMBEDDED_BUNDLES)!;
-    const wrongEnvironment = await verifyReleaseBundle(
-      bundle.bundleText,
-      approvalKeyPem(expected.environment),
-      embeddedTrustedRoot(),
-      { ...expected, environment: other }
-    );
-    expect(wrongEnvironment).toEqual({ ok: false, category: "statement-environment-mismatch" });
     const wrongSession = await observeReleaseEvidence(
       { ...expected, environment: other },
       {
@@ -78,12 +87,28 @@ test.each(measurements)(
       }
     );
     expect(wrongSession.outcome).toBe("fail");
-    const path = resolve(
-      import.meta.dir,
-      "../releaseEvidence/published",
-      `${expected.environment}.sigstore.json`
+  }
+);
+
+test.each(environments)(
+  "$environment pin, PCR0 sidecar and bytes match what the Rust SDK embeds",
+  (environment) => {
+    const tsBundle = readFileSync(resolve(PUBLISHED_DIR, `${environment}.sigstore.json`));
+    const rustBundle = readFileSync(
+      resolve(RUST_ASSETS_DIR, environment, `${environment}.sigstore.json`)
     );
-    const pin = readFileSync(`${path}.sha256`, "utf8").split(" ")[0];
-    expect(createHash("sha256").update(bundle.bundleText).digest("hex")).toBe(pin);
+    expect(tsBundle.equals(rustBundle)).toBe(true);
+    const tsPin = readFileSync(`${PUBLISHED_DIR}/${environment}.sigstore.json.sha256`, "utf8");
+    const rustPin = readFileSync(
+      `${RUST_ASSETS_DIR}/${environment}/${environment}.sigstore.json.sha256`,
+      "utf8"
+    );
+    expect(tsPin).toBe(rustPin);
+    expect(createHash("sha256").update(tsBundle).digest("hex")).toBe(tsPin.split(" ")[0]);
+    const tsPcr0 = readFileSync(`${PUBLISHED_DIR}/${environment}.pcr0`, "utf8");
+    const rustPcr0 = readFileSync(`${RUST_ASSETS_DIR}/${environment}/${environment}.pcr0`, "utf8");
+    expect(tsPcr0).toBe(rustPcr0);
+    const measurements = embeddedRelease(environment);
+    expect(tsPcr0.trim()).toBe(measurements.pcr0);
   }
 );
