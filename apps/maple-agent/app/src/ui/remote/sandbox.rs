@@ -1220,7 +1220,7 @@ impl RemoteScreen {
                 |row| row.child(self.render_tinfoil_oauth_flow(cx)),
             )
             .when(
-                !connected && self.sandbox.tinfoil_setup == Some(TinfoilSetupFlow::ApiKey),
+                self.sandbox.tinfoil_setup == Some(TinfoilSetupFlow::ApiKey),
                 |row| row.child(self.render_tinfoil_api_key_flow(oauth_available, setup_url, cx)),
             )
             .when(
@@ -1262,6 +1262,21 @@ impl RemoteScreen {
                         },
                     )
                     .icon("shield-check")
+                    .enabled(!busy),
+                )
+                .item(
+                    MenuItem::new(
+                        "sandbox-tf-menu-replace-key",
+                        tr("settings-sandbox-tinfoil-prefer-api-key"),
+                        move |screen: &mut Self, window, cx| {
+                            screen.sandbox.tinfoil_setup = Some(TinfoilSetupFlow::ApiKey);
+                            screen.sandbox.tinfoil_recovery = None;
+                            screen.sandbox.error = None;
+                            window.focus(&screen.sandbox.tinfoil_key_input.focus_handle(cx), cx);
+                            cx.notify();
+                        },
+                    )
+                    .icon("key")
                     .enabled(!busy),
                 )
                 .separator()

@@ -320,6 +320,78 @@ impl Store {
         })
     }
 
+    /// Atomically commit restored provider credentials and all recovered Bunker
+    /// resource rows inside a single SQLite transaction. Validates every input
+    /// upfront so partial failures never leave a clobbered owner key on disk.
+    pub fn import_tinfoil_recovery_atomic(
+        &self,
+        account: AccountId,
+        cred_payload: SecretString,
+        resources: &[SandboxResourceUpsert<'_>],
+        now_ms: i64,
+    ) -> StoreResult<usize> {
+        check_sandbox_payload(&cred_payload)?;
+        let mut encoded_meta = Vec::with_capacity(resources.len());
+        for upsert in resources {
+            encoded_meta.push(check_resource_input(upsert)?);
+        }
+        let generation = uuid::Uuid::new_v4().simple().to_string();
+        self.write(Durability::Durable, |tx| {
+            tasks::writable_account(tx, account)?;
+            tx.execute(
+                "INSERT INTO sandbox_provider_credentials(account_id,provider_kind,generation,revision,payload,updated_ms) \
+                 VALUES (?1,?2,?3,0,?4,?5) \
+                 ON CONFLICT(account_id,provider_kind) DO UPDATE SET \
+                   generation=excluded.generation, \
+                   revision=0, \
+                   payload=excluded.payload, \
+                   updated_ms=excluded.updated_ms",
+                params![
+                    account.0,
+                    SandboxProviderKind::TinfoilBunker.as_str(),
+                    generation,
+                    cred_payload.expose().as_bytes(),
+                    now_ms
+                ],
+            )?;
+            for (upsert, metadata_json) in resources.iter().zip(encoded_meta.iter()) {
+                let initial_secret = match upsert.secret_blob {
+                    Some(Some(bytes)) => Some(bytes),
+                    Some(None) | None => None,
+                };
+                let update_secret = upsert.secret_blob.is_some();
+                tx.execute(
+                    "INSERT INTO sandbox_provider_resources(
+                       account_id,provider_kind,resource_key,display_name,region,region_display,
+                       linked_endpoint_id,metadata,secret_blob,created_ms,updated_ms
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10)
+                     ON CONFLICT(account_id,provider_kind,resource_key) DO UPDATE SET
+                       display_name=excluded.display_name,
+                       region=COALESCE(excluded.region, sandbox_provider_resources.region),
+                       region_display=COALESCE(excluded.region_display, sandbox_provider_resources.region_display),
+                       linked_endpoint_id=COALESCE(excluded.linked_endpoint_id, sandbox_provider_resources.linked_endpoint_id),
+                       metadata=excluded.metadata,
+                       secret_blob=CASE WHEN ?11 THEN excluded.secret_blob ELSE sandbox_provider_resources.secret_blob END,
+                       updated_ms=excluded.updated_ms",
+                    params![
+                        account.0,
+                        upsert.provider_kind.as_str(),
+                        upsert.resource_key,
+                        upsert.display_name,
+                        upsert.region,
+                        upsert.region_display,
+                        upsert.linked_endpoint_id,
+                        metadata_json,
+                        initial_secret,
+                        now_ms,
+                        i64::from(update_secret),
+                    ],
+                )?;
+            }
+            Ok(resources.len())
+        })
+    }
+
     /// Persist or update a cloud sandbox resource record immediately on create/refresh.
     pub fn upsert_sandbox_provider_resource(
         &self,

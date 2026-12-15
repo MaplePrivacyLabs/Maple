@@ -146,7 +146,10 @@ impl std::fmt::Debug for TinfoilAuth {
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(rename_all = "camelCase")]
 pub struct TinfoilCredential {
-    pub auth: TinfoilAuth,
+    /// Revocable provider login auth (`None` after Disconnect, while preserving
+    /// `owner_ed25519_seed` and `registry_id` so existing Bunkers stay unlockable).
+    #[serde(default)]
+    pub auth: Option<TinfoilAuth>,
     /// 32-byte Ed25519 owner private seed (`umk` identity measured into Bunkers).
     pub owner_ed25519_seed: [u8; 32],
     /// OpenSSH `ssh-ed25519 AAAA...` line derived from `owner_ed25519_seed`.
@@ -206,7 +209,7 @@ impl TinfoilCredential {
         };
         let owner_public_key = Self::public_key_from_seed(&seed)?;
         Ok(Self {
-            auth: TinfoilAuth::AdminApiKey { key: trimmed },
+            auth: Some(TinfoilAuth::AdminApiKey { key: trimmed }),
             owner_ed25519_seed: seed,
             owner_public_key,
             registry_id: existing_registry_id,
@@ -233,7 +236,7 @@ impl TinfoilCredential {
         let owner_public_key = Self::public_key_from_seed(&seed)?;
         let account_label = email.clone();
         Ok(Self {
-            auth: TinfoilAuth::ClerkOAuth {
+            auth: Some(TinfoilAuth::ClerkOAuth {
                 access_token,
                 refresh_token,
                 expires_at_ms,
@@ -241,7 +244,7 @@ impl TinfoilCredential {
                 issuer,
                 user_id,
                 email,
-            },
+            }),
             owner_ed25519_seed: seed,
             owner_public_key,
             registry_id: existing_registry_id,
@@ -249,10 +252,23 @@ impl TinfoilCredential {
         })
     }
 
-    pub fn auth_mode_label(&self) -> &'static str {
-        match self.auth {
-            TinfoilAuth::AdminApiKey { .. } => "admin_api_key",
-            TinfoilAuth::ClerkOAuth { .. } => "oauth",
+    pub fn is_connected(&self) -> bool {
+        self.auth.is_some()
+    }
+
+    /// Clear only revocable provider auth on Disconnect, preserving the
+    /// irreplaceable `owner_ed25519_seed`, `owner_public_key`, and `registry_id`.
+    pub fn clear_auth(&mut self) {
+        if let Some(mut old) = self.auth.take() {
+            old.zeroize();
+        }
+        self.account_label = None;
+    }
+
+    pub fn auth_mode_label(&self) -> Option<&'static str> {
+        match self.auth.as_ref()? {
+            TinfoilAuth::AdminApiKey { .. } => Some("admin_api_key"),
+            TinfoilAuth::ClerkOAuth { .. } => Some("oauth"),
         }
     }
 
@@ -427,16 +443,53 @@ impl TinfoilContainer {
         }
     }
 
+    /// Returns `true` when this container's owner public key (from `variables`
+    /// or measured `config`) matches `expected_owner_pub`.
+    pub fn owner_public_key(&self) -> Option<String> {
+        if let Some(pk) = self
+            .parsed_variables()
+            .get(SANDBOX_OWNER_ENV)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        {
+            return Some(pk);
+        }
+        if !self.config.trim().is_empty()
+            && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&self.config)
+            && let Some(containers) = parsed.get("containers").and_then(|v| v.as_array())
+            && containers.len() == 1
+        {
+            let env = extract_container_env(&containers[0]);
+            if let Some(pk) = env
+                .get(SANDBOX_OWNER_ENV)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+            {
+                return Some(pk);
+            }
+        }
+        None
+    }
+
+    pub fn matches_owner_public_key(&self, expected_owner_pub: &str) -> bool {
+        let expected = expected_owner_pub.trim();
+        !expected.is_empty()
+            && self
+                .owner_public_key()
+                .is_some_and(|actual| actual.trim() == expected)
+    }
+
     pub fn to_metadata(
         &self,
-        fallback_instance_id: Option<&str>,
+        pinned_instance_id: Option<&str>,
         account: Option<String>,
     ) -> TinfoilBunkerMetadata {
         let vars = self.parsed_variables();
-        let instance_id = vars
-            .get(SANDBOX_INSTANCE_ENV)
-            .cloned()
-            .or_else(|| fallback_instance_id.map(str::to_owned))
+        let instance_id = pinned_instance_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| vars.get(SANDBOX_INSTANCE_ENV).cloned())
             .unwrap_or_default();
         let volume_id = self
             .volumes
@@ -534,7 +587,12 @@ impl TinfoilProvider {
     /// when within 60 seconds of expiry.
     async fn bearer_token(&self) -> Result<String, String> {
         let current = self.credential.read().await.clone();
-        match &current.auth {
+        let Some(auth) = current.auth.as_ref() else {
+            return Err(
+                "Tinfoil is disconnected. Reconnect your Tinfoil account in Settings.".into(),
+            );
+        };
+        match auth {
             TinfoilAuth::AdminApiKey { key } => Ok(key.clone()),
             TinfoilAuth::ClerkOAuth {
                 access_token,
@@ -576,12 +634,12 @@ impl TinfoilProvider {
                     .unwrap_or(0);
 
                 let mut guard = self.credential.write().await;
-                if let TinfoilAuth::ClerkOAuth {
+                if let Some(TinfoilAuth::ClerkOAuth {
                     access_token: a,
                     refresh_token: r,
                     expires_at_ms: exp,
                     ..
-                } = &mut guard.auth
+                }) = &mut guard.auth
                 {
                     *a = new_access.clone();
                     *r = new_refresh;
@@ -810,11 +868,21 @@ impl TinfoilProvider {
     /// Fetch and verify a standalone Bunker's attestation document via
     /// Controlplane relay (`GET /api/containers/{id}/owner/attestation?nonce=<hex>`)
     /// using `tinfoil-verifier` v0.3.1, returning the endorsed `host-ssh` key.
+    ///
+    /// Validates the measured `container.config` JSON (workload image,
+    /// `NO_MONITOR=1`, controller `SANDBOX_OWNER_PUBLIC_KEY`, and locally
+    /// persisted `SANDBOX_INSTANCE_ID`) before hashing it into `Pin::project`.
     pub async fn attest_bunker(
         &self,
         container: &TinfoilContainer,
+        expected_instance_id: Option<&str>,
     ) -> Result<AttestedBunker, String> {
         let clean = validate_container_id(&container.id)?;
+        let (registry_id, owner_pub) = {
+            let guard = self.credential.read().await;
+            (guard.registry_id.clone(), guard.owner_public_key.clone())
+        };
+        let pin = build_attestation_pin(container, &owner_pub, expected_instance_id)?;
         let nonce = tinfoil_verifier::random_nonce()
             .map_err(|e| format!("Could not generate attestation nonce: {e}"))?;
         let nonce_hex = hex::encode(nonce);
@@ -841,8 +909,6 @@ impl TinfoilProvider {
             ));
         }
 
-        let registry_id = self.credential.read().await.registry_id.clone();
-        let pin = build_attestation_pin(container)?;
         verify_bunker_attestation_bytes(&doc_bytes, &nonce, &pin, registry_id.as_deref())
     }
 
@@ -892,25 +958,45 @@ impl TinfoilProvider {
         Ok(session)
     }
 
+    /// Verify that `container_id` is a standalone Bunker owned by this
+    /// controller before issuing any mutating or guest-exec operation.
+    async fn assert_owned_standalone_bunker(
+        &self,
+        container_id: &str,
+    ) -> Result<TinfoilContainer, String> {
+        let container = self.get_container(container_id).await?;
+        if !container.is_standalone_bunker() {
+            return Err(format!(
+                "Refusing action on '{}': container is not a standalone Maple-managed Tinfoil Bunker.",
+                container.name
+            ));
+        }
+        let owner_pub = self.credential.read().await.owner_public_key.clone();
+        if !container.matches_owner_public_key(&owner_pub) {
+            return Err(format!(
+                "Refusing action on '{}': Bunker belongs to a different owner key.",
+                container.name
+            ));
+        }
+        Ok(container)
+    }
+
     /// Check whether a running Bunker's encrypted `/workspace` is locked or unlocked.
     pub async fn check_workspace_state(
         &self,
         container_id: &str,
+        expected_instance_id: Option<&str>,
     ) -> Result<BunkerWorkspaceState, String> {
-        let container = self.get_container(container_id).await?;
+        let container = self.assert_owned_standalone_bunker(container_id).await?;
         if !container.status.trim().eq_ignore_ascii_case("running") {
             return Err(format!(
                 "Bunker is not running (status: {}).",
                 container.status
             ));
         }
-        let attested = self.attest_bunker(&container).await?;
+        let attested = self.attest_bunker(&container, expected_instance_id).await?;
         let session = self.connect_attested_ssh(&container, &attested).await?;
-        let expected_instance_id = container
-            .parsed_variables()
-            .get(SANDBOX_INSTANCE_ENV)
-            .cloned();
-        let state = probe_workspace_state(&session, expected_instance_id.as_deref()).await;
+        let state = probe_workspace_state(&session, expected_instance_id).await;
         let _ = session
             .disconnect(Disconnect::ByApplication, "", "en")
             .await;
@@ -924,21 +1010,18 @@ impl TinfoilProvider {
         &self,
         container_id: &str,
         storage_key: &[u8; 32],
+        expected_instance_id: Option<&str>,
     ) -> Result<AttestedBunker, String> {
-        let container = self.get_container(container_id).await?;
+        let container = self.assert_owned_standalone_bunker(container_id).await?;
         if !container.status.trim().eq_ignore_ascii_case("running") {
             return Err(format!(
                 "Bunker '{}' is not running (status: {}).",
                 container.name, container.status
             ));
         }
-        let attested = self.attest_bunker(&container).await?;
+        let attested = self.attest_bunker(&container, expected_instance_id).await?;
         let session = self.connect_attested_ssh(&container, &attested).await?;
-        let expected_instance_id = container
-            .parsed_variables()
-            .get(SANDBOX_INSTANCE_ENV)
-            .cloned();
-        let state = probe_workspace_state(&session, expected_instance_id.as_deref()).await?;
+        let state = probe_workspace_state(&session, expected_instance_id).await?;
         if state == BunkerWorkspaceState::Unlocked {
             let _ = session
                 .disconnect(Disconnect::ByApplication, "", "en")
@@ -951,7 +1034,7 @@ impl TinfoilProvider {
         match unlock_res {
             Ok(()) => {}
             Err(OwnerSocketError::ChannelRefused) => {
-                unlock_via_cli_fallback(&session, storage_key).await?;
+                unlock_via_cli_fallback(&session, storage_key, expected_instance_id).await?;
             }
             Err(OwnerSocketError::Other(err)) => return Err(err),
         }
@@ -964,6 +1047,31 @@ impl TinfoilProvider {
         // sshd to accept normal shell commands.
         self.wait_for_unlocked_ssh(&container, &attested).await?;
         Ok(attested)
+    }
+
+    /// Execute a script inside a running Bunker after attesting against its
+    /// locally persisted `SANDBOX_INSTANCE_ID`.
+    pub async fn exec_guest_pinned(
+        &self,
+        resource_key: &str,
+        expected_instance_id: Option<&str>,
+        script: &str,
+        timeout: Duration,
+    ) -> Result<GuestExecOutput, String> {
+        let container = self.assert_owned_standalone_bunker(resource_key).await?;
+        if !container.status.trim().eq_ignore_ascii_case("running") {
+            return Err(format!(
+                "Bunker '{}' is not running (status: {}).",
+                container.name, container.status
+            ));
+        }
+        let attested = self.attest_bunker(&container, expected_instance_id).await?;
+        let session = self.connect_attested_ssh(&container, &attested).await?;
+        let out = run_ssh_command(&session, "bash -s", Some(script.as_bytes()), timeout).await;
+        let _ = session
+            .disconnect(Disconnect::ByApplication, "", "en")
+            .await;
+        out
     }
 
     async fn wait_for_unlocked_ssh(
@@ -1029,11 +1137,23 @@ impl SandboxProvider for TinfoilProvider {
 
         let label = {
             let mut guard = self.credential.write().await;
-            if !account.scope.trim().is_empty() {
-                guard.registry_id = Some(account.scope.trim().to_owned());
+            let scope = account.scope.trim();
+            if !scope.is_empty() {
+                if let Some(existing) = guard
+                    .registry_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && existing != scope
+                {
+                    return Err(format!(
+                        "Tinfoil API key belongs to a different config registry ({scope}) than this account's pinned registry ({existing})."
+                    ));
+                }
+                guard.registry_id = Some(scope.to_owned());
             }
-            let derived = match &guard.auth {
-                TinfoilAuth::ClerkOAuth { email: Some(e), .. } if !e.is_empty() => e.clone(),
+            let derived = match guard.auth.as_ref() {
+                Some(TinfoilAuth::ClerkOAuth { email: Some(e), .. }) if !e.is_empty() => e.clone(),
                 _ => account
                     .namespaces
                     .first()
@@ -1041,11 +1161,8 @@ impl SandboxProvider for TinfoilProvider {
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| {
                         if !account.owner_id.is_empty() {
-                            format!(
-                                "{} ({})",
-                                account.owner_kind,
-                                &account.owner_id[..account.owner_id.len().min(8)]
-                            )
+                            let short_id: String = account.owner_id.chars().take(8).collect();
+                            format!("{} ({short_id})", account.owner_kind)
                         } else {
                             "Tinfoil account".to_owned()
                         }
@@ -1063,8 +1180,13 @@ impl SandboxProvider for TinfoilProvider {
     }
 
     async fn list_resources(&self) -> Result<Vec<ProviderResourceSnapshot>, String> {
+        let owner_pub = self.credential.read().await.owner_public_key.clone();
         let rows = self.list_bunker_containers().await?;
-        Ok(rows.iter().map(TinfoilContainer::to_snapshot).collect())
+        Ok(rows
+            .iter()
+            .filter(|c| c.matches_owner_public_key(&owner_pub))
+            .map(TinfoilContainer::to_snapshot)
+            .collect())
     }
 
     async fn create_resource(
@@ -1076,6 +1198,7 @@ impl SandboxProvider for TinfoilProvider {
 
     async fn start_resource(&self, resource_key: &str) -> Result<(), String> {
         let clean = validate_container_id(resource_key)?;
+        let _ = self.assert_owned_standalone_bunker(clean).await?;
         let body = serde_json::json!({});
         let _: serde_json::Value = self
             .api_request(
@@ -1098,6 +1221,7 @@ impl SandboxProvider for TinfoilProvider {
 
     async fn stop_resource(&self, resource_key: &str) -> Result<(), String> {
         let clean = validate_container_id(resource_key)?;
+        let _ = self.assert_owned_standalone_bunker(clean).await?;
         let _: serde_json::Value = self
             .api_request(
                 reqwest::Method::POST,
@@ -1115,6 +1239,7 @@ impl SandboxProvider for TinfoilProvider {
 
     async fn delete_resource(&self, resource_key: &str) -> Result<(), String> {
         let clean = validate_container_id(resource_key)?;
+        let _ = self.assert_owned_standalone_bunker(clean).await?;
         self.api_request_empty(
             reqwest::Method::DELETE,
             &format!("/api/containers/{clean}"),
@@ -1129,20 +1254,8 @@ impl SandboxProvider for TinfoilProvider {
         script: &str,
         timeout: Duration,
     ) -> Result<GuestExecOutput, String> {
-        let container = self.get_container(resource_key).await?;
-        if !container.status.trim().eq_ignore_ascii_case("running") {
-            return Err(format!(
-                "Bunker '{}' is not running (status: {}).",
-                container.name, container.status
-            ));
-        }
-        let attested = self.attest_bunker(&container).await?;
-        let session = self.connect_attested_ssh(&container, &attested).await?;
-        let out = run_ssh_command(&session, "bash -s", Some(script.as_bytes()), timeout).await;
-        let _ = session
-            .disconnect(Disconnect::ByApplication, "", "en")
-            .await;
-        out
+        self.exec_guest_pinned(resource_key, None, script, timeout)
+            .await
     }
 }
 
@@ -1166,36 +1279,184 @@ impl russh::client::Handler for PinnedHostHandler {
     }
 }
 
+/// Extract environment key/value pairs from a canonical Tinfoil container JSON
+/// object (`env: ["KEY", {"KEY": "VALUE"}, "KEY=VALUE"]` or map form).
+fn extract_container_env(container: &serde_json::Value) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Some(env) = container.get("env") else {
+        return out;
+    };
+    let stringify = |v: &serde_json::Value| -> Option<String> {
+        match v {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Bool(b) => Some(b.to_string()),
+            serde_json::Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        }
+    };
+    match env {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                match item {
+                    serde_json::Value::Object(map) => {
+                        for (k, v) in map {
+                            if let Some(val) = stringify(v) {
+                                out.insert(k.clone(), val);
+                            }
+                        }
+                    }
+                    serde_json::Value::String(s) => {
+                        if let Some((k, v)) = s.split_once('=') {
+                            out.insert(k.to_owned(), v.to_owned());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                if let Some(val) = stringify(v) {
+                    out.insert(k.clone(), val);
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Validate the four security-critical fields of a standalone Bunker's measured
+/// `container.config` JSON before hashing it into `Pin::project`:
+/// 1. Single container whose pinned image is `tinfoilsh/confidential-agent-sandbox@sha256:<64hex>`
+///    (and matching GitHub provenance repo when a `provenance` block is present).
+/// 2. `NO_MONITOR` is `"1"` (or `"true"`).
+/// 3. `SANDBOX_OWNER_PUBLIC_KEY` exactly equals this controller's Ed25519 owner public key.
+/// 4. `SANDBOX_INSTANCE_ID` is non-empty and matches the locally persisted `expected_instance_id`
+///    whenever known.
+///
+/// Extra/future config fields added by Tinfoil are intentionally ignored so Bunker upgrades
+/// remain non-brittle while preventing a compromised control plane from substituting workloads.
+pub fn validate_bunker_config(
+    config_json: &str,
+    expected_owner_pub: &str,
+    expected_instance_id: Option<&str>,
+) -> Result<String, String> {
+    if config_json.trim().is_empty() {
+        return Err("Bunker container is missing its measured config body.".into());
+    }
+    let parsed: serde_json::Value = serde_json::from_str(config_json)
+        .map_err(|e| format!("Bunker measured config is not valid JSON: {e}"))?;
+    let containers = parsed
+        .get("containers")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "Bunker measured config is missing its `containers` array.".to_owned())?;
+    if containers.len() != 1 {
+        return Err(format!(
+            "Bunker measured config must declare exactly 1 container (found {}).",
+            containers.len()
+        ));
+    }
+    let container = &containers[0];
+    let image = container
+        .get("image")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let digest = image
+        .strip_prefix("ghcr.io/tinfoilsh/confidential-agent-sandbox@sha256:")
+        .or_else(|| image.strip_prefix("tinfoilsh/confidential-agent-sandbox@sha256:"))
+        .ok_or_else(|| {
+            format!(
+                "Bunker measured config runs unexpected container image '{image}' (expected tinfoilsh/confidential-agent-sandbox@sha256:...)."
+            )
+        })?;
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Bunker measured config image does not pin a valid SHA-256 digest.".into());
+    }
+    if let Some(prov_repo) = container
+        .get("provenance")
+        .and_then(|p| p.get("github"))
+        .and_then(|g| g.get("repository"))
+        .and_then(|r| r.as_str())
+        && prov_repo != DEFAULT_SANDBOX_REPO
+    {
+        return Err(format!(
+            "Bunker measured config provenance repository '{prov_repo}' does not match '{DEFAULT_SANDBOX_REPO}'."
+        ));
+    }
+
+    let env = extract_container_env(container);
+    let no_monitor = env
+        .get(SANDBOX_NO_MONITOR_ENV)
+        .map(|s| s.trim())
+        .unwrap_or("");
+    if no_monitor != "1" && !no_monitor.eq_ignore_ascii_case("true") {
+        return Err("Bunker measured config does not enforce NO_MONITOR=1.".into());
+    }
+
+    let expected_owner = expected_owner_pub.trim();
+    let actual_owner = env.get(SANDBOX_OWNER_ENV).map(|s| s.trim()).unwrap_or("");
+    if expected_owner.is_empty() || actual_owner != expected_owner {
+        return Err(
+            "Bunker measured config SANDBOX_OWNER_PUBLIC_KEY does not match this controller's owner key."
+                .into(),
+        );
+    }
+
+    let actual_instance = env
+        .get(SANDBOX_INSTANCE_ENV)
+        .map(|s| s.trim())
+        .unwrap_or("");
+    if actual_instance.is_empty() {
+        return Err("Bunker measured config is missing SANDBOX_INSTANCE_ID.".into());
+    }
+    if let Some(expected_id) = expected_instance_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !actual_instance.eq_ignore_ascii_case(expected_id)
+    {
+        return Err(
+            "Bunker measured config SANDBOX_INSTANCE_ID does not match the saved Bunker instance."
+                .into(),
+        );
+    }
+    Ok(actual_instance.to_owned())
+}
+
 /// Build the exact `tinfoil_verifier::Pin` for a Bunker container.
 ///
 /// Managed Bunkers published through Tinfoil's config registry carry
-/// `config_name` (`/<org>/<project>/<revision>`) and the measured YAML `config`.
-/// Following `tinfoil-cli`'s `parseConnectionDescriptor`, pin the exact project,
-/// revision, and SHA-256 digest of `config`: `<org>/<project>@<revision>@sha256:<hex>`.
-pub fn build_attestation_pin(container: &TinfoilContainer) -> Result<Pin, String> {
-    if let Some(config_name) = container
+/// `config_name` (`/<org>/<project>/<revision>`) and the measured JSON `config`.
+/// We validate the security-critical fields of `config` BEFORE hashing it into
+/// `Pin::project("<org>/<project>@<revision>@sha256:<hex>")` so an untrusted
+/// control plane cannot substitute an arbitrary endorsed workload.
+pub fn build_attestation_pin(
+    container: &TinfoilContainer,
+    expected_owner_pub: &str,
+    expected_instance_id: Option<&str>,
+) -> Result<Pin, String> {
+    let config_name = container
         .config_name
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        if container.config.is_empty() {
-            return Err("Bunker container is missing its measured config body.".into());
-        }
-        let digest = hex::encode(Sha256::digest(container.config.as_bytes()));
-        let trimmed = config_name.trim_start_matches('/');
-        let (identity, revision) = trimmed
-            .rsplit_once('/')
-            .ok_or_else(|| format!("Invalid Tinfoil config_name reference '{config_name}'."))?;
-        if identity.is_empty() || revision.is_empty() {
-            return Err(format!(
-                "Invalid Tinfoil config_name reference '{config_name}'."
-            ));
-        }
-        let project_ref = format!("{identity}@{revision}@sha256:{digest}");
-        return Ok(Pin::project(project_ref));
+        .ok_or_else(|| {
+            "Bunker container is missing its measured config_name registry reference.".to_owned()
+        })?;
+    let _ = validate_bunker_config(&container.config, expected_owner_pub, expected_instance_id)?;
+    let digest = hex::encode(Sha256::digest(container.config.as_bytes()));
+    let trimmed = config_name.trim_start_matches('/');
+    let (identity, revision) = trimmed
+        .rsplit_once('/')
+        .ok_or_else(|| format!("Invalid Tinfoil config_name reference '{config_name}'."))?;
+    if identity.is_empty() || revision.is_empty() {
+        return Err(format!(
+            "Invalid Tinfoil config_name reference '{config_name}'."
+        ));
     }
-    Ok(Pin::repo(DEFAULT_SANDBOX_REPO))
+    let project_ref = format!("{identity}@{revision}@sha256:{digest}");
+    Ok(Pin::project(project_ref))
 }
 
 /// Offline verify a Tinfoil v3 attestation document and extract its endorsed
@@ -1207,9 +1468,7 @@ pub fn verify_bunker_attestation_bytes(
     private_registry_id: Option<&str>,
 ) -> Result<AttestedBunker, String> {
     let config_trust = match private_registry_id.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(id) if id != PUBLIC_REGISTRY_ID => {
-            ConfigTrust::Registries(vec![PUBLIC_REGISTRY_ID.to_owned(), id.to_owned()])
-        }
+        Some(id) if id != PUBLIC_REGISTRY_ID => ConfigTrust::Registries(vec![id.to_owned()]),
         _ => ConfigTrust::PublicRegistry,
     };
     let verifier = Verifier::new(config_trust, Policy::default())
@@ -1396,21 +1655,44 @@ async fn probe_workspace_state(
         Ok(body) => {
             let status: OwnerStatusResponse = serde_json::from_slice(&body)
                 .map_err(|e| format!("Invalid Bunker owner status JSON: {e}"))?;
-            if !status.protocol.is_empty() && status.protocol != "sandbox-owner-v1" {
+            if status.protocol.trim() != "sandbox-owner-v1" {
                 return Err(format!(
-                    "Unexpected Bunker owner protocol '{}'.",
+                    "Unexpected or missing Bunker owner protocol '{}'.",
                     status.protocol
                 ));
             }
-            if let Some(expected) = expected_instance_id.filter(|s| !s.is_empty())
-                && !status.instance_id.is_empty()
-                && !status.instance_id.eq_ignore_ascii_case(expected)
+            if let Some(expected) = expected_instance_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
             {
-                return Err("Bunker owner status reports a mismatched instance_id.".into());
+                let actual = status.instance_id.trim();
+                if actual.is_empty() || !actual.eq_ignore_ascii_case(expected) {
+                    return Err(
+                        "Bunker owner status reports a missing or mismatched instance_id.".into(),
+                    );
+                }
             }
             parse_volume_state(&status.volume)
         }
         Err(OwnerSocketError::ChannelRefused) => {
+            if let Some(expected) = expected_instance_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let id_out = run_ssh_command(
+                    session,
+                    "printf '%s' \"${SANDBOX_INSTANCE_ID:-}\"",
+                    None,
+                    Duration::from_secs(10),
+                )
+                .await?;
+                let actual = id_out.stdout.trim();
+                if !actual.is_empty() && !actual.eq_ignore_ascii_case(expected) {
+                    return Err(
+                        "Bunker environment reports a mismatched SANDBOX_INSTANCE_ID.".into(),
+                    );
+                }
+            }
             let out = run_ssh_command(
                 session,
                 "/usr/local/bin/workspace-unlock --status",
@@ -1419,8 +1701,6 @@ async fn probe_workspace_state(
             )
             .await?;
             if out.exit_code != 0 {
-                // If workspace-unlock isn't present or /workspace is already mounted
-                // under full systemd, confirm with findmnt.
                 let mount_check = run_ssh_command(
                     session,
                     "test -d /workspace && findmnt -rn -M /mnt/disk -t ext4 -O rw >/dev/null 2>&1 && echo unlocked || echo unknown",
@@ -1480,7 +1760,26 @@ async fn unlock_via_owner_socket(
 async fn unlock_via_cli_fallback(
     session: &Handle<PinnedHostHandler>,
     storage_key: &[u8; 32],
+    expected_instance_id: Option<&str>,
 ) -> Result<(), String> {
+    if let Some(expected) = expected_instance_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let id_out = run_ssh_command(
+            session,
+            "printf '%s' \"${SANDBOX_INSTANCE_ID:-}\"",
+            None,
+            Duration::from_secs(10),
+        )
+        .await?;
+        let actual = id_out.stdout.trim();
+        if !actual.is_empty() && !actual.eq_ignore_ascii_case(expected) {
+            return Err(
+                "Refusing CLI unlock: Bunker reports a mismatched SANDBOX_INSTANCE_ID.".into(),
+            );
+        }
+    }
     let out = run_ssh_command(
         session,
         "/usr/local/bin/workspace-unlock --initialize",
@@ -1675,11 +1974,24 @@ mod tests {
         assert!(!null_fields_row.is_standalone_bunker());
         assert_eq!(null_fields_row.ssh_port, 0);
 
+        let owner_pub = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestOwnerKeyForUnitTest";
+        let instance_id = "660e8400-e29b-41d4-a716-446655440001";
+        let valid_config = serde_json::json!({
+            "containers": [{
+                "image": format!("ghcr.io/tinfoilsh/confidential-agent-sandbox@sha256:{}", "a".repeat(64)),
+                "env": [
+                    { "NO_MONITOR": "1" },
+                    { "SANDBOX_OWNER_PUBLIC_KEY": owner_pub },
+                    { "SANDBOX_INSTANCE_ID": instance_id }
+                ]
+            }]
+        })
+        .to_string();
         let standalone: TinfoilContainer = serde_json::from_value(serde_json::json!({
             "id": "22222222-2222-4222-8222-222222222222",
             "name": "maple-bunker-1",
             "repo": DEFAULT_SANDBOX_REPO,
-            "config": "cvm-version: 0.15.8\n",
+            "config": valid_config,
             "config_name": "/maple/maple-bunker-1/rev-1",
             "status": "running",
             "host_name": "titanium-4",
@@ -1692,8 +2004,8 @@ mod tests {
         }))
         .unwrap();
         assert!(standalone.is_standalone_bunker());
-        let pin = build_attestation_pin(&standalone).unwrap();
-        let expected_digest = hex::encode(Sha256::digest(b"cvm-version: 0.15.8\n"));
+        let pin = build_attestation_pin(&standalone, owner_pub, Some(instance_id)).unwrap();
+        let expected_digest = hex::encode(Sha256::digest(valid_config.as_bytes()));
         assert_eq!(
             pin.project.as_deref(),
             Some(format!("maple/maple-bunker-1@rev-1@sha256:{expected_digest}").as_str())
@@ -1717,7 +2029,7 @@ mod tests {
         let bytes = cred.to_storage_bytes().unwrap();
         let restored = TinfoilCredential::from_storage_bytes(&bytes).unwrap();
         assert_eq!(restored.owner_public_key, cred.owner_public_key);
-        assert_eq!(restored.auth_mode_label(), "admin_api_key");
+        assert_eq!(restored.auth_mode_label(), Some("admin_api_key"));
     }
 
     #[test]
@@ -1767,6 +2079,27 @@ mod tests {
 
     #[tokio::test]
     async fn controlplane_verify_list_stop_start_delete_round_trip() {
+        let cred = TinfoilCredential::new_admin_api_key("admin_test_key", None, None).unwrap();
+        let owner_pub = cred.owner_public_key.clone();
+        let vars_owned = STANDARD.encode(
+            serde_json::json!({
+                "NO_MONITOR": "1",
+                "SANDBOX_INSTANCE_ID": "inst-1",
+                "SANDBOX_OWNER_PUBLIC_KEY": owner_pub,
+            })
+            .to_string(),
+        );
+        let vars_other_owner = STANDARD.encode(
+            serde_json::json!({
+                "NO_MONITOR": "1",
+                "SANDBOX_INSTANCE_ID": "inst-other",
+                "SANDBOX_OWNER_PUBLIC_KEY": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIother",
+            })
+            .to_string(),
+        );
+        let vars_owned_get = vars_owned.clone();
+        let vars_other_get = vars_other_owner.clone();
+
         let app = Router::new()
             .route(
                 "/api/config-registry/v2/account",
@@ -1781,44 +2114,92 @@ mod tests {
             )
             .route(
                 "/api/containers",
-                get(|| async {
-                    Json(serde_json::json!([
-                        {
-                            "id": "i01-prod",
-                            "name": "i01",
-                            "repo": "MaplePrivacyLabs/inference-deepseek-uncensored",
-                            "status": "running",
-                            "variables": "e30=",
-                            "debug": false,
-                            "network_policy": null
-                        },
-                        {
-                            "id": "bunker-1",
-                            "name": "maple-bunker-alpha",
-                            "repo": DEFAULT_SANDBOX_REPO,
-                            "status": "running",
-                            "host_name": "titanium-4",
-                            "domain": "bunker.tinfoil.dev",
-                            "ssh_port": 2222,
-                            "variables": STANDARD.encode(r#"{"NO_MONITOR":"1","SANDBOX_INSTANCE_ID":"inst-1"}"#),
-                            "debug": false,
-                            "network_policy": null
-                        }
-                    ]))
+                get(move || {
+                    let vars_owned = vars_owned.clone();
+                    let vars_other_owner = vars_other_owner.clone();
+                    async move {
+                        Json(serde_json::json!([
+                            {
+                                "id": "i01-prod",
+                                "name": "i01",
+                                "repo": "MaplePrivacyLabs/inference-deepseek-uncensored",
+                                "status": "running",
+                                "variables": "e30=",
+                                "debug": false,
+                                "network_policy": null
+                            },
+                            {
+                                "id": "bunker-teammate",
+                                "name": "teammate-bunker",
+                                "repo": DEFAULT_SANDBOX_REPO,
+                                "status": "running",
+                                "host_name": "titanium-4",
+                                "variables": vars_other_owner,
+                                "debug": false,
+                                "network_policy": null
+                            },
+                            {
+                                "id": "bunker-1",
+                                "name": "maple-bunker-alpha",
+                                "repo": DEFAULT_SANDBOX_REPO,
+                                "status": "running",
+                                "host_name": "titanium-4",
+                                "domain": "bunker.tinfoil.dev",
+                                "ssh_port": 2222,
+                                "variables": vars_owned,
+                                "debug": false,
+                                "network_policy": null
+                            }
+                        ]))
+                    }
                 }),
             )
             .route(
                 "/api/containers/bunker-1",
+                get(move || {
+                    let vars_owned_get = vars_owned_get.clone();
+                    async move {
+                        Json(serde_json::json!({
+                            "id": "bunker-1",
+                            "name": "maple-bunker-alpha",
+                            "repo": DEFAULT_SANDBOX_REPO,
+                            "status": "stopped",
+                            "host_name": "titanium-4",
+                            "domain": "bunker.tinfoil.dev",
+                            "ssh_port": 2222,
+                            "variables": vars_owned_get,
+                            "debug": false,
+                            "network_policy": null
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/containers/bunker-teammate",
+                get(move || {
+                    let vars_other_get = vars_other_get.clone();
+                    async move {
+                        Json(serde_json::json!({
+                            "id": "bunker-teammate",
+                            "name": "teammate-bunker",
+                            "repo": DEFAULT_SANDBOX_REPO,
+                            "status": "running",
+                            "variables": vars_other_get,
+                            "debug": false,
+                            "network_policy": null
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/containers/i01-prod",
                 get(|| async {
                     Json(serde_json::json!({
-                        "id": "bunker-1",
-                        "name": "maple-bunker-alpha",
-                        "repo": DEFAULT_SANDBOX_REPO,
-                        "status": "stopped",
-                        "host_name": "titanium-4",
-                        "domain": "bunker.tinfoil.dev",
-                        "ssh_port": 2222,
-                        "variables": STANDARD.encode(r#"{"NO_MONITOR":"1","SANDBOX_INSTANCE_ID":"inst-1"}"#),
+                        "id": "i01-prod",
+                        "name": "i01",
+                        "repo": "MaplePrivacyLabs/inference-deepseek-uncensored",
+                        "status": "running",
+                        "variables": "e30=",
                         "debug": false,
                         "network_policy": null
                     }))
@@ -1826,7 +2207,9 @@ mod tests {
             )
             .route(
                 "/api/containers/bunker-1/stop",
-                post(|| async { Json(serde_json::json!({ "id": "bunker-1", "status": "stopped" })) }),
+                post(|| async {
+                    Json(serde_json::json!({ "id": "bunker-1", "status": "stopped" }))
+                }),
             )
             .route(
                 "/api/containers/bunker-1",
@@ -1839,7 +2222,6 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
-        let cred = TinfoilCredential::new_admin_api_key("admin_test_key", None, None).unwrap();
         let provider =
             TinfoilProvider::with_base_url(cred, format!("http://{addr}"), None).unwrap();
         let label = provider.verify_credentials().await.unwrap();
@@ -1854,7 +2236,74 @@ mod tests {
         assert_eq!(resources[0].resource_key, "bunker-1");
         assert_eq!(resources[0].power_state, ProviderPowerState::Running);
 
+        // Prod inference enclaves and teammates' Bunkers must be refused before mutating.
+        assert!(provider.stop_resource("i01-prod").await.is_err());
+        assert!(provider.delete_resource("i01-prod").await.is_err());
+        assert!(provider.delete_resource("bunker-teammate").await.is_err());
+
         provider.stop_resource("bunker-1").await.unwrap();
         provider.delete_resource("bunker-1").await.unwrap();
+    }
+
+    #[test]
+    fn validate_bunker_config_enforces_four_critical_fields_and_ignores_extra_fields() {
+        let digest = "a".repeat(64);
+        let owner = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItestownerkey";
+        let valid = serde_json::json!({
+            "cvm-version": format!("0.15.8@sha256:{digest}"),
+            "future-field": { "ignored": true },
+            "containers": [{
+                "name": "workspace",
+                "image": format!("ghcr.io/tinfoilsh/confidential-agent-sandbox@sha256:{digest}"),
+                "provenance": {
+                    "github": {
+                        "repository": "tinfoilsh/confidential-agent-sandbox",
+                        "repository_id": "123",
+                        "workflow": "release.yml",
+                        "ref": "refs/tags/v0.1.60",
+                        "commit": "abcdef"
+                    }
+                },
+                "env": [
+                    { "SANDBOX_OWNER_PUBLIC_KEY": owner },
+                    { "SANDBOX_INSTANCE_ID": "inst-42" },
+                    { "NO_MONITOR": "1" },
+                    { "EXTRA_FUTURE_ENV": "allowed" }
+                ]
+            }]
+        })
+        .to_string();
+
+        assert_eq!(
+            validate_bunker_config(&valid, owner, Some("inst-42")).unwrap(),
+            "inst-42"
+        );
+        assert!(validate_bunker_config(&valid, owner, Some("inst-other")).is_err());
+        assert!(validate_bunker_config(&valid, "ssh-ed25519 AAAAwrong", Some("inst-42")).is_err());
+        let no_mon = valid.replace(r#""NO_MONITOR":"1""#, r#""NO_MONITOR":"0""#);
+        assert!(validate_bunker_config(&no_mon, owner, Some("inst-42")).is_err());
+        let wrong_img = valid.replace("confidential-agent-sandbox", "confidential-inference");
+        assert!(validate_bunker_config(&wrong_img, owner, Some("inst-42")).is_err());
+    }
+
+    #[test]
+    fn tinfoil_credential_clear_auth_preserves_owner_seed_and_registry() {
+        let mut cred = TinfoilCredential::new_admin_api_key(
+            "admin_secret_1",
+            None,
+            Some("https://registry.tinfoil.sh/scopes/orig".into()),
+        )
+        .unwrap();
+        let orig_seed = cred.owner_ed25519_seed;
+        let orig_pub = cred.owner_public_key.clone();
+        assert!(cred.is_connected());
+        cred.clear_auth();
+        assert!(!cred.is_connected());
+        assert_eq!(cred.owner_ed25519_seed, orig_seed);
+        assert_eq!(cred.owner_public_key, orig_pub);
+        assert_eq!(
+            cred.registry_id.as_deref(),
+            Some("https://registry.tinfoil.sh/scopes/orig")
+        );
     }
 }

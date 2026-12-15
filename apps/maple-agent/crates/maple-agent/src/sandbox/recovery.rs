@@ -132,16 +132,31 @@ impl TinfoilRecoveryPayload {
 
     pub fn validate(&self) -> Result<(), String> {
         let _ = self.decode_owner_seed()?;
+        let mut seen_ids = std::collections::HashSet::with_capacity(self.bunkers.len());
         for bunker in &self.bunkers {
             let _ = bunker.decode_storage_key()?;
-            if bunker.container_id.trim().is_empty() {
+            let cid = bunker.container_id.trim();
+            if cid.is_empty() || cid.len() > 256 {
                 return Err(
-                    "Recovery bundle contains a Bunker entry without a container_id.".into(),
+                    "Recovery bundle contains a Bunker entry with an invalid container_id (must be 1–256 bytes)."
+                        .into(),
                 );
+            }
+            if !seen_ids.insert(cid.to_owned()) {
+                return Err(format!(
+                    "Recovery bundle contains duplicate Bunker entry for '{cid}'."
+                ));
             }
             if bunker.instance_id.trim().is_empty() {
                 return Err(
                     "Recovery bundle contains a Bunker entry without an instance_id.".into(),
+                );
+            }
+            let dname = bunker.display_name.trim();
+            if dname.is_empty() || dname.len() > 128 {
+                return Err(
+                    "Recovery bundle contains a Bunker entry with an invalid display_name (must be 1–128 bytes)."
+                        .into(),
                 );
             }
         }

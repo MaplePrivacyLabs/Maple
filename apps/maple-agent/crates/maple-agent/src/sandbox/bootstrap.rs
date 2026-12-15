@@ -94,6 +94,7 @@ impl BootstrapConfig {
                 api_url,
                 tarball_url: None,
                 tarball_sha256: None,
+                layout: GuestLayout::StandardHome,
             });
         }
         let tarball_url = std::env::var("MAPLE_SANDBOX_LINUX_TARBALL_URL")
@@ -122,10 +123,6 @@ impl BootstrapConfig {
                     .into(),
             );
         }
-        Ok(Self {
-            api_url,
-            tarball_url,
-            tarball_sha256,
         Ok(Self {
             api_url,
             tarball_url,
@@ -514,7 +511,7 @@ pub fn build_ensure_unit_and_start_script(
 ) -> Result<String, String> {
     let api_env_line = match api_url {
         Some(url) => {
-            let clean = validate_https_url(url)?;
+            let clean = validate_https_api_url(url)?;
             format!("Environment=\"MAPLE_API_URL={clean}\"\n")
         }
         None => String::new(),
@@ -587,6 +584,7 @@ mod tests {
                 "https://updates.maple.ai/agent/stable/linux/maple.tar.gz?sv=2025&sig=abc".into(),
             ),
             tarball_sha256: Some("a".repeat(64)),
+            layout: GuestLayout::StandardHome,
         };
         let script = build_install_script(&valid).unwrap();
         assert!(script.len() < MAX_EXEC_BODY_BYTES);

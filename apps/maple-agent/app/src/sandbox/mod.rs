@@ -215,20 +215,39 @@ impl Manager {
         Ok(Some(cred))
     }
 
-    fn build_tinfoil_provider(
+    fn build_tinfoil_provider_with_cas(
         &self,
         account: AccountId,
         credential: TinfoilCredential,
+        cas: Option<(String, i64)>,
     ) -> Result<TinfoilProvider, String> {
         let store = self.database()?;
+        let cas_state = Arc::new(std::sync::Mutex::new(cas));
         let hook: CredentialPersistHook = Arc::new(move |updated| {
-            if let Ok(payload) = updated.to_secret_payload() {
-                let _ = store.save_sandbox_provider_credentials(
+            let Ok(payload) = updated.to_secret_payload() else {
+                return;
+            };
+            let mut guard = match cas_state.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            if let Some((generation, rev)) = guard.clone() {
+                match store.rotate_sandbox_provider_credentials(
                     account,
                     SandboxProviderKind::TinfoilBunker,
+                    &generation,
+                    rev,
                     payload,
-                    chrono::Utc::now().timestamp_millis(),
-                );
+                    now_ms,
+                ) {
+                    Ok(saved) => *guard = Some((saved.generation, saved.revision)),
+                    Err(error) => {
+                        log::warn!(
+                            "Skipped stale Tinfoil credential persistence due to CAS conflict: {error}"
+                        );
+                    }
+                }
             }
         });
         #[cfg(test)]
@@ -238,10 +257,23 @@ impl Manager {
         TinfoilProvider::with_base_url(credential, DEFAULT_CONTROLPLANE_URL, Some(hook))
     }
 
-    fn load_tinfoil_credential(
+    fn build_tinfoil_provider(
         &self,
         account: AccountId,
-    ) -> Result<Option<TinfoilCredential>, String> {
+        credential: TinfoilCredential,
+    ) -> Result<TinfoilProvider, String> {
+        let cas = self
+            .load_tinfoil_credential_record(account)
+            .ok()
+            .flatten()
+            .map(|(_, generation, rev)| (generation, rev));
+        self.build_tinfoil_provider_with_cas(account, credential, cas)
+    }
+
+    fn load_tinfoil_credential_record(
+        &self,
+        account: AccountId,
+    ) -> Result<Option<(TinfoilCredential, String, i64)>, String> {
         let store = self.database()?;
         let Some(stored) = store
             .sandbox_provider_credentials(account, SandboxProviderKind::TinfoilBunker)
@@ -250,7 +282,16 @@ impl Manager {
             return Ok(None);
         };
         let cred = TinfoilCredential::from_secret_payload(&stored.payload)?;
-        Ok(Some(cred))
+        Ok(Some((cred, stored.generation, stored.revision)))
+    }
+
+    fn load_tinfoil_credential(
+        &self,
+        account: AccountId,
+    ) -> Result<Option<TinfoilCredential>, String> {
+        Ok(self
+            .load_tinfoil_credential_record(account)?
+            .map(|(cred, _, _)| cred))
     }
 
     fn exe_status_from_cred(
@@ -280,8 +321,8 @@ impl Manager {
         SandboxProviderStatus {
             provider_kind: SandboxProviderKind::TinfoilBunker,
             capabilities: tinfoil_capabilities(),
-            connected: cred.is_some(),
-            auth_mode: cred.map(|c| c.auth_mode_label().to_owned()),
+            connected: cred.is_some_and(TinfoilCredential::is_connected),
+            auth_mode: cred.and_then(|c| c.auth_mode_label().map(str::to_owned)),
             account_label,
             setup_public_key: cred.map(|c| c.owner_public_key.clone()),
             setup_url: Some(TINFOIL_CONSOLE_URL.to_owned()),
@@ -450,7 +491,7 @@ impl Manager {
             existing.as_ref().map(|c| c.owner_ed25519_seed),
             existing.as_ref().and_then(|c| c.registry_id.clone()),
         )?;
-        let provider = self.build_tinfoil_provider(account, cred)?;
+        let provider = self.build_tinfoil_provider_with_cas(account, cred, None)?;
         let label = provider.verify_credentials().await?;
         let verified_cred = provider.credential_snapshot().await;
         let payload = verified_cred.to_secret_payload()?;
@@ -542,7 +583,7 @@ impl Manager {
             existing.as_ref().map(|c| c.owner_ed25519_seed),
             existing.as_ref().and_then(|c| c.registry_id.clone()),
         )?;
-        let provider = self.build_tinfoil_provider(account, cred)?;
+        let provider = self.build_tinfoil_provider_with_cas(account, cred, None)?;
         let label = match provider.verify_credentials().await {
             Ok(label) => {
                 responder
@@ -609,11 +650,10 @@ impl Manager {
             } else {
                 row.resource_key.clone()
             };
-            let instance_id = if !meta.instance_id.is_empty() {
-                meta.instance_id
-            } else {
-                container_id.clone()
-            };
+            let instance_id = meta.instance_id.trim().to_owned();
+            if instance_id.is_empty() {
+                continue;
+            }
             bunkers.push(RecoveredBunkerEntry::from_raw_storage_key(
                 &secret_arr,
                 meta.account
@@ -649,31 +689,63 @@ impl Manager {
             "Connect your Tinfoil account first, then import your recovery bundle.".to_owned()
         })?;
         let payload = decrypt_recovery_bundle(bundle_json, passphrase)?;
+        payload.validate()?;
         let owner_seed = payload.decode_owner_seed()?;
-        cred.owner_ed25519_seed = owner_seed;
-        cred.owner_public_key = TinfoilCredential::public_key_from_seed(&owner_seed)?;
-        if let Some(reg) = payload
-            .registry_id
-            .as_ref()
-            .filter(|s| !s.trim().is_empty())
+        let imported_owner_pub = TinfoilCredential::public_key_from_seed(&owner_seed)?;
+
+        // Check registry consistency if both local and imported bundles specify one.
+        if let (Some(local_reg), Some(import_reg)) = (
+            cred.registry_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            payload
+                .registry_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) && local_reg != import_reg
         {
-            cred.registry_id = Some(reg.clone());
+            return Err(format!(
+                "Recovery bundle belongs to Tinfoil registry '{import_reg}', which does not match this account's registry '{local_reg}'."
+            ));
         }
 
         let store = self.database()?;
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        store
-            .save_sandbox_provider_credentials(
-                account,
-                SandboxProviderKind::TinfoilBunker,
-                cred.to_secret_payload()?,
-                now_ms,
-            )
-            .map_err(|e| format!("Could not save restored Tinfoil owner key: {e}"))?;
+        let existing_rows = store
+            .list_sandbox_provider_resources(account, Some(SandboxProviderKind::TinfoilBunker))
+            .map_err(|e| format!("Could not read existing Tinfoil Bunkers: {e}"))?;
+        let existing_keyed: HashMap<String, zeroize::Zeroizing<Vec<u8>>> = existing_rows
+            .into_iter()
+            .filter_map(|r| r.secret_blob.map(|b| (r.resource_key, b)))
+            .collect();
 
-        let mut imported = 0usize;
+        // Refuse silently overwriting an active local owner identity when this
+        // controller already holds local Bunker storage keys for a different owner.
+        if !existing_keyed.is_empty() && cred.owner_ed25519_seed != owner_seed {
+            return Err(
+                "Refusing recovery import: this profile already holds workspace keys under a different Tinfoil owner key. Export your current recovery bundle first before switching owner identities."
+                    .into(),
+            );
+        }
+
+        // Decode and conflict-check every Bunker entry upfront before mutating SQLite.
+        let mut decoded_entries: Vec<(
+            String,
+            String,
+            serde_json::Value,
+            zeroize::Zeroizing<[u8; 32]>,
+        )> = Vec::with_capacity(payload.bunkers.len());
         for entry in &payload.bunkers {
-            let mut storage_key = entry.decode_storage_key()?;
+            let storage_key = zeroize::Zeroizing::new(entry.decode_storage_key()?);
+            if let Some(existing_key) = existing_keyed.get(&entry.container_id)
+                && existing_key.as_slice() != storage_key.as_slice()
+            {
+                return Err(format!(
+                    "Refusing recovery import: Bunker '{}' already has a different workspace key stored locally.",
+                    entry.display_name
+                ));
+            }
             let meta = serde_json::to_value(TinfoilBunkerMetadata {
                 container_id: entry.container_id.clone(),
                 instance_id: entry.instance_id.clone(),
@@ -685,28 +757,43 @@ impl Manager {
                 account: Some(entry.account.clone()),
             })
             .unwrap_or_else(|_| serde_json::json!({}));
-            store
-                .upsert_sandbox_provider_resource(
-                    account,
-                    &SandboxResourceUpsert {
-                        provider_kind: SandboxProviderKind::TinfoilBunker,
-                        resource_key: &entry.container_id,
-                        display_name: &entry.display_name,
-                        region: None,
-                        region_display: None,
-                        linked_endpoint_id: None,
-                        metadata: &meta,
-                        secret_blob: Some(Some(storage_key.as_slice())),
-                    },
-                    now_ms,
-                )
-                .map_err(|e| {
-                    storage_key.zeroize();
-                    format!("Could not restore Bunker '{}': {e}", entry.display_name)
-                })?;
-            storage_key.zeroize();
-            imported += 1;
+            decoded_entries.push((
+                entry.container_id.clone(),
+                entry.display_name.clone(),
+                meta,
+                storage_key,
+            ));
         }
+
+        cred.owner_ed25519_seed = owner_seed;
+        cred.owner_public_key = imported_owner_pub;
+        if let Some(reg) = payload
+            .registry_id
+            .as_ref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            cred.registry_id = Some(reg.to_owned());
+        }
+
+        let upserts: Vec<SandboxResourceUpsert<'_>> = decoded_entries
+            .iter()
+            .map(|(cid, dname, meta, key)| SandboxResourceUpsert {
+                provider_kind: SandboxProviderKind::TinfoilBunker,
+                resource_key: cid.as_str(),
+                display_name: dname.as_str(),
+                region: None,
+                region_display: None,
+                linked_endpoint_id: None,
+                metadata: meta,
+                secret_blob: Some(Some(key.as_slice())),
+            })
+            .collect();
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let imported = store
+            .import_tinfoil_recovery_atomic(account, cred.to_secret_payload()?, &upserts, now_ms)
+            .map_err(|e| format!("Could not commit Tinfoil recovery import: {e}"))?;
 
         Ok(TinfoilRecoveryImportResponse {
             imported_bunkers: imported,
@@ -756,35 +843,47 @@ impl Manager {
         kind: SandboxProviderKind,
     ) -> Result<SandboxProviderStatus, String> {
         let (_user_id, account) = self.current_account()?;
-        if kind == SandboxProviderKind::TinfoilBunker
-            && let Ok(Some(cred)) = self.load_tinfoil_credential(account)
-            && let TinfoilAuth::ClerkOAuth {
-                refresh_token,
-                access_token,
-                client_id,
-                issuer,
-                ..
-            } = &cred.auth
-            && !client_id.is_empty()
-            && let Ok(http) = reqwest::Client::builder()
-                .timeout(Duration::from_secs(10))
-                .build()
-        {
-            let mut config = ProviderOAuthConfig::tinfoil(client_id.clone());
-            if !issuer.is_empty() {
-                config.issuer = issuer.clone();
-            }
-            let tok = refresh_token.as_deref().unwrap_or(access_token.as_str());
-            let _ = revoke_oauth_token(&http, &config, tok).await;
-        }
         let store = self.database()?;
+        if kind == SandboxProviderKind::TinfoilBunker {
+            if let Ok(Some(mut cred)) = self.load_tinfoil_credential(account) {
+                if let Some(TinfoilAuth::ClerkOAuth {
+                    refresh_token,
+                    access_token,
+                    client_id,
+                    issuer,
+                    ..
+                }) = &cred.auth
+                    && !client_id.is_empty()
+                    && let Ok(http) = reqwest::Client::builder()
+                        .timeout(Duration::from_secs(10))
+                        .build()
+                {
+                    let mut config = ProviderOAuthConfig::tinfoil(client_id.clone());
+                    if !issuer.is_empty() {
+                        config.issuer = issuer.clone();
+                    }
+                    let tok = refresh_token.as_deref().unwrap_or(access_token.as_str());
+                    let _ = revoke_oauth_token(&http, &config, tok).await;
+                }
+                // Preserve irreplaceable owner_ed25519_seed and registry_id across Disconnect
+                // so reconnecting or rotating API keys never locks out existing Bunkers.
+                cred.clear_auth();
+                store
+                    .save_sandbox_provider_credentials(
+                        account,
+                        SandboxProviderKind::TinfoilBunker,
+                        cred.to_secret_payload()?,
+                        chrono::Utc::now().timestamp_millis(),
+                    )
+                    .map_err(|error| format!("Could not disconnect Tinfoil: {error}"))?;
+                return Ok(Self::tinfoil_status_from_cred(Some(&cred), None));
+            }
+            return Ok(Self::tinfoil_status_from_cred(None, None));
+        }
         store
             .clear_sandbox_provider_credentials(account, kind)
             .map_err(|error| format!("Could not disconnect provider: {error}"))?;
-        match kind {
-            SandboxProviderKind::ExeDev => Ok(Self::exe_status_from_cred(None, None)),
-            SandboxProviderKind::TinfoilBunker => Ok(Self::tinfoil_status_from_cred(None, None)),
-        }
+        Ok(Self::exe_status_from_cred(None, None))
     }
 
     pub async fn list(&self) -> Result<SandboxListResponse, String> {
@@ -848,7 +947,7 @@ impl Manager {
             }
         }
 
-        if let Some(cred) = tinfoil_cred.as_ref() {
+        if let Some(cred) = tinfoil_cred.as_ref().filter(|c| c.is_connected()) {
             match self.build_tinfoil_provider(account, cred.clone()) {
                 Ok(provider) => {
                     match tokio::time::timeout(LIST_TIMEOUT, provider.list_bunker_containers())
@@ -867,11 +966,14 @@ impl Manager {
                                     .into_iter()
                                     .map(|r| (r.resource_key.clone(), r))
                                     .collect();
-                            let mut seen_keys = HashSet::new();
                             for container in live_containers {
+                                let existing = existing_by_key.get(&container.id);
+                                // Filter out teammates' Bunkers in shared Tinfoil orgs:
+                                // only adopt containers bound to this controller's owner key.
+                                if !container.matches_owner_public_key(&cred.owner_public_key) {
+                                    continue;
+                                }
                                 let snap = container.to_snapshot();
-                                seen_keys.insert(snap.resource_key.clone());
-                                let existing = existing_by_key.get(&snap.resource_key);
                                 let display_name = existing
                                     .map(|r| r.display_name.clone())
                                     .unwrap_or_else(|| snap.vm_name.clone());
@@ -904,15 +1006,8 @@ impl Manager {
                                 );
                                 live_by_key.insert(snap.resource_key.clone(), snap);
                             }
-                            for key in existing_by_key.keys() {
-                                if !seen_keys.contains(key) {
-                                    let _ = store.delete_sandbox_provider_resource(
-                                        account,
-                                        SandboxProviderKind::TinfoilBunker,
-                                        key,
-                                    );
-                                }
-                            }
+                            // Never auto-delete saved Tinfoil Bunker rows on list() refresh:
+                            // each row holds the sole local copy of its 32-byte LUKS storage_key.
                         }
                         Ok(Err(error)) => sync_errors.push(error),
                         Err(_) => sync_errors
@@ -1051,9 +1146,11 @@ impl Manager {
         }
 
         // 3. Two-phase managed-host handoff + automatic CPace pairing.
+        let provider_ref = ActiveProvider::Exe(provider);
         let endpoint_id = self
             .authorize_and_pair_guest(
-                &provider,
+                &provider_ref,
+                None,
                 GuestLayout::StandardHome,
                 &session,
                 user_id,
@@ -1128,8 +1225,10 @@ impl Manager {
             })?;
 
         // 2. Verify SEV-SNP/TDX + Sigstore attestation and unlock `/workspace`.
+        let expected_instance = (!created.metadata.instance_id.is_empty())
+            .then_some(created.metadata.instance_id.as_str());
         let unlock_res = provider
-            .attest_and_unlock_workspace(&snapshot.resource_key, &storage_key)
+            .attest_and_unlock_workspace(&snapshot.resource_key, &storage_key, expected_instance)
             .await;
         storage_key.zeroize();
         unlock_res?;
@@ -1142,7 +1241,12 @@ impl Manager {
             .with_layout(GuestLayout::WorkspaceRoot);
         let install_script = build_install_script(&install_cfg)?;
         let install_out = provider
-            .exec_guest(&snapshot.resource_key, &install_script, INSTALL_TIMEOUT)
+            .exec_guest_pinned(
+                &snapshot.resource_key,
+                expected_instance,
+                &install_script,
+                INSTALL_TIMEOUT,
+            )
             .await?;
         if install_out.exit_code != 0 {
             return Err(format!(
@@ -1153,9 +1257,11 @@ impl Manager {
         }
 
         // 4. Two-phase managed-host Ed25519 PoP handoff + automatic CPace pairing.
+        let provider_ref = ActiveProvider::Tinfoil(provider);
         let endpoint_id = self
             .authorize_and_pair_guest(
-                &provider,
+                &provider_ref,
+                expected_instance,
                 GuestLayout::WorkspaceRoot,
                 &session,
                 user_id,
@@ -1192,41 +1298,45 @@ impl Manager {
             })?;
         let layout = GuestLayout::for_provider(req.provider_kind);
 
-        let provider_box: Box<dyn SandboxProvider> = match req.provider_kind {
+        let active_provider = match req.provider_kind {
             SandboxProviderKind::ExeDev => {
                 let cred = self
                     .load_exe_credential(account)?
                     .ok_or_else(|| "Connect exe.dev before managing cloud computers.".to_owned())?;
-                Box::new(self.build_exe_provider(cred)?)
+                ActiveProvider::Exe(self.build_exe_provider(cred)?)
             }
             SandboxProviderKind::TinfoilBunker => {
                 let cred = self
                     .load_tinfoil_credential(account)?
                     .ok_or_else(|| "Connect Tinfoil before managing cloud computers.".to_owned())?;
-                Box::new(self.build_tinfoil_provider(account, cred)?)
+                ActiveProvider::Tinfoil(self.build_tinfoil_provider(account, cred)?)
             }
         };
 
-        let tinfoil_for_unlock = if req.provider_kind == SandboxProviderKind::TinfoilBunker {
-            let cred = self
-                .load_tinfoil_credential(account)?
-                .ok_or_else(|| "Connect Tinfoil before managing cloud computers.".to_owned())?;
-            Some(self.build_tinfoil_provider(account, cred)?)
-        } else {
-            None
-        };
+        let saved_instance_id: Option<String> =
+            serde_json::from_value::<TinfoilBunkerMetadata>(saved.metadata.clone())
+                .ok()
+                .map(|m| m.instance_id.trim().to_owned())
+                .filter(|s| !s.is_empty());
 
         match req.action {
             SandboxAction::Start => {
-                provider_box.start_resource(&req.resource_key).await?;
-                if let Some(tf) = tinfoil_for_unlock.as_ref()
+                active_provider
+                    .as_provider()
+                    .start_resource(&req.resource_key)
+                    .await?;
+                if let Some(tf) = active_provider.as_tinfoil()
                     && let Some(mut key) = saved
                         .secret_blob
                         .as_ref()
                         .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
                 {
                     let res = tf
-                        .attest_and_unlock_workspace(&req.resource_key, &key)
+                        .attest_and_unlock_workspace(
+                            &req.resource_key,
+                            &key,
+                            saved_instance_id.as_deref(),
+                        )
                         .await;
                     key.zeroize();
                     res?;
@@ -1234,8 +1344,13 @@ impl Manager {
                         layout,
                         self.sandbox_api_url().as_deref(),
                     )?;
-                    let _ = provider_box
-                        .exec_guest(&req.resource_key, &ensure, DRAIN_TIMEOUT)
+                    let _ = active_provider
+                        .exec_guest_pinned(
+                            &req.resource_key,
+                            saved_instance_id.as_deref(),
+                            &ensure,
+                            DRAIN_TIMEOUT,
+                        )
                         .await;
                 }
                 Ok(SandboxActionResult {
@@ -1247,10 +1362,18 @@ impl Manager {
             }
             SandboxAction::Stop => {
                 let drain = build_graceful_drain_script();
-                let _ = provider_box
-                    .exec_guest(&req.resource_key, &drain, DRAIN_TIMEOUT)
+                let _ = active_provider
+                    .exec_guest_pinned(
+                        &req.resource_key,
+                        saved_instance_id.as_deref(),
+                        &drain,
+                        DRAIN_TIMEOUT,
+                    )
                     .await;
-                provider_box.stop_resource(&req.resource_key).await?;
+                active_provider
+                    .as_provider()
+                    .stop_resource(&req.resource_key)
+                    .await?;
                 Ok(SandboxActionResult {
                     action: req.action,
                     resource_key: req.resource_key,
@@ -1259,7 +1382,7 @@ impl Manager {
                 })
             }
             SandboxAction::Unlock => {
-                let tf = tinfoil_for_unlock.as_ref().ok_or_else(|| {
+                let tf = active_provider.as_tinfoil().ok_or_else(|| {
                     "Unlock is only needed for confidential Tinfoil Bunkers.".to_owned()
                 })?;
                 let mut key = saved
@@ -1270,14 +1393,23 @@ impl Manager {
                         "This controller does not hold the workspace key for this Bunker. Import your Tinfoil recovery bundle first.".to_owned()
                     })?;
                 let res = tf
-                    .attest_and_unlock_workspace(&req.resource_key, &key)
+                    .attest_and_unlock_workspace(
+                        &req.resource_key,
+                        &key,
+                        saved_instance_id.as_deref(),
+                    )
                     .await;
                 key.zeroize();
                 res?;
                 let ensure =
                     build_ensure_unit_and_start_script(layout, self.sandbox_api_url().as_deref())?;
-                let _ = provider_box
-                    .exec_guest(&req.resource_key, &ensure, DRAIN_TIMEOUT)
+                let _ = active_provider
+                    .exec_guest_pinned(
+                        &req.resource_key,
+                        saved_instance_id.as_deref(),
+                        &ensure,
+                        DRAIN_TIMEOUT,
+                    )
                     .await;
                 Ok(SandboxActionResult {
                     action: req.action,
@@ -1287,7 +1419,10 @@ impl Manager {
                 })
             }
             SandboxAction::Pause => {
-                provider_box.pause_resource(&req.resource_key).await?;
+                active_provider
+                    .as_provider()
+                    .pause_resource(&req.resource_key)
+                    .await?;
                 Ok(SandboxActionResult {
                     action: req.action,
                     resource_key: req.resource_key,
@@ -1296,7 +1431,10 @@ impl Manager {
                 })
             }
             SandboxAction::Resume => {
-                let outcome = provider_box.resume_resource(&req.resource_key).await?;
+                let outcome = active_provider
+                    .as_provider()
+                    .resume_resource(&req.resource_key)
+                    .await?;
                 Ok(SandboxActionResult {
                     action: req.action,
                     resource_key: req.resource_key,
@@ -1306,18 +1444,30 @@ impl Manager {
             }
             SandboxAction::Restart => {
                 let drain = build_graceful_drain_script();
-                let _ = provider_box
-                    .exec_guest(&req.resource_key, &drain, DRAIN_TIMEOUT)
+                let _ = active_provider
+                    .exec_guest_pinned(
+                        &req.resource_key,
+                        saved_instance_id.as_deref(),
+                        &drain,
+                        DRAIN_TIMEOUT,
+                    )
                     .await;
-                provider_box.restart_resource(&req.resource_key).await?;
-                if let Some(tf) = tinfoil_for_unlock.as_ref()
+                active_provider
+                    .as_provider()
+                    .restart_resource(&req.resource_key)
+                    .await?;
+                if let Some(tf) = active_provider.as_tinfoil()
                     && let Some(mut key) = saved
+                        .secret_blob
                         .as_ref()
-                        .and_then(|r| r.secret_blob.as_ref())
                         .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
                 {
                     let res = tf
-                        .attest_and_unlock_workspace(&req.resource_key, &key)
+                        .attest_and_unlock_workspace(
+                            &req.resource_key,
+                            &key,
+                            saved_instance_id.as_deref(),
+                        )
                         .await;
                     key.zeroize();
                     res?;
@@ -1325,8 +1475,13 @@ impl Manager {
                         layout,
                         self.sandbox_api_url().as_deref(),
                     )?;
-                    let _ = provider_box
-                        .exec_guest(&req.resource_key, &ensure, DRAIN_TIMEOUT)
+                    let _ = active_provider
+                        .exec_guest_pinned(
+                            &req.resource_key,
+                            saved_instance_id.as_deref(),
+                            &ensure,
+                            DRAIN_TIMEOUT,
+                        )
                         .await;
                 }
                 Ok(SandboxActionResult {
@@ -1338,16 +1493,26 @@ impl Manager {
             }
             SandboxAction::Upgrade => {
                 let drain = build_graceful_drain_script();
-                let _ = provider_box
-                    .exec_guest(&req.resource_key, &drain, DRAIN_TIMEOUT)
+                let _ = active_provider
+                    .exec_guest_pinned(
+                        &req.resource_key,
+                        saved_instance_id.as_deref(),
+                        &drain,
+                        DRAIN_TIMEOUT,
+                    )
                     .await;
                 let install_cfg = self
                     .resolve_bootstrap_config(self.sandbox_api_url())
                     .await?
                     .with_layout(layout);
                 let install_script = build_install_script(&install_cfg)?;
-                let out = provider_box
-                    .exec_guest(&req.resource_key, &install_script, INSTALL_TIMEOUT)
+                let out = active_provider
+                    .exec_guest_pinned(
+                        &req.resource_key,
+                        saved_instance_id.as_deref(),
+                        &install_script,
+                        INSTALL_TIMEOUT,
+                    )
                     .await?;
                 if out.exit_code != 0 {
                     return Err(format!(
@@ -1357,8 +1522,13 @@ impl Manager {
                     ));
                 }
                 let restart_unit = build_restart_host_service_script();
-                let start_out = provider_box
-                    .exec_guest(&req.resource_key, &restart_unit, DRAIN_TIMEOUT)
+                let start_out = active_provider
+                    .exec_guest_pinned(
+                        &req.resource_key,
+                        saved_instance_id.as_deref(),
+                        &restart_unit,
+                        DRAIN_TIMEOUT,
+                    )
                     .await?;
                 if start_out.exit_code != 0 {
                     return Err(format!(
@@ -1375,14 +1545,18 @@ impl Manager {
                 })
             }
             SandboxAction::Reauthorize => {
-                if let Some(tf) = tinfoil_for_unlock.as_ref()
+                if let Some(tf) = active_provider.as_tinfoil()
                     && let Some(mut key) = saved
+                        .secret_blob
                         .as_ref()
-                        .and_then(|r| r.secret_blob.as_ref())
                         .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
                 {
                     let res = tf
-                        .attest_and_unlock_workspace(&req.resource_key, &key)
+                        .attest_and_unlock_workspace(
+                            &req.resource_key,
+                            &key,
+                            saved_instance_id.as_deref(),
+                        )
                         .await;
                     key.zeroize();
                     res?;
@@ -1393,16 +1567,28 @@ impl Manager {
                 // If an earlier Create was interrupted before Maple Work finished
                 // installing on the guest, self-heal by installing before authorizing.
                 let bin_check_script = format!("test -x \"{}\"", layout.bin_link_expr());
-                let bin_present = provider_box
-                    .exec_guest(&req.resource_key, &bin_check_script, DRAIN_TIMEOUT)
+                let bin_present = active_provider
+                    .exec_guest_pinned(
+                        &req.resource_key,
+                        saved_instance_id.as_deref(),
+                        &bin_check_script,
+                        DRAIN_TIMEOUT,
+                    )
                     .await
                     .is_ok_and(|out| out.exit_code == 0);
                 if !bin_present {
-                    let install_cfg =
-                        BootstrapConfig::from_env(api_url.clone()).with_layout(layout);
+                    let install_cfg = self
+                        .resolve_bootstrap_config(api_url.clone())
+                        .await?
+                        .with_layout(layout);
                     let install_script = build_install_script(&install_cfg)?;
-                    let install_out = provider_box
-                        .exec_guest(&req.resource_key, &install_script, INSTALL_TIMEOUT)
+                    let install_out = active_provider
+                        .exec_guest_pinned(
+                            &req.resource_key,
+                            saved_instance_id.as_deref(),
+                            &install_script,
+                            INSTALL_TIMEOUT,
+                        )
                         .await?;
                     if install_out.exit_code != 0 {
                         return Err(format!(
@@ -1414,7 +1600,8 @@ impl Manager {
                 }
                 let endpoint_id = self
                     .authorize_and_pair_guest(
-                        provider_box.as_ref(),
+                        &active_provider,
+                        saved_instance_id.as_deref(),
                         layout,
                         &session,
                         &user_id,
@@ -1472,7 +1659,10 @@ impl Manager {
                         })
                         .await;
                 }
-                provider_box.delete_resource(&req.resource_key).await?;
+                active_provider
+                    .as_provider()
+                    .delete_resource(&req.resource_key)
+                    .await?;
                 let _ = store.delete_sandbox_provider_resource(
                     account,
                     req.provider_kind,
@@ -1491,7 +1681,8 @@ impl Manager {
     #[allow(clippy::too_many_arguments)]
     async fn authorize_and_pair_guest(
         &self,
-        provider: &dyn SandboxProvider,
+        provider: &ActiveProvider,
+        expected_instance_id: Option<&str>,
         layout: GuestLayout,
         session: &Arc<maple_agent::maple_api::MapleApiSession>,
         user_id: &str,
@@ -1504,7 +1695,12 @@ impl Manager {
         let phase1_script =
             build_prepare_managed_auth_script_with_layout(user_id, display_name, api_url, layout)?;
         let phase1_out = provider
-            .exec_guest(resource_key, &phase1_script, AUTH_PHASE_TIMEOUT)
+            .exec_guest_pinned(
+                resource_key,
+                expected_instance_id,
+                &phase1_script,
+                AUTH_PHASE_TIMEOUT,
+            )
             .await?;
         if phase1_out.exit_code != 0 {
             return Err(format!(
@@ -1542,7 +1738,12 @@ impl Manager {
             layout,
         )?;
         let phase2_out = provider
-            .exec_guest(resource_key, &phase2_script, AUTH_PHASE_TIMEOUT)
+            .exec_guest_pinned(
+                resource_key,
+                expected_instance_id,
+                &phase2_script,
+                AUTH_PHASE_TIMEOUT,
+            )
             .await?;
         if phase2_out.exit_code != 0 {
             return Err(format!(
@@ -1569,7 +1770,7 @@ impl Manager {
         let store = self.database()?;
         let _ = store.set_sandbox_resource_endpoint(
             account,
-            provider.kind(),
+            provider.as_provider().kind(),
             resource_key,
             Some(&endpoint_id),
             chrono::Utc::now().timestamp_millis(),
@@ -1670,6 +1871,43 @@ impl Manager {
             reauthorize_needed,
             created_ms: row.created_ms,
             updated_ms: row.updated_ms,
+        }
+    }
+}
+
+enum ActiveProvider {
+    Exe(ExeDevProvider),
+    Tinfoil(TinfoilProvider),
+}
+
+impl ActiveProvider {
+    fn as_provider(&self) -> &dyn SandboxProvider {
+        match self {
+            Self::Exe(p) => p,
+            Self::Tinfoil(p) => p,
+        }
+    }
+
+    fn as_tinfoil(&self) -> Option<&TinfoilProvider> {
+        match self {
+            Self::Exe(_) => None,
+            Self::Tinfoil(p) => Some(p),
+        }
+    }
+
+    async fn exec_guest_pinned(
+        &self,
+        resource_key: &str,
+        expected_instance_id: Option<&str>,
+        script: &str,
+        timeout: Duration,
+    ) -> Result<maple_agent::sandbox::GuestExecOutput, String> {
+        match self {
+            Self::Exe(p) => p.exec_guest(resource_key, script, timeout).await,
+            Self::Tinfoil(p) => {
+                p.exec_guest_pinned(resource_key, expected_instance_id, script, timeout)
+                    .await
+            }
         }
     }
 }
@@ -2325,6 +2563,11 @@ sudo systemctl daemon-reload
         use axum::routing::{delete, get};
         use maple_agent::sandbox::tinfoil::DEFAULT_SANDBOX_REPO;
 
+        let owner_pub_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let empty_list_toggle: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+        let owner_for_list = Arc::clone(&owner_pub_slot);
+        let empty_for_list = Arc::clone(&empty_list_toggle);
+
         let mock_app = Router::new()
             .route(
                 "/api/config-registry/v2/account",
@@ -2339,30 +2582,59 @@ sudo systemctl daemon-reload
             )
             .route(
                 "/api/containers",
-                get(|| async {
-                    axum::Json(serde_json::json!([
-                        {
-                            "id": "prod-inf-1",
-                            "name": "i01",
-                            "repo": "MaplePrivacyLabs/inference-deepseek-uncensored",
-                            "status": "running",
-                            "variables": "e30=",
-                            "debug": false,
-                            "network_policy": null
-                        },
-                        {
-                            "id": "bunker-uuid-1",
-                            "name": "maple-bunker-dev",
-                            "repo": DEFAULT_SANDBOX_REPO,
-                            "status": "running",
-                            "host_name": "titanium-4",
-                            "domain": "maple-bunker-dev.bunkers.tinfoil.dev",
-                            "ssh_port": 2222,
-                            "variables": {"NO_MONITOR": "1", "SANDBOX_INSTANCE_ID": "inst-uuid-1"},
-                            "debug": false,
-                            "network_policy": null
+                get(move || {
+                    let owner_for_list = Arc::clone(&owner_for_list);
+                    let empty_for_list = Arc::clone(&empty_for_list);
+                    async move {
+                        if *empty_for_list.lock().unwrap() {
+                            return axum::Json(serde_json::json!([]));
                         }
-                    ]))
+                        let owner_pub = owner_for_list
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .unwrap_or_default();
+                        axum::Json(serde_json::json!([
+                            {
+                                "id": "prod-inf-1",
+                                "name": "i01",
+                                "repo": "MaplePrivacyLabs/inference-deepseek-uncensored",
+                                "status": "running",
+                                "variables": "e30=",
+                                "debug": false,
+                                "network_policy": null
+                            },
+                            {
+                                "id": "bunker-teammate-1",
+                                "name": "teammate-box",
+                                "repo": DEFAULT_SANDBOX_REPO,
+                                "status": "running",
+                                "variables": {
+                                    "NO_MONITOR": "1",
+                                    "SANDBOX_INSTANCE_ID": "inst-teammate",
+                                    "SANDBOX_OWNER_PUBLIC_KEY": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIother"
+                                },
+                                "debug": false,
+                                "network_policy": null
+                            },
+                            {
+                                "id": "bunker-uuid-1",
+                                "name": "maple-bunker-dev",
+                                "repo": DEFAULT_SANDBOX_REPO,
+                                "status": "running",
+                                "host_name": "titanium-4",
+                                "domain": "maple-bunker-dev.bunkers.tinfoil.dev",
+                                "ssh_port": 2222,
+                                "variables": {
+                                    "NO_MONITOR": "1",
+                                    "SANDBOX_INSTANCE_ID": "inst-uuid-1",
+                                    "SANDBOX_OWNER_PUBLIC_KEY": owner_pub
+                                },
+                                "debug": false,
+                                "network_policy": null
+                            }
+                        ]))
+                    }
                 }),
             )
             .route(
@@ -2412,7 +2684,9 @@ sudo systemctl daemon-reload
         assert_eq!(status.auth_mode.as_deref(), Some("admin_api_key"));
         assert_eq!(status.account_label.as_deref(), Some("/maple"));
         let orig_owner_pub = status.setup_public_key.clone().unwrap();
+        *owner_pub_slot.lock().unwrap() = Some(orig_owner_pub.clone());
 
+        // List filters out prod inference containers AND teammates' Bunkers.
         let listed = manager1.list().await.unwrap();
         assert_eq!(listed.providers.len(), 2);
         assert_eq!(listed.computers.len(), 1);
@@ -2445,10 +2719,70 @@ sudo systemctl daemon-reload
             )
             .unwrap();
 
+        // B-02: an empty/filtered list() response must NEVER delete saved Bunker storage_keys.
+        *empty_list_toggle.lock().unwrap() = true;
+        let _ = manager1.list().await.unwrap();
+        let still_there = store1
+            .sandbox_provider_resource(
+                account1,
+                SandboxProviderKind::TinfoilBunker,
+                "bunker-uuid-1",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            still_there.secret_blob.as_deref().map(Vec::as_slice),
+            Some(expected_storage_key.as_slice())
+        );
+        *empty_list_toggle.lock().unwrap() = false;
+
+        // B-03: Disconnect clears only auth and preserves owner_ed25519_seed + registry_id.
+        let disc = manager1
+            .disconnect_provider(SandboxProviderKind::TinfoilBunker)
+            .await
+            .unwrap();
+        assert!(!disc.connected);
+        assert_eq!(
+            disc.setup_public_key.as_deref(),
+            Some(orig_owner_pub.as_str())
+        );
+        let reconnected = manager1
+            .tinfoil_save_api_key("admin_mock_key_rotated")
+            .await
+            .unwrap();
+        assert!(reconnected.connected);
+        assert_eq!(
+            reconnected.setup_public_key.as_deref(),
+            Some(orig_owner_pub.as_str())
+        );
+
         let exported = manager1
             .tinfoil_export_recovery("recovery-passphrase-123")
             .unwrap();
         assert_eq!(exported.bunker_count, 1);
+
+        // B-04: importing a conflicting owner key over an existing keyed Bunker must fail closed.
+        let other_payload = TinfoilRecoveryPayload::from_raw_owner_seed(
+            &[0x11u8; 32],
+            Vec::new(),
+            Some("https://registry.tinfoil.sh/scopes/3328b2fc5ea64751b49c1c88adee94c3".into()),
+        );
+        let other_bundle =
+            encrypt_recovery_bundle(&other_payload, "recovery-passphrase-123").unwrap();
+        assert!(
+            manager1
+                .tinfoil_import_recovery(&other_bundle, "recovery-passphrase-123")
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            manager1
+                .load_tinfoil_credential(account1)
+                .unwrap()
+                .unwrap()
+                .owner_public_key,
+            orig_owner_pub
+        );
 
         // Controller 2 (replacement Mac): connect Tinfoil separately, then import recovery bundle.
         let temp2 = tempfile::tempdir().unwrap();
@@ -2536,6 +2870,8 @@ sudo systemctl daemon-reload
         let password = std::env::var("DEV_TEST_PASSWORD").expect("DEV_TEST_PASSWORD env var");
         let artifact_url =
             std::env::var("MAPLE_QUAL_ARTIFACT_URL").expect("MAPLE_QUAL_ARTIFACT_URL env var");
+        let artifact_sha = std::env::var("MAPLE_QUAL_ARTIFACT_SHA256")
+            .expect("MAPLE_QUAL_ARTIFACT_SHA256 env var");
 
         let api_url = std::env::var("MAPLE_SANDBOX_API_URL")
             .unwrap_or_else(|_| "https://enclave.secretgpt.ai".to_owned());
@@ -2583,6 +2919,7 @@ sudo systemctl daemon-reload
         // SAFETY: live ignored qualification test runs single-threaded with `--test-threads=1`.
         unsafe {
             std::env::set_var("MAPLE_SANDBOX_LINUX_TARBALL_URL", &artifact_url);
+            std::env::set_var("MAPLE_SANDBOX_LINUX_TARBALL_SHA256", &artifact_sha);
             std::env::set_var("MAPLE_SANDBOX_API_URL", &api_url);
         }
 
@@ -2635,7 +2972,7 @@ sudo systemctl daemon-reload
                 .map_err(|e| format!("remote_peer_info failed: {e}"))?;
             eprintln!("[tf-qual 4/7] Live Iroh RPC remote_peer_info OK: {peer_info}");
 
-            // Step 5: Stop -> Start + auto-re-attest + auto-unlock -> verify Iroh reconnects.
+            // Step 5: Stop -> list() while stopped (verify B-02 key retention!) -> Start + auto-re-attest + auto-unlock -> verify Iroh reconnects.
             manager
                 .action(SandboxActionRequest {
                     provider_kind: SandboxProviderKind::TinfoilBunker,
@@ -2644,6 +2981,27 @@ sudo systemctl daemon-reload
                 })
                 .await
                 .map_err(|e| format!("Stop failed: {e}"))?;
+            let listed_stopped = manager.list().await?;
+            let stopped_view = listed_stopped
+                .computers
+                .iter()
+                .find(|c| c.resource_key == container_id)
+                .ok_or("Stopped Bunker disappeared from SandboxManager::list!")?;
+            let saved_while_stopped = store
+                .sandbox_provider_resource(
+                    account,
+                    SandboxProviderKind::TinfoilBunker,
+                    &container_id,
+                )
+                .map_err(|e| format!("store read failed: {e}"))?
+                .ok_or("Stopped Bunker row deleted from SQLite!")?;
+            if saved_while_stopped.secret_blob.is_none() {
+                return Err("Stopped Bunker lost its workspace storage key in SQLite!".into());
+            }
+            eprintln!(
+                "[tf-qual 5a/7] Stopped Bunker list() OK (power_state={:?}, storage_key preserved)",
+                stopped_view.power_state
+            );
             manager
                 .action(SandboxActionRequest {
                     provider_kind: SandboxProviderKind::TinfoilBunker,
