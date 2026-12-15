@@ -1274,6 +1274,19 @@ mod tests {
         );
     }
 
+    /// The measurements of the bundle currently embedded in the library,
+    /// read from the bundle itself so a refresh never invalidates them.
+    fn embedded_release_pcrs(environment: crate::pcr::Pcr0Environment) -> HashMap<usize, Vec<u8>> {
+        crate::release_verification::test_support::embedded_release_pcr_bytes(environment)
+            .into_iter()
+            .enumerate()
+            .map(|(index, pcr)| (index, pcr.to_vec()))
+            .collect()
+    }
+
+    /// The fixed Dev fixture release (PCR0 9caf0196…) the fetch-path tests
+    /// serve from tests/fixtures/release. Tests that exercise the embedded
+    /// bundle use `embedded_release_pcrs` instead.
     fn release_pcrs() -> HashMap<usize, Vec<u8>> {
         [
             "9caf0196d84084520477ddb71097be01fedcf2fa9aa18c3864891a6c3b833f549e74720697314986cbe439bffdd3c6ce",
@@ -1458,7 +1471,11 @@ mod tests {
     #[tokio::test]
     async fn verified_release_log_names_the_environment_and_authenticated_pcr0() {
         let verifier = ReleaseVerifier::new(crate::pcr::Pcr0Environment::Development).unwrap();
-        let result = verifier.observe(&release_document()).await;
+        let document = AttestationDocument {
+            pcrs: embedded_release_pcrs(crate::pcr::Pcr0Environment::Development),
+            ..release_document()
+        };
+        let result = verifier.observe(&document).await;
         assert_eq!(
             result.outcome,
             crate::release_verification::ReleaseVerificationOutcome::Verified
@@ -1473,7 +1490,8 @@ mod tests {
         tracing::subscriber::with_default(subscriber, || log_release_result(&result));
 
         let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
-        let expected_pcr0 = hex::encode(&release_pcrs()[&0]);
+        let expected_pcr0 =
+            hex::encode(&embedded_release_pcrs(crate::pcr::Pcr0Environment::Development)[&0]);
         assert!(logged.contains("release verification observation completed"));
         assert!(logged.contains("environment=\"development\""));
         assert!(logged.contains(&format!("pcr0=\"{expected_pcr0}\"")));
@@ -1551,9 +1569,9 @@ mod tests {
         }
     }
 
-    const DEVELOPMENT_BUNDLE: &[u8] = include_bytes!(
-        "../../assets/release/development/9caf0196d84084520477ddb71097be01fedcf2fa9aa18c3864891a6c3b833f549e74720697314986cbe439bffdd3c6ce.json"
-    );
+    // The fixed Dev fixture bundle (PCR0 9caf0196…), served to the fetch-path tests below.
+    const DEVELOPMENT_BUNDLE: &[u8] =
+        include_bytes!("../../tests/fixtures/release/development.sigstore.json");
 
     fn release_bundle_path() -> String {
         format!("/{}.json", hex::encode(&release_pcrs()[&0]))
@@ -1878,9 +1896,11 @@ mod tests {
             }
         }
 
-        let (client, _server, _) =
-            authenticated_session_client(crate::pcr::Pcr0Environment::Development, release_pcrs())
-                .await;
+        let (client, _server, _) = authenticated_session_client(
+            crate::pcr::Pcr0Environment::Development,
+            embedded_release_pcrs(crate::pcr::Pcr0Environment::Development),
+        )
+        .await;
         let started = Arc::new(Notify::new());
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancelled_signal = Arc::new(Notify::new());
@@ -1922,9 +1942,11 @@ mod tests {
 
     #[tokio::test]
     async fn authenticated_development_session_stores_verified_release_result() {
-        let (client, _server, _) =
-            authenticated_session_client(crate::pcr::Pcr0Environment::Development, release_pcrs())
-                .await;
+        let (client, _server, _) = authenticated_session_client(
+            crate::pcr::Pcr0Environment::Development,
+            embedded_release_pcrs(crate::pcr::Pcr0Environment::Development),
+        )
+        .await;
         client.establish_session().await.unwrap();
         let result = completed_release_result(&client).await;
         assert_eq!(
@@ -1940,7 +1962,7 @@ mod tests {
 
     #[tokio::test]
     async fn authenticated_session_survives_release_measurement_rejection() {
-        let mut pcrs = release_pcrs();
+        let mut pcrs = embedded_release_pcrs(crate::pcr::Pcr0Environment::Development);
         pcrs.get_mut(&1).unwrap()[0] ^= 1;
         let (client, _server, _) =
             authenticated_session_client(crate::pcr::Pcr0Environment::Development, pcrs).await;
@@ -1955,11 +1977,7 @@ mod tests {
 
     #[tokio::test]
     async fn authenticated_production_session_stores_verified_release_result() {
-        let pcrs = [
-            "1441e85edceb363a853f1ced82ba9d4576ff4fa35651efd22619da6657769dab71cdacc3062a6327f948e7d39cb8da05",
-            "e83dc536d4cf82daf0e0821e7fdbddf25cd76090602cb67bef7c9d5ab2914417ee6a94bd0c9c1e7ed15a3c3c3bfcc0a3",
-            "8ca95eee5f8da7a7d7f8bc806ec3ebc07a23b1aa16fea4074a2214b1a6cf75b07e547bc21a052f887bdd8ad963e33357",
-        ].into_iter().enumerate().map(|(index, pcr)| (index, hex::decode(pcr).unwrap())).collect();
+        let pcrs = embedded_release_pcrs(crate::pcr::Pcr0Environment::Production);
         let (client, _server, _) =
             authenticated_session_client(crate::pcr::Pcr0Environment::Production, pcrs).await;
         client.establish_session().await.unwrap();
