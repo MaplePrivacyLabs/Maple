@@ -33,7 +33,8 @@ tauri-plugin-opener = "2.7.2"
 tauri-plugin-os = "2.4.0"
 tokio = { version = "1.0", features = ["fs", "io-util", "net", "sync", "rt-multi-thread", "macros", "time"] }
 anyhow = "1.0"
-pdf_oxide = { version = "=0.3.74", git = "https://github.com/OpenSecretCloud/pdf_oxide.git", rev = "2bc9246782fe874a97e57e348acc7a9eaa27ca4d", features = ["ocr-ort", "rendering"] }
+# Reading-only feature set: omits `writer` and `ocr-download`/`ureq` while preserving `icc`, `legacy-crypto`, `ocr-ort`, and `rendering`.
+pdf_oxide = { version = "=0.3.74", git = "https://github.com/OpenSecretCloud/pdf_oxide.git", rev = "556f5a126a0482c37fc8e8dddd5bace7e7e37008", default-features = false, features = ["icc", "legacy-crypto", "ocr-ort", "rendering"] }
 # Keep the pre-1.0 Word parser exact-pinned. office_oxide is already in the
 # PDFOxide graph; Maple adds strict DOC/DOCX container and semantic guards.
 office_oxide = { version = "=0.1.15", default-features = false }
