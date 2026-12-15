@@ -174,6 +174,86 @@ async fn requests_go_to_chat_completions_and_stream_back() {
     assert!(request.body.get("reasoning_effort").is_none());
     assert!(request.body.get("max_tokens").is_none());
     assert!(request.body.get("max_completion_tokens").is_none());
+    assert!(request.body.get("prompt_cache_key").is_none());
+}
+
+#[tokio::test]
+async fn requests_send_session_id_as_prompt_cache_key_for_maple_models() {
+    let transport = FakeTransport::new(vec![
+        sse(200, TEXT_STREAM.to_vec()),
+        sse(200, TEXT_STREAM.to_vec()),
+        sse(200, TEXT_STREAM.to_vec()),
+        sse(200, TEXT_STREAM.to_vec()),
+    ]);
+    let stream_fn = MapleStreamFn::new(transport.clone());
+    let model = model("deepseek-v4-1-flash-1214");
+
+    // Stable session ID is serialized as `prompt_cache_key`, preserving any
+    // caller-supplied `on_payload` adjustments (e.g. `/btw` `tool_choice`).
+    let with_session_and_hook = StreamOptions {
+        session_id: Some(" 019b1234-5678-7abc-8def-0123456789ab ".into()),
+        on_payload: Some(Arc::new(|mut payload| {
+            if let Some(body) = payload.as_object_mut() {
+                body.insert("tool_choice".into(), json!("none"));
+            }
+            futures_util::future::ready(payload).boxed()
+        })),
+        ..StreamOptions::default()
+    };
+    let message = stream_fn
+        .stream(&model, context("hi"), with_session_and_hook)
+        .result()
+        .await;
+    assert_eq!(message.stop_reason, StopReason::Stop);
+
+    // Oversized session IDs are truncated to the 64-char limit.
+    let long_session = StreamOptions {
+        session_id: Some("x".repeat(70)),
+        ..StreamOptions::default()
+    };
+    let message = stream_fn
+        .stream(&model, context("hi"), long_session)
+        .result()
+        .await;
+    assert_eq!(message.stop_reason, StopReason::Stop);
+
+    // Explicit `prompt_cache_key` set by an earlier hook is preserved.
+    let explicit_key = StreamOptions {
+        session_id: Some("session-fallback".into()),
+        on_payload: Some(Arc::new(|mut payload| {
+            if let Some(body) = payload.as_object_mut() {
+                body.insert("prompt_cache_key".into(), json!("custom-key"));
+            }
+            futures_util::future::ready(payload).boxed()
+        })),
+        ..StreamOptions::default()
+    };
+    let message = stream_fn
+        .stream(&model, context("hi"), explicit_key)
+        .result()
+        .await;
+    assert_eq!(message.stop_reason, StopReason::Stop);
+
+    // Empty or whitespace-only session IDs omit `prompt_cache_key`.
+    let with_empty = StreamOptions {
+        session_id: Some("   ".into()),
+        ..StreamOptions::default()
+    };
+    let message = stream_fn
+        .stream(&model, context("hi"), with_empty)
+        .result()
+        .await;
+    assert_eq!(message.stop_reason, StopReason::Stop);
+
+    let requests = transport.requests.lock().unwrap();
+    assert_eq!(
+        requests[0].body["prompt_cache_key"],
+        "019b1234-5678-7abc-8def-0123456789ab"
+    );
+    assert_eq!(requests[0].body["tool_choice"], "none");
+    assert_eq!(requests[1].body["prompt_cache_key"], "x".repeat(64));
+    assert_eq!(requests[2].body["prompt_cache_key"], "custom-key");
+    assert!(requests[3].body.get("prompt_cache_key").is_none());
 }
 
 fn json_reply(

@@ -114,7 +114,6 @@ struct SideRequest<'a> {
 /// request and waits for it to end, so nothing it started outlives it.
 async fn ask_side_model(
     models: &ModelRegistry,
-    session_id: &str,
     request: SideRequest<'_>,
     cancel: CancellationToken,
 ) -> Result<String, String> {
@@ -147,11 +146,13 @@ async fn ask_side_model(
             timestamp: pi_ai::now_ms(),
         })],
     );
+    // Side utility and vision calls are stateless single-turn requests that do
+    // not share a KV prefix with the task, so omit `session_id` /
+    // `prompt_cache_key` to keep them unpinned across DP ranks.
     let options = StreamOptions {
         reasoning: side_reasoning,
         max_tokens: Some(request.max_tokens),
         temperature: Some(request.temperature),
-        session_id: Some(session_id.to_string()),
         cancel: cancel.clone(),
         // A vision model that thinks by default needs it turned off in the
         // request body, as Goose's runtime sent it.
@@ -183,14 +184,13 @@ async fn ask_side_model(
 /// gave nothing usable.
 pub(super) async fn generate_title(
     models: &ModelRegistry,
-    session_id: &str,
+    _session_id: &str,
     first_prompt: &str,
     cancel: CancellationToken,
 ) -> Result<Option<String>, String> {
     let bounded: String = first_prompt.chars().take(TITLE_MAX_INPUT_CHARS).collect();
     let answer = ask_side_model(
         models,
-        session_id,
         SideRequest {
             model: TITLE_MODEL,
             system_prompt: TITLE_SYSTEM_PROMPT,
@@ -213,7 +213,7 @@ pub(super) async fn generate_title(
 /// task context the model gave. The image is base64 `data` of `mime_type`.
 pub(super) async fn describe_image(
     models: &ModelRegistry,
-    session_id: &str,
+    _session_id: &str,
     source: &str,
     task_context: &str,
     image: (String, String),
@@ -222,7 +222,6 @@ pub(super) async fn describe_image(
     let source = serde_json::to_string(source).unwrap_or_else(|_| "\"image\"".to_string());
     let description = ask_side_model(
         models,
-        session_id,
         SideRequest {
             model: IMAGE_DESCRIPTION_MODEL,
             system_prompt: IMAGE_DESCRIPTION_SYSTEM_PROMPT,
@@ -253,7 +252,7 @@ pub(super) async fn describe_image(
 #[cfg(embedded_cua)]
 pub(super) async fn describe_screenshot(
     models: &ModelRegistry,
-    session_id: &str,
+    _session_id: &str,
     tool_name: &str,
     task_context: &str,
     (index, count): (usize, usize),
@@ -264,7 +263,6 @@ pub(super) async fn describe_screenshot(
         serde_json::to_string(tool_name).unwrap_or_else(|_| "\"computer-use tool\"".to_string());
     let description = ask_side_model(
         models,
-        session_id,
         SideRequest {
             model: IMAGE_DESCRIPTION_MODEL,
             system_prompt: SCREENSHOT_DESCRIPTION_SYSTEM_PROMPT,
@@ -550,7 +548,7 @@ impl AgentRuntimeHandle {
 
     async fn summarize(
         &self,
-        session_id: &str,
+        _session_id: &str,
         system_prompt: &str,
         text: String,
     ) -> Result<Option<String>, String> {
@@ -558,7 +556,6 @@ impl AgentRuntimeHandle {
         let runtime = self.runtime().await?;
         let answer = ask_side_model(
             runtime.models(),
-            session_id,
             SideRequest {
                 model: SUMMARY_MODEL,
                 system_prompt,
