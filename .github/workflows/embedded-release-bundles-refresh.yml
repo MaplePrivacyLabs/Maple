@@ -1,0 +1,62 @@
+name: Refresh embedded release bundles
+
+# Opens or updates a pull request per environment whenever master's approved
+# OpenSecret PCR snapshot changes (or on manual dispatch). Runs unprivileged
+# with only GITHUB_TOKEN: it fetches the public bundle, verifies it offline
+# against the committed approval key and Sigstore trusted root, and opens a
+# review PR without touching master or holding signing credentials.
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - services/opensecret/pcrDev.json
+      - services/opensecret/pcrProd.json
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to refresh (both, dev, or prod)
+        type: choice
+        default: both
+        options:
+          - both
+          - dev
+          - prod
+
+permissions:
+  contents: read
+
+concurrency:
+  group: embedded-release-bundles-refresh
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    name: Refresh embedded release bundles and open PR
+    if: github.repository == 'MaplePrivacyLabs/Maple' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: ./.github/actions/setup-nix
+
+      - name: Install TypeScript SDK verifier dependencies
+        run: >-
+          nix develop --no-update-lock-file .#ci
+          -c bun install --cwd sdk --frozen-lockfile --ignore-scripts
+
+      - name: Refresh embedded bundles and open or update PR
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_ENVIRONMENT: ${{ inputs.environment }}
+        run: >-
+          nix develop --no-update-lock-file .#ci
+          -c bash scripts/ci/publish_embedded_bundle_refresh_pr.sh
