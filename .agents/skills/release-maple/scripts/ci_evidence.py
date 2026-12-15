@@ -48,6 +48,9 @@ GLOBAL_UNRELATED_PREFIXES = (
 )
 GLOBAL_UNRELATED_FILES = frozenset({
     "AGENTS.md",
+    "apps/maple-research/AGENTS.md",
+    "apps/maple-research/README.md",
+    "justfile",
     "scripts/ci/test-release-gates.sh",
 })
 PROXY_STANDALONE_PREFIXES = (
@@ -71,14 +74,6 @@ PROXY_STANDALONE_FILES = frozenset({
     "proxy/rust-toolchain.toml",
     "proxy/rustfmt.toml",
 })
-PURE_FRONTEND_PREFIXES = (
-    "apps/maple-research/frontend/public/",
-    "apps/maple-research/frontend/src/",
-)
-PURE_FRONTEND_FILES = frozenset({
-    "apps/maple-research/frontend/icon.svg",
-    "apps/maple-research/frontend/index.html",
-})
 TAURI_PREFIX = "apps/maple-research/frontend/src-tauri/"
 TAURI_CSP_CONFIG = TAURI_PREFIX + "tauri.conf.json"
 
@@ -100,7 +95,7 @@ def unrelated_path(path, workflow=None):
     if workflow == "web-build.yml":
         return path.startswith((TAURI_PREFIX, "proxy/", "sdk/rust/"))
     if workflow == "rust-tests.yml":
-        if path.startswith(PURE_FRONTEND_PREFIXES) or path in PURE_FRONTEND_FILES:
+        if path.startswith("apps/maple-research/frontend/") and not path.startswith(TAURI_PREFIX):
             return True
         if path.startswith("sdk/") and not path.startswith("sdk/rust/"):
             return True

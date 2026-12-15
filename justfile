@@ -136,9 +136,9 @@ update-version version:
     # Update package.json
     python3 scripts/update-version.py "{{version}}" "$android_version_code"
     
-    # Run cargo check to update Cargo.lock
-    echo "Running cargo check to update Cargo.lock..."
-    cd apps/maple-research/frontend/src-tauri && cargo check
+    # Update Cargo.lock without compiling or requiring desktop ONNX Runtime
+    echo "Updating Cargo.lock..."
+    cd apps/maple-research/frontend/src-tauri && cargo update --offline --package maple && cargo metadata --locked --format-version 1 >/dev/null
     
     echo "Version updated to {{version}} with Android versionCode $android_version_code in all files!"
 
