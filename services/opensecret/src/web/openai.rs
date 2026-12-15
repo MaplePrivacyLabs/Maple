@@ -1,7 +1,7 @@
 use crate::inference::auto_model::{
     auto_model_candidates, select_auto_model, AutoModelDecision, AutoModelError, AutoModelReason,
     AutoModelRequirements, AutoModelSelectionInput, ExcludedAutoCandidate, ModelAvailability,
-    PromptTokenEstimate, AUTO_MODEL_POLICY_VERSION, PAID_QUICK_THINKING_OFF_MODEL_ID,
+    PromptTokenEstimate, AUTO_MODEL_POLICY_VERSION, PAID_QUICK_THINKING_OFF_MODEL_IDS,
 };
 use crate::inference::health::{ProbeClaimResult, ProbeLease, ShadowObservationMode};
 use crate::inference::{
@@ -1820,9 +1820,12 @@ pub(crate) fn resolve_inference_model<'a>(
     if mode == ModelSelectionMode::AutoQuick
         && request.model_plan == ModelPlan::Paid
         && requirements.thinking_off
-        && !candidates.contains(&PAID_QUICK_THINKING_OFF_MODEL_ID)
     {
-        candidates.push(PAID_QUICK_THINKING_OFF_MODEL_ID);
+        for &compat_model in PAID_QUICK_THINKING_OFF_MODEL_IDS {
+            if !candidates.contains(&compat_model) {
+                candidates.push(compat_model);
+            }
+        }
     }
     let availability = provider_router.model_availability(proxy_router, &candidates);
     let sticky = provider_router.sticky_route(

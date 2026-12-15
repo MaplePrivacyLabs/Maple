@@ -35,12 +35,17 @@ pub(crate) const AUTO_MODEL_POLICY_VERSION: &str = "auto-model-v8";
 // unavailable.
 const PAID_QUICK_ALTERNATES: &[&str] = &[DEEPSEEK_V4_1_FLASH_MODEL_ID, GLM_5_3_FLASH_MODEL_ID];
 const FREE_QUICK_ALTERNATES: &[&str] = &[DEEPSEEK_V4_1_FLASH_MODEL_ID];
-/// Paid `auto:quick` compatibility target when a caller explicitly requests
-/// thinking off (`reasoning_effort: "none"`), e.g. shipped Maple Work
+/// Ordered paid `auto:quick` compatibility targets when a caller explicitly
+/// requests thinking off (`reasoning_effort: "none"`), e.g. shipped Maple Work
 /// title/summary calls with small `max_tokens` caps that a sticky
 /// mandatory-reasoning alternate (GLM-5.3 Flash) would truncate inside
-/// `<think>`.
-pub(crate) const PAID_QUICK_THINKING_OFF_MODEL_ID: &str = DEEPSEEK_V4_1_FLASH_1214_MODEL_ID;
+/// `<think>`. Tries dedicated 1214 first, then falls back to 1017 while
+/// preserving `ThinkingOffCompatibility` so ordinary Quick sticky route memory
+/// is never overwritten.
+pub(crate) const PAID_QUICK_THINKING_OFF_MODEL_IDS: &[&str] = &[
+    DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+    DEEPSEEK_V4_1_FLASH_MODEL_ID,
+];
 // K3.1 Pro replaces the retired K3 only as Powerful's existing fallback.
 const PAID_POWERFUL_ALTERNATES: &[&str] = &[KIMI_K3_1_PRO_MODEL_ID];
 // Paid Utility prefers DeepSeek V4.1 Flash 1214 (thinking-off capable) and
@@ -273,20 +278,24 @@ pub(crate) fn select_auto_model(
     if input.mode == ModelSelectionMode::AutoQuick
         && input.plan == ModelPlan::Paid
         && input.requirements.thinking_off
-        && Some(PAID_QUICK_THINKING_OFF_MODEL_ID) != excluded_model
-        && matches!(
-            (input.availability)(PAID_QUICK_THINKING_OFF_MODEL_ID),
-            ModelAvailability::Available(_)
-        )
     {
-        return Ok(AutoModelDecision {
-            selector,
-            preferred_model_id: preferred,
-            chosen_model_id: PAID_QUICK_THINKING_OFF_MODEL_ID,
-            reason: AutoModelReason::ThinkingOffCompatibility,
-            rejected: Vec::new(),
-            policy_version: AUTO_MODEL_POLICY_VERSION,
-        });
+        for &compat_model in PAID_QUICK_THINKING_OFF_MODEL_IDS {
+            if Some(compat_model) != excluded_model
+                && matches!(
+                    (input.availability)(compat_model),
+                    ModelAvailability::Available(_)
+                )
+            {
+                return Ok(AutoModelDecision {
+                    selector,
+                    preferred_model_id: preferred,
+                    chosen_model_id: compat_model,
+                    reason: AutoModelReason::ThinkingOffCompatibility,
+                    rejected: Vec::new(),
+                    policy_version: AUTO_MODEL_POLICY_VERSION,
+                });
+            }
+        }
     }
     let sticky = input
         .sticky_model_id
@@ -1352,25 +1361,33 @@ mod tests {
         assert_eq!(free.chosen_model_id, DEEPSEEK_V4_1_FLASH_1214_MODEL_ID);
         assert_eq!(free.reason, AutoModelReason::Primary);
 
-        // If 1214 is unavailable, Paid Quick falls back first to 1017, then to GLM Flash.
+        // If 1214 is unavailable, Paid Quick + thinking_off falls back to 1017
+        // under ThinkingOffCompatibility even when mandatory-reasoning GLM Flash
+        // is sticky (preventing GLM Flash from winning and keeping ordinary Quick
+        // sticky route memory intact).
         let primary_down = availability(&[
             (DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, unavailable(30)),
             (DEEPSEEK_V4_1_FLASH_MODEL_ID, available()),
             (GLM_5_3_FLASH_MODEL_ID, available()),
         ]);
-        let fallback_1017 = select(
-            ModelSelectionMode::AutoQuick,
-            ModelPlan::Paid,
-            None,
-            AutoModelRequirements {
-                thinking_off: true,
-                ..requirements()
-            },
-            &primary_down,
-        )
-        .expect("falls back to DeepSeek 1017 when 1214 is down");
-        assert_eq!(fallback_1017.chosen_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
-        assert_eq!(fallback_1017.reason, AutoModelReason::HealthFallback);
+        for sticky in [None, Some(GLM_5_3_FLASH_MODEL_ID)] {
+            let fallback_1017 = select(
+                ModelSelectionMode::AutoQuick,
+                ModelPlan::Paid,
+                sticky,
+                AutoModelRequirements {
+                    thinking_off: true,
+                    ..requirements()
+                },
+                &primary_down,
+            )
+            .expect("falls back to DeepSeek 1017 when 1214 is down");
+            assert_eq!(fallback_1017.chosen_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
+            assert_eq!(
+                fallback_1017.reason,
+                AutoModelReason::ThinkingOffCompatibility
+            );
+        }
 
         let both_deepseek_down = availability(&[
             (DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, unavailable(30)),

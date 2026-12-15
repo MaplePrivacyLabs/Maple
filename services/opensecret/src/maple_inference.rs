@@ -34,6 +34,8 @@ const MAX_DP_PREFIX_HASH_BYTES_PER_MESSAGE: usize = 8192;
 /// title/summary generation) left unpinned so vLLM's least-loaded DP balancer
 /// spreads them across idle ranks.
 const STATELESS_TINY_HELPER_MAX_TOKENS: u64 = 256;
+const STATELESS_TINY_HELPER_MAX_MESSAGES: usize = 2;
+const STATELESS_TINY_HELPER_MAX_MESSAGES_BYTES: usize = 8 * 1024;
 
 /// Backend-owned identity, address, and approved release set for one guest.
 /// Each guest has an independent verifier/client even when its release pins are
@@ -220,10 +222,6 @@ pub(crate) fn select_data_parallel_rank(
         return None;
     }
     let body_obj = request_body.as_object();
-    if body_obj.is_some_and(is_stateless_tiny_helper) {
-        return None;
-    }
-
     let key = if let Some(conversation_id) = conversation_id {
         DpRoutingKey::ConversationId(conversation_id)
     } else if let Some(cache_key) = body_obj
@@ -233,6 +231,8 @@ pub(crate) fn select_data_parallel_rank(
         .filter(|s| !s.is_empty())
     {
         DpRoutingKey::PromptCacheKey(cache_key)
+    } else if body_obj.is_some_and(is_stateless_tiny_helper) {
+        return None;
     } else if let Some(prefix_hash) = body_obj.and_then(leading_messages_prefix_hash) {
         DpRoutingKey::PrefixHash(prefix_hash)
     } else {
@@ -254,7 +254,68 @@ fn is_stateless_tiny_helper(body: &serde_json::Map<String, serde_json::Value>) -
         .get("max_completion_tokens")
         .or_else(|| body.get("max_tokens"))
         .and_then(serde_json::Value::as_u64);
-    token_cap.is_some_and(|cap| cap <= STATELESS_TINY_HELPER_MAX_TOKENS)
+    if token_cap.is_none_or(|cap| cap > STATELESS_TINY_HELPER_MAX_TOKENS) {
+        return false;
+    }
+    if let Some(messages) = body.get("messages").and_then(serde_json::Value::as_array) {
+        if messages.len() > STATELESS_TINY_HELPER_MAX_MESSAGES {
+            return false;
+        }
+        let mut total_bytes = 0usize;
+        if !value_bytes_within_budget(
+            body.get("messages").unwrap(),
+            STATELESS_TINY_HELPER_MAX_MESSAGES_BYTES,
+            &mut total_bytes,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn value_bytes_within_budget(value: &serde_json::Value, budget: usize, used: &mut usize) -> bool {
+    let add = match value {
+        serde_json::Value::Null => 4,
+        serde_json::Value::Bool(b) => {
+            if *b {
+                4
+            } else {
+                5
+            }
+        }
+        serde_json::Value::Number(_) => 8,
+        serde_json::Value::String(s) => s.len().saturating_add(2),
+        serde_json::Value::Array(items) => {
+            *used = used.saturating_add(2);
+            if *used > budget {
+                return false;
+            }
+            for item in items {
+                if !value_bytes_within_budget(item, budget, used) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        serde_json::Value::Object(map) => {
+            *used = used.saturating_add(2);
+            if *used > budget {
+                return false;
+            }
+            for (k, v) in map {
+                *used = used.saturating_add(k.len().saturating_add(3));
+                if *used > budget {
+                    return false;
+                }
+                if !value_bytes_within_budget(v, budget, used) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    };
+    *used = used.saturating_add(add);
+    *used <= budget
 }
 
 fn leading_messages_prefix_hash(
@@ -1679,6 +1740,94 @@ mod tests {
                 WorkloadClass::Interactive,
                 None,
                 &large_thinking_off,
+            )
+            .is_some());
+
+            // Identified sessions (conversation_id or prompt_cache_key) keep sticky
+            // rank even when reasoning_effort="none" and max_tokens <= 256.
+            let tiny_with_cache_key = json!({
+                "prompt_cache_key": "sess-alpha",
+                "reasoning_effort": "none",
+                "max_tokens": 128,
+                "messages": [{"role": "user", "content": "ok"}]
+            });
+            assert_eq!(
+                select_data_parallel_rank(
+                    dep_instance,
+                    user_a,
+                    InferenceSurface::ChatCompletions,
+                    WorkloadClass::Interactive,
+                    None,
+                    &tiny_with_cache_key,
+                ),
+                select_data_parallel_rank(
+                    dep_instance,
+                    user_a,
+                    InferenceSurface::ChatCompletions,
+                    WorkloadClass::Interactive,
+                    None,
+                    &json!({"prompt_cache_key": "sess-alpha", "messages": [{"role": "user", "content": "turn 1"}]}),
+                ),
+            );
+            let tiny_body = json!({
+                "reasoning_effort": "none",
+                "max_tokens": 128,
+                "messages": [{"role": "user", "content": "ok"}]
+            });
+            assert_eq!(
+                select_data_parallel_rank(
+                    dep_instance,
+                    user_a,
+                    InferenceSurface::Responses,
+                    WorkloadClass::Interactive,
+                    Some(conv_1),
+                    &tiny_body,
+                ),
+                select_data_parallel_rank(
+                    dep_instance,
+                    user_a,
+                    InferenceSurface::Responses,
+                    WorkloadClass::Interactive,
+                    Some(conv_1),
+                    &body_turn1,
+                ),
+            );
+
+            // Multi-turn or large-context unidentified prompts keep sticky rank
+            // even when reasoning_effort="none" and max_tokens <= 256.
+            let multi_turn_low_cap = json!({
+                "reasoning_effort": "none",
+                "max_tokens": 256,
+                "messages": [
+                    {"role": "system", "content": "Be concise."},
+                    {"role": "user", "content": "Turn 1"},
+                    {"role": "assistant", "content": "Ack"}
+                ]
+            });
+            assert!(select_data_parallel_rank(
+                dep_instance,
+                user_a,
+                InferenceSurface::ChatCompletions,
+                WorkloadClass::Interactive,
+                None,
+                &multi_turn_low_cap,
+            )
+            .is_some());
+
+            let big_single_turn_low_cap = json!({
+                "reasoning_effort": "none",
+                "max_tokens": 256,
+                "messages": [
+                    {"role": "user", "content": "x".repeat(STATELESS_TINY_HELPER_MAX_MESSAGES_BYTES + 64)}
+                ]
+            });
+            assert!(select_data_parallel_rank(
+                dep_instance,
+                user_a,
+                InferenceSurface::ChatCompletions,
+                WorkloadClass::Interactive,
+                None,
+                &big_single_turn_low_cap,
             )
             .is_some());
         }
