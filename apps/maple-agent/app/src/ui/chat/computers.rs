@@ -844,6 +844,7 @@ mod tests {
             pinned_ms: None,
             web_enabled: false,
             permission_mode: None,
+            config_revision: None,
             model: None,
             thinking_level: None,
             message_count,
