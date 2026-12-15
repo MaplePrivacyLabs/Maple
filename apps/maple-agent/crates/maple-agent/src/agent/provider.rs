@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -829,8 +829,11 @@ fn parse_rate_limit_delay(headers: &[(String, String)]) -> Option<Duration> {
             return Some(delay);
         }
         if let Ok(date) = chrono::DateTime::parse_from_rfc2822(header) {
-            let target: SystemTime = date.into();
-            return Some(target.duration_since(SystemTime::now()).unwrap_or_default());
+            return Some(
+                date.signed_duration_since(chrono::Utc::now())
+                    .to_std()
+                    .unwrap_or_default(),
+            );
         }
     }
     None
@@ -1447,7 +1450,7 @@ pub(crate) fn error_presentation(message: &str) -> Option<&'static str> {
     if message.contains(CONTEXT_OVERFLOW_MESSAGE) {
         return Some("context");
     }
-    if message.contains(RATE_LIMIT_MESSAGE) {
+    if message.contains(RATE_LIMIT_MESSAGE) || message.contains(INFERENCE_CAPACITY_MESSAGE) {
         return Some("rate-limit");
     }
     if message.contains(ENDPOINT_NOT_FOUND_MESSAGE) {

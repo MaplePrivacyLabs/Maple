@@ -633,29 +633,32 @@ fn valid_task(source: &Connection, row: &Row<'_>) -> StoreResult<bool> {
 }
 
 /// A subagent's hidden task belongs to a top-level task of the same account
-/// within `MAX_SUBAGENT_TREE_DEPTH` hops (cycle-safe).
+/// within `MAX_SUBAGENT_TREE_DEPTH` hops (cycle-safe). Live children require
+/// live ancestors so salvage never keeps a live child under a tombstone.
 fn valid_parent(source: &Connection, row: &Row<'_>) -> StoreResult<bool> {
     let Some(parent) = row.get::<_, Option<i64>>("parent_task_id")? else {
         return Ok(true);
     };
     let id: i64 = row.get(0)?;
     let account: i64 = row.get("account_id")?;
+    let deleted = row.get::<_, Option<i64>>("deleted_ms")?.is_some();
     Ok(source.query_row(
         "WITH RECURSIVE ancestors(id, parent_task_id, depth) AS (
             SELECT id, parent_task_id, 1 FROM tasks NOT INDEXED
-            WHERE id=?1 AND account_id=?2 AND id<>?3
+            WHERE id=?1 AND account_id=?2 AND id<>?3 AND (?5 OR deleted_ms IS NULL)
             UNION ALL
             SELECT t.id, t.parent_task_id, a.depth + 1
             FROM tasks t NOT INDEXED
             JOIN ancestors a ON t.id = a.parent_task_id
-            WHERE t.account_id=?2 AND t.id<>?3 AND a.depth < ?4
+            WHERE t.account_id=?2 AND t.id<>?3 AND (?5 OR t.deleted_ms IS NULL) AND a.depth < ?4
          )
          SELECT EXISTS(SELECT 1 FROM ancestors WHERE parent_task_id IS NULL)",
         params![
             parent,
             account,
             id,
-            i64::from(crate::store::MAX_SUBAGENT_TREE_DEPTH)
+            i64::from(crate::store::MAX_SUBAGENT_TREE_DEPTH),
+            deleted,
         ],
         |row| row.get::<_, bool>(0),
     )?)

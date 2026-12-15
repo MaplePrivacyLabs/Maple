@@ -325,16 +325,44 @@ pub(super) fn cli_names() -> String {
     )
 }
 
+/// Summary for one built-in agent adjusted for the caller's nesting budget:
+/// when a spawned child can itself spawn nested subagents (`caller_depth + 1 <
+/// max_depth`), replace the default "no ... subagents of its own" clause.
+pub(super) fn built_in_summary_for_depth(
+    entry: &CatalogEntry,
+    max_depth: u8,
+    caller_depth: u8,
+) -> String {
+    if caller_depth.saturating_add(1) < max_depth {
+        entry.summary.replace(
+            "no Python, computer use or subagents of its own",
+            &format!(
+                "no Python or computer use, can spawn nested Maple subagents (up to depth {max_depth} total)"
+            ),
+        )
+    } else {
+        entry.summary.clone()
+    }
+}
+
 /// The built-in agents, each as its name, id and summary, for text that
 /// says what they can do.
+#[cfg(test)]
 pub(super) fn built_in_summaries() -> String {
+    built_in_summaries_for_depth(1, 0)
+}
+
+/// The built-in agents' summaries adjusted for `max_depth` and `caller_depth`.
+pub(super) fn built_in_summaries_for_depth(max_depth: u8, caller_depth: u8) -> String {
     entries()
         .iter()
         .filter(|entry| entry.is_built_in())
         .map(|entry| {
             format!(
                 "{} (`{}`) is built in. {}",
-                entry.name, entry.id, entry.summary
+                entry.name,
+                entry.id,
+                built_in_summary_for_depth(entry, max_depth, caller_depth)
             )
         })
         .collect::<Vec<_>>()

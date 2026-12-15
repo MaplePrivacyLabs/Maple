@@ -1672,13 +1672,22 @@ fn parse_rate_limit_delay_handles_floats_integers_and_http_date() {
     let secs_int = parse_rate_limit_delay(&[("retry-after".into(), "60".into())]).unwrap();
     assert_eq!(secs_int, Duration::from_secs(60));
 
-    let future = chrono::DateTime::<chrono::Utc>::from(SystemTime::now() + Duration::from_secs(30))
+    let future = (chrono::Utc::now() + chrono::Duration::seconds(30))
         .format("%a, %d %b %Y %H:%M:%S GMT")
         .to_string();
     let from_date = parse_rate_limit_delay(&[("retry-after".into(), future)]).unwrap();
     assert!(
         from_date >= Duration::from_secs(20) && from_date <= Duration::from_secs(31),
         "unexpected http-date delay: {from_date:?}"
+    );
+    // Pre-1601 dates must clamp to zero without panicking on Windows FILETIME bounds.
+    assert_eq!(
+        parse_rate_limit_delay(&[("retry-after".into(), "Sat, 01 Jan 1600 00:00:00 GMT".into())]),
+        Some(Duration::ZERO)
+    );
+    assert_eq!(
+        error_presentation(INFERENCE_CAPACITY_MESSAGE),
+        Some("rate-limit")
     );
 
     assert_eq!(

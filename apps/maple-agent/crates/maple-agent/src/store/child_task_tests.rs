@@ -401,7 +401,7 @@ fn erasing_an_account_keeps_its_children_until_confirmed_then_collects_them() {
             .iter()
             .map(|row| row.uuid.as_str())
             .collect::<Vec<_>>(),
-        [PARENT, CHILD]
+        [CHILD, PARENT]
     );
     for id in [CHILD, PARENT] {
         while !f.store.collect_task_step(f.account, id).unwrap().done {}
@@ -485,7 +485,7 @@ fn child_source_reopens_and_is_collected_in_plain_and_keyed_stores() {
                 .iter()
                 .map(|row| row.uuid.as_str())
                 .collect::<Vec<_>>(),
-            [PARENT, CHILD]
+            [CHILD, PARENT]
         );
         for id in [CHILD, PARENT] {
             while !store.collect_task_step(account, id).unwrap().done {}
@@ -595,19 +595,32 @@ fn nested_child_tasks_respect_max_depth_and_cascade_archive_restore_delete_and_g
     f.state(TaskState::Active);
     assert_eq!(states(), ["active", "active", "active"]);
 
-    // Deleting the root tombstones the entire subtree, and bounded GC collects
-    // leaves before parents without wedging.
+    // Deleting the root tombstones the entire subtree, and bounded GC returns
+    // leaves before parents so collection drains depth 3 -> 2 -> 1 -> 0 cleanly.
     assert!(f.store.mark_task_deleted(f.account, PARENT, 20).unwrap());
     let deleted = f.store.deleted_tasks(10).unwrap();
-    assert_eq!(deleted.len(), 4);
-    for _ in 0..32 {
-        let batch = f.store.deleted_tasks_for_collection(10).unwrap();
-        if batch.is_empty() {
-            break;
-        }
-        for item in batch {
-            let _ = f.store.collect_task_step(item.account, &item.uuid);
-        }
+    assert_eq!(
+        deleted
+            .iter()
+            .map(|row| row.uuid.as_str())
+            .collect::<Vec<_>>(),
+        [DEPTH_3, DEPTH_2, CHILD, PARENT]
+    );
+    let batch = f.store.deleted_tasks_for_collection(10).unwrap();
+    assert_eq!(
+        batch
+            .iter()
+            .map(|row| row.uuid.as_str())
+            .collect::<Vec<_>>(),
+        [DEPTH_3, DEPTH_2, CHILD, PARENT]
+    );
+    for item in batch {
+        while !f
+            .store
+            .collect_task_step(item.account, &item.uuid)
+            .expect("leaf-first order should avoid Busy errors")
+            .done
+        {}
     }
     assert!(
         f.store.deleted_tasks(10).unwrap().is_empty(),
