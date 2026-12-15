@@ -820,13 +820,18 @@ async fn tool_calls_and_thinking_are_summarized_by_auto_utility_without_thinking
     let requests = harness.side.requests();
     assert_eq!(requests.len(), 3);
     for request in &requests {
-        let body =
-            pi_ai::openai::build_request_body(&request.model, &request.context, &request.options)
-                .unwrap();
+        let body = super::provider::serialized_request_body(
+            &request.model,
+            &request.context,
+            request.options.clone(),
+        )
+        .await
+        .unwrap();
         assert_eq!(body["model"], "auto:utility");
         assert_eq!(body["reasoning_effort"], "none");
         assert_eq!(body["max_tokens"], 48);
         assert!(body.get("tools").is_none());
+        assert!(body.get("prompt_cache_key").is_none());
     }
     // Legacy callers keep the output-based request; a call summarized as it
     // starts sends only its input.
@@ -906,6 +911,14 @@ async fn a_side_question_streams_an_answer_and_leaves_the_task_alone() {
 
     // The question went with the task's history, framed, and nothing was saved.
     let request = harness.faux.requests().pop().unwrap();
+    let side_body = super::provider::serialized_request_body(
+        &request.model,
+        &request.context,
+        request.options.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(side_body["prompt_cache_key"], task);
     let texts = user_texts(&request);
     assert_eq!(texts[0], "Read main.rs");
     assert!(texts[1].ends_with("\n\nWhy main.rs?"), "{texts:?}");
@@ -3983,6 +3996,59 @@ async fn a_switch_to_a_smaller_window_compacts_with_the_previous_model() {
         detail.timeline.last().unwrap().text.as_deref(),
         Some("Answer from Kimi.")
     );
+}
+
+#[tokio::test]
+async fn task_turns_and_compaction_keep_stable_prompt_cache_key_distinct_across_tasks() {
+    let (harness, task_one) = long_task().await;
+    harness.faux.push_text("Summary by GLM.");
+    harness.faux.push_text("Answer from Kimi.");
+    let mut run = harness
+        .handle
+        .send_message(on_kimi(&harness, &task_one, "Go on"))
+        .await
+        .unwrap();
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+
+    // Every request for `task_one` — Turn 1, Turn 2, compaction summary, and
+    // post-compaction turn — sends the exact same `prompt_cache_key`.
+    let requests = harness.faux.requests();
+    assert_eq!(requests.len(), 4);
+    for request in &requests {
+        let body = super::provider::serialized_request_body(
+            &request.model,
+            &request.context,
+            request.options.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(body["prompt_cache_key"], task_one);
+    }
+
+    // A separate task with the exact same opening prompt gets its own distinct
+    // `prompt_cache_key`, so concurrent identical tasks spread across DP ranks.
+    let task_two = harness.create_task().await;
+    assert_ne!(task_two, task_one);
+    harness.faux.push_text("Second task reply.");
+    let mut run_two = harness
+        .send(
+            &task_two,
+            &format!("{OLDEST_MESSAGE} {}", "x".repeat(120_000)),
+        )
+        .await;
+    assert_eq!(finished(&mut run_two).await, AgentRunTerminal::Completed);
+
+    let all_requests = harness.faux.requests();
+    let second_task_req = all_requests.last().unwrap();
+    let second_body = super::provider::serialized_request_body(
+        &second_task_req.model,
+        &second_task_req.context,
+        second_task_req.options.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(second_body["prompt_cache_key"], task_two);
+    assert_ne!(second_body["prompt_cache_key"], task_one);
 }
 
 /// When the previous model cannot summarize, the new one summarizes the
