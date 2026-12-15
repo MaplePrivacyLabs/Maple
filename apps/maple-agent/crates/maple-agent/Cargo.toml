@@ -41,8 +41,7 @@ chacha20poly1305 = { version = "=0.11.0", features = ["zeroize"] }
 zeroize = { workspace = true }
 unicode-normalization = "0.1"
 zxcvbn = { version = "=3.1.1", default-features = false }
-# Keep the existing compatible locked compression release for store payloads.
-zstd = "0.13.3"
+zstd = "0.13.6"
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.10"
 tempfile = "3"

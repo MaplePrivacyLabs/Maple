@@ -106,6 +106,7 @@ mod tests {
         assert_eq!(info["prerelease"], PRERELEASE);
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn prod_update_pins_are_accepted_and_reject_the_test_signer() {
         use maple_agent_updater::{Config, Target, Updater, manifest::verify_envelope};
