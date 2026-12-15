@@ -404,6 +404,37 @@ fn validate_required_input(
     Ok(())
 }
 
+/// Billing constraints carried into prompt preparation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CompactionBillingPolicy {
+    /// No account token ceiling applies (for example, billing disabled).
+    None,
+    /// Pre-acceptance initial preparation: enforce account quota before
+    /// starting paid helpers and prevent token-increasing row-pressure
+    /// checkpoints from exceeding the account's token ceiling.
+    EnforceAdmission(ChatBillingAccess),
+    /// Post-acceptance / post-tool preparation: never abort an already-accepted
+    /// Response on admission quota, while still preventing token-increasing
+    /// row-pressure checkpoints from pushing the account over its token ceiling.
+    GuardTokenGrowthOnly(ChatBillingAccess),
+}
+
+impl CompactionBillingPolicy {
+    fn admission_access(self) -> Option<ChatBillingAccess> {
+        match self {
+            Self::EnforceAdmission(access) => Some(access),
+            Self::None | Self::GuardTokenGrowthOnly(_) => None,
+        }
+    }
+
+    fn candidate_access(self) -> Option<ChatBillingAccess> {
+        match self {
+            Self::EnforceAdmission(access) | Self::GuardTokenGrowthOnly(access) => Some(access),
+            Self::None => None,
+        }
+    }
+}
+
 fn validate_billing_before_helpers(
     access: Option<ChatBillingAccess>,
     prompt_tokens: usize,
@@ -459,7 +490,7 @@ fn candidate_reduces_prompt(
     original_rows: usize,
     next_rows: usize,
     policy: &CompactionPolicy,
-    billing_access: Option<ChatBillingAccess>,
+    billing_policy: CompactionBillingPolicy,
     force: bool,
 ) -> bool {
     next_tokens < original_tokens
@@ -468,7 +499,8 @@ fn candidate_reduces_prompt(
             && next_rows < original_rows
             && next_tokens <= policy.trigger_tokens
             && next_tokens <= policy.input_budget
-            && validate_billing_before_helpers(billing_access, next_tokens).is_ok())
+            && validate_billing_before_helpers(billing_policy.candidate_access(), next_tokens)
+                .is_ok())
 }
 
 struct CandidateCheckpoint {
@@ -690,7 +722,7 @@ pub(super) async fn prepare_prompt(
     internal_instructions: &str,
     reasoning_replay: ReasoningReplay,
     incoming: &[ContextItem],
-    billing_access: Option<ChatBillingAccess>,
+    billing_policy: CompactionBillingPolicy,
     force: bool,
 ) -> Result<PreparedPrompt, ApiError> {
     let started = std::time::Instant::now();
@@ -716,7 +748,7 @@ pub(super) async fn prepare_prompt(
             internal_instructions,
             reasoning_replay,
             incoming,
-            billing_access,
+            billing_policy,
             force,
         )
         .await;
@@ -760,7 +792,7 @@ async fn prepare_prompt_inner(
     internal_instructions: &str,
     reasoning_replay: ReasoningReplay,
     incoming: &[ContextItem],
-    billing_access: Option<ChatBillingAccess>,
+    billing_policy: CompactionBillingPolicy,
     mut force: bool,
 ) -> Result<PreparedPrompt, ApiError> {
     let (mut policy, enabled) = policy_for(executor.body)?;
@@ -1061,7 +1093,10 @@ async fn prepare_prompt_inner(
         let mut original_tokens = original_stats.estimated_tokens;
         let original_rows = original_stats.visible_rows;
         if !plan.summary_work.is_empty() {
-            match validate_billing_before_helpers(billing_access, original_tokens) {
+            match validate_billing_before_helpers(
+                billing_policy.admission_access(),
+                original_tokens,
+            ) {
                 Err(ApiError::FreeTokenLimitExceeded)
                     if snapshot.items.iter().any(|item| !item.payload_loaded) =>
                 {
@@ -1108,7 +1143,10 @@ async fn prepare_prompt_inner(
                     original_tokens = context::inspect_projection(&snapshot, &checkpoint, &active)
                         .map_err(|_| ApiError::InternalServerError)?
                         .estimated_tokens;
-                    validate_billing_before_helpers(billing_access, original_tokens)?;
+                    validate_billing_before_helpers(
+                        billing_policy.admission_access(),
+                        original_tokens,
+                    )?;
                 }
                 result => result?,
             }
@@ -1195,7 +1233,7 @@ async fn prepare_prompt_inner(
                     original_rows,
                     next_rows,
                     &policy,
-                    billing_access,
+                    billing_policy,
                     force,
                 )
             {
@@ -2564,14 +2602,28 @@ mod tests {
     #[test]
     fn row_pressure_candidate_is_accepted_when_it_reduces_rows_within_budget() {
         let policy = CompactionPolicy::from_context_window(1_048_576, 0, 2_048);
-        let paid = Some(ChatBillingAccess::for_tests(true, false));
-        let free = Some(ChatBillingAccess::for_tests(true, true));
+        let paid_access = ChatBillingAccess::for_tests(true, false);
+        let free_access = ChatBillingAccess::for_tests(true, true);
+        let paid = CompactionBillingPolicy::EnforceAdmission(paid_access);
+        let free = CompactionBillingPolicy::EnforceAdmission(free_access);
+        let post_tool_free = CompactionBillingPolicy::GuardTokenGrowthOnly(free_access);
+        let post_tool_paid = CompactionBillingPolicy::GuardTokenGrowthOnly(paid_access);
+
         // Token reduction always qualifies (including on Free accounts).
         assert!(candidate_reduces_prompt(
             900_000, 100_000, 2_000, 200, &policy, paid, false
         ));
         assert!(candidate_reduces_prompt(
             25_000, 15_000, 2_000, 200, &policy, free, false
+        ));
+        assert!(candidate_reduces_prompt(
+            25_000,
+            15_000,
+            2_000,
+            200,
+            &policy,
+            post_tool_free,
+            false
         ));
         // Below the row trigger, a token-increasing candidate is still rejected.
         assert!(!candidate_reduces_prompt(
@@ -2603,9 +2655,19 @@ mod tests {
             free,
             false
         ));
+        assert!(candidate_reduces_prompt(
+            19_501,
+            19_900,
+            ACTIVE_WINDOW_TRIGGER_ROWS + 1,
+            500,
+            &policy,
+            post_tool_free,
+            false
+        ));
         // A token-increasing row-pressure checkpoint must never push a Free
-        // account past its 20k token quota (which would turn an admissible
-        // request into HTTP 403 and persist an over-quota checkpoint).
+        // account past its 20k token quota on either initial or post-tool
+        // preparation (which would persist an over-quota checkpoint and 403
+        // the current or subsequent turn).
         assert!(!candidate_reduces_prompt(
             19_501,
             20_500,
@@ -2615,6 +2677,18 @@ mod tests {
             free,
             false
         ));
+        assert!(!candidate_reduces_prompt(
+            19_501,
+            20_500,
+            ACTIVE_WINDOW_TRIGGER_ROWS + 1,
+            500,
+            &policy,
+            post_tool_free,
+            false
+        ));
+        // Post-tool Free guard must NOT fail admission on already-accepted turns.
+        assert!(validate_billing_before_helpers(post_tool_free.admission_access(), 25_000).is_ok());
+        assert!(validate_billing_before_helpers(free.admission_access(), 25_000).is_err());
         // The same increase is allowed for a paid account within model budgets.
         assert!(candidate_reduces_prompt(
             19_501,
@@ -2623,6 +2697,15 @@ mod tests {
             500,
             &policy,
             paid,
+            false
+        ));
+        assert!(candidate_reduces_prompt(
+            19_501,
+            20_500,
+            ACTIVE_WINDOW_TRIGGER_ROWS + 1,
+            500,
+            &policy,
+            post_tool_paid,
             false
         ));
         // Forced (reactive token-overflow) compaction never accepts a token increase.

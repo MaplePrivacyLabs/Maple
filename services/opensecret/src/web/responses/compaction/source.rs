@@ -17,8 +17,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use uuid::Uuid;
 
 const MAX_BATCH_ROWS: usize = 128;
-/// Transport only: rows still reach the caller in one list, so this bounds a
-/// single database read rather than a selection.
+/// Target ciphertext byte cap per database batch (a single larger row cannot
+/// be split in SQL). Streaming callers consume one batch before fetching the next.
 const MAX_SOURCE_BATCH_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
 /// Match `ACTIVE_WINDOW_ROWS` with headroom for current-turn tool steps so
