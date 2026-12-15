@@ -1854,7 +1854,7 @@ async fn keep_row(
 /// Tell the model that a turn nobody waited on ended, with the result entry,
 /// notice and hidden message a CLI agent's report leaves. A stopped turn
 /// leaves its result for the next user prompt instead of waking an idle task.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) async fn report(
     info: &AgentInfo,
     activity: ExternalAgentActivity,
