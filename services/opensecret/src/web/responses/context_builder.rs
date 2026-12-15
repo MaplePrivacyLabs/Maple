@@ -167,6 +167,7 @@ pub fn snapshot_from_raw(
 
 /// Build the complete structural planning view without fetching ciphertext.
 /// Explicit unloaded markers prevent using this view as a provider prompt.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn snapshot_from_metadata(
     instructions: Vec<Value>,
@@ -198,6 +199,7 @@ pub fn snapshot_from_metadata(
 /// Hydrate selected rows for bounded helper work while keeping every unselected
 /// source identity and estimate visible to the planner. This remains a partial
 /// view until every uncovered payload is present.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn snapshot_from_selected(
     instructions: Vec<Value>,
@@ -278,144 +280,215 @@ pub fn prompt_source_keys(
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_snapshot(
+/// Incremental snapshot builder that projects hydrated rows one at a time in
+/// chronological `metadata` order so raw ciphertext (e.g. large base64 images)
+/// can be decrypted, projected, and dropped batch-by-batch without holding the
+/// entire conversation's ciphertext in memory at once.
+pub struct SnapshotBuilder<'a> {
+    started: std::time::Instant,
     instructions: Vec<Value>,
     instruction_tokens: usize,
-    metadata: &[CompactionSourceMetadata],
-    raw: Vec<RawThreadMessage>,
-    user_key: Option<&secp256k1::SecretKey>,
-    model: &str,
+    metadata: &'a [CompactionSourceMetadata],
+    user_key: Option<&'a secp256k1::SecretKey>,
+    model: &'a str,
     reasoning_replay: ReasoningReplay,
     current_user: ContextItemKey,
     current_response: Uuid,
-    active_response_uuids: &[Uuid],
-    checkpoint: &Option<CheckpointPayload>,
+    active_response_uuids: &'a [Uuid],
+    checkpoint_present: bool,
     require_all_payloads: bool,
-) -> Result<ContextSnapshot, crate::ApiError> {
-    let started = std::time::Instant::now();
-    let payload_rows = raw.len();
-    let payload_bytes = raw
-        .iter()
-        .map(|row| row.content_enc.as_ref().map_or(0, Vec::len))
-        .fold(0usize, usize::saturating_add);
-    let result = build_snapshot_inner(
-        instructions,
-        instruction_tokens,
-        metadata,
-        raw,
-        user_key,
-        model,
-        reasoning_replay,
-        current_user,
-        current_response,
-        active_response_uuids,
-        checkpoint,
-        require_all_payloads,
-    );
-    match &result {
-        Ok(snapshot) => tracing::debug!(
+    covered: HashSet<ContextItemKey>,
+    current_position: usize,
+    key_positions: HashMap<ContextItemKey, usize>,
+    pending: HashMap<Option<Uuid>, PendingReasoning>,
+    calls: HashSet<Uuid>,
+    outputs: HashSet<Uuid>,
+    items: Vec<ContextItem>,
+    cursor: usize,
+    payload_rows: usize,
+    payload_bytes: usize,
+}
+
+impl<'a> SnapshotBuilder<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        instructions: Vec<Value>,
+        instruction_tokens: usize,
+        metadata: &'a [CompactionSourceMetadata],
+        user_key: Option<&'a secp256k1::SecretKey>,
+        model: &'a str,
+        reasoning_replay: ReasoningReplay,
+        current_user: ContextItemKey,
+        current_response: Uuid,
+        active_response_uuids: &'a [Uuid],
+        checkpoint: &Option<CheckpointPayload>,
+        require_all_payloads: bool,
+    ) -> Self {
+        let covered = checkpoint
+            .iter()
+            .flat_map(|checkpoint| {
+                checkpoint
+                    .history
+                    .iter()
+                    .chain(checkpoint.active.iter())
+                    .flat_map(|section| section.covered.iter().copied())
+            })
+            .collect::<HashSet<_>>();
+        let current_position = metadata
+            .iter()
+            .position(|item| item.key == current_user)
+            .unwrap_or(metadata.len());
+        let key_positions = metadata
+            .iter()
+            .enumerate()
+            .map(|(index, item)| (item.key, index))
+            .collect();
+        let calls = metadata
+            .iter()
+            .filter(|item| item.key.kind == ContextItemKind::ToolCall)
+            .map(|item| item.tool_call_id.unwrap_or(item.key.uuid))
+            .collect();
+        let outputs = metadata
+            .iter()
+            .filter(|item| item.key.kind == ContextItemKind::ToolOutput)
+            .filter_map(|item| item.tool_call_id)
+            .collect();
+        Self {
+            started: std::time::Instant::now(),
+            instructions,
+            instruction_tokens,
+            metadata,
+            user_key,
+            model,
+            reasoning_replay,
+            current_user,
+            current_response,
+            active_response_uuids,
+            checkpoint_present: checkpoint.is_some(),
+            require_all_payloads,
+            covered,
+            current_position,
+            key_positions,
+            pending: HashMap::new(),
+            calls,
+            outputs,
+            items: Vec::with_capacity(metadata.len()),
+            cursor: 0,
+            payload_rows: 0,
+            payload_bytes: 0,
+        }
+    }
+
+    /// Hydrate one row in strictly ascending `metadata` order. Any intervening
+    /// metadata rows are recorded as unloaded planning placeholders first.
+    pub fn push_raw(
+        &mut self,
+        key: ContextItemKey,
+        row: &RawThreadMessage,
+    ) -> Result<(), crate::ApiError> {
+        let Some(&target) = self.key_positions.get(&key) else {
+            let error = crate::ApiError::InternalServerError;
+            self.log_failed(&error);
+            return Err(error);
+        };
+        if target < self.cursor {
+            let error = crate::ApiError::InternalServerError;
+            self.log_failed(&error);
+            return Err(error);
+        }
+        self.payload_rows = self.payload_rows.saturating_add(1);
+        self.payload_bytes = self
+            .payload_bytes
+            .saturating_add(row.content_enc.as_ref().map_or(0, Vec::len));
+        while self.cursor < target {
+            let index = self.cursor;
+            self.cursor += 1;
+            if let Err(error) = self.process_item(index, None) {
+                self.log_failed(&error);
+                return Err(error);
+            }
+        }
+        self.cursor += 1;
+        if let Err(error) = self.process_item(target, Some(row)) {
+            self.log_failed(&error);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<ContextSnapshot, crate::ApiError> {
+        while self.cursor < self.metadata.len() {
+            let index = self.cursor;
+            self.cursor += 1;
+            if let Err(error) = self.process_item(index, None) {
+                self.log_failed(&error);
+                return Err(error);
+            }
+        }
+        let unloaded_items = self
+            .items
+            .iter()
+            .filter(|item| !item.payload_loaded)
+            .count();
+        tracing::debug!(
             event = "responses.recall.snapshot_built",
-            model_id = telemetry::model_id(model),
-            source_items = metadata.len(),
-            payload_rows,
-            payload_bytes,
-            complete = require_all_payloads,
-            unloaded_items = snapshot
-                .items
-                .iter()
-                .filter(|item| !item.payload_loaded)
-                .count(),
-            checkpoint_present = checkpoint.is_some(),
-            reasoning_replay = match reasoning_replay {
+            model_id = telemetry::model_id(self.model),
+            source_items = self.metadata.len(),
+            payload_rows = self.payload_rows,
+            payload_bytes = self.payload_bytes,
+            complete = self.require_all_payloads,
+            unloaded_items,
+            checkpoint_present = self.checkpoint_present,
+            reasoning_replay = match self.reasoning_replay {
                 ReasoningReplay::None => "none",
                 ReasoningReplay::CurrentTurn => "current_turn",
                 ReasoningReplay::All => "all",
             },
-            elapsed_ms = telemetry::elapsed_ms(started),
+            elapsed_ms = telemetry::elapsed_ms(self.started),
             "Responses recall snapshot built"
-        ),
-        Err(error) => tracing::warn!(
-            event = "responses.recall.snapshot_failed",
-            response_uuid = %current_response,
-            model_id = telemetry::model_id(model),
-            source_items = metadata.len(),
-            payload_rows,
-            payload_bytes,
-            complete = require_all_payloads,
-            checkpoint_present = checkpoint.is_some(),
-            error_category = telemetry::api_error_category(error),
-            elapsed_ms = telemetry::elapsed_ms(started),
-            "Responses recall snapshot failed"
-        ),
+        );
+        // Tool IDs are normalized once on the complete final prompt, not separately
+        // per item (which would restart Kimi's call counter for every exchange).
+        Ok(ContextSnapshot {
+            instructions: self.instructions,
+            instruction_tokens: self.instruction_tokens,
+            items: self.items,
+            current_user: self.current_user,
+            current_response: self.current_response,
+        })
     }
-    result
-}
 
-#[allow(clippy::too_many_arguments)]
-fn build_snapshot_inner(
-    instructions: Vec<Value>,
-    instruction_tokens: usize,
-    metadata: &[CompactionSourceMetadata],
-    raw: Vec<RawThreadMessage>,
-    user_key: Option<&secp256k1::SecretKey>,
-    model: &str,
-    reasoning_replay: ReasoningReplay,
-    current_user: ContextItemKey,
-    current_response: Uuid,
-    active_response_uuids: &[Uuid],
-    checkpoint: &Option<CheckpointPayload>,
-    require_all_payloads: bool,
-) -> Result<ContextSnapshot, crate::ApiError> {
-    let covered = checkpoint
-        .iter()
-        .flat_map(|checkpoint| {
-            checkpoint
-                .history
-                .iter()
-                .chain(checkpoint.active.iter())
-                .flat_map(|section| section.covered.iter().copied())
-        })
-        .collect::<HashSet<_>>();
-    let mut raw_by_key = raw
-        .into_iter()
-        .map(|row| {
-            let kind = ContextItemKind::from_db_type(&row.message_type)
-                .ok_or(crate::ApiError::InternalServerError)?;
-            Ok((
-                ContextItemKey {
-                    kind,
-                    uuid: row.uuid,
-                },
-                row,
-            ))
-        })
-        .collect::<Result<HashMap<_, _>, crate::ApiError>>()?;
-    let current_position = metadata
-        .iter()
-        .position(|item| item.key == current_user)
-        .unwrap_or(metadata.len());
-    let mut pending: HashMap<Option<Uuid>, PendingReasoning> = HashMap::new();
-    let calls: HashSet<_> = metadata
-        .iter()
-        .filter(|item| item.key.kind == ContextItemKind::ToolCall)
-        .map(|item| item.tool_call_id.unwrap_or(item.key.uuid))
-        .collect();
-    let outputs: HashSet<_> = metadata
-        .iter()
-        .filter(|item| item.key.kind == ContextItemKind::ToolOutput)
-        .filter_map(|item| item.tool_call_id)
-        .collect();
-    let mut items = Vec::with_capacity(metadata.len());
-    for (index, source) in metadata.iter().enumerate() {
-        let settled = source.is_settled_for(Some(current_response), active_response_uuids);
+    fn log_failed(&self, error: &crate::ApiError) {
+        tracing::warn!(
+            event = "responses.recall.snapshot_failed",
+            response_uuid = %self.current_response,
+            model_id = telemetry::model_id(self.model),
+            source_items = self.metadata.len(),
+            payload_rows = self.payload_rows,
+            payload_bytes = self.payload_bytes,
+            complete = self.require_all_payloads,
+            checkpoint_present = self.checkpoint_present,
+            error_category = telemetry::api_error_category(error),
+            elapsed_ms = telemetry::elapsed_ms(self.started),
+            "Responses recall snapshot failed"
+        );
+    }
+
+    fn process_item(
+        &mut self,
+        index: usize,
+        row: Option<&RawThreadMessage>,
+    ) -> Result<(), crate::ApiError> {
+        let source = &self.metadata[index];
+        let settled =
+            source.is_settled_for(Some(self.current_response), self.active_response_uuids);
         let unmatched = match source.key.kind {
-            ContextItemKind::ToolCall => {
-                !outputs.contains(&source.tool_call_id.unwrap_or(source.key.uuid))
-            }
-            ContextItemKind::ToolOutput => {
-                source.tool_call_id.is_none_or(|id| !calls.contains(&id))
-            }
+            ContextItemKind::ToolCall => !self
+                .outputs
+                .contains(&source.tool_call_id.unwrap_or(source.key.uuid)),
+            ContextItemKind::ToolOutput => source
+                .tool_call_id
+                .is_none_or(|id| !self.calls.contains(&id)),
             _ => false,
         };
         let mut item = ContextItem::from_prompt(
@@ -433,40 +506,40 @@ fn build_snapshot_inner(
                 ContextItemKind::ToolCall | ContextItemKind::ToolOutput
             );
         item.historical_unmatched = unmatched
-            && source.response_uuid != Some(current_response)
+            && source.response_uuid != Some(self.current_response)
             && source.is_immutable_historical();
-        if covered.contains(&source.key) {
+        if self.covered.contains(&source.key) {
             // The executor verifies the previous checkpoint's exact source
             // digest first. A previously covered completed step does not become
             // mutable merely because another response is now current.
             item.settled = source.item_status.as_deref() == Some("completed")
                 || source.is_immutable_historical();
-            items.push(item);
-            continue;
+            self.items.push(item);
+            return Ok(());
         }
         if source.key.kind == ContextItemKind::Reasoning
-            && !replay_reasoning(reasoning_replay, index, current_position)
+            && !replay_reasoning(self.reasoning_replay, index, self.current_position)
         {
             // Preserve the canonical identity without reading/decrypting text
             // excluded by this model's replay policy. Strict final projection
             // requires every payload that is actually eligible for replay.
             item.source_bytes = 0;
             item.non_replayed_reasoning = true;
-            items.push(item);
-            continue;
+            self.items.push(item);
+            return Ok(());
         }
         let unrelated_active = source.response_uuid.is_some_and(|response| {
-            response != current_response && active_response_uuids.contains(&response)
+            response != self.current_response && self.active_response_uuids.contains(&response)
         });
-        let row = match raw_by_key.remove(&source.key) {
+        let row = match row {
             Some(row) => row,
-            None if require_all_payloads => return Err(crate::ApiError::InternalServerError),
+            None if self.require_all_payloads => return Err(crate::ApiError::InternalServerError),
             None => {
                 item.payload_loaded = false;
                 if source.key.kind == ContextItemKind::Reasoning {
-                    if replay_reasoning(reasoning_replay, index, current_position) {
+                    if replay_reasoning(self.reasoning_replay, index, self.current_position) {
                         let reasoning =
-                            pending
+                            self.pending
                                 .entry(source.response_uuid)
                                 .or_insert(PendingReasoning {
                                     content: String::new(),
@@ -475,7 +548,7 @@ fn build_snapshot_inner(
                         reasoning.tok = reasoning.tok.saturating_add(source_token_estimate(source));
                     }
                 } else {
-                    let reasoning = pending.remove(&source.response_uuid);
+                    let reasoning = self.pending.remove(&source.response_uuid);
                     if !(unmatched && (unrelated_active || item.historical_unmatched)) {
                         item.estimated_tokens = source_token_estimate(source).saturating_add(
                             reasoning
@@ -489,21 +562,21 @@ fn build_snapshot_inner(
                         );
                     }
                 }
-                items.push(item);
-                continue;
+                self.items.push(item);
+                return Ok(());
             }
         };
         if unmatched && (unrelated_active || item.historical_unmatched) {
-            pending.remove(&source.response_uuid);
-            items.push(item);
-            continue;
+            self.pending.remove(&source.response_uuid);
+            self.items.push(item);
+            return Ok(());
         }
         let Some(encrypted) = row.content_enc.as_ref() else {
             // Empty assistant/reasoning rows are valid durable items. In
             // particular, a reasoning-only completion has an empty assistant
             // placeholder and must not poison the next conversation request.
             if source.key.kind == ContextItemKind::Assistant {
-                pending.remove(&source.response_uuid);
+                self.pending.remove(&source.response_uuid);
             }
             if settled
                 && !matches!(
@@ -513,40 +586,41 @@ fn build_snapshot_inner(
             {
                 return Err(crate::ApiError::InternalServerError);
             }
-            items.push(item);
-            continue;
+            self.items.push(item);
+            return Ok(());
         };
         let content = String::from_utf8_lossy(
             &decrypt_with_key(
-                user_key.ok_or(crate::ApiError::InternalServerError)?,
+                self.user_key.ok_or(crate::ApiError::InternalServerError)?,
                 encrypted,
             )
             .map_err(|_| crate::ApiError::InternalServerError)?,
         )
         .into_owned();
         if source.key.kind == ContextItemKind::Reasoning {
-            let replay = replay_reasoning(reasoning_replay, index, current_position);
+            let replay = replay_reasoning(self.reasoning_replay, index, self.current_position);
             if replay && !content.is_empty() {
                 let tokens =
                     stored_token_count(row.token_count).unwrap_or_else(|| count_tokens(&content));
-                let reasoning = pending
-                    .entry(source.response_uuid)
-                    .or_insert(PendingReasoning {
-                        content: String::new(),
-                        tok: 0,
-                    });
+                let reasoning =
+                    self.pending
+                        .entry(source.response_uuid)
+                        .or_insert(PendingReasoning {
+                            content: String::new(),
+                            tok: 0,
+                        });
                 reasoning.content.push_str(&content);
                 reasoning.tok = reasoning.tok.saturating_add(tokens);
             }
-            items.push(item);
-            continue;
+            self.items.push(item);
+            return Ok(());
         }
         let reasoning = match source.key.kind {
             ContextItemKind::Assistant | ContextItemKind::ToolCall => {
-                pending.remove(&source.response_uuid)
+                self.pending.remove(&source.response_uuid)
             }
             _ => {
-                pending.remove(&source.response_uuid);
+                self.pending.remove(&source.response_uuid);
                 None
             }
         };
@@ -613,18 +687,61 @@ fn build_snapshot_inner(
         );
         item.protected_input = protected_input;
         item.source_bytes = source_bytes;
-        items.push(item);
+        self.items.push(item);
+        Ok(())
     }
-    // Tool IDs are normalized once on the complete final prompt, not separately
-    // per item (which would restart Kimi's call counter for every exchange).
-    let _ = model;
-    Ok(ContextSnapshot {
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn build_snapshot(
+    instructions: Vec<Value>,
+    instruction_tokens: usize,
+    metadata: &[CompactionSourceMetadata],
+    raw: Vec<RawThreadMessage>,
+    user_key: Option<&secp256k1::SecretKey>,
+    model: &str,
+    reasoning_replay: ReasoningReplay,
+    current_user: ContextItemKey,
+    current_response: Uuid,
+    active_response_uuids: &[Uuid],
+    checkpoint: &Option<CheckpointPayload>,
+    require_all_payloads: bool,
+) -> Result<ContextSnapshot, crate::ApiError> {
+    let mut builder = SnapshotBuilder::new(
         instructions,
         instruction_tokens,
-        items,
+        metadata,
+        user_key,
+        model,
+        reasoning_replay,
         current_user,
         current_response,
-    })
+        active_response_uuids,
+        checkpoint,
+        require_all_payloads,
+    );
+    let mut raw_by_key = HashMap::with_capacity(raw.len());
+    for row in raw {
+        let kind = ContextItemKind::from_db_type(&row.message_type).ok_or_else(|| {
+            let error = crate::ApiError::InternalServerError;
+            builder.log_failed(&error);
+            error
+        })?;
+        raw_by_key.insert(
+            ContextItemKey {
+                kind,
+                uuid: row.uuid,
+            },
+            row,
+        );
+    }
+    for source in metadata {
+        if let Some(row) = raw_by_key.remove(&source.key) {
+            builder.push_raw(source.key, &row)?;
+        }
+    }
+    builder.finish()
 }
 
 /// Pure formatter: preserve all messages or report a context limit. Compaction

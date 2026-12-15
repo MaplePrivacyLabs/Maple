@@ -232,6 +232,14 @@ impl ActiveContext {
         self.truncated
     }
 
+    /// Returns true if `next` exposes any key that was archived in `self`
+    /// (neither still archived in `next` nor covered by the new checkpoint).
+    pub fn exposes_archived(&self, next: &Self, covered: &HashSet<ContextItemKey>) -> bool {
+        self.archived
+            .iter()
+            .any(|key| !next.archived.contains(key) && !covered.contains(key))
+    }
+
     fn fit(
         snapshot: &ContextSnapshot,
         checkpoint: &Option<CheckpointPayload>,
@@ -740,28 +748,46 @@ fn visible_active_section<'a>(
         .filter(|section| !section.anchor.is_some_and(|key| active.is_archived(&key)))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProjectionStats {
+    pub estimated_tokens: usize,
+    pub visible_rows: usize,
+}
+
+/// Estimate projected tokens and countable visible rows in one validated pass.
+/// Unlike `project`, this is safe for explicitly unloaded planning items.
+pub fn inspect_projection(
+    snapshot: &ContextSnapshot,
+    checkpoint: &Option<CheckpointPayload>,
+    active: &ActiveContext,
+) -> Result<ProjectionStats, ContextError> {
+    let covered = validated_coverage(snapshot, checkpoint)?;
+    Ok(ProjectionStats {
+        estimated_tokens: projected_token_estimate(snapshot, checkpoint, &covered, active),
+        visible_rows: countable_visible_rows(snapshot, &covered, active),
+    })
+}
+
 /// Estimate a complete projection from metadata without constructing messages.
 /// Unlike `project`, this is safe for explicitly unloaded planning items.
+#[cfg(test)]
 pub fn estimate_tokens(
     snapshot: &ContextSnapshot,
     checkpoint: &Option<CheckpointPayload>,
     active: &ActiveContext,
 ) -> Result<usize, ContextError> {
-    let covered = validated_coverage(snapshot, checkpoint)?;
-    Ok(projected_token_estimate(
-        snapshot, checkpoint, &covered, active,
-    ))
+    Ok(inspect_projection(snapshot, checkpoint, active)?.estimated_tokens)
 }
 
 /// Count visible uncovered rows that consume active-window capacity.
 /// Covered items, archived items, and non-replayed reasoning rows are excluded.
+#[cfg(test)]
 pub fn visible_active_rows(
     snapshot: &ContextSnapshot,
     checkpoint: &Option<CheckpointPayload>,
     active: &ActiveContext,
 ) -> Result<usize, ContextError> {
-    let covered = validated_coverage(snapshot, checkpoint)?;
-    Ok(countable_visible_rows(snapshot, &covered, active))
+    Ok(inspect_projection(snapshot, checkpoint, active)?.visible_rows)
 }
 
 fn countable_visible_rows(
@@ -861,6 +887,14 @@ pub fn plan(
     let covered = validated_coverage(snapshot, checkpoint)?;
     let estimated_tokens = projected_token_estimate(snapshot, checkpoint, &covered, active);
     let visible_rows = countable_visible_rows(snapshot, &covered, active);
+    let trigger_by_tokens = estimated_tokens > policy.trigger_tokens;
+    let trigger_by_rows = visible_rows > ACTIVE_WINDOW_TRIGGER_ROWS;
+    let mut result = ContextPlan {
+        summary_work: Vec::new(),
+    };
+    if !force && !trigger_by_tokens && !trigger_by_rows {
+        return Ok(result);
+    }
     let groups = atomic_groups(snapshot);
     let current = item_position(snapshot, &snapshot.current_user)?;
     let replayed =
@@ -879,23 +913,14 @@ pub fn plan(
             .iter()
             .filter(|item| replayed(item) && !item.non_replayed_reasoning)
             .count();
-        if raw_tokens > 0
-            && recent_tokens < policy.keep_recent_tokens
-            && recent_rows < ACTIVE_WINDOW_KEEP_RECENT_ROWS
-        {
+        // Only bound verbatim retention by row count when row pressure is active
+        // so token-triggered compaction preserves its full `keep_recent_tokens` tail.
+        let within_row_cap = !trigger_by_rows || recent_rows < ACTIVE_WINDOW_KEEP_RECENT_ROWS;
+        if raw_tokens > 0 && recent_tokens < policy.keep_recent_tokens && within_row_cap {
             retained.insert(index);
             recent_tokens = recent_tokens.saturating_add(raw_tokens);
             recent_rows = recent_rows.saturating_add(group_rows);
         }
-    }
-    let mut result = ContextPlan {
-        summary_work: Vec::new(),
-    };
-    if !force
-        && estimated_tokens <= policy.trigger_tokens
-        && visible_rows <= ACTIVE_WINDOW_TRIGGER_ROWS
-    {
-        return Ok(result);
     }
 
     let old_active = previous_active(snapshot, checkpoint);
@@ -965,12 +990,26 @@ pub fn plan(
     }
     selected.extend(head);
     selected.reverse();
-    let history: Vec<_> = selected
+    let mut history: Vec<_> = selected
         .iter()
         .flat_map(|unit| snapshot.items[unit.start..=unit.end].iter())
         .filter(|item| replayed(item))
         .cloned()
         .collect();
+    // Never summarize only items *before* an archived gap (e.g., `active.head`
+    // alone while everything after the gap is retained or narrowed out):
+    // `active_start` must be a covered item after the gap, so summarizing only
+    // the pre-gap prefix would free budget without recording a boundary and
+    // resurrect the archived gap on reload.
+    if let Some(last) = history.last() {
+        let last_pos = item_position(snapshot, &last.key)?;
+        if snapshot.items[last_pos + 1..current]
+            .iter()
+            .any(|item| active.is_archived(&item.key))
+        {
+            history.clear();
+        }
+    }
 
     let mut active_items = Vec::new();
     let mut active_input = 0usize;
@@ -2896,7 +2935,9 @@ mod tests {
 
         // Forced or eventual compaction preserves `active_start` and never walks back
         // into the 200 archived rows.
-        let planned = super::plan(&snap2, &checkpoint, &active2, &policy, true).unwrap();
+        let mut forced_policy = policy;
+        forced_policy.keep_recent_tokens = 0;
+        let planned = super::plan(&snap2, &checkpoint, &active2, &forced_policy, true).unwrap();
         assert_eq!(planned.summary_work.len(), 1);
         assert_eq!(planned.summary_work[0].active_start, None);
         let next =
@@ -3001,5 +3042,105 @@ mod tests {
             active_next_band.archived_items(),
             ACTIVE_WINDOW_STEP_ROWS * 2
         );
+    }
+
+    #[test]
+    fn token_truncated_opening_with_500_row_tail_never_resurrects_archived_exchange() {
+        let policy = real_policy(131_072, 0);
+        let budget = Some(policy.input_budget);
+        // 108k opening user message + 30k intervening exchange (archived by token truncation)
+        // + 499 ten-token history rows + 10-token current input.
+        let mut items = vec![
+            item(ContextItemKind::User, 1, 108_000),
+            item(ContextItemKind::User, 2, 15_000),
+            item(ContextItemKind::Assistant, 3, 15_000),
+        ];
+        items.extend(filler_rows(100, 499));
+        let current_id = 9_999;
+        items.push(item(ContextItemKind::User, current_id, 10));
+        let snap = snapshot(items, current_id);
+
+        let active = ActiveContext::select(&snap, &None, budget).unwrap();
+        assert!(active.is_truncated());
+        assert_eq!(active.head, Some(key(ContextItemKind::User, 1)));
+        assert!(active.is_archived(&key(ContextItemKind::User, 2)));
+        assert!(active.is_archived(&key(ContextItemKind::Assistant, 3)));
+
+        // Normal planning must not summarize only the pre-gap opening message.
+        let planned = super::plan(&snap, &None, &active, &policy, false).unwrap();
+        assert!(planned.summary_work.is_empty());
+
+        // Even if helper budget narrows so only the opening fits (with force=true),
+        // summarizing the pre-gap opening alone is forbidden because `active_start`
+        // cannot be placed past the archived gap.
+        let mut tight_helper = policy;
+        tight_helper.keep_recent_tokens = 0;
+        tight_helper.summary_input_budget =
+            super::summary::request_overhead_tokens(None).saturating_add(108_030);
+        let forced_tight = super::plan(&snap, &None, &active, &tight_helper, true).unwrap();
+        assert!(forced_tight.summary_work.is_empty());
+
+        // Defense-in-depth: a synthetic checkpoint covering only the opening without
+        // `active_start` would resurrect the archived exchange and is caught by `exposes_archived`.
+        let bad_checkpoint = Some(CheckpointPayload {
+            history: Some(CheckpointSection {
+                summary: "opening summary".into(),
+                covered: vec![key(ContextItemKind::User, 1)],
+                anchor: None,
+            }),
+            ..CheckpointPayload::default()
+        });
+        let bad_next_active = ActiveContext::select(&snap, &bad_checkpoint, budget).unwrap();
+        let bad_covered = HashSet::from([key(ContextItemKind::User, 1)]);
+        assert!(active.exposes_archived(&bad_next_active, &bad_covered));
+    }
+
+    #[test]
+    fn row_triggered_compaction_after_token_truncation_locks_archived_gap_with_active_start() {
+        let policy = real_policy(131_072, 0);
+        let budget = Some(policy.input_budget);
+        // 80k opening + 60k archived intervening exchange + 4,001 tiny (10-token) rows
+        // (80k + 40k = 120k <= 131k; visible_rows = 4,002 > ACTIVE_WINDOW_TRIGGER_ROWS).
+        let mut items = vec![
+            item(ContextItemKind::User, 1, 80_000),
+            item(ContextItemKind::User, 2, 30_000),
+            item(ContextItemKind::Assistant, 3, 30_000),
+        ];
+        items.extend(filler_rows(100, ACTIVE_WINDOW_TRIGGER_ROWS as u128));
+        let current_id = 90_000;
+        items.push(item(ContextItemKind::User, current_id, 10));
+        let snap = snapshot(items, current_id);
+
+        let active = ActiveContext::select(&snap, &None, budget).unwrap();
+        assert!(active.is_truncated());
+        assert_eq!(active.head, Some(key(ContextItemKind::User, 1)));
+        assert!(active.is_archived(&key(ContextItemKind::User, 2)));
+        assert!(active.is_archived(&key(ContextItemKind::Assistant, 3)));
+
+        // Because post-gap items are included in the history selection, compaction
+        // succeeds and sets `active_start` after the archived gap.
+        let planned = super::plan(&snap, &None, &active, &policy, false).unwrap();
+        assert_eq!(planned.summary_work.len(), 1);
+        let work = &planned.summary_work[0];
+        assert!(work.active_start.is_some());
+        let next = Some(complete_plan(&None, &planned, &["## Goal\nSummary".into()]).unwrap());
+        let reloaded = ActiveContext::select(&snap, &next, budget).unwrap();
+        let covered_set: HashSet<_> = next
+            .as_ref()
+            .unwrap()
+            .history
+            .as_ref()
+            .unwrap()
+            .covered
+            .iter()
+            .copied()
+            .collect();
+        assert!(!active.exposes_archived(&reloaded, &covered_set));
+        assert!(reloaded.is_archived(&key(ContextItemKind::User, 2)));
+        assert!(reloaded.is_archived(&key(ContextItemKind::Assistant, 3)));
+        let (messages, _) = super::project(&snap, &next, &reloaded).unwrap();
+        let rendered = Value::Array(messages).to_string();
+        assert!(!rendered.contains("\"item-2\""));
+        assert!(!rendered.contains("\"item-3\""));
     }
 }

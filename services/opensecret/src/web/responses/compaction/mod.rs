@@ -24,7 +24,7 @@ use crate::{
         constants::ACTIVE_WINDOW_TRIGGER_ROWS,
         context_builder::{
             load_instruction_messages, normalize_tool_call_ids_for_model, prompt_source_keys,
-            snapshot_from_metadata, snapshot_from_selected,
+            SnapshotBuilder,
         },
         context_observability::ContextMetrics,
         handlers::ResponsesCreateRequest,
@@ -459,6 +459,7 @@ fn candidate_reduces_prompt(
     original_rows: usize,
     next_rows: usize,
     policy: &CompactionPolicy,
+    billing_access: Option<ChatBillingAccess>,
     force: bool,
 ) -> bool {
     next_tokens < original_tokens
@@ -466,7 +467,8 @@ fn candidate_reduces_prompt(
             && original_rows > ACTIVE_WINDOW_TRIGGER_ROWS
             && next_rows < original_rows
             && next_tokens <= policy.trigger_tokens
-            && next_tokens <= policy.input_budget)
+            && next_tokens <= policy.input_budget
+            && validate_billing_before_helpers(billing_access, next_tokens).is_ok())
 }
 
 struct CandidateCheckpoint {
@@ -577,54 +579,103 @@ struct PromptSource<'a> {
 }
 
 impl PromptSource<'_> {
+    fn snapshot_builder<'a>(
+        &'a self,
+        checkpoint: &Option<CheckpointPayload>,
+    ) -> SnapshotBuilder<'a> {
+        SnapshotBuilder::new(
+            self.instructions.clone(),
+            self.instruction_tokens,
+            &self.source.items,
+            Some(self.user_key),
+            self.model,
+            self.reasoning_replay,
+            self.current_user,
+            self.current_response,
+            &self.source.active_response_uuids,
+            checkpoint,
+            false,
+        )
+    }
+
+    #[cfg(test)]
     fn build(
         &self,
         raw: Vec<crate::models::responses::RawThreadMessage>,
         checkpoint: &Option<CheckpointPayload>,
     ) -> Result<context::ContextSnapshot, ApiError> {
-        let mut snapshot = if raw.is_empty() {
-            snapshot_from_metadata(
-                self.instructions.clone(),
-                self.instruction_tokens,
-                &self.source.items,
-                self.model,
-                self.reasoning_replay,
-                self.current_user,
-                self.current_response,
-                &self.source.active_response_uuids,
-                checkpoint,
-            )?
-        } else {
-            snapshot_from_selected(
-                self.instructions.clone(),
-                self.instruction_tokens,
-                &self.source.items,
-                raw,
-                self.user_key,
-                self.model,
-                self.reasoning_replay,
-                self.current_user,
-                self.current_response,
-                &self.source.active_response_uuids,
-                checkpoint,
-            )?
-        };
+        let mut builder = self.snapshot_builder(checkpoint);
+        let mut by_key = std::collections::HashMap::with_capacity(raw.len());
+        for row in raw {
+            let kind = ContextItemKind::from_db_type(&row.message_type)
+                .ok_or(ApiError::InternalServerError)?;
+            by_key.insert(
+                ContextItemKey {
+                    kind,
+                    uuid: row.uuid,
+                },
+                row,
+            );
+        }
+        for item in &self.source.items {
+            if let Some(row) = by_key.remove(&item.key) {
+                builder.push_raw(item.key, &row)?;
+            }
+        }
+        let mut snapshot = builder.finish()?;
         snapshot.items.extend(self.incoming.iter().cloned());
         Ok(snapshot)
     }
-}
 
-fn load_source_items(
-    executor: &SummaryExecutor<'_>,
-    source: &CompactionSnapshot,
-    keys: &[ContextItemKey],
-) -> Result<Vec<crate::models::responses::RawThreadMessage>, DBError> {
-    executor
-        .budget
-        .sources
-        .lock()
-        .map_err(|_| DBError::CompactionError(CompactionError::InvalidSelection))?
-        .load(executor.state.db.as_ref(), source, keys)
+    /// Build a planning snapshot using only rows already validated in the
+    /// bounded response-local ciphertext cache (zero DB reads, zero clones).
+    fn build_from_cached(
+        &self,
+        executor: &SummaryExecutor<'_>,
+        uncovered: &HashSet<ContextItemKey>,
+        checkpoint: &Option<CheckpointPayload>,
+    ) -> Result<context::ContextSnapshot, ApiError> {
+        let mut builder = self.snapshot_builder(checkpoint);
+        {
+            let mut loader = executor
+                .budget
+                .sources
+                .lock()
+                .map_err(|_| ApiError::InternalServerError)?;
+            loader.retain(self.source, uncovered);
+            loader.visit_cached(self.source, |key, row| builder.push_raw(key, row))?;
+        }
+        let mut snapshot = builder.finish()?;
+        snapshot.items.extend(self.incoming.iter().cloned());
+        Ok(snapshot)
+    }
+
+    /// Hydrate requested `keys` (in chronological `source.items` order) by
+    /// streaming bounded DB batches straight into `SnapshotBuilder`, dropping
+    /// each batch's ciphertext before fetching the next.
+    fn build_streaming(
+        &self,
+        executor: &SummaryExecutor<'_>,
+        keys: &[ContextItemKey],
+        checkpoint: &Option<CheckpointPayload>,
+    ) -> Result<context::ContextSnapshot, source::BatchedLoadError<ApiError>> {
+        let mut builder = self.snapshot_builder(checkpoint);
+        {
+            let mut loader = executor.budget.sources.lock().map_err(|_| {
+                source::BatchedLoadError::Db(DBError::CompactionError(
+                    CompactionError::InvalidSelection,
+                ))
+            })?;
+            loader.load_batched(executor.state.db.as_ref(), self.source, keys, |key, row| {
+                builder.push_raw(key, row)
+            })?;
+        }
+        let mut snapshot = builder
+            .finish()
+            .map_err(source::BatchedLoadError::Consumer)?;
+        snapshot.items.extend(self.incoming.iter().cloned());
+        Ok(snapshot)
+    }
 }
 
 /// Both initial and post-tool starts use this preparation service. `incoming`
@@ -828,20 +879,12 @@ async fn prepare_prompt_inner(
         };
         // Validate fresh metadata before reuse. This state belongs to one logical
         // Response, including its initial preparation, retries and tool steps.
-        let cached = {
-            let mut loader = executor
-                .budget
-                .sources
-                .lock()
-                .map_err(|_| ApiError::InternalServerError)?;
-            loader.retain(&source, &uncovered);
-            loader.cached(&source)
-        };
-        let mut snapshot = input.build(cached, &checkpoint)?;
+        let mut snapshot = input.build_from_cached(executor, &uncovered, &checkpoint)?;
         let active = ActiveContext::select(&snapshot, &checkpoint, window)
             .map_err(|_| ApiError::InternalServerError)?;
-        let planning_tokens = context::estimate_tokens(&snapshot, &checkpoint, &active).ok();
-        let planning_rows = context::visible_active_rows(&snapshot, &checkpoint, &active).ok();
+        let planning_stats = context::inspect_projection(&snapshot, &checkpoint, &active).ok();
+        let planning_tokens = planning_stats.map(|stats| stats.estimated_tokens);
+        let planning_rows = planning_stats.map(|stats| stats.visible_rows);
         tracing::debug!(
             event = "responses.compaction.active_context",
             source_items = snapshot.items.len(),
@@ -969,15 +1012,26 @@ async fn prepare_prompt_inner(
                     .map(|item| item.key),
             )
             .collect();
+        // Keep cached suffix estimates without asking the DB for that suffix.
+        let cached_keys = executor
+            .budget
+            .sources
+            .lock()
+            .map_err(|_| ApiError::InternalServerError)?
+            .cached_keys(&source);
         let keys: Vec<_> = source
             .items
             .iter()
             .map(|item| item.key)
-            .filter(|key| uncovered.contains(key) && selected.contains(key))
+            .filter(|key| {
+                uncovered.contains(key) && (selected.contains(key) || cached_keys.contains(key))
+            })
             .collect();
-        let raw = match load_source_items(executor, &source, &keys) {
-            Ok(raw) => raw,
-            Err(DBError::CompactionError(CompactionError::InvalidSelection)) => {
+        snapshot = match input.build_streaming(executor, &keys, &checkpoint) {
+            Ok(snapshot) => snapshot,
+            Err(source::BatchedLoadError::Db(DBError::CompactionError(
+                CompactionError::InvalidSelection,
+            ))) => {
                 match attempt::source_race_action(
                     &mut source_races,
                     MAX_SOURCE_RACE_RETRIES,
@@ -996,29 +1050,16 @@ async fn prepare_prompt_inner(
                 );
                 continue;
             }
-            Err(_) => return Err(ApiError::InternalServerError),
+            Err(source::BatchedLoadError::Consumer(error)) => return Err(error),
+            Err(source::BatchedLoadError::Db(_)) => return Err(ApiError::InternalServerError),
         };
-        // Keep cached suffix estimates without asking the DB for that suffix.
-        let mut raw_by_key = executor
-            .budget
-            .sources
-            .lock()
-            .map_err(|_| ApiError::InternalServerError)?
-            .cached(&source)
-            .into_iter()
-            .map(|row| ((row.message_type.clone(), row.uuid), row))
-            .collect::<std::collections::HashMap<_, _>>();
-        for row in raw {
-            raw_by_key.insert((row.message_type.clone(), row.uuid), row);
-        }
-        snapshot = input.build(raw_by_key.into_values().collect(), &checkpoint)?;
         if !plan.summary_work.is_empty() {
             validate_required_input(&snapshot, &policy)?;
         }
-        let mut original_tokens = context::estimate_tokens(&snapshot, &checkpoint, &active)
+        let original_stats = context::inspect_projection(&snapshot, &checkpoint, &active)
             .map_err(|_| ApiError::InternalServerError)?;
-        let original_rows = context::visible_active_rows(&snapshot, &checkpoint, &active)
-            .map_err(|_| ApiError::InternalServerError)?;
+        let mut original_tokens = original_stats.estimated_tokens;
+        let original_rows = original_stats.visible_rows;
         if !plan.summary_work.is_empty() {
             match validate_billing_before_helpers(billing_access, original_tokens) {
                 Err(ApiError::FreeTokenLimitExceeded)
@@ -1034,9 +1075,11 @@ async fn prepare_prompt_inner(
                         input.current_user,
                         reasoning_replay,
                     );
-                    let raw = match load_source_items(executor, &source, &keys) {
-                        Ok(raw) => raw,
-                        Err(DBError::CompactionError(CompactionError::InvalidSelection)) => {
+                    snapshot = match input.build_streaming(executor, &keys, &checkpoint) {
+                        Ok(snapshot) => snapshot,
+                        Err(source::BatchedLoadError::Db(DBError::CompactionError(
+                            CompactionError::InvalidSelection,
+                        ))) => {
                             match attempt::source_race_action(
                                 &mut source_races,
                                 MAX_SOURCE_RACE_RETRIES,
@@ -1057,11 +1100,14 @@ async fn prepare_prompt_inner(
                             );
                             continue;
                         }
-                        Err(_) => return Err(ApiError::InternalServerError),
+                        Err(source::BatchedLoadError::Consumer(error)) => return Err(error),
+                        Err(source::BatchedLoadError::Db(_)) => {
+                            return Err(ApiError::InternalServerError)
+                        }
                     };
-                    snapshot = input.build(raw, &checkpoint)?;
-                    original_tokens = context::estimate_tokens(&snapshot, &checkpoint, &active)
-                        .map_err(|_| ApiError::InternalServerError)?;
+                    original_tokens = context::inspect_projection(&snapshot, &checkpoint, &active)
+                        .map_err(|_| ApiError::InternalServerError)?
+                        .estimated_tokens;
                     validate_billing_before_helpers(billing_access, original_tokens)?;
                 }
                 result => result?,
@@ -1133,21 +1179,26 @@ async fn prepare_prompt_inner(
             let next = Some(candidate.payload);
             let next_active = ActiveContext::select(&snapshot, &next, window)
                 .map_err(|_| ApiError::InternalServerError)?;
-            let next_tokens = context::estimate_tokens(&snapshot, &next, &next_active)
+            let next_stats = context::inspect_projection(&snapshot, &next, &next_active)
                 .map_err(|_| ApiError::InternalServerError)?;
-            let next_rows = context::visible_active_rows(&snapshot, &next, &next_active)
-                .map_err(|_| ApiError::InternalServerError)?;
+            let next_tokens = next_stats.estimated_tokens;
+            let next_rows = next_stats.visible_rows;
             let next = next.ok_or(ApiError::InternalServerError)?;
             let covered_items = covered_keys(&next);
+            let next_covered_set: HashSet<_> = covered_items.iter().copied().collect();
+            let exposes_archived = active.exposes_archived(&next_active, &next_covered_set);
             let urls = durable_urls(&snapshot, opened.as_ref(), &covered_items);
-            if !candidate_reduces_prompt(
-                original_tokens,
-                next_tokens,
-                original_rows,
-                next_rows,
-                &policy,
-                force,
-            ) {
+            if exposes_archived
+                || !candidate_reduces_prompt(
+                    original_tokens,
+                    next_tokens,
+                    original_rows,
+                    next_rows,
+                    &policy,
+                    billing_access,
+                    force,
+                )
+            {
                 executor.budget.remember_non_reducing(candidate.attempt)?;
                 non_reducing = true;
                 tracing::warn!(
@@ -1156,7 +1207,8 @@ async fn prepare_prompt_inner(
                     projected_tokens = next_tokens,
                     original_rows,
                     projected_rows = next_rows,
-                    "Responses summary would not reduce the prompt; keeping the current one"
+                    exposes_archived,
+                    "Responses summary would not safely reduce the prompt; keeping the current one"
                 );
             } else {
                 tracing::info!(
@@ -1282,11 +1334,10 @@ async fn prepare_prompt_inner(
         }
         let final_active = ActiveContext::select(&snapshot, &final_checkpoint, window)
             .map_err(|_| ApiError::InternalServerError)?;
-        let estimated_tokens =
-            context::estimate_tokens(&snapshot, &final_checkpoint, &final_active)
-                .map_err(|_| ApiError::InternalServerError)?;
-        let final_rows = context::visible_active_rows(&snapshot, &final_checkpoint, &final_active)
+        let final_stats = context::inspect_projection(&snapshot, &final_checkpoint, &final_active)
             .map_err(|_| ApiError::InternalServerError)?;
+        let estimated_tokens = final_stats.estimated_tokens;
+        let final_rows = final_stats.visible_rows;
         if published && force {
             // A provider rejection can reveal tokenizer undercount even when our
             // estimate fits. Finish the eligible forced sections before the one
@@ -1335,9 +1386,11 @@ async fn prepare_prompt_inner(
             input.current_user,
             reasoning_replay,
         );
-        let raw = match load_source_items(executor, &source, &keys) {
-            Ok(raw) => raw,
-            Err(DBError::CompactionError(CompactionError::InvalidSelection)) => {
+        let complete = match input.build_streaming(executor, &keys, &final_checkpoint) {
+            Ok(complete) => complete,
+            Err(source::BatchedLoadError::Db(DBError::CompactionError(
+                CompactionError::InvalidSelection,
+            ))) => {
                 match attempt::source_race_action(
                     &mut source_races,
                     MAX_SOURCE_RACE_RETRIES,
@@ -1356,9 +1409,9 @@ async fn prepare_prompt_inner(
                 );
                 continue;
             }
-            Err(_) => return Err(ApiError::InternalServerError),
+            Err(source::BatchedLoadError::Consumer(error)) => return Err(error),
+            Err(source::BatchedLoadError::Db(_)) => return Err(ApiError::InternalServerError),
         };
-        let complete = input.build(raw, &final_checkpoint)?;
         validate_required_input(&complete, &policy)?;
         let final_active = final_active
             .refit(&complete, &final_checkpoint, window)
@@ -2511,9 +2564,14 @@ mod tests {
     #[test]
     fn row_pressure_candidate_is_accepted_when_it_reduces_rows_within_budget() {
         let policy = CompactionPolicy::from_context_window(1_048_576, 0, 2_048);
-        // Token reduction always qualifies.
+        let paid = Some(ChatBillingAccess::for_tests(true, false));
+        let free = Some(ChatBillingAccess::for_tests(true, true));
+        // Token reduction always qualifies (including on Free accounts).
         assert!(candidate_reduces_prompt(
-            900_000, 100_000, 2_000, 200, &policy, false
+            900_000, 100_000, 2_000, 200, &policy, paid, false
+        ));
+        assert!(candidate_reduces_prompt(
+            25_000, 15_000, 2_000, 200, &policy, free, false
         ));
         // Below the row trigger, a token-increasing candidate is still rejected.
         assert!(!candidate_reduces_prompt(
@@ -2522,16 +2580,49 @@ mod tests {
             ACTIVE_WINDOW_TRIGGER_ROWS,
             200,
             &policy,
+            paid,
             false
         ));
         // Above the row trigger on ultra-tiny messages, reducing row pressure
-        // while staying within token budgets qualifies.
+        // while staying within token and account budgets qualifies.
         assert!(candidate_reduces_prompt(
             500,
             600,
             ACTIVE_WINDOW_TRIGGER_ROWS + 1,
             500,
             &policy,
+            paid,
+            false
+        ));
+        assert!(candidate_reduces_prompt(
+            19_501,
+            19_900,
+            ACTIVE_WINDOW_TRIGGER_ROWS + 1,
+            500,
+            &policy,
+            free,
+            false
+        ));
+        // A token-increasing row-pressure checkpoint must never push a Free
+        // account past its 20k token quota (which would turn an admissible
+        // request into HTTP 403 and persist an over-quota checkpoint).
+        assert!(!candidate_reduces_prompt(
+            19_501,
+            20_500,
+            ACTIVE_WINDOW_TRIGGER_ROWS + 1,
+            500,
+            &policy,
+            free,
+            false
+        ));
+        // The same increase is allowed for a paid account within model budgets.
+        assert!(candidate_reduces_prompt(
+            19_501,
+            20_500,
+            ACTIVE_WINDOW_TRIGGER_ROWS + 1,
+            500,
+            &policy,
+            paid,
             false
         ));
         // Forced (reactive token-overflow) compaction never accepts a token increase.
@@ -2541,6 +2632,7 @@ mod tests {
             ACTIVE_WINDOW_TRIGGER_ROWS + 1,
             500,
             &policy,
+            paid,
             true
         ));
         // A row-pressure candidate must never push tokens past trigger/budget.
@@ -2550,6 +2642,7 @@ mod tests {
             ACTIVE_WINDOW_TRIGGER_ROWS + 1,
             500,
             &policy,
+            paid,
             false
         ));
     }
