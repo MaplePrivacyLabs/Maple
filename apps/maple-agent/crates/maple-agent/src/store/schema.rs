@@ -314,11 +314,11 @@ CREATE INDEX tasks_parent ON tasks(parent_task_id) WHERE parent_task_id IS NOT N
 
 const SANDBOX_PROVIDERS_DDL: &str = r#"
 ALTER TABLE credentials
-  ADD COLUMN auth_kind TEXT NOT NULL DEFAULT 'user' CHECK (auth_kind IN ('user', 'managed_work_host'));
+  ADD COLUMN auth_kind TEXT NOT NULL DEFAULT 'user' CONSTRAINT credentials_auth_kind_check CHECK (auth_kind IN ('user', 'managed_work_host'));
 
 CREATE TABLE sandbox_provider_credentials (
   account_id    INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-  provider_kind TEXT NOT NULL CHECK (provider_kind IN ('exe_dev', 'tinfoil_bunker')),
+  provider_kind TEXT NOT NULL CHECK (length(provider_kind) > 0 AND length(provider_kind) <= 64),
   generation    TEXT NOT NULL CHECK (length(generation) = 32),
   revision      INTEGER NOT NULL CHECK (revision >= 0),
   payload       BLOB CHECK (payload IS NULL OR (length(payload) > 0 AND length(payload) <= 65536)),
@@ -328,7 +328,7 @@ CREATE TABLE sandbox_provider_credentials (
 
 CREATE TABLE sandbox_provider_resources (
   account_id         INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-  provider_kind      TEXT NOT NULL CHECK (provider_kind IN ('exe_dev', 'tinfoil_bunker')),
+  provider_kind      TEXT NOT NULL CHECK (length(provider_kind) > 0 AND length(provider_kind) <= 64),
   resource_key       TEXT NOT NULL CHECK (length(resource_key) > 0 AND length(resource_key) <= 256),
   display_name       TEXT NOT NULL CHECK (length(display_name) > 0 AND length(display_name) <= 128),
   region             TEXT,

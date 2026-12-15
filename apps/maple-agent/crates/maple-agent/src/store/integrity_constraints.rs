@@ -133,7 +133,10 @@ const CONSTRAINTS: &[Constraints] = &[
         finding: IntegrityTable::SandboxProviderCredentials,
         removed: None,
         checks: &[
-            (7, "provider_kind IN ('exe_dev', 'tinfoil_bunker')"),
+            (
+                7,
+                "length(provider_kind) > 0 AND length(provider_kind) <= 64",
+            ),
             (7, "length(generation) = 32"),
             (7, "revision >= 0"),
             (
@@ -147,7 +150,10 @@ const CONSTRAINTS: &[Constraints] = &[
         finding: IntegrityTable::SandboxProviderResources,
         removed: None,
         checks: &[
-            (7, "provider_kind IN ('exe_dev', 'tinfoil_bunker')"),
+            (
+                7,
+                "length(provider_kind) > 0 AND length(provider_kind) <= 64",
+            ),
             (
                 7,
                 "length(resource_key) > 0 AND length(resource_key) <= 256",

@@ -174,19 +174,23 @@ impl Manager {
         cred: Option<&ExeDevCredential>,
         account_label: Option<String>,
     ) -> SandboxProviderStatus {
+        let resolved_label =
+            account_label.or_else(|| cred.and_then(|c| c.account_label().map(str::to_owned)));
         SandboxProviderStatus {
             provider_kind: SandboxProviderKind::ExeDev,
             capabilities: exe_dev_capabilities(),
-            connected: cred.is_some(),
+            connected: cred.is_some_and(ExeDevCredential::is_verified),
             auth_mode: cred.map(|c| c.auth_mode().to_owned()),
-            account_label,
+            account_label: resolved_label,
             setup_public_key: cred.and_then(|c| c.public_key_openssh().map(str::to_owned)),
             setup_url: Some(SECURITY_SETTINGS_URL.to_owned()),
         }
     }
 
     fn sandbox_api_url(&self) -> Option<String> {
-        if let Ok(override_url) = std::env::var("MAPLE_SANDBOX_API_URL") {
+        if crate::profile::PROFILE != "prod"
+            && let Ok(override_url) = std::env::var("MAPLE_SANDBOX_API_URL")
+        {
             let trimmed = override_url.trim();
             if !trimmed.is_empty() {
                 return Some(trimmed.to_owned());
@@ -198,6 +202,21 @@ impl Manager {
         } else {
             None
         }
+    }
+
+    async fn resolve_bootstrap_config(
+        &self,
+        api_url: Option<String>,
+    ) -> Result<BootstrapConfig, String> {
+        let allow_env_overrides = crate::profile::PROFILE != "prod";
+        let mut cfg = BootstrapConfig::from_env_for_profile(api_url, allow_env_overrides)?;
+        if cfg.tarball_url.is_some() {
+            return Ok(cfg);
+        }
+        let (url, sha256) = fetch_and_verify_linux_release().await?;
+        cfg.tarball_url = Some(url);
+        cfg.tarball_sha256 = Some(sha256);
+        Ok(cfg)
     }
 
     pub async fn dispatch(self: &Arc<Self>, request: Request) -> Result<serde_json::Value, String> {
@@ -277,9 +296,10 @@ impl Manager {
 
     pub async fn exe_save_token(&self, raw_token: &str) -> Result<SandboxProviderStatus, String> {
         let (_user_id, account) = self.current_account()?;
-        let cred = ExeDevCredential::from_exe1_token(raw_token)?;
+        let mut cred = ExeDevCredential::from_exe1_token(raw_token)?;
         let provider = self.build_exe_provider(cred.clone())?;
         let label = provider.verify_credentials().await?;
+        cred.mark_verified(Some(label.clone()));
         let payload = cred.to_secret_payload()?;
         let store = self.database()?;
         store
@@ -300,11 +320,22 @@ impl Manager {
         let (_user_id, account) = self.current_account()?;
         match kind {
             SandboxProviderKind::ExeDev => {
-                let cred = self
+                let mut cred = self
                     .load_exe_credential(account)?
                     .ok_or_else(|| "exe.dev is not configured yet.".to_owned())?;
                 let provider = self.build_exe_provider(cred.clone())?;
                 let label = provider.verify_credentials().await?;
+                cred.mark_verified(Some(label.clone()));
+                let payload = cred.to_secret_payload()?;
+                let store = self.database()?;
+                store
+                    .save_sandbox_provider_credentials(
+                        account,
+                        SandboxProviderKind::ExeDev,
+                        payload,
+                        chrono::Utc::now().timestamp_millis(),
+                    )
+                    .map_err(|error| format!("Could not save verified exe.dev state: {error}"))?;
                 Ok(Self::exe_status_from_cred(Some(&cred), Some(label)))
             }
             SandboxProviderKind::TinfoilBunker => {
@@ -337,7 +368,7 @@ impl Manager {
         let mut sync_error = None;
         let mut live_by_key: HashMap<String, ProviderResourceSnapshot> = HashMap::new();
 
-        if let Some(cred) = exe_cred.as_ref() {
+        if let Some(cred) = exe_cred.as_ref().filter(|c| c.is_verified()) {
             match self.build_exe_provider(cred.clone()) {
                 Ok(provider) => {
                     match tokio::time::timeout(LIST_TIMEOUT, provider.list_resources()).await {
@@ -354,9 +385,7 @@ impl Manager {
                                     .into_iter()
                                     .map(|r| (r.resource_key.clone(), r))
                                     .collect();
-                            let mut seen_keys = HashSet::new();
                             for snap in live_list {
-                                seen_keys.insert(snap.resource_key.clone());
                                 let display_name = existing_by_key
                                     .get(&snap.resource_key)
                                     .map(|r| r.display_name.clone())
@@ -381,16 +410,6 @@ impl Manager {
                                     now_ms,
                                 );
                                 live_by_key.insert(snap.resource_key.clone(), snap);
-                            }
-                            // Drop locally cached rows that no longer exist on exe.dev.
-                            for key in existing_by_key.keys() {
-                                if !seen_keys.contains(key) {
-                                    let _ = store.delete_sandbox_provider_resource(
-                                        account,
-                                        SandboxProviderKind::ExeDev,
-                                        key,
-                                    );
-                                }
                             }
                         }
                         Ok(Err(error)) => sync_error = Some(error),
@@ -499,7 +518,7 @@ impl Manager {
             .wait_for_ssh_ready(&snapshot.resource_key, SSH_READY_TIMEOUT)
             .await?;
         let api_url = self.sandbox_api_url();
-        let install_cfg = BootstrapConfig::from_env(api_url.clone());
+        let install_cfg = self.resolve_bootstrap_config(api_url.clone()).await?;
         let install_script = build_install_script(&install_cfg)?;
         let install_out = provider
             .exec_guest(&snapshot.resource_key, &install_script, INSTALL_TIMEOUT)
@@ -548,7 +567,10 @@ impl Manager {
         let store = self.database()?;
         let saved = store
             .sandbox_provider_resource(account, req.provider_kind, &req.resource_key)
-            .map_err(|error| format!("Could not read saved cloud computer: {error}"))?;
+            .map_err(|error| format!("Could not read saved cloud computer: {error}"))?
+            .ok_or_else(|| {
+                "Cloud computer not found in local account; refresh and try again.".to_owned()
+            })?;
 
         match req.action {
             SandboxAction::Pause => {
@@ -587,7 +609,9 @@ impl Manager {
                 let _ = provider
                     .exec_guest(&req.resource_key, &drain, DRAIN_TIMEOUT)
                     .await;
-                let install_cfg = BootstrapConfig::from_env(self.sandbox_api_url());
+                let install_cfg = self
+                    .resolve_bootstrap_config(self.sandbox_api_url())
+                    .await?;
                 let install_script = build_install_script(&install_cfg)?;
                 let out = provider
                     .exec_guest(&req.resource_key, &install_script, INSTALL_TIMEOUT)
@@ -619,15 +643,7 @@ impl Manager {
             }
             SandboxAction::Reauthorize => {
                 let session = self.backend.remote_session(&user_id).await?;
-                let display_name = saved
-                    .as_ref()
-                    .map(|r| r.display_name.clone())
-                    .or_else(|| {
-                        vm_name_from_resource_key(&req.resource_key)
-                            .ok()
-                            .map(str::to_owned)
-                    })
-                    .unwrap_or_else(|| "Cloud computer".to_owned());
+                let display_name = saved.display_name.clone();
                 let api_url = self.sandbox_api_url();
                 let endpoint_id = self
                     .authorize_and_pair_guest(
@@ -661,10 +677,7 @@ impl Manager {
             SandboxAction::Delete => {
                 // Best-effort revoke active OpenSecret managed-host session(s)
                 // and local Iroh pairing before destroying the cloud VM.
-                if let Some(endpoint_id) = saved
-                    .as_ref()
-                    .and_then(|row| row.linked_endpoint_id.as_deref())
-                {
+                if let Some(endpoint_id) = saved.linked_endpoint_id.as_deref() {
                     if let Ok(session) = self.backend.remote_session(&user_id).await
                         && let Ok(sessions) = session.list_sessions().await
                     {
@@ -899,6 +912,65 @@ fn parse_last_json_line<T: for<'de> Deserialize<'de>>(stdout: &str) -> Result<T,
     serde_json::from_str(line).map_err(|error| error.to_string())
 }
 
+const STABLE_UPDATE_PUBLIC_KEYS: &[&str] = &[
+    "RWSEawHGDqhs8hlPvW08LCDXexMVkxqCtKhorNHTVpgMmYlls07md+mc",
+    "RWR3nhVL8nlVmwQBTSKl/dl6a0V3eseG260Be3/aYVb4+K8MgBfyOyN4",
+];
+
+async fn fetch_and_verify_linux_release() -> Result<(String, String), String> {
+    let feed_url_str = maple_agent::sandbox::bootstrap::DEFAULT_LINUX_MANIFEST_URL;
+    let feed_url = reqwest::Url::parse(feed_url_str)
+        .map_err(|e| format!("Invalid Linux update feed URL: {e}"))?;
+    if feed_url.scheme() != "https" {
+        return Err("Linux update feed URL must use https://.".into());
+    }
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("Could not initialize update feed client: {e}"))?;
+    let resp = client
+        .get(feed_url.clone())
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(|e| format!("Could not fetch Linux guest release manifest: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Linux guest release manifest returned HTTP {}.",
+            resp.status().as_u16()
+        ));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Could not read Linux guest release manifest: {e}"))?;
+    let keys: Vec<String> = if crate::profile::UPDATE_PUBLIC_KEYS.is_empty() {
+        STABLE_UPDATE_PUBLIC_KEYS
+            .iter()
+            .map(|k| (*k).to_owned())
+            .collect()
+    } else {
+        crate::profile::UPDATE_PUBLIC_KEYS
+            .iter()
+            .map(|k| (*k).to_owned())
+            .collect()
+    };
+    let verified = maple_agent_updater::manifest::verify_envelope(&bytes, &feed_url, &keys)
+        .map_err(|e| format!("Linux guest release manifest failed signature verification: {e}"))?;
+    let artifact = verified
+        .artifact(maple_agent_updater::Target::LinuxX86_64)
+        .map_err(|e| format!("Verified Linux guest manifest missing linux-x86_64 artifact: {e}"))?;
+    let artifact_url = verified
+        .artifact_url(maple_agent_updater::Target::LinuxX86_64)
+        .map_err(|e| format!("Verified Linux guest manifest has invalid artifact URL: {e}"))?;
+    if artifact_url.scheme() != "https" {
+        return Err("Verified Linux guest artifact URL must use https://.".into());
+    }
+    Ok((artifact_url.to_string(), artifact.sha256.clone()))
+}
+
 fn summarize_stderr(stderr: &str, stdout: &str) -> String {
     let source = if !stderr.trim().is_empty() {
         stderr
@@ -911,8 +983,10 @@ fn summarize_stderr(stderr: &str, stdout: &str) -> String {
     }
     let last_lines: Vec<&str> = trimmed.lines().rev().take(4).collect();
     let joined: String = last_lines.into_iter().rev().collect::<Vec<_>>().join(" | ");
-    if joined.len() > 280 {
-        format!("{}…", &joined[..280])
+    let mut chars = joined.chars();
+    let truncated: String = chars.by_ref().take(280).collect();
+    if chars.next().is_some() {
+        format!("{truncated}…")
     } else {
         joined
     }
@@ -1015,9 +1089,10 @@ mod tests {
         let remote = RemoteManager::new(Arc::clone(&backend), events, receipts);
         let manager = Arc::new(Manager::new(backend, remote).with_exe_exec_url(exec_url));
 
-        // 1. Generate exe0 keypair — public key returned, secret stays in SQLite.
+        // 1. Generate exe0 keypair — public key returned, secret stays in SQLite,
+        //    not yet reported as connected until verified against exe.dev.
         let status = manager.exe_init_key(false).unwrap();
-        assert!(status.connected);
+        assert!(!status.connected);
         assert_eq!(status.auth_mode.as_deref(), Some("exe0_key"));
         assert!(
             status
@@ -1026,11 +1101,12 @@ mod tests {
                 .is_some_and(|pk| pk.starts_with("ssh-ed25519 "))
         );
 
-        // 2. Verify provider sends Bearer exe0.<sshsig> and parses account label.
+        // 2. Verify provider sends Bearer exe0.<sshsig>, marks verified, and parses account label.
         let verified = manager
             .verify_provider(SandboxProviderKind::ExeDev)
             .await
             .unwrap();
+        assert!(verified.connected);
         assert_eq!(verified.account_label.as_deref(), Some("tester@maple.ai"));
         assert!(
             mock_state
@@ -1041,8 +1117,12 @@ mod tests {
                 .any(|h| h.starts_with("Bearer exe0."))
         );
 
-        // 3. List filters to `maple-work` tag and persists into SQLite.
+        // 3. List filters to `maple-work` tag, persists into SQLite, and preserves account_label.
         let listed = manager.list().await.unwrap();
+        assert_eq!(
+            listed.providers[0].account_label.as_deref(),
+            Some("tester@maple.ai")
+        );
         assert_eq!(listed.computers.len(), 1);
         assert_eq!(listed.computers[0].resource_key, "pool-1:work-box");
         assert_eq!(
@@ -1050,6 +1130,18 @@ mod tests {
             Some("US East")
         );
         assert_eq!(listed.computers[0].power_state, ProviderPowerState::Running);
+
+        // Unknown resource_key must be refused before issuing provider mutations.
+        assert!(
+            manager
+                .action(SandboxActionRequest {
+                    provider_kind: SandboxProviderKind::ExeDev,
+                    resource_key: "pool-1:unknown-vm".into(),
+                    action: SandboxAction::Delete,
+                })
+                .await
+                .is_err()
+        );
 
         // 4. Pause, Resume (cold_booted), and Delete round-trip cleanly.
         manager
@@ -1098,6 +1190,14 @@ mod tests {
         );
 
         server_handle.abort();
+    }
+
+    #[test]
+    fn summarize_stderr_truncates_multibyte_utf8_safely() {
+        let systemd_err = format!("{}● ‘maple-work-host.service’ failed…", "a".repeat(279));
+        let summary = summarize_stderr(&systemd_err, "");
+        assert!(summary.ends_with('…'));
+        assert_eq!(summary.chars().count(), 281);
     }
 
     /// Full live end-to-end Dev qualification against `https://exe.dev/exec`

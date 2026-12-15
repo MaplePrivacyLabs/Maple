@@ -60,9 +60,16 @@ pub enum ExeDevCredential {
         private_key_hex: Zeroizing<String>,
         /// OpenSSH public key line (`ssh-ed25519 <base64> maple-work`).
         public_key_openssh: String,
+        /// Becomes `true` only after `verify_credentials` succeeds against exe.dev.
+        #[serde(default)]
+        verified: bool,
+        #[serde(default)]
+        account_label: Option<String>,
     },
     Exe1Token {
         token: Zeroizing<String>,
+        #[serde(default)]
+        account_label: Option<String>,
     },
 }
 
@@ -101,6 +108,8 @@ impl ExeDevCredential {
         Ok(Self::Exe0Key {
             private_key_hex,
             public_key_openssh,
+            verified: false,
+            account_label: None,
         })
     }
 
@@ -116,7 +125,43 @@ impl ExeDevCredential {
         }
         Ok(Self::Exe1Token {
             token: Zeroizing::new(trimmed.to_owned()),
+            account_label: None,
         })
+    }
+
+    pub fn is_verified(&self) -> bool {
+        match self {
+            Self::Exe0Key { verified, .. } => *verified,
+            Self::Exe1Token { .. } => true,
+        }
+    }
+
+    pub fn account_label(&self) -> Option<&str> {
+        match self {
+            Self::Exe0Key { account_label, .. } | Self::Exe1Token { account_label, .. } => {
+                account_label.as_deref()
+            }
+        }
+    }
+
+    pub fn mark_verified(&mut self, label: Option<String>) {
+        match self {
+            Self::Exe0Key {
+                verified,
+                account_label,
+                ..
+            } => {
+                *verified = true;
+                if label.is_some() {
+                    *account_label = label;
+                }
+            }
+            Self::Exe1Token { account_label, .. } => {
+                if label.is_some() {
+                    *account_label = label;
+                }
+            }
+        }
     }
 
     pub fn auth_mode(&self) -> &'static str {
@@ -141,14 +186,22 @@ impl ExeDevCredential {
             Self::Exe0Key {
                 private_key_hex,
                 public_key_openssh,
+                verified,
+                account_label,
             } => serde_json::json!({
                 "mode": "exe0_key",
                 "private_key_hex": private_key_hex.as_str(),
                 "public_key_openssh": public_key_openssh,
+                "verified": verified,
+                "account_label": account_label,
             }),
-            Self::Exe1Token { token } => serde_json::json!({
+            Self::Exe1Token {
+                token,
+                account_label,
+            } => serde_json::json!({
                 "mode": "exe1_token",
                 "token": token.as_str(),
+                "account_label": account_label,
             }),
         };
         let encoded = serde_json::to_string(&json)
@@ -171,7 +224,7 @@ impl ExeDevCredential {
                 let seed = decode_32_hex(private_key_hex.as_str())?;
                 mint_exe0_token(&seed, now_unix_secs + EXE0_TOKEN_TTL_SECS, MAPLE_WORK_TAG)
             }
-            Self::Exe1Token { token } => Ok(token.clone()),
+            Self::Exe1Token { token, .. } => Ok(token.clone()),
         }
     }
 }
@@ -410,6 +463,29 @@ impl ExeDevProvider {
                 resource_key,
                 out.stderr.trim()
             );
+        }
+        Ok(())
+    }
+
+    async fn ensure_managed_vm_for_exe1(&self, resource_key: &str) -> Result<(), String> {
+        if !matches!(self.credential, ExeDevCredential::Exe1Token { .. }) {
+            return Ok(());
+        }
+        let vm_name = vm_name_from_resource_key(resource_key)?;
+        let expected_pool = resource_key.split_once(':').map(|(pool, _)| pool);
+        let listed = self.list_resources().await?;
+        let matched = listed.iter().any(|snap| {
+            snap.vm_name == vm_name
+                && snap.tags.iter().any(|t| t == MAPLE_WORK_TAG)
+                && match expected_pool {
+                    Some(pool) => snap.pool_id.as_deref() == Some(pool),
+                    None => true,
+                }
+        });
+        if !matched {
+            return Err(format!(
+                "Refusing to mutate `{vm_name}`: VM is not a Maple-managed (`{MAPLE_WORK_TAG}`) VM in the expected pool."
+            ));
         }
         Ok(())
     }
@@ -782,6 +858,7 @@ impl SandboxProvider for ExeDevProvider {
     }
 
     async fn pause_resource(&self, resource_key: &str) -> Result<(), String> {
+        self.ensure_managed_vm_for_exe1(resource_key).await?;
         let vm_name = vm_name_from_resource_key(resource_key)?;
         let resp = self
             .exec_raw(&format!("pause {vm_name} --json"), Duration::from_secs(60))
@@ -790,6 +867,7 @@ impl SandboxProvider for ExeDevProvider {
     }
 
     async fn resume_resource(&self, resource_key: &str) -> Result<ResumeOutcome, String> {
+        self.ensure_managed_vm_for_exe1(resource_key).await?;
         let vm_name = vm_name_from_resource_key(resource_key)?;
         let resp = self
             .exec_raw(&format!("resume {vm_name} --json"), Duration::from_secs(60))
@@ -807,6 +885,7 @@ impl SandboxProvider for ExeDevProvider {
     }
 
     async fn restart_resource(&self, resource_key: &str) -> Result<(), String> {
+        self.ensure_managed_vm_for_exe1(resource_key).await?;
         let vm_name = vm_name_from_resource_key(resource_key)?;
         let resp = self
             .exec_raw(
@@ -822,10 +901,28 @@ impl SandboxProvider for ExeDevProvider {
 
     async fn delete_resource(&self, resource_key: &str) -> Result<(), String> {
         let vm_name = vm_name_from_resource_key(resource_key)?;
+        if matches!(self.credential, ExeDevCredential::Exe1Token { .. }) {
+            let expected_pool = resource_key.split_once(':').map(|(pool, _)| pool);
+            let resp = self.exec_raw("ls --json", Duration::from_secs(20)).await?;
+            resp.require_ok("ls")?;
+            let all = parse_ls_json(&resp.stdout, None)?;
+            if let Some(found) = all.iter().find(|snap| snap.vm_name == vm_name) {
+                let is_maple = found.tags.iter().any(|t| t == MAPLE_WORK_TAG);
+                let pool_ok = expected_pool.is_none_or(|p| found.pool_id.as_deref() == Some(p));
+                if !is_maple || !pool_ok {
+                    return Err(format!(
+                        "Refusing to delete `{vm_name}`: VM is not a Maple-managed (`{MAPLE_WORK_TAG}`) VM in the expected pool."
+                    ));
+                }
+            }
+        }
         let resp = self
             .exec_raw(&format!("rm {vm_name} --json"), Duration::from_secs(60))
             .await?;
-        if is_rm_not_found(&resp) {
+        if resp.http_status == 401 || resp.http_status == 403 {
+            return resp.require_ok("rm");
+        }
+        if resp.http_status == 200 && is_rm_not_found(&resp) {
             return Ok(());
         }
         resp.require_ok("rm")
@@ -837,6 +934,7 @@ impl SandboxProvider for ExeDevProvider {
         script: &str,
         timeout: Duration,
     ) -> Result<GuestExecOutput, String> {
+        self.ensure_managed_vm_for_exe1(resource_key).await?;
         let vm_name = vm_name_from_resource_key(resource_key)?;
         let encoded = B64_STD.encode(script.as_bytes());
         let cmd = format!("ssh {vm_name} \"echo {encoded} | base64 -d | bash\"");
@@ -1061,5 +1159,19 @@ mod tests {
         assert!(validate_vm_name("bad;rm -rf /").is_err());
         assert!(validate_vm_name("-leading").is_err());
         assert!(validate_vm_name("UPPER").is_err());
+    }
+
+    #[test]
+    fn exe0_credential_starts_unverified_and_tracks_verification_and_label() {
+        let mut cred = ExeDevCredential::generate_exe0().unwrap();
+        assert!(!cred.is_verified());
+        assert_eq!(cred.account_label(), None);
+        cred.mark_verified(Some("dev@maple.ai".into()));
+        assert!(cred.is_verified());
+        assert_eq!(cred.account_label(), Some("dev@maple.ai"));
+        let roundtrip =
+            ExeDevCredential::from_secret_payload(&cred.to_secret_payload().unwrap()).unwrap();
+        assert!(roundtrip.is_verified());
+        assert_eq!(roundtrip.account_label(), Some("dev@maple.ai"));
     }
 }

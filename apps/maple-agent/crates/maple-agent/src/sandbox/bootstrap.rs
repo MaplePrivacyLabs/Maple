@@ -29,20 +29,54 @@ pub struct BootstrapConfig {
 
 impl BootstrapConfig {
     /// Load optional dev/test overrides from controller environment variables.
-    pub fn from_env(api_url: Option<String>) -> Self {
+    ///
+    /// Packaged `prod` builds pass `allow_env_overrides = false` so env vars
+    /// can never redirect guest package downloads. When an explicit tarball URL
+    /// override is supplied in non-prod builds, a valid 64-char hex SHA-256 is
+    /// required via `MAPLE_SANDBOX_LINUX_TARBALL_SHA256` (fail closed on missing
+    /// or malformed digests).
+    pub fn from_env_for_profile(
+        api_url: Option<String>,
+        allow_env_overrides: bool,
+    ) -> Result<Self, String> {
+        if !allow_env_overrides {
+            return Ok(Self {
+                api_url,
+                tarball_url: None,
+                tarball_sha256: None,
+            });
+        }
         let tarball_url = std::env::var("MAPLE_SANDBOX_LINUX_TARBALL_URL")
             .ok()
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
-        let tarball_sha256 = std::env::var("MAPLE_SANDBOX_LINUX_TARBALL_SHA256")
+        let raw_sha = std::env::var("MAPLE_SANDBOX_LINUX_TARBALL_SHA256")
             .ok()
             .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
-        Self {
+            .filter(|s| !s.is_empty());
+        let tarball_sha256 = match raw_sha {
+            Some(sha) => {
+                if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(
+                        "MAPLE_SANDBOX_LINUX_TARBALL_SHA256 must be a 64-character hex SHA-256 digest."
+                            .into(),
+                    );
+                }
+                Some(sha)
+            }
+            None => None,
+        };
+        if tarball_url.is_some() && tarball_sha256.is_none() {
+            return Err(
+                "MAPLE_SANDBOX_LINUX_TARBALL_SHA256 is required when MAPLE_SANDBOX_LINUX_TARBALL_URL is set."
+                    .into(),
+            );
+        }
+        Ok(Self {
             api_url,
             tarball_url,
             tarball_sha256,
-        }
+        })
     }
 }
 
@@ -61,71 +95,91 @@ pub fn shell_quote(value: &str) -> String {
     out
 }
 
-fn validate_https_url(url: &str) -> Result<&str, String> {
+fn validate_https_api_url(url: &str) -> Result<&str, String> {
     let trimmed = url.trim();
     if !trimmed.starts_with("https://")
-        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        || trimmed.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(
+                    c,
+                    '$' | '`'
+                        | '"'
+                        | '\''
+                        | '\\'
+                        | ';'
+                        | '|'
+                        | '&'
+                        | '<'
+                        | '>'
+                        | '('
+                        | ')'
+                        | '?'
+                        | '#'
+                )
+        })
     {
-        return Err("Sandbox package/API URL must be a valid https:// URL.".into());
+        return Err("Sandbox API URL must be a valid https:// base URL.".into());
     }
     Ok(trimmed)
 }
 
+fn validate_https_download_url(url: &str) -> Result<&str, String> {
+    let trimmed = url.trim();
+    // Always interpolated via `shell_quote(clean_url)` so `&` in signed
+    // query parameters (`?sv=...&sig=...`) is safely single-quoted, while
+    // shell/control metacharacters remain rejected.
+    if !trimmed.starts_with("https://")
+        || trimmed.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(
+                    c,
+                    '$' | '`' | '"' | '\'' | '\\' | ';' | '|' | '<' | '>' | '(' | ')'
+                )
+        })
+    {
+        return Err("Sandbox package URL must be a valid https:// URL.".into());
+    }
+    Ok(trimmed)
+}
+
+fn validate_sha256_hex(sha: &str) -> Result<String, String> {
+    let lower = sha.trim().to_ascii_lowercase();
+    if lower.len() != 64 || !lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Sandbox package SHA-256 digest must be 64 hex characters.".into());
+    }
+    Ok(lower)
+}
+
 /// Build the in-VM install/upgrade script for `exe.dev` (`exeuntu` Linux `x86_64`).
-/// Downloads via HTTPS inside the VM, verifies SHA-256, atomically swaps
+/// Downloads via HTTPS (with `--proto =https --proto-redir =https`) using the
+/// controller-verified package URL and SHA-256 digest, atomically swaps
 /// `$HOME/.local/share/maple-work/current`, and writes (but does not yet enable)
 /// `/etc/systemd/system/maple-work-host.service`.
 pub fn build_install_script(config: &BootstrapConfig) -> Result<String, String> {
     let api_env_line = match config.api_url.as_deref() {
         Some(url) => {
-            let clean = validate_https_url(url)?;
+            let clean = validate_https_api_url(url)?;
             format!("Environment=\"MAPLE_API_URL={clean}\"\n")
         }
         None => String::new(),
     };
 
-    let fetch_block = if let Some(url) = config.tarball_url.as_deref() {
-        let clean_url = validate_https_url(url)?;
-        let sha_check = match config.tarball_sha256.as_deref() {
-            Some(sha) => format!(
-                "printf '%s  %s\\n' {} \"$ARCHIVE\" | sha256sum -c - >&2\n",
-                shell_quote(sha)
-            ),
-            None => String::new(),
-        };
-        format!(
-            "TARBALL_URL={}\nARCHIVE=\"$TMPDIR/maple-agent.tar.gz\"\ncurl -fsSL --retry 3 --connect-timeout 15 -o \"$ARCHIVE\" \"$TARBALL_URL\"\n{sha_check}",
-            shell_quote(clean_url)
-        )
-    } else {
-        format!(
-            r#"MANIFEST_URL={manifest}
-MANIFEST="$TMPDIR/latest.json"
-curl -fsSL --retry 3 --connect-timeout 15 -o "$MANIFEST" "$MANIFEST_URL"
-read -r TARBALL_URL EXPECTED_SHA < <(python3 -c '
-import json, sys, urllib.parse
-outer = json.load(open(sys.argv[1]))
-m = json.loads(outer["manifest"]) if isinstance(outer.get("manifest"), str) else outer
-plat = (
-    (m.get("artifacts") or {{}}).get("linux-x86_64")
-    or (m.get("downloads") or {{}}).get("linux-bundle")
-    or (m.get("platforms") or {{}}).get("linux-x86_64")
-    or m
-)
-raw_url = plat.get("url") or plat.get("tarball_url") or plat.get("path") or ""
-url = urllib.parse.urljoin(sys.argv[2], raw_url) if raw_url.startswith("/") else raw_url
-sha = (plat.get("sha256") or "").lower()
-if not url.startswith("https://") or len(sha) != 64:
-    raise SystemExit("invalid manifest entry")
-print(url, sha)
-' "$MANIFEST" "$MANIFEST_URL")
-ARCHIVE="$TMPDIR/maple-agent.tar.gz"
-curl -fsSL --retry 3 --connect-timeout 15 -o "$ARCHIVE" "$TARBALL_URL"
-printf '%s  %s\n' "$EXPECTED_SHA" "$ARCHIVE" | sha256sum -c - >&2
-"#,
-            manifest = shell_quote(DEFAULT_LINUX_MANIFEST_URL)
-        )
-    };
+    let clean_url =
+        validate_https_download_url(config.tarball_url.as_deref().ok_or_else(|| {
+            "Verified Linux package URL is required before installing into a cloud computer."
+                .to_owned()
+        })?)?;
+    let clean_sha = validate_sha256_hex(config.tarball_sha256.as_deref().ok_or_else(|| {
+        "Verified Linux package SHA-256 digest is required before installing into a cloud computer."
+            .to_owned()
+    })?)?;
+    let fetch_block = format!(
+        "TARBALL_URL={}\nARCHIVE=\"$TMPDIR/maple-agent.tar.gz\"\ncurl -fsSL --proto =https --proto-redir =https --retry 3 --connect-timeout 15 -o \"$ARCHIVE\" \"$TARBALL_URL\"\nprintf '%s  %s\\n' {} \"$ARCHIVE\" | sha256sum -c - >&2\n",
+        shell_quote(clean_url),
+        shell_quote(&clean_sha),
+    );
 
     let script = format!(
         r#"set -euo pipefail
@@ -201,7 +255,7 @@ pub fn build_prepare_managed_auth_script(
     let api_export = match api_url {
         Some(url) => format!(
             "export MAPLE_API_URL={}\n",
-            shell_quote(validate_https_url(url)?)
+            shell_quote(validate_https_api_url(url)?)
         ),
         None => String::new(),
     };
@@ -271,7 +325,7 @@ pub fn build_deliver_grant_script(
     let api_export = match api_url {
         Some(url) => format!(
             "export MAPLE_API_URL={}\n",
-            shell_quote(validate_https_url(url)?)
+            shell_quote(validate_https_api_url(url)?)
         ),
         None => String::new(),
     };
@@ -340,18 +394,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn install_script_stays_under_exec_cap_and_rejects_non_https() {
-        let default_script = build_install_script(&BootstrapConfig::default()).unwrap();
-        assert!(default_script.len() < MAX_EXEC_BODY_BYTES);
-        assert!(default_script.contains(DEFAULT_LINUX_MANIFEST_URL));
-        assert!(default_script.contains("sha256sum -c -"));
-        assert!(!default_script.contains("systemctl enable"));
+    fn install_script_requires_verified_https_url_and_sha256_and_rejects_shell_metachars() {
+        assert!(build_install_script(&BootstrapConfig::default()).is_err());
 
-        let bad = BootstrapConfig {
-            api_url: Some("http://insecure.example".into()),
-            ..Default::default()
+        let valid = BootstrapConfig {
+            api_url: Some("https://enclave.trymaple.ai".into()),
+            tarball_url: Some(
+                "https://updates.maple.ai/agent/stable/linux/maple.tar.gz?sv=2025&sig=abc".into(),
+            ),
+            tarball_sha256: Some("a".repeat(64)),
         };
-        assert!(build_install_script(&bad).is_err());
+        let script = build_install_script(&valid).unwrap();
+        assert!(script.len() < MAX_EXEC_BODY_BYTES);
+        assert!(script.contains("--proto =https --proto-redir =https"));
+        assert!(script.contains("sha256sum -c -"));
+        assert!(!script.contains("systemctl enable"));
+
+        let bad_http = BootstrapConfig {
+            api_url: Some("http://insecure.example".into()),
+            ..valid.clone()
+        };
+        assert!(build_install_script(&bad_http).is_err());
+
+        let bad_meta = BootstrapConfig {
+            api_url: Some("https://enclave.trymaple.ai/$(id)".into()),
+            ..valid.clone()
+        };
+        assert!(build_install_script(&bad_meta).is_err());
+
+        let bad_sha = BootstrapConfig {
+            tarball_sha256: Some("not-a-sha".into()),
+            ..valid
+        };
+        assert!(build_install_script(&bad_sha).is_err());
     }
 
     #[test]

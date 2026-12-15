@@ -784,7 +784,7 @@ impl RemoteScreen {
                     self.refresh_sandboxes(cx);
                 }
             } else {
-                self.check_cloud_computers_flag(true, cx);
+                self.check_cloud_computers_flag(false, cx);
             }
         } else {
             self.install_confirmation = None;
