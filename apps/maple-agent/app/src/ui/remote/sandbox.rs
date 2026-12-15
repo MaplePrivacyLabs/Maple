@@ -46,6 +46,10 @@ enum SandboxBusy {
 }
 
 pub(super) struct SandboxUiState {
+    /// UI-only gate from the `cloud_computers` feature flag (`None` until loaded;
+    /// fails closed so the Cloud computers section stays hidden when off or unreachable).
+    pub(super) feature_flag: Option<bool>,
+    flag_checking: bool,
     pub(super) providers: Vec<SandboxProviderStatus>,
     pub(super) computers: Vec<SandboxComputerView>,
     pub(super) loaded: bool,
@@ -95,6 +99,8 @@ impl SandboxUiState {
             )
         });
         Self {
+            feature_flag: None,
+            flag_checking: false,
             providers: Vec::new(),
             computers: Vec::new(),
             loaded: false,
@@ -111,7 +117,14 @@ impl SandboxUiState {
         }
     }
 
+    pub(super) fn is_enabled(&self) -> bool {
+        self.feature_flag == Some(true)
+    }
+
     pub(super) fn is_managed_endpoint(&self, endpoint_id: &str) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
         self.computers.iter().any(|c| {
             c.linked_endpoint_id
                 .as_deref()
@@ -143,8 +156,59 @@ impl SandboxUiState {
 }
 
 impl RemoteScreen {
+    /// Checks the UI-only `cloud_computers` feature flag for the signed-in account.
+    /// Fails closed (hidden) on error without surfacing an error banner, and retries
+    /// on the next screen activation or explicit refresh.
+    pub(super) fn check_cloud_computers_flag(&mut self, force: bool, cx: &mut Context<Self>) {
+        if self.sandbox.flag_checking {
+            return;
+        }
+        if !force && self.sandbox.feature_flag.is_some() {
+            return;
+        }
+        self.sandbox.flag_checking = true;
+        let backend = self.backend.clone();
+        let bridge = task::call(
+            &self.backend,
+            async move {
+                backend
+                    .sandbox_setting::<bool>("sandbox_feature_enabled", ())
+                    .await
+            },
+            cx,
+            move |screen, result, cx| {
+                screen.sandbox.flag_checking = false;
+                match result {
+                    Ok(true) => {
+                        let was_enabled = screen.sandbox.is_enabled();
+                        screen.sandbox.feature_flag = Some(true);
+                        if !was_enabled || !screen.sandbox.loaded || force {
+                            screen.refresh_sandboxes(cx);
+                        }
+                        cx.notify();
+                    }
+                    Ok(false) => {
+                        screen.sandbox.feature_flag = Some(false);
+                        screen.sandbox.providers.clear();
+                        screen.sandbox.computers.clear();
+                        screen.sandbox.loaded = false;
+                        screen.sandbox.error = None;
+                        screen.sandbox.notice = None;
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        log::debug!("Could not load cloud_computers feature flag: {error}");
+                        // Fail closed without disturbing an already-loaded section on transient
+                        // refresh errors; when unknown, stay None so the next visit retries.
+                    }
+                }
+            },
+        );
+        task::retain(&self.bridges, bridge);
+    }
+
     pub(super) fn refresh_sandboxes(&mut self, cx: &mut Context<Self>) {
-        if self.sandbox.is_busy() {
+        if !self.sandbox.is_enabled() || self.sandbox.is_busy() {
             return;
         }
         self.sandbox.busy = Some(SandboxBusy::Refreshing);

@@ -454,6 +454,7 @@ mod tests {
             "stop",
             "remote_enable",
             "remote_set_name",
+            "sandbox_feature_enabled",
             "sandbox_provider_status",
             "sandbox_exe_init_key",
             "sandbox_exe_save_token",

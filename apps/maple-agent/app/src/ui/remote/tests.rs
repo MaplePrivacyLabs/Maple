@@ -2112,10 +2112,42 @@ fn a_follow_that_takes_too_long_asks_for_a_manual_check(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn cloud_sandbox_ui_is_hidden_when_feature_flag_is_off(cx: &mut TestAppContext) {
+    let screen = screen(cx);
+    let (_window, visual) = cx.add_window_view(|_, _| UpdateHost(screen.clone()));
+    visual.refresh().unwrap();
+    // Fails closed before the flag loads.
+    assert!(visual.debug_bounds("cloud-sandboxes-section").is_none());
+
+    screen.update(visual, |screen, cx| {
+        screen.sandbox.feature_flag = Some(false);
+        screen.sandbox.computers = vec![maple_agent::sandbox::SandboxComputerView {
+            provider_kind: maple_agent::sandbox::SandboxProviderKind::ExeDev,
+            capabilities: maple_agent::sandbox::exe_dev::exe_dev_capabilities(),
+            resource_key: "pool-1:dev-box".into(),
+            display_name: "Dev Box".into(),
+            vm_name: "dev-box".into(),
+            region: Some("us-east".into()),
+            region_display: Some("US East".into()),
+            power_state: maple_agent::sandbox::ProviderPowerState::Running,
+            linked_endpoint_id: Some("aa".repeat(32)),
+            reauthorize_needed: false,
+            created_ms: 1000,
+            updated_ms: 1000,
+        }];
+        assert!(!screen.sandbox.is_managed_endpoint(&"aa".repeat(32)));
+        cx.notify();
+    });
+    visual.refresh().unwrap();
+    assert!(visual.debug_bounds("cloud-sandboxes-section").is_none());
+}
+
+#[gpui::test]
 fn cloud_sandbox_ui_renders_provider_setup_and_reauthorize_state(cx: &mut TestAppContext) {
     let screen = screen(cx);
     let (_window, visual) = cx.add_window_view(|_, _| UpdateHost(screen.clone()));
     screen.update(visual, |screen, cx| {
+        screen.sandbox.feature_flag = Some(true);
         screen.sandbox.providers = vec![maple_agent::sandbox::SandboxProviderStatus {
             provider_kind: maple_agent::sandbox::SandboxProviderKind::ExeDev,
             capabilities: maple_agent::sandbox::exe_dev::exe_dev_capabilities(),
@@ -2144,4 +2176,5 @@ fn cloud_sandbox_ui_renders_provider_setup_and_reauthorize_state(cx: &mut TestAp
         cx.notify();
     });
     visual.refresh().unwrap();
+    assert!(visual.debug_bounds("cloud-sandboxes-section").is_some());
 }

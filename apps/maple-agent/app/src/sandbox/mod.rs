@@ -205,6 +205,7 @@ impl Manager {
             serde_json::to_value(value).map_err(|_| "Could not encode sandbox response".to_owned())
         }
         match request.method.as_str() {
+            "sandbox_feature_enabled" => encode(self.cloud_computers_enabled().await?),
             "sandbox_provider_status" => encode(self.provider_statuses()?),
             "sandbox_exe_init_key" => {
                 let (regenerate,): (bool,) =
@@ -239,6 +240,11 @@ impl Manager {
             }
             _ => Err("Unknown sandbox method".to_owned()),
         }
+    }
+
+    pub async fn cloud_computers_enabled(&self) -> Result<bool, String> {
+        let (user_id, _) = self.current_account()?;
+        crate::flags::is_enabled(&user_id, crate::flags::CLOUD_COMPUTERS).await
     }
 
     pub fn provider_statuses(&self) -> Result<Vec<SandboxProviderStatus>, String> {

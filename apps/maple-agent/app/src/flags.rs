@@ -5,6 +5,9 @@
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
+/// Cloud computers (managed sandboxes) section in Settings → Remote computers.
+pub const CLOUD_COMPUTERS: &str = "cloud_computers";
+
 const PROD_FLAGS_URL: &str = "https://flags.opensecret.cloud";
 const DEV_FLAGS_URL: &str = "https://flags-dev.opensecret.cloud";
 
@@ -19,7 +22,6 @@ static CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
 /// `MAPLE_FLAGS_URL`, and `MAPLE_FORCE_FEATURE_FLAGS` (a comma-separated
 /// list of keys) turns flags on without the service, like the web app's
 /// `VITE_FORCE_FEATURE_FLAGS`.
-#[allow(dead_code)]
 fn configured_flags_url() -> String {
     let baked = if crate::profile::PCR_ENVIRONMENT == "development" {
         DEV_FLAGS_URL
@@ -35,7 +37,6 @@ fn configured_flags_url() -> String {
     }
 }
 
-#[allow(dead_code)]
 fn forced_on(key: &str) -> bool {
     crate::profile::runtime_value("MAPLE_FORCE_FEATURE_FLAGS", "")
         .split(',')
@@ -43,7 +44,6 @@ fn forced_on(key: &str) -> bool {
 }
 
 /// Whether `key` is on for `user_id`.
-#[allow(dead_code)]
 pub async fn is_enabled(user_id: &str, key: &str) -> Result<bool, String> {
     if forced_on(key) {
         return Ok(true);
@@ -101,12 +101,19 @@ mod tests {
     fn a_flag_is_read_only_from_this_accounts_boolean_answer() {
         let body = serde_json::json!({
             "user_uuid": "ABC-1",
-            "flags": { "sample_flag": true, "other": "yes" }
+            "flags": { "cloud_computers": true, "other": "yes" }
         });
-        assert_eq!(flag_value(&body, "abc-1", "sample_flag"), Ok(true));
+        assert_eq!(flag_value(&body, "abc-1", CLOUD_COMPUTERS), Ok(true));
         assert_eq!(flag_value(&body, "abc-1", "missing"), Ok(false));
         assert!(flag_value(&body, "abc-1", "other").is_err());
-        assert!(flag_value(&body, "someone-else", "sample_flag").is_err());
-        assert!(flag_value(&serde_json::json!({ "flags": {} }), "abc-1", "sample_flag").is_err());
+        assert!(flag_value(&body, "someone-else", CLOUD_COMPUTERS).is_err());
+        assert!(
+            flag_value(
+                &serde_json::json!({ "flags": {} }),
+                "abc-1",
+                CLOUD_COMPUTERS
+            )
+            .is_err()
+        );
     }
 }

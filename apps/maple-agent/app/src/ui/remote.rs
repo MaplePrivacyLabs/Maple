@@ -725,7 +725,7 @@ impl RemoteScreen {
         };
         screen.refresh(false, cx);
         if screen.active {
-            screen.refresh_sandboxes(cx);
+            screen.check_cloud_computers_flag(false, cx);
         }
         let timer = cx.spawn(async move |this, cx| {
             loop {
@@ -779,8 +779,12 @@ impl RemoteScreen {
         self.active = active;
         if active {
             self.refresh_peer_versions(cx);
-            if !self.sandbox.loaded {
-                self.refresh_sandboxes(cx);
+            if self.sandbox.is_enabled() {
+                if !self.sandbox.loaded {
+                    self.refresh_sandboxes(cx);
+                }
+            } else {
+                self.check_cloud_computers_flag(true, cx);
             }
         } else {
             self.install_confirmation = None;
@@ -1416,6 +1420,7 @@ impl RemoteScreen {
         if discover {
             self.clear_selection(cx);
             self.notice = None;
+            self.check_cloud_computers_flag(true, cx);
         }
         self.error = None;
         let backend = self.backend.clone();
@@ -1586,7 +1591,9 @@ impl Render for RemoteScreen {
             )
             .child(self.render_this_computer(cx))
             .child(self.render_discovery(cx))
-            .child(self.render_cloud_sandboxes(window, cx))
+            .when(self.sandbox.is_enabled(), |view| {
+                view.child(self.render_cloud_sandboxes(window, cx))
+            })
             .when(
                 self.status.as_ref().is_some_and(|s| {
                     s.peers
