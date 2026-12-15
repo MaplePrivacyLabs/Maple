@@ -29,6 +29,7 @@ fn nested_and_pinned_completion_contexts_preserve_plan_without_provider_flag() {
         ProviderId::Maple(MapleInstanceId::I01),
         ProviderId::Maple(MapleInstanceId::I02),
         ProviderId::Maple(MapleInstanceId::I03),
+        ProviderId::Maple(MapleInstanceId::I04),
         ProviderId::Tinfoil,
     ] {
         let public_model = "deepseek-v4-1-flash";
@@ -137,11 +138,14 @@ fn maple_instance_routes_keep_shared_cache_namespace_and_billing_identity() {
 #[test]
 fn dedicated_maple_and_stock_kimi_routes_rewrite_and_bill_their_own_provider_family() {
     let deepseek_uncensored = crate::model_config::DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID;
+    let deepseek_1214 = crate::model_config::DEEPSEEK_V4_1_FLASH_1214_MODEL_ID;
     let inkling_uncensored = crate::model_config::INKLING_2_SMALL_UNCENSORED_MODEL_ID;
     let kimi = crate::model_config::KIMI_K3_1_PRO_MODEL_ID;
     assert_eq!(kimi, "kimi-k3-1-pro");
     let i01 = ProviderId::Maple(MapleInstanceId::I01);
     let i02 = ProviderId::Maple(MapleInstanceId::I02);
+    let i03 = ProviderId::Maple(MapleInstanceId::I03);
+    let i04 = ProviderId::Maple(MapleInstanceId::I04);
     let proxies = ProxyRouter::new(
         "http://continuum.invalid".to_owned(),
         None,
@@ -149,12 +153,14 @@ fn dedicated_maple_and_stock_kimi_routes_rewrite_and_bill_their_own_provider_fam
     )
     .with_maple_api_key(Some("synthetic-maple-key".to_owned()))
     .with_maple_readiness(crate::provider_client::MapleReadiness::for_test_instances(
-        &[MapleInstanceId::I01, MapleInstanceId::I02],
+        &MapleInstanceId::ALL,
     ));
 
     for (model, user, expected_provider, top_p) in [
         (deepseek_uncensored, Uuid::from_u128(17), i01, 1.0),
         (inkling_uncensored, Uuid::from_u128(17), i02, 1.0),
+        (deepseek_1214, Uuid::from_u128(17), i03, 1.0),
+        (deepseek_1214, Uuid::from_u128(75), i04, 1.0),
         (kimi, Uuid::from_u128(17), ProviderId::Tinfoil, 0.95),
     ] {
         let cache = CompletionCachePolicy(derive_provider_cache_namespaces(

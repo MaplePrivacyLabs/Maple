@@ -104,6 +104,7 @@ pub struct ProviderRequest<'a> {
     content_type: Option<&'a str>,
     body: Option<Bytes>,
     response_start_timeout: Duration,
+    data_parallel_rank: Option<u8>,
 }
 
 impl<'a> ProviderRequest<'a> {
@@ -115,6 +116,7 @@ impl<'a> ProviderRequest<'a> {
             content_type: None,
             body: None,
             response_start_timeout,
+            data_parallel_rank: None,
         }
     }
 
@@ -130,6 +132,11 @@ impl<'a> ProviderRequest<'a> {
 
     pub fn body(mut self, body: impl Into<Bytes>) -> Self {
         self.body = Some(body.into());
+        self
+    }
+
+    pub fn data_parallel_rank(mut self, data_parallel_rank: Option<u8>) -> Self {
+        self.data_parallel_rank = data_parallel_rank;
         self
     }
 }
@@ -773,6 +780,37 @@ impl MapleReadiness {
         transport.snapshot().is_ok()
     }
 
+    pub(crate) fn has_transport(&self, instance: MapleInstanceId) -> bool {
+        self.transports.contains_key(&instance)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_unready_instances(unready: &[MapleInstanceId]) -> Self {
+        Self {
+            transports: unready
+                .iter()
+                .map(|instance| {
+                    let endpoint = crate::maple_inference::endpoint(*instance);
+                    let policy = endpoint
+                        .direct_policy()
+                        .expect("test endpoint policy must be valid")
+                        .expect("unready test endpoint must be pinned");
+                    let mut transport = SecureTinfoilTransport::new(
+                        "dedicated-test-key".to_owned(),
+                        AttestationTarget::MapleDirect {
+                            instance: *instance,
+                            host: endpoint.host,
+                            policy,
+                        },
+                    );
+                    transport.client_factory =
+                        Some(Arc::new(|_, _| Box::pin(std::future::pending())));
+                    (*instance, TinfoilTransport::Secure(Arc::new(transport)))
+                })
+                .collect(),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn any_ready(&self) -> bool {
         // Check every configured guest so one ready replica does not suppress
@@ -955,6 +993,24 @@ impl ProviderClient {
             maple: BTreeMap::new(),
             standard: standard_http_client()?,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_maple(
+        mut self,
+        instance: MapleInstanceId,
+        base_url: String,
+    ) -> Result<Self, ProviderClientError> {
+        let client = test_http_client()?;
+        self.maple.insert(
+            instance,
+            TinfoilTransport::Plain {
+                client,
+                base_url,
+                api_key: "test-maple-key".to_string(),
+            },
+        );
+        Ok(self)
     }
 
     pub(crate) fn maple_readiness(&self) -> MapleReadiness {
@@ -1149,6 +1205,7 @@ impl ProviderClient {
             source_headers,
             content_type,
             body,
+            data_parallel_rank,
             ..
         } = request;
         let (base_url, api_key) = match attempt {
@@ -1175,9 +1232,18 @@ impl ProviderClient {
             *request.headers_mut() = forwarded_headers(headers);
         }
         if ProviderId::from_name(&provider.provider_name).is_some_and(ProviderId::is_maple) {
-            // vLLM accepts this header as an override of body priority. The
-            // dedicated node's scheduling policy is owned by the server.
+            // vLLM accepts these headers as overrides of scheduling priority
+            // and intra-node DP rank routing. Both are owned exclusively by
+            // the server; caller values must never pass through.
             request.headers_mut().remove("x-vllm-priority");
+            request.headers_mut().remove("x-data-parallel-rank");
+            if let Some(rank) = data_parallel_rank {
+                let rank_value = HeaderValue::from_str(&rank.to_string())
+                    .map_err(|error| ProviderRequestError::Build(error.to_string()))?;
+                request
+                    .headers_mut()
+                    .insert(HeaderName::from_static("x-data-parallel-rank"), rank_value);
+            }
         }
         if let Some(content_type) = content_type {
             let content_type = HeaderValue::from_str(content_type)
@@ -1213,6 +1279,7 @@ impl ProviderClient {
             content_type,
             body,
             response_start_timeout,
+            data_parallel_rank: _,
         } = request;
         let url = format!(
             "{}/{}",
@@ -1488,7 +1555,12 @@ mod tests {
                 .iter()
                 .map(|(instance, _)| *instance)
                 .collect::<Vec<_>>(),
-            [MapleInstanceId::I01, MapleInstanceId::I02]
+            [
+                MapleInstanceId::I01,
+                MapleInstanceId::I02,
+                MapleInstanceId::I03,
+                MapleInstanceId::I04,
+            ]
         );
         let mut hosts = Vec::new();
         let mut policies = Vec::new();
@@ -1512,8 +1584,19 @@ mod tests {
             hosts.push(*host);
             policies.push(policy);
         }
-        assert_eq!(hosts, ["i01.tfinf.maple.ai", "i02.tfinf.maple.ai"]);
+        assert_eq!(
+            hosts,
+            [
+                "i01.tfinf.maple.ai",
+                "i02.tfinf.maple.ai",
+                "i03.tfinf.maple.ai",
+                "i04.tfinf.maple.ai",
+            ]
+        );
         assert_ne!(policies[0], policies[1]);
+        assert_ne!(policies[0], policies[2]);
+        assert_ne!(policies[1], policies[2]);
+        assert_eq!(policies[2], policies[3]);
         // Retired Ergo release is not approved on any pinned guest.
         let retired_ergo = "MaplePrivacyLabs/inference-ergo";
         let retired_ergo_digest =
@@ -1525,17 +1608,29 @@ mod tests {
 
     #[tokio::test]
     async fn guest_without_an_approved_release_has_no_target_transport_or_readiness() {
-        let unpinned = crate::maple_inference::endpoint(MapleInstanceId::I03);
+        let unpinned = crate::maple_inference::unpinned_endpoint_for_test();
         assert!(matches!(unpinned.direct_policy(), Ok(None)));
-        // Alone it yields no target; among the production guests it is the
-        // only one left out.
+        // Alone it yields no target; mixed with pinned guests it is left out.
         assert!(maple_direct_targets([unpinned]).unwrap().is_empty());
-        let targets = maple_direct_targets(crate::maple_inference::endpoints()).unwrap();
+        let mixed = [
+            crate::maple_inference::endpoint(MapleInstanceId::I01),
+            crate::maple_inference::endpoint(MapleInstanceId::I02),
+            crate::maple_inference::endpoint(MapleInstanceId::I03),
+            unpinned,
+        ];
+        let targets = maple_direct_targets(mixed).unwrap();
         let targeted = targets
             .iter()
             .map(|(instance, _)| *instance)
             .collect::<Vec<_>>();
-        assert_eq!(targeted, [MapleInstanceId::I01, MapleInstanceId::I02]);
+        assert_eq!(
+            targeted,
+            [
+                MapleInstanceId::I01,
+                MapleInstanceId::I02,
+                MapleInstanceId::I03,
+            ]
+        );
         let unpinned = unpinned.instance;
         assert!(!targeted.contains(&unpinned));
         for (instance, target) in &targets {
@@ -1550,10 +1645,15 @@ mod tests {
             assert_eq!(target_instance, instance);
             assert_eq!(*host, crate::maple_inference::endpoint(*instance).host);
         }
-        let from_targets = MapleReadiness::for_test_endpoints(crate::maple_inference::endpoints());
+        let from_targets = MapleReadiness::for_test_endpoints(mixed);
         assert!(from_targets.is_ready(MapleInstanceId::I01));
         assert!(from_targets.is_ready(MapleInstanceId::I02));
+        assert!(from_targets.is_ready(MapleInstanceId::I03));
         assert!(!from_targets.is_ready(unpinned));
+        let all_prod = MapleReadiness::for_test_endpoints(crate::maple_inference::endpoints());
+        for instance in MapleInstanceId::ALL {
+            assert!(all_prod.is_ready(instance), "{instance:?}");
+        }
 
         // Build the client the way the key-bearing constructor does, with
         // loopback transports in place of attestation: one per target only.
@@ -1614,8 +1714,8 @@ mod tests {
 
     #[tokio::test]
     async fn direct_target_factories_keep_each_immutable_host_policy_and_shared_maple_key() {
-        let pinned_instances = [MapleInstanceId::I01, MapleInstanceId::I02];
-        assert!(crate::maple_inference::endpoint(MapleInstanceId::I03)
+        let pinned_instances = MapleInstanceId::ALL;
+        assert!(crate::maple_inference::unpinned_endpoint_for_test()
             .direct_policy()
             .unwrap()
             .is_none());
@@ -1774,12 +1874,13 @@ mod tests {
             }
             for invalid in [
                 "maple",
-                "maple-i04",
                 "maple-i05",
                 "maple-i01.attacker",
                 "maple-i03.attacker",
+                "maple-i04.attacker",
                 "MAPLE-I01",
                 "MAPLE-I03",
+                "MAPLE-I04",
                 "unknown",
             ] {
                 provider.provider_name = invalid.to_owned();
@@ -2006,6 +2107,7 @@ mod tests {
             );
             headers.insert("x-private-hop", HeaderValue::from_static("must-be-removed"));
             headers.insert("x-vllm-priority", HeaderValue::from_static("-100"));
+            headers.insert("x-data-parallel-rank", HeaderValue::from_static("0"));
             let body = Bytes::from_static(br#"{"model":"deepseek-v4-1-flash","cache_salt":"backend-owned-synthetic-user","stream":true}"#);
             let response = client
                 .send(
@@ -2033,6 +2135,7 @@ mod tests {
             assert_eq!(headers[header::HOST], address.to_string());
             assert!(!headers.contains_key("x-private-hop"));
             assert!(!headers.contains_key("x-vllm-priority"));
+            assert!(!headers.contains_key("x-data-parallel-rank"));
             assert_eq!(captured_body, body);
             let mut stream = response.bytes_stream();
             let mut received = Vec::new();
@@ -2290,13 +2393,16 @@ mod tests {
             HeaderValue::from_static("-100"),
         );
         headers.append("x-vllm-priority", HeaderValue::from_static("-200"));
+        headers.insert("x-data-parallel-rank", HeaderValue::from_static("0"));
+        headers.append("x-data-parallel-rank", HeaderValue::from_static("3"));
         headers.insert("x-request-id", HeaderValue::from_static("request-123"));
 
-        for (provider, expect_priority) in [
-            (maple_proxy_for(MapleInstanceId::I01), false),
-            (maple_proxy_for(MapleInstanceId::I02), false),
-            (maple_proxy_for(MapleInstanceId::I03), false),
-            (tinfoil_proxy(), true),
+        for (provider, expect_priority, server_rank) in [
+            (maple_proxy_for(MapleInstanceId::I01), false, None),
+            (maple_proxy_for(MapleInstanceId::I02), false, None),
+            (maple_proxy_for(MapleInstanceId::I03), false, None),
+            (maple_proxy_for(MapleInstanceId::I04), false, Some(2)),
+            (tinfoil_proxy(), true, Some(2)),
         ] {
             let request = client
                 .build_tinfoil_request_for_attempt(
@@ -2306,7 +2412,8 @@ mod tests {
                         "/v1/chat/completions",
                         Duration::from_secs(5),
                     )
-                    .source_headers(&headers),
+                    .source_headers(&headers)
+                    .data_parallel_rank(server_rank),
                     &attempt,
                 )
                 .unwrap();
@@ -2320,6 +2427,18 @@ mod tests {
                     2
                 );
             }
+            if ProviderId::from_name(&provider.provider_name).is_some_and(ProviderId::is_maple) {
+                let rank_values: Vec<&str> = request
+                    .headers()
+                    .get_all("x-data-parallel-rank")
+                    .iter()
+                    .map(|value| value.to_str().unwrap())
+                    .collect();
+                match server_rank {
+                    Some(rank) => assert_eq!(rank_values, vec![rank.to_string()]),
+                    None => assert!(rank_values.is_empty()),
+                }
+            }
             assert_eq!(request.headers()["x-request-id"], "request-123");
             assert_eq!(
                 request.headers()[header::AUTHORIZATION],
@@ -2327,6 +2446,7 @@ mod tests {
             );
         }
         assert_eq!(headers.get_all("x-vllm-priority").iter().count(), 2);
+        assert_eq!(headers.get_all("x-data-parallel-rank").iter().count(), 2);
     }
 
     #[test]

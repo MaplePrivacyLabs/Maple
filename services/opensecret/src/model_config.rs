@@ -495,13 +495,14 @@ pub const POWERFUL_MODEL_ID: &str = GLM_5_3_MODEL_ID;
 pub const INKLING_2_SMALL_MODEL_ID: &str = "inkling-2-small";
 pub const INKLING_2_SMALL_UNCENSORED_MODEL_ID: &str = "inkling-2-small-uncensored";
 pub const KIMI_K3_1_PRO_MODEL_ID: &str = "kimi-k3-1-pro";
+pub const DEEPSEEK_V4_1_FLASH_1214_MODEL_ID: &str = "deepseek-v4-1-flash-1214";
 pub const DEEPSEEK_V4_1_FLASH_MODEL_ID: &str = "deepseek-v4-1-flash";
 /// The Quick tier's preferred model on every plan.
-pub const QUICK_MODEL_ID: &str = DEEPSEEK_V4_1_FLASH_MODEL_ID;
+pub const QUICK_MODEL_ID: &str = DEEPSEEK_V4_1_FLASH_1214_MODEL_ID;
 /// The Utility tier's preferred model (short, non-thinking background text).
-pub const UTILITY_MODEL_ID: &str = DEEPSEEK_V4_1_FLASH_MODEL_ID;
+pub const UTILITY_MODEL_ID: &str = DEEPSEEK_V4_1_FLASH_1214_MODEL_ID;
 /// The Vision tier's preferred model (image and screenshot description).
-pub const VISION_MODEL_ID: &str = GEMMA4_31B_MODEL_ID;
+pub const VISION_MODEL_ID: &str = DEEPSEEK_V4_1_FLASH_1214_MODEL_ID;
 pub const DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID: &str = "deepseek-v4-1-flash-1017-uncensored";
 pub const DECISION_SMALL_MODEL_ID: &str = "decision-small";
 pub const DECISION_MEDIUM_MODEL_ID: &str = "decision-medium";
@@ -567,7 +568,7 @@ const PAID_MODEL_ALIAS_TARGETS: ModelAliasTargets = ModelAliasTargets {
 /// not picked one, the same on every plan. The agent runs locally and cannot
 /// follow a server-side model switch mid-task, so this is a suggestion for new
 /// tasks, not an alias. Clients that predate it ignore the field.
-const AGENT_DEFAULT_MODEL_ID: &str = DEEPSEEK_V4_1_FLASH_MODEL_ID;
+const AGENT_DEFAULT_MODEL_ID: &str = DEEPSEEK_V4_1_FLASH_1214_MODEL_ID;
 
 /// Models outside the catalog send no sampling and replay no reasoning.
 const UNCATALOGED_RESPONSES_MODEL_CONFIG: ResponsesModelConfig = ResponsesModelConfig {
@@ -1214,7 +1215,7 @@ const MODEL_CONFIGS: &[ModelConfigEntry] = &[
         "Multimodal reasoning and tool-use model for long-horizon coding and agent work.",
         ModelAccessTier::Pro,
         ModelCapabilities::chat(true, true),
-        &["New"],
+        &[],
         true,
         true,
         false,
@@ -1253,6 +1254,30 @@ const MODEL_CONFIGS: &[ModelConfigEntry] = &[
     .in_group(ModelGroup::Capable)
     .with_catalog_provider("continuum", "glm-5.3")
     .with_catalog_metadata(ModelCatalogMetadata::new(&["text"], &["text"], None, None)),
+    ModelConfigEntry::new(
+        DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+        "DeepSeek V4.1 Flash 1214",
+        "DeepSeek 1214",
+        "Fast, long-context multimodal reasoning and parallel tool-use model.",
+        ModelAccessTier::Free,
+        ModelCapabilities::chat(true, true),
+        &["New"],
+        true,
+        true,
+        false,
+        24,
+        1_048_576,
+        DEEPSEEK_V4_1_FLASH_RESPONSES_MODEL_CONFIG,
+    )
+    .with_reasoning(DEEPSEEK_V4_1_FLASH_REASONING)
+    .in_group(ModelGroup::Fast)
+    .with_catalog_provider("maple", DEEPSEEK_V4_1_FLASH_1214_MODEL_ID)
+    .with_catalog_metadata(ModelCatalogMetadata::new(
+        &["text", "image"],
+        &["text"],
+        Some("552B"),
+        Some("16B"),
+    )),
     ModelConfigEntry::new(
         DEEPSEEK_V4_1_FLASH_MODEL_ID,
         "DeepSeek V4.1 Flash",
@@ -1688,6 +1713,7 @@ mod tests {
             (INKLING_2_SMALL_MODEL_ID, 1.0, 1.0, None, None),
             (INKLING_2_SMALL_UNCENSORED_MODEL_ID, 1.0, 1.0, None, None),
             ("deepseek-v4-1-flash", 1.0, 1.0, None, None),
+            (DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, 1.0, 1.0, None, None),
             (
                 DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
                 1.0,
@@ -1961,17 +1987,17 @@ mod tests {
         for plan in [ModelPlan::Free, ModelPlan::Paid] {
             let catalog = model_catalog_response(plan);
             assert_eq!(
-                catalog["defaults"]["agent"], DEEPSEEK_V4_1_FLASH_MODEL_ID,
+                catalog["defaults"]["agent"], DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
                 "plan={plan:?}"
             );
-            let model = catalog_model(&catalog, DEEPSEEK_V4_1_FLASH_MODEL_ID);
+            let model = catalog_model(&catalog, DEEPSEEK_V4_1_FLASH_1214_MODEL_ID);
             assert_eq!(model["enabled"], true);
             assert_eq!(model["deprecated"], false);
             assert_eq!(model["available_in_agent"], true);
             assert_eq!(model["capabilities"]["tool_use"], true);
         }
-        assert!(ModelPlan::Free.allows_model(DEEPSEEK_V4_1_FLASH_MODEL_ID));
-        assert!(ModelPlan::Paid.allows_model(DEEPSEEK_V4_1_FLASH_MODEL_ID));
+        assert!(ModelPlan::Free.allows_model(DEEPSEEK_V4_1_FLASH_1214_MODEL_ID));
+        assert!(ModelPlan::Paid.allows_model(DEEPSEEK_V4_1_FLASH_1214_MODEL_ID));
     }
 
     /// Maple Work lists its models in the catalog's sections, so a model it
@@ -2105,9 +2131,11 @@ mod tests {
     #[test]
     fn test_model_plan_enforces_catalog_access_tiers_and_alias_targets() {
         for model in [
+            DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
             DEEPSEEK_V4_1_FLASH_MODEL_ID,
             AUTO_QUICK_MODEL_ID,
             AUTO_UTILITY_MODEL_ID,
+            AUTO_VISION_MODEL_ID,
             "unknown-model",
         ] {
             assert!(ModelPlan::Free.allows_model(model), "free model: {model}");
@@ -2124,7 +2152,6 @@ mod tests {
             "glm-5-3",
             "glm-5-3-flash",
             AUTO_POWERFUL_MODEL_ID,
-            AUTO_VISION_MODEL_ID,
         ] {
             assert!(
                 !ModelPlan::Free.allows_model(model),
@@ -2354,9 +2381,9 @@ mod tests {
     #[test]
     fn test_new_badges_match_the_currently_launched_models() {
         let expected = vec![
+            DEEPSEEK_V4_1_FLASH_1214_MODEL_ID.to_string(),
             INKLING_2_SMALL_MODEL_ID.to_string(),
             INKLING_2_SMALL_UNCENSORED_MODEL_ID.to_string(),
-            KIMI_K3_1_PRO_MODEL_ID.to_string(),
         ];
 
         assert_eq!(
@@ -2371,6 +2398,33 @@ mod tests {
             model_ids_with_badge(&model_catalog_response(ModelPlan::Free), "Reasoning").is_empty()
         );
         assert!(model_ids_with_badge(&openai_models_response(), "Reasoning").is_empty());
+    }
+
+    #[test]
+    fn test_catalog_adds_deepseek_v4_1_flash_1214_through_maple_with_native_vision_and_1m_context()
+    {
+        let catalog = model_catalog_response(ModelPlan::Free);
+        let deepseek = catalog_model(&catalog, DEEPSEEK_V4_1_FLASH_1214_MODEL_ID);
+
+        assert_eq!(deepseek["provider"], "maple");
+        assert_eq!(deepseek["provider_id"], DEEPSEEK_V4_1_FLASH_1214_MODEL_ID);
+        assert_eq!(deepseek["display_name"], "DeepSeek V4.1 Flash 1214");
+        assert_eq!(deepseek["access"], "free");
+        assert_eq!(deepseek["group"], "fast");
+        assert_eq!(deepseek["badges"], json!(["New"]));
+        assert_eq!(deepseek["context_window"], 1_048_576);
+        assert_eq!(deepseek["max_completion_tokens"], 1_048_576);
+        assert_eq!(deepseek["input_modalities"], json!(["text", "image"]));
+        assert_eq!(deepseek["output_modalities"], json!(["text"]));
+        assert_eq!(deepseek["parameter_size"], "552B");
+        assert_eq!(deepseek["active_parameter_size"], "16B");
+        assert_eq!(deepseek["capabilities"]["vision"], true);
+        assert_eq!(deepseek["capabilities"]["reasoning"], true);
+        assert_eq!(deepseek["capabilities"]["tool_use"], true);
+        assert_eq!(deepseek["available_in_agent"], true);
+        assert_eq!(deepseek["tasks"], json!(["generate", "vision"]));
+        assert!(ModelPlan::Free.allows_model(DEEPSEEK_V4_1_FLASH_1214_MODEL_ID));
+        assert!(ModelPlan::Paid.allows_model(DEEPSEEK_V4_1_FLASH_1214_MODEL_ID));
     }
 
     #[test]
@@ -2430,7 +2484,7 @@ mod tests {
             Option<&'static [&'static str]>,
             Option<&'static str>,
         );
-        let expected: [Expected; 11] = [
+        let expected: [Expected; 12] = [
             (
                 "gpt-oss-120b",
                 true,
@@ -2483,6 +2537,13 @@ mod tests {
             ),
             (
                 "deepseek-v4-1-flash",
+                false,
+                true,
+                Some(&["max", "xhigh", "high", "low"]),
+                Some("high"),
+            ),
+            (
+                DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
                 false,
                 true,
                 Some(&["max", "xhigh", "high", "low"]),
@@ -2702,9 +2763,9 @@ mod tests {
             assert_eq!(
                 model_ids_with_badge(&catalog, "New"),
                 vec![
+                    DEEPSEEK_V4_1_FLASH_1214_MODEL_ID.to_string(),
                     INKLING_2_SMALL_MODEL_ID.to_string(),
                     INKLING_2_SMALL_UNCENSORED_MODEL_ID.to_string(),
-                    KIMI_K3_1_PRO_MODEL_ID.to_string(),
                 ]
             );
         }
@@ -2734,7 +2795,11 @@ mod tests {
     #[test]
     fn deepseek_provider_rollout_preserves_auto_defaults_and_candidates() {
         let expected = [
-            (ModelPlan::Free, AUTO_QUICK_MODEL_ID, vec![QUICK_MODEL_ID]),
+            (
+                ModelPlan::Free,
+                AUTO_QUICK_MODEL_ID,
+                vec![QUICK_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID],
+            ),
             (
                 ModelPlan::Free,
                 AUTO_POWERFUL_MODEL_ID,
@@ -2743,7 +2808,11 @@ mod tests {
             (
                 ModelPlan::Paid,
                 AUTO_QUICK_MODEL_ID,
-                vec![DEEPSEEK_V4_1_FLASH_MODEL_ID, GLM_5_3_FLASH_MODEL_ID],
+                vec![
+                    DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+                    DEEPSEEK_V4_1_FLASH_MODEL_ID,
+                    GLM_5_3_FLASH_MODEL_ID,
+                ],
             ),
             (
                 ModelPlan::Paid,
@@ -2792,23 +2861,39 @@ mod tests {
             Some(VISION_MODEL_ID)
         );
         assert!(ModelPlan::Free.allows_model(AUTO_UTILITY_MODEL_ID));
-        assert!(!ModelPlan::Free.allows_model(AUTO_VISION_MODEL_ID));
+        assert!(ModelPlan::Free.allows_model(AUTO_VISION_MODEL_ID));
         assert!(ModelPlan::Paid.allows_model(AUTO_UTILITY_MODEL_ID));
         assert!(ModelPlan::Paid.allows_model(AUTO_VISION_MODEL_ID));
 
         assert_eq!(
             auto_model_candidates(ModelSelectionMode::AutoUtility, ModelPlan::Paid),
             Some(vec![
+                DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
                 DEEPSEEK_V4_1_FLASH_MODEL_ID,
                 GEMMA4_31B_MODEL_ID,
                 LLAMA3_3_70B_MODEL_ID,
             ])
         );
         assert_eq!(
+            auto_model_candidates(ModelSelectionMode::AutoUtility, ModelPlan::Free),
+            Some(vec![
+                DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+                DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            ])
+        );
+        assert_eq!(
             auto_model_candidates(ModelSelectionMode::AutoVision, ModelPlan::Paid),
             Some(vec![
+                DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
                 GEMMA4_31B_MODEL_ID,
                 GLM_5_3_FLASH_MODEL_ID,
+                DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            ])
+        );
+        assert_eq!(
+            auto_model_candidates(ModelSelectionMode::AutoVision, ModelPlan::Free),
+            Some(vec![
+                DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
                 DEEPSEEK_V4_1_FLASH_MODEL_ID,
             ])
         );

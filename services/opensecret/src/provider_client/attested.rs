@@ -161,10 +161,11 @@ impl AttestedClient {
         }
     }
 
-    /// Verify the guest at `host` against the approved releases. The verifier
-    /// proves a signed release of one repository at a time; the policy check
-    /// then runs on this and on every later verification of the same client,
-    /// so a key rotation can never move it to an unapproved release.
+    /// Verify the guest at `host` against the approved releases. Each trust
+    /// mode proves either a signed V2 repository release or a V3 embedded
+    /// canonical config; the policy check then runs on this and on every later
+    /// verification of the same client, so a key rotation can never move it to
+    /// an unapproved release.
     pub(super) async fn connect_maple(
         host: &str,
         policy: &MaplePolicy,
@@ -173,9 +174,9 @@ impl AttestedClient {
             category: "configuration",
             reason: "no_approved_release",
         };
-        for repo in policy.repos() {
+        for trust in policy.trust_modes() {
             let approved = policy.clone();
-            let connected = EnclaveHttpClient::builder(host, Trust::repo(repo))
+            let connected = EnclaveHttpClient::builder(host, trust)
                 .verification_check(move |verified| Ok(approved.check(verified)?))
                 .connect()
                 .await;
@@ -301,6 +302,22 @@ mod tests {
         assert_eq!(diagnostic.category, "network");
         assert_eq!(diagnostic.reason, "http_connect");
         assert!(diagnostic.is_network() && !diagnostic.is_attestation());
+
+        // EmbeddedConfigV3 (i03/i04) constructs cleanly through Trust::EmbeddedConfig
+        // and reaches the same network connect stage rather than failing config validation.
+        let v3_policy =
+            crate::maple_inference::endpoint(crate::provider_registry::MapleInstanceId::I03)
+                .direct_policy()
+                .unwrap()
+                .unwrap();
+        let v3_diagnostic =
+            match AttestedClient::connect_maple(&format!("127.0.0.1:{port}"), &v3_policy).await {
+                Ok(_) => panic!("nothing listens on the port"),
+                Err(diagnostic) => diagnostic,
+            };
+        assert_eq!(v3_diagnostic.category, "network");
+        assert_eq!(v3_diagnostic.reason, "http_connect");
+        assert!(v3_diagnostic.is_network() && !v3_diagnostic.is_attestation());
     }
 
     #[tokio::test]
@@ -317,5 +334,30 @@ mod tests {
                 reason: "no_approved_release",
             })
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live network access to production Maple guests"]
+    async fn live_i03_and_i04_embedded_v3_policies_attest_against_production_guests() {
+        crate::http_client::install_crypto_provider().unwrap();
+        for instance in [
+            crate::provider_registry::MapleInstanceId::I03,
+            crate::provider_registry::MapleInstanceId::I04,
+        ] {
+            let endpoint = crate::maple_inference::endpoint(instance);
+            let policy = endpoint
+                .direct_policy()
+                .expect("compiled policy must be valid")
+                .expect("endpoint must be pinned");
+            let client = AttestedClient::connect_maple(endpoint.host, &policy)
+                .await
+                .unwrap_or_else(|diag| {
+                    panic!(
+                        "{} failed live EmbeddedConfigV3 attestation: {diag:?}",
+                        endpoint.host
+                    )
+                });
+            assert_eq!(client.enclave(), endpoint.host);
+        }
     }
 }

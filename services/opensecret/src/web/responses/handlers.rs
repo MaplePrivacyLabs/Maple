@@ -876,9 +876,40 @@ mod tests {
         use crate::proxy_config::ProxyRouter;
         use crate::web::openai::{resolve_inference_model, ModelResolutionRequest};
 
-        // Free Quick lost its only route at pin time, after the image helper
-        // already performed billed work.
+        // Free Quick lost its primary 1214 route at pin time while its 1017
+        // alternate is already open, after the image helper already performed
+        // billed work.
         let provider_router = ProviderRouter::default();
+        let mut alt_failure = crate::inference::AttemptFailure::new(
+            crate::inference::AttemptFailureKind::CapacityRejected,
+            crate::inference::AttemptStage::AwaitingResponse,
+            crate::inference::ReplaySafety::ProvenPreAcceptance,
+        );
+        alt_failure.status = Some(503);
+        alt_failure.retry_after = Some(Duration::from_secs(45));
+        let alt_route = crate::inference::RouteIdentity::new(
+            crate::provider_registry::ProviderId::Tinfoil,
+            crate::model_config::DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            crate::model_config::DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            crate::model_config::DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            crate::provider_registry::RouteSelectionSource::StaticSplit,
+            None,
+        );
+        let alt_intent = crate::inference::InferenceIntent::new(
+            Uuid::nil(),
+            crate::model_config::DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            crate::model_config::DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            ModelPlan::Free,
+            InferenceSurface::Responses,
+            crate::inference::WorkloadClass::Interactive,
+        );
+        provider_router.observe_attempt_terminal(
+            &crate::inference::AttemptTerminal::Failed {
+                attempt: alt_intent.begin_execution().begin_attempt(alt_route),
+                failure: alt_failure,
+            },
+            crate::inference::health::ShadowObservationMode::Update,
+        );
         let proxy_router = ProxyRouter::new(
             "http://continuum.example.com".to_string(),
             None,
@@ -3343,9 +3374,10 @@ mod tests {
         use crate::inference::health::ShadowObservationMode;
         use crate::inference::{AttemptFailure, AttemptFailureKind, AttemptStage, ReplaySafety};
         use crate::model_config::{
-            AUTO_QUICK_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID, GLM_5_3_FLASH_MODEL_ID,
+            AUTO_QUICK_MODEL_ID, DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            GLM_5_3_FLASH_MODEL_ID,
         };
-        use crate::provider_registry::{ProviderId, RouteSelectionSource};
+        use crate::provider_registry::{MapleInstanceId, ProviderId, RouteSelectionSource};
         use crate::provider_routing::ProviderRouter;
         use crate::proxy_config::ProxyRouter;
 
@@ -3354,7 +3386,9 @@ mod tests {
             "http://continuum.example.com".to_string(),
             None,
             "http://tinfoil.example.com".to_string(),
-        );
+        )
+        .with_maple_api_key(Some("test-key".to_string()))
+        .with_maple_readiness(crate::provider_client::MapleReadiness::for_test(true));
         let account = Uuid::from_u128(7);
         let prompt = title_user_prompt("hello");
         let resolve = |plan| {
@@ -3370,39 +3404,65 @@ mod tests {
 
         for plan in [ModelPlan::Free, ModelPlan::Paid] {
             let healthy = resolve(plan).expect("healthy Quick model");
-            assert_eq!(healthy.public_model_id(), DEEPSEEK_V4_1_FLASH_MODEL_ID);
+            assert_eq!(healthy.public_model_id(), DEEPSEEK_V4_1_FLASH_1214_MODEL_ID);
         }
 
-        let mut failure = AttemptFailure::new(
-            AttemptFailureKind::CapacityRejected,
-            AttemptStage::AwaitingResponse,
-            ReplaySafety::ProvenPreAcceptance,
+        let open_route = |provider: ProviderId, model: &str| {
+            let mut failure = AttemptFailure::new(
+                AttemptFailureKind::CapacityRejected,
+                AttemptStage::AwaitingResponse,
+                ReplaySafety::ProvenPreAcceptance,
+            );
+            failure.status = Some(503);
+            failure.retry_after = Some(Duration::from_secs(60));
+            let route = RouteIdentity::new(
+                provider,
+                model,
+                model,
+                model,
+                RouteSelectionSource::StaticSplit,
+                None,
+            );
+            let intent = InferenceIntent::new(
+                account,
+                model,
+                model,
+                ModelPlan::Paid,
+                InferenceSurface::Responses,
+                WorkloadClass::Interactive,
+            );
+            provider_router.observe_attempt_terminal(
+                &AttemptTerminal::Failed {
+                    attempt: intent.begin_execution().begin_attempt(route),
+                    failure,
+                },
+                ShadowObservationMode::Update,
+            );
+        };
+
+        // Open both dedicated 1214 replicas: Free and Paid both fall back to 1017.
+        open_route(
+            ProviderId::Maple(MapleInstanceId::I03),
+            DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
         );
-        failure.status = Some(503);
-        failure.retry_after = Some(Duration::from_secs(60));
-        let route = RouteIdentity::new(
-            ProviderId::Tinfoil,
-            DEEPSEEK_V4_1_FLASH_MODEL_ID,
-            DEEPSEEK_V4_1_FLASH_MODEL_ID,
-            DEEPSEEK_V4_1_FLASH_MODEL_ID,
-            RouteSelectionSource::StaticSplit,
-            None,
+        open_route(
+            ProviderId::Maple(MapleInstanceId::I04),
+            DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
         );
-        let intent = InferenceIntent::new(
-            account,
-            DEEPSEEK_V4_1_FLASH_MODEL_ID,
-            DEEPSEEK_V4_1_FLASH_MODEL_ID,
-            ModelPlan::Paid,
-            InferenceSurface::Responses,
-            WorkloadClass::Interactive,
-        );
-        provider_router.observe_attempt_terminal(
-            &AttemptTerminal::Failed {
-                attempt: intent.begin_execution().begin_attempt(route),
-                failure,
-            },
-            ShadowObservationMode::Update,
-        );
+        for plan in [ModelPlan::Free, ModelPlan::Paid] {
+            let fallback_1017 = resolve(plan).expect("DeepSeek 1017 alternate");
+            assert_eq!(
+                fallback_1017.public_model_id(),
+                DEEPSEEK_V4_1_FLASH_MODEL_ID
+            );
+            assert_eq!(
+                fallback_1017.auto_decision().expect("decision").reason,
+                AutoModelReason::HealthFallback
+            );
+        }
+
+        // Open shared 1017 as well: Paid moves to GLM Flash while Free reports capacity.
+        open_route(ProviderId::Tinfoil, DEEPSEEK_V4_1_FLASH_MODEL_ID);
 
         let fallback = resolve(ModelPlan::Paid).expect("GLM Flash alternate");
         assert_eq!(fallback.public_model_id(), GLM_5_3_FLASH_MODEL_ID);
@@ -3427,7 +3487,12 @@ mod tests {
     #[test]
     fn a_title_that_lost_its_model_decides_once_more_without_it() {
         use crate::inference::auto_model::ExcludedAutoCandidate;
-        use crate::model_config::{DEEPSEEK_V4_1_FLASH_MODEL_ID, GLM_5_3_FLASH_MODEL_ID};
+        use crate::inference::health::ShadowObservationMode;
+        use crate::inference::{AttemptFailure, AttemptFailureKind, AttemptStage, ReplaySafety};
+        use crate::model_config::{
+            DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID, GLM_5_3_FLASH_MODEL_ID,
+        };
+        use crate::provider_registry::{ProviderId, RouteSelectionSource};
         use crate::provider_routing::ProviderRouter;
         use crate::proxy_config::ProxyRouter;
 
@@ -3436,10 +3501,12 @@ mod tests {
             "http://continuum.example.com".to_string(),
             None,
             "http://tinfoil.example.com".to_string(),
-        );
+        )
+        .with_maple_api_key(Some("test-key".to_string()))
+        .with_maple_readiness(crate::provider_client::MapleReadiness::for_test(true));
         let prompt = title_user_prompt("hello");
         let lost = ExcludedAutoCandidate::unavailable(
-            DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
             Some(Duration::from_secs(25)),
         );
         let resolve = |plan| {
@@ -3453,9 +3520,47 @@ mod tests {
             )
         };
 
-        let second = resolve(ModelPlan::Paid).expect("paid alternate");
-        assert_eq!(second.public_model_id(), GLM_5_3_FLASH_MODEL_ID);
-        // Free Quick has no alternate, so the title is skipped with a capacity result.
+        // When 1214 is lost and 1017 is healthy, both Paid and Free move to 1017.
+        for plan in [ModelPlan::Paid, ModelPlan::Free] {
+            let second = resolve(plan).expect("1017 alternate");
+            assert_eq!(second.public_model_id(), DEEPSEEK_V4_1_FLASH_MODEL_ID);
+        }
+
+        // With 1017 also open, Paid moves to GLM Flash while Free returns capacity
+        // preserving 1214's 25s retry_after hint.
+        let mut alt_failure = AttemptFailure::new(
+            AttemptFailureKind::CapacityRejected,
+            AttemptStage::AwaitingResponse,
+            ReplaySafety::ProvenPreAcceptance,
+        );
+        alt_failure.status = Some(503);
+        alt_failure.retry_after = Some(Duration::from_secs(60));
+        let alt_route = RouteIdentity::new(
+            ProviderId::Tinfoil,
+            DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            RouteSelectionSource::StaticSplit,
+            None,
+        );
+        let alt_intent = InferenceIntent::new(
+            Uuid::from_u128(8),
+            DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            ModelPlan::Free,
+            InferenceSurface::Responses,
+            WorkloadClass::Interactive,
+        );
+        provider_router.observe_attempt_terminal(
+            &AttemptTerminal::Failed {
+                attempt: alt_intent.begin_execution().begin_attempt(alt_route),
+                failure: alt_failure,
+            },
+            ShadowObservationMode::Update,
+        );
+
+        let paid_second = resolve(ModelPlan::Paid).expect("paid alternate");
+        assert_eq!(paid_second.public_model_id(), GLM_5_3_FLASH_MODEL_ID);
         assert!(matches!(
             resolve(ModelPlan::Free),
             Err(ApiError::InferenceCapacity {
@@ -3470,6 +3575,10 @@ mod tests {
         let prompt = title_user_prompt(&"x".repeat(800));
         assert!(prompt.contains(&"x".repeat(500)) && !prompt.contains(&"x".repeat(501)));
         for (model, effort) in [
+            (
+                crate::model_config::DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+                "none",
+            ),
             (crate::model_config::DEEPSEEK_V4_1_FLASH_MODEL_ID, "none"),
             (crate::model_config::GLM_5_3_FLASH_MODEL_ID, "low"),
         ] {
@@ -3602,7 +3711,7 @@ mod tests {
         );
         assert_eq!(
             paid_quick_request["model"],
-            crate::model_config::DEEPSEEK_V4_1_FLASH_MODEL_ID
+            crate::model_config::DEEPSEEK_V4_1_FLASH_1214_MODEL_ID
         );
         // DeepSeek V4.1 Flash uses tools-only reasoning replay and carries
         // neither GLM's nor Kimi's history switch.
@@ -6778,11 +6887,16 @@ async fn start_responses_assistant_turn(
         client_app,
     );
 
+    let conversation_id = match body.conversation {
+        ConversationParam::String(id) | ConversationParam::Object { id } => id,
+    };
+
     start_chat_completion_response_for_execution(
         state,
         chat_request.take(),
         headers,
-        CompletionExecutionContext::for_pinned(billing_context, pinned_completion, cache_policy),
+        CompletionExecutionContext::for_pinned(billing_context, pinned_completion, cache_policy)
+            .with_dp_conversation_id(Some(conversation_id)),
         pinned_completion,
         response_execution,
     )

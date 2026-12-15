@@ -19,6 +19,7 @@ pub(crate) struct ConfiguredProviders {
     maple_i01: bool,
     maple_i02: bool,
     maple_i03: bool,
+    maple_i04: bool,
 }
 
 impl ConfiguredProviders {
@@ -29,6 +30,7 @@ impl ConfiguredProviders {
             maple_i01: false,
             maple_i02: false,
             maple_i03: false,
+            maple_i04: false,
         }
     }
 
@@ -40,6 +42,7 @@ impl ConfiguredProviders {
             maple_i01: true,
             maple_i02: true,
             maple_i03: true,
+            maple_i04: true,
         }
     }
 
@@ -50,6 +53,7 @@ impl ConfiguredProviders {
             ProviderId::Maple(MapleInstanceId::I01) => self.maple_i01 = true,
             ProviderId::Maple(MapleInstanceId::I02) => self.maple_i02 = true,
             ProviderId::Maple(MapleInstanceId::I03) => self.maple_i03 = true,
+            ProviderId::Maple(MapleInstanceId::I04) => self.maple_i04 = true,
         }
         self
     }
@@ -61,6 +65,7 @@ impl ConfiguredProviders {
             ProviderId::Maple(MapleInstanceId::I01) => self.maple_i01,
             ProviderId::Maple(MapleInstanceId::I02) => self.maple_i02,
             ProviderId::Maple(MapleInstanceId::I03) => self.maple_i03,
+            ProviderId::Maple(MapleInstanceId::I04) => self.maple_i04,
         }
     }
 }
