@@ -85,20 +85,36 @@ pub struct AppleJwksCache {
 }
 
 impl AppleJwksCache {
-    fn is_fresh(&self, now: Instant) -> bool {
+    fn is_fresh(&self, now: Instant, ttl: Duration) -> bool {
         self.last_updated
-            .is_some_and(|updated| now.saturating_duration_since(updated) <= JWKS_CACHE_TTL)
+            .is_some_and(|updated| now.saturating_duration_since(updated) <= ttl)
     }
 }
 
-/// Stamps `last_refresh_attempt` on drop so slow failures and cancelled
-/// refreshes both start the retry cooldown from completion/cancellation time.
-struct RefreshAttemptGuard<'a>(&'a RwLock<AppleJwksCache>);
+/// Stamps `last_refresh_attempt` on drop when still armed so slow failures and
+/// cancelled refreshes start the retry cooldown from completion/cancellation
+/// time. Disarmed on success after updating under the single success write lock.
+struct RefreshAttemptGuard<'a> {
+    cache: &'a RwLock<AppleJwksCache>,
+    armed: bool,
+}
+
+impl<'a> RefreshAttemptGuard<'a> {
+    fn new(cache: &'a RwLock<AppleJwksCache>) -> Self {
+        Self { cache, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
 
 impl Drop for RefreshAttemptGuard<'_> {
     fn drop(&mut self) {
-        let mut cache = self.0.write().unwrap_or_else(|e| e.into_inner());
-        cache.last_refresh_attempt = Some(Instant::now());
+        if self.armed {
+            let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+            cache.last_refresh_attempt = Some(Instant::now());
+        }
     }
 }
 
@@ -150,6 +166,7 @@ pub struct AppleJwtVerifier {
     jwks_url: String,
     jwks_cache: Arc<RwLock<AppleJwksCache>>,
     refresh_lock: Arc<Mutex<()>>,
+    cache_ttl: Duration,
     refresh_cooldown: Duration,
     empty_retry_cooldown: Duration,
 }
@@ -158,6 +175,7 @@ impl AppleJwtVerifier {
     pub fn new() -> Self {
         Self::with_config(
             APPLE_JWKS_URL.to_string(),
+            JWKS_CACHE_TTL,
             JWKS_REFRESH_COOLDOWN,
             JWKS_EMPTY_RETRY_COOLDOWN,
             JWKS_REQUEST_TIMEOUT,
@@ -166,6 +184,7 @@ impl AppleJwtVerifier {
 
     fn with_config(
         jwks_url: String,
+        cache_ttl: Duration,
         refresh_cooldown: Duration,
         empty_retry_cooldown: Duration,
         request_timeout: Duration,
@@ -186,6 +205,7 @@ impl AppleJwtVerifier {
                 last_refresh_attempt: None,
             })),
             refresh_lock: Arc::new(Mutex::new(())),
+            cache_ttl,
             refresh_cooldown,
             empty_retry_cooldown: refresh_cooldown.min(empty_retry_cooldown),
         }
@@ -292,7 +312,7 @@ impl AppleJwtVerifier {
         let now = Instant::now();
         {
             let cache = self.read_cache();
-            if cache.is_fresh(now) {
+            if cache.is_fresh(now, self.cache_ttl) {
                 if let Some(key) = cache.keys.get(kid) {
                     return key.to_decoding_key();
                 }
@@ -306,7 +326,7 @@ impl AppleJwtVerifier {
         let now = Instant::now();
         let should_refresh = {
             let cache = self.read_cache();
-            let is_fresh = cache.is_fresh(now);
+            let is_fresh = cache.is_fresh(now, self.cache_ttl);
             if is_fresh {
                 if let Some(key) = cache.keys.get(kid) {
                     return key.to_decoding_key();
@@ -332,9 +352,9 @@ impl AppleJwtVerifier {
 
         let now = Instant::now();
         let cache = self.read_cache();
-        // Never trust cached keys beyond JWKS_CACHE_TTL, even during cooldown
+        // Never trust cached keys beyond cache_ttl, even during cooldown
         // after a failed or cancelled refresh.
-        if !cache.is_fresh(now) {
+        if !cache.is_fresh(now, self.cache_ttl) {
             error!("Apple JWKS cache is stale or empty after refresh check");
             return Err(ApiError::InternalServerError);
         }
@@ -364,8 +384,10 @@ impl AppleJwtVerifier {
             e: String,
         }
 
-        // Stamp cooldown completion time on return, error, or cancellation.
-        let _attempt_guard = RefreshAttemptGuard(&self.jwks_cache);
+        // Stamp cooldown completion time on error or cancellation. On the happy
+        // path, we stamp under the single success write lock and disarm before
+        // returning so lock scopes are strictly disjoint.
+        let mut attempt_guard = RefreshAttemptGuard::new(&self.jwks_cache);
 
         info!("Fetching Apple JWKS");
         let response = self
@@ -407,25 +429,32 @@ impl AppleJwtVerifier {
             return Err(ApiError::InternalServerError);
         }
 
-        let mut cache = self.write_cache();
-        cache.keys.clear();
+        let key_count = {
+            let mut cache = self.write_cache();
+            cache.keys.clear();
 
-        for key in jwks.keys {
-            cache.keys.insert(
-                key.kid.clone(),
-                AppleKey {
-                    kty: key.kty,
-                    kid: key.kid,
-                    use_type: key.use_type,
-                    alg: key.alg,
-                    n: key.n,
-                    e: key.e,
-                },
-            );
-        }
+            for key in jwks.keys {
+                cache.keys.insert(
+                    key.kid.clone(),
+                    AppleKey {
+                        kty: key.kty,
+                        kid: key.kid,
+                        use_type: key.use_type,
+                        alg: key.alg,
+                        n: key.n,
+                        e: key.e,
+                    },
+                );
+            }
 
-        cache.last_updated = Some(Instant::now());
-        debug!("Apple JWKS cache refreshed with {} keys", cache.keys.len());
+            let refreshed_at = Instant::now();
+            cache.last_updated = Some(refreshed_at);
+            cache.last_refresh_attempt = Some(refreshed_at);
+            cache.keys.len()
+        };
+        attempt_guard.disarm();
+
+        debug!("Apple JWKS cache refreshed with {} keys", key_count);
         Ok(())
     }
 }
@@ -886,6 +915,7 @@ mod tests {
 
         let verifier = Arc::new(AppleJwtVerifier::with_config(
             format!("http://{address}/auth/keys"),
+            JWKS_CACHE_TTL,
             Duration::from_secs(60),
             JWKS_EMPTY_RETRY_COOLDOWN,
             JWKS_REQUEST_TIMEOUT,
@@ -967,6 +997,7 @@ mod tests {
 
         let redirect_verifier = AppleJwtVerifier::with_config(
             format!("http://{address}/redirect"),
+            JWKS_CACHE_TTL,
             Duration::from_secs(60),
             JWKS_EMPTY_RETRY_COOLDOWN,
             JWKS_REQUEST_TIMEOUT,
@@ -979,6 +1010,7 @@ mod tests {
 
         let big_verifier = AppleJwtVerifier::with_config(
             format!("http://{address}/oversized"),
+            JWKS_CACHE_TTL,
             Duration::from_secs(60),
             JWKS_EMPTY_RETRY_COOLDOWN,
             JWKS_REQUEST_TIMEOUT,
@@ -1035,16 +1067,19 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
+        // Use a short cache_ttl so TTL expiry is deterministically exercised
+        // even on ephemeral CI runners whose monotonic clock uptime is < 1h.
         let verifier = AppleJwtVerifier::with_config(
             format!("http://{address}/auth/keys"),
+            Duration::from_millis(60),
             Duration::from_secs(60),
             Duration::from_millis(80),
             Duration::from_secs(5),
         );
         {
             let mut cache = verifier.write_cache();
-            cache.last_updated =
-                Instant::now().checked_sub(JWKS_CACHE_TTL + Duration::from_secs(10));
+            cache.last_updated = Some(Instant::now());
+            assert!(cache.last_updated.is_some());
             cache.keys.insert(
                 "expired-kid".to_string(),
                 AppleKey {
@@ -1057,6 +1092,14 @@ mod tests {
                 },
             );
         }
+
+        // While within TTL, the cached key is accepted with zero outbound fetches.
+        assert!(verifier.get_key_for_kid("expired-kid").await.is_ok());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // Wait past cache_ttl so `last_updated` is `Some(expired)` (not `None`).
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(verifier.read_cache().last_updated.is_some());
 
         // First call tries to refresh, fails with 500, and must NOT serve expired key.
         assert!(matches!(
@@ -1119,14 +1162,15 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        // Request timeout (200ms) exceeds empty_retry_cooldown (120ms).
+        // Request timeout (200ms) exceeds empty_retry_cooldown (80ms).
         // Because cooldown is stamped at completion rather than start, queued
         // waiters must NOT immediately fire another slow fetch after the first
         // times out.
         let verifier = Arc::new(AppleJwtVerifier::with_config(
             format!("http://{address}/slow"),
+            JWKS_CACHE_TTL,
             Duration::from_secs(60),
-            Duration::from_millis(120),
+            Duration::from_millis(80),
             Duration::from_millis(200),
         ));
 
@@ -1145,10 +1189,12 @@ mod tests {
         }
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-        // Cancellation mid-refresh also stamps completion cooldown via Drop guard.
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        // Cancellation after empty_retry_cooldown (110ms > 80ms) but before
+        // request_timeout (200ms) proves Drop stamps cooldown at cancellation
+        // time rather than start time.
+        tokio::time::sleep(Duration::from_millis(100)).await;
         let cancelled = tokio::time::timeout(
-            Duration::from_millis(40),
+            Duration::from_millis(110),
             verifier.get_key_for_kid("cold-kid"),
         )
         .await;
@@ -1207,6 +1253,7 @@ mod tests {
 
         let verifier = AppleJwtVerifier::with_config(
             format!("http://{address}/auth/keys"),
+            JWKS_CACHE_TTL,
             Duration::from_millis(120),
             Duration::from_millis(50),
             Duration::from_secs(5),

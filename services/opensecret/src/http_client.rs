@@ -21,7 +21,14 @@ impl std::fmt::Display for BodyReadError {
     }
 }
 
-impl std::error::Error for BodyReadError {}
+impl std::error::Error for BodyReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Transport(err) => Some(err),
+            Self::TooLarge { .. } => None,
+        }
+    }
+}
 
 fn provider_prefers_post_quantum(provider: &CryptoProvider) -> bool {
     provider.kx_groups.first().map(|group| group.name()) == Some(NamedGroup::X25519MLKEM768)

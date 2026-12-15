@@ -382,7 +382,13 @@ mod tests {
                             (
                                 StatusCode::FOUND,
                                 [(header::LOCATION, "/stolen")],
-                                "redirecting",
+                                "secret-upstream-redirect-detail",
+                            )
+                                .into_response()
+                        } else if user_uuid == Uuid::max() {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "secret-upstream-500-detail",
                             )
                                 .into_response()
                         } else {
@@ -408,14 +414,32 @@ mod tests {
             .get_user_flags(Uuid::nil(), Some(&[TEST_FLAG_KEY]))
             .await
             .unwrap_err();
-        assert!(matches!(
-            redirect_err,
-            OsFlagsError::Service {
-                status: StatusCode::FOUND,
-                ..
-            }
-        ));
+        assert!(
+            matches!(
+                &redirect_err,
+                OsFlagsError::Service {
+                    status: StatusCode::FOUND,
+                    message,
+                } if !message.contains("secret-upstream-redirect-detail")
+            ),
+            "expected redacted 302 service error, got {redirect_err:?}"
+        );
         assert_eq!(redirect_target_hits.load(Ordering::SeqCst), 0);
+
+        let server_err = client
+            .get_user_flags(Uuid::max(), Some(&[TEST_FLAG_KEY]))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &server_err,
+                OsFlagsError::Service {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    message,
+                } if message.contains("500") && !message.contains("secret-upstream-500-detail")
+            ),
+            "expected redacted 500 service error, got {server_err:?}"
+        );
 
         let big_err = client
             .get_user_flags(test_user, Some(&[TEST_FLAG_KEY]))
