@@ -152,7 +152,8 @@ class EvidenceTests(unittest.TestCase):
                      "services/download-tracking/src/index.ts",
                      "docs/repository-workflows.md",
                      ".agents/skills/release-maple/scripts/preflight.sh", "AGENTS.md",
-                     "scripts/ci/test-release-gates.sh"):
+                     "apps/maple-research/AGENTS.md", "apps/maple-research/README.md",
+                     "justfile", "scripts/ci/test-release-gates.sh"):
             self.assertTrue(unrelated_path(path), path)
         for path in ("apps/maple-research/frontend/src/app.tsx", "proxy/src/lib.rs", "sdk/src/lib/pcr.ts",
                      "crates/shared/src/lib.rs", "flake.nix", "flake.lock", "scripts/ci/frontend.sh",
@@ -174,15 +175,19 @@ class EvidenceTests(unittest.TestCase):
                          "sdk/src/lib/pcr.ts", "flake.nix"):
                 self.assertFalse(unrelated_path(path, wf), (wf, path))
 
-        # rust-tests ignores pure frontend UI, TypeScript SDK, and standalone proxy files.
+        # rust-tests ignores all non-Tauri frontend files, TypeScript SDK, and standalone proxy files.
         for path in ("apps/maple-research/frontend/src/app.tsx",
                      "apps/maple-research/frontend/public/logo.svg",
                      "apps/maple-research/frontend/index.html",
-                     "sdk/src/lib/pcr.ts", "proxy/Cargo.lock", "proxy/README.md",
+                     "apps/maple-research/frontend/bunfig.toml",
+                     "apps/maple-research/frontend/package.json",
+                     "apps/maple-research/frontend/bun.lock",
+                     "sdk/src/lib/pcr.ts", "sdk/bunfig.toml",
+                     "proxy/Cargo.lock", "proxy/README.md",
                      "proxy/tests/health_test.rs"):
             self.assertTrue(unrelated_path(path, "rust-tests.yml"), path)
         for path in ("apps/maple-research/frontend/src-tauri/Cargo.lock",
-                     "apps/maple-research/frontend/package.json",
+                     "apps/maple-research/frontend/src-tauri/Cargo.toml",
                      "proxy/Cargo.toml", "proxy/src/lib.rs",
                      "sdk/rust/src/lib.rs", "flake.lock"):
             self.assertFalse(unrelated_path(path, "rust-tests.yml"), path)
