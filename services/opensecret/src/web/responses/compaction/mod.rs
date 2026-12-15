@@ -21,6 +21,7 @@ use crate::{
     },
     tokens::{count_tokens, model_max_ctx},
     web::responses::{
+        constants::ACTIVE_WINDOW_TRIGGER_ROWS,
         context_builder::{
             load_instruction_messages, normalize_tool_call_ids_for_model, prompt_source_keys,
             snapshot_from_metadata, snapshot_from_selected,
@@ -452,6 +453,22 @@ fn validate_forced_progress(
     Ok(())
 }
 
+fn candidate_reduces_prompt(
+    original_tokens: usize,
+    next_tokens: usize,
+    original_rows: usize,
+    next_rows: usize,
+    policy: &CompactionPolicy,
+    force: bool,
+) -> bool {
+    next_tokens < original_tokens
+        || (!force
+            && original_rows > ACTIVE_WINDOW_TRIGGER_ROWS
+            && next_rows < original_rows
+            && next_tokens <= policy.trigger_tokens
+            && next_tokens <= policy.input_budget)
+}
+
 struct CandidateCheckpoint {
     payload: CheckpointPayload,
     attempt: AttemptKey,
@@ -823,14 +840,16 @@ async fn prepare_prompt_inner(
         let mut snapshot = input.build(cached, &checkpoint)?;
         let active = ActiveContext::select(&snapshot, &checkpoint, window)
             .map_err(|_| ApiError::InternalServerError)?;
+        let planning_tokens = context::estimate_tokens(&snapshot, &checkpoint, &active).ok();
+        let planning_rows = context::visible_active_rows(&snapshot, &checkpoint, &active).ok();
         tracing::debug!(
             event = "responses.compaction.active_context",
             source_items = snapshot.items.len(),
+            active_rows = planning_rows.unwrap_or_default(),
             archived_items = active.archived_items(),
             truncated = active.is_truncated(),
             "Responses active context selected"
         );
-        let planning_tokens = context::estimate_tokens(&snapshot, &checkpoint, &active).ok();
         let plan = if enabled && !fallback_only && executor.budget.optional_work_enabled(force) {
             context::plan(&snapshot, &checkpoint, &active, &policy, force)
                 .map_err(|_| ApiError::InternalServerError)?
@@ -887,7 +906,8 @@ async fn prepare_prompt_inner(
                 reason = if !enabled {
                     "disabled"
                 } else if !force
-                    && planning_tokens.is_some_and(|tokens| tokens < policy.trigger_tokens)
+                    && planning_tokens.is_some_and(|tokens| tokens <= policy.trigger_tokens)
+                    && planning_rows.is_some_and(|rows| rows <= ACTIVE_WINDOW_TRIGGER_ROWS)
                 {
                     "below_threshold"
                 } else if non_reducing {
@@ -897,7 +917,9 @@ async fn prepare_prompt_inner(
                 },
                 estimated_tokens = planning_tokens.unwrap_or_default(),
                 estimate_available = planning_tokens.is_some(),
+                active_rows = planning_rows.unwrap_or_default(),
                 trigger_tokens = policy.trigger_tokens,
+                trigger_rows = ACTIVE_WINDOW_TRIGGER_ROWS,
                 input_budget = policy.input_budget,
                 source_items = snapshot.items.len(),
                 archived_items = active.archived_items(),
@@ -908,7 +930,9 @@ async fn prepare_prompt_inner(
                 event = "responses.compaction.plan_ready",
                 estimated_tokens = planning_tokens.unwrap_or_default(),
                 estimate_available = planning_tokens.is_some(),
+                active_rows = planning_rows.unwrap_or_default(),
                 trigger_tokens = policy.trigger_tokens,
+                trigger_rows = ACTIVE_WINDOW_TRIGGER_ROWS,
                 input_budget = policy.input_budget,
                 summary_input_budget = policy.summary_input_budget,
                 archived_items = active.archived_items(),
@@ -992,6 +1016,8 @@ async fn prepare_prompt_inner(
             validate_required_input(&snapshot, &policy)?;
         }
         let mut original_tokens = context::estimate_tokens(&snapshot, &checkpoint, &active)
+            .map_err(|_| ApiError::InternalServerError)?;
+        let original_rows = context::visible_active_rows(&snapshot, &checkpoint, &active)
             .map_err(|_| ApiError::InternalServerError)?;
         if !plan.summary_work.is_empty() {
             match validate_billing_before_helpers(billing_access, original_tokens) {
@@ -1109,16 +1135,27 @@ async fn prepare_prompt_inner(
                 .map_err(|_| ApiError::InternalServerError)?;
             let next_tokens = context::estimate_tokens(&snapshot, &next, &next_active)
                 .map_err(|_| ApiError::InternalServerError)?;
+            let next_rows = context::visible_active_rows(&snapshot, &next, &next_active)
+                .map_err(|_| ApiError::InternalServerError)?;
             let next = next.ok_or(ApiError::InternalServerError)?;
             let covered_items = covered_keys(&next);
             let urls = durable_urls(&snapshot, opened.as_ref(), &covered_items);
-            if next_tokens >= original_tokens {
+            if !candidate_reduces_prompt(
+                original_tokens,
+                next_tokens,
+                original_rows,
+                next_rows,
+                &policy,
+                force,
+            ) {
                 executor.budget.remember_non_reducing(candidate.attempt)?;
                 non_reducing = true;
                 tracing::warn!(
                     event = "responses.compaction.candidate_non_reducing",
                     original_tokens,
                     projected_tokens = next_tokens,
+                    original_rows,
+                    projected_rows = next_rows,
                     "Responses summary would not reduce the prompt; keeping the current one"
                 );
             } else {
@@ -1127,6 +1164,9 @@ async fn prepare_prompt_inner(
                     original_tokens,
                     projected_tokens = next_tokens,
                     saved_tokens = original_tokens.saturating_sub(next_tokens),
+                    original_rows,
+                    projected_rows = next_rows,
+                    saved_rows = original_rows.saturating_sub(next_rows),
                     "Responses candidate reduces the durable projection"
                 );
                 let digest = source
@@ -1245,6 +1285,8 @@ async fn prepare_prompt_inner(
         let estimated_tokens =
             context::estimate_tokens(&snapshot, &final_checkpoint, &final_active)
                 .map_err(|_| ApiError::InternalServerError)?;
+        let final_rows = context::visible_active_rows(&snapshot, &final_checkpoint, &final_active)
+            .map_err(|_| ApiError::InternalServerError)?;
         if published && force {
             // A provider rejection can reveal tokenizer undercount even when our
             // estimate fits. Finish the eligible forced sections before the one
@@ -1253,17 +1295,26 @@ async fn prepare_prompt_inner(
                 event = "responses.compaction.progress_continues",
                 reason = "forced_sections",
                 estimated_tokens,
+                active_rows = final_rows,
                 "Responses compaction continues after durable progress"
             );
             continue;
         }
-        if published && estimated_tokens > policy.input_budget {
+        if published
+            && (estimated_tokens > policy.input_budget || final_rows > ACTIVE_WINDOW_TRIGGER_ROWS)
+        {
             // This section is durable even if the next one fails.
             tracing::debug!(
                 event = "responses.compaction.progress_continues",
-                reason = "remaining_overflow",
+                reason = if estimated_tokens > policy.input_budget {
+                    "remaining_overflow"
+                } else {
+                    "remaining_row_pressure"
+                },
                 estimated_tokens,
                 input_budget = policy.input_budget,
+                active_rows = final_rows,
+                trigger_rows = ACTIVE_WINDOW_TRIGGER_ROWS,
                 "Responses compaction continues after durable progress"
             );
             continue;
@@ -2455,5 +2506,51 @@ mod tests {
             5
         );
         assert!(rows[0].content_enc.as_ref().unwrap().len() > 9 * 1024 * 1024);
+    }
+
+    #[test]
+    fn row_pressure_candidate_is_accepted_when_it_reduces_rows_within_budget() {
+        let policy = CompactionPolicy::from_context_window(1_048_576, 0, 2_048);
+        // Token reduction always qualifies.
+        assert!(candidate_reduces_prompt(
+            900_000, 100_000, 2_000, 200, &policy, false
+        ));
+        // Below the row trigger, a token-increasing candidate is still rejected.
+        assert!(!candidate_reduces_prompt(
+            500,
+            600,
+            ACTIVE_WINDOW_TRIGGER_ROWS,
+            200,
+            &policy,
+            false
+        ));
+        // Above the row trigger on ultra-tiny messages, reducing row pressure
+        // while staying within token budgets qualifies.
+        assert!(candidate_reduces_prompt(
+            500,
+            600,
+            ACTIVE_WINDOW_TRIGGER_ROWS + 1,
+            500,
+            &policy,
+            false
+        ));
+        // Forced (reactive token-overflow) compaction never accepts a token increase.
+        assert!(!candidate_reduces_prompt(
+            500,
+            600,
+            ACTIVE_WINDOW_TRIGGER_ROWS + 1,
+            500,
+            &policy,
+            true
+        ));
+        // A row-pressure candidate must never push tokens past trigger/budget.
+        assert!(!candidate_reduces_prompt(
+            500,
+            policy.trigger_tokens + 1,
+            ACTIVE_WINDOW_TRIGGER_ROWS + 1,
+            500,
+            &policy,
+            false
+        ));
     }
 }

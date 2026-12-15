@@ -451,6 +451,7 @@ fn build_snapshot_inner(
             // excluded by this model's replay policy. Strict final projection
             // requires every payload that is actually eligible for replay.
             item.source_bytes = 0;
+            item.non_replayed_reasoning = true;
             items.push(item);
             continue;
         }
@@ -1436,10 +1437,10 @@ mod tests {
             source.token_count = Some(tokens);
             metadata.push(source);
         }
-        for (replay, old_tokens, current_tokens) in [
-            (ReasoningReplay::None, 23, 29),
-            (ReasoningReplay::CurrentTurn, 23, 46),
-            (ReasoningReplay::All, 36, 46),
+        for (replay, old_tokens, current_tokens, old_non_replayed, current_non_replayed, visible) in [
+            (ReasoningReplay::None, 23, 29, true, true, 4),
+            (ReasoningReplay::CurrentTurn, 23, 46, true, false, 5),
+            (ReasoningReplay::All, 36, 46, false, false, 6),
         ] {
             let snapshot = snapshot_from_metadata(
                 Vec::new(),
@@ -1457,6 +1458,20 @@ mod tests {
             assert_eq!(snapshot.items[4].estimated_tokens, 0);
             assert_eq!(snapshot.items[2].estimated_tokens, old_tokens);
             assert_eq!(snapshot.items[5].estimated_tokens, current_tokens);
+            assert_eq!(snapshot.items[1].non_replayed_reasoning, old_non_replayed);
+            assert_eq!(
+                snapshot.items[4].non_replayed_reasoning,
+                current_non_replayed
+            );
+            assert_eq!(
+                super::super::compaction::context::visible_active_rows(
+                    &snapshot,
+                    &None,
+                    &ActiveContext::default()
+                )
+                .unwrap(),
+                visible
+            );
             assert!(snapshot
                 .items
                 .iter()

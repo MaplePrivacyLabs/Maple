@@ -21,7 +21,9 @@ const MAX_BATCH_ROWS: usize = 128;
 /// single database read rather than a selection.
 const MAX_SOURCE_BATCH_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_CACHE_ROWS: usize = 1024;
+/// Match `ACTIVE_WINDOW_ROWS` with headroom for current-turn tool steps so
+/// multi-step tool loops on long conversations do not thrash ciphertext reads.
+const MAX_CACHE_ROWS: usize = crate::web::responses::constants::ACTIVE_WINDOW_ROWS + 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Scope {

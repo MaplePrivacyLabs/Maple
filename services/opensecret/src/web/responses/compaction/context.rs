@@ -9,7 +9,10 @@
 
 use super::{policy::CompactionPolicy, summary};
 use crate::tokens::count_tokens;
-use crate::web::responses::constants::{ACTIVE_WINDOW_ROWS, TRUNCATION_MARKER};
+use crate::web::responses::constants::{
+    ACTIVE_WINDOW_KEEP_RECENT_ROWS, ACTIVE_WINDOW_ROWS, ACTIVE_WINDOW_STEP_ROWS,
+    ACTIVE_WINDOW_TRIGGER_ROWS, TRUNCATION_MARKER,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -43,6 +46,11 @@ pub struct ContextItem {
     /// Metadata-only items participate in planning, but must never masquerade as
     /// an empty verbatim message in the final provider prompt.
     pub payload_loaded: bool,
+    /// Non-replayed reasoning rows are neither fetched nor sent to the model
+    /// under the active reasoning replay policy. They remain canonical
+    /// identities for atomic checkpoint coverage without consuming active-window
+    /// row capacity.
+    pub non_replayed_reasoning: bool,
 }
 
 impl ContextItem {
@@ -81,6 +89,7 @@ impl ContextItem {
             protected_input: false,
             historical_unmatched: false,
             payload_loaded: true,
+            non_replayed_reasoning: false,
         }
     }
 }
@@ -241,8 +250,13 @@ impl ActiveContext {
             );
         };
         let mut result = previous.cloned().unwrap_or_default();
-        if let Some(start) = checkpoint.as_ref().and_then(|value| value.active_start) {
-            archive(0..item_position(snapshot, &start)?, &mut result.archived);
+        let active_start_pos = checkpoint
+            .as_ref()
+            .and_then(|value| value.active_start)
+            .map(|start| item_position(snapshot, &start))
+            .transpose()?;
+        if let Some(start_pos) = active_start_pos {
+            archive(0..start_pos, &mut result.archived);
         }
         let Some(budget) = input_budget else {
             return Ok(result);
@@ -252,22 +266,38 @@ impl ActiveContext {
         let old_active = previous_active(snapshot, checkpoint);
         let units = window_units(snapshot, checkpoint, &groups, current);
         let required_from = units.last().map_or(0, |unit| unit.end + 1);
-        // The sliding window reads only these rows, so its first user message and
-        // its budget are measured within them. Current-turn rows are not history.
-        // Cut between units: half an exchange can neither be sent nor covered.
-        let first_row = current.saturating_sub(ACTIVE_WINDOW_ROWS);
-        let window_start =
-            units
-                .iter()
-                .find(|unit| unit.end >= first_row)
-                .map_or(required_from, |unit| {
-                    if unit.start < first_row {
-                        unit.end + 1
-                    } else {
-                        unit.start
-                    }
-                });
-        archive(0..window_start, &mut result.archived);
+        // The sliding window bounds only countable uncovered history rows (non-replayed
+        // reasoning rows are neither fetched nor replayed). Current-turn rows are not
+        // history. When fallback row trimming triggers past `ACTIVE_WINDOW_ROWS`, step
+        // forward in `ACTIVE_WINDOW_STEP_ROWS` chunks and cut between units so neither
+        // exchanges nor the KV prompt prefix are broken on every turn.
+        let scan_start = active_start_pos.unwrap_or(0);
+        let countable: Vec<usize> = (scan_start..current)
+            .filter(|&index| {
+                let item = &items[index];
+                !covered.contains(&item.key) && !item.non_replayed_reasoning
+            })
+            .collect();
+        if countable.len() > ACTIVE_WINDOW_ROWS {
+            let excess = countable.len() - ACTIVE_WINDOW_ROWS;
+            let drop_count = excess
+                .div_ceil(ACTIVE_WINDOW_STEP_ROWS)
+                .saturating_mul(ACTIVE_WINDOW_STEP_ROWS)
+                .min(countable.len());
+            let first_row = countable.get(drop_count).copied().unwrap_or(required_from);
+            let window_start =
+                units
+                    .iter()
+                    .find(|unit| unit.end >= first_row)
+                    .map_or(required_from, |unit| {
+                        if unit.start < first_row {
+                            unit.end + 1
+                        } else {
+                            unit.start
+                        }
+                    });
+            archive(0..window_start, &mut result.archived);
+        }
 
         let tokens_of = |unit: &WindowUnit, archived: &HashSet<ContextItemKey>| {
             let raw = items[unit.start..=unit.end]
@@ -723,6 +753,33 @@ pub fn estimate_tokens(
     ))
 }
 
+/// Count visible uncovered rows that consume active-window capacity.
+/// Covered items, archived items, and non-replayed reasoning rows are excluded.
+pub fn visible_active_rows(
+    snapshot: &ContextSnapshot,
+    checkpoint: &Option<CheckpointPayload>,
+    active: &ActiveContext,
+) -> Result<usize, ContextError> {
+    let covered = validated_coverage(snapshot, checkpoint)?;
+    Ok(countable_visible_rows(snapshot, &covered, active))
+}
+
+fn countable_visible_rows(
+    snapshot: &ContextSnapshot,
+    covered: &HashSet<ContextItemKey>,
+    active: &ActiveContext,
+) -> usize {
+    snapshot
+        .items
+        .iter()
+        .filter(|item| {
+            !covered.contains(&item.key)
+                && !active.is_archived(&item.key)
+                && !item.non_replayed_reasoning
+        })
+        .count()
+}
+
 /// Hydrate only the planned helper input. Pure planning may have inserted an
 /// older active memory after its anchor; retain that insertion after replacing
 /// the raw source placeholders. Reasoning identities need no private payload:
@@ -803,27 +860,41 @@ pub fn plan(
 ) -> Result<ContextPlan, ContextError> {
     let covered = validated_coverage(snapshot, checkpoint)?;
     let estimated_tokens = projected_token_estimate(snapshot, checkpoint, &covered, active);
+    let visible_rows = countable_visible_rows(snapshot, &covered, active);
     let groups = atomic_groups(snapshot);
     let current = item_position(snapshot, &snapshot.current_user)?;
     let replayed =
         |item: &&ContextItem| !covered.contains(&item.key) && !active.is_archived(&item.key);
     let mut retained = HashSet::new();
     let mut recent_tokens = 0usize;
+    let mut recent_rows = 0usize;
     for (index, group) in groups.iter().enumerate().rev() {
-        let raw_tokens = snapshot.items[group.start..=group.end]
+        let group_items = &snapshot.items[group.start..=group.end];
+        let raw_tokens = group_items
             .iter()
             .filter(replayed)
             .map(|item| item.estimated_tokens)
             .fold(0usize, usize::saturating_add);
-        if raw_tokens > 0 && recent_tokens < policy.keep_recent_tokens {
+        let group_rows = group_items
+            .iter()
+            .filter(|item| replayed(item) && !item.non_replayed_reasoning)
+            .count();
+        if raw_tokens > 0
+            && recent_tokens < policy.keep_recent_tokens
+            && recent_rows < ACTIVE_WINDOW_KEEP_RECENT_ROWS
+        {
             retained.insert(index);
             recent_tokens = recent_tokens.saturating_add(raw_tokens);
+            recent_rows = recent_rows.saturating_add(group_rows);
         }
     }
     let mut result = ContextPlan {
         summary_work: Vec::new(),
     };
-    if !force && estimated_tokens <= policy.trigger_tokens {
+    if !force
+        && estimated_tokens <= policy.trigger_tokens
+        && visible_rows <= ACTIVE_WINDOW_TRIGGER_ROWS
+    {
         return Ok(result);
     }
 
@@ -2322,7 +2393,8 @@ mod tests {
     #[test]
     fn newest_rows_bound_the_window_and_the_first_user_message_inside_them() {
         let mut items = Vec::new();
-        for id in 0..1_500 {
+        let total = (ACTIVE_WINDOW_ROWS + ACTIVE_WINDOW_STEP_ROWS) as u128;
+        for id in 0..total {
             items.push(item(
                 if id % 2 == 0 {
                     ContextItemKind::User
@@ -2335,17 +2407,20 @@ mod tests {
         }
         items.push(item(ContextItemKind::User, 5, 100));
         let snapshot = snapshot(items, 5);
-        // 150k tokens fit this budget, so only the row limit applies. It leaves
+        // 550k tokens fit this budget, so only the row limit applies. It leaves
         // no marker, like the sliding window, which simply never read older rows.
         let active = ActiveContext::select(&snapshot, &None, Some(1_000_000)).unwrap();
-        assert_eq!(active.archived_items(), 500);
+        assert_eq!(active.archived_items(), ACTIVE_WINDOW_STEP_ROWS);
         assert!(!active.is_truncated());
-        assert!(active.is_archived(&snapshot.items[499].key));
-        assert!(!active.is_archived(&snapshot.items[500].key));
+        assert!(active.is_archived(&snapshot.items[ACTIVE_WINDOW_STEP_ROWS - 1].key));
+        assert!(!active.is_archived(&snapshot.items[ACTIVE_WINDOW_STEP_ROWS].key));
         // An over-budget window opens its head inside those rows.
         let active = ActiveContext::select(&snapshot, &None, Some(20_000)).unwrap();
         assert!(active.is_truncated());
-        assert_eq!(active.head, Some(snapshot.items[500].key));
+        assert_eq!(
+            active.head,
+            Some(snapshot.items[ACTIVE_WINDOW_STEP_ROWS].key)
+        );
     }
 
     #[test]
@@ -2561,7 +2636,7 @@ mod tests {
         assert!(super::project(&snapshot, &None, &active).is_ok());
     }
 
-    /// Rows of ordinary turns, so the 1,000-row cut lands where a test places it.
+    /// Rows of ordinary turns, so the active-window cut lands where a test places it.
     fn filler_rows(first_id: u128, rows: u128) -> Vec<ContextItem> {
         (0..rows)
             .map(|index| {
@@ -2577,18 +2652,23 @@ mod tests {
 
     #[test]
     fn row_cutoff_keeps_a_tool_exchange_whole_rather_than_orphan_its_result() {
-        let mut items = vec![item(ContextItemKind::User, 10, 10)];
-        items.extend(tool_pair(11, 12, 10));
-        items.extend(filler_rows(100, 999));
+        let prefix = (ACTIVE_WINDOW_STEP_ROWS - 1) as u128;
+        let suffix = (ACTIVE_WINDOW_ROWS - ACTIVE_WINDOW_STEP_ROWS + 1) as u128;
+        let mut items = filler_rows(10, prefix);
+        let call_id = 10_000;
+        let output_id = 10_001;
+        items.extend(tool_pair(call_id, output_id, 10));
+        items.extend(filler_rows(20_000, suffix));
         items.push(item(ContextItemKind::User, 5, 10));
         let snapshot = snapshot(items, 5);
-        // 1,002 history rows put the cut between the call and its result, and
-        // the budget fits, so nothing but the row limit acts on this window.
-        let active = ActiveContext::select(&snapshot, &None, Some(100_000)).unwrap();
+        // `ACTIVE_WINDOW_ROWS + 2` history rows trigger a 1-step (`ACTIVE_WINDOW_STEP_ROWS`)
+        // cut right between the call and its result, and the budget fits, so nothing
+        // but the row limit acts on this window.
+        let active = ActiveContext::select(&snapshot, &None, Some(1_000_000)).unwrap();
         assert!(!active.is_truncated());
-        assert!(active.is_archived(&key(ContextItemKind::ToolCall, 11)));
-        assert!(active.is_archived(&key(ContextItemKind::ToolOutput, 12)));
-        assert_eq!(active.archived_items(), 3);
+        assert!(active.is_archived(&key(ContextItemKind::ToolCall, call_id)));
+        assert!(active.is_archived(&key(ContextItemKind::ToolOutput, output_id)));
+        assert_eq!(active.archived_items(), ACTIVE_WINDOW_STEP_ROWS + 1);
 
         let (messages, _) = super::project(&snapshot, &None, &active).unwrap();
         let mut calls = HashSet::new();
@@ -2604,15 +2684,15 @@ mod tests {
 
     #[test]
     fn row_cutoff_between_reasoning_and_its_answer_leaves_a_publishable_checkpoint() {
-        let mut items = vec![
-            item(ContextItemKind::User, 10, 10),
-            item(ContextItemKind::Reasoning, 11, 0),
-            item(ContextItemKind::Assistant, 12, 10),
-        ];
-        items.extend(filler_rows(100, 999));
+        let prefix = (ACTIVE_WINDOW_STEP_ROWS - 1) as u128;
+        let suffix = (ACTIVE_WINDOW_ROWS - ACTIVE_WINDOW_STEP_ROWS + 1) as u128;
+        let mut items = filler_rows(10, prefix);
+        items.push(item(ContextItemKind::Reasoning, 10_000, 0));
+        items.push(item(ContextItemKind::Assistant, 10_001, 10));
+        items.extend(filler_rows(20_000, suffix));
         items.push(item(ContextItemKind::User, 5, 10));
         let snapshot = snapshot(items, 5);
-        let budget = Some(100_000);
+        let budget = Some(1_000_000);
         let active = ActiveContext::select(&snapshot, &None, budget).unwrap();
         let mut policy = policy();
         policy.keep_recent_tokens = 0;
@@ -2623,8 +2703,8 @@ mod tests {
         // the path that runs after the helper has already been paid for.
         let reloaded = ActiveContext::select(&snapshot, &next, budget).unwrap();
         assert!(super::estimate_tokens(&snapshot, &next, &reloaded).is_ok());
-        assert!(reloaded.is_archived(&key(ContextItemKind::Reasoning, 11)));
-        assert!(reloaded.is_archived(&key(ContextItemKind::Assistant, 12)));
+        assert!(reloaded.is_archived(&key(ContextItemKind::Reasoning, 10_000)));
+        assert!(reloaded.is_archived(&key(ContextItemKind::Assistant, 10_001)));
     }
 
     #[test]
@@ -2633,11 +2713,11 @@ mod tests {
         let mut pair = tool_pair(11, 12, 10);
         let output = pair.pop().unwrap();
         items.append(&mut pair);
-        items.extend(filler_rows(100, 1_000));
+        items.extend(filler_rows(100, ACTIVE_WINDOW_ROWS as u128));
         items.push(item(ContextItemKind::User, 5, 10));
         items.push(output);
         let snapshot = snapshot(items, 5);
-        let active = ActiveContext::select(&snapshot, &None, Some(100_000)).unwrap();
+        let active = ActiveContext::select(&snapshot, &None, Some(1_000_000)).unwrap();
         assert!(!active.is_archived(&snapshot.current_user));
         assert!(!active.is_archived(&key(ContextItemKind::ToolCall, 11)));
         assert!(!active.is_archived(&key(ContextItemKind::ToolOutput, 12)));
@@ -2657,5 +2737,269 @@ mod tests {
         assert!(!active.is_archived(&key(ContextItemKind::ToolCall, 4)));
         assert!(!active.is_archived(&key(ContextItemKind::ToolOutput, 5)));
         assert!(active.is_archived(&key(ContextItemKind::User, 1)));
+    }
+
+    #[test]
+    fn conversations_between_1000_and_row_trigger_keep_stable_prefix_without_eviction() {
+        let policy = real_policy(1_048_576, 0);
+        let budget = Some(policy.input_budget);
+        let mut items = filler_rows(10, 2_000);
+        let mut previous_prefix: Option<Vec<Value>> = None;
+
+        for turn in 0..5u128 {
+            let user_id = 50_000 + turn * 2;
+            let assistant_id = user_id + 1;
+            let mut current = item(ContextItemKind::User, user_id, 100);
+            current.settled = false;
+            items.push(current);
+
+            let snap = snapshot(items.clone(), user_id);
+            let active = ActiveContext::select(&snap, &None, budget).unwrap();
+            assert_eq!(active.archived_items(), 0, "turn {turn}");
+            assert!(!active.is_truncated(), "turn {turn}");
+
+            let planned = super::plan(&snap, &None, &active, &policy, false).unwrap();
+            assert!(planned.summary_work.is_empty(), "turn {turn}");
+
+            let (messages, _) = super::project(&snap, &None, &active).unwrap();
+            if let Some(prev) = &previous_prefix {
+                assert_eq!(
+                    &messages[..prev.len()],
+                    prev.as_slice(),
+                    "KV prefix must remain identical across user turns (turn {turn})"
+                );
+            }
+            previous_prefix = Some(messages);
+
+            items.last_mut().unwrap().settled = true;
+            items.push(item(ContextItemKind::Assistant, assistant_id, 100));
+        }
+    }
+
+    #[test]
+    fn row_count_compaction_triggers_before_eviction_even_on_tiny_messages() {
+        let policy = real_policy(1_048_576, 0);
+        let budget = Some(policy.input_budget);
+        // Tiny 2-token messages: total tokens (~8k) are far below both `trigger_tokens`
+        // (~837k) and `keep_recent_tokens` (20k), so only row count triggers compaction.
+        let mut items: Vec<_> = (0..ACTIVE_WINDOW_TRIGGER_ROWS as u128)
+            .map(|index| {
+                let kind = if index % 2 == 0 {
+                    ContextItemKind::User
+                } else {
+                    ContextItemKind::Assistant
+                };
+                item(kind, 10 + index, 2)
+            })
+            .collect();
+        // Exactly at the trigger boundary (including current user): no compaction yet.
+        let at_limit_current = 99_000;
+        items.pop();
+        items.push(item(ContextItemKind::User, at_limit_current, 2));
+        let at_limit = snapshot(items.clone(), at_limit_current);
+        let active_at_limit = ActiveContext::select(&at_limit, &None, budget).unwrap();
+        assert_eq!(active_at_limit.archived_items(), 0);
+        assert_eq!(
+            super::visible_active_rows(&at_limit, &None, &active_at_limit).unwrap(),
+            ACTIVE_WINDOW_TRIGGER_ROWS
+        );
+        assert!(
+            super::plan(&at_limit, &None, &active_at_limit, &policy, false)
+                .unwrap()
+                .summary_work
+                .is_empty()
+        );
+
+        // Crossing `ACTIVE_WINDOW_TRIGGER_ROWS` triggers durable compaction cleanly
+        // before `ACTIVE_WINDOW_ROWS` eviction begins.
+        items.push(item(ContextItemKind::Assistant, 99_001, 2));
+        let over_trigger_current = 99_002;
+        items.push(item(ContextItemKind::User, over_trigger_current, 2));
+        let over_trigger = snapshot(items, over_trigger_current);
+        let active = ActiveContext::select(&over_trigger, &None, budget).unwrap();
+        assert_eq!(active.archived_items(), 0);
+        assert_eq!(
+            super::visible_active_rows(&over_trigger, &None, &active).unwrap(),
+            ACTIVE_WINDOW_TRIGGER_ROWS + 2
+        );
+
+        let planned = super::plan(&over_trigger, &None, &active, &policy, false).unwrap();
+        assert_eq!(planned.summary_work.len(), 1);
+        let work = &planned.summary_work[0];
+        assert_eq!(work.kind, SectionKind::History);
+        assert_eq!(work.active_start, None);
+        assert!(!work.covered.contains(&over_trigger.current_user));
+        assert!(work.covered.len() > ACTIVE_WINDOW_TRIGGER_ROWS - ACTIVE_WINDOW_KEEP_RECENT_ROWS);
+
+        let next =
+            Some(complete_plan(&None, &planned, &["## Goal\nDense history".into()]).unwrap());
+        let reloaded = ActiveContext::select(&over_trigger, &next, budget).unwrap();
+        assert_eq!(reloaded.archived_items(), 0);
+        let remaining_rows = super::visible_active_rows(&over_trigger, &next, &reloaded).unwrap();
+        assert!(remaining_rows <= ACTIVE_WINDOW_KEEP_RECENT_ROWS);
+        assert!(super::plan(&over_trigger, &next, &reloaded, &policy, false)
+            .unwrap()
+            .summary_work
+            .is_empty());
+    }
+
+    #[test]
+    fn existing_conversations_past_old_1000_row_boundary_recover_without_breaking_invariants() {
+        let policy = real_policy(1_048_576, 0);
+        let budget = Some(policy.input_budget);
+
+        // Simulate a production conversation that already had:
+        // - 200 older rows skipped behind `active_start`
+        // - 300 rows covered by an earlier history checkpoint
+        // - 1,600 uncovered rows after the checkpoint (past the legacy 1,000-row cap)
+        let mut items = filler_rows(10, 2_100);
+        let current_id = 90_000;
+        items.push(item(ContextItemKind::User, current_id, 100));
+        let snap = snapshot(items.clone(), current_id);
+        let covered_keys: Vec<_> = snap.items[200..500].iter().map(|item| item.key).collect();
+        let published_start = snap.items[200].key;
+        let checkpoint = Some(CheckpointPayload {
+            history: Some(CheckpointSection {
+                summary: "## Goal\nEarlier checkpoint".into(),
+                covered: covered_keys,
+                anchor: None,
+            }),
+            active_start: Some(published_start),
+            ..CheckpointPayload::default()
+        });
+
+        let active = ActiveContext::select(&snap, &checkpoint, budget).unwrap();
+        // Rows before `active_start` stay archived; all 1,600 post-checkpoint rows stay live.
+        assert_eq!(active.archived_items(), 200);
+        assert!(active.is_archived(&snap.items[199].key));
+        assert!(!active.is_archived(&snap.items[500].key));
+        assert!(!active.is_truncated());
+        assert_eq!(
+            super::visible_active_rows(&snap, &checkpoint, &active).unwrap(),
+            1_601
+        );
+        // No premature compaction while well below both token and row triggers.
+        assert!(super::plan(&snap, &checkpoint, &active, &policy, false)
+            .unwrap()
+            .summary_work
+            .is_empty());
+
+        // Adding another user turn keeps the exact same prefix (no sliding-window busting).
+        let (turn1_msgs, _) = super::project(&snap, &checkpoint, &active).unwrap();
+        items.push(item(ContextItemKind::Assistant, 90_001, 100));
+        items.push(item(ContextItemKind::User, 90_002, 100));
+        let snap2 = snapshot(items, 90_002);
+        let active2 = ActiveContext::select(&snap2, &checkpoint, budget).unwrap();
+        assert_eq!(active2.archived_items(), 200);
+        let (turn2_msgs, _) = super::project(&snap2, &checkpoint, &active2).unwrap();
+        assert_eq!(&turn2_msgs[..turn1_msgs.len()], turn1_msgs.as_slice());
+
+        // Forced or eventual compaction preserves `active_start` and never walks back
+        // into the 200 archived rows.
+        let planned = super::plan(&snap2, &checkpoint, &active2, &policy, true).unwrap();
+        assert_eq!(planned.summary_work.len(), 1);
+        assert_eq!(planned.summary_work[0].active_start, None);
+        let next =
+            Some(complete_plan(&checkpoint, &planned, &["## Goal\nUpdated".into()]).unwrap());
+        assert_eq!(next.as_ref().unwrap().active_start, Some(published_start));
+        let reloaded = ActiveContext::select(&snap2, &next, budget).unwrap();
+        assert_eq!(reloaded.archived_items(), 200);
+        assert!(reloaded.is_archived(&snap2.items[0].key));
+        assert!(reloaded.is_archived(&snap2.items[199].key));
+        assert!(super::project(&snap2, &next, &reloaded).is_ok());
+    }
+
+    #[test]
+    fn non_replayed_reasoning_rows_do_not_consume_active_window_or_row_trigger() {
+        let policy = real_policy(1_048_576, 0);
+        let budget = Some(policy.input_budget);
+        // 1,900 turns * 3 rows (User + non-replayed Reasoning + Assistant) = 5,700 raw rows
+        // (past ACTIVE_WINDOW_ROWS), but only 3,800 countable rows (below ACTIVE_WINDOW_TRIGGER_ROWS).
+        let mut items = Vec::with_capacity(5_701);
+        for turn in 0..1_900u128 {
+            let base = 10 + turn * 3;
+            items.push(item(ContextItemKind::User, base, 50));
+            let mut reasoning = item(ContextItemKind::Reasoning, base + 1, 0);
+            reasoning.prompt_messages.clear();
+            reasoning.source_bytes = 0;
+            reasoning.non_replayed_reasoning = true;
+            items.push(reasoning);
+            items.push(item(ContextItemKind::Assistant, base + 2, 50));
+        }
+        items.push(item(ContextItemKind::User, 5, 50));
+        let snap = snapshot(items, 5);
+        assert!(snap.items.len() > ACTIVE_WINDOW_ROWS);
+
+        let active = ActiveContext::select(&snap, &None, budget).unwrap();
+        assert_eq!(active.archived_items(), 0);
+        assert_eq!(
+            super::visible_active_rows(&snap, &None, &active).unwrap(),
+            3_801
+        );
+        assert!(super::plan(&snap, &None, &active, &policy, false)
+            .unwrap()
+            .summary_work
+            .is_empty());
+
+        // When compaction does run, non-replayed reasoning rows remain atomically covered
+        // with their following answers.
+        let forced = super::plan(&snap, &None, &active, &policy, true).unwrap();
+        assert_eq!(forced.summary_work.len(), 1);
+        let work = &forced.summary_work[0];
+        assert!(work.covered.contains(&key(ContextItemKind::Reasoning, 11)));
+        assert!(work.covered.contains(&key(ContextItemKind::Assistant, 12)));
+        let next = Some(complete_plan(&None, &forced, &["## Goal\nSummary".into()]).unwrap());
+        let reloaded = ActiveContext::select(&snap, &next, budget).unwrap();
+        assert!(super::project(&snap, &next, &reloaded).is_ok());
+    }
+
+    #[test]
+    fn fallback_row_trimming_steps_in_quantized_bands_to_preserve_kv_prefix() {
+        let budget = Some(1_000_000);
+        // Start right past `ACTIVE_WINDOW_ROWS` (5,002 history rows -> drops 1 step = 500 rows).
+        let mut items = filler_rows(10, (ACTIVE_WINDOW_ROWS + 2) as u128);
+        let first_current = 80_000;
+        items.push(item(ContextItemKind::User, first_current, 10));
+        let snap1 = snapshot(items.clone(), first_current);
+        let active1 = ActiveContext::select(&snap1, &None, budget).unwrap();
+        assert_eq!(active1.archived_items(), ACTIVE_WINDOW_STEP_ROWS);
+        let (msgs1, _) = super::project(&snap1, &None, &active1).unwrap();
+
+        // Adding several more user turns within the same `ACTIVE_WINDOW_STEP_ROWS` band
+        // keeps the exact same archived boundary and identical prompt prefix.
+        let mut prev_msgs = msgs1;
+        for turn in 1..=10u128 {
+            items.push(item(ContextItemKind::Assistant, 80_000 + turn * 2 - 1, 10));
+            let next_user = 80_000 + turn * 2;
+            items.push(item(ContextItemKind::User, next_user, 10));
+            let snap = snapshot(items.clone(), next_user);
+            let active = ActiveContext::select(&snap, &None, budget).unwrap();
+            assert_eq!(
+                active.archived_items(),
+                ACTIVE_WINDOW_STEP_ROWS,
+                "turn {turn}"
+            );
+            let (msgs, _) = super::project(&snap, &None, &active).unwrap();
+            assert_eq!(
+                &msgs[..prev_msgs.len()],
+                prev_msgs.as_slice(),
+                "fallback prefix must stay pinned within one step band (turn {turn})"
+            );
+            prev_msgs = msgs;
+        }
+
+        // Crossing into the next band (beyond `ACTIVE_WINDOW_ROWS + ACTIVE_WINDOW_STEP_ROWS`)
+        // advances the boundary cleanly by one additional step.
+        let current_history = items.len() - 1;
+        let to_next_band = (ACTIVE_WINDOW_ROWS + ACTIVE_WINDOW_STEP_ROWS + 2) - current_history;
+        items.push(item(ContextItemKind::Assistant, 85_000, 10));
+        items.extend(filler_rows(86_000, (to_next_band - 1) as u128));
+        items.push(item(ContextItemKind::User, 99_999, 10));
+        let snap_next_band = snapshot(items, 99_999);
+        let active_next_band = ActiveContext::select(&snap_next_band, &None, budget).unwrap();
+        assert_eq!(
+            active_next_band.archived_items(),
+            ACTIVE_WINDOW_STEP_ROWS * 2
+        );
     }
 }
