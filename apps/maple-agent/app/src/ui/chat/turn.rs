@@ -102,9 +102,13 @@ impl Chunk {
         self.states.iter().sum()
     }
 
+    /// Aggregate state for the folded chunk header. Individual tool failures
+    /// (such as a non-zero command exit that the agent recovers from) stay on
+    /// the expanded step rather than marking the whole chunk failed; run-level
+    /// failures render as their own error row.
     pub(super) fn state(&self, live: bool) -> Option<step::StepState> {
         use step::StepState;
-        [StepState::Failed, StepState::Running, StepState::Stopped]
+        [StepState::Running, StepState::Stopped]
             .into_iter()
             .find(|state| {
                 self.states[*state as usize] > 0 && (*state != StepState::Running || live)
@@ -707,8 +711,7 @@ pub(super) fn render_chunk(
     chunk: &Chunk,
     open: bool,
     live: bool,
-    // A folded header shows a waiting or locally settled call's effective
-    // state, rather than the raw status of an apparently failed refusal.
+    // A folded header shows a waiting or denied call's effective state.
     outcome: Option<step::StepState>,
     chat: &gpui::WeakEntity<ChatScreen>,
     messages: &MessageCache,
@@ -720,24 +723,26 @@ pub(super) fn render_chunk(
     // model's more useful description of the latest available activity.
     let status = state
         .filter(|state| summary.is_none() || *state != step::StepState::Running)
-        .map(|state| {
+        .and_then(|state| {
             let (key, ink) = match state {
-                step::StepState::Failed => ("chat-status-failed", theme::status_error()),
                 step::StepState::Stopped => ("chat-status-stopped", theme::text_muted()),
                 step::StepState::Waiting => ("chat-status-waiting", theme::accent_ink()),
                 step::StepState::Denied => ("chat-status-denied", theme::text_muted()),
-                _ => ("chat-status-running", theme::text_muted()),
+                step::StepState::Running => ("chat-status-running", theme::text_muted()),
+                step::StepState::Done | step::StepState::Failed => return None,
             };
             let id = SharedString::from(format!("activity-status-{lead}"));
-            div()
-                .flex_none()
-                .id(id.clone())
-                .debug_selector(move || id.to_string())
-                .role(gpui::Role::Status)
-                .aria_label(tr(key))
-                .text_xs()
-                .text_color(gpui::rgb(ink))
-                .child(gpui::text!(tr(key)))
+            Some(
+                div()
+                    .flex_none()
+                    .id(id.clone())
+                    .debug_selector(move || id.to_string())
+                    .role(gpui::Role::Status)
+                    .aria_label(tr(key))
+                    .text_xs()
+                    .text_color(gpui::rgb(ink))
+                    .child(gpui::text!(tr(key))),
+            )
         });
     let debug = format!("activity-chunk-{lead}");
     let target = chat.clone();
@@ -1218,10 +1223,7 @@ mod tests {
             step::state(call.status.as_deref(), Some(step::Asked::Waiting)),
             step::StepState::Waiting
         );
-        assert_eq!(
-            turns.chunk(0).unwrap().state(false),
-            Some(step::StepState::Failed)
-        );
+        assert_eq!(turns.chunk(0).unwrap().state(false), None);
         assert_eq!(
             step::state(call.status.as_deref(), Some(step::Asked::Denied)),
             step::StepState::Denied
@@ -1230,6 +1232,37 @@ mod tests {
             step::state(call.status.as_deref(), Some(step::Asked::Allowed)),
             step::StepState::Failed
         );
+    }
+
+    #[test]
+    fn failed_steps_do_not_mark_their_folded_chunk_failed() {
+        let failed = AgentTimelineItem {
+            status: Some("failed".into()),
+            ..item("tool", None)
+        };
+        let running = AgentTimelineItem {
+            status: Some("running".into()),
+            ..item("tool", None)
+        };
+        let done = AgentTimelineItem {
+            status: Some("completed".into()),
+            ..item("tool", None)
+        };
+        let mut turns = Turns::default();
+        turns.rebuild(&[failed]);
+        assert_eq!(turns.chunk(0).unwrap().state(true), None);
+        assert_eq!(turns.chunk(0).unwrap().state(false), None);
+
+        turns.push(&running);
+        assert_eq!(
+            turns.chunk(0).unwrap().state(true),
+            Some(step::StepState::Running)
+        );
+        assert_eq!(turns.chunk(0).unwrap().state(false), None);
+
+        turns.update_step(1, step_info(&running), step_info(&done));
+        assert_eq!(turns.chunk(0).unwrap().state(true), None);
+        assert_eq!(turns.chunk(0).unwrap().state(false), None);
     }
 
     #[test]
@@ -1382,11 +1415,20 @@ mod tests {
             turns.update_step(2, step_info(&done), step_info(&failed)),
             Some(0)
         );
+        assert_eq!(turns.chunk(0).unwrap().state(false), None);
+        let stopped = AgentTimelineItem {
+            status: Some("cancelled".into()),
+            ..done.clone()
+        };
+        assert_eq!(
+            turns.update_step(2, step_info(&failed), step_info(&stopped)),
+            Some(0)
+        );
         assert_eq!(
             turns.chunk(0).unwrap().state(false),
-            Some(step::StepState::Failed)
+            Some(step::StepState::Stopped)
         );
-        turns.update_step(2, step_info(&failed), step_info(&done));
+        turns.update_step(2, step_info(&stopped), step_info(&done));
         assert_eq!(turns.chunk(0).unwrap().state(false), None);
         assert_eq!(turns.chunk(0).unwrap().count(), 2);
         turns.push(&AgentTimelineItem {

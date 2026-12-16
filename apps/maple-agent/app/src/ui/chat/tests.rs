@@ -15024,10 +15024,7 @@ mod state_tests {
             assert_eq!(chat.turn_worked.get("call"), Some(&Duration::from_secs(13)));
             assert!(!chat.chunk_open(1));
             assert!(!chat.chunk_open(3));
-            assert_eq!(
-                chat.turns.chunk(1).unwrap().state(false),
-                Some(crate::ui::chat::step::StepState::Failed)
-            );
+            assert_eq!(chat.turns.chunk(1).unwrap().state(false), None);
             assert_eq!(
                 chat.turns.chunk(3).unwrap().state(false),
                 Some(crate::ui::chat::step::StepState::Stopped)
@@ -15038,8 +15035,11 @@ mod state_tests {
             );
         });
         cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("activity-status-call").is_none(),
+            "a failed tool call does not stamp the folded chunk header as failed"
+        );
         for selector in [
-            "activity-status-call",
             "activity-status-later",
             "timeline-row-a1",
             "timeline-row-failure",
@@ -15982,8 +15982,26 @@ mod state_tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("activity-summary-call").is_some());
         assert!(
+            cx.debug_bounds("activity-status-call").is_none(),
+            "an individual tool failure does not surface a failed badge on the folded header"
+        );
+
+        chat.update(cx, |chat, cx| {
+            chat.apply_incoming_item(
+                "s1",
+                AgentTimelineItem {
+                    status: Some("cancelled".to_string()),
+                    ..item("call", "tool", None)
+                },
+                cx,
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("activity-summary-call").is_some());
+        assert!(
             cx.debug_bounds("activity-status-call").is_some(),
-            "a real failure is not hidden by the summary"
+            "a stopped outcome is not hidden by the summary"
         );
 
         cx.simulate_resize(gpui::size(px(640.), px(800.)));
