@@ -1,9 +1,12 @@
 #[cfg(feature = "cli")]
-use clap::{builder::TypedValueParser, error::ErrorKind, Arg, Command, Parser};
+use clap::{builder::TypedValueParser, error::ErrorKind, Arg, Command, CommandFactory, Parser};
 use maple_sdk::{ClientApp, Pcr0Environment, TransportV2CacheNamespaceRoot};
 use serde::Serialize;
 #[cfg(feature = "cli")]
-use std::ffi::OsStr;
+use std::{
+    collections::HashSet,
+    ffi::{OsStr, OsString},
+};
 use std::{fmt, net::SocketAddr, time::Duration};
 
 pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 300;
@@ -172,7 +175,25 @@ impl Config {
         // Load from .env file if it exists
         let _ = dotenvy::dotenv();
 
-        Config::parse()
+        Self::parse_cli()
+    }
+
+    /// Parse CLI arguments while keeping option-looking secret values routed
+    /// through the redacting value parsers instead of Clap's unexpected-arg
+    /// diagnostics.
+    #[cfg(feature = "cli")]
+    pub fn parse_cli() -> Self {
+        Self::try_parse_cli_from(std::env::args_os()).unwrap_or_else(|error| error.exit())
+    }
+
+    /// Fallible counterpart to [`Config::parse_cli`] for explicit argv slices.
+    #[cfg(feature = "cli")]
+    pub fn try_parse_cli_from<I, T>(args: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString>,
+    {
+        Self::try_parse_from(normalize_secret_cli_args(args))
     }
 
     /// Create a new Config programmatically (for library usage)
@@ -335,6 +356,114 @@ fn redacted_secret_value_error(
         None => reason.to_string(),
     };
     cmd.clone().error(kind, message)
+}
+
+#[cfg(feature = "cli")]
+fn is_secret_cli_flag(arg: &OsStr) -> bool {
+    arg == "--default-api-key" || arg == "--cache-namespace-root"
+}
+
+#[cfg(feature = "cli")]
+fn should_fold_secret_value(
+    next: &OsStr,
+    known_longs: &HashSet<String>,
+    known_shorts: &HashSet<char>,
+) -> bool {
+    let bytes = next.as_encoded_bytes();
+    if !bytes.starts_with(b"-") || bytes == b"-" || bytes == b"--" {
+        return false;
+    }
+
+    let Some(text) = next.to_str() else {
+        // Non-UTF-8 token starting with `-`: fold into `--<flag>=<value>` so
+        // Clap hands it to our redacting TypedValueParser instead of echoing
+        // lossy bytes in an `unexpected argument` diagnostic.
+        return true;
+    };
+
+    if let Some(rest) = text.strip_prefix("--") {
+        let name = rest.split_once('=').map_or(rest, |(name, _)| name);
+        return !known_longs.contains(name);
+    }
+
+    if let Some(rest) = text.strip_prefix('-') {
+        // Preserve known short options (e.g. `-h`, `-V`, `-p`, `-d`, `-dp`).
+        // Fold any other dash-prefixed token so Clap routes it to our
+        // redacting parser instead of echoing it as an unexpected argument.
+        return !rest.chars().all(|short| known_shorts.contains(&short));
+    }
+
+    false
+}
+
+#[cfg(feature = "cli")]
+fn normalize_secret_cli_args<I, T>(args: I) -> Vec<OsString>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    let mut cmd = <Config as CommandFactory>::command();
+    cmd.build();
+
+    let mut known_longs = HashSet::from(["help".to_string(), "version".to_string()]);
+    let mut known_shorts = HashSet::from(['h', 'V']);
+    for arg in cmd.get_arguments() {
+        if let Some(long) = arg.get_long() {
+            known_longs.insert(long.to_string());
+        }
+        if let Some(aliases) = arg.get_all_aliases() {
+            known_longs.extend(aliases.into_iter().map(str::to_owned));
+        }
+        if let Some(short) = arg.get_short() {
+            known_shorts.insert(short);
+        }
+        if let Some(short_aliases) = arg.get_all_short_aliases() {
+            known_shorts.extend(short_aliases);
+        }
+    }
+
+    let mut iter = args.into_iter().map(Into::into).peekable();
+    let mut normalized = Vec::new();
+
+    // Preserve argv[0] (program name) verbatim.
+    if let Some(program) = iter.next() {
+        normalized.push(program);
+    }
+
+    let mut end_of_options = false;
+    while let Some(arg) = iter.next() {
+        if end_of_options {
+            normalized.push(arg);
+            continue;
+        }
+
+        if arg == "--" {
+            end_of_options = true;
+            normalized.push(arg);
+            continue;
+        }
+
+        if is_secret_cli_flag(&arg) {
+            if let Some(next) = iter.peek() {
+                if next == "--help" || next == "-h" {
+                    let help_flag = iter.next().expect("peeked argument should exist");
+                    return vec![normalized.swap_remove(0), help_flag];
+                }
+                if should_fold_secret_value(next, &known_longs, &known_shorts) {
+                    let next = iter.next().expect("peeked argument should exist");
+                    let mut combined = arg;
+                    combined.push("=");
+                    combined.push(next);
+                    normalized.push(combined);
+                    continue;
+                }
+            }
+        }
+
+        normalized.push(arg);
+    }
+
+    normalized
 }
 
 #[derive(Debug, Serialize)]
@@ -536,6 +665,47 @@ mod tests {
         let rendered = error.to_string();
         assert!(rendered.contains("canonical padded base64 for exactly 32 bytes"));
         assert!(!rendered.contains(secret));
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn try_parse_cli_from_handles_dash_prefixed_secrets_and_preserves_option_semantics() {
+        for secret in [
+            "--00000000000000000000000000000000000000000",
+            "-00000000000000000000000000000000000000000",
+            "-p-secret-value",
+        ] {
+            let error =
+                Config::try_parse_cli_from(["maple-proxy", "--cache-namespace-root", secret])
+                    .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::ValueValidation);
+            let rendered = error.to_string();
+            assert!(rendered.contains("canonical padded base64 for exactly 32 bytes"));
+            assert!(!rendered.contains(secret));
+
+            let config =
+                Config::try_parse_cli_from(["maple-proxy", "--default-api-key", secret]).unwrap();
+            assert_eq!(config.default_api_key.as_deref(), Some(secret));
+        }
+
+        for flag in ["--cache-namespace-root", "--default-api-key"] {
+            for help in ["--help", "-h"] {
+                let error = Config::try_parse_cli_from(["maple-proxy", flag, help]).unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::DisplayHelp);
+            }
+
+            let missing_before_known =
+                Config::try_parse_cli_from(["maple-proxy", flag, "--port", "3000"]).unwrap_err();
+            assert_eq!(missing_before_known.kind(), ErrorKind::InvalidValue);
+
+            let missing_at_end = Config::try_parse_cli_from(["maple-proxy", flag]).unwrap_err();
+            assert_eq!(missing_at_end.kind(), ErrorKind::InvalidValue);
+        }
+
+        let after_double_dash =
+            Config::try_parse_cli_from(["maple-proxy", "--", "--cache-namespace-root", "--0000"])
+                .unwrap_err();
+        assert_eq!(after_double_dash.kind(), ErrorKind::UnknownArgument);
     }
 
     #[test]
