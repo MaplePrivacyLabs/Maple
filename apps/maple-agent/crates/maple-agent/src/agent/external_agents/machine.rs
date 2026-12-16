@@ -1192,32 +1192,30 @@ impl AgentMachine {
                 self.emit_row(false);
             }
             AgentEvent::ItemStarted(item) => {
-                let label = match item {
+                let active = match item {
                     AgentItem::CommandExecution { id, command, .. } => {
-                        let label = format!("Running: {command}");
                         self.activity.record_command_started(id, command);
-                        Some(label)
+                        true
                     }
                     AgentItem::TodoList { items, .. } => {
                         self.activity.record_todos(items);
-                        Some("Updating plan".to_string())
+                        true
                     }
                     AgentItem::FileChange { changes, .. } => {
-                        let label = changes
-                            .first()
-                            .map(|change| format!("Editing: {}", change.path));
                         self.activity.record_file_changes(changes);
-                        label
+                        true
                     }
-                    _ => None,
+                    AgentItem::Other { .. } => true,
+                    _ => false,
                 };
-                if let Some(label) = label {
-                    self.push(Effect::SubagentActivity(label));
+                if active {
+                    self.push_activity_label();
                 }
                 self.emit_row(true);
             }
             AgentEvent::ItemCompleted(item) => {
-                let label = match item {
+                let mut asked = false;
+                let active = match item {
                     AgentItem::AgentMessage { id, text } => {
                         match self.messages.iter_mut().find(|(item_id, _)| *item_id == id) {
                             Some((_, existing)) if !text.is_empty() => *existing = text,
@@ -1225,10 +1223,7 @@ impl AgentMachine {
                             None => self.messages.push((id, text)),
                         }
                         self.refresh_text();
-                        let show_working = self.activity.commands.is_empty()
-                            && self.activity.file_changes.is_empty()
-                            && !self.activity.text.trim().is_empty();
-                        show_working.then(|| "Working".to_string())
+                        !self.activity.text.trim().is_empty()
                     }
                     AgentItem::CommandExecution {
                         id,
@@ -1238,18 +1233,15 @@ impl AgentMachine {
                     } => {
                         self.activity
                             .record_command_finished(&id, command, exit_code, status);
-                        None
+                        false
                     }
                     AgentItem::FileChange { changes, .. } => {
-                        let label = changes
-                            .first()
-                            .map(|change| format!("Edited: {}", change.path));
                         self.activity.record_file_changes(changes);
-                        label
+                        true
                     }
                     AgentItem::TodoList { items, .. } => {
                         self.activity.record_todos(items);
-                        Some("Updated plan".to_string())
+                        true
                     }
                     AgentItem::AsyncQuestion { questions, .. } => {
                         // The question rides the agent's message and does not
@@ -1259,15 +1251,18 @@ impl AgentMachine {
                             .iter()
                             .map(ActivityQuestion::from)
                             .collect();
-                        Some("Asked a question".to_string())
+                        asked = true;
+                        false
                     }
                     AgentItem::Other { kind, .. } => {
                         self.activity.record_other_tool(&kind);
-                        Some(other_tool_activity_label(&kind).to_string())
+                        true
                     }
                 };
-                if let Some(label) = label {
-                    self.push(Effect::SubagentActivity(label));
+                if asked {
+                    self.push(Effect::SubagentActivity("Asked a question".to_string()));
+                } else if active {
+                    self.push_activity_label();
                 }
                 self.emit_row(true);
             }
@@ -1801,15 +1796,6 @@ impl ExternalAgentActivity {
         self.declined.clear();
         self.refusals.clear();
         self.turns = self.turns.saturating_add(1);
-    }
-}
-
-fn other_tool_activity_label(kind: &str) -> &'static str {
-    match kind.to_ascii_lowercase().as_str() {
-        "read" => "Read files",
-        "search" | "filesearch" | "file_search" => "Searched files",
-        "fetch" | "websearch" | "web_search" => "Fetched web",
-        _ => "Working",
     }
 }
 

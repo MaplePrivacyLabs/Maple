@@ -1639,24 +1639,12 @@ fn latest_activity_label(activity: &ExternalAgentActivity) -> Option<String> {
     if activity.status == "waiting" {
         return Some("Asked a question".to_string());
     }
-    if let Some(command) = activity
-        .commands
-        .iter()
-        .rev()
-        .find(|command| command.status == "running")
-    {
-        return Some(format!("Running: {}", command.command));
-    }
-    if let Some(change) = activity.file_changes.last() {
-        return Some(format!("Edited: {}", change.path));
-    }
-    if let Some(command) = activity.commands.last() {
-        return Some(format!("Ran: {}", command.command));
-    }
-    let has_progress = !activity.tool_counts.is_empty()
+    let has_activity = !activity.commands.is_empty()
+        || !activity.file_changes.is_empty()
+        || !activity.tool_counts.is_empty()
         || !activity.todos.is_empty()
         || !activity.text.trim().is_empty();
-    has_progress.then(|| "Working".to_string())
+    has_activity.then(|| "Working".to_string())
 }
 
 /// An agent's questions as the transcript row shows them.

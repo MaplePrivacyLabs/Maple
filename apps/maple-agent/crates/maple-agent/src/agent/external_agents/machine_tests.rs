@@ -1464,7 +1464,7 @@ fn stop_scope_bypass_stops_bypass_launches_and_turns_only() {
 }
 
 #[test]
-fn other_tools_and_todos_emit_subagent_activity_labels() {
+fn other_tools_and_todos_emit_working_activity_label() {
     let mut machine = machine();
     running(&mut machine, false);
 
@@ -1476,9 +1476,9 @@ fn other_tools_and_todos_emit_subagent_activity_labels() {
         })),
     );
     assert!(
-        effects.iter().any(
-            |effect| matches!(effect, Effect::SubagentActivity(label) if label == "Fetched web")
-        ),
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::SubagentActivity(label) if label == "Working")),
         "{effects:?}"
     );
     assert_eq!(
@@ -1497,9 +1497,9 @@ fn other_tools_and_todos_emit_subagent_activity_labels() {
         })),
     );
     assert!(
-        started.iter().any(
-            |effect| matches!(effect, Effect::SubagentActivity(label) if label == "Updating plan")
-        ),
+        started
+            .iter()
+            .any(|effect| matches!(effect, Effect::SubagentActivity(label) if label == "Working")),
         "{started:?}"
     );
 
@@ -1514,9 +1514,9 @@ fn other_tools_and_todos_emit_subagent_activity_labels() {
         })),
     );
     assert!(
-        completed.iter().any(
-            |effect| matches!(effect, Effect::SubagentActivity(label) if label == "Updated plan")
-        ),
+        completed
+            .iter()
+            .any(|effect| matches!(effect, Effect::SubagentActivity(label) if label == "Working")),
         "{completed:?}"
     );
 }

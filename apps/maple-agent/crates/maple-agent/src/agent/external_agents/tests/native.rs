@@ -3659,20 +3659,10 @@ async fn non_shell_subagent_emits_activity_labels_and_updates_subagent_snapshot(
 
     let working = harness.handle.session_subagents(&task).await;
     assert_eq!(working.len(), 1);
-    assert_eq!(working[0].activity.as_deref(), Some("Updated plan"));
+    assert_eq!(working[0].activity.as_deref(), Some("Working"));
 
     let activities = subagent_activities(&harness);
-    for expected in [
-        "Reading: notes.txt",
-        "Read: notes.txt",
-        "Updating plan",
-        "Updated plan",
-    ] {
-        assert!(
-            activities.iter().any(|label| label == expected),
-            "missing '{expected}' in {activities:?}"
-        );
-    }
+    assert_eq!(activities, vec!["Working"]);
 
     registry.cancel(&task, "maple-1").await.unwrap();
 }

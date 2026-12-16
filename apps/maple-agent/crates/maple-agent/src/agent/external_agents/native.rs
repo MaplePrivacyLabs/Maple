@@ -44,10 +44,6 @@ use crate::agent::permissions::{Refusal, card_action};
 use crate::agent::runs::{next_timeline_revision, until_stopped};
 use crate::agent::runtime::{AgentRuntime, SubagentParent, SubagentSession, flush_session};
 use crate::agent::store::TaskStore;
-use crate::agent::timeline::{
-    MAX_AGENT_SESSION_TITLE_CHARS, bounded_timeline_text, descriptive_tool_title,
-    friendly_tool_label,
-};
 use crate::agent::tool_settings::ToolSwitch;
 use crate::agent::tools::{ActiveToolsLock, set_tools_active};
 use crate::agent::{
@@ -935,8 +931,6 @@ impl SubagentApprovalTarget {
             view.activity
                 .commands
                 .retain(|command| command.id != call.tool_call_id);
-            view.active_tools
-                .retain(|tool| tool.id != call.tool_call_id);
             view.tool_args.remove(&call.tool_call_id);
         }
         shared.publish(None, false);
@@ -989,12 +983,6 @@ struct Shared {
     view: Mutex<NativeView>,
 }
 
-struct RunningTool {
-    id: String,
-    running: String,
-    finished: String,
-}
-
 struct NativeView {
     activity: ExternalAgentActivity,
     /// Full, un-truncated text of the latest turn's response. `activity.text`
@@ -1017,8 +1005,6 @@ struct NativeView {
     streaming_text: bool,
     reply_error: Option<String>,
     tool_args: HashMap<String, Value>,
-    active_tools: Vec<RunningTool>,
-    last_tool_label: Option<String>,
     pending_permissions: Vec<(u64, String)>,
     next_permission_id: u64,
 }
@@ -1050,8 +1036,6 @@ impl Shared {
                 streaming_text: false,
                 reply_error: None,
                 tool_args: HashMap::new(),
-                active_tools: Vec::new(),
-                last_tool_label: None,
                 pending_permissions: Vec::new(),
                 next_permission_id: 0,
             }),
@@ -1144,8 +1128,6 @@ impl Shared {
         view.streaming_text = false;
         view.reply_error = None;
         view.tool_args.clear();
-        view.active_tools.clear();
-        view.last_tool_label = None;
         view.pending_permissions.clear();
         view.activity.pending_permission = None;
         number
@@ -1158,7 +1140,6 @@ impl Shared {
         view.sync_activity_text();
         view.running = None;
         view.turn_active = false;
-        view.active_tools.clear();
         view.pending_permissions.clear();
         view.activity.pending_permission = None;
         let reply_error = view.reply_error.take();
@@ -1999,27 +1980,6 @@ impl NativeView {
     }
 
     fn activity_label(&self) -> Option<String> {
-        if let Some(pending) = &self.activity.pending_permission {
-            return Some(format!("Waiting for you to {pending}"));
-        }
-        if self.activity.status == "waiting" {
-            return Some("Asked a question".to_string());
-        }
-        if let Some(command) = self
-            .activity
-            .commands
-            .iter()
-            .rev()
-            .find(|command| command.status == "running")
-        {
-            return Some(format!("Running: {}", command.command));
-        }
-        if let Some(tool) = self.active_tools.last() {
-            return Some(tool.running.clone());
-        }
-        if let Some(label) = &self.last_tool_label {
-            return Some(label.clone());
-        }
         latest_activity_label(&self.activity)
             .or_else(|| self.turn_active.then(|| "Working".to_string()))
     }
@@ -2089,7 +2049,7 @@ impl NativeView {
             AgentEvent::MessageEnd {
                 message: SessionMessage::Llm(Message::Assistant(reply)),
             } => {
-                self.turn_active = true;
+                let became_active = self.mark_turn_active();
                 self.reply_error = reply.is_failure().then(|| {
                     reply
                         .error_message
@@ -2100,7 +2060,7 @@ impl NativeView {
                 // A reply that only calls tools keeps what the subagent last
                 // said on the row.
                 if text.is_empty() {
-                    return RowChange::Unchanged;
+                    return became_active;
                 }
                 self.activity.text = bounded_activity_text(&text);
                 self.activity_text_dirty = false;
@@ -2123,26 +2083,22 @@ impl NativeView {
     }
 
     fn tool_started(&mut self, id: &str, name: &str, args: &Value) -> RowChange {
-        self.turn_active = true;
-        if matches!(name, "bash" | "powershell") {
-            let Some(command) = args["command"].as_str() else {
-                return RowChange::ActivityOnly;
-            };
-            self.activity
-                .record_command_started(id.into(), command.into());
-            return RowChange::Changed;
+        let became_active = self.mark_turn_active();
+        match name {
+            "bash" | "powershell" => {
+                let Some(command) = args["command"].as_str() else {
+                    return became_active;
+                };
+                self.activity
+                    .record_command_started(id.into(), command.into());
+                RowChange::Changed
+            }
+            "edit" | "write" | "todo_write" => {
+                self.tool_args.insert(id.into(), args.clone());
+                became_active
+            }
+            _ => became_active,
         }
-        if matches!(name, "edit" | "write" | "todo_write") {
-            self.tool_args.insert(id.into(), args.clone());
-        }
-        let (running, finished) = native_tool_labels(name, args);
-        self.active_tools.retain(|tool| tool.id != id);
-        self.active_tools.push(RunningTool {
-            id: id.into(),
-            running,
-            finished,
-        });
-        RowChange::ActivityOnly
     }
 
     fn tool_finished(
@@ -2152,7 +2108,7 @@ impl NativeView {
         result: &AgentToolResult,
         is_error: bool,
     ) -> RowChange {
-        self.turn_active = true;
+        let became_active = self.mark_turn_active();
         if matches!(name, "bash" | "powershell") {
             let Some(command) = self
                 .activity
@@ -2160,7 +2116,7 @@ impl NativeView {
                 .iter_mut()
                 .find(|command| command.id == id)
             else {
-                return RowChange::Unchanged;
+                return became_active;
             };
             command.status = if is_error { "failed" } else { "completed" }.into();
             command.exit_code = if is_error {
@@ -2168,17 +2124,7 @@ impl NativeView {
             } else {
                 Some(0)
             };
-            self.last_tool_label = Some(format!("Ran: {}", command.command));
             return RowChange::Changed;
-        }
-        let finished_tool = self
-            .active_tools
-            .iter()
-            .position(|tool| tool.id == id)
-            .map(|index| self.active_tools.remove(index));
-        let had_active_tool = finished_tool.is_some();
-        if !is_error && let Some(tool) = finished_tool {
-            self.last_tool_label = Some(tool.finished);
         }
         if !is_error {
             match name {
@@ -2198,20 +2144,12 @@ impl NativeView {
             }
         }
         let Some(args) = self.tool_args.remove(id).filter(|_| !is_error) else {
-            return if had_active_tool {
-                RowChange::ActivityOnly
-            } else {
-                RowChange::Unchanged
-            };
+            return became_active;
         };
         match name {
             "edit" | "write" => {
                 let Some(path) = args["path"].as_str() else {
-                    return if had_active_tool {
-                        RowChange::ActivityOnly
-                    } else {
-                        RowChange::Unchanged
-                    };
+                    return became_active;
                 };
                 self.activity.record_file_changes(vec![FileChangeEntry {
                     path: tail_bounded(path, MAX_ACTIVITY_METADATA_CHARS),
@@ -2220,11 +2158,7 @@ impl NativeView {
             }
             "todo_write" => {
                 let Some(todos) = args["todos"].as_array() else {
-                    return if had_active_tool {
-                        RowChange::ActivityOnly
-                    } else {
-                        RowChange::Unchanged
-                    };
+                    return became_active;
                 };
                 self.activity.record_todos(
                     todos
@@ -2242,96 +2176,9 @@ impl NativeView {
                         .collect(),
                 );
             }
-            _ => {
-                return if had_active_tool {
-                    RowChange::ActivityOnly
-                } else {
-                    RowChange::Unchanged
-                };
-            }
+            _ => return became_active,
         }
         RowChange::Changed
-    }
-}
-
-fn tool_detail(args: &Value, keys: &[&str]) -> Option<String> {
-    let raw = keys
-        .iter()
-        .find_map(|key| args.get(*key).and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|value| !value.is_empty())?;
-    let first_line = raw.lines().next().unwrap_or(raw).trim();
-    if first_line.is_empty() {
-        return None;
-    }
-    Some(bounded_timeline_text(
-        first_line,
-        MAX_AGENT_SESSION_TITLE_CHARS,
-    ))
-}
-
-fn native_tool_labels(name: &str, args: &Value) -> (String, String) {
-    let format_pair = |running: &str,
-                       finished: &str,
-                       detail: Option<String>,
-                       fallback: (&str, &str)| {
-        match detail {
-            Some(detail) => (
-                format!("{running}: {detail}"),
-                format!("{finished}: {detail}"),
-            ),
-            None => (fallback.0.to_string(), fallback.1.to_string()),
-        }
-    };
-    match name {
-        "edit" | "write" => format_pair(
-            "Editing",
-            "Edited",
-            tool_detail(args, &["path", "file_path"]),
-            ("Editing file", "Edited file"),
-        ),
-        "web_search" => format_pair(
-            "Searching web",
-            "Searched web",
-            tool_detail(args, &["query"]),
-            ("Searching web", "Searched web"),
-        ),
-        "open_url" => format_pair(
-            "Fetching",
-            "Fetched",
-            tool_detail(args, &["url", "uri"]),
-            ("Fetching page", "Fetched page"),
-        ),
-        "read" | "read_image" => format_pair(
-            "Reading",
-            "Read",
-            tool_detail(args, &["path", "file_path"]),
-            ("Reading file", "Read file"),
-        ),
-        "grep" => format_pair(
-            "Searching",
-            "Searched",
-            tool_detail(args, &["pattern", "query", "path"]),
-            ("Searching files", "Searched files"),
-        ),
-        "find" => format_pair(
-            "Finding",
-            "Found",
-            tool_detail(args, &["pattern", "path"]),
-            ("Finding files", "Found files"),
-        ),
-        "ls" => format_pair(
-            "Listing",
-            "Listed",
-            tool_detail(args, &["path"]),
-            ("Listing files", "Listed files"),
-        ),
-        "todo_write" => ("Updating plan".to_string(), "Updated plan".to_string()),
-        _ => {
-            let label =
-                descriptive_tool_title(name, args).unwrap_or_else(|| friendly_tool_label(name));
-            (label.clone(), label)
-        }
     }
 }
 
@@ -2380,8 +2227,6 @@ mod tests {
             streaming_text: false,
             reply_error: None,
             tool_args: HashMap::new(),
-            active_tools: Vec::new(),
-            last_tool_label: None,
             pending_permissions: Vec::new(),
             next_permission_id: 0,
         }
@@ -2417,7 +2262,7 @@ mod tests {
     }
 
     #[test]
-    fn native_view_tracks_non_shell_tools_and_thinking_activity() {
+    fn native_view_switches_to_working_on_activity_and_keeps_explicit_prompts() {
         let mut view = test_native_view();
         let ok_result = AgentToolResult::text("ok");
 
@@ -2430,16 +2275,14 @@ mod tests {
         assert_eq!(view.take_activity_update().as_deref(), Some("Working"));
         assert_eq!(view.take_activity_update(), None);
 
+        // Non-shell and shell tools keep the simple Working label without per-tool details.
         let change = view.apply(&AgentEvent::ToolExecutionStart {
             tool_call_id: "ws-1".into(),
             tool_name: "web_search".into(),
             args: json!({"query": "nuclear capacity factor"}),
         });
-        assert_eq!(change, RowChange::ActivityOnly);
-        assert_eq!(
-            view.take_activity_update().as_deref(),
-            Some("Searching web: nuclear capacity factor")
-        );
+        assert_eq!(change, RowChange::Unchanged);
+        assert_eq!(view.activity_label().as_deref(), Some("Working"));
 
         let change = view.apply(&AgentEvent::ToolExecutionEnd {
             tool_call_id: "ws-1".into(),
@@ -2448,11 +2291,62 @@ mod tests {
             is_error: false,
         });
         assert_eq!(change, RowChange::Changed);
+        assert_eq!(view.activity.tool_counts.get("fetch"), Some(&1));
+        assert_eq!(view.activity_label().as_deref(), Some("Working"));
+        assert_eq!(view.take_activity_update(), None);
+
+        let change = view.apply(&AgentEvent::ToolExecutionStart {
+            tool_call_id: "cmd-1".into(),
+            tool_name: "bash".into(),
+            args: json!({"command": "cargo test"}),
+        });
+        assert_eq!(change, RowChange::Changed);
+        assert_eq!(view.activity_label().as_deref(), Some("Working"));
+
+        let change = view.apply(&AgentEvent::ToolExecutionEnd {
+            tool_call_id: "cmd-1".into(),
+            tool_name: "bash".into(),
+            result: ok_result.clone(),
+            is_error: false,
+        });
+        assert_eq!(change, RowChange::Changed);
+        assert_eq!(view.activity_label().as_deref(), Some("Working"));
+
+        view.apply(&AgentEvent::ToolExecutionStart {
+            tool_call_id: "edit-1".into(),
+            tool_name: "edit".into(),
+            args: json!({"path": "src/lib.rs"}),
+        });
+        view.apply(&AgentEvent::ToolExecutionEnd {
+            tool_call_id: "edit-1".into(),
+            tool_name: "edit".into(),
+            result: ok_result,
+            is_error: false,
+        });
+        assert_eq!(view.activity_label().as_deref(), Some("Working"));
+
+        // Explicit approval and question labels take priority, then revert to Working.
+        view.activity.pending_permission = Some("approve https://example.com".into());
         assert_eq!(
             view.take_activity_update().as_deref(),
-            Some("Searched web: nuclear capacity factor")
+            Some("Waiting for you to approve https://example.com")
         );
-        assert_eq!(view.activity.tool_counts.get("fetch"), Some(&1));
+        view.activity.pending_permission = None;
+        assert_eq!(view.take_activity_update().as_deref(), Some("Working"));
+
+        view.activity.status = "waiting".into();
+        assert_eq!(
+            view.take_activity_update().as_deref(),
+            Some("Asked a question")
+        );
+        view.activity.status = "running".into();
+        assert_eq!(view.take_activity_update().as_deref(), Some("Working"));
+    }
+
+    #[test]
+    fn native_view_switches_to_working_on_first_non_shell_tool_start() {
+        let mut view = test_native_view();
+        assert_eq!(view.activity_label(), None);
 
         let change = view.apply(&AgentEvent::ToolExecutionStart {
             tool_call_id: "url-1".into(),
@@ -2460,115 +2354,6 @@ mod tests {
             args: json!({"url": "https://example.com/nuclear"}),
         });
         assert_eq!(change, RowChange::ActivityOnly);
-        assert_eq!(
-            view.take_activity_update().as_deref(),
-            Some("Fetching: https://example.com/nuclear")
-        );
-
-        let change = view.apply(&AgentEvent::ToolExecutionEnd {
-            tool_call_id: "url-1".into(),
-            tool_name: "open_url".into(),
-            result: ok_result.clone(),
-            is_error: false,
-        });
-        assert_eq!(change, RowChange::Changed);
-        assert_eq!(
-            view.take_activity_update().as_deref(),
-            Some("Fetched: https://example.com/nuclear")
-        );
-
-        let change = view.apply(&AgentEvent::ToolExecutionStart {
-            tool_call_id: "todo-1".into(),
-            tool_name: "todo_write".into(),
-            args: json!({"todos": [{"content": "Draft site", "status": "in_progress"}]}),
-        });
-        assert_eq!(change, RowChange::ActivityOnly);
-        assert_eq!(
-            view.take_activity_update().as_deref(),
-            Some("Updating plan")
-        );
-
-        let change = view.apply(&AgentEvent::ToolExecutionEnd {
-            tool_call_id: "todo-1".into(),
-            tool_name: "todo_write".into(),
-            result: ok_result.clone(),
-            is_error: false,
-        });
-        assert_eq!(change, RowChange::Changed);
-        assert_eq!(view.take_activity_update().as_deref(), Some("Updated plan"));
-
-        // A failed tool call pops active state without replacing the last completed label.
-        let change = view.apply(&AgentEvent::ToolExecutionStart {
-            tool_call_id: "err-1".into(),
-            tool_name: "read".into(),
-            args: json!({"path": "missing.txt"}),
-        });
-        assert_eq!(change, RowChange::ActivityOnly);
-        assert_eq!(
-            view.take_activity_update().as_deref(),
-            Some("Reading: missing.txt")
-        );
-        let change = view.apply(&AgentEvent::ToolExecutionEnd {
-            tool_call_id: "err-1".into(),
-            tool_name: "read".into(),
-            result: ok_result.clone(),
-            is_error: true,
-        });
-        assert_eq!(change, RowChange::ActivityOnly);
-        assert_eq!(view.take_activity_update().as_deref(), Some("Updated plan"));
-
-        // Running bash after edit updates to Ran instead of falling back to the older edit.
-        view.apply(&AgentEvent::ToolExecutionStart {
-            tool_call_id: "edit-1".into(),
-            tool_name: "edit".into(),
-            args: json!({"path": "src/lib.rs"}),
-        });
-        assert_eq!(
-            view.take_activity_update().as_deref(),
-            Some("Editing: src/lib.rs")
-        );
-        view.apply(&AgentEvent::ToolExecutionEnd {
-            tool_call_id: "edit-1".into(),
-            tool_name: "edit".into(),
-            result: ok_result.clone(),
-            is_error: false,
-        });
-        assert_eq!(
-            view.take_activity_update().as_deref(),
-            Some("Edited: src/lib.rs")
-        );
-        view.apply(&AgentEvent::ToolExecutionStart {
-            tool_call_id: "cmd-1".into(),
-            tool_name: "bash".into(),
-            args: json!({"command": "cargo test"}),
-        });
-        assert_eq!(
-            view.take_activity_update().as_deref(),
-            Some("Running: cargo test")
-        );
-        view.apply(&AgentEvent::ToolExecutionEnd {
-            tool_call_id: "cmd-1".into(),
-            tool_name: "bash".into(),
-            result: ok_result,
-            is_error: false,
-        });
-        assert_eq!(
-            view.take_activity_update().as_deref(),
-            Some("Ran: cargo test")
-        );
-    }
-
-    #[test]
-    fn native_view_permission_clear_reverts_to_working_without_commands_or_edits() {
-        let mut view = test_native_view();
-        view.turn_active = true;
-        view.activity.pending_permission = Some("approve https://example.com".into());
-        assert_eq!(
-            view.take_activity_update().as_deref(),
-            Some("Waiting for you to approve https://example.com")
-        );
-
-        view.activity.pending_permission = None;
         assert_eq!(view.take_activity_update().as_deref(), Some("Working"));
     }
 }
