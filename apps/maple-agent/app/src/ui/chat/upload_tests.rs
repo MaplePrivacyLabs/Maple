@@ -596,6 +596,19 @@ fn queued_chip(id: &str, text: &str) -> AgentQueuedMessage {
     }
 }
 
+/// The host's chip for a message with the file `UploadHost` stores.
+fn with_file(mut chip: AgentQueuedMessage) -> AgentQueuedMessage {
+    chip.attachments.push(maple_agent::agent::AgentAttachment {
+        id: "0123456789abcdef0123456789abcdef".into(),
+        name: "file.txt".into(),
+        mime_type: "application/octet-stream".into(),
+        source: "maple-attachment://0123456789abcdef0123456789abcdef".into(),
+        size: 15,
+        execution_path: "/synthetic-execution/file.txt".into(),
+    });
+    chip
+}
+
 /// The host's queue changed, delivered the way the event pump delivers it.
 fn queue_changed(
     chat: &Entity<ChatScreen>,
@@ -661,11 +674,11 @@ fn assert_took_place(
     rest: gpui::Bounds<gpui::Pixels>,
 ) {
     redraw(chat, cx);
-    let ids = chat.update(cx, |chat, _| {
+    let id = chat.update(cx, |chat, _| {
         assert!(chat.queued_sends().is_empty(), "the sent chip is gone");
-        chat.queue_chip_ids.clone()
+        chat.queue.last().map(|chip| chip.id.clone())
     });
-    let taken = selector(ids.last().expect("the host's chip shows"));
+    let taken = selector(&id.expect("the host's chip shows"));
     assert_eq!(
         cx.debug_bounds(taken),
         Some(rest),
@@ -824,5 +837,80 @@ fn steering_send_shows_no_queued_chip(cx: &mut TestAppContext) {
     host.reply(&sent, Ok(json!("run-1")));
     wait_for(cx, "steering acknowledgement", |cx| {
         chat.update(cx, |chat, _| !chat.send_pending())
+    });
+}
+
+#[gpui::test]
+fn queued_send_with_files_shows_its_chip_once_they_upload(cx: &mut TestAppContext) {
+    let host = UploadHost::new();
+    let (chat, cx) = chat_window(&host, cx);
+    start_upload(&chat, cx, &host);
+    redraw(&chat, cx);
+    chat.update(cx, |chat, _| {
+        assert!(
+            chat.queued_sends().is_empty(),
+            "no chip while its files upload"
+        )
+    });
+    // Another client queues the same message meanwhile.
+    let other = with_file(queued_chip("qx", "with file"));
+    queue_changed(&chat, cx, vec![other.clone()]);
+    host.finish_upload();
+    wait_for(cx, "admission after the upload", |_| {
+        host.requests("send_message").len() == 1
+    });
+    let sent = host.requests("send_message")[0].clone();
+    assert_eq!(sent.params[1]["steer"], false);
+    let chip = chip_selector(&sent);
+    redraw(&chat, cx);
+    assert!(
+        cx.debug_bounds(chip).is_some(),
+        "the chip shows as the message goes"
+    );
+    cx.executor().advance_clock(motion::ENTER.duration * 2);
+    redraw(&chat, cx);
+    let rest = cx.debug_bounds(chip).expect("the chip stays");
+    queue_changed(
+        &chat,
+        cx,
+        vec![other, with_file(queued_chip("q1", "with file"))],
+    );
+    assert_took_place(&chat, cx, chip, rest);
+    host.reply(&sent, Ok(json!("run-1")));
+    wait_for(cx, "queue acknowledgement", |cx| {
+        chat.update(cx, |chat, _| chat.sending_previews.is_empty())
+    });
+}
+
+#[gpui::test]
+fn run_ending_before_the_host_has_the_message_drops_its_chip(cx: &mut TestAppContext) {
+    let host = UploadHost::new();
+    let (chat, cx) = chat_window(&host, cx);
+    let (sent, chip, _) = send_queued(&chat, cx, &host, "queue this");
+    // run-1 ends before the host takes the message, which starts run-2.
+    chat.update(cx, |chat, cx| {
+        chat.handle_service_event(
+            AgentServiceEvent::Run {
+                session_id: "s1".into(),
+                run_id: "run-1".into(),
+                event: maple_agent::agent::AgentRunEvent::Finished(
+                    maple_agent::agent::AgentRunTerminal::Completed,
+                ),
+            },
+            cx,
+        )
+    });
+    redraw(&chat, cx);
+    assert!(
+        cx.debug_bounds(chip).is_none(),
+        "the chip goes with the run it waited behind"
+    );
+    assert!(
+        cx.debug_bounds("pending-send").is_some(),
+        "the message shows as sending instead"
+    );
+    host.reply(&sent, Ok(json!("run-2")));
+    wait_for(cx, "acknowledgement", |cx| {
+        chat.update(cx, |chat, _| chat.sending_previews.is_empty())
     });
 }

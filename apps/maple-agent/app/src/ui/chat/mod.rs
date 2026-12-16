@@ -547,6 +547,9 @@ pub struct ChatScreen {
     /// UI-only previews. They never enter persisted history or drive retries.
     first_send_preview: Option<sending::SendPreview>,
     sending_previews: HashMap<String, sending::SendPreview>,
+    /// Messages shown as queue chips while being sent, counted: each
+    /// takes the next number, the order the host queues them in.
+    queued_sends_shown: u64,
     /// The integration rows a new task would start with, once the draft's
     /// chip has loaded them. `None` until then: the create request then
     /// names no servers and the task takes the defaults, rather than an
@@ -951,12 +954,7 @@ pub struct ChatScreen {
     trust_prompt: Option<AgentProjectTrustStatus>,
     trust_saving: bool,
     /// Messages waiting behind the selected session's active run.
-    queue: Vec<AgentQueuedMessage>,
-    /// First line of each queued message, for the chips.
-    queue_previews: Vec<SharedString>,
-    /// Each chip's element id: a chip that took over the one shown while
-    /// its message was sent keeps that chip's.
-    queue_chip_ids: Vec<SharedString>,
+    queue: Vec<queue::QueueChip>,
     /// The local updater's state; deferred releases leave Settings unmarked.
     update: crate::update::Snapshot,
     /// Retry was pressed in the Settings menu and its check still runs.
@@ -1673,6 +1671,7 @@ impl ChatScreen {
             pending_first_send: None,
             first_send_preview: None,
             sending_previews: HashMap::new(),
+            queued_sends_shown: 0,
             draft_mcp_defaults: None,
             draft_mcp_changes: Vec::new(),
             draft_mcp_generation: 0,
@@ -1842,8 +1841,6 @@ impl ChatScreen {
             trust_prompt: None,
             trust_saving: false,
             queue: Vec::new(),
-            queue_previews: Vec::new(),
-            queue_chip_ids: Vec::new(),
             queue_busy: false,
             queue_edit: None,
             update: crate::update::Snapshot::initial(),
@@ -4069,7 +4066,6 @@ impl ChatScreen {
             // archived task under a removed project restores that project.
             self.persist_project_root(project_root, true, cx);
         }
-        self.set_queue(Vec::new());
         self.permission_mode = session.permission_mode;
         self.apply_session_model(&session, cx);
         self.replace_timeline(timeline);
@@ -5782,17 +5778,6 @@ impl ChatScreen {
             preview
         } else {
             preview.uploading()
-        };
-        // A message that waits behind the run shows as its chip at once.
-        let preview = match self.active_runs.get(&session_id) {
-            Some(run)
-                if !request.steer
-                    && request.queue_id.is_none()
-                    && self.is_selected(&session_id) =>
-            {
-                preview.queued_behind(run, &self.queue, &send_id)
-            }
-            _ => preview,
         };
         self.sending_previews.insert(
             send_id.clone(),

@@ -94,7 +94,7 @@ and a plain title.
 | Streaming text | grows in place, no animation | — |
 | A turn's line ("Maple is thinking", "Worked for 11s") | fades in under the transcript, `REVEAL`, and keeps its place when the turn's first step takes it into the list; while Maple works a shine crosses the words and the mark's blocks shrink and grow one at a time to draw the M (up the left side, through the notch, down the right; never along the bottom), then the mark rests a moment before it draws again; never both shining; the words morph when they change and the time counts whole seconds | immediate |
 | Activity chunks between visible messages, shown from their inline headers | fade in independently, `REVEAL`; each chevron turns, `TOGGLE` | immediate |
-| Notices, queued messages, cards above the composer | fade and rise, `ENTER`; a message sent while Maple works rises in as its chip at once, and the host's chip takes its place without rising again | immediate |
+| Notices, queued messages, cards above the composer | fade and rise, `ENTER`; a message sent while Maple works rises in as its chip at once (after its files upload, if it has any), and the host's chip takes its place without rising again | immediate |
 | Files attached to the draft | fade and 6 px rise, `ENTER` | immediate |
 | Composer and multi-line fields | height eases to the new line count, `resize(distance)` | same |
 | Composer expand / shrink | height eases, `PANEL`; maximize and minimize icons cross-fade and scale, `TOGGLE` | same, reversed |
