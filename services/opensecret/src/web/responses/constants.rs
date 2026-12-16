@@ -1,7 +1,25 @@
 //! Constants used throughout the Responses API
 
-/// The sliding window measures only this many of a conversation's newest rows.
-pub const ACTIVE_WINDOW_ROWS: usize = 1_000;
+/// The sliding window measures at most this many of a conversation's newest
+/// countable uncovered history rows (non-replayed reasoning rows excluded).
+pub const ACTIVE_WINDOW_ROWS: usize = 5_000;
+/// Advisory row-count compaction trigger below `ACTIVE_WINDOW_ROWS` (80%) so
+/// tiny-message conversations compact cleanly before sliding-window eviction.
+pub const ACTIVE_WINDOW_TRIGGER_ROWS: usize = 4_000;
+/// Upper bound on countable rows retained verbatim when compacting, ensuring
+/// row-triggered compaction on tiny-message conversations still frees headroom.
+pub const ACTIVE_WINDOW_KEEP_RECENT_ROWS: usize = 500;
+/// Quantization step for fallback row trimming past `ACTIVE_WINDOW_ROWS`, so
+/// fallback truncation preserves a stable KV prompt prefix across turns instead
+/// of evicting one exchange per turn.
+pub const ACTIVE_WINDOW_STEP_ROWS: usize = 500;
+
+const _: () = {
+    assert!(ACTIVE_WINDOW_TRIGGER_ROWS < ACTIVE_WINDOW_ROWS);
+    assert!(ACTIVE_WINDOW_KEEP_RECENT_ROWS < ACTIVE_WINDOW_TRIGGER_ROWS);
+    assert!(ACTIVE_WINDOW_STEP_ROWS > 0);
+    assert!(ACTIVE_WINDOW_ROWS - ACTIVE_WINDOW_STEP_ROWS >= ACTIVE_WINDOW_TRIGGER_ROWS);
+};
 /// Stands in for source that left the sliding window.
 pub const TRUNCATION_MARKER: &str = "[Previous messages truncated due to context limits]";
 

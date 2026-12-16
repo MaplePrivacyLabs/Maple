@@ -17,11 +17,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use uuid::Uuid;
 
 const MAX_BATCH_ROWS: usize = 128;
-/// Transport only: rows still reach the caller in one list, so this bounds a
-/// single database read rather than a selection.
+/// Target ciphertext byte cap per database batch (a single larger row cannot
+/// be split in SQL). Streaming callers consume one batch before fetching the next.
 const MAX_SOURCE_BATCH_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_CACHE_ROWS: usize = 1024;
+/// Match `ACTIVE_WINDOW_ROWS` with headroom for current-turn tool steps so
+/// multi-step tool loops on long conversations do not thrash ciphertext reads.
+const MAX_CACHE_ROWS: usize = crate::web::responses::constants::ACTIVE_WINDOW_ROWS + 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Scope {
@@ -53,9 +55,17 @@ struct LoadStats {
     fetched_bytes: usize,
 }
 
+#[derive(Debug)]
+pub(super) enum BatchedLoadError<E> {
+    Db(DBError),
+    Consumer(E),
+}
+
 /// Owned by a single logical Response, including its completed tool steps.
 /// Large items remain valid input but bypass the bounded cache. Transport batches
 /// limit estimated ciphertext bytes; a single larger row cannot be split in SQL.
+/// Streaming hydration consumes one bounded batch at a time so peak ciphertext
+/// memory never grows with the total number of selected rows.
 #[derive(Default)]
 pub(super) struct SourceLoader {
     scope: Option<Scope>,
@@ -118,44 +128,104 @@ impl SourceLoader {
     }
 
     /// Hydrate token planning only from rows validated against the fresh snapshot.
+    #[cfg(test)]
     pub(super) fn cached(&self, source: &CompactionSnapshot) -> Vec<RawThreadMessage> {
+        let mut rows = Vec::new();
+        let _ = self.visit_cached::<std::convert::Infallible>(source, |_, row| {
+            rows.push(row.clone());
+            Ok(())
+        });
+        rows
+    }
+
+    /// Visit cached rows matching the fresh snapshot in chronological order
+    /// without cloning ciphertext payloads.
+    pub(super) fn visit_cached<E>(
+        &self,
+        source: &CompactionSnapshot,
+        mut on_row: impl FnMut(ContextItemKey, &RawThreadMessage) -> Result<(), E>,
+    ) -> Result<(), E> {
         if self.scope != Some(Scope::from(source)) {
-            return Vec::new();
+            return Ok(());
+        }
+        for metadata in &source.items {
+            if let Some(item) = self
+                .items
+                .get(&metadata.key)
+                .filter(|item| item.metadata == *metadata)
+            {
+                on_row(metadata.key, &item.raw)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Keys currently cached and valid against the fresh snapshot.
+    pub(super) fn cached_keys(&self, source: &CompactionSnapshot) -> HashSet<ContextItemKey> {
+        if self.scope != Some(Scope::from(source)) {
+            return HashSet::new();
         }
         source
             .items
             .iter()
-            .filter_map(|metadata| {
+            .filter(|metadata| {
                 self.items
                     .get(&metadata.key)
-                    .filter(|item| item.metadata == *metadata)
-                    .map(|item| item.raw.clone())
+                    .is_some_and(|item| item.metadata == **metadata)
             })
+            .map(|metadata| metadata.key)
             .collect()
     }
 
-    pub(super) fn load<D: DBConnection + ?Sized>(
+    /// Stream requested rows in exact `keys` order, fetching uncached rows in
+    /// bounded transport batches and delivering each batch to `on_row` before
+    /// fetching the next so aggregate ciphertext memory stays bounded.
+    pub(super) fn load_batched<D: DBConnection + ?Sized, E>(
         &mut self,
         db: &D,
         source: &CompactionSnapshot,
         keys: &[ContextItemKey],
-    ) -> Result<Vec<RawThreadMessage>, DBError> {
-        self.load_with(source, keys, |batch| {
-            db.load_compaction_items(source.conversation_id, source.user_id, batch)
-        })
+        on_row: impl FnMut(ContextItemKey, &RawThreadMessage) -> Result<(), E>,
+    ) -> Result<(), BatchedLoadError<E>> {
+        self.load_batched_with(
+            source,
+            keys,
+            |batch| db.load_compaction_items(source.conversation_id, source.user_id, batch),
+            on_row,
+        )
     }
 
+    #[cfg(test)]
     fn load_with(
         &mut self,
         source: &CompactionSnapshot,
         keys: &[ContextItemKey],
-        mut fetch: impl FnMut(&[ContextItemKey]) -> Result<Vec<RawThreadMessage>, DBError>,
+        fetch: impl FnMut(&[ContextItemKey]) -> Result<Vec<RawThreadMessage>, DBError>,
     ) -> Result<Vec<RawThreadMessage>, DBError> {
+        let mut rows = Vec::with_capacity(keys.len());
+        self.load_batched_with(source, keys, fetch, |_, row| {
+            rows.push(row.clone());
+            Ok::<(), std::convert::Infallible>(())
+        })
+        .map_err(|error| match error {
+            BatchedLoadError::Db(db_error) => db_error,
+            BatchedLoadError::Consumer(never) => match never {},
+        })?;
+        Ok(rows)
+    }
+
+    fn load_batched_with<E>(
+        &mut self,
+        source: &CompactionSnapshot,
+        keys: &[ContextItemKey],
+        mut fetch: impl FnMut(&[ContextItemKey]) -> Result<Vec<RawThreadMessage>, DBError>,
+        mut on_row: impl FnMut(ContextItemKey, &RawThreadMessage) -> Result<(), E>,
+    ) -> Result<(), BatchedLoadError<E>> {
         let started = std::time::Instant::now();
         let mut stats = LoadStats::default();
-        let result = self.load_inner(source, keys, &mut fetch, &mut stats);
+        let result = self.load_batched_inner(source, keys, &mut fetch, &mut on_row, &mut stats);
         match &result {
-            Ok(_) => tracing::debug!(
+            Ok(()) => tracing::debug!(
                 event = "responses.compaction.sources_loaded",
                 requested_rows = keys.len(),
                 cache_hits = stats.cache_hits,
@@ -167,7 +237,7 @@ impl SourceLoader {
                 elapsed_ms = telemetry::elapsed_ms(started),
                 "Responses source payload load completed"
             ),
-            Err(error) => tracing::warn!(
+            Err(BatchedLoadError::Db(error)) => tracing::warn!(
                 event = "responses.compaction.sources_failed",
                 error_category = telemetry::db_error_category(error),
                 requested_rows = keys.len(),
@@ -178,17 +248,29 @@ impl SourceLoader {
                 elapsed_ms = telemetry::elapsed_ms(started),
                 "Responses source payload load failed"
             ),
+            Err(BatchedLoadError::Consumer(_)) => tracing::warn!(
+                event = "responses.compaction.sources_failed",
+                error_category = "consumer_error",
+                requested_rows = keys.len(),
+                cache_hits = stats.cache_hits,
+                fetch_batches = stats.fetch_batches,
+                fetched_rows = stats.fetched_rows,
+                fetched_bytes = stats.fetched_bytes,
+                elapsed_ms = telemetry::elapsed_ms(started),
+                "Responses source payload hydration failed"
+            ),
         }
         result
     }
 
-    fn load_inner(
+    fn load_batched_inner<E>(
         &mut self,
         source: &CompactionSnapshot,
         keys: &[ContextItemKey],
         fetch: &mut impl FnMut(&[ContextItemKey]) -> Result<Vec<RawThreadMessage>, DBError>,
+        on_row: &mut impl FnMut(ContextItemKey, &RawThreadMessage) -> Result<(), E>,
         stats: &mut LoadStats,
-    ) -> Result<Vec<RawThreadMessage>, DBError> {
+    ) -> Result<(), BatchedLoadError<E>> {
         // Reuse requires the full fresh metadata, including status, token count,
         // rendering fields and ciphertext digest, rather than just row identity.
         self.retain(source, &source.items.iter().map(|item| item.key).collect());
@@ -196,37 +278,82 @@ impl SourceLoader {
         if keys.iter().copied().collect::<HashSet<_>>().len() != keys.len()
             || keys.iter().any(|key| !metadata.contains_key(key))
         {
-            return Err(invalid_selection());
+            return Err(BatchedLoadError::Db(invalid_selection()));
         }
 
-        let mut result = HashMap::with_capacity(keys.len());
+        let mut chunk_start = 0usize;
         let mut batch = Vec::new();
         let mut batch_bytes = 0usize;
-        for key in keys {
-            if let Some(cached) = self.items.get(key) {
-                stats.cache_hits = stats.cache_hits.saturating_add(1);
-                result.insert(*key, cached.raw.clone());
+        for (index, key) in keys.iter().enumerate() {
+            if self.items.contains_key(key) {
                 continue;
             }
-            let bytes =
-                usize::try_from(metadata[key].encrypted_bytes).map_err(|_| invalid_selection())?;
+            let bytes = usize::try_from(metadata[key].encrypted_bytes)
+                .map_err(|_| BatchedLoadError::Db(invalid_selection()))?;
             if !batch.is_empty()
                 && (batch.len() == MAX_BATCH_ROWS
                     || batch_bytes.saturating_add(bytes) > MAX_SOURCE_BATCH_BYTES)
             {
-                self.fetch_batch(&batch, &metadata, fetch, &mut result, stats)?;
+                self.flush_chunk(
+                    &keys[chunk_start..index],
+                    &batch,
+                    &metadata,
+                    fetch,
+                    on_row,
+                    stats,
+                )?;
+                chunk_start = index;
                 batch.clear();
                 batch_bytes = 0;
             }
             batch.push(*key);
             batch_bytes = batch_bytes.saturating_add(bytes);
         }
-        if !batch.is_empty() {
-            self.fetch_batch(&batch, &metadata, fetch, &mut result, stats)?;
+        if chunk_start < keys.len() {
+            self.flush_chunk(
+                &keys[chunk_start..],
+                &batch,
+                &metadata,
+                fetch,
+                on_row,
+                stats,
+            )?;
         }
-        keys.iter()
-            .map(|key| result.remove(key).ok_or_else(invalid_selection))
-            .collect()
+        Ok(())
+    }
+
+    fn flush_chunk<E>(
+        &mut self,
+        chunk_keys: &[ContextItemKey],
+        batch: &[ContextItemKey],
+        metadata: &HashMap<ContextItemKey, &CompactionSourceMetadata>,
+        fetch: &mut impl FnMut(&[ContextItemKey]) -> Result<Vec<RawThreadMessage>, DBError>,
+        on_row: &mut impl FnMut(ContextItemKey, &RawThreadMessage) -> Result<(), E>,
+        stats: &mut LoadStats,
+    ) -> Result<(), BatchedLoadError<E>> {
+        let mut fetched = HashMap::with_capacity(batch.len());
+        if !batch.is_empty() {
+            self.fetch_batch(batch, metadata, fetch, &mut fetched, stats)
+                .map_err(BatchedLoadError::Db)?;
+        }
+        // Deliver rows before inserting the new batch into the cache so cache
+        // eviction can never drop a cached entry that still belongs to this chunk.
+        for key in chunk_keys {
+            if let Some(row) = fetched.get(key) {
+                on_row(*key, row).map_err(BatchedLoadError::Consumer)?;
+            } else if let Some(cached) = self.items.get(key) {
+                stats.cache_hits = stats.cache_hits.saturating_add(1);
+                on_row(*key, &cached.raw).map_err(BatchedLoadError::Consumer)?;
+            } else {
+                return Err(BatchedLoadError::Db(invalid_selection()));
+            }
+        }
+        for key in batch {
+            if let Some(row) = fetched.remove(key) {
+                self.insert(metadata[key], row);
+            }
+        }
+        Ok(())
     }
 
     fn fetch_batch(
@@ -249,8 +376,8 @@ impl SourceLoader {
         }
         let expected: HashSet<_> = batch.iter().copied().collect();
         let mut received = HashSet::new();
-        // Validate the whole batch before caching any of it. Rows can change
-        // between the metadata snapshot and payload SELECT; signal a replan.
+        // Validate the whole batch before caching or delivering any of it. Rows can
+        // change between the metadata snapshot and payload SELECT; signal a replan.
         for row in &rows {
             let kind =
                 ContextItemKind::from_db_type(&row.message_type).ok_or_else(invalid_selection)?;
@@ -271,14 +398,13 @@ impl SourceLoader {
                     .ok_or_else(invalid_selection)?,
                 uuid: row.uuid,
             };
-            self.insert(metadata[&key], &row);
             result.insert(key, row);
         }
         Ok(())
     }
 
-    fn insert(&mut self, metadata: &CompactionSourceMetadata, row: &RawThreadMessage) {
-        let bytes = payload_bytes(row);
+    fn insert(&mut self, metadata: &CompactionSourceMetadata, row: RawThreadMessage) {
+        let bytes = payload_bytes(&row);
         if bytes > MAX_CACHE_BYTES {
             return;
         }
@@ -298,7 +424,7 @@ impl SourceLoader {
             metadata.key,
             CachedItem {
                 metadata: metadata.clone(),
-                raw: row.clone(),
+                raw: row,
             },
         );
     }
@@ -916,6 +1042,64 @@ mod tests {
             vec![6 * 1024 * 1024, 6 * 1024 * 1024, 3 * 1024 * 1024]
         );
         assert_eq!(loaded.len(), 5);
+    }
+
+    #[test]
+    fn batched_streaming_delivers_each_chunk_before_fetching_the_next_and_preserves_cache_hits() {
+        // 4 x 6 MiB rows (6 + 6 > MAX_SOURCE_BATCH_BYTES = 8 MiB, and 3 x 6 > MAX_CACHE_BYTES = 16 MiB):
+        // each uncached row fetches in its own 1-row batch and must be delivered
+        // to the consumer before the next DB fetch runs, bounding peak ciphertext RAM.
+        let rows: Vec<_> = (1..=4).map(|id| row(id, 6 * 1024 * 1024)).collect();
+        let source = snapshot(&rows);
+        let all_keys = keys(&source);
+        let mut loader = SourceLoader::default();
+
+        // Pre-populate rows 1 and 2 (12 MiB cached). Streaming [row1, row2, row3]
+        // evicts row 1 when row 3 (6 MiB) is inserted into the 16 MiB cache, so
+        // row 1 must be delivered before batch insertion runs.
+        loader
+            .load_with(&source, &all_keys[..2], |batch| Ok(fetch(&rows, batch)))
+            .unwrap();
+        assert_eq!(loader.cached(&source).len(), 2);
+
+        let events = std::cell::RefCell::new(Vec::new());
+        loader
+            .load_batched_with(
+                &source,
+                &all_keys,
+                |batch| {
+                    let ids: Vec<_> = batch
+                        .iter()
+                        .map(|key| {
+                            rows.iter()
+                                .find(|row| row.uuid == key.uuid)
+                                .expect("row")
+                                .id
+                        })
+                        .collect();
+                    events.borrow_mut().push(format!("fetch:{ids:?}"));
+                    Ok(fetch(&rows, batch))
+                },
+                |key, row| {
+                    assert_eq!(key.uuid, row.uuid);
+                    events.borrow_mut().push(format!("deliver:{}", row.id));
+                    Ok::<(), std::convert::Infallible>(())
+                },
+            )
+            .unwrap();
+
+        assert_eq!(
+            events.into_inner(),
+            vec![
+                "fetch:[3]",
+                "deliver:1",
+                "deliver:2",
+                "deliver:3",
+                "fetch:[4]",
+                "deliver:4",
+            ]
+        );
+        assert!(loader.cached_bytes <= MAX_CACHE_BYTES);
     }
 
     #[test]

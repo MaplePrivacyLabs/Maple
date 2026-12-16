@@ -5809,6 +5809,7 @@ struct BuiltContext {
     current_user_uuid: Uuid,
     allowed_urls: HashSet<String>,
     client_app: Option<ClientApp>,
+    billing_access: Option<ChatBillingAccess>,
 }
 
 /// Persisted database records
@@ -6362,7 +6363,10 @@ async fn prepare_context_and_check_billing(
         &internal_system_prompt,
         model_reasoning_replay(&body.model, web_search_enabled).before_new_user_message(),
         &incoming,
-        billing_access,
+        billing_access.map_or(
+            compaction::CompactionBillingPolicy::None,
+            compaction::CompactionBillingPolicy::EnforceAdmission,
+        ),
         force_compaction,
     )
     .await?;
@@ -6410,6 +6414,7 @@ async fn prepare_context_and_check_billing(
         current_user_uuid: prepared.user_message_id,
         allowed_urls: prompt.allowed_urls,
         client_app,
+        billing_access,
     })
 }
 
@@ -7438,7 +7443,10 @@ async fn prepare_persisted_context(
         &build_internal_system_prompt(context.web_search_enabled, model_plan),
         model_reasoning_replay(&body.model, tools_enabled),
         &[],
-        None,
+        context.billing_access.map_or(
+            compaction::CompactionBillingPolicy::None,
+            compaction::CompactionBillingPolicy::GuardTokenGrowthOnly,
+        ),
         force,
     )
     .await
