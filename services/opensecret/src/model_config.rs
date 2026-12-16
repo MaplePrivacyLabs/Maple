@@ -523,6 +523,8 @@ pub const UTILITY_MODEL_ID: &str = DEEPSEEK_V4_1_FLASH_1214_MODEL_ID;
 /// The Vision tier's preferred model (image and screenshot description).
 pub const VISION_MODEL_ID: &str = DEEPSEEK_V4_1_FLASH_1214_MODEL_ID;
 pub const DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID: &str = "deepseek-v4-1-flash-1017-uncensored";
+pub const DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID: &str =
+    "deepseek-v4-1-flash-1214-uncensored";
 pub const DECISION_SMALL_MODEL_ID: &str = "decision-small";
 pub const DECISION_MEDIUM_MODEL_ID: &str = "decision-medium";
 pub const DECISION_LARGE_MODEL_ID: &str = "decision-large";
@@ -1354,6 +1356,32 @@ const MODEL_CONFIGS: &[ModelConfigEntry] = &[
         Some("552B"),
         Some("16B"),
     )),
+    // Ben's abliterated DeepSeek V4.1 Flash 1214 on hardened Gen-2 single-use DEP4 i04.
+    // https://huggingface.co/benthecarman/DeepSeek-V4.1-Flash-1214-uncensored/tree/3f350fa866b86e1d97dec027dd6573c1be341bee
+    ModelConfigEntry::new(
+        DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
+        "DeepSeek V4.1 Flash 1214 Uncensored",
+        "DeepSeek 1214 Uncensored",
+        "Experimental: Ben's uncensored DeepSeek 1214 multimodal reasoning and parallel tool-use model.",
+        ModelAccessTier::Pro,
+        ModelCapabilities::chat(true, true),
+        &["Experimental"],
+        true,
+        true,
+        false,
+        68,
+        1_048_576,
+        DEEPSEEK_V4_1_FLASH_RESPONSES_MODEL_CONFIG,
+    )
+    .with_reasoning(DEEPSEEK_V4_1_FLASH_REASONING)
+    .in_group(ModelGroup::Uncensored)
+    .with_catalog_provider("maple", DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID)
+    .with_catalog_metadata(ModelCatalogMetadata::new(
+        &["text", "image"],
+        &["text"],
+        Some("552B"),
+        Some("16B"),
+    )),
     // Ben v4 abliterated Inkling 2 Small on dedicated i02 (1M lossless BF16).
     // https://huggingface.co/benthecarman/Inkling-2-Small-uncensored/tree/71d34fecf8627cb6bb747574141aebb3141933fb
     ModelConfigEntry::new(
@@ -1747,6 +1775,13 @@ mod tests {
                 None,
                 None,
             ),
+            (
+                DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
+                1.0,
+                1.0,
+                None,
+                None,
+            ),
             ("llama3-3-70b", 0.6, 0.9, None, None),
         ];
         assert_eq!(expected.len(), MODEL_CONFIGS.len());
@@ -2055,6 +2090,7 @@ mod tests {
             (GLM_5_3_MODEL_ID, "capable"),
             (KIMI_K3_1_PRO_MODEL_ID, "capable"),
             (DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID, "uncensored"),
+            (DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID, "uncensored"),
             (DEEPSEEK_V4_1_FLASH_MODEL_ID, "fast"),
         ] {
             assert_eq!(catalog_model(&catalog, id)["group"], group, "{id}");
@@ -2175,6 +2211,7 @@ mod tests {
             "gemma4-31b",
             "kimi-k3-1-pro",
             DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
+            DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
             "glm-5-3",
             "glm-5-3-flash",
             AUTO_POWERFUL_MODEL_ID,
@@ -2411,6 +2448,7 @@ mod tests {
             INKLING_2_SMALL_MODEL_ID.to_string(),
             INKLING_2_SMALL_UNCENSORED_MODEL_ID.to_string(),
         ];
+        let expected_experimental = vec![DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID.to_string()];
 
         assert_eq!(
             model_ids_with_badge(&model_catalog_response(ModelPlan::Free), "New"),
@@ -2420,10 +2458,39 @@ mod tests {
             model_ids_with_badge(&openai_models_response(), "New"),
             expected
         );
+        assert_eq!(
+            model_ids_with_badge(&model_catalog_response(ModelPlan::Free), "Experimental"),
+            expected_experimental
+        );
+        assert_eq!(
+            model_ids_with_badge(&openai_models_response(), "Experimental"),
+            expected_experimental
+        );
         assert!(
             model_ids_with_badge(&model_catalog_response(ModelPlan::Free), "Reasoning").is_empty()
         );
         assert!(model_ids_with_badge(&openai_models_response(), "Reasoning").is_empty());
+
+        let paid_catalog = model_catalog_response(ModelPlan::Paid);
+        let ds1214_unc = catalog_model(&paid_catalog, DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID);
+        assert_eq!(ds1214_unc["group"], "uncensored");
+        assert_eq!(ds1214_unc["badges"], json!(["Experimental"]));
+        assert!(ds1214_unc["description"]
+            .as_str()
+            .unwrap()
+            .contains("Experimental"));
+        assert_eq!(ds1214_unc["context_window"], 1_048_576);
+        assert_eq!(
+            ds1214_unc["max_completion_tokens"],
+            MAX_COMPLETION_TOKENS_CEILING
+        );
+        assert_eq!(ds1214_unc["provider"], "maple");
+        assert_eq!(
+            ds1214_unc["provider_id"],
+            DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID
+        );
+        assert!(!ModelPlan::Free.allows_model(DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID));
+        assert!(ModelPlan::Paid.allows_model(DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID));
     }
 
     #[test]
@@ -2513,7 +2580,7 @@ mod tests {
             Option<&'static [&'static str]>,
             Option<&'static str>,
         );
-        let expected: [Expected; 12] = [
+        let expected: [Expected; 13] = [
             (
                 "gpt-oss-120b",
                 true,
@@ -2580,6 +2647,13 @@ mod tests {
             ),
             (
                 DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
+                false,
+                true,
+                Some(&["max", "xhigh", "high", "low"]),
+                Some("high"),
+            ),
+            (
+                DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
                 false,
                 true,
                 Some(&["max", "xhigh", "high", "low"]),
@@ -2796,6 +2870,10 @@ mod tests {
                     INKLING_2_SMALL_MODEL_ID.to_string(),
                     INKLING_2_SMALL_UNCENSORED_MODEL_ID.to_string(),
                 ]
+            );
+            assert_eq!(
+                model_ids_with_badge(&catalog, "Experimental"),
+                vec![DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID.to_string()]
             );
         }
     }

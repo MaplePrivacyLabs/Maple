@@ -81,10 +81,11 @@ const I02_ENDPOINT: MapleEndpoint = MapleEndpoint {
     current_release: Some(&I02_CURRENT_RELEASE),
     staged_releases: &[],
 };
-// i03 and i04 are dedicated 4x B300 DEP4 (`TP1+DP4+EP4`) replicas for
-// `deepseek-v4-1-flash-1214` (`MaplePrivacyLabs/inference-deepseek@v0.2.0`,
-// `cvm-version: 0.15.9+gpu`, FORMAT_V3 `Trust::EmbeddedConfig`). Each guest
-// holds its own independent release pin constant below.
+// i03 and i04 are dedicated 4x B300 DEP4 (`TP1+DP4+EP4`) guests using
+// `cvm-version: 0.15.9+gpu` and FORMAT_V3 `Trust::EmbeddedConfig`. Each guest
+// holds its own independent release pin constant below: i03 serves stock
+// `deepseek-v4-1-flash-1214` and i04 serves hardened Gen-2 single-use
+// `deepseek-v4-1-flash-1214-uncensored`.
 const I03_ENDPOINT: MapleEndpoint = MapleEndpoint {
     instance: MapleInstanceId::I03,
     host: "i03.tfinf.maple.ai",
@@ -532,12 +533,17 @@ const I03_CURRENT_RELEASE: ReleasePin = ReleasePin::EmbeddedConfigV3 {
     snp_launch: "12d98a61423b818fe31df99ebc4b952a235e087e0c0d8bf3febb7a0aaa9b37b722589f7ac060b9d140236963553680a4",
 };
 
+// Hardened Gen-2 single-use 4x B300 DEP4 (`TP1+DP4+EP4`, BF16 attention)
+// release serving Ben's `benthecarman/DeepSeek-V4.1-Flash-1214-uncensored@3f350fa8`
+// as `deepseek-v4-1-flash-1214-uncensored`
+// (`MaplePrivacyLabs/inference-deepseek-1214-uncensored@v0.1.0`,
+// `cvm-version: 0.15.9+gpu`).
 const I04_CURRENT_RELEASE: ReleasePin = ReleasePin::EmbeddedConfigV3 {
-    name: "/mapleprivacylabs/inference-deepseek/v0.2.0",
+    name: "/mapleprivacylabs/inference-deepseek-1214-uncensored/v0.1.0",
     canonical_config: include_bytes!(
-        "maple_inference_configs/inference-deepseek-v0.2.0.canonical.json"
+        "maple_inference_configs/inference-deepseek-1214-uncensored-v0.1.0.canonical.json"
     ),
-    config_digest: "64f6dac80d8f27e5b04876dcd3efb4176de5eb38761ae6230cc030e12d004b02",
+    config_digest: "2c0e5be7128f29c4d3a815e9f934e74a80e6e231c6f03a9af5da114862848255",
     runtime_repo: "tinfoilsh/cvmimage",
     runtime_tag: "v0.15.9",
     runtime_digest: "f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c",
@@ -1339,15 +1345,21 @@ mod tests {
     }
 
     #[test]
-    fn i03_and_i04_approve_only_deepseek_v0_2_0_and_retired_ergo_is_not_approved_anywhere() {
-        for instance in [MapleInstanceId::I03, MapleInstanceId::I04] {
-            let policy = policy_for(endpoint(instance));
-            assert_eq!(policy.approved.len(), 1);
-            assert!(approves(&policy, &I03_CURRENT_RELEASE));
-            assert!(approves(&policy, &I04_CURRENT_RELEASE));
-            assert!(!approves(&policy, &I01_CURRENT_RELEASE));
-            assert!(!approves(&policy, &I02_CURRENT_RELEASE));
-        }
+    fn i03_and_i04_approve_only_their_own_embedded_v3_releases_and_retired_ergo_is_not_approved_anywhere(
+    ) {
+        let i03_policy = policy_for(endpoint(MapleInstanceId::I03));
+        assert_eq!(i03_policy.approved.len(), 1);
+        assert!(approves(&i03_policy, &I03_CURRENT_RELEASE));
+        assert!(!approves(&i03_policy, &I04_CURRENT_RELEASE));
+        assert!(!approves(&i03_policy, &I01_CURRENT_RELEASE));
+        assert!(!approves(&i03_policy, &I02_CURRENT_RELEASE));
+
+        let i04_policy = policy_for(endpoint(MapleInstanceId::I04));
+        assert_eq!(i04_policy.approved.len(), 1);
+        assert!(approves(&i04_policy, &I04_CURRENT_RELEASE));
+        assert!(!approves(&i04_policy, &I03_CURRENT_RELEASE));
+        assert!(!approves(&i04_policy, &I01_CURRENT_RELEASE));
+        assert!(!approves(&i04_policy, &I02_CURRENT_RELEASE));
 
         const RETIRED_ERGO_RELEASE: ReleasePin = ReleasePin::LegacyV2 {
             repo: "MaplePrivacyLabs/inference-ergo",
