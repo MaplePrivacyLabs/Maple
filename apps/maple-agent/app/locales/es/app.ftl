@@ -2617,3 +2617,4 @@ settings-command-line-error-foreign = { $path } no fue creado por Maple Work; no
 settings-command-line-error-write = No se pudo escribir { $path }: { $detail }
 settings-command-line-error-remove = No se pudo eliminar { $path }: { $detail }
 settings-command-line-error-invalid-path = La ruta del comando no es válida.
+settings-command-line-error-task-failed = No se pudo completar el cambio de la línea de comandos.

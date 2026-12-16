@@ -9,6 +9,8 @@ use super::{SettingsScreen, theme, widgets};
 use crate::cli_launcher::{LauncherError, LauncherState, LauncherStatus, UnavailableReason};
 use crate::ui::i18n::{MessageCache, tr};
 
+const ACTION_TAB_INDEX: isize = 10;
+
 #[derive(Default)]
 pub(super) struct CommandLineState {
     /// None until the first check finishes.
@@ -83,6 +85,7 @@ fn error_description(error: &LauncherError, messages: &MessageCache) -> SharedSt
             ],
         ),
         LauncherError::InvalidPath => tr("settings-command-line-error-invalid-path"),
+        LauncherError::TaskFailed => tr("settings-command-line-error-task-failed"),
     }
 }
 
@@ -193,7 +196,7 @@ impl SettingsScreen {
                     }
                     Err(_) => {
                         log::warn!("Command line launcher task did not finish");
-                        this.command_line.error = Some(LauncherError::Cancelled);
+                        this.command_line.error = Some(LauncherError::TaskFailed);
                     }
                 }
                 if this.settings.application_vim_enabled {
@@ -247,7 +250,7 @@ impl SettingsScreen {
                             .when(state.busy, |button| button.opacity(0.6))
                             .when(!state.busy, |button| {
                                 button
-                                    .tab_index(10)
+                                    .tab_index(ACTION_TAB_INDEX)
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.run_command_line_action(cx);
                                     }))

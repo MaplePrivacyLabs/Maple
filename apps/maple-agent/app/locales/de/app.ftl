@@ -2801,3 +2801,4 @@ settings-command-line-error-foreign = { $path } wurde nicht von Maple Work erste
 settings-command-line-error-write = { $path } konnte nicht geschrieben werden: { $detail }
 settings-command-line-error-remove = { $path } konnte nicht entfernt werden: { $detail }
 settings-command-line-error-invalid-path = Der Befehlspfad ist ungültig.
+settings-command-line-error-task-failed = Die Änderung der Befehlszeile konnte nicht abgeschlossen werden.

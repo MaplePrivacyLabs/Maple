@@ -1278,6 +1278,7 @@ settings-command-line-error-cancelled f43e958173e876b5
 settings-command-line-error-foreign d413dc8a5a6517dd
 settings-command-line-error-invalid-path a5633a424566fe47
 settings-command-line-error-remove 54d0e541d4ec1cee
+settings-command-line-error-task-failed 371d4bcf69d9baa8
 settings-command-line-error-unsafe-dir 1c5fcfc8512eb7b2
 settings-command-line-error-write ce00470c237b9a00
 settings-command-line-foreign 87c7492d36abf49a

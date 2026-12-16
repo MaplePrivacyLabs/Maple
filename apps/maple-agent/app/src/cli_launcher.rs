@@ -23,6 +23,24 @@ const LINUX_INSTALLER_MARKER: &str = "# maple-agent-user-install-v1";
 #[cfg(unix)]
 const MAX_LAUNCHER_BYTES: u64 = 4096;
 
+#[cfg(unix)]
+const ROOT_UID: u32 = 0;
+#[cfg(unix)]
+const WHEEL_GID: u32 = 0;
+#[cfg(unix)]
+const MACOS_ADMIN_GID: u32 = 80;
+
+#[cfg(unix)]
+const WORLD_WRITE: u32 = 0o002;
+#[cfg(unix)]
+const GROUP_WRITE: u32 = 0o020;
+#[cfg(unix)]
+const WORLD_READ_EXEC: u32 = 0o005;
+#[cfg(unix)]
+const ANY_EXEC: u32 = 0o111;
+#[cfg(unix)]
+const LAUNCHER_MODE: u32 = 0o755;
+
 /// Why the command line launcher is not offered in this build or environment.
 /// Variants are constructed on their respective target platforms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +72,7 @@ pub enum LauncherError {
     WriteFailed { path: String, detail: String },
     RemoveFailed { path: String, detail: String },
     InvalidPath,
+    TaskFailed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,6 +158,19 @@ fn command_name() -> &'static str {
 /// exercised without a package. Installed builds ignore it.
 const TARGET_OVERRIDE: &str = "MAPLE_CLI_LAUNCHER_TARGET";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DestinationScope {
+    System,
+    PerUser,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriteMode {
+    Create,
+    Replace,
+}
+
 fn plan() -> Result<Plan, UnavailableReason> {
     let packaged = crate::profile::PACKAGED;
     let target = if packaged {
@@ -151,7 +183,12 @@ fn plan() -> Result<Plan, UnavailableReason> {
     let global_target_ok =
         packaged && is_system_macos_app(&target) && macos_system_target_shareable(&target);
     let global_dir_ok = global_target_ok && macos_system_dir_usable(Path::new("/usr/local/bin"));
-    let (dir, allow_admin) = launcher_destination(&home, global_target_ok && global_dir_ok);
+    let scope = if global_target_ok && global_dir_ok {
+        DestinationScope::System
+    } else {
+        DestinationScope::PerUser
+    };
+    let (dir, allow_admin) = launcher_destination(&home, scope);
     let launcher = dir.join(command);
     Ok(Plan {
         home,
@@ -178,19 +215,50 @@ fn parse_target_override(value: Option<String>) -> Result<PathBuf, UnavailableRe
 /// checks; per-user bundles (e.g. `~/Applications/`), restricted bundles,
 /// unpackaged development overrides, and Linux install per-user into
 /// `~/.local/bin`.
-fn launcher_destination(home: &Path, use_system_dir: bool) -> (PathBuf, bool) {
-    if cfg!(target_os = "macos") && use_system_dir {
+fn launcher_destination(home: &Path, scope: DestinationScope) -> (PathBuf, bool) {
+    if cfg!(target_os = "macos") && scope == DestinationScope::System {
         (PathBuf::from("/usr/local/bin"), true)
     } else {
         (home.join(".local").join("bin"), false)
     }
 }
 
+/// Returns the enclosing `.app` bundle directory for an executable at
+/// `<...>/<Name>.app/Contents/MacOS/<binary>`.
+fn macos_bundle_app_dir(target: &Path) -> Option<&Path> {
+    let macos_dir = target.parent()?;
+    let contents_dir = macos_dir.parent()?;
+    let app_dir = contents_dir.parent()?;
+    let is_macos_dir = macos_dir.file_name() == Some(std::ffi::OsStr::new("MacOS"));
+    let is_contents_dir = contents_dir.file_name() == Some(std::ffi::OsStr::new("Contents"));
+    let is_app_bundle = app_dir.extension() == Some(std::ffi::OsStr::new("app"));
+    (is_macos_dir && is_contents_dir && is_app_bundle).then_some(app_dir)
+}
+
 /// True only for a canonical bundle path inside the system `/Applications`
 /// directory (not `~/Applications` or another user-controlled path).
 fn is_system_macos_app(target: &Path) -> bool {
-    let text = target.to_string_lossy();
-    target.starts_with("/Applications") && text.contains(".app/Contents/MacOS/")
+    target.starts_with("/Applications") && macos_bundle_app_dir(target).is_some()
+}
+
+#[cfg(unix)]
+fn is_world_writable(mode: u32) -> bool {
+    (mode & WORLD_WRITE) != 0
+}
+
+#[cfg(unix)]
+fn is_group_writable(mode: u32) -> bool {
+    (mode & GROUP_WRITE) != 0
+}
+
+#[cfg(unix)]
+fn is_world_readable_and_executable(mode: u32) -> bool {
+    (mode & WORLD_READ_EXEC) == WORLD_READ_EXEC
+}
+
+#[cfg(unix)]
+fn is_root_owned_by_group(uid: u32, gid: u32, expected_gid: u32) -> bool {
+    uid == ROOT_UID && gid == expected_gid
 }
 
 /// Verify that a `/Applications/.../*.app/Contents/MacOS/<bin>` target, every
@@ -205,20 +273,14 @@ fn macos_system_target_shareable(target: &Path) -> bool {
 
 #[cfg(unix)]
 fn macos_system_target_shareable_under(target: &Path, apps_root: &Path) -> bool {
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    use std::os::unix::fs::MetadataExt as _;
 
+    if macos_bundle_app_dir(target).is_none() || !target.starts_with(apps_root) {
+        return false;
+    }
     let Some(macos_dir) = target.parent() else {
         return false;
     };
-    let Some(contents_dir) = macos_dir.parent() else {
-        return false;
-    };
-    let Some(app_dir) = contents_dir.parent() else {
-        return false;
-    };
-    if !app_dir.extension().is_some_and(|ext| ext == "app") || !target.starts_with(apps_root) {
-        return false;
-    }
 
     // Check every directory from `apps_root` down to `target`'s parent, then `target` itself.
     let mut dirs = checked_dir_chain(macos_dir, apps_root);
@@ -228,17 +290,20 @@ fn macos_system_target_shareable_under(target: &Path, apps_root: &Path) -> bool 
         let Ok(metadata) = std::fs::symlink_metadata(&dir) else {
             return false;
         };
-        let mode = metadata.permissions().mode();
-        if !metadata.file_type().is_dir() || (mode & 0o002) != 0 || (mode & 0o005) != 0o005 {
+        let mode = metadata.mode();
+        if !metadata.file_type().is_dir()
+            || is_world_writable(mode)
+            || !is_world_readable_and_executable(mode)
+        {
             return false;
         }
-        if (mode & 0o020) != 0 {
+        if is_group_writable(mode) {
             // macOS's `/Applications` root itself is `root:admin` (0:80) mode 0775.
-            // Every path inside it must reject group-write unless owned by root's wheel group (gid 0).
+            // Every path inside it must reject group-write unless owned by `root:wheel`.
             let is_macos_apps_root = dir == Path::new("/Applications")
-                && metadata.uid() == 0
-                && matches!(metadata.gid(), 0 | 80);
-            let is_root_wheel = metadata.uid() == 0 && metadata.gid() == 0;
+                && metadata.uid() == ROOT_UID
+                && matches!(metadata.gid(), WHEEL_GID | MACOS_ADMIN_GID);
+            let is_root_wheel = is_root_owned_by_group(metadata.uid(), metadata.gid(), WHEEL_GID);
             if !is_macos_apps_root && !is_root_wheel {
                 return false;
             }
@@ -248,13 +313,13 @@ fn macos_system_target_shareable_under(target: &Path, apps_root: &Path) -> bool 
     let Ok(metadata) = std::fs::symlink_metadata(target) else {
         return false;
     };
-    let mode = metadata.permissions().mode();
-    let unsafe_group_writable =
-        (mode & 0o020) != 0 && !(metadata.uid() == 0 && metadata.gid() == 0);
+    let mode = metadata.mode();
+    let is_root_wheel = is_root_owned_by_group(metadata.uid(), metadata.gid(), WHEEL_GID);
+    let unsafe_group_writable = is_group_writable(mode) && !is_root_wheel;
     metadata.file_type().is_file()
-        && (mode & 0o002) == 0
+        && !is_world_writable(mode)
         && !unsafe_group_writable
-        && (mode & 0o005) == 0o005
+        && is_world_readable_and_executable(mode)
 }
 
 #[cfg(not(unix))]
@@ -262,12 +327,46 @@ fn macos_system_target_shareable(_target: &Path) -> bool {
     false
 }
 
-/// True when `/usr/local/bin` is either directly writable by this user or
-/// passes the root-only directory hierarchy safety check for privilege
-/// escalation. Otherwise callers fall back to `~/.local/bin`.
+/// Every existing directory along `dir` must be a real, non-symlink directory
+/// that is not world-writable before the unprivileged path writes into it.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn system_dir_chain_safe_unprivileged(dir: &Path, stop_at: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    for candidate in checked_dir_chain(dir, stop_at) {
+        let metadata = match std::fs::symlink_metadata(&candidate) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        };
+        if !metadata.file_type().is_dir() || is_world_writable(metadata.mode()) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn macos_system_dir_usable_under(
+    dir: &Path,
+    stop_at: &Path,
+    expected_uid: u32,
+    expected_gid: u32,
+) -> bool {
+    if dir_needs_admin(dir) {
+        verify_privileged_dirs(dir, stop_at, expected_uid, expected_gid).is_ok()
+    } else {
+        system_dir_chain_safe_unprivileged(dir, stop_at)
+    }
+}
+
+/// True when `/usr/local/bin` is either directly writable by this user (with a
+/// non-symlink, non-world-writable directory chain) or passes the root-only
+/// directory hierarchy safety check for privilege escalation. Otherwise callers
+/// fall back to `~/.local/bin`.
 #[cfg(target_os = "macos")]
 fn macos_system_dir_usable(dir: &Path) -> bool {
-    !needs_admin(dir) || verify_privileged_dirs(dir, Path::new("/"), 0, 0).is_ok()
+    macos_system_dir_usable_under(dir, Path::new("/"), ROOT_UID, WHEEL_GID)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -287,11 +386,13 @@ fn installed_target() -> Result<PathBuf, UnavailableReason> {
 /// the mounted disk image and not a translocated copy, both of which vanish.
 #[cfg(any(target_os = "macos", all(test, unix)))]
 fn macos_target(executable: PathBuf) -> Result<PathBuf, UnavailableReason> {
-    let text = executable.to_string_lossy();
+    let is_translocated = executable
+        .components()
+        .any(|component| component.as_os_str() == "AppTranslocation");
     if !executable.is_absolute()
-        || !text.contains(".app/Contents/MacOS/")
-        || text.starts_with("/Volumes/")
-        || text.contains("/AppTranslocation/")
+        || macos_bundle_app_dir(&executable).is_none()
+        || executable.starts_with("/Volumes")
+        || is_translocated
     {
         return Err(UnavailableReason::MacosTemporaryLocation);
     }
@@ -320,16 +421,22 @@ fn installed_target() -> Result<PathBuf, UnavailableReason> {
 /// Check the launcher without changing anything. When it is installed, ask
 /// the login shell whether its folder is on PATH.
 pub async fn load_status() -> LauncherStatus {
-    let plan = match plan() {
-        Ok(plan) => plan,
-        Err(reason) => return LauncherStatus::unavailable(reason),
-    };
-    let checked = plan.clone();
-    let mut status =
-        match tokio::task::spawn_blocking(move || checked.status(classify(&checked))).await {
-            Ok(status) => status,
-            Err(_) => return LauncherStatus::unavailable(UnavailableReason::CheckFailed),
+    let checked = tokio::task::spawn_blocking(|| {
+        let plan = match plan() {
+            Ok(plan) => plan,
+            Err(reason) => return (None, LauncherStatus::unavailable(reason)),
         };
+        let status = plan.status(classify(&plan));
+        (Some(plan), status)
+    })
+    .await;
+    let (plan, mut status) = match checked {
+        Ok(result) => result,
+        Err(_) => return LauncherStatus::unavailable(UnavailableReason::CheckFailed),
+    };
+    let Some(plan) = plan else {
+        return status;
+    };
     if matches!(
         status.state,
         LauncherState::Installed | LauncherState::InstalledByInstaller
@@ -337,29 +444,36 @@ pub async fn load_status() -> LauncherStatus {
         let search_path = maple_agent::agent::login_search_path()
             .await
             .or_else(|| std::env::var("PATH").ok());
-        status.on_path = search_path.map(|search_path| {
-            plan.launcher
-                .parent()
-                .is_some_and(|dir| path_contains(&search_path, dir))
-        });
+        status.on_path = match (search_path, plan.launcher.parent().map(Path::to_path_buf)) {
+            (Some(search_path), Some(dir)) => {
+                tokio::task::spawn_blocking(move || path_contains(&search_path, &dir))
+                    .await
+                    .ok()
+            }
+            _ => None,
+        };
     }
     status
 }
 
 /// Write the launcher, or point Maple's existing launcher at this app.
 pub async fn install() -> Result<(), LauncherError> {
-    let plan = plan().map_err(LauncherError::Unavailable)?;
-    tokio::task::spawn_blocking(move || install_plan(&plan))
-        .await
-        .map_err(|_| LauncherError::Cancelled)?
+    tokio::task::spawn_blocking(|| {
+        let plan = plan().map_err(LauncherError::Unavailable)?;
+        install_plan(&plan)
+    })
+    .await
+    .map_err(|_| LauncherError::TaskFailed)?
 }
 
 /// Delete Maple's launcher. Any other file is left alone.
 pub async fn remove() -> Result<(), LauncherError> {
-    let plan = plan().map_err(LauncherError::Unavailable)?;
-    tokio::task::spawn_blocking(move || remove_plan(&plan))
-        .await
-        .map_err(|_| LauncherError::Cancelled)?
+    tokio::task::spawn_blocking(|| {
+        let plan = plan().map_err(LauncherError::Unavailable)?;
+        remove_plan(&plan)
+    })
+    .await
+    .map_err(|_| LauncherError::TaskFailed)?
 }
 
 fn display(home: &Path, path: &Path) -> String {
@@ -377,11 +491,16 @@ fn path_contains(search_path: &str, dir: &Path) -> bool {
 }
 
 /// Single quotes keep every byte literal; a quote closes, escapes and reopens.
+/// Rejects CR/LF so generated launcher scripts and single-line AppleScript
+/// commands stay unambiguous.
 #[cfg(unix)]
 fn shell_quote(path: &Path) -> Result<String, LauncherError> {
     let text = path.to_str().ok_or(LauncherError::Unavailable(
         UnavailableReason::NonUtf8InstallPath,
     ))?;
+    if text.contains(['\n', '\r']) {
+        return Err(LauncherError::InvalidPath);
+    }
     Ok(quote_text(text))
 }
 
@@ -448,15 +567,19 @@ fn linux_installer_matches_target(line: &str, expected_target: &Path) -> bool {
 }
 
 /// The launcher folder (or its nearest existing ancestor when creating it) is
-/// not a writable, traversable directory for this user. Only macOS's system
-/// folder takes an administrator prompt.
-#[cfg(target_os = "macos")]
-fn needs_admin(dir: &Path) -> bool {
+/// not a writable, traversable real directory for this user. Uses
+/// `symlink_metadata` so dangling symlinks are not skipped.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn dir_needs_admin(dir: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt as _;
-    let Some(existing) = dir.ancestors().find(|ancestor| ancestor.exists()) else {
+    let Some((existing, metadata)) = dir.ancestors().find_map(|ancestor| {
+        std::fs::symlink_metadata(ancestor)
+            .ok()
+            .map(|metadata| (ancestor, metadata))
+    }) else {
         return true;
     };
-    if !existing.is_dir() {
+    if !metadata.file_type().is_dir() {
         return true;
     }
     let Ok(path) = std::ffi::CString::new(existing.as_os_str().as_bytes()) else {
@@ -464,6 +587,12 @@ fn needs_admin(dir: &Path) -> bool {
     };
     // SAFETY: `path` is a NUL-terminated string that outlives the call.
     unsafe { libc::access(path.as_ptr(), libc::W_OK | libc::X_OK) != 0 }
+}
+
+/// Only macOS's system folder takes an administrator prompt.
+#[cfg(target_os = "macos")]
+fn needs_admin(dir: &Path) -> bool {
+    dir_needs_admin(dir)
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -511,11 +640,10 @@ fn verify_privileged_dirs(
             }
         };
         let mode = metadata.mode();
-        let world_writable = (mode & 0o002) != 0;
-        let unsafe_group_writable = (mode & 0o020) != 0 && metadata.gid() != expected_gid;
+        let unsafe_group_writable = is_group_writable(mode) && metadata.gid() != expected_gid;
         if !metadata.file_type().is_dir()
             || metadata.uid() != expected_uid
-            || world_writable
+            || is_world_writable(mode)
             || unsafe_group_writable
         {
             return Err(LauncherError::UnsafeDirectory {
@@ -581,16 +709,16 @@ fn privileged_marker_guard(target: &str) -> String {
 fn privileged_write_script(
     launcher: &Path,
     script: &str,
-    create_only: bool,
+    mode: WriteMode,
 ) -> Result<String, LauncherError> {
-    privileged_write_script_scoped(launcher, script, create_only, Path::new("/"), 0, 0)
+    privileged_write_script_scoped(launcher, script, mode, Path::new("/"), ROOT_UID, WHEEL_GID)
 }
 
 #[cfg(unix)]
 fn privileged_write_script_scoped(
     launcher: &Path,
     script: &str,
-    create_only: bool,
+    mode: WriteMode,
     stop_at: &Path,
     expected_uid: u32,
     expected_gid: u32,
@@ -605,21 +733,25 @@ fn privileged_write_script_scoped(
     let target = shell_quote(launcher)?;
     let dir_quoted = shell_quote(dir)?;
     let lines: Vec<String> = script.lines().map(quote_text).collect();
-    let guard = if create_only {
-        format!(
+    #[cfg(target_os = "macos")]
+    let mktemp_cmd = "/usr/bin/mktemp";
+    #[cfg(not(target_os = "macos"))]
+    let mktemp_cmd = "mktemp";
+    let guard = match mode {
+        WriteMode::Create => format!(
             "/bin/mkdir -p -m 0755 {dir_quoted} && [ ! -L {dir_quoted} ] && [ -d {dir_quoted} ] \
              && [ ! -e {target} ] && [ ! -L {target} ]"
-        )
-    } else {
-        privileged_marker_guard(&target)
+        ),
+        WriteMode::Replace => privileged_marker_guard(&target),
     };
-    let publish = if create_only {
-        format!("[ ! -d {target} ] && /bin/ln \"$tmp\" {target} && /bin/rm -f \"$tmp\"")
-    } else {
-        format!("[ ! -d {target} ] && /bin/mv -f \"$tmp\" {target}")
+    let publish = match mode {
+        WriteMode::Create => {
+            format!("[ ! -d {target} ] && /bin/ln \"$tmp\" {target} && /bin/rm -f \"$tmp\"")
+        }
+        WriteMode::Replace => format!("[ ! -d {target} ] && /bin/mv -f \"$tmp\" {target}"),
     };
     Ok(format!(
-        "umask 022 && {dir_guard} && {guard} && tmp=$(mktemp {template}) && \
+        "umask 022 && {dir_guard} && {guard} && tmp=$({mktemp_cmd} {template}) && \
          ( /usr/bin/printf '%s\\n' {lines} > \"$tmp\" && /bin/chmod 0755 \"$tmp\" && \
          {publish} || {{ /bin/rm -f \"$tmp\"; exit 1; }} )",
         lines = lines.join(" "),
@@ -630,7 +762,7 @@ fn privileged_write_script_scoped(
 /// ownership marker under root before deleting `launcher`.
 #[cfg(unix)]
 fn privileged_remove_script(launcher: &Path) -> Result<String, LauncherError> {
-    privileged_remove_script_scoped(launcher, Path::new("/"), 0, 0)
+    privileged_remove_script_scoped(launcher, Path::new("/"), ROOT_UID, WHEEL_GID)
 }
 
 #[cfg(unix)]
@@ -721,7 +853,7 @@ fn classify_file(
     let Ok(contents) = String::from_utf8(std::fs::read(launcher)?) else {
         return Ok(LauncherState::Foreign);
     };
-    let executable = metadata.permissions().mode() & 0o111 != 0;
+    let executable = metadata.permissions().mode() & ANY_EXEC != 0;
     if contents == expected {
         return Ok(if executable {
             LauncherState::Installed
@@ -760,13 +892,13 @@ fn install_plan(plan: &Plan) -> Result<(), LauncherError> {
         && matches!(state, LauncherState::Missing | LauncherState::Stale)
         && needs_admin(dir)
     {
-        verify_privileged_dirs(dir, Path::new("/"), 0, 0)?;
-        let create_only = state == LauncherState::Missing;
-        return run_as_admin(&privileged_write_script(
-            &plan.launcher,
-            &script,
-            create_only,
-        )?);
+        verify_privileged_dirs(dir, Path::new("/"), ROOT_UID, WHEEL_GID)?;
+        let mode = if state == LauncherState::Missing {
+            WriteMode::Create
+        } else {
+            WriteMode::Replace
+        };
+        return run_as_admin(&privileged_write_script(&plan.launcher, &script, mode)?);
     }
     match state {
         LauncherState::Installed | LauncherState::InstalledByInstaller => Ok(()),
@@ -801,7 +933,7 @@ fn remove_plan(plan: &Plan) -> Result<(), LauncherError> {
             if plan.allow_admin
                 && let Some(dir) = plan.launcher.parent().filter(|dir| needs_admin(dir))
             {
-                verify_privileged_dirs(dir, Path::new("/"), 0, 0)?;
+                verify_privileged_dirs(dir, Path::new("/"), ROOT_UID, WHEEL_GID)?;
                 run_as_admin(&privileged_remove_script(&plan.launcher)?)
             } else {
                 std::fs::remove_file(&plan.launcher).map_err(failed)
@@ -827,11 +959,11 @@ fn write_new(path: &Path, script: &str) -> std::io::Result<()> {
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o755)
+        .mode(LAUNCHER_MODE)
         .open(path)?;
     let written = file
         .write_all(script.as_bytes())
-        .and_then(|()| file.set_permissions(std::fs::Permissions::from_mode(0o755)))
+        .and_then(|()| file.set_permissions(std::fs::Permissions::from_mode(LAUNCHER_MODE)))
         .and_then(|()| file.sync_all());
     if written.is_err() {
         let _ = std::fs::remove_file(path);
@@ -1089,11 +1221,14 @@ mod tests {
         let system_app = Path::new("/Applications/Maple Work.app/Contents/MacOS/maple-agent");
         let user_app =
             Path::new("/Users/alice/Applications/Maple Work.app/Contents/MacOS/maple-agent");
+        let nested_fake =
+            Path::new("/Applications/Fake.app/Contents/MacOS/Nested.app/Other/Dir/maple-agent");
 
         assert!(is_system_macos_app(system_app));
         assert!(!is_system_macos_app(user_app));
+        assert!(!is_system_macos_app(nested_fake));
 
-        let (sys_dir, sys_admin) = launcher_destination(home, true);
+        let (sys_dir, sys_admin) = launcher_destination(home, DestinationScope::System);
         if cfg!(target_os = "macos") {
             assert_eq!(sys_dir, Path::new("/usr/local/bin"));
             assert!(sys_admin);
@@ -1104,7 +1239,7 @@ mod tests {
 
         // ~/Applications, unshareable bundles, unusable /usr/local/bin, and unpackaged
         // overrides fall back to per-user ~/.local/bin and never escalate.
-        let (user_dir, user_admin) = launcher_destination(home, false);
+        let (user_dir, user_admin) = launcher_destination(home, DestinationScope::PerUser);
         assert_eq!(user_dir, home.join(".local/bin"));
         assert!(!user_admin);
     }
@@ -1166,6 +1301,22 @@ mod tests {
     }
 
     #[test]
+    fn shell_quote_rejects_line_breaks() {
+        assert_eq!(
+            shell_quote(Path::new("/Applications/Bad\nPath/maple-agent")),
+            Err(LauncherError::InvalidPath)
+        );
+        assert_eq!(
+            shell_quote(Path::new("/Applications/Bad\rPath/maple-agent")),
+            Err(LauncherError::InvalidPath)
+        );
+        assert_eq!(
+            shell_quote(Path::new("/Applications/Maple's Work.app")),
+            Ok(r"'/Applications/Maple'\''s Work.app'".to_string())
+        );
+    }
+
+    #[test]
     fn macos_accepts_only_a_bundle_that_stays_put() {
         assert!(macos_target(PathBuf::from(TARGET)).is_ok());
         assert!(
@@ -1179,6 +1330,7 @@ mod tests {
             "/Volumes/Maple Work/Maple Work.app/Contents/MacOS/maple-agent",
             "/private/var/folders/x/T/AppTranslocation/1/d/Maple Work.app/Contents/MacOS/maple-agent",
             "/Users/a/src/target/debug/maple-agent",
+            "/Applications/Fake.app/Contents/MacOS/Nested.app/Other/Dir/maple-agent",
         ] {
             assert_eq!(
                 macos_target(PathBuf::from(rejected)),
@@ -1197,187 +1349,314 @@ mod tests {
             .success()
     }
 
+    struct PrivilegedFixture {
+        root: tempfile::TempDir,
+        uid: u32,
+        gid: u32,
+        launcher: PathBuf,
+        old_script: String,
+        new_script: String,
+    }
+
+    impl PrivilegedFixture {
+        fn new() -> Self {
+            use std::os::unix::fs::MetadataExt as _;
+
+            let root = tempfile::tempdir().unwrap();
+            let uid = current_uid();
+            let gid = std::fs::metadata(root.path()).unwrap().gid();
+            let launcher = root.path().join("usr local/bin/maple-agent");
+            let old_target = Path::new("/Applications/Maple Agent.app/Contents/MacOS/maple-agent");
+            let new_target = Path::new("/Applications/Maple's Work.app/Contents/MacOS/maple-agent");
+            Self {
+                root,
+                uid,
+                gid,
+                launcher,
+                old_script: launcher_script(old_target).unwrap(),
+                new_script: launcher_script(new_target).unwrap(),
+            }
+        }
+
+        fn write_cmd(&self, script: &str, mode: WriteMode) -> String {
+            privileged_write_script_scoped(
+                &self.launcher,
+                script,
+                mode,
+                self.root.path(),
+                self.uid,
+                self.gid,
+            )
+            .unwrap()
+        }
+
+        fn remove_cmd(&self) -> String {
+            privileged_remove_script_scoped(&self.launcher, self.root.path(), self.uid, self.gid)
+                .unwrap()
+        }
+    }
+
     #[test]
-    fn the_privileged_command_writes_updates_and_removes_only_maples_launcher() {
-        use std::os::unix::fs::MetadataExt as _;
+    fn privileged_command_creates_updates_and_removes_maples_launcher() {
+        let fixture = PrivilegedFixture::new();
 
-        let root = tempfile::tempdir().unwrap();
-        let uid = current_uid();
-        let gid = std::fs::metadata(root.path()).unwrap().gid();
-        let launcher = root.path().join("usr local/bin/maple-agent");
-        let old_target = Path::new("/Applications/Maple Agent.app/Contents/MacOS/maple-agent");
-        let new_target = Path::new("/Applications/Maple's Work.app/Contents/MacOS/maple-agent");
-        let old_script = launcher_script(old_target).unwrap();
-        let new_script = launcher_script(new_target).unwrap();
-
-        let create =
-            privileged_write_script_scoped(&launcher, &old_script, true, root.path(), uid, gid)
-                .unwrap();
+        let create = fixture.write_cmd(&fixture.old_script, WriteMode::Create);
         assert!(
             !create.contains('\n'),
             "AppleScript gets one line: {create}"
         );
+        if cfg!(target_os = "macos") {
+            assert!(create.contains("/usr/bin/mktemp"), "{create}");
+        }
         assert!(run_sh(&create));
-        assert_eq!(std::fs::read_to_string(&launcher).unwrap(), old_script);
-        let mode = std::fs::metadata(&launcher).unwrap().permissions().mode();
+        assert_eq!(
+            std::fs::read_to_string(&fixture.launcher).unwrap(),
+            fixture.old_script
+        );
+        let mode = std::fs::metadata(&fixture.launcher)
+            .unwrap()
+            .permissions()
+            .mode();
         assert_eq!(mode & 0o777, 0o755);
 
-        // An update replaces Maple's own launcher and leaves nothing staged.
-        let update =
-            privileged_write_script_scoped(&launcher, &new_script, false, root.path(), uid, gid)
-                .unwrap();
+        let update = fixture.write_cmd(&fixture.new_script, WriteMode::Replace);
         assert!(!update.contains('\n'));
         assert!(run_sh(&update));
-        assert_eq!(std::fs::read_to_string(&launcher).unwrap(), new_script);
         assert_eq!(
-            std::fs::read_dir(launcher.parent().unwrap())
+            std::fs::read_to_string(&fixture.launcher).unwrap(),
+            fixture.new_script
+        );
+        assert_eq!(
+            std::fs::read_dir(fixture.launcher.parent().unwrap())
                 .unwrap()
                 .count(),
             1
         );
 
-        // Privileged remove deletes Maple's own launcher.
-        let remove = privileged_remove_script_scoped(&launcher, root.path(), uid, gid).unwrap();
+        let remove = fixture.remove_cmd();
         assert!(!remove.contains('\n'));
         assert!(run_sh(&remove));
-        assert!(!launcher.exists());
+        assert!(!fixture.launcher.exists());
+    }
 
-        // A foreign file is never overwritten by create or update, nor deleted by remove.
-        std::fs::write(&launcher, "someone else's").unwrap();
+    #[test]
+    fn privileged_commands_refuse_foreign_file() {
+        let fixture = PrivilegedFixture::new();
+        std::fs::create_dir_all(fixture.launcher.parent().unwrap()).unwrap();
+        std::fs::write(&fixture.launcher, "someone else's").unwrap();
+
+        let create = fixture.write_cmd(&fixture.old_script, WriteMode::Create);
+        let update = fixture.write_cmd(&fixture.new_script, WriteMode::Replace);
+        let remove = fixture.remove_cmd();
+
         assert!(!run_sh(&create));
         assert!(!run_sh(&update));
         assert!(!run_sh(&remove));
         assert_eq!(
-            std::fs::read_to_string(&launcher).unwrap(),
+            std::fs::read_to_string(&fixture.launcher).unwrap(),
             "someone else's"
         );
+    }
 
-        // A directory at the launcher path is refused by create, update, and remove.
-        std::fs::remove_file(&launcher).unwrap();
-        std::fs::create_dir(&launcher).unwrap();
+    #[test]
+    fn privileged_commands_refuse_directory_target() {
+        let fixture = PrivilegedFixture::new();
+        std::fs::create_dir_all(&fixture.launcher).unwrap();
+
+        let create = fixture.write_cmd(&fixture.old_script, WriteMode::Create);
+        let update = fixture.write_cmd(&fixture.new_script, WriteMode::Replace);
+        let remove = fixture.remove_cmd();
+
         assert!(!run_sh(&create));
         assert!(!run_sh(&update));
         assert!(!run_sh(&remove));
-        assert!(launcher.is_dir());
+        assert!(fixture.launcher.is_dir());
+    }
 
-        // A symlink pointing to a marked launcher is also refused by create, update, and remove.
-        let decoy = root.path().join("decoy");
-        std::fs::write(&decoy, &old_script).unwrap();
-        std::fs::remove_dir(&launcher).unwrap();
-        std::os::unix::fs::symlink(&decoy, &launcher).unwrap();
+    #[test]
+    fn privileged_commands_refuse_symlink_to_marked_launcher() {
+        let fixture = PrivilegedFixture::new();
+        std::fs::create_dir_all(fixture.launcher.parent().unwrap()).unwrap();
+        let decoy = fixture.root.path().join("decoy");
+        std::fs::write(&decoy, &fixture.old_script).unwrap();
+        std::os::unix::fs::symlink(&decoy, &fixture.launcher).unwrap();
+
+        let create = fixture.write_cmd(&fixture.old_script, WriteMode::Create);
+        let update = fixture.write_cmd(&fixture.new_script, WriteMode::Replace);
+        let remove = fixture.remove_cmd();
+
         assert!(!run_sh(&create));
         assert!(!run_sh(&update));
         assert!(!run_sh(&remove));
         assert!(
-            std::fs::symlink_metadata(&launcher)
+            std::fs::symlink_metadata(&fixture.launcher)
                 .unwrap()
                 .file_type()
                 .is_symlink()
         );
     }
 
+    struct GuardFixture {
+        root: tempfile::TempDir,
+        owned_dir: PathBuf,
+        uid: u32,
+        gid: u32,
+        script: String,
+    }
+
+    impl GuardFixture {
+        fn new() -> Self {
+            use std::os::unix::fs::MetadataExt as _;
+
+            let root = tempfile::tempdir().unwrap();
+            let owned_dir = root.path().join("local/bin");
+            std::fs::create_dir_all(&owned_dir).unwrap();
+            let uid = current_uid();
+            let gid = std::fs::metadata(&owned_dir).unwrap().gid();
+            let script = launcher_script(Path::new(TARGET)).unwrap();
+            Self {
+                root,
+                owned_dir,
+                uid,
+                gid,
+                script,
+            }
+        }
+    }
+
     #[test]
-    fn privileged_guard_accepts_owner_group_0775_and_rejects_unsafe_dirs() {
-        use std::os::unix::fs::MetadataExt as _;
-
-        let root = tempfile::tempdir().unwrap();
-        let uid = current_uid();
-        let owned_dir = root.path().join("local/bin");
-        std::fs::create_dir_all(&owned_dir).unwrap();
-        let gid = std::fs::metadata(&owned_dir).unwrap().gid();
-        let wrong_uid = if uid == 0 { 1 } else { 0 };
-        let wrong_gid = if gid == 0 { 1 } else { 0 };
-        let target = Path::new(TARGET);
-        let script = launcher_script(target).unwrap();
-
-        // macOS standard `/usr/local/bin` is `root:wheel` mode `0775`: allowed when gid matches.
-        std::fs::set_permissions(&owned_dir, std::fs::Permissions::from_mode(0o775)).unwrap();
-        assert!(verify_privileged_dirs(&owned_dir, root.path(), uid, gid).is_ok());
-        let ok_cmd = privileged_write_script_scoped(
-            &owned_dir.join("maple-agent"),
-            &script,
-            true,
-            root.path(),
-            uid,
-            gid,
+    fn privileged_guard_accepts_expected_owner_and_group_0775() {
+        let fixture = GuardFixture::new();
+        // macOS standard `/usr/local/bin` is `root:wheel` mode `0775`.
+        std::fs::set_permissions(&fixture.owned_dir, std::fs::Permissions::from_mode(0o775))
+            .unwrap();
+        assert!(
+            verify_privileged_dirs(
+                &fixture.owned_dir,
+                fixture.root.path(),
+                fixture.uid,
+                fixture.gid
+            )
+            .is_ok()
+        );
+        let cmd = privileged_write_script_scoped(
+            &fixture.owned_dir.join("maple-agent"),
+            &fixture.script,
+            WriteMode::Create,
+            fixture.root.path(),
+            fixture.uid,
+            fixture.gid,
         )
         .unwrap();
-        assert!(run_sh(&ok_cmd));
-        std::fs::remove_file(owned_dir.join("maple-agent")).unwrap();
+        assert!(run_sh(&cmd));
+        assert!(fixture.owned_dir.join("maple-agent").exists());
+    }
 
-        // 1. Group-writable with a non-matching group (e.g. root:admin 0775) is rejected.
+    #[test]
+    fn privileged_guard_rejects_group_writable_dir_with_wrong_group() {
+        let fixture = GuardFixture::new();
+        let wrong_gid = if fixture.gid == 0 { 1 } else { 0 };
+        std::fs::set_permissions(&fixture.owned_dir, std::fs::Permissions::from_mode(0o775))
+            .unwrap();
         assert!(matches!(
-            verify_privileged_dirs(&owned_dir, root.path(), uid, wrong_gid),
+            verify_privileged_dirs(
+                &fixture.owned_dir,
+                fixture.root.path(),
+                fixture.uid,
+                wrong_gid,
+            ),
             Err(LauncherError::UnsafeDirectory { .. })
         ));
-        let wrong_gid_cmd = privileged_write_script_scoped(
-            &owned_dir.join("maple-agent"),
-            &script,
-            true,
-            root.path(),
-            uid,
+        let cmd = privileged_write_script_scoped(
+            &fixture.owned_dir.join("maple-agent"),
+            &fixture.script,
+            WriteMode::Create,
+            fixture.root.path(),
+            fixture.uid,
             wrong_gid,
         )
         .unwrap();
-        assert!(!run_sh(&wrong_gid_cmd));
-        assert!(!owned_dir.join("maple-agent").exists());
+        assert!(!run_sh(&cmd));
+        assert!(!fixture.owned_dir.join("maple-agent").exists());
+    }
 
-        // 2. World-writable directory is rejected even when uid and gid match.
-        std::fs::set_permissions(&owned_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    #[test]
+    fn privileged_guard_rejects_world_writable_dir() {
+        let fixture = GuardFixture::new();
+        std::fs::set_permissions(&fixture.owned_dir, std::fs::Permissions::from_mode(0o777))
+            .unwrap();
         assert!(matches!(
-            verify_privileged_dirs(&owned_dir, root.path(), uid, gid),
+            verify_privileged_dirs(
+                &fixture.owned_dir,
+                fixture.root.path(),
+                fixture.uid,
+                fixture.gid
+            ),
             Err(LauncherError::UnsafeDirectory { .. })
         ));
-        let world_writable_cmd = privileged_write_script_scoped(
-            &owned_dir.join("maple-agent"),
-            &script,
-            true,
-            root.path(),
-            uid,
-            gid,
+        let cmd = privileged_write_script_scoped(
+            &fixture.owned_dir.join("maple-agent"),
+            &fixture.script,
+            WriteMode::Create,
+            fixture.root.path(),
+            fixture.uid,
+            fixture.gid,
         )
         .unwrap();
-        assert!(!run_sh(&world_writable_cmd));
-        assert!(!owned_dir.join("maple-agent").exists());
+        assert!(!run_sh(&cmd));
+        assert!(!fixture.owned_dir.join("maple-agent").exists());
+    }
 
-        // 3. Wrong owner UID is rejected.
-        std::fs::set_permissions(&owned_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    #[test]
+    fn privileged_guard_rejects_wrong_owner_uid() {
+        let fixture = GuardFixture::new();
+        let wrong_uid = if fixture.uid == 0 { 1 } else { 0 };
+        std::fs::set_permissions(&fixture.owned_dir, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
         assert!(matches!(
-            verify_privileged_dirs(&owned_dir, root.path(), wrong_uid, gid),
+            verify_privileged_dirs(
+                &fixture.owned_dir,
+                fixture.root.path(),
+                wrong_uid,
+                fixture.gid,
+            ),
             Err(LauncherError::UnsafeDirectory { .. })
         ));
-        let wrong_owner_cmd = privileged_write_script_scoped(
-            &owned_dir.join("maple-agent"),
-            &script,
-            true,
-            root.path(),
+        let cmd = privileged_write_script_scoped(
+            &fixture.owned_dir.join("maple-agent"),
+            &fixture.script,
+            WriteMode::Create,
+            fixture.root.path(),
             wrong_uid,
-            gid,
+            fixture.gid,
         )
         .unwrap();
-        assert!(!run_sh(&wrong_owner_cmd));
-        assert!(!owned_dir.join("maple-agent").exists());
+        assert!(!run_sh(&cmd));
+        assert!(!fixture.owned_dir.join("maple-agent").exists());
+    }
 
-        // 4. Symlinked ancestor directory is rejected by both pre-flight and shell guard.
-        let real_target_dir = root.path().join("real-bin");
+    #[test]
+    fn privileged_guard_rejects_symlinked_ancestor_dir() {
+        let fixture = GuardFixture::new();
+        let real_target_dir = fixture.root.path().join("real-bin");
         std::fs::create_dir(&real_target_dir).unwrap();
         std::fs::set_permissions(&real_target_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let link_bin = root.path().join("link-bin");
+        let link_bin = fixture.root.path().join("link-bin");
         std::os::unix::fs::symlink(&real_target_dir, &link_bin).unwrap();
         assert!(matches!(
-            verify_privileged_dirs(&link_bin, root.path(), uid, gid),
+            verify_privileged_dirs(&link_bin, fixture.root.path(), fixture.uid, fixture.gid),
             Err(LauncherError::UnsafeDirectory { .. })
         ));
-        let symlink_cmd = privileged_write_script_scoped(
+        let cmd = privileged_write_script_scoped(
             &link_bin.join("maple-agent"),
-            &script,
-            true,
-            root.path(),
-            uid,
-            gid,
+            &fixture.script,
+            WriteMode::Create,
+            fixture.root.path(),
+            fixture.uid,
+            fixture.gid,
         )
         .unwrap();
-        assert!(!run_sh(&symlink_cmd));
+        assert!(!run_sh(&cmd));
         assert!(!real_target_dir.join("maple-agent").exists());
     }
 
@@ -1403,20 +1682,70 @@ mod tests {
         assert_eq!(display(home.path(), &bin), "~/.local/bin");
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn needs_admin_checks_nearest_existing_ancestor_for_missing_dirs() {
+    fn dir_needs_admin_checks_nearest_existing_ancestor_and_rejects_symlinks() {
         let home = tempfile::tempdir().unwrap();
         let nested = home.path().join(".local/bin");
         assert!(
-            !needs_admin(&nested),
+            !dir_needs_admin(&nested),
             "missing dir inside a writable parent must not ask for admin rights"
         );
-        let locked = home.path().join("locked");
-        std::fs::create_dir(&locked).unwrap();
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
-        assert!(needs_admin(&locked));
-        assert!(needs_admin(&locked.join("child")));
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dangling = home.path().join("dangling-bin");
+        std::os::unix::fs::symlink(home.path().join("missing-target"), &dangling).unwrap();
+        assert!(
+            dir_needs_admin(&dangling),
+            "dangling symlink must not be skipped to its writable parent"
+        );
+        if current_uid() != 0 {
+            let locked = home.path().join("locked");
+            std::fs::create_dir(&locked).unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+            assert!(dir_needs_admin(&locked));
+            assert!(dir_needs_admin(&locked.join("child")));
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn macos_system_dir_usable_rejects_symlink_and_world_writable_dirs() {
+        let fixture = GuardFixture::new();
+        std::fs::set_permissions(&fixture.owned_dir, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        assert!(macos_system_dir_usable_under(
+            &fixture.owned_dir,
+            fixture.root.path(),
+            fixture.uid,
+            fixture.gid,
+        ));
+
+        // World-writable directory is rejected even when directly writable by the user.
+        std::fs::set_permissions(&fixture.owned_dir, std::fs::Permissions::from_mode(0o777))
+            .unwrap();
+        assert!(!macos_system_dir_usable_under(
+            &fixture.owned_dir,
+            fixture.root.path(),
+            fixture.uid,
+            fixture.gid,
+        ));
+        std::fs::set_permissions(&fixture.owned_dir, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+
+        // Symlinked directory and dangling symlink are both rejected.
+        let link_dir = fixture.root.path().join("link-bin");
+        std::os::unix::fs::symlink(&fixture.owned_dir, &link_dir).unwrap();
+        assert!(!macos_system_dir_usable_under(
+            &link_dir,
+            fixture.root.path(),
+            fixture.uid,
+            fixture.gid,
+        ));
+        let dangling = fixture.root.path().join("dangling-bin");
+        std::os::unix::fs::symlink(fixture.root.path().join("missing"), &dangling).unwrap();
+        assert!(!macos_system_dir_usable_under(
+            &dangling,
+            fixture.root.path(),
+            fixture.uid,
+            fixture.gid,
+        ));
     }
 }

@@ -2834,3 +2834,4 @@ settings-command-line-error-write = Could not write { $path }: { $detail }
 # $path is the launcher path; $detail is the OS error text.
 settings-command-line-error-remove = Could not remove { $path }: { $detail }
 settings-command-line-error-invalid-path = The command path is invalid.
+settings-command-line-error-task-failed = Could not finish the command line change.
