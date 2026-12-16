@@ -64,11 +64,11 @@ impl UploadHost {
                                 send_id: request.send_id,
                                 params: request.params,
                             });
-                            if matches!(request.method.as_str(), "import_attachment" | "attachment_upload_status" | "send_message" | "send_outcome" | "stop_runtime") {
+                            if matches!(request.method.as_str(), "import_attachment" | "attachment_upload_status" | "send_message" | "send_outcome" | "stop_runtime" | "navigation_bootstrap" | "open_task") {
                                 continue;
                             }
                             let result = match request.method.as_str() {
-                                "cancel_run" | "cancel_attachment_upload" | "set_ui_settings" | "set_remote_sidebar" | "set_composer_drafts" | "flush_ui_settings" | "logout_and_clear" | "detach" => Ok(Value::Null),
+                                "subscribe" | "cancel_run" | "cancel_attachment_upload" | "set_ui_settings" | "set_remote_sidebar" | "set_composer_drafts" | "flush_ui_settings" | "logout_and_clear" | "detach" => Ok(Value::Null),
                                 "get_ui_settings" => Ok(serde_json::to_value(crate::settings::AppSettings::default()).unwrap()),
                                 "get_remote_sidebars" => Ok(json!({})),
                                 "get_composer_drafts" => Ok(serde_json::to_value(crate::settings::ComposerDrafts::default()).unwrap()),
@@ -570,4 +570,217 @@ fn sign_out_ignores_preference_failure_but_preserves_runtime_failure(cx: &mut Te
         assert!(chat.notice.is_none());
     });
     crate::settings::install_test_settings(crate::settings::AppSettings::default());
+}
+
+fn row(
+    id: &str,
+    item_type: &str,
+    role: Option<&str>,
+    text: Option<&str>,
+) -> maple_agent::agent::AgentTimelineItem {
+    maple_agent::agent::AgentTimelineItem {
+        call_id: None,
+        label: None,
+        persisted: None,
+        live: None,
+        truncated: None,
+        revision: 0,
+        id: id.to_string(),
+        item_type: item_type.to_string(),
+        role: role.map(str::to_string),
+        title: None,
+        text: text.map(str::to_string),
+        status: None,
+        input: None,
+        output: None,
+        created_ms: 0,
+        merge: "replace".to_string(),
+    }
+}
+
+fn send_status(chat: &Entity<ChatScreen>, cx: &mut gpui::VisualTestContext) -> UiText {
+    chat.update(cx, |chat, _| {
+        let preview = chat.sending_previews.values().next().expect("feedback");
+        chat.send_preview_status(preview).0
+    })
+}
+
+/// A steer sent while the run works stays on screen, in the bubble its
+/// row will replace, until the agent takes it: it never vanishes between
+/// the send and that row. The host holds its reply, so the bubble is read
+/// before admission and after it, in order.
+#[gpui::test]
+fn message_sent_during_a_run_stays_until_its_row_lands(cx: &mut TestAppContext) {
+    use maple_agent::agent::{AgentLiveRowIdentity, AgentRunEvent};
+    let host = UploadHost::new();
+    let (chat, cx) = chat_window(&host, cx);
+
+    // With steering off, the message waits in the queue as a chip instead.
+    type_followup(&chat, cx, "queue this", false);
+    wait_for(cx, "queued admission", |_| {
+        host.requests("send_message").len() == 1
+    });
+    let queued = host.requests("send_message")[0].clone();
+    assert_eq!(queued.params[1]["steer"], false);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("pending-send-body").is_none());
+    host.reply(&queued, Ok(json!("run-1")));
+    wait_for(cx, "queued acknowledgement", |cx| {
+        chat.update(cx, |chat, _| !chat.send_pending())
+    });
+
+    chat.update(cx, |chat, _| chat.steer_active_run_messages = true);
+    type_followup(&chat, cx, "also check the logs", false);
+    wait_for(cx, "steer admission", |_| {
+        host.requests("send_message").len() == 2
+    });
+    let steer = host.requests("send_message")[1].clone();
+    assert_eq!(steer.params[1]["steer"], true);
+    chat.update(cx, |chat, _| {
+        let preview = chat.sending_previews.values().next().expect("feedback");
+        assert!(preview.body_visible(), "the bubble shows at once");
+    });
+    assert_eq!(send_status(&chat, cx), UiText::key("chat-sending"));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("pending-send-body").is_some());
+
+    host.reply(&steer, Ok(json!("run-1")));
+    wait_for(cx, "steer acknowledgement", |cx| {
+        chat.update(cx, |chat, _| !chat.send_pending())
+    });
+    assert_eq!(send_status(&chat, cx), UiText::key("chat-sends-after-step"));
+    // Through the service event, as the host delivers it, so the screen
+    // redraws for each row.
+    let run_event = |event| AgentServiceEvent::Run {
+        session_id: "s1".into(),
+        run_id: "run-1".into(),
+        event,
+    };
+    chat.update(cx, |chat, cx| {
+        assert!(
+            chat.has_send_feedback(),
+            "admitted, still waiting for its turn"
+        );
+        // The run's own step, before the agent takes the message.
+        let step = row("tool", "tool", None, None);
+        chat.handle_service_event(run_event(AgentRunEvent::TimelineItem(step)), cx);
+        assert!(
+            chat.has_send_feedback(),
+            "a step of the run does not retire the waiting message"
+        );
+        let mut sent = row("sent", "message", Some("user"), Some("also check the logs"));
+        sent.live = Some(AgentLiveRowIdentity {
+            run_id: "run-1".into(),
+            occurrence: 1,
+        });
+        chat.handle_service_event(run_event(AgentRunEvent::TimelineItem(sent)), cx);
+        assert!(chat.sending_previews.is_empty(), "its row took over");
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("pending-send-body").is_none());
+    assert!(
+        cx.debug_bounds("timeline-row-live:run-1:1").is_some(),
+        "its row shows where the bubble was"
+    );
+}
+
+/// A run that ended while the app was disconnected put its waiting steer
+/// back in the queue; the reconnect must not leave its bubble behind. The
+/// host holds the recovery snapshot, so it lands after the steer's reply.
+#[gpui::test]
+fn a_steer_whose_run_ended_offline_leaves_no_bubble(cx: &mut TestAppContext) {
+    use maple_agent::agent::{
+        AgentDesktopQueueSnapshot, AgentQueuedMessage, AgentRuntimeStatus, AgentSessionSummary,
+        AgentTaskState,
+    };
+    let host = UploadHost::new();
+    let (chat, cx) = chat_window(&host, cx);
+    chat.update(cx, |chat, _| chat.steer_active_run_messages = true);
+    type_followup(&chat, cx, "also this", false);
+    wait_for(cx, "steer admission", |_| {
+        host.requests("send_message").len() == 1
+    });
+    host.reply(&host.requests("send_message")[0], Ok(json!("run-1")));
+    wait_for(cx, "steer acknowledgement", |cx| {
+        chat.update(cx, |chat, _| !chat.send_pending())
+    });
+    assert!(chat.update(cx, |chat, _| chat.has_send_feedback()));
+
+    chat.update(cx, |chat, cx| {
+        chat.handle_service_event(AgentServiceEvent::HostReconnecting, cx);
+        chat.handle_service_event(AgentServiceEvent::HostReconnected, cx);
+    });
+    wait_for(cx, "recovery bootstrap", |_| {
+        host.requests("navigation_bootstrap").len() == 1
+    });
+    host.reply(
+        &host.requests("navigation_bootstrap")[0],
+        Ok(serde_json::to_value(crate::backend::NavigationBootstrap {
+            runtime_status: AgentRuntimeStatus {
+                running: true,
+                project_root: None,
+                model: None,
+                active_runs: HashMap::new(),
+            },
+            project_root: None,
+            recent_projects: Vec::new(),
+            projects_next: None,
+            default_project: None,
+            pending_questions: Vec::new(),
+            persistence_status: Default::default(),
+        })
+        .unwrap()),
+    );
+    wait_for(cx, "recovery snapshot", |_| {
+        host.requests("open_task").len() == 1
+    });
+    host.reply(
+        &host.requests("open_task")[0],
+        Ok(serde_json::to_value(crate::backend::PagedTaskDetail {
+            session: AgentSessionSummary {
+                id: "s1".into(),
+                title: "Task".into(),
+                project_root: std::env::temp_dir().to_string_lossy().into_owned(),
+                created_ms: 1,
+                updated_ms: 1,
+                message_count: 1,
+                model: None,
+                thinking_level: None,
+                web_enabled: true,
+                permission_mode: Default::default(),
+                state: AgentTaskState::Active,
+                acp: false,
+            },
+            timeline: Vec::new(),
+            timeline_revision: 1,
+            before: None,
+            rows_epoch: 1,
+            plan: None,
+            summaries: HashMap::new(),
+            queue: AgentDesktopQueueSnapshot {
+                revision: 1,
+                items: vec![AgentQueuedMessage {
+                    queue_id: "q1".into(),
+                    message_id: "m1".into(),
+                    session_id: "s1".into(),
+                    text: "also this".into(),
+                    attachments: Vec::new(),
+                    created_ms: 1,
+                }],
+            },
+            queue_previews: Vec::new(),
+            mcp_errors: Vec::new(),
+            live_has_more: false,
+        })
+        .unwrap()),
+    );
+    wait_for(cx, "recovery", |cx| {
+        chat.update(cx, |chat, _| !chat.host_recovery.unavailable)
+    });
+    chat.update(cx, |chat, _| {
+        assert_eq!(chat.queue.len(), 1, "the steer is a chip again");
+        assert!(!chat.has_send_feedback(), "and not a bubble as well");
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("pending-send-body").is_none());
 }
