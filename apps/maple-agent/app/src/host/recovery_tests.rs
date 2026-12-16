@@ -205,7 +205,7 @@ async fn a_lost_send_response_queries_the_receipt_without_resending() {
             connections.spawn(async move {
                 let request: Request = protocol::read(&mut connection).await.unwrap();
                 match request.method.as_str() {
-                    "send_outcome" => {
+                    "resolve_send" => {
                         assert_eq!(request.params, serde_json::json!(identity));
                         protocol::write(
                             &mut connection,

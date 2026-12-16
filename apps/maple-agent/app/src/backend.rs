@@ -623,6 +623,35 @@ impl AgentBackend {
                 .map_err(HostFailure::from),
         }
     }
+    #[allow(dead_code)] // Wired by UI action intents in Commit 8.
+    pub async fn send_message_decision_identified_presented(
+        &self,
+        user: &str,
+        request: AgentSendMessageRequest,
+        id: String,
+    ) -> Result<maple_agent::agent::AgentSendDecision, HostFailure> {
+        self.ensure_active()
+            .map_err(|message| HostFailure::new("host-updated", message))?;
+        match &self.client {
+            BackendClient::Host(client) => {
+                client
+                    .call_identified_presented("send_message", (user, request), Some(id))
+                    .await
+            }
+            #[cfg(test)]
+            BackendClient::InProcess(backend) => backend
+                .send_message_decision(user, request)
+                .await
+                .map_err(HostFailure::from),
+        }
+    }
+    #[allow(dead_code)] // Wired by UI receipt recovery in Commit 8.
+    pub async fn resolve_send_presented(
+        &self,
+        id: String,
+    ) -> Result<crate::host::receipts::Outcome, HostFailure> {
+        self.call_presented("resolve_send", id).await
+    }
     #[cfg(test)]
     pub async fn send_outcome(&self, id: String) -> Result<crate::host::receipts::Outcome, String> {
         self.call("send_outcome", id).await
@@ -776,8 +805,13 @@ async fn dispatch_special(
                 serde_json::from_value(request.params)
                     .map_err(|_| "Invalid host request parameters")?;
             backend.authorize_account(&user)?;
-            serde_json::to_value(backend.send_message(&user, message).await?)
-                .map_err(|_| "Could not encode host response".into())
+            if message.expected_settings.is_some() || message.action.is_some() {
+                serde_json::to_value(backend.send_message_decision(&user, message).await?)
+                    .map_err(|_| "Could not encode host response".into())
+            } else {
+                serde_json::to_value(backend.send_message(&user, message).await?)
+                    .map_err(|_| "Could not encode host response".into())
+            }
         }
 
         "restore_auth" => {
@@ -1410,6 +1444,8 @@ mod tests {
                             steer: false,
                             queue_id: None,
                             attachments: Vec::new(),
+                            expected_settings: None,
+                            action: None,
                         },
                         "fixture-send".into(),
                     )

@@ -282,6 +282,8 @@ impl Harness {
             steer: false,
             queue_id: None,
             attachments: Vec::new(),
+            expected_settings: None,
+            action: None,
         }
     }
 

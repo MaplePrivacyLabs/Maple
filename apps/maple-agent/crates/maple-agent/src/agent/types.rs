@@ -702,6 +702,140 @@ pub struct AgentSendMessageRequest {
     pub queue_id: Option<String>,
     #[serde(default)]
     pub attachments: Vec<String>,
+    /// Optional settings precondition checked atomically against the task's
+    /// live `TaskGate` at admission (and rechecked across `Plan::Wait`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_settings: Option<SettingsPrecondition>,
+    /// Explicit desktop action intent, replacing the overloaded `(steer,
+    /// queue_id)` pair. When omitted, the runtime interprets legacy `(steer,
+    /// queue_id)` fields consistently.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<MessageAction>,
+}
+
+/// Configuration version a consequential action expects to hold when admitted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsPrecondition {
+    pub incarnation: String,
+    pub revision: u64,
+    pub permission_mode: AgentPermissionMode,
+}
+
+/// Explicit action carried by a desktop send request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum MessageAction {
+    Send,
+    Enqueue,
+    Steer {
+        #[serde(rename = "runId", default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+    },
+    EditQueued {
+        #[serde(rename = "queueId")]
+        queue_id: String,
+    },
+    SteerQueued {
+        #[serde(rename = "queueId")]
+        queue_id: String,
+        #[serde(rename = "runId", default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+    },
+}
+
+/// How the host admitted a desktop message action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SendDisposition {
+    Started,
+    Queued,
+    Steered,
+    UpdatedQueued,
+}
+
+/// Why the host refused to admit a guarded send without starting or queueing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SendRejectionReason {
+    SettingsMismatch,
+    IncarnationMismatch,
+}
+
+/// Typed host admission reply for `send_message`, persisted natively in
+/// `send_receipts`. Deserializes both the tagged object form and the legacy
+/// bare run-ID JSON string so existing mock hosts and older receipts decode
+/// through the exact same path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum AgentSendDecision {
+    Admitted {
+        #[serde(rename = "runId")]
+        run_id: String,
+        disposition: SendDisposition,
+        #[serde(rename = "queueId", default, skip_serializing_if = "Option::is_none")]
+        queue_id: Option<String>,
+    },
+    Rejected {
+        reason: SendRejectionReason,
+        current: TaskSettingsSnapshot,
+    },
+}
+
+impl AgentSendDecision {
+    pub fn admitted_run_id(&self) -> Option<&str> {
+        match self {
+            Self::Admitted { run_id, .. } => Some(run_id.as_str()),
+            Self::Rejected { .. } => None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AgentSendDecision {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum WireDecision {
+            LegacyRunId(String),
+            Tagged(TaggedDecision),
+        }
+
+        #[derive(Deserialize)]
+        #[serde(tag = "status", rename_all = "camelCase")]
+        enum TaggedDecision {
+            Admitted {
+                #[serde(rename = "runId")]
+                run_id: String,
+                disposition: SendDisposition,
+                #[serde(rename = "queueId", default)]
+                queue_id: Option<String>,
+            },
+            Rejected {
+                reason: SendRejectionReason,
+                current: TaskSettingsSnapshot,
+            },
+        }
+
+        match WireDecision::deserialize(deserializer)? {
+            WireDecision::LegacyRunId(run_id) => Ok(Self::Admitted {
+                run_id,
+                disposition: SendDisposition::Started,
+                queue_id: None,
+            }),
+            WireDecision::Tagged(TaggedDecision::Admitted {
+                run_id,
+                disposition,
+                queue_id,
+            }) => Ok(Self::Admitted {
+                run_id,
+                disposition,
+                queue_id,
+            }),
+            WireDecision::Tagged(TaggedDecision::Rejected { reason, current }) => {
+                Ok(Self::Rejected { reason, current })
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

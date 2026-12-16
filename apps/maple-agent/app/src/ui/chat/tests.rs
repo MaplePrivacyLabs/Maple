@@ -12955,6 +12955,8 @@ mod state_tests {
                 steer: false,
                 queue_id: None,
                 attachments: vec![stored.into()],
+                expected_settings: None,
+                action: None,
             },
             send: UnresolvedSend {
                 backend: chat.backend.clone(),

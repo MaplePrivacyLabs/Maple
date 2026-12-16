@@ -5751,6 +5751,8 @@ impl ChatScreen {
                 && (run_active || queue_id.is_some()),
             queue_id,
             attachments: Vec::new(),
+            expected_settings: None,
+            action: None,
         };
         self.notice = None;
 

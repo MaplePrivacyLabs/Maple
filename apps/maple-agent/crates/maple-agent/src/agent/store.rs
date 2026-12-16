@@ -250,6 +250,51 @@ impl TaskStore {
         gate
     }
 
+    /// Ensure the task's gate is seeded from authoritative SQLite state when
+    /// cold. Acquires the gate write lock around the store read so a cold seed
+    /// cannot race with or clobber a concurrent `update_task_settings` commit,
+    /// and evicts uninitialized gates if the task does not exist.
+    pub(super) async fn ensure_gate_seeded(self: &Arc<Self>, id: &str) -> Result<TaskGate, String> {
+        let gate = self.gate(id);
+        let initialized = gate.read().await.is_some();
+        if initialized {
+            return Ok(gate);
+        }
+        let mut guard = gate.write_owned().await;
+        if guard.is_some() {
+            drop(guard);
+            return Ok(gate);
+        }
+        let this = Arc::clone(self);
+        let session_id = id.to_owned();
+        let gate_ref = gate.clone();
+        let found = tokio::task::spawn_blocking(move || {
+            let row = this.get(&session_id)?;
+            if let Some(ref row) = row {
+                let incarnation = this.incarnation();
+                if incarnation.is_empty() {
+                    this.evict_uninitialized_gate(&session_id, &gate_ref, &guard);
+                    return Err(StoreError::Locked.to_string());
+                }
+                *guard = Some(TaskGateState {
+                    incarnation,
+                    revision: row.config_revision(),
+                    mode: row.permission_mode(),
+                });
+                Ok(true)
+            } else {
+                this.evict_uninitialized_gate(&session_id, &gate_ref, &guard);
+                Ok(false)
+            }
+        })
+        .await
+        .map_err(|error| format!("Task configuration gate seed did not complete: {error}"))??;
+        if !found {
+            return Err(format!("Failed to find Agent task {id}"));
+        }
+        Ok(gate)
+    }
+
     fn evict_gate(&self, id: &str) {
         self.gates
             .lock()

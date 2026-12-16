@@ -64,7 +64,7 @@ pub use permissions::permission_answer_allows;
 pub(crate) use projects::owner_project_display_name;
 pub use provider::{CatalogEntry, USAGE_LIMIT_MESSAGE, catalog_thinking_state};
 pub use questions::QuestionResponder;
-pub use runs::AgentRunHandle;
+pub use runs::{AgentRunHandle, AgentSendOutcome};
 use runtime::AgentRuntime;
 pub use side_models::thinking_summary_input;
 use store::TaskStore;

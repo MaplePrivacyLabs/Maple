@@ -113,6 +113,8 @@ async fn failed_shutdown_retains_source_writes_and_retry_starts_a_fresh_runtime(
                 steer: false,
                 queue_id: None,
                 attachments: Vec::new(),
+                expected_settings: None,
+                action: None,
             })
             .await
             .unwrap();

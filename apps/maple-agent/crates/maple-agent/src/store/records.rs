@@ -25,6 +25,12 @@ const MAX_MCP_SERVERS: usize = 256;
 const MAX_SECRET_BYTES: usize = 64 * 1024;
 const MAX_REMOTE_PEERS: usize = 64;
 const MAX_ATTEMPTS: usize = 4096;
+/// Sentinel fingerprint written by [`Store::resolve_or_seal_send`] when an
+/// uncertain send identity has never been reserved. Because it is 20 bytes and
+/// real send fingerprints are 32-byte SHA-256 digests, any late `reserve_send`
+/// with the same identity hits `StoreError::Conflict` and can never dispatch.
+const SEALED_SEND_FINGERPRINT: &[u8] = b"maple.send.sealed.v1";
+const SEALED_SEND_RESULT: &str = r#"{"sealed":true}"#;
 
 type StoredSendReceipt = (i64, Vec<u8>, String, Option<String>, bool);
 
@@ -497,16 +503,61 @@ impl Store {
     pub fn send_outcome(&self, account: AccountId, id: &str) -> StoreResult<SendOutcome> {
         self.read(|tx| {
             tasks::writable_account(tx, account)?;
-            let result: Option<(Option<String>, bool)> = tx
+            let result: Option<(Vec<u8>, Option<String>, bool)> = tx
                 .query_row(
-                    "SELECT result,interrupted FROM send_receipts WHERE id=?1 AND account_id=?2",
+                    "SELECT fingerprint,result,interrupted FROM send_receipts WHERE id=?1 AND account_id=?2",
                     params![id, account.0],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?;
-            result.map_or(Ok(SendOutcome::Missing), |(result, interrupted)| {
-                decode_outcome(result, interrupted)
-            })
+            match result {
+                None => Ok(SendOutcome::Missing),
+                Some((fingerprint, _, _)) if fingerprint == SEALED_SEND_FINGERPRINT => {
+                    Ok(SendOutcome::Missing)
+                }
+                Some((_, result, interrupted)) => decode_outcome(result, interrupted),
+            }
+        })
+    }
+
+    /// Atomically read an uncertain send receipt or, if the send identity has
+    /// never been reserved, seal that identity against any future late
+    /// `reserve_send` inside a single durable `BEGIN IMMEDIATE` transaction.
+    ///
+    /// Foreign-account identities return `Ok(SendOutcome::Missing)` without
+    /// modifying or revealing the owner's receipt. Repeated calls on an
+    /// already-sealed identity idempotently return `Ok(SendOutcome::Missing)`.
+    pub fn resolve_or_seal_send(
+        &self,
+        account: AccountId,
+        id: &str,
+        now_ms: i64,
+    ) -> StoreResult<SendOutcome> {
+        uuid::Uuid::parse_str(id).map_err(|_| StoreError::InvalidInput)?;
+        self.write(Durability::Durable, |tx| {
+            tasks::writable_account(tx, account)?;
+            let existing: Option<(i64, Vec<u8>, Option<String>, bool)> = tx
+                .query_row(
+                    "SELECT account_id,fingerprint,result,interrupted FROM send_receipts WHERE id=?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?;
+            match existing {
+                Some((owner, _, _, _)) if owner != account.0 => Ok(SendOutcome::Missing),
+                Some((_, fingerprint, _, _)) if fingerprint == SEALED_SEND_FINGERPRINT => {
+                    Ok(SendOutcome::Missing)
+                }
+                Some((_, _, result, interrupted)) => decode_outcome(result, interrupted),
+                None => {
+                    tx.execute(
+                        "INSERT INTO send_receipts(id,account_id,fingerprint,task_uuid,result,interrupted,created_ms) \
+                         VALUES (?1,?2,?3,'',?4,0,?5)",
+                        params![id, account.0, SEALED_SEND_FINGERPRINT, SEALED_SEND_RESULT, now_ms],
+                    )?;
+                    Ok(SendOutcome::Missing)
+                }
+            }
         })
     }
 

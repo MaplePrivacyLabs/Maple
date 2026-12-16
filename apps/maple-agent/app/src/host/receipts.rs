@@ -55,6 +55,15 @@ impl Receipts {
             .send_outcome(self.account(user)?, id)
             .map_err(|error| error.to_string())
     }
+
+    /// Atomically inspect a send receipt or seal an unreserved identity against
+    /// any late `reserve_send`, eliminating the read-then-reserve race during
+    /// uncertain send recovery.
+    pub fn resolve(&self, user: &str, id: &str) -> Result<Outcome, String> {
+        self.0
+            .resolve_or_seal_send(self.account(user)?, id, super::store_now_ms())
+            .map_err(|error| error.to_string())
+    }
 }
 
 #[cfg(test)]
@@ -140,6 +149,24 @@ mod tests {
             receipts
                 .reserve(&uuid::Uuid::new_v4().to_string(), &params)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn resolve_seals_missing_identity_and_preserves_existing_receipts() {
+        let (_root, store, id, params) = fixture();
+        let receipts = Receipts::new(store.clone());
+        assert_eq!(receipts.resolve("alice", &id).unwrap(), Outcome::Missing);
+        assert!(
+            receipts.reserve(&id, &params).is_err(),
+            "late reserve must fail after resolve sealed the identity"
+        );
+        let second = uuid::Uuid::new_v4().to_string();
+        assert_eq!(receipts.reserve(&second, &params).unwrap(), None);
+        assert_eq!(receipts.resolve("bob", &second).unwrap(), Outcome::Missing);
+        assert_eq!(
+            receipts.resolve("alice", &second).unwrap(),
+            Outcome::Pending
         );
     }
 }

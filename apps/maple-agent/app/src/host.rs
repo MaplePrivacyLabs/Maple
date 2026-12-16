@@ -1667,12 +1667,10 @@ impl OwnerContext {
                 .dispatch(request.into_request())
                 .await
                 .map_err(HostFailure::from)
-        } else if !matches!(method, "send_message" | "send_outcome") {
+        } else if !matches!(method, "send_message" | "send_outcome" | "resolve_send") {
             backend::dispatch_presented(backend, request.into_request()).await
         } else {
-            dispatch_with_receipt(backend, request.into_request(), receipts)
-                .await
-                .map_err(HostFailure::from)
+            dispatch_with_receipt(backend, request.into_request(), receipts).await
         }
     }
     async fn exclusive_admission<'a>(
@@ -3394,7 +3392,7 @@ pub(crate) async fn dispatch_remote_with_receipt(
     {
         return Err("The remote account changed".into());
     }
-    if request.method == "send_outcome" {
+    if matches!(request.method.as_str(), "send_outcome" | "resolve_send") {
         let id = request.params.as_str().ok_or("Invalid send identity")?;
         receipts.authorize(id, account)?;
     } else if request
@@ -3405,19 +3403,20 @@ pub(crate) async fn dispatch_remote_with_receipt(
     {
         return Err("Remote request account mismatch".into());
     }
-    if !matches!(request.method.as_str(), "send_message" | "send_outcome") {
+    if !matches!(
+        request.method.as_str(),
+        "send_message" | "send_outcome" | "resolve_send"
+    ) {
         return backend::dispatch_remote_inner_presented(backend, request).await;
     }
-    dispatch_receipt(backend, request, receipts, true)
-        .await
-        .map_err(HostFailure::from)
+    dispatch_receipt(backend, request, receipts, true).await
 }
 
 async fn dispatch_with_receipt(
     backend: &LocalBackend,
     request: Request,
     receipts: Arc<receipts::Receipts>,
-) -> Result<serde_json::Value, String> {
+) -> Result<serde_json::Value, HostFailure> {
     dispatch_receipt(backend, request, receipts, false).await
 }
 
@@ -3426,26 +3425,32 @@ async fn dispatch_receipt(
     request: Request,
     receipts: Arc<receipts::Receipts>,
     remote_guarded: bool,
-) -> Result<serde_json::Value, String> {
-    if request.method == "send_outcome" {
+) -> Result<serde_json::Value, HostFailure> {
+    if matches!(request.method.as_str(), "send_outcome" | "resolve_send") {
+        let resolve = request.method == "resolve_send";
         let account = backend
             .saved_user_id()
             .ok_or("Sign in to inspect a send outcome")?;
         let id: String =
             serde_json::from_value(request.params).map_err(|_| "Invalid send identity")?;
-        return tokio::task::spawn_blocking(move || {
-            receipts
-                .outcome(&account, &id)
-                .and_then(|result| serde_json::to_value(result).map_err(|e| e.to_string()))
+        let value = tokio::task::spawn_blocking(move || {
+            let outcome = if resolve {
+                receipts.resolve(&account, &id)
+            } else {
+                receipts.outcome(&account, &id)
+            };
+            outcome.and_then(|result| serde_json::to_value(result).map_err(|e| e.to_string()))
         })
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| HostFailure::from(e.to_string()))?
+        .map_err(HostFailure::from)?;
+        return Ok(value);
     }
     if request.method != "send_message" {
         return if remote_guarded {
-            backend::dispatch_remote_inner(backend, request).await
+            backend::dispatch_remote_inner_presented(backend, request).await
         } else {
-            backend::dispatch(backend, request).await
+            backend::dispatch_presented(backend, request).await
         };
     }
     let id = request
@@ -3463,13 +3468,14 @@ async fn dispatch_receipt(
     let store = receipts.clone();
     match tokio::task::spawn_blocking(move || store.reserve(&record_id, &params))
         .await
-        .map_err(|e| e.to_string())??
+        .map_err(|e| HostFailure::from(e.to_string()))?
+        .map_err(HostFailure::from)?
     {
-        Some(receipts::Outcome::Finished(result)) => return result,
+        Some(receipts::Outcome::Finished(result)) => return result.map_err(HostFailure::from),
         Some(_) => {
-            return Err(format!(
+            return Err(HostFailure::from(format!(
                 "Send outcome unknown ({id}). Reload this task before sending again."
-            ));
+            )));
         }
         None => {}
     }
@@ -3478,7 +3484,9 @@ async fn dispatch_receipt(
     } else {
         backend::dispatch(backend, request).await
     };
-    finish_admitted_send(receipts, account, id, result).await
+    finish_admitted_send(receipts, account, id, result)
+        .await
+        .map_err(HostFailure::from)
 }
 
 /// Dispatch has already run after a durable reservation. A missing completion
@@ -3512,7 +3520,7 @@ async fn recover_send(endpoint: &ipc::Endpoint, id: &str) -> Result<serde_json::
                 &Request {
                     id: 1,
                     send_id: None,
-                    method: "send_outcome".into(),
+                    method: "resolve_send".into(),
                     params: serde_json::json!(id),
                 },
             )

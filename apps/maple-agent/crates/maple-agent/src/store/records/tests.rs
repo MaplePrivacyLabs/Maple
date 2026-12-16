@@ -796,6 +796,85 @@ fn unavailable_store_never_answers_missing_or_accepts_a_send() {
 }
 
 #[test]
+fn resolve_or_seal_send_seals_missing_identity_against_late_reserve_and_isolates_accounts() {
+    let (directory, store, alice, bob, task) = fixture();
+    let sealed_id = uuid::Uuid::new_v4().to_string();
+    let pending_id = uuid::Uuid::new_v4().to_string();
+    let parameters = json!({"sessionId": task, "text": "guarded message"});
+
+    // Resolving an unreserved send seals it against any late reserve_send.
+    assert_eq!(
+        store.resolve_or_seal_send(alice, &sealed_id, 10).unwrap(),
+        SendOutcome::Missing
+    );
+    assert_eq!(
+        store.resolve_or_seal_send(alice, &sealed_id, 20).unwrap(),
+        SendOutcome::Missing
+    );
+    assert_eq!(
+        store.send_outcome(alice, &sealed_id).unwrap(),
+        SendOutcome::Missing
+    );
+    assert_eq!(
+        store.reserve_send(alice, &sealed_id, &task, &parameters, 30),
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(
+        store.finish_send(alice, &sealed_id, &Ok(json!("late-run"))),
+        Err(StoreError::Conflict)
+    );
+
+    // Foreign account cannot inspect or seal Alice's active receipt.
+    assert_eq!(
+        store
+            .reserve_send(alice, &pending_id, &task, &parameters, 40)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store.resolve_or_seal_send(bob, &pending_id, 50).unwrap(),
+        SendOutcome::Missing
+    );
+    assert_eq!(
+        store.resolve_or_seal_send(alice, &pending_id, 60).unwrap(),
+        SendOutcome::Pending
+    );
+    let decision = Ok(json!({"status": "rejected", "reason": "settingsMismatch"}));
+    store.finish_send(alice, &pending_id, &decision).unwrap();
+    assert_eq!(
+        store.resolve_or_seal_send(alice, &pending_id, 70).unwrap(),
+        SendOutcome::Finished(decision.clone())
+    );
+
+    // Seal survives restart and is eventually eligible for 7-day pruning.
+    store.close().unwrap();
+    drop(store);
+    let reopened = Store::open(StorePaths::new(directory.path())).unwrap();
+    assert_eq!(
+        reopened
+            .resolve_or_seal_send(alice, &sealed_id, 80)
+            .unwrap(),
+        SendOutcome::Missing
+    );
+    assert_eq!(
+        reopened.reserve_send(alice, &sealed_id, &task, &parameters, 90),
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(
+        reopened
+            .resolve_or_seal_send(alice, &pending_id, 100)
+            .unwrap(),
+        SendOutcome::Finished(decision)
+    );
+    assert_eq!(
+        reopened
+            .prune_finished_send_receipts(alice, 8 * 24 * 60 * 60 * 1000)
+            .unwrap(),
+        2
+    );
+}
+
+#[test]
 fn mcp_values_never_enter_definitions_and_keep_is_bound_to_target() {
     let (_directory, store, alice, bob, _task) = fixture();
     let secret = "synthetic-mcp-secret";

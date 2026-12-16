@@ -192,6 +192,18 @@ pub(in crate::agent) struct TaskGateState {
     pub(in crate::agent) mode: AgentPermissionMode,
 }
 
+impl TaskGateState {
+    pub(in crate::agent) fn snapshot(&self) -> super::TaskSettingsSnapshot {
+        super::TaskSettingsSnapshot {
+            incarnation: self.incarnation.clone(),
+            revision: self.revision,
+            settings: super::TaskSettingsValues {
+                permission_mode: self.mode,
+            },
+        }
+    }
+}
+
 /// A task's live configuration gate, shared between durable settings commits,
 /// send admission, tool-call permission checks, and external-agent turns.
 ///
@@ -249,6 +261,13 @@ impl TaskGate {
                 AgentPermissionMode::ReadOnly
             }
         }
+    }
+
+    /// The task's current permission mode when the gate has been seeded, or
+    /// `None` if uninitialized (used by background queue promotion in synthetic
+    /// tests that bypass normal task load/send).
+    pub(in crate::agent) async fn initialized_mode(&self) -> Option<AgentPermissionMode> {
+        self.0.read().await.as_ref().map(|state| state.mode)
     }
 
     #[cfg(test)]

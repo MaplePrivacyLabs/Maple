@@ -3205,6 +3205,33 @@ impl LocalBackend {
         Ok(run_id)
     }
 
+    pub async fn send_message_decision(
+        &self,
+        user_id: &str,
+        request: AgentSendMessageRequest,
+    ) -> Result<maple_agent::agent::AgentSendDecision, String> {
+        let outcome = self
+            .service
+            .handle_for_user(user_id)
+            .await?
+            .send_message_guarded(request)
+            .await?;
+        Ok(match outcome {
+            maple_agent::agent::AgentSendOutcome::Admitted {
+                handle,
+                disposition,
+                queue_id,
+            } => maple_agent::agent::AgentSendDecision::Admitted {
+                run_id: handle.run_id,
+                disposition,
+                queue_id,
+            },
+            maple_agent::agent::AgentSendOutcome::Rejected { reason, current } => {
+                maple_agent::agent::AgentSendDecision::Rejected { reason, current }
+            }
+        })
+    }
+
     pub async fn cancel_run(&self, user_id: &str, run_id: &str) -> Result<(), String> {
         self.service
             .handle_for_user(user_id)

@@ -428,6 +428,8 @@ fn assert_explicit_send_ready(host: &FixtureHost, cx: &mut gpui::VisualTestConte
                     steer: false,
                     queue_id: None,
                     attachments: Vec::new(),
+                    expected_settings: None,
+                    action: None,
                 },
                 uuid::Uuid::new_v4().to_string(),
             )
