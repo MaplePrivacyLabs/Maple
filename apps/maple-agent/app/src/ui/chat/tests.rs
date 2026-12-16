@@ -146,6 +146,7 @@ mod state_tests {
                         project_root: None,
                         model: None,
                         active_runs: HashMap::new(),
+                        compacting_sessions: Vec::new(),
                     },
                     selected: None,
                 },
@@ -566,6 +567,7 @@ mod state_tests {
                         project_root: Some(other.path.clone()),
                         model: None,
                         active_runs: HashMap::new(),
+                        compacting_sessions: Vec::new(),
                     },
                     selected: None,
                 },
@@ -617,6 +619,7 @@ mod state_tests {
                         project_root: Some("/tmp/proj".into()),
                         model: None,
                         active_runs: HashMap::new(),
+                        compacting_sessions: Vec::new(),
                     },
                     selected: None,
                 },
@@ -680,6 +683,7 @@ mod state_tests {
                         project_root: Some("/tmp/proj".into()),
                         model: None,
                         active_runs: HashMap::new(),
+                        compacting_sessions: Vec::new(),
                     },
                     selected: None,
                 },
@@ -787,6 +791,7 @@ mod state_tests {
                         project_root: None,
                         model: None,
                         active_runs: HashMap::new(),
+                        compacting_sessions: Vec::new(),
                     },
                     selected: None,
                 },
@@ -2204,6 +2209,7 @@ mod state_tests {
                         project_root: None,
                         model: None,
                         active_runs: HashMap::new(),
+                        compacting_sessions: Vec::new(),
                     },
                     selected: Some(maple_agent::agent::AgentSessionDetail {
                         timeline_revision: 2,
@@ -6781,6 +6787,7 @@ mod state_tests {
                         project_root: Some(root),
                         model: None,
                         active_runs: HashMap::new(),
+                        compacting_sessions: Vec::new(),
                     },
                     selected: None,
                 },
@@ -7346,6 +7353,7 @@ mod state_tests {
                 project_root: None,
                 model: None,
                 active_runs: HashMap::new(),
+                compacting_sessions: Vec::new(),
             };
             assert!(
                 !this.apply_service_event(AgentServiceEvent::RuntimeStatus(status.clone()), cx)
@@ -12872,6 +12880,7 @@ mod state_tests {
                     project_root: Some("/work/alpha".to_string()),
                     model: None,
                     active_runs: HashMap::from([("s2".to_string(), "run-2".to_string())]),
+                    compacting_sessions: Vec::new(),
                 }),
                 cx,
             );

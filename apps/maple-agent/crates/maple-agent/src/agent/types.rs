@@ -652,6 +652,17 @@ pub struct AgentStartRequest {
     pub model: Option<String>,
 }
 
+/// A task currently compacting its conversation history, either automatically
+/// inside an active chat run (`run_id: Some(...)`) or via manual `/compact`
+/// (`run_id: None`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentCompactingActivity {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentRuntimeStatus {
@@ -659,6 +670,10 @@ pub struct AgentRuntimeStatus {
     pub project_root: Option<String>,
     pub model: Option<String>,
     pub active_runs: HashMap<String, String>,
+    /// Tasks currently compacting (manual `/compact` or mid-run auto-compaction).
+    /// Additive optional field so older wire v7 peers ignore it cleanly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compacting_sessions: Vec<AgentCompactingActivity>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

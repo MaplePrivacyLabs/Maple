@@ -1044,6 +1044,7 @@ mod tests {
                 project_root: Some(roots[0].clone()),
                 model: None,
                 active_runs: HashMap::new(),
+                compacting_sessions: Vec::new(),
             },
             Some(roots[0].clone()),
             None,

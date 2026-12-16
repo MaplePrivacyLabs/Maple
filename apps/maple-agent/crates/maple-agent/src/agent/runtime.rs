@@ -224,7 +224,15 @@ impl AgentRuntime {
             project_root: Some(path_string(&self.project_root())),
             model: Some(self.model.clone()),
             active_runs: self.runs.desktop_runs(),
+            compacting_sessions: self.runs.compacting_sessions(),
         }
+    }
+
+    pub(super) fn emit_desktop_status(&self) {
+        emit_agent_event(
+            &self.host.events,
+            AgentServiceEvent::RuntimeStatus(self.desktop_status()),
+        );
     }
 
     pub(super) async fn store_activity(&self) -> (usize, usize) {
@@ -314,8 +322,12 @@ impl AgentRuntime {
     pub(super) async fn unload_task(&self, session_id: &str) -> Result<(), String> {
         let (session, _unloading) = {
             let mut sessions = self.sessions.lock().await;
-            if self.runs.is_running(session_id) {
-                return Err("Stop the running agent before unloading this task".into());
+            if self.runs.is_busy(session_id) {
+                return Err(if self.runs.is_running(session_id) {
+                    "Stop the running agent before unloading this task".into()
+                } else {
+                    "Wait for compaction to finish before unloading this task".into()
+                });
             }
             let Some(task) = sessions.get_mut(session_id) else {
                 return Ok(());
@@ -384,7 +396,7 @@ impl AgentRuntime {
                     .external_agents
                     .while_session_idle(&id, || Ok(()))
                     .is_err();
-            if self.runs.is_running(&id) || agents_working {
+            if self.runs.is_busy(&id) || agents_working {
                 continue;
             }
             if let Err(error) = self.unload_task(&id).await {

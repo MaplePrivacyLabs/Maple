@@ -3604,12 +3604,17 @@ impl LocalBackend {
     }
 
     /// Compact a session's history now; reload the session afterwards.
-    pub async fn compact_session(&self, user_id: &str, session_id: &str) -> Result<(), String> {
+    pub async fn compact_session(
+        &self,
+        user_id: &str,
+        session_id: &str,
+    ) -> Result<(), HostFailure> {
         self.service
             .handle_for_user(user_id)
             .await?
             .compact_session(session_id.to_string())
             .await
+            .map_err(compaction_failure)
     }
 
     /// The subagents still working for a task. A task whose run ended can
@@ -4093,6 +4098,18 @@ fn credit_amount_failure(error: crate::billing::CreditAmountError) -> HostFailur
     failure
 }
 
+/// A refused compaction, coded so the app can tell a task with nothing old
+/// enough to summarize yet or already compacting from an unexpected failure.
+fn compaction_failure(error: String) -> HostFailure {
+    if error == maple_agent::agent::NOTHING_TO_COMPACT_ERROR {
+        HostFailure::new("nothing-to-compact", error)
+    } else if error == maple_agent::agent::ALREADY_COMPACTING_ERROR {
+        HostFailure::new("already-compacting", error)
+    } else {
+        HostFailure::from(error)
+    }
+}
+
 #[cfg(test)]
 #[path = "project_names_tests.rs"]
 mod project_names_tests;
@@ -4100,6 +4117,20 @@ mod project_names_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nothing_to_compact_and_already_compacting_keep_their_codes() {
+        let nothing = compaction_failure(maple_agent::agent::NOTHING_TO_COMPACT_ERROR.into());
+        assert_eq!(nothing.code, "nothing-to-compact");
+        assert_eq!(
+            nothing.message,
+            maple_agent::agent::NOTHING_TO_COMPACT_ERROR
+        );
+        let running = compaction_failure(maple_agent::agent::ALREADY_COMPACTING_ERROR.into());
+        assert_eq!(running.code, "already-compacting");
+        let failed = compaction_failure("Compaction failed: the model refused".into());
+        assert_eq!(failed.code, "unknown");
+    }
 
     #[test]
     fn a_start_that_names_no_folder_is_a_gui_start_with_or_without_a_request() {

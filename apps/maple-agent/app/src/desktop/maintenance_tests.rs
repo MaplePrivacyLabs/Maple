@@ -55,6 +55,7 @@ fn runtime_status(running: bool) -> AgentRuntimeStatus {
         ),
         model: None,
         active_runs: HashMap::new(),
+        compacting_sessions: Vec::new(),
     }
 }
 

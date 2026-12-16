@@ -32,10 +32,11 @@ use super::store::SessionFacts;
 use super::surface::{AGENT_SURFACE_INACTIVE_ERROR, AgentSurfaceAccess};
 use super::timeline::{LiveTimeline, MAPLE_NOTICE_ENTRY, STOPPED_NOTICE_TEXT, error_item};
 use super::{
-    AgentDesktopQueueSnapshot, AgentEventDispatcher, AgentPermissionMode, AgentQueueControlRequest,
-    AgentQueuedMessage, AgentRunEvent, AgentRunTerminal, AgentRunUsage, AgentRuntimeHandle,
-    AgentSendMessageRequest, AgentServiceEvent, AgentTaskState, AgentTimelineItem, MessageAction,
-    SendDisposition, SendRejectionReason, TaskSettingsSnapshot, emit_agent_event,
+    AgentCompactingActivity, AgentDesktopQueueSnapshot, AgentEventDispatcher, AgentPermissionMode,
+    AgentQueueControlRequest, AgentQueuedMessage, AgentRunEvent, AgentRunTerminal, AgentRunUsage,
+    AgentRuntimeHandle, AgentSendMessageRequest, AgentServiceEvent, AgentTaskState,
+    AgentTimelineItem, MessageAction, SendDisposition, SendRejectionReason, TaskSettingsSnapshot,
+    emit_agent_event,
 };
 
 mod live;
@@ -468,12 +469,63 @@ struct ActiveRun {
     /// Whether staged messages may still join the run. False once the run
     /// has sent its last queued messages, or was stopped.
     accepting: bool,
+    /// Whether Pi is currently running automatic compaction inside this run.
+    compacting: bool,
     events: RunEvents,
     /// The task's session, once the run has it.
     session: Option<AgentSession>,
     /// One ordered inbox, including messages sent before the session is ready.
     steers: mpsc::UnboundedSender<Outgoing>,
     task: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Active manual `/compact` work sharing the scheduler lock with [`ActiveRun`],
+/// guaranteeing atomic exclusion against sends, deletes, unloads, and second
+/// compactions without turning maintenance into a stageable chat run.
+struct ManualCompaction {
+    stopped: CancellationToken,
+    session: Option<AgentSession>,
+}
+
+/// RAII lease for one manual `/compact` operation. Dropping it on completion,
+/// error, or cancellation removes the scheduler slot, wakes waiters, and
+/// broadcasts updated runtime status.
+pub(super) struct CompactionGuard {
+    runtime: Arc<AgentRuntime>,
+    session_id: String,
+    stopped: CancellationToken,
+}
+
+impl CompactionGuard {
+    pub(super) fn stopped(&self) -> &CancellationToken {
+        &self.stopped
+    }
+
+    pub(super) fn attach_session(&self, session: AgentSession) {
+        let mut state = self.runtime.runs.state();
+        if let Some(activity) = state.compactions.get_mut(&self.session_id) {
+            activity.session = Some(session.clone());
+            if activity.stopped.is_cancelled() {
+                session.abort();
+            }
+        }
+    }
+}
+
+impl Drop for CompactionGuard {
+    fn drop(&mut self) {
+        let removed = self
+            .runtime
+            .runs
+            .state()
+            .compactions
+            .remove(&self.session_id)
+            .is_some();
+        if removed {
+            self.runtime.runs.finished.notify_waiters();
+            self.runtime.emit_desktop_status();
+        }
+    }
 }
 
 impl ActiveRun {
@@ -578,6 +630,7 @@ pub(super) struct Runs {
 #[derive(Default)]
 struct RunsState {
     runs: HashMap<String, ActiveRun>,
+    compactions: HashMap<String, ManualCompaction>,
     queues: HashMap<String, DesktopQueue>,
 }
 
@@ -669,7 +722,7 @@ impl Runs {
         action: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
         let state = self.state();
-        if !state.runs.is_empty() {
+        if !state.runs.is_empty() || !state.compactions.is_empty() {
             return Err("Agent work is active".into());
         }
         action()
@@ -683,6 +736,9 @@ impl Runs {
         let state = self.state();
         if state.run_of(session_id).is_some() {
             return Err("The task is running; its model cannot change".into());
+        }
+        if state.compactions.contains_key(session_id) {
+            return Err(super::tasks::COMPACTING_BUSY_ERROR.into());
         }
         action()
     }
@@ -734,17 +790,79 @@ impl Runs {
             .collect()
     }
 
-    /// The tasks with a run.
+    /// Tasks currently compacting (either inside an active run or via manual
+    /// `/compact`), sorted deterministically by task id.
+    pub(super) fn compacting_sessions(&self) -> Vec<AgentCompactingActivity> {
+        let state = self.state();
+        let mut activities: Vec<AgentCompactingActivity> = state
+            .runs
+            .iter()
+            .filter(|(_, run)| run.compacting)
+            .map(|(run_id, run)| AgentCompactingActivity {
+                session_id: run.session_id.clone(),
+                run_id: Some(run_id.clone()),
+            })
+            .chain(
+                state
+                    .compactions
+                    .keys()
+                    .map(|session_id| AgentCompactingActivity {
+                        session_id: session_id.clone(),
+                        run_id: None,
+                    }),
+            )
+            .collect();
+        activities.sort_by(|left, right| {
+            left.session_id
+                .cmp(&right.session_id)
+                .then_with(|| left.run_id.cmp(&right.run_id))
+        });
+        activities
+    }
+
+    /// The tasks with any active chat run or manual compaction.
     pub(super) fn running_task_ids(&self) -> HashSet<String> {
-        self.state()
+        let state = self.state();
+        state
             .runs
             .values()
             .map(|run| run.session_id.clone())
+            .chain(state.compactions.keys().cloned())
             .collect()
     }
 
+    /// Whether a chat run is currently active on `session_id`.
     pub(super) fn is_running(&self, session_id: &str) -> bool {
         self.state().run_of(session_id).is_some()
+    }
+
+    /// Whether `session_id` has any active scheduler activity (chat run or
+    /// manual compaction). Use this for deletion, unloading, eviction, and
+    /// maintenance exclusion.
+    pub(super) fn is_busy(&self, session_id: &str) -> bool {
+        let state = self.state();
+        state.run_of(session_id).is_some() || state.compactions.contains_key(session_id)
+    }
+
+    /// Whether `session_id` is currently compacting (manual `/compact` or
+    /// mid-run auto-compaction).
+    #[cfg(test)]
+    pub(super) fn is_compacting(&self, session_id: &str) -> bool {
+        let state = self.state();
+        state.compactions.contains_key(session_id)
+            || state
+                .run_of(session_id)
+                .is_some_and(|(_, run)| run.compacting)
+    }
+
+    /// Whether desktop messages can currently stage behind an active chat run.
+    #[cfg(test)]
+    pub(super) fn can_stage_messages(&self, session_id: &str) -> bool {
+        let state = self.state();
+        !state.compactions.contains_key(session_id)
+            && state
+                .run_of(session_id)
+                .is_some_and(|(_, run)| run.stageable())
     }
 
     pub(super) fn queue_snapshot(&self, session_id: &str) -> AgentDesktopQueueSnapshot {
@@ -755,12 +873,18 @@ impl Runs {
         self.state().queues.remove(session_id);
     }
 
-    /// Stop every run and wait for them to end, aborting those that take
-    /// longer than [`RUN_SHUTDOWN_TIMEOUT`].
+    /// Stop every run and manual compaction and wait for them to end, aborting
+    /// runs that take longer than [`RUN_SHUTDOWN_TIMEOUT`].
     pub(super) async fn stop_all(&self) {
         let tasks: Vec<tokio::task::JoinHandle<()>> = {
             let mut state = self.state();
             state.queues.clear();
+            for compaction in state.compactions.values() {
+                compaction.stopped.cancel();
+                if let Some(session) = &compaction.session {
+                    session.abort();
+                }
+            }
             state
                 .runs
                 .values_mut()
@@ -775,7 +899,32 @@ impl Runs {
                 .collect()
         };
         join_tasks(tasks, RUN_SHUTDOWN_TIMEOUT).await;
-        self.state().runs.clear();
+        let deadline = tokio::time::Instant::now() + RUN_SHUTDOWN_TIMEOUT;
+        loop {
+            let finished = self.finished.notified();
+            tokio::pin!(finished);
+            finished.as_mut().enable();
+            {
+                let state = self.state();
+                if state.compactions.is_empty() {
+                    break;
+                }
+                for compaction in state.compactions.values() {
+                    compaction.stopped.cancel();
+                    if let Some(session) = &compaction.session {
+                        session.abort();
+                    }
+                }
+            }
+            if tokio::time::timeout_at(deadline, finished).await.is_err() {
+                break;
+            }
+        }
+        {
+            let mut state = self.state();
+            state.runs.clear();
+            state.compactions.clear();
+        }
         self.finished.notify_waiters();
     }
 }
@@ -1167,6 +1316,53 @@ impl AgentRuntimeHandle {
 }
 
 impl AgentRuntime {
+    /// Atomically claim the manual `/compact` activity slot for `session_id`
+    /// under the shared scheduler lock. Fails if a chat run or another manual
+    /// compaction is already active on the task.
+    pub(super) fn begin_manual_compaction(
+        self: &Arc<Self>,
+        session_id: &str,
+    ) -> Result<CompactionGuard, String> {
+        let stopped = {
+            let mut state = self.runs.state();
+            if state.compactions.contains_key(session_id) {
+                return Err(super::tasks::ALREADY_COMPACTING_ERROR.to_string());
+            }
+            if state.run_of(session_id).is_some() {
+                return Err("This Agent task is already running".to_string());
+            }
+            let stopped = self.lifetime.child_token();
+            state.compactions.insert(
+                session_id.to_string(),
+                ManualCompaction {
+                    stopped: stopped.clone(),
+                    session: None,
+                },
+            );
+            stopped
+        };
+        self.emit_desktop_status();
+        Ok(CompactionGuard {
+            runtime: Arc::clone(self),
+            session_id: session_id.to_string(),
+            stopped,
+        })
+    }
+
+    fn set_run_compacting(&self, run_id: &str, compacting: bool) {
+        let changed = {
+            let mut state = self.runs.state();
+            state.runs.get_mut(run_id).is_some_and(|run| {
+                let prev = run.compacting;
+                run.compacting = compacting;
+                prev != compacting
+            })
+        };
+        if changed {
+            self.emit_desktop_status();
+        }
+    }
+
     pub(super) fn publish_queue(&self, session_id: &str, snapshot: AgentDesktopQueueSnapshot) {
         let events = self
             .runs
@@ -1214,6 +1410,9 @@ impl AgentRuntime {
             if cancellation.is_cancelled() {
                 return Err("The prompt was cancelled before admission".into());
             }
+            if state.compactions.contains_key(&session_id) {
+                return Err(super::tasks::COMPACTING_BUSY_ERROR.into());
+            }
             if state.run_of(&session_id).is_some() {
                 return Err("This task already has an active run".into());
             }
@@ -1238,17 +1437,28 @@ impl AgentRuntime {
                 finished.as_mut().enable();
                 {
                     let mut state = self.runs.state();
-                    let Some(run) = state
+                    let mut active = false;
+                    if let Some(run) = state
                         .runs
                         .values_mut()
                         .find(|run| run.session_id == session_id)
-                    else {
+                    {
+                        active = true;
+                        run.accepting = false;
+                        run.stopped.cancel();
+                        if let Some(session) = &run.session {
+                            session.abort();
+                        }
+                    }
+                    if let Some(compaction) = state.compactions.get(session_id) {
+                        active = true;
+                        compaction.stopped.cancel();
+                        if let Some(session) = &compaction.session {
+                            session.abort();
+                        }
+                    }
+                    if !active {
                         return;
-                    };
-                    run.accepting = false;
-                    run.stopped.cancel();
-                    if let Some(session) = &run.session {
-                        session.abort();
                     }
                 }
                 if tokio::time::timeout_at(deadline, finished).await.is_err() {
@@ -1411,6 +1621,9 @@ impl AgentRuntime {
         let session_id = request.session_id.as_str();
         let action = EffectiveAction::from_request(request);
         let mut state = self.runs.state();
+        if state.compactions.contains_key(session_id) {
+            return Err(super::tasks::COMPACTING_BUSY_ERROR.to_string());
+        }
         let joinable = match state.run_of(session_id) {
             Some((run_id, run)) if run.stageable() => Some(run_id.clone()),
             Some(_) => return Ok(Plan::Wait),
@@ -1590,6 +1803,7 @@ impl AgentRuntime {
                 session_id: session_id.to_string(),
                 stopped: stopped.clone(),
                 accepting: true,
+                compacting: false,
                 events: events.clone(),
                 session: None,
                 steers,
@@ -1647,29 +1861,33 @@ impl AgentRuntime {
             finished.as_mut().enable();
             let plan = {
                 let mut state = self.runs.state();
-                match state.run_of(session_id) {
-                    Some((run_id, run)) if run.stageable() => {
-                        let run_id = run_id.clone();
-                        state.queue(session_id).items.push_back(Chip::new(
+                if state.compactions.contains_key(session_id) {
+                    Plan::Wait
+                } else {
+                    match state.run_of(session_id) {
+                        Some((run_id, run)) if run.stageable() => {
+                            let run_id = run_id.clone();
+                            state.queue(session_id).items.push_back(Chip::new(
+                                session_id,
+                                message.clone(),
+                                None,
+                            ));
+                            let queue = state.snapshot(session_id);
+                            Plan::Joined(
+                                AgentRunHandle::joined(run_id, None, queue),
+                                SendDisposition::Queued,
+                            )
+                        }
+                        Some(_) => Plan::Wait,
+                        // Chips left from an earlier run wait for the user's
+                        // next send; the message goes alone.
+                        None => Plan::Start(self.register_run(
+                            &mut state,
                             session_id,
-                            message.clone(),
-                            None,
-                        ));
-                        let queue = state.snapshot(session_id);
-                        Plan::Joined(
-                            AgentRunHandle::joined(run_id, None, queue),
-                            SendDisposition::Queued,
-                        )
+                            vec![message.clone()],
+                            Vec::new(),
+                        )),
                     }
-                    Some(_) => Plan::Wait,
-                    // Chips left from an earlier run wait for the user's
-                    // next send; the message goes alone.
-                    None => Plan::Start(self.register_run(
-                        &mut state,
-                        session_id,
-                        vec![message.clone()],
-                        Vec::new(),
-                    )),
                 }
             };
             match plan {
@@ -1870,7 +2088,9 @@ impl AgentRuntime {
             let events = events.clone();
             let watch = watch.clone();
             let live = Mutex::new(LiveTimeline::default());
-            move |event| watch.observe(event, &live, &events)
+            let runtime = Arc::downgrade(&self);
+            let run_id = run_id.clone();
+            move |event| watch.observe(event, &live, &events, &runtime, &run_id)
         });
 
         // The task's MCP servers and built-in CUA start with its run, which
@@ -2140,7 +2360,15 @@ impl AgentRuntime {
         let _ = usage.send(Some(watch.usage()));
         events.publish(AgentRunEvent::Finished(terminal_state));
         let _ = terminal.send(Some(terminal_state));
-        self.runs.state().runs.remove(&run_id);
+        let was_compacting = self
+            .runs
+            .state()
+            .runs
+            .remove(&run_id)
+            .is_some_and(|run| run.compacting);
+        if was_compacting {
+            self.emit_desktop_status();
+        }
         self.runs.finished.notify_waiters();
     }
 
@@ -2237,11 +2465,11 @@ async fn with_steering(
 /// Run one prompt. Stop aborts it, and keeps aborting until the prompt
 /// returns: an abort that lands while Pi is still setting the run up would
 /// otherwise be forgotten when the run starts.
-pub(super) async fn until_stopped(
+pub(super) async fn until_stopped<T>(
     session: &AgentSession,
     stopped: &CancellationToken,
-    prompt: impl std::future::Future<Output = Result<PromptOutcome, AgentSessionError>>,
-) -> Result<PromptOutcome, AgentSessionError> {
+    prompt: impl std::future::Future<Output = Result<T, AgentSessionError>>,
+) -> Result<T, AgentSessionError> {
     tokio::pin!(prompt);
     if let Some(result) = tokio::select! {
         biased;
@@ -2337,7 +2565,14 @@ struct RunWatchState {
 }
 
 impl RunWatch {
-    fn observe(&self, event: &AgentSessionEvent, live: &Mutex<LiveTimeline>, events: &RunEvents) {
+    fn observe(
+        &self,
+        event: &AgentSessionEvent,
+        live: &Mutex<LiveTimeline>,
+        events: &RunEvents,
+        runtime: &std::sync::Weak<AgentRuntime>,
+        run_id: &str,
+    ) {
         // Pi has released its session lock before forwarding these callbacks.
         // Observed identities remain useful even when the preceding SQL write failed.
         events.drain_sources();
@@ -2385,16 +2620,23 @@ impl RunWatch {
             }
             AgentSessionEvent::EntryAppended { entry } => events.note_source(entry),
             AgentSessionEvent::RetryStart { .. } => lock(&self.state).retried = true,
-            AgentSessionEvent::CompactionStart { .. } => events.publish(AgentRunEvent::Compacting),
-            AgentSessionEvent::CompactionEnd {
-                result: Some(_), ..
-            } => {
-                events.publish(AgentRunEvent::Compacted);
-                events.publish(AgentRunEvent::HistoryReplaced);
+            AgentSessionEvent::CompactionStart { .. } => {
+                if let Some(runtime) = runtime.upgrade() {
+                    runtime.set_run_compacting(run_id, true);
+                }
+                events.publish(AgentRunEvent::Compacting);
             }
-            AgentSessionEvent::CompactionEnd {
-                error: Some(error), ..
-            } => log::warn!("Agent compaction failed: {error}"),
+            AgentSessionEvent::CompactionEnd { result, error, .. } => {
+                if let Some(runtime) = runtime.upgrade() {
+                    runtime.set_run_compacting(run_id, false);
+                }
+                if result.is_some() {
+                    events.publish(AgentRunEvent::Compacted);
+                    events.publish(AgentRunEvent::HistoryReplaced);
+                } else if let Some(error) = error {
+                    log::warn!("Agent compaction failed: {error}");
+                }
+            }
             AgentSessionEvent::PersistenceError(_) => {
                 // Store adapters latch the typed failure for visible retry.
                 // Pi's generic error string can contain paths or values.
@@ -3208,5 +3450,146 @@ mod tests {
             }
         }
         assert!(saw_warning, "expected SetupWarning for held queued chips");
+    }
+
+    #[tokio::test]
+    async fn manual_compaction_excludes_send_delete_unload_second_compact_and_reports_status() {
+        let harness = Harness::new().await;
+        let runtime = harness.runtime().await;
+        let task = harness.create_task().await;
+        let mut events = harness.handle.subscribe();
+
+        // Acquire the manual compaction slot directly and verify every
+        // exclusion predicate + runtime status broadcast.
+        let guard = runtime.begin_manual_compaction(&task).unwrap();
+        assert!(runtime.runs.is_busy(&task));
+        assert!(runtime.runs.is_compacting(&task));
+        assert!(
+            !runtime.runs.is_running(&task),
+            "manual compaction must not masquerade as an active chat run"
+        );
+        assert!(
+            !runtime.runs.can_stage_messages(&task),
+            "messages cannot stage behind manual compaction"
+        );
+        let status = runtime.desktop_status();
+        assert!(status.active_runs.is_empty());
+        assert_eq!(
+            status.compacting_sessions,
+            vec![AgentCompactingActivity {
+                session_id: task.clone(),
+                run_id: None,
+            }]
+        );
+        let start_event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            start_event,
+            AgentServiceEvent::RuntimeStatus(ref s)
+                if s.compacting_sessions == status.compacting_sessions
+        ));
+
+        // Second compaction, desktop send, delete, unload, and while_idle all fail cleanly.
+        assert_eq!(
+            harness.handle.compact_session(task.clone()).await,
+            Err(super::super::ALREADY_COMPACTING_ERROR.to_string())
+        );
+        let send_err = harness
+            .handle
+            .send_message_guarded(AgentSendMessageRequest {
+                session_id: task.clone(),
+                text: "Send while compacting".into(),
+                model: Some("glm-5-3".into()),
+                context_limit: Some(200_000),
+                vision_capable: false,
+                steer: false,
+                queue_id: None,
+                attachments: Vec::new(),
+                expected_settings: None,
+                action: Some(MessageAction::Send),
+            })
+            .await
+            .err()
+            .expect("send during manual compaction must be refused");
+        assert_eq!(send_err, super::super::tasks::COMPACTING_BUSY_ERROR);
+        assert!(
+            harness
+                .handle
+                .delete_session(task.clone())
+                .await
+                .unwrap_err()
+                .contains("compaction")
+        );
+        assert!(
+            runtime
+                .unload_task(&task)
+                .await
+                .unwrap_err()
+                .contains("compaction")
+        );
+        assert!(runtime.runs.while_idle(&task, || Ok(())).is_err());
+        assert!(runtime.runs.while_all_idle(|| Ok(())).is_err());
+        assert!(harness.faux.requests().is_empty());
+
+        // Dropping the RAII guard releases exclusion and broadcasts cleared status.
+        drop(guard);
+        assert!(!runtime.runs.is_busy(&task));
+        assert!(!runtime.runs.is_compacting(&task));
+        assert!(runtime.desktop_status().compacting_sessions.is_empty());
+        let end_event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            end_event,
+            AgentServiceEvent::RuntimeStatus(ref s) if s.compacting_sessions.is_empty()
+        ));
+    }
+
+    #[tokio::test]
+    async fn stop_task_run_cancels_active_manual_compaction_and_auto_compaction_updates_status() {
+        let harness = Harness::new().await;
+        let runtime = harness.runtime().await;
+        let task = harness.create_task().await;
+
+        let guard = runtime.begin_manual_compaction(&task).unwrap();
+        let stopped = guard.stopped().clone();
+        let stop_runtime = Arc::clone(&runtime);
+        let stop_task = task.clone();
+        let stopper = tokio::spawn(async move {
+            stop_runtime
+                .stop_task_run(&stop_task, Duration::from_secs(2))
+                .await;
+        });
+        eventually(|| stopped.is_cancelled()).await;
+        drop(guard);
+        stopper.await.unwrap();
+        assert!(!runtime.runs.is_busy(&task));
+
+        // Mid-run auto-compaction updates RuntimeStatus.compacting_sessions on
+        // CompactionStart and clears it on failed CompactionEnd without
+        // requiring a new AgentRunEvent variant.
+        let run = runtime.register_run(
+            &mut runtime.runs.state(),
+            &task,
+            vec![Outgoing::text("Auto compact test")],
+            Vec::new(),
+        );
+        let run_id = run.run_id.clone();
+        runtime.set_run_compacting(&run_id, true);
+        assert!(runtime.runs.is_compacting(&task));
+        assert_eq!(
+            runtime.desktop_status().compacting_sessions,
+            vec![AgentCompactingActivity {
+                session_id: task.clone(),
+                run_id: Some(run_id.clone()),
+            }]
+        );
+        runtime.set_run_compacting(&run_id, false);
+        assert!(!runtime.runs.is_compacting(&task));
+        assert!(runtime.desktop_status().compacting_sessions.is_empty());
+        runtime.forget_run(&run_id);
     }
 }

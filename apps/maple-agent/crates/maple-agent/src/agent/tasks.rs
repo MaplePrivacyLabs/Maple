@@ -33,6 +33,11 @@ pub(super) const DEFAULT_AGENT_SESSION_TITLE: &str = "New task";
 pub(super) const ACP_SESSION_FALLBACK_TITLE: &str = "Maple ACP";
 /// Why `/compact` did nothing: the history is all recent enough to keep.
 pub const NOTHING_TO_COMPACT_ERROR: &str = "There is nothing to compact yet";
+/// Why `/compact` refused to start: a manual compaction is already in progress.
+pub const ALREADY_COMPACTING_ERROR: &str = "This task is already compacting";
+/// Why a send or surface prompt was refused while manual `/compact` runs.
+pub(super) const COMPACTING_BUSY_ERROR: &str =
+    "This task is compacting; wait for it to finish before sending";
 const HISTORY_PREPARATION_BUDGET: Duration = Duration::from_secs(5);
 /// What a controller on an older build hears when it switches web access
 /// for one task: it is one switch for all tasks now.
@@ -944,8 +949,12 @@ impl AgentRuntimeHandle {
         let session_id = session_id_argument(&session_id)?;
         let runtime = self.current_runtime().await?;
         if let Some(runtime) = &runtime {
-            if runtime.runs.is_running(&session_id) {
-                return Err("Stop the running agent before deleting this task".to_string());
+            if runtime.runs.is_busy(&session_id) {
+                return Err(if runtime.runs.is_running(&session_id) {
+                    "Stop the running agent before deleting this task".to_string()
+                } else {
+                    "Wait for compaction to finish before deleting this task".to_string()
+                });
             }
             runtime.unload_task(&session_id).await?;
             // Its external agents end with it, before its history goes.
@@ -1022,14 +1031,13 @@ impl AgentRuntimeHandle {
             .map_err(|error| format!("Agent image attachment task failed: {error}"))?
     }
 
-    /// Compact a task's history now (`/compact`). The caller reloads the
-    /// task afterwards.
+    /// Compact a task's history now (`/compact`). Registered in the shared
+    /// task scheduler so concurrent sends, deletes, unloads, and second
+    /// compactions are excluded atomically, and broadcast via `RuntimeStatus`.
     pub async fn compact_session(&self, session_id: String) -> Result<(), String> {
         self.ensure_accepting_new_work()?;
         let runtime = self.runtime().await?;
-        if runtime.runs.is_running(&session_id) {
-            return Err("This Agent task is already running".to_string());
-        }
+        let guard = runtime.begin_manual_compaction(&session_id)?;
         let row = runtime
             .store
             .get(&session_id)?
@@ -1042,10 +1050,14 @@ impl AgentRuntimeHandle {
                 runtime.task_session(&row, model).await?
             }
         };
-        match session.compact(None).await {
+        guard.attach_session(session.clone());
+        match super::runs::until_stopped(&session, guard.stopped(), session.compact(None)).await {
             Ok(_) => {}
             Err(pi_coding_agent::AgentSessionError::NothingToCompact) => {
                 return Err(NOTHING_TO_COMPACT_ERROR.to_string());
+            }
+            Err(_) if guard.stopped().is_cancelled() => {
+                return Err("Compaction was cancelled".to_string());
             }
             Err(error) => return Err(format!("Compaction failed: {error}")),
         }
@@ -1060,6 +1072,7 @@ impl AgentRuntimeHandle {
                 },
             );
         }
+        drop(guard);
         Ok(())
     }
 }
