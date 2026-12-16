@@ -17617,6 +17617,97 @@ mod state_tests {
             });
         }
 
+        fn queue_item(id: &str, text: &str) -> AgentQueuedMessage {
+            AgentQueuedMessage {
+                queue_id: id.into(),
+                message_id: id.into(),
+                session_id: "s1".into(),
+                text: text.into(),
+                attachments: Vec::new(),
+                created_ms: 0,
+            }
+        }
+
+        /// A message sent behind run-1 with `queue` already showing.
+        fn queued_send(this: &mut ChatScreen, id: &str, text: &str) {
+            let preview = sending::SendPreview::new(Some("s1".into()), text, &[])
+                .queued_behind("run-1", &this.queue, id)
+                .status_only();
+            this.sending_previews.insert(id.into(), preview);
+        }
+
+        #[gpui::test]
+        fn sent_chip_takes_a_new_chip_with_its_own_text_first(cx: &mut TestAppContext) {
+            let chat = screen(cx);
+            chat.update(cx, |this, _| {
+                this.set_queue(vec![queue_item("q0", "mine")]);
+                queued_send(this, "send", "mine");
+                // Another client's message lands first; the chip that
+                // was already queued is never this send's.
+                this.set_queue(vec![
+                    queue_item("q0", "mine"),
+                    queue_item("qx", "another client's"),
+                    queue_item("q1", "mine"),
+                ]);
+                assert_eq!(
+                    this.queue_chip_ids
+                        .iter()
+                        .map(AsRef::as_ref)
+                        .collect::<Vec<&str>>(),
+                    ["queue-chip-q0", "queue-chip-qx", "queue-chip-send-send"]
+                );
+                assert!(this.queued_sends().is_empty());
+            });
+        }
+
+        #[gpui::test]
+        fn loaded_queue_settles_an_answered_chip_the_host_no_longer_holds(cx: &mut TestAppContext) {
+            let chat = screen(cx);
+            chat.update(cx, |this, cx| {
+                this.active_runs.insert("s1".into(), "run-1".into());
+                queued_send(this, "send", "mine");
+                this.acknowledge_send_preview("send", "run-1");
+                assert_eq!(
+                    this.queued_sends().len(),
+                    1,
+                    "the chip waits for the host's"
+                );
+                // The host's chip came and went while this client was away.
+                let selected = summary("s1", "Task");
+                this.apply_recovery_snapshot(
+                    crate::backend::RecoverySnapshot {
+                        bootstrap: crate::backend::LocalBootstrap {
+                            project_root: None,
+                            recent_roots: Vec::new(),
+                            latest: None,
+                            sessions: vec![selected.clone()],
+                            questions: Vec::new(),
+                        },
+                        status: maple_agent::agent::AgentRuntimeStatus {
+                            running: true,
+                            project_root: None,
+                            model: None,
+                            active_runs: HashMap::from([("s1".into(), "run-1".into())]),
+                        },
+                        selected: Some(maple_agent::agent::AgentSessionDetail {
+                            timeline_revision: 1,
+                            session: selected,
+                            timeline: Vec::new(),
+                            mcp_errors: Vec::new(),
+                            queue: maple_agent::agent::AgentDesktopQueueSnapshot {
+                                revision: 2,
+                                items: Vec::new(),
+                            },
+                        }),
+                    },
+                    this.selection_generation,
+                    cx,
+                );
+                assert!(this.queued_sends().is_empty());
+                assert!(this.sending_previews.is_empty());
+            });
+        }
+
         #[gpui::test]
         fn late_failure_keeps_the_new_draft_and_belongs_to_its_original_task(
             cx: &mut TestAppContext,

@@ -15,6 +15,26 @@ pub(super) struct SendPreview {
     phase: SendPhase,
     /// When the preview was made: its bubble's entrance starts here.
     shown: std::time::Instant,
+    /// Set for a message sent to wait behind the active run: it shows as
+    /// a queue chip, not as a status line under the transcript.
+    queued: Option<QueuedSend>,
+}
+
+/// A message sent while a run works, shown as its queue chip from the
+/// moment it is sent until the host's chip takes its element over.
+pub(super) struct QueuedSend {
+    /// The run working when it was sent. A reply naming another run means
+    /// the message started a run of its own and never joined the queue.
+    run: String,
+    /// The queue's chips when it was sent; the host's chip is a new one.
+    baseline: HashSet<String>,
+    /// The chip's element id, which the host's chip keeps.
+    pub(super) id: SharedString,
+    /// The first line of the message, as a chip shows it.
+    pub(super) preview: SharedString,
+    pub(super) attachments: bool,
+    /// The host's chip has taken this chip's place.
+    adopted: bool,
 }
 
 struct PreviewAttachment {
@@ -59,11 +79,30 @@ impl SendPreview {
             snapshot_projected: false,
             phase: SendPhase::Admitting,
             shown: motion::now(),
+            queued: None,
         }
     }
 
     pub(super) fn status_only(mut self) -> Self {
         self.show_body = false;
+        self
+    }
+
+    /// Show the message as a chip after `queue` while `run` works.
+    pub(super) fn queued_behind(
+        mut self,
+        run: &str,
+        queue: &[AgentQueuedMessage],
+        send_id: &str,
+    ) -> Self {
+        self.queued = Some(QueuedSend {
+            run: run.to_owned(),
+            baseline: queue.iter().map(|item| item.queue_id.clone()).collect(),
+            id: format!("queue-chip-send-{send_id}").into(),
+            preview: self.text.lines().next().unwrap_or("").to_string().into(),
+            attachments: !self.attachments.is_empty(),
+            adopted: false,
+        });
         self
     }
 
@@ -125,9 +164,11 @@ impl SendPreview {
     }
 
     fn settled(&self) -> bool {
-        self.acknowledged_run.as_ref().is_some_and(|run| {
-            !self.show_body || self.snapshot_projected || self.projected_runs.contains(run)
-        })
+        // A queued message's chip stays until the host's chip replaces it.
+        self.queued.as_ref().is_none_or(|queued| queued.adopted)
+            && self.acknowledged_run.as_ref().is_some_and(|run| {
+                !self.show_body || self.snapshot_projected || self.projected_runs.contains(run)
+            })
     }
 }
 
@@ -148,10 +189,86 @@ impl ChatScreen {
             .filter(|preview| preview.session.as_deref() == Some(session))
             .find(|preview| preview.body_visible())
             .or_else(|| {
+                // A queued message shows as its chip instead.
                 self.sending_previews.values().find(|preview| {
-                    preview.session.as_deref() == Some(session) && preview.admitting()
+                    preview.session.as_deref() == Some(session)
+                        && preview.admitting()
+                        && preview.queued.is_none()
                 })
             })
+    }
+
+    /// The selected task's messages showing as queue chips until the
+    /// host's chips take over, in the order they were sent.
+    pub(super) fn queued_sends(&self) -> Vec<&QueuedSend> {
+        let Some(session) = self.selected_session.as_deref() else {
+            return Vec::new();
+        };
+        let mut sends: Vec<_> = self
+            .sending_previews
+            .values()
+            .filter(|preview| preview.session.as_deref() == Some(session))
+            .filter_map(|preview| {
+                let queued = preview.queued.as_ref().filter(|queued| !queued.adopted)?;
+                Some((preview.shown, queued))
+            })
+            .collect();
+        // Rarely more than one: another can follow only once the first's
+        // reply is in, or while the first's files upload.
+        sends.sort_by_key(|(shown, _)| *shown);
+        sends.into_iter().map(|(_, queued)| queued).collect()
+    }
+
+    /// The host's queue changed: each message showing as a chip takes the
+    /// first new chip in its task, one with its own text first, and hands
+    /// it its element, so the host's chip does not rise in a second time.
+    /// `ids` holds the element of each chip already showing.
+    pub(super) fn adopt_queued_sends(
+        &mut self,
+        items: &[AgentQueuedMessage],
+        ids: &mut [Option<SharedString>],
+    ) {
+        for exact in [true, false] {
+            for preview in self.sending_previews.values_mut() {
+                // Files still uploading have not reached the host.
+                if !matches!(preview.phase, SendPhase::Admitting) {
+                    continue;
+                }
+                let session = preview.session.as_deref();
+                let text = preview.text.as_ref();
+                let Some(queued) = preview.queued.as_mut().filter(|queued| !queued.adopted) else {
+                    continue;
+                };
+                let found = items.iter().zip(ids.iter()).position(|(item, id)| {
+                    id.is_none()
+                        && session == Some(item.session_id.as_str())
+                        && !queued.baseline.contains(&item.queue_id)
+                        && (!exact || item.text == text)
+                });
+                if let Some(index) = found {
+                    queued.adopted = true;
+                    ids[index] = Some(queued.id.clone());
+                }
+            }
+        }
+        self.sending_previews
+            .retain(|_, preview| !preview.settled());
+    }
+
+    /// The selected task's queue as loaded from the host holds every
+    /// message it has accepted, so a chip still waiting for one it
+    /// answered has nothing left to wait for.
+    pub(super) fn settle_queued_sends(&mut self) {
+        let Some(session) = self.selected_session.as_deref() else {
+            return;
+        };
+        for preview in self.sending_previews.values_mut().filter(|preview| {
+            preview.session.as_deref() == Some(session) && preview.acknowledged_run.is_some()
+        }) {
+            preview.queued = None;
+        }
+        self.sending_previews
+            .retain(|_, preview| !preview.settled());
     }
 
     pub(super) fn send_pending(&self) -> bool {
@@ -183,6 +300,15 @@ impl ChatScreen {
             return;
         }
         if let Some(preview) = self.sending_previews.get_mut(id) {
+            // Another run means the message started its own and never
+            // joined the queue; its chip goes and its row follows.
+            if preview
+                .queued
+                .as_ref()
+                .is_some_and(|queued| queued.run != run)
+            {
+                preview.queued = None;
+            }
             preview.acknowledged_run = Some(run.to_owned());
         }
         self.sending_previews

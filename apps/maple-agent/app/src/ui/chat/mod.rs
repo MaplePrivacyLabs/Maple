@@ -954,6 +954,9 @@ pub struct ChatScreen {
     queue: Vec<AgentQueuedMessage>,
     /// First line of each queued message, for the chips.
     queue_previews: Vec<SharedString>,
+    /// Each chip's element id: a chip that took over the one shown while
+    /// its message was sent keeps that chip's.
+    queue_chip_ids: Vec<SharedString>,
     /// The local updater's state; deferred releases leave Settings unmarked.
     update: crate::update::Snapshot,
     /// Retry was pressed in the Settings menu and its check still runs.
@@ -1840,6 +1843,7 @@ impl ChatScreen {
             trust_saving: false,
             queue: Vec::new(),
             queue_previews: Vec::new(),
+            queue_chip_ids: Vec::new(),
             queue_busy: false,
             queue_edit: None,
             update: crate::update::Snapshot::initial(),
@@ -2015,7 +2019,7 @@ impl ChatScreen {
                 .collect();
             self.upsert_session(detail.session.clone(), cx);
             self.set_active_session(detail.session, detail.timeline, summaries, cx);
-            self.queue = detail.queue.items;
+            self.set_queue(detail.queue.items);
         }
         cx.notify();
     }
@@ -3582,6 +3586,7 @@ impl ChatScreen {
                             this.persist_project_root(root, false, cx);
                         }
                         this.set_queue(detail.queue.items);
+                        this.settle_queued_sends();
                     }
                     LoadMode::Reload | LoadMode::Recover => {
                         this.merge_stored_summaries(summaries);
@@ -5778,6 +5783,17 @@ impl ChatScreen {
         } else {
             preview.uploading()
         };
+        // A message that waits behind the run shows as its chip at once.
+        let preview = match self.active_runs.get(&session_id) {
+            Some(run)
+                if !request.steer
+                    && request.queue_id.is_none()
+                    && self.is_selected(&session_id) =>
+            {
+                preview.queued_behind(run, &self.queue, &send_id)
+            }
+            _ => preview,
+        };
         self.sending_previews.insert(
             send_id.clone(),
             if run_active || request.queue_id.is_some() {
@@ -7225,6 +7241,7 @@ impl ChatScreen {
                 self.snapshot_revision = detail.timeline_revision;
                 self.set_active_session(detail.session, detail.timeline, HashMap::new(), cx);
                 self.set_queue(detail.queue.items);
+                self.settle_queued_sends();
             } else if let Some(deleted) = self.selected_session.clone() {
                 // The selected task was deleted while this client was away.
                 self.discard_session_draft(&deleted, cx);
