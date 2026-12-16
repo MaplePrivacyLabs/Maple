@@ -129,6 +129,8 @@ pub enum IntegrityTable {
     FileAttachments,
     SendReceipts,
     RemoteIdentities,
+    SandboxProviderCredentials,
+    SandboxProviderResources,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -969,6 +971,14 @@ fn classify(message: &str, cipher: bool) -> IntegrityFinding {
         ("file_attachments", IntegrityTable::FileAttachments),
         ("send_receipts", IntegrityTable::SendReceipts),
         ("remote_identities", IntegrityTable::RemoteIdentities),
+        (
+            "sandbox_provider_credentials",
+            IntegrityTable::SandboxProviderCredentials,
+        ),
+        (
+            "sandbox_provider_resources",
+            IntegrityTable::SandboxProviderResources,
+        ),
     ]
     .into_iter()
     .find_map(|(name, table)| {

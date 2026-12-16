@@ -254,3 +254,162 @@ async fn known_support_never_replaces_the_current_account_and_grant() {
     a.close().await;
     b.close().await;
 }
+
+#[tokio::test]
+async fn an_older_host_without_task_settings_capability_refuses_settings_and_send_calls() {
+    let (a, b, connection, server) = endpoints().await;
+    let client = Client::new(connection);
+    let peer = async {
+        let (probe, mut tx) = request(&server).await;
+        assert_eq!(probe.method, Method::PeerInfo);
+        let mut info = information(true);
+        info.protocol
+            .capabilities
+            .retain(|cap| cap != crate::remote::update::TASK_SETTINGS_CAPABILITY);
+        response(&mut tx, probe.id, serde_json::to_value(info).unwrap()).await;
+        // Browsing, stopping, and remote self-update remain available on older
+        // hosts; none of the gated settings/send methods are ever transmitted.
+        for method in [
+            Method::ListTasks,
+            Method::CancelRun,
+            Method::RemoteUpdateRefresh,
+            Method::RemoteUpdateInstall,
+        ] {
+            let (call, mut tx) = request(&server).await;
+            assert_eq!(call.method, method);
+            response(&mut tx, call.id, json!(method.name())).await;
+        }
+    };
+    let viewer = async {
+        for (id, method) in [
+            (1, Method::UpdateTaskSettings),
+            (2, Method::ResolveTaskSettingsChange),
+            (3, Method::ResolveSend),
+            (4, Method::SendMessage),
+        ] {
+            let refused = client
+                .call(super::tests::command(id, method), async {
+                    panic!("unsupported task_settings_v1 method must not authorize")
+                })
+                .await
+                .unwrap();
+            assert_eq!(refusal_code(refused), "remote-task-settings-unsupported");
+        }
+        for (id, method) in [
+            (5, Method::ListTasks),
+            (6, Method::CancelRun),
+            (7, Method::RemoteUpdateRefresh),
+            (8, Method::RemoteUpdateInstall),
+        ] {
+            let reply = client
+                .call(super::tests::command(id, method), async { Ok(()) })
+                .await
+                .unwrap();
+            assert!(matches!(reply, Message::Response { result: Ok(_), .. }));
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(peer, viewer);
+    })
+    .await
+    .unwrap();
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test]
+async fn a_current_host_with_task_settings_receives_all_four_gated_methods_after_one_probe() {
+    let (a, b, connection, server) = endpoints().await;
+    let client = Client::new(connection);
+    let authorized = AtomicUsize::new(0);
+    let gated = [
+        Method::UpdateTaskSettings,
+        Method::ResolveTaskSettingsChange,
+        Method::ResolveSend,
+        Method::SendMessage,
+    ];
+    let peer = async {
+        let (probe, mut tx) = request(&server).await;
+        assert_eq!(probe.method, Method::PeerInfo);
+        response(
+            &mut tx,
+            probe.id,
+            serde_json::to_value(information(true)).unwrap(),
+        )
+        .await;
+        for method in gated {
+            let (call, mut tx) = request(&server).await;
+            assert_eq!(call.method, method);
+            response(&mut tx, call.id, json!(method.name())).await;
+        }
+    };
+    let viewer = async {
+        for (index, method) in gated.into_iter().enumerate() {
+            let reply = client
+                .call(super::tests::command(index as u64 + 1, method), async {
+                    authorized.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            assert!(
+                matches!(reply, Message::Response { result: Ok(value), .. } if value == json!(method.name()))
+            );
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(peer, viewer);
+    })
+    .await
+    .unwrap();
+    assert_eq!(authorized.load(Ordering::SeqCst), gated.len());
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test]
+async fn a_failed_task_settings_probe_refuses_as_unconfirmed_and_retries_next_call() {
+    let (a, b, connection, server) = endpoints().await;
+    let client = Client::new(connection);
+    let peer = async {
+        let (probe, mut tx) = request(&server).await;
+        assert_eq!(probe.method, Method::PeerInfo);
+        response(&mut tx, probe.id, json!({"malformed": true})).await;
+        let (probe, mut tx) = request(&server).await;
+        assert_eq!(probe.method, Method::PeerInfo);
+        response(
+            &mut tx,
+            probe.id,
+            serde_json::to_value(information(true)).unwrap(),
+        )
+        .await;
+        let (call, mut tx) = request(&server).await;
+        assert_eq!(call.method, Method::UpdateTaskSettings);
+        response(&mut tx, call.id, json!("applied")).await;
+    };
+    let viewer = async {
+        let refused = client
+            .call(
+                super::tests::command(1, Method::UpdateTaskSettings),
+                async { panic!("an unconfirmed settings update must not authorize") },
+            )
+            .await
+            .unwrap();
+        assert_eq!(refusal_code(refused), "remote-task-settings-unconfirmed");
+        let reply = client
+            .call(
+                super::tests::command(2, Method::UpdateTaskSettings),
+                async { Ok(()) },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(reply, Message::Response { result: Ok(_), .. }));
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(peer, viewer);
+    })
+    .await
+    .unwrap();
+    a.close().await;
+    b.close().await;
+}

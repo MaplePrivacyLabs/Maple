@@ -35,6 +35,7 @@ mod state_tests {
             message_count: 1,
             model: None,
             thinking_level: None,
+            config_revision: None,
         }
     }
 
@@ -145,6 +146,7 @@ mod state_tests {
                         project_root: None,
                         model: None,
                         active_runs: HashMap::new(),
+                        compacting_sessions: Vec::new(),
                     },
                     selected: None,
                 },
@@ -565,6 +567,7 @@ mod state_tests {
                         project_root: Some(other.path.clone()),
                         model: None,
                         active_runs: HashMap::new(),
+                        compacting_sessions: Vec::new(),
                     },
                     selected: None,
                 },
@@ -616,6 +619,7 @@ mod state_tests {
                         project_root: Some("/tmp/proj".into()),
                         model: None,
                         active_runs: HashMap::new(),
+                        compacting_sessions: Vec::new(),
                     },
                     selected: None,
                 },
@@ -679,6 +683,7 @@ mod state_tests {
                         project_root: Some("/tmp/proj".into()),
                         model: None,
                         active_runs: HashMap::new(),
+                        compacting_sessions: Vec::new(),
                     },
                     selected: None,
                 },
@@ -711,6 +716,7 @@ mod state_tests {
                 pinned_ms: None,
                 web_enabled: false,
                 permission_mode: None,
+                config_revision: None,
                 model: None,
                 thinking_level: None,
                 message_count: 1,
@@ -785,6 +791,7 @@ mod state_tests {
                         project_root: None,
                         model: None,
                         active_runs: HashMap::new(),
+                        compacting_sessions: Vec::new(),
                     },
                     selected: None,
                 },
@@ -801,6 +808,7 @@ mod state_tests {
                 pinned_ms: None,
                 web_enabled: false,
                 permission_mode: None,
+                config_revision: None,
                 model: None,
                 thinking_level: None,
                 message_count: 1,
@@ -1794,6 +1802,7 @@ mod state_tests {
                                 persisted: None,
                                 name: "Ergo (maple-1)".into(),
                             }),
+                            mode: None,
                         }),
                     }],
                 });
@@ -1813,6 +1822,7 @@ mod state_tests {
                             action: "git status".into(),
                             call_id: None,
                             subagent: None,
+                            mode: None,
                         }),
                     }],
                 });
@@ -2199,6 +2209,7 @@ mod state_tests {
                         project_root: None,
                         model: None,
                         active_runs: HashMap::new(),
+                        compacting_sessions: Vec::new(),
                     },
                     selected: Some(maple_agent::agent::AgentSessionDetail {
                         timeline_revision: 2,
@@ -2450,6 +2461,7 @@ mod state_tests {
                     reason: maple_agent::agent::AgentPermissionReason::SendsOut,
                     tool: "bash".to_string(),
                     action: "git push".to_string(),
+                    mode: None,
                 }),
             }],
         }
@@ -2946,6 +2958,16 @@ mod state_tests {
             );
 
             this.selected_session = Some("task".to_string());
+            this.settings_store.observe_snapshot(
+                "task",
+                maple_agent::agent::TaskSettingsSnapshot {
+                    incarnation: "inc-1".to_owned(),
+                    revision: 1,
+                    settings: maple_agent::agent::TaskSettingsValues {
+                        permission_mode: AgentPermissionMode::ReadOnly,
+                    },
+                },
+            );
             this.set_permission_mode(AgentPermissionMode::FullAccess, cx);
             assert_eq!(this.permission_mode, AgentPermissionMode::FullAccess);
             assert_eq!(
@@ -5409,13 +5431,33 @@ mod state_tests {
         };
         chat.update(cx, |this, cx| {
             this.selected_session = Some("s1".into());
-            this.permission_mode = AgentPermissionMode::Auto;
-            this.finish_permission_mode_change(
+            this.settings_store.observe_snapshot(
                 "s1",
-                AgentPermissionMode::ReadOnly,
-                Err(refusal()),
-                cx,
+                maple_agent::agent::TaskSettingsSnapshot {
+                    incarnation: "inc-1".to_owned(),
+                    revision: 1,
+                    settings: maple_agent::agent::TaskSettingsValues {
+                        permission_mode: AgentPermissionMode::ReadOnly,
+                    },
+                },
             );
+            this.sync_displayed_permission_mode();
+            let effects = this.settings_store.pick_permission_mode(
+                "s1",
+                AgentPermissionMode::Auto,
+                motion::now(),
+                true,
+                true,
+            );
+            let op_id = match effects.as_slice() {
+                [settings_state::SettingsEffect::SendUpdate(req)] => {
+                    req.operation_id.clone().unwrap()
+                }
+                other => panic!("expected SendUpdate, got {other:?}"),
+            };
+            this.sync_displayed_permission_mode();
+            assert_eq!(this.permission_mode, AgentPermissionMode::Auto);
+            this.finish_task_settings_update("s1", &op_id, Err(refusal()), cx);
             assert_eq!(
                 this.permission_mode,
                 AgentPermissionMode::ReadOnly,
@@ -5883,6 +5925,34 @@ mod state_tests {
             names.push(text);
         }
         assert_ne!(names[0], names[1], "the heading's name follows the locale");
+    }
+
+    /// Screen readers read the empty screen's privacy note as static text,
+    /// in the words on screen in the chosen language.
+    #[test]
+    fn test_the_empty_privacy_note_is_static_text_read_as_its_words() {
+        use crate::ui::i18n::{TestLocalizationGuard, apply_preference};
+        use gpui::Element;
+        let _locale = TestLocalizationGuard::enable();
+        let mut notes = Vec::new();
+        for locale in ["en", "de"] {
+            apply_preference(Some(locale));
+            let text = tr("chat-empty-private");
+            let note = empty_private_note(text.clone());
+            // GPUI leaves an element without an id out of the tree.
+            assert_eq!(
+                Element::id(&note),
+                Some(gpui::ElementId::from("empty-private")),
+                "{locale}"
+            );
+            assert_eq!(note.a11y_role(), Some(gpui::Role::Label), "{locale}");
+            let mut node = gpui::accesskit::Node::new(gpui::Role::Label);
+            note.write_a11y_info(&mut node);
+            // Static text carries its words as its value.
+            assert_eq!(node.value(), Some(text.as_ref()), "{locale}");
+            notes.push(text);
+        }
+        assert_ne!(notes[0], notes[1], "the note's words follow the locale");
     }
 
     /// Commands that act on a task, and `/btw`, create the task first on
@@ -6780,6 +6850,7 @@ mod state_tests {
                         project_root: Some(root),
                         model: None,
                         active_runs: HashMap::new(),
+                        compacting_sessions: Vec::new(),
                     },
                     selected: None,
                 },
@@ -7228,102 +7299,6 @@ mod state_tests {
         assert!(screen.update(cx, |this, _| this.project_folder_dialog.is_none()));
     }
 
-    #[test]
-    fn test_git_branch_reads_head_and_worktree_pointer() {
-        struct TempDir(std::path::PathBuf);
-        impl Drop for TempDir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let branch = |root: &std::path::Path| git_dir(root).as_deref().and_then(git_branch);
-        let guard =
-            TempDir(std::env::temp_dir().join(format!("maple-branch-{}", std::process::id())));
-        let dir = &guard.0;
-        let repo = dir.join("repo");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
-        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feature/x\n").unwrap();
-        assert_eq!(branch(&repo).as_deref(), Some("feature/x"));
-
-        std::fs::write(repo.join(".git/HEAD"), "0123456789abcdef\n").unwrap();
-        assert_eq!(branch(&repo).as_deref(), Some("0123456"));
-
-        std::fs::write(repo.join(".git/HEAD"), "garbage-héad\n").unwrap();
-        assert_eq!(branch(&repo), None);
-        std::fs::write(repo.join(".git/HEAD"), "0123456789abcdef\n").unwrap();
-
-        let worktree = dir.join("wt");
-        std::fs::create_dir_all(&worktree).unwrap();
-        std::fs::write(
-            worktree.join(".git"),
-            format!("gitdir: {}\n", repo.join(".git").display()),
-        )
-        .unwrap();
-        assert_eq!(branch(&worktree).as_deref(), Some("0123456"));
-
-        let plain = dir.join("plain");
-        std::fs::create_dir_all(&plain).unwrap();
-        assert_eq!(branch(&plain), None);
-    }
-
-    /// Issue #945: the branch watcher must ignore access-only HEAD events
-    /// (open, read, close). The branch read they trigger emits those same
-    /// events again under Linux inotify, looping at ~200% CPU while idle.
-    #[test]
-    fn test_head_watch_ignores_read_access_events() {
-        use notify::EventKind;
-        use notify::event::{
-            AccessKind, AccessMode, CreateKind, DataChange, Flag, MetadataKind, ModifyKind,
-            RemoveKind, RenameMode,
-        };
-
-        let head = std::path::PathBuf::from("/repo/.git/HEAD");
-        let event = |kind: EventKind| notify::Event::new(kind).add_path(head.clone());
-
-        // The read side of the loop, as emitted by Linux inotify.
-        for kind in [
-            EventKind::Access(AccessKind::Open(AccessMode::Read)),
-            EventKind::Access(AccessKind::Read),
-            EventKind::Access(AccessKind::Close(AccessMode::Read)),
-            EventKind::Access(AccessKind::Close(AccessMode::Write)),
-            EventKind::Access(AccessKind::Any),
-            EventKind::Access(AccessKind::Other),
-        ] {
-            assert!(!head_change_event(&event(kind)), "access {kind:?}");
-        }
-
-        // Real changes still refresh the label: in-place write, create,
-        // remove, and the rename pair of an atomic replacement, plus the
-        // unclassified kinds imprecise backends emit for real changes.
-        for kind in [
-            EventKind::Modify(ModifyKind::Data(DataChange::Content)),
-            EventKind::Modify(ModifyKind::Any),
-            EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)),
-            EventKind::Modify(ModifyKind::Name(RenameMode::From)),
-            EventKind::Modify(ModifyKind::Name(RenameMode::To)),
-            EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
-            EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
-            EventKind::Create(CreateKind::File),
-            EventKind::Create(CreateKind::Any),
-            EventKind::Remove(RemoveKind::File),
-            EventKind::Remove(RemoveKind::Any),
-            EventKind::Any,
-            EventKind::Other,
-        ] {
-            assert!(head_change_event(&event(kind)), "change {kind:?}");
-        }
-
-        // Unrelated paths never refresh, even with a change kind.
-        let unrelated =
-            notify::Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
-                .add_path(std::path::PathBuf::from("/repo/.git/index"));
-        assert!(!head_change_event(&unrelated));
-
-        // A required rescan refreshes even without a HEAD path.
-        let event = notify::Event::new(EventKind::Other).set_flag(Flag::Rescan);
-        assert!(head_change_event(&event));
-    }
-
     #[gpui::test]
     fn test_escape_closes_root_menu(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
@@ -7345,6 +7320,7 @@ mod state_tests {
                 project_root: None,
                 model: None,
                 active_runs: HashMap::new(),
+                compacting_sessions: Vec::new(),
             };
             assert!(
                 !this.apply_service_event(AgentServiceEvent::RuntimeStatus(status.clone()), cx)
@@ -9660,7 +9636,6 @@ mod state_tests {
             this.selected_session = None;
             this.project_label =
                 "A very long project name that should stay inside the composer context row".into();
-            this.branch_label = Some("(feature/draft-context)".into());
         });
         for has_history in [false, true] {
             for collapsed in [false, true] {
@@ -9679,7 +9654,7 @@ mod state_tests {
                         });
                         cx.run_until_parked();
                         let project = cx.debug_bounds("root-picker").expect("draft project");
-                        let branch = cx.debug_bounds("project-branch").expect("draft branch");
+                        let frame = cx.debug_bounds("composer-frame").expect("composer frame");
                         let composer = cx.debug_bounds("composer-box").expect("composer");
                         let header = cx.debug_bounds("chat-header").expect("header");
                         assert!(cx.debug_bounds("header-title").is_none());
@@ -9688,11 +9663,9 @@ mod state_tests {
                             "history={has_history}, collapsed={collapsed}, expanded={expanded}, pending={pending_create}: project={project:?}, header={header:?}, composer={composer:?}"
                         );
                         assert_eq!(project.left(), composer.left());
-                        assert!(project.bottom() <= composer.top());
-                        assert!(composer.top() - project.bottom() <= px(12.));
+                        assert!(project.bottom() <= frame.top());
+                        assert!(frame.top() - project.bottom() <= px(12.));
                         assert!(project.right() <= composer.right());
-                        assert!(branch.right() <= composer.right());
-                        assert!((branch.center().y - project.center().y).abs() <= px(0.5));
                         assert!(composer.size.height > px(0.));
                         if expanded {
                             assert!(
@@ -9822,7 +9795,6 @@ mod state_tests {
             chat.booting = false;
             chat.trust_prompts = false;
             chat.project_label = "A long project name that must fit beside its branch".into();
-            chat.branch_label = Some("(feature/a-long-branch-name-that-must-also-fit)".into());
             chat.sidebar
                 .update(cx, |sidebar, _| sidebar.reset_persisted_for_test());
             chat
@@ -9845,15 +9817,15 @@ mod state_tests {
                     });
                     cx.run_until_parked();
                     let project = cx.debug_bounds("root-picker").expect("project");
-                    let branch = cx.debug_bounds("project-branch").expect("branch");
+                    let frame = cx.debug_bounds("composer-frame").expect("frame");
                     let composer = cx.debug_bounds("composer-box").expect("composer");
                     assert_eq!(project.left(), composer.left());
                     assert!(
-                        project.right() <= composer.right() && branch.right() <= composer.right(),
-                        "history={has_history}, collapsed={collapsed}, expanded={expanded}: project={project:?}, branch={branch:?}, composer={composer:?}"
+                        project.right() <= composer.right(),
+                        "history={has_history}, collapsed={collapsed}, expanded={expanded}: project={project:?}, composer={composer:?}"
                     );
-                    assert!(project.bottom() <= composer.top());
-                    assert!(composer.top() - project.bottom() <= px(12.));
+                    assert!(project.bottom() <= frame.top());
+                    assert!(frame.top() - project.bottom() <= px(12.));
                     assert!(composer.size.height > px(0.));
                     assert!(composer.bottom() <= px(480.));
                     assert!(cx.debug_bounds("header-title").is_none());
@@ -9877,7 +9849,6 @@ mod state_tests {
     fn collapsed_sidebar_header_toolbar(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(true));
         let (chat, cx) = chat_window(cx, |this, cx| {
-            this.branch_label = Some("(main)".into());
             this.selected_session = Some("s1".into());
             this.sessions = vec![summary("s1", "One")];
             this.sync_sidebar(cx);
@@ -10494,7 +10465,7 @@ mod state_tests {
         });
         let composer = cx.update(|_, app| chat.read(app).composer.clone().unwrap());
         let composer_focus = cx.update(|_, app| composer.read(app).focus_handle(app));
-        for (tabs, tab_index, new_task) in [("tab tab", 3, false), ("tab tab tab tab", 5, true)] {
+        for (tab_index, new_task) in [(3, false), (5, true)] {
             for key in ["enter", "space"] {
                 chat.update(cx, |this, cx| {
                     this.selected_session = Some("s1".to_string());
@@ -10510,7 +10481,18 @@ mod state_tests {
                 composer.update(cx, |input, cx| input.set_text("Unsent draft", cx));
                 cx.run_until_parked();
                 cx.update(|window, app| window.focus(&composer_focus, app));
-                cx.simulate_keystrokes(tabs);
+                // Walk the real tab order: the composer's own controls come
+                // before the sidebar's.
+                for _ in 0..8 {
+                    cx.simulate_keystrokes("tab");
+                    if cx.update(|window, app| {
+                        window
+                            .focused(app)
+                            .is_some_and(|focus| focus.tab_index == tab_index)
+                    }) {
+                        break;
+                    }
+                }
                 let button_focus = cx.update(|window, app| window.focused(app).unwrap());
                 assert_eq!(button_focus.tab_index, tab_index, "Tab reaches the button");
                 cx.simulate_keystrokes("shift-tab");
@@ -10578,7 +10560,18 @@ mod state_tests {
             chat.update(cx, |this, cx| this.set_sidebar_collapsed(true, cx));
             cx.run_until_parked();
             cx.update(|window, app| window.focus(&composer_focus, app));
-            cx.simulate_keystrokes("tab");
+            // Past the composer's own controls to the mark, which holds the
+            // search field's place in the tab order.
+            for _ in 0..8 {
+                cx.simulate_keystrokes("tab");
+                if cx.update(|window, app| {
+                    window
+                        .focused(app)
+                        .is_some_and(|focus| focus.tab_index == 2)
+                }) {
+                    break;
+                }
+            }
             assert!(!cx.update(|window, _| composer_focus.is_focused(window)));
 
             // A keyboard click lands on the key's release.
@@ -12339,28 +12332,6 @@ mod state_tests {
     }
 
     #[gpui::test]
-    fn test_usage_poller_follows_the_selected_session(cx: &mut TestAppContext) {
-        cx.executor().allow_parking();
-        let screen = screen(cx);
-        screen.update(cx, |this, cx| {
-            this.start_usage_poller("s1".to_string(), cx);
-            assert_eq!(this.usage_poller_session.as_deref(), Some("s1"));
-            let first = this.usage_poller_generation;
-            // Same session: the running poller is kept.
-            this.start_usage_poller("s1".to_string(), cx);
-            assert_eq!(this.usage_poller_generation, first);
-            // A run on another session that is not on screen gets none.
-            this.start_usage_poller("s2".to_string(), cx);
-            assert_eq!(this.usage_poller_session.as_deref(), Some("s1"));
-            // Once that session is selected, its run replaces the poller.
-            this.selected_session = Some("s2".to_string());
-            this.start_usage_poller("s2".to_string(), cx);
-            assert_eq!(this.usage_poller_session.as_deref(), Some("s2"));
-            assert_ne!(this.usage_poller_generation, first);
-        });
-    }
-
-    #[gpui::test]
     fn test_second_mic_click_while_opening_is_ignored(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let screen = screen(cx);
@@ -12871,6 +12842,7 @@ mod state_tests {
                     project_root: Some("/work/alpha".to_string()),
                     model: None,
                     active_runs: HashMap::from([("s2".to_string(), "run-2".to_string())]),
+                    compacting_sessions: Vec::new(),
                 }),
                 cx,
             );
@@ -12954,6 +12926,8 @@ mod state_tests {
                 steer: false,
                 queue_id: None,
                 attachments: vec![stored.into()],
+                expected_settings: None,
+                action: None,
             },
             send: UnresolvedSend {
                 backend: chat.backend.clone(),
@@ -12962,6 +12936,7 @@ mod state_tests {
                 text: text.into(),
                 attachments: drafts,
                 from_composer: true,
+                queue_edit_restore: None,
             },
             fence: uploads::UploadFence::default(),
         });
@@ -16471,10 +16446,7 @@ mod state_tests {
             assert_eq!(chat.turn_worked.get("call"), Some(&Duration::from_secs(13)));
             assert!(!chat.chunk_open(1));
             assert!(!chat.chunk_open(3));
-            assert_eq!(
-                chat.turns.chunk(1).unwrap().state(false),
-                Some(crate::ui::chat::step::StepState::Failed)
-            );
+            assert_eq!(chat.turns.chunk(1).unwrap().state(false), None);
             assert_eq!(
                 chat.turns.chunk(3).unwrap().state(false),
                 Some(crate::ui::chat::step::StepState::Stopped)
@@ -16485,8 +16457,11 @@ mod state_tests {
             );
         });
         cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("activity-status-call").is_none(),
+            "a failed tool call does not stamp the folded chunk header as failed"
+        );
         for selector in [
-            "activity-status-call",
             "activity-status-later",
             "timeline-row-a1",
             "timeline-row-failure",
@@ -16761,27 +16736,27 @@ mod state_tests {
         };
 
         // Ctrl-W j leaves the composer for its button row, on the first
-        // control, with the keyboard on application Vim's focus proxy.
+        // control (`+`), with the keyboard on application Vim's focus proxy.
         cx.update(|window, app| window.focus(&composer_focus, app));
         cx.simulate_keystrokes("ctrl-w j");
         assert_eq!(
             row(cx),
             (
                 ChatRegion::Controls,
-                Some(ComposerControl::Model),
+                Some(ComposerControl::Add),
                 Some(application_focus.clone())
             )
         );
 
-        // A counted `l` walks right, and `h` back.
+        // A counted `l` walks right (Add -> Model -> Integrations -> Mode), and `h` back.
         cx.simulate_keystrokes("3 l");
-        assert_eq!(row(cx).1, Some(ComposerControl::Attachments));
-        cx.simulate_keystrokes("h");
         assert_eq!(row(cx).1, Some(ComposerControl::Mode));
+        cx.simulate_keystrokes("h");
+        assert_eq!(row(cx).1, Some(ComposerControl::Integrations));
 
-        // Enter opens the model chip's panel; closing it returns to the row
+        // Enter on Model opens its panel; closing it returns to the row
         // on the same control.
-        cx.simulate_keystrokes("g g enter");
+        cx.simulate_keystrokes("g g l enter");
         cx.update(|_window, app| {
             assert_eq!(chat.read(app).popup.open_key(), Some(&ChatPopup::Model));
         });
@@ -16800,7 +16775,7 @@ mod state_tests {
         cx.simulate_keystrokes("G ctrl-w k");
         assert_eq!(row(cx).2, Some(composer_focus.clone()));
         cx.simulate_keystrokes("ctrl-w j");
-        assert_eq!(row(cx).1, Some(ComposerControl::Attachments));
+        assert_eq!(row(cx).1, Some(ComposerControl::Mode));
         cx.simulate_keystrokes("ctrl-w h");
         assert_eq!(row(cx).0, ChatRegion::Sidebar);
         cx.simulate_keystrokes("ctrl-w l");
@@ -16808,17 +16783,18 @@ mod state_tests {
             row(cx),
             (
                 ChatRegion::Controls,
-                Some(ComposerControl::Attachments),
+                Some(ComposerControl::Mode),
                 Some(application_focus)
             )
         );
 
-        // Dictation joins the row only when transcription is available.
+        // Dictation joins the row (between Model and Integrations) when
+        // transcription is available, derived purely without render side effects.
         chat.update(cx, |chat, cx| {
             chat.audio_caps.transcription = true;
             cx.notify();
         });
-        cx.simulate_keystrokes("G");
+        cx.simulate_keystrokes("g g 2 l");
         assert_eq!(row(cx).1, Some(ComposerControl::Dictate));
     }
 
@@ -17429,8 +17405,26 @@ mod state_tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("activity-summary-call").is_some());
         assert!(
+            cx.debug_bounds("activity-status-call").is_none(),
+            "an individual tool failure does not surface a failed badge on the folded header"
+        );
+
+        chat.update(cx, |chat, cx| {
+            chat.apply_incoming_item(
+                "s1",
+                AgentTimelineItem {
+                    status: Some("cancelled".to_string()),
+                    ..item("call", "tool", None)
+                },
+                cx,
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("activity-summary-call").is_some());
+        assert!(
             cx.debug_bounds("activity-status-call").is_some(),
-            "a real failure is not hidden by the summary"
+            "a stopped outcome is not hidden by the summary"
         );
 
         cx.simulate_resize(gpui::size(px(640.), px(800.)));
@@ -17990,6 +17984,7 @@ mod state_tests {
                     text: "original draft".into(),
                     attachments: vec![],
                     from_composer: true,
+                    queue_edit_restore: None,
                 },
                 Err(crate::backend::HostFailure::new(
                     "host-disconnected",
@@ -18117,6 +18112,7 @@ mod state_tests {
                             text: "original draft".into(),
                             attachments: vec![],
                             from_composer: true,
+                            queue_edit_restore: None,
                         },
                         Err(failure),
                         cx,
@@ -18180,6 +18176,7 @@ mod state_tests {
                     text: "already admitted original message".into(),
                     from_composer: true,
                     attachments: vec![DraftAttachment::for_test(50, "image.png", true)],
+                    queue_edit_restore: None,
                 }, Err(format!("Send outcome unknown ({id}). Reload this task before sending again; it may already be running.").into()), cx);
                 assert_eq!(composer.read(cx).text_ref(), draft);
                 assert!(chat.draft_attachments.is_empty());
@@ -18220,6 +18217,7 @@ mod state_tests {
                     text: "older".into(),
                     attachments: drafts,
                     from_composer: true,
+                    queue_edit_restore: None,
                 },
             );
             this.remove_session("s1", cx);
@@ -18259,6 +18257,7 @@ mod state_tests {
                     text: "keep".into(),
                     attachments: vec![],
                     from_composer: true,
+                    queue_edit_restore: None,
                 },
             );
             this.backend = Arc::new(AgentBackend::for_remote_test("execution-b").unwrap());
@@ -18289,6 +18288,7 @@ mod state_tests {
                     text: "original message".into(),
                     from_composer: true,
                     attachments: vec![DraftAttachment::for_test(50, "image.png", true)],
+                    queue_edit_restore: None,
                 },
             );
             chat.apply_send_receipt("send-original", None, cx);
@@ -18331,6 +18331,7 @@ mod state_tests {
                         text: "original draft".into(),
                         attachments: vec![],
                         from_composer: true,
+                        queue_edit_restore: None,
                     },
                 );
                 assert!(chat.unresolved_sends["original"].awaiting_receipt());
@@ -18898,8 +18899,15 @@ mod state_tests {
                     this.selected_session = Some(selected.into());
                     composer.update(cx, |input, cx| input.set_text(draft, cx));
                     this.send_resolved_skill(
-                        "s1",
-                        "/review changes",
+                        action_intents::SkillIntent {
+                            origin_session: "s1".into(),
+                            invocation: "/review changes".into(),
+                            attachments: Vec::new(),
+                            model: None,
+                            vision_capable: false,
+                            context_limit: None,
+                            expected_settings: None,
+                        },
                         "expanded review instructions".into(),
                         cx,
                     );
@@ -19088,6 +19096,7 @@ mod state_tests {
                         text: "original".into(),
                         attachments: vec![DraftAttachment::for_test(1, "original.png", false)],
                         from_composer: true,
+                        queue_edit_restore: None,
                     },
                     Err("failed".into()),
                     cx,

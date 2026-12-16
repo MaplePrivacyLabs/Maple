@@ -33,6 +33,11 @@ pub(super) const DEFAULT_AGENT_SESSION_TITLE: &str = "New task";
 pub(super) const ACP_SESSION_FALLBACK_TITLE: &str = "Maple ACP";
 /// Why `/compact` did nothing: the history is all recent enough to keep.
 pub const NOTHING_TO_COMPACT_ERROR: &str = "There is nothing to compact yet";
+/// Why `/compact` refused to start: a manual compaction is already in progress.
+pub const ALREADY_COMPACTING_ERROR: &str = "This task is already compacting";
+/// Why a send or surface prompt was refused while manual `/compact` runs.
+pub(super) const COMPACTING_BUSY_ERROR: &str =
+    "This task is compacting; wait for it to finish before sending";
 const HISTORY_PREPARATION_BUDGET: Duration = Duration::from_secs(5);
 /// What a controller on an older build hears when it switches web access
 /// for one task: it is one switch for all tasks now.
@@ -631,10 +636,12 @@ impl AgentRuntimeHandle {
         let _signed_in = maple_api_session.active_lease().await?;
         let row = self
             .store()?
-            .update(&session_id, |row| {
+            .update_transactional(&session_id, |row| {
                 row.title = title;
                 row.title_user_set = true;
+                true
             })?
+            .map(|(row, _)| row)
             .ok_or_else(|| format!("Failed to rename Agent task: {session_id} was not found"))?;
         let summary = row.summary();
         emit_agent_event(
@@ -667,8 +674,11 @@ impl AgentRuntimeHandle {
         let summary = tokio::task::spawn_blocking(move || {
             let action = || {
                 store
-                    .update(&task, |row| row.state = state)?
-                    .map(|row| row.summary())
+                    .update_transactional(&task, |row| {
+                        row.state = state;
+                        true
+                    })?
+                    .map(|(row, _)| row.summary())
                     .ok_or_else(|| format!("Failed to load Agent task: {task} was not found"))
             };
             if state != AgentTaskState::Active
@@ -747,9 +757,10 @@ impl AgentRuntimeHandle {
                     let action = || {
                         let mut count = 0;
                         for task in batch.task_ids {
-                            if let Some(row) =
-                                tasks.update(&task, |row| row.state = AgentTaskState::Archived)?
-                            {
+                            if let Some((row, _)) = tasks.update_transactional(&task, |row| {
+                                row.state = AgentTaskState::Archived;
+                                true
+                            })? {
                                 emit_agent_event(
                                     &events,
                                     AgentServiceEvent::SessionUpdated {
@@ -802,7 +813,99 @@ impl AgentRuntimeHandle {
         Err(WEB_SWITCH_MOVED.into())
     }
 
+    /// Current opaque incarnation token of this account's open store.
+    pub fn store_incarnation(&self) -> Result<String, String> {
+        Ok(self.store()?.incarnation())
+    }
+
+    /// Update a task's configuration resource under uniform Strict Optimistic
+    /// Concurrency. Takes neither `service.state.lifecycle` nor
+    /// `runtime.sessions`, and executes the commit, bypass-turn invalidation,
+    /// and `SessionUpdated` broadcast inside a host-owned task so caller
+    /// cancellation never leaves persisted state, live enforcement, and event
+    /// subscribers out of sync.
+    pub async fn update_task_settings(
+        &self,
+        request: super::AgentUpdateTaskSettingsRequest,
+    ) -> Result<super::AgentUpdateTaskSettingsResult, String> {
+        self.verify_generation().await?;
+        self.ensure_accepting_new_work()?;
+        let session_id = session_id_argument(&request.session_id)?;
+        let request = super::AgentUpdateTaskSettingsRequest {
+            session_id: session_id.clone(),
+            ..request
+        };
+        let store = self.store()?;
+        let handle = self.clone();
+        tokio::spawn(async move {
+            let result = store.update_task_settings(request).await?;
+            if let super::AgentUpdateTaskSettingsResult::Applied {
+                ref snapshot,
+                ref session,
+            } = result
+            {
+                if snapshot.settings.permission_mode != super::AgentPermissionMode::FullAccess
+                    && let Ok(Some(runtime)) = handle.current_runtime().await
+                {
+                    runtime
+                        .external_agents
+                        .invalidate_bypass_turns(&session_id)
+                        .await;
+                }
+                emit_agent_event(
+                    &handle.service.host.events,
+                    AgentServiceEvent::SessionUpdated {
+                        session_id,
+                        run_id: None,
+                        session: session.clone(),
+                    },
+                );
+            }
+            Ok::<_, String>(result)
+        })
+        .await
+        .map_err(|error| format!("Task settings update did not complete: {error}"))?
+    }
+
+    /// Resolve an uncertain (timed-out or disconnected) task settings write via
+    /// conditional revision retirement. If `(expected_incarnation,
+    /// lost_base_revision)` still matches the task's stored revision, the host
+    /// advances `configRevision` by one without changing settings so any
+    /// delayed write fails Strict CAS.
+    pub async fn resolve_task_settings_change(
+        &self,
+        request: super::AgentResolveTaskSettingsRequest,
+    ) -> Result<super::AgentResolveTaskSettingsResult, String> {
+        self.verify_generation().await?;
+        self.ensure_accepting_new_work()?;
+        let session_id = session_id_argument(&request.session_id)?;
+        let request = super::AgentResolveTaskSettingsRequest {
+            session_id: session_id.clone(),
+            ..request
+        };
+        let store = self.store()?;
+        let handle = self.clone();
+        tokio::spawn(async move {
+            let result = store.resolve_task_settings_change(request).await?;
+            if result.retired {
+                emit_agent_event(
+                    &handle.service.host.events,
+                    AgentServiceEvent::SessionUpdated {
+                        session_id,
+                        run_id: None,
+                        session: result.session.clone(),
+                    },
+                );
+            }
+            Ok::<_, String>(result)
+        })
+        .await
+        .map_err(|error| format!("Task settings resolution did not complete: {error}"))?
+    }
+
     /// Set what a task may do without asking, from its next tool call.
+    /// Legacy local setter; routes through `TaskGate` and increments
+    /// `configRevision` so Strict CAS callers stay coherent.
     pub async fn set_session_permission_mode(
         &self,
         request: AgentSetSessionPermissionModeRequest,
@@ -810,24 +913,34 @@ impl AgentRuntimeHandle {
         self.verify_generation().await?;
         self.ensure_accepting_new_work()?;
         let session_id = session_id_argument(&request.session_id)?;
-        let row = self
-            .store()?
-            .update(&session_id, |row| row.set_permission_mode(request.mode))?
-            .ok_or_else(|| format!("Failed to load Agent task: {session_id} was not found"))?;
-        if let Some(runtime) = self.current_runtime().await? {
-            runtime.set_permission_mode(&session_id, request.mode).await;
-        }
-        // Every window showing the task follows, here and on paired computers.
-        let summary = row.summary();
-        emit_agent_event(
-            &self.service.host.events,
-            AgentServiceEvent::SessionUpdated {
-                session_id,
-                run_id: None,
-                session: summary.clone(),
-            },
-        );
-        Ok(summary)
+        let store = self.store()?;
+        let handle = self.clone();
+        tokio::spawn(async move {
+            let row = store
+                .set_permission_mode_unconditional(session_id.clone(), request.mode)
+                .await?;
+            if request.mode != super::AgentPermissionMode::FullAccess
+                && let Ok(Some(runtime)) = handle.current_runtime().await
+            {
+                runtime
+                    .external_agents
+                    .invalidate_bypass_turns(&session_id)
+                    .await;
+            }
+            // Every window showing the task follows, here and on paired computers.
+            let summary = row.summary();
+            emit_agent_event(
+                &handle.service.host.events,
+                AgentServiceEvent::SessionUpdated {
+                    session_id,
+                    run_id: None,
+                    session: summary.clone(),
+                },
+            );
+            Ok::<_, String>(summary)
+        })
+        .await
+        .map_err(|error| format!("Task permission update did not complete: {error}"))?
     }
 
     /// Delete a task, its history and its attachments. Refused while it runs.
@@ -836,8 +949,12 @@ impl AgentRuntimeHandle {
         let session_id = session_id_argument(&session_id)?;
         let runtime = self.current_runtime().await?;
         if let Some(runtime) = &runtime {
-            if runtime.runs.is_running(&session_id) {
-                return Err("Stop the running agent before deleting this task".to_string());
+            if runtime.runs.is_busy(&session_id) {
+                return Err(if runtime.runs.is_running(&session_id) {
+                    "Stop the running agent before deleting this task".to_string()
+                } else {
+                    "Wait for compaction to finish before deleting this task".to_string()
+                });
             }
             runtime.unload_task(&session_id).await?;
             // Its external agents end with it, before its history goes.
@@ -914,14 +1031,13 @@ impl AgentRuntimeHandle {
             .map_err(|error| format!("Agent image attachment task failed: {error}"))?
     }
 
-    /// Compact a task's history now (`/compact`). The caller reloads the
-    /// task afterwards.
+    /// Compact a task's history now (`/compact`). Registered in the shared
+    /// task scheduler so concurrent sends, deletes, unloads, and second
+    /// compactions are excluded atomically, and broadcast via `RuntimeStatus`.
     pub async fn compact_session(&self, session_id: String) -> Result<(), String> {
         self.ensure_accepting_new_work()?;
         let runtime = self.runtime().await?;
-        if runtime.runs.is_running(&session_id) {
-            return Err("This Agent task is already running".to_string());
-        }
+        let guard = runtime.begin_manual_compaction(&session_id)?;
         let row = runtime
             .store
             .get(&session_id)?
@@ -934,10 +1050,14 @@ impl AgentRuntimeHandle {
                 runtime.task_session(&row, model).await?
             }
         };
-        match session.compact(None).await {
+        guard.attach_session(session.clone());
+        match super::runs::until_stopped(&session, guard.stopped(), session.compact(None)).await {
             Ok(_) => {}
             Err(pi_coding_agent::AgentSessionError::NothingToCompact) => {
                 return Err(NOTHING_TO_COMPACT_ERROR.to_string());
+            }
+            Err(_) if guard.stopped().is_cancelled() => {
+                return Err("Compaction was cancelled".to_string());
             }
             Err(error) => return Err(format!("Compaction failed: {error}")),
         }
@@ -952,6 +1072,7 @@ impl AgentRuntimeHandle {
                 },
             );
         }
+        drop(guard);
         Ok(())
     }
 }

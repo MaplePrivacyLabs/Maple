@@ -15,7 +15,11 @@ use zeroize::Zeroizing;
 use super::{AccountId, Durability, Store, StoreError, StoreResult, tasks};
 
 mod oauth;
+mod sandbox;
 pub use oauth::McpOAuthCredentials;
+pub use sandbox::{
+    SandboxProviderCredentials, SandboxProviderKind, SandboxProviderResource, SandboxResourceUpsert,
+};
 
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
 // Match the host's bounded 160 MiB request envelope, which admits image-heavy
@@ -25,6 +29,12 @@ const MAX_MCP_SERVERS: usize = 256;
 const MAX_SECRET_BYTES: usize = 64 * 1024;
 const MAX_REMOTE_PEERS: usize = 64;
 const MAX_ATTEMPTS: usize = 4096;
+/// Sentinel fingerprint written by [`Store::resolve_or_seal_send`] when an
+/// uncertain send identity has never been reserved. Because it is 20 bytes and
+/// real send fingerprints are 32-byte SHA-256 digests, any late `reserve_send`
+/// with the same identity hits `StoreError::Conflict` and can never dispatch.
+const SEALED_SEND_FINGERPRINT: &[u8] = b"maple.send.sealed.v1";
+const SEALED_SEND_RESULT: &str = r#"{"sealed":true}"#;
 
 type StoredSendReceipt = (i64, Vec<u8>, String, Option<String>, bool);
 
@@ -92,11 +102,39 @@ pub struct CredentialTokens {
     pub refresh_token: Option<SecretString>,
 }
 
+/// Whether persisted OpenSecret tokens belong to an ordinary user session or
+/// a headless managed cloud sandbox host (`managed_work_host` audience + PoP).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialAuthKind {
+    #[default]
+    User,
+    ManagedWorkHost,
+}
+
+impl CredentialAuthKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::ManagedWorkHost => "managed_work_host",
+        }
+    }
+
+    pub fn parse(value: &str) -> StoreResult<Self> {
+        match value {
+            "user" => Ok(Self::User),
+            "managed_work_host" => Ok(Self::ManagedWorkHost),
+            _ => Err(StoreError::InvalidData),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct StoredCredentials {
     pub owner: CredentialOwner,
     pub user_id: String,
     pub api_url: String,
+    pub auth_kind: CredentialAuthKind,
     pub tokens: CredentialTokens,
     pub updated_ms: i64,
 }
@@ -318,21 +356,22 @@ impl Store {
                 if !matches { return Err(StoreError::Conflict); }
             }
             let record = tx.query_row(
-                "SELECT c.account_id,c.session_id,c.revision,a.user_id,c.api_url,c.access_token,c.refresh_token,c.updated_ms \
+                "SELECT c.account_id,c.session_id,c.revision,a.user_id,c.api_url,c.auth_kind,c.access_token,c.refresh_token,c.updated_ms \
                  FROM credentials c JOIN accounts a ON a.id=c.account_id \
                  WHERE c.slot=1 AND c.api_url=?1 AND ((?2 IS NULL AND a.deleting_ms IS NULL AND a.deletion_phase IS NULL) \
                  OR (a.id=?2 AND a.deletion_phase='pending_server' AND a.deletion_generation=?3 AND a.deleting_ms IS NOT NULL))",
                 params![api_url,pending.map(|(account,_)|account.0),pending.map(|(_,generation)|generation)], |row| {
                     Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?,
-                        row.get::<_, String>(3)?,row.get::<_, String>(4)?,Zeroizing::new(row.get::<_, Vec<u8>>(5)?),
-                        Zeroizing::new(row.get::<_, Vec<u8>>(6)?),row.get::<_, i64>(7)?))
+                        row.get::<_, String>(3)?,row.get::<_, String>(4)?,row.get::<_, String>(5)?,
+                        Zeroizing::new(row.get::<_, Vec<u8>>(6)?),
+                        Zeroizing::new(row.get::<_, Vec<u8>>(7)?),row.get::<_, i64>(8)?))
                 },
             ).optional()?;
-            record.map(|(account,session_id,revision,user_id,api_url,access,refresh,updated_ms)| {
+            record.map(|(account,session_id,revision,user_id,api_url,auth_kind,access,refresh,updated_ms)| {
                 Ok(StoredCredentials {
                     owner: CredentialOwner { account: AccountId(account), session_id,
                         revision: revision.try_into().map_err(|_| StoreError::InvalidData)? },
-                    user_id, api_url, tokens: CredentialTokens {
+                    user_id, api_url, auth_kind: CredentialAuthKind::parse(&auth_kind)?, tokens: CredentialTokens {
                         access_token: secret_from_owned_bytes(access)?, refresh_token: if refresh.is_empty() { None } else { Some(secret_from_owned_bytes(refresh)?) },
                     }, updated_ms,
                 })
@@ -353,9 +392,35 @@ impl Store {
         tokens: &CredentialTokens,
         updated_ms: i64,
     ) -> StoreResult<CredentialOwner> {
+        self.replace_credentials_with_kind(
+            expected,
+            account,
+            api_url,
+            CredentialAuthKind::User,
+            session_id,
+            revision,
+            tokens,
+            updated_ms,
+        )
+    }
+
+    /// Install a validated sign-in with an explicit auth kind (`user` or `managed_work_host`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn replace_credentials_with_kind(
+        &self,
+        expected: Option<&CredentialOwner>,
+        account: AccountId,
+        api_url: &str,
+        auth_kind: CredentialAuthKind,
+        session_id: &str,
+        revision: u64,
+        tokens: &CredentialTokens,
+        updated_ms: i64,
+    ) -> StoreResult<CredentialOwner> {
         let replacement = CredentialReplacement {
             account,
             api_url,
+            auth_kind,
             session_id,
             revision,
             tokens,
@@ -402,6 +467,7 @@ impl Store {
         let replacement = CredentialReplacement {
             account: expected.account,
             api_url,
+            auth_kind: CredentialAuthKind::User,
             session_id,
             revision,
             tokens,
@@ -497,16 +563,61 @@ impl Store {
     pub fn send_outcome(&self, account: AccountId, id: &str) -> StoreResult<SendOutcome> {
         self.read(|tx| {
             tasks::writable_account(tx, account)?;
-            let result: Option<(Option<String>, bool)> = tx
+            let result: Option<(Vec<u8>, Option<String>, bool)> = tx
                 .query_row(
-                    "SELECT result,interrupted FROM send_receipts WHERE id=?1 AND account_id=?2",
+                    "SELECT fingerprint,result,interrupted FROM send_receipts WHERE id=?1 AND account_id=?2",
                     params![id, account.0],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?;
-            result.map_or(Ok(SendOutcome::Missing), |(result, interrupted)| {
-                decode_outcome(result, interrupted)
-            })
+            match result {
+                None => Ok(SendOutcome::Missing),
+                Some((fingerprint, _, _)) if fingerprint == SEALED_SEND_FINGERPRINT => {
+                    Ok(SendOutcome::Missing)
+                }
+                Some((_, result, interrupted)) => decode_outcome(result, interrupted),
+            }
+        })
+    }
+
+    /// Atomically read an uncertain send receipt or, if the send identity has
+    /// never been reserved, seal that identity against any future late
+    /// `reserve_send` inside a single durable `BEGIN IMMEDIATE` transaction.
+    ///
+    /// Foreign-account identities return `Ok(SendOutcome::Missing)` without
+    /// modifying or revealing the owner's receipt. Repeated calls on an
+    /// already-sealed identity idempotently return `Ok(SendOutcome::Missing)`.
+    pub fn resolve_or_seal_send(
+        &self,
+        account: AccountId,
+        id: &str,
+        now_ms: i64,
+    ) -> StoreResult<SendOutcome> {
+        uuid::Uuid::parse_str(id).map_err(|_| StoreError::InvalidInput)?;
+        self.write(Durability::Durable, |tx| {
+            tasks::writable_account(tx, account)?;
+            let existing: Option<(i64, Vec<u8>, Option<String>, bool)> = tx
+                .query_row(
+                    "SELECT account_id,fingerprint,result,interrupted FROM send_receipts WHERE id=?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?;
+            match existing {
+                Some((owner, _, _, _)) if owner != account.0 => Ok(SendOutcome::Missing),
+                Some((_, fingerprint, _, _)) if fingerprint == SEALED_SEND_FINGERPRINT => {
+                    Ok(SendOutcome::Missing)
+                }
+                Some((_, _, result, interrupted)) => decode_outcome(result, interrupted),
+                None => {
+                    tx.execute(
+                        "INSERT INTO send_receipts(id,account_id,fingerprint,task_uuid,result,interrupted,created_ms) \
+                         VALUES (?1,?2,?3,'',?4,0,?5)",
+                        params![id, account.0, SEALED_SEND_FINGERPRINT, SEALED_SEND_RESULT, now_ms],
+                    )?;
+                    Ok(SendOutcome::Missing)
+                }
+            }
         })
     }
 
@@ -603,6 +714,7 @@ fn secret_from_owned_bytes(mut bytes: Zeroizing<Vec<u8>>) -> StoreResult<SecretS
 struct CredentialReplacement<'a> {
     account: AccountId,
     api_url: &'a str,
+    auth_kind: CredentialAuthKind,
     session_id: &'a str,
     revision: u64,
     tokens: &'a CredentialTokens,
@@ -627,6 +739,7 @@ fn replace_credentials_tx(
     let CredentialReplacement {
         account,
         api_url,
+        auth_kind,
         session_id,
         revision,
         tokens,
@@ -648,8 +761,8 @@ fn replace_credentials_tx(
         && current.session_id == *session_id
         && *revision == current.revision
     {
-        let identical: bool = tx.query_row("SELECT api_url=?1 AND access_token=?2 AND refresh_token=?3 FROM credentials WHERE slot=1",
-            params![api_url,tokens.access_token.expose().as_bytes(),refresh_token_bytes(tokens)],|row|row.get(0))?;
+        let identical: bool = tx.query_row("SELECT api_url=?1 AND auth_kind=?2 AND access_token=?3 AND refresh_token=?4 FROM credentials WHERE slot=1",
+            params![api_url,auth_kind.as_str(),tokens.access_token.expose().as_bytes(),refresh_token_bytes(tokens)],|row|row.get(0))?;
         return if identical {
             Ok(current.clone())
         } else {
@@ -657,11 +770,11 @@ fn replace_credentials_tx(
         };
     }
     tx.execute(
-        "INSERT INTO credentials(slot,account_id,api_url,session_id,revision,access_token,refresh_token,updated_ms) \
-         VALUES (1,?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(slot) DO UPDATE SET \
-         account_id=excluded.account_id,api_url=excluded.api_url,session_id=excluded.session_id,revision=excluded.revision,\
+        "INSERT INTO credentials(slot,account_id,api_url,auth_kind,session_id,revision,access_token,refresh_token,updated_ms) \
+         VALUES (1,?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(slot) DO UPDATE SET \
+         account_id=excluded.account_id,api_url=excluded.api_url,auth_kind=excluded.auth_kind,session_id=excluded.session_id,revision=excluded.revision,\
          access_token=excluded.access_token,refresh_token=excluded.refresh_token,updated_ms=excluded.updated_ms",
-        params![account.0,api_url,session_id,revision_i64(*revision)?,tokens.access_token.expose().as_bytes(),
+        params![account.0,api_url,auth_kind.as_str(),session_id,revision_i64(*revision)?,tokens.access_token.expose().as_bytes(),
             refresh_token_bytes(tokens),updated_ms],
     )?;
     Ok(CredentialOwner {

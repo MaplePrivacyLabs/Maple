@@ -11,7 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
@@ -34,11 +34,11 @@ use super::records::{AGENT_RECORD_ENTRY, AgentRecord};
 use super::{
     ACTIVITY_KEY, AGENT_START_TOOL, AgentSendParams, AgentStartParams, BACKGROUND_RESULT_MESSAGE,
     CatalogEntry, ExternalAgentActivity, ExternalAgentCall, ExternalAgentRegistry, FileChangeEntry,
-    LIVE_ROW_INTERVAL, MAX_ACTIVITY_TODOS, MAX_RESULT_TEXT_CHARS, NOTICE_RESULT_KEY,
-    NOTICE_ROW_KEY, OTHER_PROVIDER, SubagentContext, TURN_END_ENTRY, TodoEntry, activity_result,
-    activity_row_item, background_guidance, completion_guidance, external_run_id, first_line_label,
-    latest_activity_label, lock, max_depth_reached, render_activity, subagent_row_id, tail_bounded,
-    too_many_agents, unix_ms, unknown_agent,
+    LIVE_ROW_INTERVAL, MAX_ACTIVITY_METADATA_CHARS, MAX_ACTIVITY_TEXT_BYTES, MAX_ACTIVITY_TODOS,
+    NOTICE_RESULT_KEY, NOTICE_ROW_KEY, OTHER_PROVIDER, SubagentContext, TURN_END_ENTRY, TodoEntry,
+    activity_result_with_text, activity_row_item, background_guidance, bounded_activity_text,
+    completion_guidance, external_run_id, first_line_label, latest_activity_label, lock,
+    max_depth_reached, render_activity, tail_bounded, too_many_agents, unix_ms, unknown_agent,
 };
 use crate::agent::permissions::{Refusal, card_action};
 use crate::agent::runs::{next_timeline_revision, until_stopped};
@@ -77,6 +77,9 @@ impl ExternalAgentRegistry {
             .find_native_by_child_id(&call.session_id)
             .await
             .ok_or("Parent subagent is closed")?;
+        if native_parent.is_stopping() || native_parent.info().cancel.is_cancelled() {
+            return Err(START_CANCELLED.into());
+        }
         Ok(SubagentParent {
             session: native_parent.session(),
             mcp: root.mcp,
@@ -140,6 +143,7 @@ impl ExternalAgentRegistry {
             if call.cancel_token.is_cancelled() || self.host.lifetime.is_cancelled() {
                 return Err(START_CANCELLED.into());
             }
+            let parent_shared = parent_shared_if_running(&sessions, &call)?;
             let session = sessions.entry(call.session_id.clone()).or_default();
             let info = AgentInfo {
                 entry,
@@ -162,12 +166,13 @@ impl ExternalAgentRegistry {
                 ..Default::default()
             };
             let child_id = pending.id().to_owned();
-            let shared = Shared::new(info, activity, child_id);
+            let shared = Shared::new(info, activity, child_id, parent_shared);
             let agent = Arc::new(NativeAgent::spawn(
                 shared,
                 child,
                 Some(pending),
                 permissions,
+                false,
             ));
             session.native.insert(agent_id, Arc::clone(&agent));
             agent
@@ -300,6 +305,7 @@ impl ExternalAgentRegistry {
         if call.cancel_token.is_cancelled() || self.host.lifetime.is_cancelled() {
             return Err(START_CANCELLED.into());
         }
+        let parent_shared = parent_shared_if_running(&sessions, call)?;
         let agents = &mut sessions.entry(call.session_id.clone()).or_default().native;
         let agent = agents.entry(agent_id.to_owned()).or_insert_with(|| {
             let info = AgentInfo {
@@ -316,8 +322,8 @@ impl ExternalAgentRegistry {
                 cancel: self.host.lifetime.child_token(),
                 host: self.host.clone(),
             };
-            let shared = Shared::new(info, activity, child_id);
-            Arc::new(NativeAgent::spawn(shared, child, None, permissions))
+            let shared = Shared::new(info, activity, child_id, parent_shared);
+            Arc::new(NativeAgent::spawn(shared, child, None, permissions, true))
         });
         Ok(Arc::clone(agent))
     }
@@ -500,6 +506,11 @@ struct NativeTurn {
     options: TurnOptions,
 }
 
+/// Activity preview paired with the turn's original, un-truncated response
+/// text so model-facing tool results and background notices spill from the
+/// full response even when the persisted transcript preview is capped.
+pub(super) type TurnSnapshot = (ExternalAgentActivity, Arc<String>);
+
 /// What a caller asks of the subagent's owner.
 enum Command {
     Turn {
@@ -515,7 +526,7 @@ enum Command {
     /// activity it ended with, or the activity as it stands without one.
     Stop {
         turn: Option<u32>,
-        reply: oneshot::Sender<ExternalAgentActivity>,
+        reply: oneshot::Sender<TurnSnapshot>,
     },
     /// Deliver a finished nested background subagent's result to this parent
     /// subagent (queued if mid-turn, or starting a background follow-up turn
@@ -533,7 +544,7 @@ enum Command {
 struct Started {
     number: u32,
     activity: ExternalAgentActivity,
-    ended: Option<oneshot::Receiver<ExternalAgentActivity>>,
+    ended: Option<oneshot::Receiver<TurnSnapshot>>,
 }
 
 /// A handle on a Maple subagent and its owner task.
@@ -557,6 +568,7 @@ impl NativeAgent {
         child: SubagentSession,
         pending: Option<PendingChild>,
         permissions: SubagentApprovalTarget,
+        reconcile_on_start: bool,
     ) -> Self {
         let shared = Arc::new(shared);
         // Each child session gets a fresh target, bound only when its owner starts.
@@ -577,6 +589,7 @@ impl NativeAgent {
             active_tools: active_tools.clone(),
             inbox: commands,
             pending,
+            reconcile_on_start,
             turn: None,
             pending_results: VecDeque::new(),
             reports: JoinSet::new(),
@@ -636,28 +649,47 @@ impl NativeAgent {
         (self.child.clone(), self.active_tools.clone())
     }
 
-    pub(super) fn activity(&self) -> ExternalAgentActivity {
-        self.shared.activity()
+    pub(super) fn activity_with_full_text(&self) -> TurnSnapshot {
+        self.shared.activity_with_full_text()
     }
 
     fn is_working(&self) -> bool {
         lock(&self.shared.view).running.is_some()
     }
 
+    pub(super) fn is_stopping(&self) -> bool {
+        self.shared.is_stopping()
+    }
+
+    /// Hold a stop fence on this subagent and immediately cancel any active
+    /// turn token so it cannot resume LLM/tool/spawn work or wake on late
+    /// child reports while its subtree stops.
+    pub(super) fn begin_stop(&self) -> StopGuard {
+        self.shared.begin_stop()
+    }
+
     /// The subagent's line above the composer, while a turn runs.
     pub(super) fn subagent_row(&self) -> Option<AgentSubagent> {
-        let view = lock(&self.shared.view);
-        let background = view.running?;
+        let (local_background, activity, model) = {
+            let view = lock(&self.shared.view);
+            let background = view.running?;
+            (
+                background,
+                latest_activity_label(&view.activity),
+                view.activity.model.clone(),
+            )
+        };
+        let background = self.shared.is_detached_from_root(local_background);
         Some(AgentSubagent {
-            id: subagent_row_id(&self.info().agent_id),
+            id: self.info().subagent_card_id(),
             task: self.info().task.clone(),
             background,
             elapsed_ms: self.shared.elapsed_ms(),
-            activity: latest_activity_label(&view.activity),
+            activity,
             external: Some(ExternalAgentRef {
                 provider: self.info().provider.clone(),
-                agent_id: self.info().agent_id.clone(),
-                model: view.activity.model.clone(),
+                agent_id: self.info().subagent_card_agent_id(),
+                model,
             }),
         })
     }
@@ -665,8 +697,9 @@ impl NativeAgent {
     /// The row of the turn in progress, as it stands.
     pub(super) fn live_row(&self) -> Option<AgentTimelineItem> {
         let mut item = {
-            let view = lock(&self.shared.view);
+            let mut view = lock(&self.shared.view);
             view.running?;
+            view.sync_activity_text();
             self.shared.row(&view, None)
         };
         self.info().decorate_live_item(&mut item);
@@ -711,27 +744,41 @@ impl NativeAgent {
         };
         // A cancelled call stops its turn. It still waits on `ended`, so the
         // turn's end comes back here rather than to the model as a notice.
-        let activity = tokio::select! {
+        let snapshot = tokio::select! {
             biased;
             () = call.cancel_token.cancelled() => {
                 self.stop(Some(started.number)).await;
                 ended.await
             }
-            activity = &mut ended => activity,
+            snapshot = &mut ended => snapshot,
         };
-        let activity = activity.unwrap_or_else(|_| self.activity());
-        Ok(activity_result(&activity, &completion_guidance(&activity)))
+        let (activity, full_text) = snapshot.unwrap_or_else(|_| self.activity_with_full_text());
+        Ok(activity_result_with_text(
+            &activity,
+            &full_text,
+            &completion_guidance(&activity),
+        ))
+    }
+
+    /// Stop the turn in progress, or only turn `turn`, and wait until it
+    /// ended. The session stays for the next turn. Returns the activity and
+    /// full response text the turn ended with, or the state as it stands
+    /// without one.
+    pub(super) async fn stop_with_full_text(&self, turn: Option<u32>) -> TurnSnapshot {
+        let (reply, stopped) = oneshot::channel();
+        if self.inbox.send(Command::Stop { turn, reply }).is_err() {
+            return self.activity_with_full_text();
+        }
+        stopped
+            .await
+            .unwrap_or_else(|_| self.activity_with_full_text())
     }
 
     /// Stop the turn in progress, or only turn `turn`, and wait until it
     /// ended. The session stays for the next turn. Returns the activity the
     /// turn ended with, or the activity as it stands without one.
     pub(super) async fn stop(&self, turn: Option<u32>) -> ExternalAgentActivity {
-        let (reply, stopped) = oneshot::channel();
-        if self.inbox.send(Command::Stop { turn, reply }).is_err() {
-            return self.activity();
-        }
-        stopped.await.unwrap_or_else(|_| self.activity())
+        self.stop_with_full_text(turn).await.0
     }
 
     pub(super) async fn flush(&self) -> Result<(), String> {
@@ -814,7 +861,11 @@ impl SubagentApprovalTarget {
         };
         let (row, row_id) = {
             let view = lock(&anchor.view);
-            view.running?;
+            if self.root_row.is_none() {
+                view.running?;
+            } else if view.row_id.is_empty() || view.activity.turns == 0 {
+                return None;
+            }
             (
                 anchor.live_identity(view.activity.turns),
                 view.row_id.clone(),
@@ -885,22 +936,69 @@ impl SubagentApprovalTarget {
     }
 }
 
+/// Keeps a parent subagent from spawning new children or waking on late
+/// background reports while a stop traverses its subtree.
+pub(super) struct StopGuard {
+    shared: Arc<Shared>,
+}
+
+impl Drop for StopGuard {
+    fn drop(&mut self) {
+        self.shared.stop_depth.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Verify the calling parent subagent (`depth >= 1`) is still open and not
+/// stopping/cancelled, and return a weak handle to its `Shared` state for
+/// tracking whether nested children are detached from the root desktop run.
+fn parent_shared_if_running(
+    sessions: &HashMap<String, super::SessionAgents>,
+    call: &ExternalAgentCall,
+) -> Result<Option<Weak<Shared>>, String> {
+    if call.subagent.depth == 0 {
+        return Ok(None);
+    }
+    let Some(parent) = sessions
+        .values()
+        .flat_map(|session| session.native.values())
+        .find(|agent| agent.child_id() == call.session_id)
+    else {
+        return Err(START_CANCELLED.into());
+    };
+    if parent.is_stopping() || parent.info().cancel.is_cancelled() {
+        return Err(START_CANCELLED.into());
+    }
+    Ok(Some(Arc::downgrade(&parent.shared)))
+}
+
 /// What the owner, the session's events and callers share: who the subagent
 /// is, and what it is doing.
 struct Shared {
     info: Arc<AgentInfo>,
     child_id: String,
+    parent: Option<Weak<Shared>>,
+    stop_depth: AtomicUsize,
+    active_turn_stop: Mutex<Option<CancellationToken>>,
     view: Mutex<NativeView>,
 }
 
 struct NativeView {
     activity: ExternalAgentActivity,
+    /// Full, un-truncated text of the latest turn's response. `activity.text`
+    /// keeps a 512 KiB preview for transcript persistence; tool results and
+    /// background notices spill from `full_text`.
+    full_text: String,
+    /// True while streamed deltas past `MAX_ACTIVITY_TEXT_BYTES` have not yet
+    /// been re-bounded into `activity.text` (deferred until repaint/read to
+    /// avoid O(N^2) middle-truncation on every token).
+    activity_text_dirty: bool,
     /// The row of the latest turn: the tool call that started it.
     row_id: String,
     /// Whether a turn runs, and whether in the background.
     running: Option<bool>,
     revision: u64,
     last_update: Option<Instant>,
+    last_emitted_activity: Option<String>,
     streaming_text: bool,
     reply_error: Option<String>,
     tool_args: HashMap<String, Value>,
@@ -909,16 +1007,28 @@ struct NativeView {
 }
 
 impl Shared {
-    fn new(info: AgentInfo, activity: ExternalAgentActivity, child_id: String) -> Self {
+    fn new(
+        info: AgentInfo,
+        activity: ExternalAgentActivity,
+        child_id: String,
+        parent: Option<Weak<Shared>>,
+    ) -> Self {
+        let full_text = activity.text.clone();
         Self {
             info: Arc::new(info),
             child_id,
+            parent,
+            stop_depth: AtomicUsize::new(0),
+            active_turn_stop: Mutex::new(None),
             view: Mutex::new(NativeView {
                 activity,
+                full_text,
+                activity_text_dirty: false,
                 row_id: String::new(),
                 running: None,
                 revision: 0,
                 last_update: None,
+                last_emitted_activity: None,
                 streaming_text: false,
                 reply_error: None,
                 tool_args: HashMap::new(),
@@ -928,8 +1038,52 @@ impl Shared {
         }
     }
 
+    /// Whether this subagent's turn is detached from the top-level desktop run
+    /// (either started with `background: true`, or running under a background
+    /// ancestor) so depth-0 finishing does not evict it from the `Subagents`
+    /// card.
+    fn is_detached_from_root(&self, local_background: bool) -> bool {
+        if local_background {
+            return true;
+        }
+        let Some(parent) = self.parent.as_ref().and_then(Weak::upgrade) else {
+            return false;
+        };
+        let parent_bg = lock(&parent.view).running.unwrap_or(true);
+        parent.is_detached_from_root(parent_bg)
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.stop_depth.load(Ordering::Acquire) > 0
+    }
+
+    fn begin_stop(self: &Arc<Self>) -> StopGuard {
+        let active = lock(&self.active_turn_stop);
+        self.stop_depth.fetch_add(1, Ordering::AcqRel);
+        if let Some(stop) = active.as_ref() {
+            stop.cancel();
+        }
+        drop(active);
+        StopGuard {
+            shared: Arc::clone(self),
+        }
+    }
+
+    fn current_row_id(&self) -> Option<String> {
+        let row_id = lock(&self.view).row_id.clone();
+        (!row_id.is_empty()).then_some(row_id)
+    }
+
     fn activity(&self) -> ExternalAgentActivity {
-        lock(&self.view).activity.clone()
+        let mut view = lock(&self.view);
+        view.sync_activity_text();
+        view.activity.clone()
+    }
+
+    fn activity_with_full_text(&self) -> TurnSnapshot {
+        let mut view = lock(&self.view);
+        view.sync_activity_text();
+        (view.activity.clone(), Arc::new(view.full_text.clone()))
     }
 
     fn elapsed_ms(&self) -> u64 {
@@ -959,10 +1113,13 @@ impl Shared {
     ) -> u32 {
         let mut view = lock(&self.view);
         view.activity = activity;
+        view.full_text.clear();
+        view.activity_text_dirty = false;
         let number = view.activity.turns;
         view.row_id =
             row_id.unwrap_or_else(|| format!("external-{}-turn-{number}", self.info.agent_id));
         view.running = Some(background);
+        view.last_emitted_activity = None;
         view.streaming_text = false;
         view.reply_error = None;
         view.tool_args.clear();
@@ -972,9 +1129,10 @@ impl Shared {
     }
 
     /// End the activity of the turn in progress: how it ended, the
-    /// activity, and the row it belongs to.
-    fn finish(&self, ended: Ended) -> (TurnOutcome, ExternalAgentActivity, String) {
+    /// activity, the full response text, and the row it belongs to.
+    fn finish(&self, ended: Ended) -> (TurnOutcome, ExternalAgentActivity, Arc<String>, String) {
         let mut view = lock(&self.view);
+        view.sync_activity_text();
         view.running = None;
         view.pending_permissions.clear();
         view.activity.pending_permission = None;
@@ -994,14 +1152,19 @@ impl Shared {
         };
         let activity = &mut view.activity;
         activity.status = outcome.status().into();
-        activity.error = error.map(|error| tail_bounded(&error, MAX_RESULT_TEXT_CHARS));
+        activity.error = error.map(|error| tail_bounded(&error, MAX_ACTIVITY_METADATA_CHARS));
         for command in &mut activity.commands {
             if command.status == "running" {
                 command.status = "failed".into();
             }
         }
         activity.elapsed_ms = self.elapsed_ms();
-        (outcome, activity.clone(), view.row_id.clone())
+        (
+            outcome,
+            activity.clone(),
+            Arc::new(view.full_text.clone()),
+            view.row_id.clone(),
+        )
     }
 
     fn on_event(&self, event: &AgentSessionEvent) {
@@ -1052,14 +1215,28 @@ impl Shared {
             }
             view.last_update = Some(now);
             view.revision = next_timeline_revision();
+            view.sync_activity_text();
             view.activity.elapsed_ms = self.elapsed_ms();
-            (
-                self.row(&view, result_text),
-                latest_activity_label(&view.activity),
-            )
+            let next_activity = if streamed {
+                None
+            } else {
+                match latest_activity_label(&view.activity) {
+                    Some(text) if view.last_emitted_activity.as_deref() != Some(text.as_str()) => {
+                        view.last_emitted_activity = Some(text.clone());
+                        Some(text)
+                    }
+                    None if view.last_emitted_activity.is_some() => {
+                        let fallback = "Working".to_string();
+                        view.last_emitted_activity = Some(fallback.clone());
+                        Some(fallback)
+                    }
+                    _ => None,
+                }
+            };
+            (self.row(&view, result_text), next_activity)
         };
         self.info.emit_item(item);
-        if !streamed && let Some(label) = label {
+        if let Some(label) = label {
             self.info.emit_subagent_activity(label);
         }
     }
@@ -1145,6 +1322,7 @@ struct Owner {
     active_tools: ActiveToolsLock,
     inbox: mpsc::UnboundedReceiver<Command>,
     pending: Option<PendingChild>,
+    reconcile_on_start: bool,
     turn: Option<Turn>,
     /// Background results from nested children that arrived while this parent
     /// subagent was mid-turn; drained as a background follow-up turn once the
@@ -1164,9 +1342,9 @@ struct Turn {
     stop: CancellationToken,
     /// The blocking caller, told when the turn ends. With none, or once it
     /// went away, the model hears of the end through a notice instead.
-    caller: Option<oneshot::Sender<ExternalAgentActivity>>,
+    caller: Option<oneshot::Sender<TurnSnapshot>>,
     /// Who waits for Stop to end the turn.
-    stops: Vec<oneshot::Sender<ExternalAgentActivity>>,
+    stops: Vec<oneshot::Sender<TurnSnapshot>>,
     /// Counts the subagent as working for maintenance until the turn's end
     /// is recorded and, when nobody waited on it, delivered.
     working: Working,
@@ -1177,6 +1355,18 @@ impl Owner {
         let shared = Arc::clone(&self.shared);
         let listener = self.child.subscribe(move |event| shared.on_event(event));
         let cancel = self.shared.info.cancel.clone();
+        if self.reconcile_on_start
+            && !cancel.is_cancelled()
+            && let Some(runtime) = self.shared.info.host.runtime.upgrade()
+        {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {}
+                () = runtime
+                    .external_agents
+                    .reconcile_hidden(&self.child, &self.shared.child_id) => {}
+            }
+        }
         loop {
             // Commands before the prompt: a Stop that came while the turn was
             // being set up fires its token before the prompt is first
@@ -1199,7 +1389,7 @@ impl Owner {
             let _ = turn.prompting.as_mut().await;
             self.end_turn(Ended::Stopped).await;
         }
-        self.flush_pending_results_as_hidden();
+        self.flush_pending_results_as_hidden().await;
         while self.reports.join_next().await.is_some() {}
         self.child.unsubscribe(listener);
         self.child.shutdown().await;
@@ -1250,7 +1440,14 @@ impl Owner {
                     current.stops.push(reply);
                 }
                 _ => {
-                    let _ = reply.send(self.shared.activity());
+                    // Only drain report tasks for nested subagents (their
+                    // `report()` is a non-blocking channel send to the parent
+                    // subagent). Top-level reports call `deliver_hidden`, which
+                    // can wait on the caller's own desktop run and deadlock.
+                    if !self.shared.info.is_top_level_child() {
+                        while self.reports.join_next().await.is_some() {}
+                    }
+                    let _ = reply.send(self.shared.activity_with_full_text());
                 }
             },
             Command::DeliverBackgroundResult {
@@ -1258,10 +1455,14 @@ impl Owner {
                 text,
                 working,
             } => {
-                if self.turn.is_some() {
+                if self.shared.info.cancel.is_cancelled() || self.shared.is_stopping() {
+                    self.pending_results.push_back((custom_type, text));
+                    self.flush_pending_results_as_hidden().await;
+                } else if self.turn.is_some() {
                     self.pending_results.push_back((custom_type, text));
                 } else {
-                    self.start_background_followup(vec![(custom_type, text)], working)
+                    let _ = self
+                        .start_background_followup(vec![(custom_type, text)], working)
                         .await;
                 }
             }
@@ -1269,8 +1470,12 @@ impl Owner {
     }
 
     /// Leave any queued nested-child results in this subagent's session without
-    /// waking it (used when stopping or shutting down).
-    fn flush_pending_results_as_hidden(&mut self) {
+    /// waking it (used when stopping or shutting down), and flush them to the
+    /// hidden store so they survive restarts.
+    async fn flush_pending_results_as_hidden(&mut self) {
+        if self.pending_results.is_empty() {
+            return;
+        }
         let context = self.child.extension_context();
         while let Some((custom_type, text)) = self.pending_results.pop_front() {
             context.send_message(
@@ -1283,17 +1488,25 @@ impl Owner {
                 Delivery::Append,
             );
         }
+        let _ = flush_session(&self.child).await;
     }
 
     /// Wake an idle parent subagent in a background turn to process one or more
-    /// completed nested background subagent results.
+    /// completed nested background subagent results, reusing its existing row ID
+    /// so follow-ups do not emit titleless orphan rows in the desktop timeline.
+    /// Returns `true` if the follow-up turn started.
     async fn start_background_followup(
         &mut self,
         results: Vec<(&'static str, String)>,
         working: Working,
-    ) {
-        if results.is_empty() || self.shared.info.cancel.is_cancelled() {
-            return;
+    ) -> bool {
+        if results.is_empty() {
+            return false;
+        }
+        if self.shared.info.cancel.is_cancelled() || self.shared.is_stopping() {
+            self.pending_results.extend(results);
+            self.flush_pending_results_as_hidden().await;
+            return false;
         }
         let combined = results
             .iter()
@@ -1301,17 +1514,22 @@ impl Owner {
             .collect::<Vec<_>>()
             .join("\n\n");
         let caller = self.shared.info.cancel.child_token();
+        let row_id = self.shared.current_row_id();
         let turn = NativeTurn {
             prompt: combined,
             background: true,
             options: TurnOptions::default(),
         };
-        if self.begin_turn(turn, None, &caller, working).await.is_err() {
-            for item in results {
-                self.pending_results.push_back(item);
-            }
-            self.flush_pending_results_as_hidden();
+        if self
+            .begin_turn(turn, row_id, &caller, working)
+            .await
+            .is_err()
+        {
+            self.pending_results.extend(results);
+            self.flush_pending_results_as_hidden().await;
+            return false;
         }
+        true
     }
 
     async fn begin_turn(
@@ -1327,7 +1545,7 @@ impl Owner {
         if self.turn.is_some() {
             return Err(busy_message(&info.agent_id));
         }
-        if caller.is_cancelled() {
+        if caller.is_cancelled() || self.shared.is_stopping() {
             return Err(START_CANCELLED.to_string());
         }
         // Settings → Tools as it is now, in case it changed while the
@@ -1367,12 +1585,17 @@ impl Owner {
             pending.keep();
         }
         let number = self.shared.begin(row_id, turn.background, activity.clone());
+        let card_background = self.shared.is_detached_from_root(turn.background);
         log::info!("Maple subagent {} turn starts", info.agent_id);
-        info.emit_subagent_started(turn.background, model_label);
+        info.emit_subagent_started(card_background, model_label);
         self.shared.publish(None, false);
         let stop = info.cancel.child_token();
-        if caller.is_cancelled() {
-            stop.cancel();
+        {
+            let mut active = lock(&self.shared.active_turn_stop);
+            if caller.is_cancelled() || self.shared.is_stopping() {
+                stop.cancel();
+            }
+            *active = Some(stop.clone());
         }
         // A blocking turn stops with its caller; a background turn, once
         // accepted, works on without it.
@@ -1413,6 +1636,7 @@ impl Owner {
         let Some(turn) = self.turn.take() else {
             return;
         };
+        lock(&self.shared.active_turn_stop).take();
         let Turn {
             stop,
             caller,
@@ -1423,7 +1647,8 @@ impl Owner {
         let info = Arc::clone(&self.shared.info);
         // Stop, or the subagent's end, fired the token: however the prompt
         // returned, the turn was stopped.
-        let ended = if stop.is_cancelled() {
+        let stopped_by_token = stop.is_cancelled();
+        let ended = if stopped_by_token {
             Ended::Stopped
         } else {
             ended
@@ -1432,7 +1657,7 @@ impl Owner {
             Ok(()) => ended,
             Err(error) => Ended::SaveFailed(error),
         };
-        let (outcome, activity, row_id) = self.shared.finish(ended);
+        let (outcome, activity, full_text, row_id) = self.shared.finish(ended);
         log::info!(
             "Maple subagent {} turn ended: {}",
             info.agent_id,
@@ -1441,9 +1666,15 @@ impl Owner {
         let result_text = render_activity(&activity, &completion_guidance(&activity));
         let caller = caller.filter(|caller| !caller.is_closed());
         let waited_on = caller.is_some();
+        let will_followup = !info.cancel.is_cancelled()
+            && !self.shared.is_stopping()
+            && !stopped_by_token
+            && stops.is_empty()
+            && outcome == TurnOutcome::Completed
+            && !self.pending_results.is_empty();
         let writes = async {
             record(&self.shared, &activity).await;
-            if waited_on {
+            if waited_on || will_followup {
                 keep_row(&info, &activity, &row_id, &result_text).await;
             }
         };
@@ -1454,32 +1685,77 @@ impl Owner {
         }
         self.shared.publish(Some(&result_text), false);
         info.emit_subagent_finished();
-        for stop in stops {
-            let _ = stop.send(activity.clone());
-        }
-        let heard = caller.is_some_and(|caller| caller.send(activity.clone()).is_ok());
-        if info.cancel.is_cancelled() {
-            self.flush_pending_results_as_hidden();
+        let heard = caller.is_some_and(|caller| {
+            caller
+                .send((activity.clone(), Arc::clone(&full_text)))
+                .is_ok()
+        });
+        let stopping = self.shared.is_stopping() || stopped_by_token || !stops.is_empty();
+        let drain_nested_reports = !info.is_top_level_child() && !stops.is_empty();
+        if info.cancel.is_cancelled() || stopping {
+            self.flush_pending_results_as_hidden().await;
+            if !heard && !info.cancel.is_cancelled() {
+                if drain_nested_reports {
+                    tokio::select! {
+                        biased;
+                        () = info.cancel.cancelled() => {}
+                        () = report_inner(&info, activity.clone(), Arc::clone(&full_text), row_id, outcome, working, true) => {}
+                    }
+                } else {
+                    let report_info = Arc::clone(&info);
+                    let report_activity = activity.clone();
+                    let report_text = Arc::clone(&full_text);
+                    self.reports.spawn(async move {
+                        tokio::select! {
+                            biased;
+                            () = report_info.cancel.cancelled() => {}
+                            () = report_inner(&report_info, report_activity, report_text, row_id, outcome, working, true) => {}
+                        }
+                    });
+                }
+            }
+            if drain_nested_reports {
+                while self.reports.join_next().await.is_some() {}
+            }
+            for stop in stops {
+                let _ = stop.send((activity.clone(), Arc::clone(&full_text)));
+            }
             return;
         }
-        if outcome == TurnOutcome::Completed && !self.pending_results.is_empty() {
+        let mut fallback_working = Some(working);
+        if will_followup {
             let queued = self.pending_results.drain(..).collect::<Vec<_>>();
-            self.start_background_followup(queued, working).await;
-            return;
-        }
-        if outcome != TurnOutcome::Completed {
-            self.flush_pending_results_as_hidden();
+            if let Some(working) = fallback_working.take()
+                && self.start_background_followup(queued, working).await
+            {
+                return;
+            }
+            if !heard && !info.cancel.is_cancelled() {
+                fallback_working = info
+                    .host
+                    .runtime
+                    .upgrade()
+                    .map(|runtime| runtime.external_agents.admission.enter(&info.root_task_id));
+            }
+        } else if outcome != TurnOutcome::Completed {
+            self.flush_pending_results_as_hidden().await;
         }
         if heard {
             return;
         }
-        self.reports.spawn(async move {
-            tokio::select! {
-                biased;
-                () = info.cancel.cancelled() => {}
-                () = report(&info, activity, row_id, outcome, working) => {}
-            }
-        });
+        if let Some(working) = fallback_working {
+            let suppress_wakeup = self.shared.is_stopping();
+            let report_info = Arc::clone(&info);
+            let report_activity = activity.clone();
+            let report_text = Arc::clone(&full_text);
+            self.reports.spawn(async move {
+                tokio::select! {
+                    biased;
+                    () = report_info.cancel.cancelled() => {}
+                    () = report_inner(&report_info, report_activity, report_text, row_id, outcome, working, suppress_wakeup) => {}
+                }
+            });
+        }
     }
 }
 
@@ -1578,21 +1854,44 @@ async fn keep_row(
 /// Tell the model that a turn nobody waited on ended, with the result entry,
 /// notice and hidden message a CLI agent's report leaves. A stopped turn
 /// leaves its result for the next user prompt instead of waking an idle task.
+#[cfg(all(test, unix))]
 pub(super) async fn report(
     info: &AgentInfo,
     activity: ExternalAgentActivity,
+    full_text: Arc<String>,
     row_id: String,
     outcome: TurnOutcome,
     working: Working,
 ) {
+    report_inner(info, activity, full_text, row_id, outcome, working, false).await;
+}
+
+async fn report_inner(
+    info: &AgentInfo,
+    activity: ExternalAgentActivity,
+    full_text: Arc<String>,
+    row_id: String,
+    outcome: TurnOutcome,
+    working: Working,
+    suppress_wakeup: bool,
+) {
     let Some(runtime) = info.host.runtime.upgrade() else {
         return;
     };
-    let cancelled = outcome == TurnOutcome::Cancelled;
+    let output_dir = runtime.spill_output_dir(&info.session_id);
+    let quiet = outcome == TurnOutcome::Cancelled || suppress_wakeup;
     let left = write_parent(info, |parent| {
         let context = parent.extension_context();
-        let for_model = leave_turn_end(info, &context, activity, row_id, outcome);
-        if cancelled {
+        let for_model = leave_turn_end(
+            info,
+            &context,
+            activity,
+            &full_text,
+            row_id,
+            outcome,
+            output_dir.as_deref().map_err(String::as_str),
+        );
+        if quiet {
             info.append_hidden_message(&context, BACKGROUND_RESULT_MESSAGE, for_model);
             None
         } else {
@@ -1671,6 +1970,13 @@ enum RowChange {
 }
 
 impl NativeView {
+    fn sync_activity_text(&mut self) {
+        if self.activity_text_dirty {
+            self.activity.text = bounded_activity_text(&self.full_text);
+            self.activity_text_dirty = false;
+        }
+    }
+
     fn apply(&mut self, event: &AgentEvent<SessionMessage>) -> RowChange {
         if self.running.is_none() {
             return RowChange::Unchanged;
@@ -1687,11 +1993,17 @@ impl NativeView {
             } => {
                 let first_delta = !self.streaming_text;
                 if first_delta {
+                    self.full_text.clear();
                     self.activity.text.clear();
+                    self.activity_text_dirty = false;
                     self.streaming_text = true;
                 }
-                self.activity.text.push_str(delta);
-                self.activity.text = tail_bounded(&self.activity.text, MAX_RESULT_TEXT_CHARS);
+                self.full_text.push_str(delta);
+                if self.full_text.len() <= MAX_ACTIVITY_TEXT_BYTES {
+                    self.activity.text.push_str(delta);
+                } else {
+                    self.activity_text_dirty = true;
+                }
                 if first_delta {
                     RowChange::Changed
                 } else {
@@ -1713,7 +2025,9 @@ impl NativeView {
                 if text.is_empty() {
                     return RowChange::Unchanged;
                 }
-                self.activity.text = tail_bounded(&text, MAX_RESULT_TEXT_CHARS);
+                self.activity.text = bounded_activity_text(&text);
+                self.activity_text_dirty = false;
+                self.full_text = text;
                 RowChange::Changed
             }
             AgentEvent::ToolExecutionStart {
@@ -1773,6 +2087,23 @@ impl NativeView {
             };
             return RowChange::Changed;
         }
+        if !is_error {
+            match name {
+                "read" => {
+                    self.activity.record_other_tool("read");
+                    return RowChange::Changed;
+                }
+                "grep" | "find" | "ls" => {
+                    self.activity.record_other_tool("search");
+                    return RowChange::Changed;
+                }
+                "web_search" | "open_url" => {
+                    self.activity.record_other_tool("fetch");
+                    return RowChange::Changed;
+                }
+                _ => {}
+            }
+        }
         let Some(args) = self.tool_args.remove(id).filter(|_| !is_error) else {
             return RowChange::Unchanged;
         };
@@ -1782,7 +2113,7 @@ impl NativeView {
                     return RowChange::Unchanged;
                 };
                 self.activity.record_file_changes(vec![FileChangeEntry {
-                    path: tail_bounded(path, MAX_RESULT_TEXT_CHARS),
+                    path: tail_bounded(path, MAX_ACTIVITY_METADATA_CHARS),
                     kind: "update".into(),
                 }]);
             }
@@ -1797,7 +2128,7 @@ impl NativeView {
                             Some(TodoEntry {
                                 text: tail_bounded(
                                     todo["content"].as_str()?,
-                                    MAX_RESULT_TEXT_CHARS,
+                                    MAX_ACTIVITY_METADATA_CHARS,
                                 ),
                                 completed: todo["status"] == "completed",
                             })
@@ -1841,5 +2172,48 @@ mod tests {
             parse_effort("max_effort").unwrap_err(),
             "Unknown Maple thinking level 'max_effort'. Use one of: off, minimal, low, medium, high, xhigh, max."
         );
+    }
+
+    #[test]
+    fn native_view_preserves_full_text_above_512k_while_bounding_activity_preview() {
+        let mut view = NativeView {
+            activity: ExternalAgentActivity::default(),
+            full_text: String::new(),
+            activity_text_dirty: false,
+            row_id: "row-1".into(),
+            running: Some(false),
+            revision: 0,
+            last_update: None,
+            last_emitted_activity: None,
+            streaming_text: false,
+            reply_error: None,
+            tool_args: HashMap::new(),
+            pending_permissions: Vec::new(),
+            next_permission_id: 0,
+        };
+        let pad = "n".repeat(300 * 1024);
+        for chunk in [
+            "START_NATIVE_MARKER\n",
+            pad.as_str(),
+            "\nMIDDLE_NATIVE_MARKER_42\n",
+            pad.as_str(),
+            "\nEND_NATIVE_MARKER",
+        ] {
+            view.apply(&AgentEvent::MessageUpdate {
+                event: AssistantMessageEvent::TextDelta {
+                    index: 0,
+                    delta: chunk.into(),
+                },
+            });
+        }
+        assert!(view.activity_text_dirty);
+        view.sync_activity_text();
+        assert!(!view.activity_text_dirty);
+        assert!(view.full_text.len() > MAX_ACTIVITY_TEXT_BYTES);
+        assert!(view.full_text.contains("MIDDLE_NATIVE_MARKER_42"));
+        assert!(view.activity.text.len() <= MAX_ACTIVITY_TEXT_BYTES + 256);
+        assert!(view.activity.text.contains("START_NATIVE_MARKER"));
+        assert!(view.activity.text.contains("END_NATIVE_MARKER"));
+        assert!(!view.activity.text.contains("MIDDLE_NATIVE_MARKER_42"));
     }
 }

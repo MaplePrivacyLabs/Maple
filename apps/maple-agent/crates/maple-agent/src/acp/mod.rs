@@ -1713,6 +1713,8 @@ impl AcpConnectionContext {
                     steer: false,
                     queue_id: None,
                     attachments,
+                    expected_settings: None,
+                    action: None,
                 },
                 cancellation.clone(),
             )

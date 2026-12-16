@@ -69,11 +69,11 @@ pub use error::{DamageReason, RefusalReason, StoreError, StoreResult};
 pub use gc::{CollectionProgress, CollectionStage, DeletedTask};
 pub use paging::{
     AttachmentRangeReply, HistoryAnchorRequest, HistoryPage, HistoryPageRequest,
-    NavigationGetTasksReply, NavigationGroupPage, NavigationGroupQuery, NavigationProjectGroup,
-    NavigationProjectPage, NavigationSearchQuery, NavigationTaskPage, NavigationTaskQuery,
-    OpenTaskPage, OpenTaskPageRequest, PageTransport, ProjectSummary, ProjectTaskCursors, RowRange,
-    RowRangeRequest, RowReader, TaskFactsReply, TaskHistoryStamp, TaskSummary, TimelineRow,
-    TransportCaps,
+    MAX_CONFIG_REVISION, NavigationGetTasksReply, NavigationGroupPage, NavigationGroupQuery,
+    NavigationProjectGroup, NavigationProjectPage, NavigationSearchQuery, NavigationTaskPage,
+    NavigationTaskQuery, OpenTaskPage, OpenTaskPageRequest, PageTransport, ProjectSummary,
+    ProjectTaskCursors, RowRange, RowRangeRequest, RowReader, TaskFactsReply, TaskHistoryStamp,
+    TaskSummary, TimelineRow, TransportCaps,
 };
 pub use paths::{FilesystemKind, StorePaths};
 pub use persistence::{PersistenceFailure, PersistenceFailureReason, PersistenceStatus};
@@ -86,7 +86,7 @@ pub(crate) use session::{
 pub use tasks::{
     AccountDeletion, ArchiveProjectCandidates, DictionaryPage, NewTask, PinFilter, ProjectKey,
     ProjectPage, ProjectPosition, ProjectRecord, TaskFacts, TaskKey, TaskKind, TaskPage, TaskPatch,
-    TaskPosition, TaskQuery, TaskRecord, TaskSection, TaskState,
+    TaskPosition, TaskQuery, TaskRecord, TaskSection, TaskState, TaskUpdateDecision,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -170,6 +170,10 @@ pub struct Store {
     changes: tokio::sync::broadcast::Sender<StoreChange>,
     persistence: persistence::PersistenceState,
     replays: replay::ReplayRegistry,
+    /// Opaque lifetime token rotated whenever authoritative connections are
+    /// installed (daemon startup, unlock, reset, or restore) and preserved
+    /// across ordinary transport reconnects.
+    incarnation: RwLock<String>,
 }
 
 impl Store {
@@ -209,6 +213,7 @@ impl Store {
             changes: tokio::sync::broadcast::channel(256).0,
             persistence: persistence::PersistenceState::default(),
             replays: replay::ReplayRegistry::default(),
+            incarnation: RwLock::new(String::new()),
         }
     }
 
@@ -334,6 +339,10 @@ impl Store {
         *self.bulk.lock().map_err(|_| StoreError::Busy)? = Some(bulk);
         *self.checkpointer.lock().map_err(|_| StoreError::Busy)? = Some(checkpointer);
         self.persistence.set_generation(generation);
+        *self
+            .incarnation
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = uuid::Uuid::new_v4().to_string();
         self.runtime_damage.store(false, Ordering::Release);
         Ok(())
     }
@@ -387,6 +396,16 @@ impl Store {
             .unwrap_or(StoreState::Refused {
                 reason: RefusalReason::Unavailable,
             })
+    }
+
+    /// Opaque authority incarnation for the currently open store connections.
+    /// Rotates on host startup, unlock, reset, or store restore; stays stable
+    /// across routine IPC/remote reconnects.
+    pub fn incarnation(&self) -> String {
+        self.incarnation
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// The built-in workspace for this installation, without creating it.
@@ -609,10 +628,12 @@ impl Store {
         if let Some(change) = change {
             let _ = self.changes.send(change);
         }
+        // The write has committed: telling the checkpointer is best effort,
+        // and never answers a committed write as failed.
         if let Some(worker) = self
             .checkpoint_worker
             .lock()
-            .map_err(|_| StoreError::Busy)?
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
         {
             let _ = worker.sender.send(CheckpointMessage::Committed);
@@ -857,6 +878,10 @@ impl Store {
         bulk.take();
         checkpointer.take();
         writer.take();
+        self.incarnation
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         // SQLCipher has now closed every connection that retained a key copy.
         // Export transfers the original locked mapping only after this success;
         // ordinary close wipes and unlocks it here.

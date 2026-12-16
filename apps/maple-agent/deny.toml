@@ -9,25 +9,7 @@ all-features = true
 # notices are tracked separately because they often require API migrations.
 unsound = "all"
 unmaintained = "none"
-# Native Agent reachability review: docs/zstd-advisories.md. These exceptions
-# cover only the listed findings in zstd 0.13.3 / zstd-safe 7.2.4 / zstd-sys
-# 2.1.0, used by the store codec and pinned CUA cursor-overlay. Re-review on
-# dependency/pin, feature, call-site, or target changes; remove after upgrading.
 ignore = [
-    { id = "RUSTSEC-2026-0391", reason = "Both consumers create fresh owned contexts; borrowed with_context reuse is unused" },
-    { id = "RUSTSEC-2026-0395", reason = "StableInBuffer is never enabled; ordinary encoders select only CompressionLevel" },
-    { id = "RUSTSEC-2026-0396", reason = "Seekable and seek-table APIs and the seekable feature are unused" },
-    { id = "RUSTSEC-2026-0397", reason = "Consumers use OutBuffer::around at position zero, not around_pos beyond an initialized Vec" },
-    { id = "RUSTSEC-2026-0398", reason = "No seekable decompression or caller-selected seek offsets" },
-    { id = "RUSTSEC-2026-0399", reason = "No experimental init_using_cdict/init_using_ddict or borrowed prepared dictionaries" },
-    { id = "RUSTSEC-2026-0400", reason = "No context mixes one-shot low-level calls with an unfinished stream" },
-    { id = "RUSTSEC-2026-0401", reason = "Dictionary training is unused; no untrusted sample-size arrays reach train_from_buffer" },
-    { id = "RUSTSEC-2026-0402", reason = "No CCtx::try_clone or NbWorkers setting; experimental and zstdmt features are unused" },
-    { id = "RUSTSEC-2026-0403", reason = "Both consumers use read::Decoder, explicitly excluded by the advisory; initialized slice output is used" },
-    { id = "RUSTSEC-2026-0404", reason = "No experimental DCtx::try_clone or prepared-dictionary cloning" },
-    { id = "RUSTSEC-2026-0405", reason = "No SeekableCStream API or invalid caller-selected InBuffer position" },
-    { id = "RUSTSEC-2026-0406", reason = "Only fresh single-worker contexts are configured before streaming; no unfinished multithreaded frame" },
-    { id = "RUSTSEC-2026-0410", reason = "The faulty allocator shim is wasm32-only; Agent targets native macOS, Linux and Windows" },
     # heapless 0.7.17, which has no patched 0.7 release (fixes are 0.9.4 only).
     # Its one dependent is postcard 1.1.3, whose default `heapless` feature is
     # switched on by the pinned CUA cursor-overlay. postcard touches only
@@ -46,12 +28,20 @@ ignore = [
     { id = "RUSTSEC-2026-0581", reason = "heapless 0.7.17 via postcard: Deque is unused" },
     { id = "RUSTSEC-2026-0582", reason = "heapless 0.7.17 via postcard: IndexMap is unused outside postcard's own tests" },
     # curve25519-dalek 4.1.3, which has no patched 4.x release (the fix is
-    # 5.1.0, which the 5.x copy is on). Its dependents are ed25519-dalek 2,
-    # x25519-dalek 2 and pake-cpace. The bug is only in the AVX-512 backend,
-    # which 4.x selects only on a nightly compiler; Agent builds on stable and
-    # sets no curve25519_dalek_backend cfg or AVX-512 target features. Remove
-    # when those dependents move to curve25519-dalek 5.
+    # 5.1.0, which the 5.x copy is on). Its sole remaining dependent is
+    # pake-cpace (ed25519-dalek and x25519-dalek are on 3.x / curve25519-dalek 5).
+    # The bug is only in the AVX-512 backend, which 4.x selects only on a
+    # nightly compiler; Agent builds on stable and sets no
+    # curve25519_dalek_backend cfg or AVX-512 target features. Remove when
+    # pake-cpace moves to curve25519-dalek 5.
     { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3: the AVX-512 backend needs nightly; Agent builds on stable" },
+    # tinfoil-verifier 0.3.1 (offline SEV-SNP/TDX + Sigstore attestation verifier)
+    # depends on rsa 0.9.10 and p256/p384 0.13 (crypto-bigint 0.5.5) exclusively for
+    # public-key signature verification (x509/key.rs: RsaPublicKey + VerifyingKey only;
+    # zero private keys, signing, or RSA decryption exist in tinfoil-verifier or maple-agent).
+    # Remove when upstream tinfoil-verifier upgrades to rsa 0.10 and p256/p384 0.14.
+    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9.10 via tinfoil-verifier: Marvin Attack targets RSA private-key decryption; tinfoil-verifier performs public-key signature verification only" },
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 via tinfoil-verifier (p256/p384 0.13): timing variability affects secret integers; tinfoil-verifier operates exclusively on public attestation quotes and certificates" },
 ]
 
 [bans]

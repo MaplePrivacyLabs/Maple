@@ -2,7 +2,7 @@
 
 Maple uses [`pdf_oxide` 0.3.74](https://crates.io/crates/pdf_oxide/0.3.74) for native PDF text extraction, page classification, rendering, and PaddleOCR preprocessing. PDF bytes and rendered pages stay on the device.
 
-Maple pins [OpenSecretCloud's `pdf_oxide` maintenance commit](https://github.com/OpenSecretCloud/pdf_oxide/commit/f24b43ba997dd91ce60839640a8ce3ac92a87a5d) based directly on the published 0.3.74 release. The fork adds only a caller-controlled ONNX Runtime loader feature; it contains no Maple-specific parser or inference changes. This keeps iOS static linkage compatible without importing unpublished upstream work.
+Maple pins [OpenSecretCloud's `pdf_oxide` maintenance commit](https://github.com/OpenSecretCloud/pdf_oxide/commit/556f5a126a0482c37fc8e8dddd5bace7e7e37008) based directly on the published 0.3.74 release. The fork adds a caller-controlled ONNX Runtime loader (`ocr-ort`), bounded PDF Brotli decoding, and embedder feature-gating trims so Maple can build with `default-features = false` and reading-only features (`icc`, `legacy-crypto`, `ocr-ort`, `rendering`), omitting `writer` and `ocr-download`/`ureq`. This keeps iOS static linkage compatible and minimizes the dependency graph without importing unpublished upstream work.
 
 ## One inference runtime
 

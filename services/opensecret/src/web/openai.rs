@@ -1,7 +1,7 @@
 use crate::inference::auto_model::{
     auto_model_candidates, select_auto_model, AutoModelDecision, AutoModelError, AutoModelReason,
     AutoModelRequirements, AutoModelSelectionInput, ExcludedAutoCandidate, ModelAvailability,
-    PromptTokenEstimate, AUTO_MODEL_POLICY_VERSION, PAID_QUICK_THINKING_OFF_MODEL_ID,
+    PromptTokenEstimate, AUTO_MODEL_POLICY_VERSION, PAID_QUICK_THINKING_OFF_MODEL_IDS,
 };
 use crate::inference::health::{ProbeClaimResult, ProbeLease, ShadowObservationMode};
 use crate::inference::{
@@ -59,7 +59,7 @@ use chrono::Utc;
 use futures_util::StreamExt;
 use reqwest::Method;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -71,6 +71,9 @@ use uuid::Uuid;
 
 #[cfg(test)]
 mod maple_tests;
+pub(crate) mod request_policy;
+
+pub use request_policy::ChatRequestPolicyError;
 
 // Timeout constants for provider requests
 // Response-start timeout for models, embeddings, and streaming chat completions.
@@ -99,7 +102,14 @@ const TTS_PROVIDER_TIMEOUT: Duration = Duration::from_secs(120);
 // which does not bound the length of a paragraph without whitespace.
 const MAX_TTS_INPUT_CHARS: usize = 100_000;
 const MAX_TTS_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_NON_STREAMING_COMPLETION_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_BOUNDED_PROVIDER_RESPONSE_BYTES: usize = 256 * 1024;
+/// Byte budget up to which fallback prompt token estimation uses exact BPE
+/// tokenization; larger prompts fall back to a fast O(n) byte heuristic so
+/// massive prompts never stall streaming setup.
+const FALLBACK_EXACT_PROMPT_BYTE_BUDGET: usize = 256 * 1024;
+const FALLBACK_IMAGE_TOKEN_ESTIMATE: usize = 256;
+const FALLBACK_EXACT_DELTA_BYTE_BUDGET: usize = 4 * 1024;
 
 const PROVIDER_MANAGED_CACHE_SALT_FIELD: &str = "cache_salt";
 const PROVIDER_MANAGED_USER_CACHE_SECRET_FIELD: &str = "user_cache_secret";
@@ -497,14 +507,14 @@ fn value_kind(value: &Value) -> &'static str {
     }
 }
 
-fn json_value_len(value: &Value) -> usize {
+pub(crate) fn json_value_len(value: &Value) -> usize {
     // Count encoded bytes without allocating another copy of messages or images.
     #[derive(Default)]
     struct Size(usize);
 
     impl std::io::Write for Size {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 += bytes.len();
+            self.0 = self.0.saturating_add(bytes.len());
             Ok(bytes.len())
         }
 
@@ -668,6 +678,7 @@ pub(crate) struct CompletionExecutionContext<'a> {
     billing: BillingContext,
     routing: InferenceRoutingContext,
     cache: &'a CompletionCachePolicy,
+    dp_conversation_id: Option<Uuid>,
     response_execution: Option<ResponseExecution>,
     response_execution_guard: Option<ResponseExecutionTaskGuard>,
 }
@@ -682,6 +693,7 @@ impl<'a> CompletionExecutionContext<'a> {
             billing,
             routing,
             cache,
+            dp_conversation_id: None,
             response_execution: None,
             response_execution_guard: None,
         }
@@ -697,6 +709,11 @@ impl<'a> CompletionExecutionContext<'a> {
             InferenceRoutingContext::new(pinned.intent.model_plan),
             cache,
         )
+    }
+
+    pub(crate) const fn with_dp_conversation_id(mut self, conversation_id: Option<Uuid>) -> Self {
+        self.dp_conversation_id = conversation_id;
+        self
     }
 
     fn with_response_execution(
@@ -772,6 +789,10 @@ impl CompletionUsageObservation {
     }
 }
 
+/// Maximum distinct choice indices tracked per streaming request (matches
+/// `MAX_CHAT_COMPLETION_CHOICES = 8` with headroom for upstream index quirks).
+const MAX_TRACKED_STREAM_CHOICES: usize = 16;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StreamUsageFinalization {
     ProviderDone,
@@ -780,6 +801,7 @@ enum StreamUsageFinalization {
     TransportError,
     Timeout,
     ConsumerDropped,
+    ExplicitCancellation,
     InvalidData,
 }
 
@@ -787,18 +809,204 @@ impl StreamUsageFinalization {
     fn is_provider_done(self) -> bool {
         self == Self::ProviderDone
     }
+
+    fn is_consumer_termination(self) -> bool {
+        matches!(self, Self::ConsumerDropped | Self::ExplicitCancellation)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PublicStreamUsageMode {
+    /// Caller omitted `stream_options.include_usage` (or set it to `false`)
+    /// and did not request `continuous_usage_stats`: strip usage from every
+    /// choice chunk and suppress synthetic `choices: []` usage-only frames.
+    SuppressAll,
+    /// Caller opted into `include_usage: true` (standard OpenAI contract):
+    /// strip usage from all non-empty choice chunks (including `finish_reason`)
+    /// and forward the single `choices: []` aggregate usage frame.
+    FinalAggregateOnly,
+    /// Caller explicitly opted into `continuous_usage_stats: true`: preserve
+    /// upstream intermediate and final usage fields untouched.
+    Continuous,
+}
+
+impl PublicStreamUsageMode {
+    fn from_request_body(body: &serde_json::Map<String, Value>) -> Self {
+        let Some(opts) = body.get("stream_options").and_then(Value::as_object) else {
+            return Self::SuppressAll;
+        };
+        if opts
+            .get("continuous_usage_stats")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return Self::Continuous;
+        }
+        if opts
+            .get("include_usage")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return Self::FinalAggregateOnly;
+        }
+        Self::SuppressAll
+    }
+}
+
+#[derive(Debug, Default)]
+struct PendingChoiceText {
+    content: String,
+    reasoning: String,
+    refusal: String,
+    tool_names: String,
+    tool_arguments: String,
+    flushed_tokens: i32,
+}
+
+impl PendingChoiceText {
+    fn push_field(buf: &mut String, flushed: &mut i32, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        if buf.len().saturating_add(text.len()) <= FALLBACK_EXACT_DELTA_BYTE_BUDGET {
+            buf.push_str(text);
+        } else {
+            if !buf.is_empty() {
+                *flushed = flushed.saturating_add(estimate_bounded_text_tokens(buf));
+                buf.clear();
+            }
+            if text.len() <= FALLBACK_EXACT_DELTA_BYTE_BUDGET {
+                buf.push_str(text);
+            } else {
+                *flushed = flushed.saturating_add(estimate_bounded_text_tokens(text));
+            }
+        }
+        true
+    }
+
+    fn observe_choice_delta(&mut self, choice: &Value) -> bool {
+        let Some(delta) = choice.get("delta").and_then(Value::as_object) else {
+            return false;
+        };
+        let mut saw_text = false;
+        if let Some(content) = delta.get("content").and_then(Value::as_str) {
+            saw_text |= Self::push_field(&mut self.content, &mut self.flushed_tokens, content);
+        }
+        // Prefer `reasoning` over legacy `reasoning_content` so providers that
+        // emit both fields in the same frame are never double-counted.
+        if let Some(reasoning) = delta
+            .get("reasoning")
+            .and_then(Value::as_str)
+            .or_else(|| delta.get("reasoning_content").and_then(Value::as_str))
+        {
+            saw_text |= Self::push_field(&mut self.reasoning, &mut self.flushed_tokens, reasoning);
+        }
+        if let Some(refusal) = delta.get("refusal").and_then(Value::as_str) {
+            saw_text |= Self::push_field(&mut self.refusal, &mut self.flushed_tokens, refusal);
+        }
+        if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
+            for call in tool_calls {
+                if let Some(function) = call.get("function").and_then(Value::as_object) {
+                    if let Some(name) = function.get("name").and_then(Value::as_str) {
+                        if !self.tool_names.is_empty() && !name.is_empty() {
+                            Self::push_field(&mut self.tool_names, &mut self.flushed_tokens, " ");
+                        }
+                        saw_text |=
+                            Self::push_field(&mut self.tool_names, &mut self.flushed_tokens, name);
+                    }
+                    if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
+                        saw_text |= Self::push_field(
+                            &mut self.tool_arguments,
+                            &mut self.flushed_tokens,
+                            arguments,
+                        );
+                    }
+                }
+            }
+        }
+        saw_text
+    }
+
+    fn clear(&mut self) {
+        self.content.clear();
+        self.reasoning.clear();
+        self.refusal.clear();
+        self.tool_names.clear();
+        self.tool_arguments.clear();
+        self.flushed_tokens = 0;
+    }
+
+    fn estimate_tokens(&self) -> i32 {
+        self.flushed_tokens
+            .saturating_add(estimate_bounded_text_tokens(&self.content))
+            .saturating_add(estimate_bounded_text_tokens(&self.reasoning))
+            .saturating_add(estimate_bounded_text_tokens(&self.refusal))
+            .saturating_add(estimate_bounded_text_tokens(&self.tool_names))
+            .saturating_add(estimate_bounded_text_tokens(&self.tool_arguments))
+    }
+}
+
+#[derive(Debug, Default)]
+struct ChoiceStreamState {
+    reported_completion_tokens: i32,
+    pending: PendingChoiceText,
 }
 
 #[derive(Debug, Default)]
 struct StreamUsageAccumulator {
-    latest_usage: Option<CompletionUsage>,
+    prompt_tokens: i32,
+    cached_prompt_tokens: Option<i32>,
+    /// Authoritative aggregate completion count from a `choices: []` (or
+    /// multi-choice aggregate) usage frame.
+    aggregate_completion_tokens: Option<i32>,
+    /// True only when a non-zero authoritative aggregate frame arrived after
+    /// all observed content deltas (cleared whenever a later delta arrives).
+    aggregate_covers_all_deltas: bool,
+    /// Per-choice completion accounting so vLLM's per-choice continuous usage
+    /// frames (`choices: [{index: i, ...}]`) sum cleanly across `n > 1` choices
+    /// on early disconnect instead of taking a single scalar max.
+    choices: BTreeMap<usize, ChoiceStreamState>,
+    saw_any_usage_frame: bool,
     saw_terminal_signal: bool,
     finalized: bool,
+    fallback_prompt_tokens: i32,
+    observed_stream_chunks: usize,
 }
 
 impl StreamUsageAccumulator {
+    fn with_fallback_prompt_tokens(fallback_prompt_tokens: i32) -> Self {
+        Self {
+            fallback_prompt_tokens: fallback_prompt_tokens.max(0),
+            ..Self::default()
+        }
+    }
+
     fn observe(&mut self, json: &Value) {
         self.saw_terminal_signal |= has_terminal_stream_signal(json);
+        let non_empty_choices = json
+            .get("choices")
+            .and_then(Value::as_array)
+            .filter(|choices| !choices.is_empty());
+
+        if let Some(choice_arr) = non_empty_choices {
+            self.observed_stream_chunks = self.observed_stream_chunks.saturating_add(1);
+            for (pos, choice) in choice_arr.iter().enumerate() {
+                let choice_index = choice
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .and_then(|idx| usize::try_from(idx).ok())
+                    .unwrap_or(pos);
+                let bucket = if choice_index < MAX_TRACKED_STREAM_CHOICES {
+                    choice_index
+                } else {
+                    MAX_TRACKED_STREAM_CHOICES - 1
+                };
+                let state = self.choices.entry(bucket).or_default();
+                if state.pending.observe_choice_delta(choice) {
+                    self.aggregate_covers_all_deltas = false;
+                }
+            }
+        }
 
         let Some(observed) = extract_usage_observation(json) else {
             return;
@@ -806,73 +1014,196 @@ impl StreamUsageAccumulator {
         if observed.is_empty() {
             return;
         }
+        self.saw_any_usage_frame = true;
 
-        if let Some(previous) = &self.latest_usage {
-            if observed
-                .prompt_tokens
-                .is_some_and(|tokens| tokens < previous.prompt_tokens)
-                || observed
-                    .completion_tokens
-                    .is_some_and(|tokens| tokens < previous.completion_tokens)
-            {
+        if let Some(pt) = observed.prompt_tokens {
+            if pt < self.prompt_tokens {
                 warn!(
-                    "Streaming usage totals regressed: previous_prompt_tokens={}, previous_completion_tokens={}, observed_prompt_tokens={:?}, observed_completion_tokens={:?}; preserving the highest cumulative totals",
-                    previous.prompt_tokens,
-                    previous.completion_tokens,
-                    observed.prompt_tokens,
-                    observed.completion_tokens
+                    "Streaming usage prompt_tokens regressed: previous_prompt_tokens={}, observed_prompt_tokens={}; preserving the highest cumulative total",
+                    self.prompt_tokens, pt
                 );
+            } else {
+                self.prompt_tokens = pt;
             }
         }
+        if let Some(cached) = observed.cached_prompt_tokens {
+            // A later explicit cached_prompt_tokens report (including explicit 0)
+            // is authoritative over earlier provisional values.
+            self.cached_prompt_tokens = Some(cached);
+        }
 
-        let prompt_tokens = observed
-            .prompt_tokens
-            .map(|tokens| {
-                self.latest_usage
-                    .as_ref()
-                    .map_or(tokens, |usage| tokens.max(usage.prompt_tokens))
-            })
-            .or_else(|| self.latest_usage.as_ref().map(|usage| usage.prompt_tokens))
-            .unwrap_or(0);
-        let completion_tokens = observed
-            .completion_tokens
-            .map(|tokens| {
-                self.latest_usage
-                    .as_ref()
-                    .map_or(tokens, |usage| tokens.max(usage.completion_tokens))
-            })
-            .or_else(|| {
-                self.latest_usage
-                    .as_ref()
-                    .map(|usage| usage.completion_tokens)
-            })
-            .unwrap_or(0);
-        self.latest_usage = Some(CompletionUsage {
-            prompt_tokens,
-            completion_tokens,
-            cached_prompt_tokens: observed.cached_prompt_tokens.or_else(|| {
-                self.latest_usage
-                    .as_ref()
-                    .and_then(|usage| usage.cached_prompt_tokens)
-            }),
-        });
+        let Some(ct) = observed.completion_tokens else {
+            return;
+        };
+
+        if let Some([single_choice]) = non_empty_choices.map(Vec::as_slice) {
+            // Single-choice frame: vLLM v0.35 continuous usage reports
+            // `previous_num_tokens[i]` for this choice only.
+            let choice_index = single_choice
+                .get("index")
+                .and_then(Value::as_u64)
+                .and_then(|idx| usize::try_from(idx).ok())
+                .unwrap_or(0);
+            let bucket = if choice_index < MAX_TRACKED_STREAM_CHOICES {
+                choice_index
+            } else {
+                MAX_TRACKED_STREAM_CHOICES - 1
+            };
+            let state = self.choices.entry(bucket).or_default();
+            if ct < state.reported_completion_tokens {
+                warn!(
+                    "Streaming usage completion_tokens regressed for choice {}: previous={}, observed={}; preserving highest cumulative total and unreported delta",
+                    bucket, state.reported_completion_tokens, ct
+                );
+            } else if ct > state.reported_completion_tokens {
+                state.reported_completion_tokens = ct;
+                state.pending.clear();
+            }
+            // Note: when `ct == state.reported_completion_tokens` (including
+            // `ct == 0` with non-empty delta text or stale repeated totals),
+            // preserve `state.pending` so unreported deltas are not erased.
+        } else {
+            // Authoritative aggregate usage frame (`choices: []`, missing
+            // `choices`, or multi-choice aggregate chunk).
+            if self
+                .aggregate_completion_tokens
+                .is_some_and(|prev| ct < prev)
+            {
+                warn!(
+                    "Streaming aggregate completion_tokens regressed: previous={:?}, observed={}; preserving highest cumulative total",
+                    self.aggregate_completion_tokens, ct
+                );
+                return;
+            }
+            let reported_sum: i32 = self.choices.values().fold(0i32, |acc, c| {
+                acc.saturating_add(c.reported_completion_tokens)
+            });
+            self.aggregate_completion_tokens = Some(
+                self.aggregate_completion_tokens
+                    .map_or(ct, |prev| prev.max(ct)),
+            );
+            if ct > 0 && ct >= reported_sum {
+                for state in self.choices.values_mut() {
+                    state.pending.clear();
+                }
+                self.aggregate_covers_all_deltas = true;
+            }
+        }
     }
 
     fn take_final_usage(
         &mut self,
         finalization: StreamUsageFinalization,
     ) -> Option<CompletionUsage> {
-        let can_finalize = finalization.is_provider_done() || self.saw_terminal_signal;
+        let can_finalize = match finalization {
+            StreamUsageFinalization::ProviderDone | StreamUsageFinalization::ConsumerDropped => {
+                true
+            }
+            // Explicit Responses cancellation before any provider frame or usage
+            // arrives yields no charge (consistent both at worker entry and
+            // in-loop before the first chunk); once streaming begins, bill
+            // consumed prompt + generated output.
+            StreamUsageFinalization::ExplicitCancellation => {
+                self.observed_stream_chunks > 0 || self.saw_any_usage_frame
+            }
+            _ => self.saw_terminal_signal,
+        };
         if self.finalized || !can_finalize {
             return None;
         }
 
         self.finalized = true;
-        let mut usage = self.latest_usage.take()?;
-        usage.cached_prompt_tokens = usage
+        let provisional_completion: i32 = self.choices.values().fold(0i32, |acc, choice| {
+            acc.saturating_add(
+                choice
+                    .reported_completion_tokens
+                    .saturating_add(choice.pending.estimate_tokens()),
+            )
+        });
+        let completion_tokens = if self.aggregate_covers_all_deltas {
+            self.aggregate_completion_tokens.unwrap_or(0)
+        } else {
+            self.aggregate_completion_tokens
+                .unwrap_or(0)
+                .max(provisional_completion)
+        };
+        let allow_prompt_fallback = matches!(
+            finalization,
+            StreamUsageFinalization::ConsumerDropped
+                | StreamUsageFinalization::ExplicitCancellation
+        ) || (finalization.is_provider_done()
+            && (self.observed_stream_chunks > 0 || self.saw_any_usage_frame));
+        let prompt_tokens = if self.prompt_tokens > 0 {
+            self.prompt_tokens
+        } else if allow_prompt_fallback {
+            self.fallback_prompt_tokens
+        } else {
+            0
+        };
+        let cached_prompt_tokens = self
             .cached_prompt_tokens
-            .map(|cached| cached.min(usage.prompt_tokens));
-        (usage.prompt_tokens > 0 || usage.completion_tokens > 0).then_some(usage)
+            .map(|cached| cached.min(prompt_tokens));
+        (prompt_tokens > 0 || completion_tokens > 0).then_some(CompletionUsage {
+            prompt_tokens,
+            completion_tokens,
+            cached_prompt_tokens,
+        })
+    }
+}
+
+fn estimate_bounded_text_tokens(text: &str) -> i32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let tokens = if text.len() <= FALLBACK_EXACT_DELTA_BYTE_BUDGET {
+        count_tokens(text).max(1)
+    } else {
+        (text.len() / 4).max(1)
+    };
+    tokens.min(i32::MAX as usize) as i32
+}
+
+fn is_usage_only_stream_frame(json: &Value) -> bool {
+    let has_empty_or_missing_choices = match json.get("choices") {
+        None => true,
+        Some(Value::Array(choices)) => choices.is_empty(),
+        Some(_) => false,
+    };
+    has_empty_or_missing_choices && json.get("usage").is_some_and(|usage| !usage.is_null())
+}
+
+/// Filters upstream SSE usage framing to preserve the caller's original
+/// `stream_options` contract after internal billing has observed `json`.
+/// Returns `false` if this synthetic usage-only frame should be dropped from
+/// the public SSE stream.
+fn filter_public_stream_chunk(json: &mut Value, mode: PublicStreamUsageMode) -> bool {
+    match mode {
+        PublicStreamUsageMode::Continuous => true,
+        PublicStreamUsageMode::FinalAggregateOnly => {
+            if is_usage_only_stream_frame(json) {
+                return true;
+            }
+            // Strip usage from every non-empty choice chunk (including
+            // `finish_reason` chunks) so clients like LangChain never receive
+            // duplicate cumulative totals across finish + usage-only frames.
+            if let Some(obj) = json.as_object_mut() {
+                if obj.get("usage").is_some_and(|usage| !usage.is_null()) {
+                    obj.remove("usage");
+                }
+            }
+            true
+        }
+        PublicStreamUsageMode::SuppressAll => {
+            if is_usage_only_stream_frame(json) {
+                return false;
+            }
+            if let Some(obj) = json.as_object_mut() {
+                if obj.get("usage").is_some_and(|usage| !usage.is_null()) {
+                    obj.remove("usage");
+                }
+            }
+            true
+        }
     }
 }
 
@@ -1303,42 +1634,28 @@ async fn read_non_streaming_completion_response(
     attempt: &InferenceAttempt,
     body_limit: Option<usize>,
 ) -> Result<Value, AttemptFailure> {
-    let body_bytes = match body_limit {
-        Some(limit_bytes) => bytes::Bytes::from(
-            collect_bounded_provider_response_body(response.bytes_stream(), limit_bytes)
-                .await
-                .map_err(|error| {
-                    error!(
-                        "Failed to read bounded inference response body: request_id={}, execution_id={}, attempt_id={}, error={}",
-                        attempt.request_id, attempt.execution_id, attempt.attempt_id, error
-                    );
-                    let kind = match error {
-                        BoundedProviderResponseBodyError::Read => {
-                            AttemptFailureKind::ResponseBody
-                        }
-                        BoundedProviderResponseBodyError::TooLarge { .. } => {
-                            AttemptFailureKind::InvalidResponse
-                        }
-                    };
-                    AttemptFailure::new(
-                        kind,
-                        AttemptStage::ResponseBody,
-                        ReplaySafety::NotProvenPreAcceptance,
-                    )
-                })?,
-        ),
-        None => response.bytes().await.map_err(|error| {
-            error!(
-                "Failed to read inference response body: request_id={}, execution_id={}, attempt_id={}, error={}",
-                attempt.request_id, attempt.execution_id, attempt.attempt_id, error
-            );
-            AttemptFailure::new(
-                AttemptFailureKind::ResponseBody,
-                AttemptStage::ResponseBody,
-                ReplaySafety::NotProvenPreAcceptance,
-            )
-        })?,
-    };
+    let limit_bytes = body_limit.unwrap_or(MAX_NON_STREAMING_COMPLETION_RESPONSE_BYTES);
+    let body_bytes = bytes::Bytes::from(
+        collect_bounded_provider_response_body(response.bytes_stream(), limit_bytes)
+            .await
+            .map_err(|error| {
+                error!(
+                    "Failed to read bounded inference response body: request_id={}, execution_id={}, attempt_id={}, error={}",
+                    attempt.request_id, attempt.execution_id, attempt.attempt_id, error
+                );
+                let kind = match error {
+                    BoundedProviderResponseBodyError::Read => AttemptFailureKind::ResponseBody,
+                    BoundedProviderResponseBodyError::TooLarge { .. } => {
+                        AttemptFailureKind::InvalidResponse
+                    }
+                };
+                AttemptFailure::new(
+                    kind,
+                    AttemptStage::ResponseBody,
+                    ReplaySafety::NotProvenPreAcceptance,
+                )
+            })?,
+    );
 
     let mut response_json: Value = serde_json::from_slice(&body_bytes).map_err(|error| {
         error!(
@@ -1371,18 +1688,34 @@ async fn read_non_streaming_completion_response(
     Ok(response_json)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConsumerStopReason {
+    ExplicitCancellation,
+    ConsumerDropped,
+}
+
+impl ConsumerStopReason {
+    fn finalization(self) -> StreamUsageFinalization {
+        match self {
+            Self::ExplicitCancellation => StreamUsageFinalization::ExplicitCancellation,
+            Self::ConsumerDropped => StreamUsageFinalization::ConsumerDropped,
+        }
+    }
+}
+
 async fn completion_consumer_cancelled(
     tx_consumer: &mpsc::Sender<CompletionChunk>,
     response_execution: Option<&ResponseExecution>,
-) {
+) -> ConsumerStopReason {
     if let Some(execution) = response_execution {
         tokio::select! {
             biased;
-            _ = execution.cancelled() => {}
-            _ = tx_consumer.closed() => {}
+            _ = execution.cancelled() => ConsumerStopReason::ExplicitCancellation,
+            _ = tx_consumer.closed() => ConsumerStopReason::ConsumerDropped,
         }
     } else {
         tx_consumer.closed().await;
+        ConsumerStopReason::ConsumerDropped
     }
 }
 
@@ -1395,7 +1728,7 @@ async fn process_completion_stream(
     chunk_timeout: Duration,
     response_execution: Option<&ResponseExecution>,
 ) -> StreamProcessResult {
-    process_completion_stream_with_frame_limit(
+    process_completion_stream_with_options(
         response,
         response_model_id,
         attempt,
@@ -1403,14 +1736,13 @@ async fn process_completion_stream(
         chunk_timeout,
         response_execution,
         None,
+        0,
+        PublicStreamUsageMode::FinalAggregateOnly,
     )
     .await
 }
 
-/// Internal bounded helpers use the ordinary stream/usage machinery, while
-/// preventing one untrusted SSE frame from growing without a delimiter. Normal
-/// client streaming behavior is unchanged (`frame_limit = None`).
-#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 async fn process_completion_stream_with_frame_limit(
     response: ProviderResponse,
     response_model_id: &str,
@@ -1420,17 +1752,66 @@ async fn process_completion_stream_with_frame_limit(
     response_execution: Option<&ResponseExecution>,
     frame_limit: Option<usize>,
 ) -> StreamProcessResult {
+    process_completion_stream_with_options(
+        response,
+        response_model_id,
+        attempt,
+        tx_consumer,
+        chunk_timeout,
+        response_execution,
+        frame_limit,
+        0,
+        PublicStreamUsageMode::FinalAggregateOnly,
+    )
+    .await
+}
+
+/// Internal bounded helpers use the ordinary stream/usage machinery, while
+/// preventing one untrusted SSE frame from growing without a delimiter. Normal
+/// client streaming behavior is unchanged (`frame_limit = None`).
+#[allow(clippy::too_many_arguments)]
+async fn process_completion_stream_with_options(
+    response: ProviderResponse,
+    response_model_id: &str,
+    attempt: InferenceAttempt,
+    tx_consumer: &mpsc::Sender<CompletionChunk>,
+    chunk_timeout: Duration,
+    response_execution: Option<&ResponseExecution>,
+    frame_limit: Option<usize>,
+    fallback_prompt_tokens: i32,
+    public_stream_usage_mode: PublicStreamUsageMode,
+) -> StreamProcessResult {
+    let mut usage_accumulator =
+        StreamUsageAccumulator::with_fallback_prompt_tokens(fallback_prompt_tokens);
+
+    // Explicit cancellation that already fired before any provider data is read
+    // uses the exact same ExplicitCancellation finalization as an in-loop
+    // explicit cancellation before the first chunk (timing-independent).
+    if response_execution.is_some_and(ResponseExecution::is_cancelled) {
+        return finish_stream_processing(
+            &mut usage_accumulator,
+            StreamUsageFinalization::ExplicitCancellation,
+            AttemptTerminal::Failed {
+                attempt,
+                failure: AttemptFailure::new(
+                    AttemptFailureKind::ConsumerDropped,
+                    AttemptStage::Stream,
+                    ReplaySafety::NotProvenPreAcceptance,
+                ),
+            },
+        );
+    }
+
     let mut body_stream = response.bytes_stream();
     let mut buffer = Vec::new();
-    let mut usage_accumulator = StreamUsageAccumulator::default();
 
     loop {
         let next_chunk = tokio::select! {
             biased;
-            _ = completion_consumer_cancelled(tx_consumer, response_execution) => {
+            stop_reason = completion_consumer_cancelled(tx_consumer, response_execution) => {
                 return finish_stream_processing(
                     &mut usage_accumulator,
-                    StreamUsageFinalization::ConsumerDropped,
+                    stop_reason.finalization(),
                     AttemptTerminal::Failed {
                         attempt,
                         failure: AttemptFailure::new(
@@ -1521,16 +1902,21 @@ async fn process_completion_stream_with_frame_limit(
 
                         usage_accumulator.observe(&json);
                         canonicalize_completion_response(&mut json, response_model_id);
+                        if !filter_public_stream_chunk(&mut json, public_stream_usage_mode) {
+                            continue;
+                        }
 
-                        let sent = tokio::select! {
+                        let stop_reason = tokio::select! {
                             biased;
-                            _ = completion_consumer_cancelled(tx_consumer, response_execution) => false,
-                            result = tx_consumer.send(CompletionChunk::StreamChunk(json)) => result.is_ok(),
+                            reason = completion_consumer_cancelled(tx_consumer, response_execution) => Some(reason),
+                            result = tx_consumer.send(CompletionChunk::StreamChunk(json)) => {
+                                result.is_err().then_some(ConsumerStopReason::ConsumerDropped)
+                            }
                         };
-                        if !sent {
+                        if let Some(reason) = stop_reason {
                             return finish_stream_processing(
                                 &mut usage_accumulator,
-                                StreamUsageFinalization::ConsumerDropped,
+                                reason.finalization(),
                                 AttemptTerminal::Failed {
                                     attempt,
                                     failure: AttemptFailure::new(
@@ -1621,8 +2007,14 @@ async fn publish_stream_usage(
     publish_usage_event_internal(state, user, billing_context, usage.clone(), provider).await;
 
     // Billing is independent from the consumer. If it has gone away after a
-    // terminal provider signal, the usage event must still be emitted once.
-    let _ = tx_consumer.send(CompletionChunk::Usage(usage)).await;
+    // terminal provider signal or mid-stream disconnect, the usage event has
+    // already been published above; avoid blocking on a cancelled consumer's
+    // potentially full channel.
+    if finalization.is_consumer_termination() {
+        let _ = tx_consumer.try_send(CompletionChunk::Usage(usage));
+    } else {
+        let _ = tx_consumer.send(CompletionChunk::Usage(usage)).await;
+    }
 }
 
 pub fn router(app_state: Arc<AppState>) -> Router<()> {
@@ -1813,9 +2205,12 @@ pub(crate) fn resolve_inference_model<'a>(
     if mode == ModelSelectionMode::AutoQuick
         && request.model_plan == ModelPlan::Paid
         && requirements.thinking_off
-        && !candidates.contains(&PAID_QUICK_THINKING_OFF_MODEL_ID)
     {
-        candidates.push(PAID_QUICK_THINKING_OFF_MODEL_ID);
+        for &compat_model in PAID_QUICK_THINKING_OFF_MODEL_IDS {
+            if !candidates.contains(&compat_model) {
+                candidates.push(compat_model);
+            }
+        }
     }
     let availability = provider_router.model_availability(proxy_router, &candidates);
     let sticky = provider_router.sticky_route(
@@ -1989,7 +2384,36 @@ fn is_image_part(part: &Value) -> bool {
     matches!(
         part.get("type").and_then(Value::as_str),
         Some("image_url" | "input_image")
-    )
+    ) || (part.get("type").is_none() && part.get("image_url").is_some())
+}
+
+fn count_chat_message_images(messages: Option<&Vec<Value>>) -> usize {
+    messages
+        .map(|messages| {
+            messages
+                .iter()
+                .filter_map(|message| message.get("content").and_then(Value::as_array))
+                .flat_map(|parts| parts.iter())
+                .filter(|part| is_image_part(part))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn estimate_fallback_prompt_tokens(body: &serde_json::Map<String, Value>) -> i32 {
+    let messages = body.get("messages").and_then(Value::as_array);
+    let tools = body.get("tools");
+    let text_bytes = chat_prompt_text_bytes(messages, tools);
+    let text_tokens = if text_bytes <= FALLBACK_EXACT_PROMPT_BYTE_BUDGET {
+        estimate_chat_prompt_tokens(messages, tools)
+    } else {
+        (text_bytes / 4).max(1)
+    };
+    let image_tokens =
+        count_chat_message_images(messages).saturating_mul(FALLBACK_IMAGE_TOKEN_ESTIMATE);
+    text_tokens
+        .saturating_add(image_tokens)
+        .min(i32::MAX as usize) as i32
 }
 
 /// Whether any Chat Completions message carries an image part that the main
@@ -2020,18 +2444,32 @@ fn measure_chat_prompt_text(
     };
     for message in messages {
         match message.get("content") {
-            Some(Value::String(text)) => total += measure(text),
+            Some(Value::String(text)) => total = total.saturating_add(measure(text)),
             Some(Value::Array(parts)) => {
-                total += parts
-                    .iter()
-                    .filter_map(|part| part.get("text").and_then(Value::as_str))
-                    .map(measure)
-                    .sum::<usize>();
+                for part in parts {
+                    match part {
+                        Value::String(text) => total = total.saturating_add(measure(text)),
+                        Value::Object(obj) => {
+                            for field in ["text", "thinking", "refusal"] {
+                                if let Some(text) = obj.get(field).and_then(Value::as_str) {
+                                    total = total.saturating_add(measure(text));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
             _ => {}
         }
-        if let Some(reasoning) = message.get("reasoning").and_then(Value::as_str) {
-            total += measure(reasoning);
+        // Match vLLM v0.35.0 precedence: prefer `reasoning`, fall back to
+        // legacy `reasoning_content`.
+        if let Some(reasoning) = message
+            .get("reasoning")
+            .and_then(Value::as_str)
+            .or_else(|| message.get("reasoning_content").and_then(Value::as_str))
+        {
+            total = total.saturating_add(measure(reasoning));
         }
         if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
             for call in calls {
@@ -2040,11 +2478,13 @@ fn measure_chat_prompt_text(
                     .and_then(|function| function.get("name"))
                     .and_then(Value::as_str)
                 {
-                    total += measure(name);
+                    total = total.saturating_add(measure(name));
                 }
                 match function.and_then(|function| function.get("arguments")) {
-                    Some(Value::String(arguments)) => total += measure(arguments),
-                    Some(other) => total += measure(&other.to_string()),
+                    Some(Value::String(arguments)) => {
+                        total = total.saturating_add(measure(arguments));
+                    }
+                    Some(other) => total = total.saturating_add(measure(&other.to_string())),
                     None => {}
                 }
             }
@@ -2076,6 +2516,20 @@ async fn proxy_openai(
     cache_namespace_root: Option<axum::Extension<CacheNamespaceRoot>>,
     Decrypted(mut body): Decrypted<Value>,
 ) -> Result<Response, ApiError> {
+    // Enforce strict request validation and caller-identifier stripping across
+    // all providers before billing lookups, routing, or upstream sends.
+    request_policy::validate_and_sanitize_chat_completion_request(&mut body)?;
+
+    // Extract the model from the request
+    let requested_model_name = body
+        .get("model")
+        .and_then(|m| m.as_str())
+        .ok_or_else(|| {
+            error!("Model not specified in request");
+            ApiError::BadRequest
+        })?
+        .to_string();
+
     let CompletionCaller {
         model_plan,
         cache_policy,
@@ -2088,16 +2542,6 @@ async fn proxy_openai(
         "chat",
     )
     .await?;
-
-    // Extract the model from the request
-    let requested_model_name = body
-        .get("model")
-        .and_then(|m| m.as_str())
-        .ok_or_else(|| {
-            error!("Model not specified in request");
-            ApiError::BadRequest
-        })?
-        .to_string();
     ensure_chat_completions_access(user.uuid, billing_access)?;
 
     let alias_targets = ModelAliasTargets::for_plan(model_plan);
@@ -2135,6 +2579,7 @@ async fn proxy_openai(
         )?;
         let can_reselect = !reselected && resolved_model.auto_decision().is_some();
         let model_name = resolved_model.public_model_id().to_string();
+        request_policy::validate_model_output_token_limits(&body, &model_name)?;
         // Validate the caller's effort against the model that will run, before
         // any route is claimed. An explicit model rejects an unsupported level;
         // an alias is moved to the nearest level its resolved model accepts.
@@ -2781,6 +3226,8 @@ pub(crate) struct StartedCompletion {
     terminal_guard: Option<AttemptObservationGuard>,
     response_model_id: String,
     is_streaming: bool,
+    public_stream_usage_mode: PublicStreamUsageMode,
+    fallback_prompt_tokens: i32,
     billing_context: BillingContext,
     non_streaming_body_limit: Option<usize>,
     stream_frame_limit: Option<usize>,
@@ -2892,10 +3339,18 @@ pub(crate) async fn get_bounded_chat_completion_response_for_execution(
     get_bounded_chat_completion_response(state, user, body, headers, execution).await
 }
 
-#[derive(Default)]
 struct CompletionExecutionOptions {
     non_streaming_body_limit: Option<usize>,
     stream_frame_limit: Option<usize>,
+}
+
+impl Default for CompletionExecutionOptions {
+    fn default() -> Self {
+        Self {
+            non_streaming_body_limit: Some(MAX_NON_STREAMING_COMPLETION_RESPONSE_BYTES),
+            stream_frame_limit: None,
+        }
+    }
 }
 
 /// Emit the route that actually won the send-time claim, not the provisional
@@ -2947,6 +3402,7 @@ async fn get_chat_completion_response_with_options(
         mut billing,
         routing,
         cache,
+        dp_conversation_id,
         response_execution,
         response_execution_guard,
     } = execution;
@@ -2969,11 +3425,18 @@ async fn get_chat_completion_response_with_options(
         })?
         .clone();
 
-    // Check if streaming is requested (default to false if not specified)
-    let is_streaming = modified_body
-        .get("stream")
-        .and_then(|s| s.as_bool())
-        .unwrap_or(false);
+    // Strictly parse `stream` as a JSON boolean (default false if omitted) so
+    // non-boolean values like `"true"` or `1` can never cause streaming/non-streaming
+    // parser confusion against vLLM Pydantic coercion.
+    let is_streaming = request_policy::parse_strict_stream_flag(&modified_body)
+        .map_err(CompletionExecutionError::from)?;
+    let public_stream_usage_mode = PublicStreamUsageMode::from_request_body(&modified_body);
+    let estimated_prompt_tokens = estimate_fallback_prompt_tokens(&modified_body);
+    let fallback_prompt_tokens = if is_streaming {
+        estimated_prompt_tokens
+    } else {
+        0
+    };
 
     let body_model_name = modified_body
         .get("model")
@@ -3044,11 +3507,29 @@ async fn get_chat_completion_response_with_options(
         let proxy_config = selected_route.proxy.clone();
 
         ensure_stream_usage(&mut request_body);
+        request_policy::apply_effective_output_token_cap(
+            &mut request_body,
+            &selected_route.public_model_id,
+            estimated_prompt_tokens,
+        );
 
         let mut request_body_value = Value::Object(request_body);
-        if selected_route.provider.is_maple() {
-            crate::maple_inference::sanitize_completion_request(&mut request_body_value);
-        }
+        request_policy::strip_caller_identifiers_across_providers(&mut request_body_value);
+        let data_parallel_rank = match selected_route.provider {
+            ProviderId::Maple(instance) => {
+                crate::maple_inference::sanitize_completion_request(&mut request_body_value);
+                crate::maple_inference::select_data_parallel_rank(
+                    instance,
+                    state.maple_dp_rank_hmac_key(),
+                    pinned.intent.account_uuid,
+                    pinned.intent.surface,
+                    pinned.intent.workload_class,
+                    dp_conversation_id,
+                    &request_body_value,
+                )
+            }
+            _ => None,
+        };
         let attempt = execution.begin_attempt(route_identity.clone());
         let mut terminal_guard = AttemptObservationGuard::new_with_probe(
             attempt.clone(),
@@ -3093,6 +3574,7 @@ async fn get_chat_completion_response_with_options(
             &proxy_config,
             request_body_json,
             headers,
+            data_parallel_rank,
             chat_completion_response_start_timeout(is_streaming),
             |upstream| terminal_guard.retain_known_upstream_failure(upstream),
         )
@@ -3162,6 +3644,8 @@ async fn get_chat_completion_response_with_options(
         terminal_guard: Some(terminal_guard),
         response_model_id: selected_route.response_model_id,
         is_streaming,
+        public_stream_usage_mode,
+        fallback_prompt_tokens,
         billing_context: billing,
         non_streaming_body_limit: options.non_streaming_body_limit,
         stream_frame_limit: options.stream_frame_limit,
@@ -3189,6 +3673,8 @@ pub(crate) async fn finish_started_completion(
     let attempt = started.attempt.clone();
     let response_model_id = started.response_model_id.clone();
     let is_streaming = started.is_streaming;
+    let public_stream_usage_mode = started.public_stream_usage_mode;
+    let fallback_prompt_tokens = started.fallback_prompt_tokens;
     let billing_context = started.billing_context.clone();
     let non_streaming_body_limit = started.non_streaming_body_limit;
     let stream_frame_limit = started.stream_frame_limit;
@@ -3279,7 +3765,7 @@ pub(crate) async fn finish_started_completion(
 
     tokio::spawn(async move {
         let _response_execution_guard = response_execution_guard;
-        let result = process_completion_stream_with_frame_limit(
+        let result = process_completion_stream_with_options(
             response,
             &response_model_id,
             stream_attempt,
@@ -3287,6 +3773,8 @@ pub(crate) async fn finish_started_completion(
             Duration::from_secs(STREAM_CHUNK_TIMEOUT_SECS),
             response_execution.as_ref(),
             stream_frame_limit,
+            fallback_prompt_tokens,
+            public_stream_usage_mode,
         )
         .await;
         let terminal = result.terminal.clone();
@@ -3301,7 +3789,11 @@ pub(crate) async fn finish_started_completion(
             &tx_consumer,
         )
         .await;
-        let _ = tx_consumer.send(CompletionChunk::Terminal(terminal)).await;
+        if result.finalization.is_consumer_termination() {
+            let _ = tx_consumer.try_send(CompletionChunk::Terminal(terminal));
+        } else {
+            let _ = tx_consumer.send(CompletionChunk::Terminal(terminal)).await;
+        }
     });
 
     Ok(CompletionStream {
@@ -3402,12 +3894,19 @@ fn ensure_stream_usage(body: &mut serde_json::Map<String, Value>) {
         serde_json::map::Entry::Occupied(mut entry) => {
             if let Some(options) = entry.get_mut().as_object_mut() {
                 options.insert("include_usage".to_string(), json!(true));
+                options.insert("continuous_usage_stats".to_string(), json!(true));
             } else {
-                entry.insert(json!({ "include_usage": true }));
+                entry.insert(json!({
+                    "include_usage": true,
+                    "continuous_usage_stats": true
+                }));
             }
         }
         serde_json::map::Entry::Vacant(entry) => {
-            entry.insert(json!({ "include_usage": true }));
+            entry.insert(json!({
+                "include_usage": true,
+                "continuous_usage_stats": true
+            }));
         }
     }
 }
@@ -3884,7 +4383,7 @@ async fn transcription_access(
     paid_lookup: impl std::future::Future<Output = Result<bool, ()>>,
     deadline: Duration,
 ) -> Result<(), ApiError> {
-    if auth_method != AuthMethod::Jwt {
+    if !matches!(auth_method, AuthMethod::Jwt | AuthMethod::ManagedWorkHost) {
         return Err(ApiError::Transcription(TranscriptionError::AppOnly));
     }
     match timeout(deadline, paid_lookup).await {
@@ -4304,6 +4803,7 @@ async fn try_provider(
         proxy_config,
         body_json,
         headers,
+        None,
         chat_completion_response_start_timeout(is_streaming),
         |_| {},
     )
@@ -4315,6 +4815,7 @@ async fn try_provider_observing(
     proxy_config: &ProxyConfig,
     body_json: String,
     headers: &HeaderMap,
+    data_parallel_rank: Option<u8>,
     response_start_timeout: Duration,
     observe_error_headers: impl FnOnce(&UpstreamProviderError),
 ) -> ProviderSendTrace {
@@ -4328,6 +4829,7 @@ async fn try_provider_observing(
             proxy_config,
             ProviderRequest::new(Method::POST, "/v1/chat/completions", response_start_timeout)
                 .source_headers(headers)
+                .data_parallel_rank(data_parallel_rank)
                 .content_type("application/json")
                 // `Bytes::from(String)` reuses the serialized request allocation;
                 // retry templates then clone that buffer by reference.
@@ -5025,6 +5527,8 @@ mod tests {
             terminal_guard: Some(terminal_guard),
             response_model_id: "kimi-k3-1-pro".to_string(),
             is_streaming: false,
+            public_stream_usage_mode: PublicStreamUsageMode::SuppressAll,
+            fallback_prompt_tokens: 0,
             billing_context: BillingContext::new(
                 AuthMethod::Jwt,
                 "kimi-k3-1-pro".to_string(),
@@ -5645,6 +6149,7 @@ mod tests {
                         &proxy,
                         "{}".to_string(),
                         &HeaderMap::new(),
+                        None,
                         chat_completion_response_start_timeout(false),
                         |upstream| {
                             guard.retain_known_upstream_failure(upstream);
@@ -7108,12 +7613,7 @@ mod tests {
             Err(ApiError::ModelNotAvailableOnPlan)
         ));
         assert!(ensure_completion_model_access("kimi-k3-1-pro", ModelPlan::Paid).is_ok());
-        assert!(ensure_completion_model_access("ergo", ModelPlan::Free).is_ok());
-        assert!(ensure_completion_model_access("ergo", ModelPlan::Paid).is_ok());
-        assert!(matches!(
-            ensure_completion_model_access("deepseek-v4-1-flash", ModelPlan::Free),
-            Err(ApiError::ModelNotAvailableOnPlan)
-        ));
+        assert!(ensure_completion_model_access("deepseek-v4-1-flash", ModelPlan::Free).is_ok());
         assert!(ensure_completion_model_access("deepseek-v4-1-flash", ModelPlan::Paid).is_ok());
         for retired_free in ["gpt-oss-120b", "gpt-oss-safeguard-120b", "llama3-3-70b"] {
             assert!(matches!(
@@ -8185,6 +8685,726 @@ mod tests {
         assert_usage(usage, 80, 3, None);
     }
 
+    #[test]
+    fn consumer_drop_mid_stream_bills_observed_continuous_usage_once() {
+        let mut accumulator = StreamUsageAccumulator::with_fallback_prompt_tokens(250);
+        accumulator.observe(&json!({
+            "choices": [{"delta": {"content": "hello"}, "finish_reason": null}],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 1, "prompt_tokens_details": {"cached_tokens": 200}}
+        }));
+        accumulator.observe(&json!({
+            "choices": [{"delta": {"content": " world"}, "finish_reason": null}],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 2}
+        }));
+
+        let usage = accumulator
+            .take_final_usage(StreamUsageFinalization::ConsumerDropped)
+            .expect("mid-stream disconnect must bill observed continuous usage");
+        assert_usage(usage, 500, 2, Some(200));
+        // Finalization is idempotent: no double billing.
+        assert!(accumulator
+            .take_final_usage(StreamUsageFinalization::ConsumerDropped)
+            .is_none());
+        assert!(accumulator
+            .take_final_usage(StreamUsageFinalization::ProviderDone)
+            .is_none());
+    }
+
+    #[test]
+    fn consumer_drop_mid_stream_without_upstream_usage_uses_deterministic_fallback() {
+        let mut accumulator = StreamUsageAccumulator::with_fallback_prompt_tokens(320);
+        accumulator.observe(&json!({
+            "choices": [{"delta": {"reasoning": "Let me think carefully", "reasoning_content": "Let me think carefully"}, "finish_reason": null}]
+        }));
+        accumulator.observe(&json!({
+            "choices": [{"delta": {"content": "Hello, world!"}, "finish_reason": null}]
+        }));
+        accumulator.observe(&json!({
+            "choices": [{"delta": {"tool_calls": [{"function": {"name": "read_file", "arguments": "{\"path\":\"/tmp/a\"}"}}]}, "finish_reason": null}]
+        }));
+
+        let usage = accumulator
+            .take_final_usage(StreamUsageFinalization::ConsumerDropped)
+            .expect("mid-stream disconnect without upstream usage must bill fallback estimate");
+        assert_eq!(usage.prompt_tokens, 320);
+        // Must count reasoning once (not double-counting reasoning_content), plus content + tool call.
+        let expected_completion = count_tokens("Let me think carefully")
+            + count_tokens("Hello, world!")
+            + count_tokens("read_file")
+            + count_tokens("{\"path\":\"/tmp/a\"}");
+        assert_eq!(usage.completion_tokens, expected_completion as i32);
+        assert_eq!(usage.cached_prompt_tokens, None);
+        assert!(accumulator
+            .take_final_usage(StreamUsageFinalization::ConsumerDropped)
+            .is_none());
+    }
+
+    #[test]
+    fn consumer_drop_after_early_partial_usage_bills_subsequent_unreported_chunks() {
+        let mut accumulator = StreamUsageAccumulator::with_fallback_prompt_tokens(250);
+        // Chunk 1 reports authoritative usage (1 completion token).
+        accumulator.observe(&json!({
+            "choices": [{"delta": {"content": "hello"}, "finish_reason": null}],
+            "usage": {"prompt_tokens": 1000, "completion_tokens": 1}
+        }));
+        // Chunks 2..3 omit usage before the client disconnects.
+        accumulator.observe(&json!({
+            "choices": [{"delta": {"content": " world"}, "finish_reason": null}]
+        }));
+        accumulator.observe(&json!({
+            "choices": [{"delta": {"content": " from maple"}, "finish_reason": null}]
+        }));
+
+        let usage = accumulator
+            .take_final_usage(StreamUsageFinalization::ConsumerDropped)
+            .expect("disconnect after partial usage must include subsequent chunks");
+        let extra = count_tokens(" world") + count_tokens(" from maple");
+        assert_usage(usage, 1000, 1 + extra as i32, None);
+
+        // When upstream resumes reporting usage on a later chunk, the delta resets to 0.
+        let mut exact_again = StreamUsageAccumulator::with_fallback_prompt_tokens(250);
+        exact_again.observe(&json!({
+            "choices": [{"delta": {"content": "hello"}, "finish_reason": null}],
+            "usage": {"prompt_tokens": 1000, "completion_tokens": 1}
+        }));
+        exact_again.observe(&json!({
+            "choices": [{"delta": {"content": " world"}, "finish_reason": null}]
+        }));
+        exact_again.observe(&json!({
+            "choices": [{"delta": {"content": "!"}, "finish_reason": null}],
+            "usage": {"prompt_tokens": 1000, "completion_tokens": 3}
+        }));
+        let exact_usage = exact_again
+            .take_final_usage(StreamUsageFinalization::ConsumerDropped)
+            .expect("authoritative usage resets delta");
+        assert_usage(exact_usage, 1000, 3, None);
+    }
+
+    #[test]
+    fn consumer_drop_during_prefill_bills_fallback_prompt_tokens() {
+        let mut accumulator = StreamUsageAccumulator::with_fallback_prompt_tokens(12_345);
+        let usage = accumulator
+            .take_final_usage(StreamUsageFinalization::ConsumerDropped)
+            .expect("prefill-stage client disconnect must bill prompt fallback");
+        assert_usage(usage, 12_345, 0, None);
+    }
+
+    #[test]
+    fn ensure_stream_usage_injects_continuous_usage_stats_for_streaming_only() {
+        let mut streaming = json!({"model": "deepseek-v4-1-flash-1214", "stream": true})
+            .as_object()
+            .unwrap()
+            .clone();
+        ensure_stream_usage(&mut streaming);
+        assert_eq!(
+            streaming["stream_options"],
+            json!({"include_usage": true, "continuous_usage_stats": true})
+        );
+
+        let mut non_streaming = json!({"model": "deepseek-v4-1-flash-1214", "stream": false})
+            .as_object()
+            .unwrap()
+            .clone();
+        ensure_stream_usage(&mut non_streaming);
+        assert!(non_streaming.get("stream_options").is_none());
+    }
+
+    #[tokio::test]
+    async fn public_stream_usage_modes_enforce_openai_framing_contract() {
+        let sse = concat!(
+            "data: {\"id\":\"1\",\"model\":\"upstream\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":1}}\n\n",
+            "data: {\"id\":\"1\",\"model\":\"upstream\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"!\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":2}}\n\n",
+            "data: {\"id\":\"1\",\"model\":\"upstream\",\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":80}}}\n\n",
+            "data: [DONE]\n\n"
+        );
+
+        let pinned = pinned_test_completion();
+
+        // 1. SuppressAll (caller omitted stream_options.include_usage or set false):
+        //    - Usage stripped from ALL choice chunks (including finish_reason).
+        //    - Synthetic `choices: []` usage-only chunk suppressed so OpenAI Python
+        //      clients indexing `chunk.choices[0]` never raise IndexError.
+        //    - Internal billing still captures exact authoritative usage (100, 2, Some(80)).
+        let (trace, server) = call_mock_provider(static_sse_app(sse)).await;
+        let response = trace.result.expect("mock stream start");
+        let attempt = pinned
+            .begin_execution()
+            .begin_attempt(pinned.route.identity());
+        let (tx, mut rx) = mpsc::channel(16);
+        let result = process_completion_stream_with_options(
+            response,
+            "deepseek-v4-1-flash-1214",
+            attempt,
+            &tx,
+            Duration::from_secs(1),
+            None,
+            None,
+            50,
+            PublicStreamUsageMode::SuppressAll,
+        )
+        .await;
+        drop(tx);
+        server.abort();
+
+        let mut chunks = Vec::new();
+        while let Some(CompletionChunk::StreamChunk(c)) = rx.recv().await {
+            chunks.push(c);
+        }
+        assert_eq!(
+            chunks.len(),
+            2,
+            "usage-only choices:[] chunk must be suppressed"
+        );
+        assert!(chunks[0].get("usage").is_none());
+        assert!(
+            chunks[1].get("usage").is_none(),
+            "finish_reason chunk must not carry usage"
+        );
+        assert_eq!(chunks[1]["choices"][0]["finish_reason"], "stop");
+        assert_usage(
+            result.usage.expect("internal billing usage"),
+            100,
+            2,
+            Some(80),
+        );
+
+        // 2. FinalAggregateOnly (caller set `stream_options.include_usage: true`):
+        //    - Usage stripped from ALL non-empty choice chunks (including finish_reason)
+        //      so LangChain/OpenAI clients never double-count cumulative totals.
+        //    - Exactly ONE final `choices: []` aggregate usage frame emitted.
+        let (trace, server) = call_mock_provider(static_sse_app(sse)).await;
+        let response = trace.result.expect("mock stream start");
+        let attempt = pinned
+            .begin_execution()
+            .begin_attempt(pinned.route.identity());
+        let (tx, mut rx) = mpsc::channel(16);
+        let result = process_completion_stream_with_options(
+            response,
+            "deepseek-v4-1-flash-1214",
+            attempt,
+            &tx,
+            Duration::from_secs(1),
+            None,
+            None,
+            50,
+            PublicStreamUsageMode::FinalAggregateOnly,
+        )
+        .await;
+        drop(tx);
+        server.abort();
+
+        let mut chunks = Vec::new();
+        while let Some(CompletionChunk::StreamChunk(c)) = rx.recv().await {
+            chunks.push(c);
+        }
+        assert_eq!(chunks.len(), 3);
+        assert!(chunks[0].get("usage").is_none());
+        assert!(
+            chunks[1].get("usage").is_none(),
+            "finish_reason chunk must not duplicate usage when include_usage=true"
+        );
+        assert_eq!(chunks[2]["choices"], json!([]));
+        assert_eq!(
+            chunks[2]["usage"]["prompt_tokens_details"]["cached_tokens"],
+            80
+        );
+        assert_usage(
+            result.usage.expect("internal billing usage"),
+            100,
+            2,
+            Some(80),
+        );
+
+        // 3. Continuous (caller explicitly set `continuous_usage_stats: true`):
+        //    - All intermediate, finish_reason, and final usage frames preserved.
+        let (trace, server) = call_mock_provider(static_sse_app(sse)).await;
+        let response = trace.result.expect("mock stream start");
+        let attempt = pinned
+            .begin_execution()
+            .begin_attempt(pinned.route.identity());
+        let (tx, mut rx) = mpsc::channel(16);
+        let result = process_completion_stream_with_options(
+            response,
+            "deepseek-v4-1-flash-1214",
+            attempt,
+            &tx,
+            Duration::from_secs(1),
+            None,
+            None,
+            50,
+            PublicStreamUsageMode::Continuous,
+        )
+        .await;
+        drop(tx);
+        server.abort();
+
+        let mut chunks = Vec::new();
+        while let Some(CompletionChunk::StreamChunk(c)) = rx.recv().await {
+            chunks.push(c);
+        }
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0]["usage"]["completion_tokens"], 1);
+        assert_eq!(chunks[1]["usage"]["completion_tokens"], 2);
+        assert_eq!(chunks[2]["usage"]["completion_tokens"], 2);
+        assert_usage(result.usage.unwrap(), 100, 2, Some(80));
+    }
+
+    #[tokio::test]
+    async fn mid_stream_consumer_disconnect_bills_consumed_tokens_without_waiting_for_done() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let gate_provider = Arc::clone(&gate);
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let gate = Arc::clone(&gate_provider);
+                async move {
+                    let body = async_stream::stream! {
+                        yield Ok::<_, std::io::Error>(bytes::Bytes::from_static(
+                            b"data: {\"choices\":[{\"delta\":{\"content\":\"secret\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":4096,\"completion_tokens\":1}}\n\n"
+                        ));
+                        yield Ok(bytes::Bytes::from_static(
+                            b"data: {\"choices\":[{\"delta\":{\"content\":\" answer\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":4096,\"completion_tokens\":2}}\n\n"
+                        ));
+                        gate.notified().await;
+                        yield Ok(bytes::Bytes::from_static(b"data: [DONE]\n\n"));
+                    };
+                    axum::http::Response::builder()
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(axum::body::Body::from_stream(body))
+                        .unwrap()
+                }
+            }),
+        );
+        let (trace, server) = call_mock_provider(app).await;
+        let response = trace.result.expect("mock stream start");
+        let pinned = pinned_test_completion();
+        let attempt = pinned
+            .begin_execution()
+            .begin_attempt(pinned.route.identity());
+        let (tx, mut rx) = mpsc::channel(4);
+        let processor = tokio::spawn(async move {
+            process_completion_stream_with_options(
+                response,
+                "deepseek-v4-1-flash-1214",
+                attempt,
+                &tx,
+                Duration::from_secs(30),
+                None,
+                None,
+                1000,
+                PublicStreamUsageMode::SuppressAll,
+            )
+            .await
+        });
+
+        // Client reads 2 chunks (without intermediate usage exposed) and then disconnects early.
+        let c1 = rx.recv().await.expect("first chunk");
+        let c2 = rx.recv().await.expect("second chunk");
+        assert!(matches!(c1, CompletionChunk::StreamChunk(ref v) if v.get("usage").is_none()));
+        assert!(matches!(c2, CompletionChunk::StreamChunk(ref v) if v.get("usage").is_none()));
+        drop(rx);
+
+        let result = timeout(Duration::from_secs(2), processor)
+            .await
+            .expect("disconnect should stop immediately")
+            .unwrap();
+        server.abort();
+
+        assert_eq!(
+            result.finalization,
+            StreamUsageFinalization::ConsumerDropped
+        );
+        let usage = result
+            .usage
+            .expect("mid-stream disconnect must still bill consumed tokens");
+        assert_usage(usage, 4096, 2, None);
+    }
+
+    #[test]
+    fn multi_choice_interleaved_continuous_usage_sums_per_choice_on_disconnect_and_reconciles_aggregate(
+    ) {
+        // Interleaved n=2 per-choice vLLM continuous usage (4 tokens on choice 0,
+        // 3 tokens on choice 1): disconnecting before final `choices: []` frame
+        // must bill 7 completion tokens (prompt counted once), NOT max(4, 3) = 4.
+        let mut disconnect_acc = StreamUsageAccumulator::with_fallback_prompt_tokens(200);
+        disconnect_acc.observe(&json!({
+            "choices": [{"index": 0, "delta": {"content": "a b c d"}, "finish_reason": null}],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 4}
+        }));
+        disconnect_acc.observe(&json!({
+            "choices": [{"index": 1, "delta": {"content": "x y z"}, "finish_reason": null}],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 3}
+        }));
+        // Additional unreported chunk on choice 1 before disconnect.
+        disconnect_acc.observe(&json!({
+            "choices": [{"index": 1, "delta": {"content": " extra"}, "finish_reason": null}]
+        }));
+        let extra = count_tokens(" extra") as i32;
+        let usage = disconnect_acc
+            .take_final_usage(StreamUsageFinalization::ConsumerDropped)
+            .expect("multi-choice disconnect usage");
+        assert_usage(usage, 500, 4 + 3 + extra, None);
+
+        // Interleaved n=8 disconnect must sum all 8 choices (no 8x under-billing).
+        let mut n8_acc = StreamUsageAccumulator::with_fallback_prompt_tokens(100);
+        for idx in 0..8usize {
+            n8_acc.observe(&json!({
+                "choices": [{"index": idx, "delta": {"content": "tok"}, "finish_reason": null}],
+                "usage": {"prompt_tokens": 1000, "completion_tokens": 10}
+            }));
+        }
+        let n8_usage = n8_acc
+            .take_final_usage(StreamUsageFinalization::ConsumerDropped)
+            .expect("n=8 disconnect must sum all choices");
+        assert_usage(n8_usage, 1000, 80, None);
+
+        // Normal completion with final authoritative `choices: []` aggregate frame
+        // supersedes provisional per-choice sums cleanly.
+        let mut complete_acc = StreamUsageAccumulator::with_fallback_prompt_tokens(100);
+        complete_acc.observe(&json!({
+            "choices": [{"index": 0, "delta": {"content": "a"}, "finish_reason": null}],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 4}
+        }));
+        complete_acc.observe(&json!({
+            "choices": [{"index": 1, "delta": {"content": "b"}, "finish_reason": null}],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 3}
+        }));
+        complete_acc.observe(&json!({
+            "choices": [],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 9, "prompt_tokens_details": {"cached_tokens": 400}}
+        }));
+        let final_usage = complete_acc
+            .take_final_usage(StreamUsageFinalization::ProviderDone)
+            .expect("final aggregate usage");
+        assert_usage(final_usage, 500, 9, Some(400));
+    }
+
+    #[test]
+    fn partial_usage_reconciles_consistently_across_done_and_disconnect_and_ignores_regressed_resets(
+    ) {
+        let extra = count_tokens(" world from maple") as i32;
+        for finalization in [
+            StreamUsageFinalization::ConsumerDropped,
+            StreamUsageFinalization::ProviderDone,
+        ] {
+            let mut acc = StreamUsageAccumulator::with_fallback_prompt_tokens(250);
+            acc.observe(&json!({
+                "choices": [{"index": 0, "delta": {"content": "hello"}, "finish_reason": null}],
+                "usage": {"prompt_tokens": 1000, "completion_tokens": 1}
+            }));
+            acc.observe(&json!({
+                "choices": [{"index": 0, "delta": {"content": " world"}, "finish_reason": null}]
+            }));
+            acc.observe(&json!({
+                "choices": [{"index": 0, "delta": {"content": " from maple"}, "finish_reason": null}]
+            }));
+            let usage = acc
+                .take_final_usage(finalization)
+                .expect("partial usage must reconcile identically on [DONE] and disconnect");
+            assert_usage(usage, 1000, 1 + extra, None);
+        }
+
+        // Regressed or repeated completion_tokens must NEVER clear pending unreported text.
+        let mut regressed = StreamUsageAccumulator::with_fallback_prompt_tokens(100);
+        regressed.observe(&json!({
+            "choices": [{"index": 0, "delta": {"content": "first"}, "finish_reason": null}],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 5}
+        }));
+        regressed.observe(&json!({
+            "choices": [{"index": 0, "delta": {"content": " second"}, "finish_reason": null}]
+        }));
+        // Regressed completion_tokens = 3 (< 5) and repeated = 5 (== 5) must preserve " second".
+        regressed.observe(&json!({
+            "choices": [{"index": 0, "delta": {}, "finish_reason": null}],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 3}
+        }));
+        regressed.observe(&json!({
+            "choices": [{"index": 0, "delta": {}, "finish_reason": null}],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 5}
+        }));
+        let usage = regressed
+            .take_final_usage(StreamUsageFinalization::ProviderDone)
+            .expect("regressed report must keep pending delta");
+        assert_usage(usage, 500, 5 + count_tokens(" second") as i32, None);
+
+        // Early prompt-only / zero-completion frame followed by deltas and [DONE].
+        let mut early_zero = StreamUsageAccumulator::with_fallback_prompt_tokens(100);
+        early_zero.observe(&json!({
+            "choices": [{"index": 0, "delta": {"content": "Hello"}, "finish_reason": null}],
+            "usage": {"prompt_tokens": 400, "completion_tokens": 0}
+        }));
+        let zero_usage = early_zero
+            .take_final_usage(StreamUsageFinalization::ProviderDone)
+            .expect("zero-completion frame must not suppress delta estimation");
+        assert_usage(zero_usage, 400, count_tokens("Hello") as i32, None);
+    }
+
+    #[test]
+    fn fragmented_sse_deltas_produce_same_estimated_tokens_as_unfragmented_output() {
+        // Single-chunk "Hello" vs fragmented "He" + "llo" (both must estimate 1 token).
+        let mut single = StreamUsageAccumulator::with_fallback_prompt_tokens(50);
+        single.observe(&json!({
+            "choices": [{"index": 0, "delta": {"content": "Hello"}, "finish_reason": null}]
+        }));
+        let mut fragmented = StreamUsageAccumulator::with_fallback_prompt_tokens(50);
+        for piece in ["H", "e", "l", "l", "o"] {
+            fragmented.observe(&json!({
+                "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": null}]
+            }));
+        }
+        let u_single = single
+            .take_final_usage(StreamUsageFinalization::ConsumerDropped)
+            .unwrap();
+        let u_frag = fragmented
+            .take_final_usage(StreamUsageFinalization::ConsumerDropped)
+            .unwrap();
+        assert_eq!(u_single.completion_tokens, count_tokens("Hello") as i32);
+        assert_eq!(u_frag.completion_tokens, u_single.completion_tokens);
+
+        // Split tool arguments and multibyte Unicode produce identical estimates.
+        let args = r#"{"city":"München","units":"metric"}"#;
+        let mut single_tool = StreamUsageAccumulator::with_fallback_prompt_tokens(50);
+        single_tool.observe(&json!({
+            "choices": [{"index": 0, "delta": {"tool_calls": [{"function": {"name": "get_weather", "arguments": args}}]}}]
+        }));
+        let mut split_tool = StreamUsageAccumulator::with_fallback_prompt_tokens(50);
+        split_tool.observe(&json!({
+            "choices": [{"index": 0, "delta": {"tool_calls": [{"function": {"name": "get_weather", "arguments": "{\"city\":\"Mün"}}]}}]
+        }));
+        split_tool.observe(&json!({
+            "choices": [{"index": 0, "delta": {"tool_calls": [{"function": {"arguments": "chen\",\"units\":\"metric\"}"}}]}}]
+        }));
+        assert_eq!(
+            single_tool
+                .take_final_usage(StreamUsageFinalization::ConsumerDropped)
+                .unwrap()
+                .completion_tokens,
+            split_tool
+                .take_final_usage(StreamUsageFinalization::ConsumerDropped)
+                .unwrap()
+                .completion_tokens
+        );
+    }
+
+    #[test]
+    fn fallback_prompt_estimation_counts_all_accepted_representations_equivalently() {
+        let phrase = "Confidential enclave prompt equivalence test payload.";
+        let expected = count_tokens(phrase) as i32;
+        assert!(expected > 0);
+
+        let bodies = [
+            json!({"messages": [{"role": "user", "content": phrase}]}),
+            json!({"messages": [{"role": "user", "content": [phrase]}]}),
+            json!({"messages": [{"role": "user", "content": [{"type": "text", "text": phrase}]}]}),
+            json!({"messages": [{"role": "assistant", "content": [{"type": "thinking", "thinking": phrase}]}]}),
+            json!({"messages": [{"role": "assistant", "content": [{"type": "refusal", "refusal": phrase}]}]}),
+            json!({"messages": [{"role": "assistant", "content": null, "reasoning": phrase}]}),
+            json!({"messages": [{"role": "assistant", "content": null, "reasoning_content": phrase}]}),
+            // When both `reasoning` and `reasoning_content` appear, vLLM precedence
+            // uses `reasoning` without double-counting.
+            json!({"messages": [{"role": "assistant", "content": null, "reasoning": phrase, "reasoning_content": phrase}]}),
+        ];
+
+        for body in bodies {
+            let map = body.as_object().unwrap();
+            assert_eq!(
+                estimate_fallback_prompt_tokens(map),
+                expected,
+                "representation must match expected prompt tokens: {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_responses_cancellation_is_timing_independent_with_nonzero_fallback_prompt() {
+        let pinned = pinned_test_completion();
+        let registry = crate::web::responses::ResponseExecutionRegistry::default();
+
+        // 1. Cancelled BEFORE worker entry (nonzero fallback_prompt_tokens = 1234) -> None.
+        let (trace, server) = call_mock_provider(static_sse_app(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ignored\"}}]}\n\ndata: [DONE]\n\n",
+        ))
+        .await;
+        let reg1 = registry
+            .register(Uuid::new_v4(), pinned.intent.account_uuid)
+            .unwrap();
+        let exec1 = reg1.execution();
+        exec1.cancel();
+        let (tx1, _rx1) = mpsc::channel(4);
+        let res1 = process_completion_stream_with_options(
+            trace.result.unwrap(),
+            "deepseek-v4-1-flash-1214",
+            pinned
+                .begin_execution()
+                .begin_attempt(pinned.route.identity()),
+            &tx1,
+            Duration::from_secs(10),
+            Some(&exec1),
+            None,
+            1234,
+            PublicStreamUsageMode::FinalAggregateOnly,
+        )
+        .await;
+        server.abort();
+        assert_eq!(
+            res1.finalization,
+            StreamUsageFinalization::ExplicitCancellation
+        );
+        assert!(res1.usage.is_none());
+
+        // 2. Cancelled IN-LOOP before first provider chunk arrives (same nonzero fallback = 1234) -> None.
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let gate_provider = Arc::clone(&gate);
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let gate = Arc::clone(&gate_provider);
+                async move {
+                    let body = async_stream::stream! {
+                        gate.notified().await;
+                        yield Ok::<_, std::io::Error>(bytes::Bytes::from_static(
+                            b"data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\n"
+                        ));
+                    };
+                    axum::http::Response::builder()
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(axum::body::Body::from_stream(body))
+                        .unwrap()
+                }
+            }),
+        );
+        let (trace2, server2) = call_mock_provider(app).await;
+        let reg2 = registry
+            .register(Uuid::new_v4(), pinned.intent.account_uuid)
+            .unwrap();
+        let exec2 = reg2.execution();
+        let exec2_cancel = exec2.clone();
+        let (tx2, _rx2) = mpsc::channel(4);
+        let attempt2 = pinned
+            .begin_execution()
+            .begin_attempt(pinned.route.identity());
+        let worker2 = tokio::spawn(async move {
+            process_completion_stream_with_options(
+                trace2.result.unwrap(),
+                "deepseek-v4-1-flash-1214",
+                attempt2,
+                &tx2,
+                Duration::from_secs(10),
+                Some(&exec2),
+                None,
+                1234,
+                PublicStreamUsageMode::FinalAggregateOnly,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        exec2_cancel.cancel();
+        let res2 = timeout(Duration::from_secs(2), worker2)
+            .await
+            .unwrap()
+            .unwrap();
+        server2.abort();
+        assert_eq!(
+            res2.finalization,
+            StreamUsageFinalization::ExplicitCancellation
+        );
+        assert!(
+            res2.usage.is_none(),
+            "in-loop cancel before first chunk must match pre-entry cancel"
+        );
+
+        // 3. Cancelled MID-STREAM after chunks arrived -> bills prompt + generated tokens.
+        let gate3 = Arc::new(tokio::sync::Notify::new());
+        let gate3_provider = Arc::clone(&gate3);
+        let app3 = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let gate = Arc::clone(&gate3_provider);
+                async move {
+                    let body = async_stream::stream! {
+                        yield Ok::<_, std::io::Error>(bytes::Bytes::from_static(
+                            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"streamed output\"}}]}\n\n"
+                        ));
+                        gate.notified().await;
+                        yield Ok(bytes::Bytes::from_static(b"data: [DONE]\n\n"));
+                    };
+                    axum::http::Response::builder()
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(axum::body::Body::from_stream(body))
+                        .unwrap()
+                }
+            }),
+        );
+        let (trace3, server3) = call_mock_provider(app3).await;
+        let reg3 = registry
+            .register(Uuid::new_v4(), pinned.intent.account_uuid)
+            .unwrap();
+        let exec3 = reg3.execution();
+        let exec3_cancel = exec3.clone();
+        let (tx3, mut rx3) = mpsc::channel(4);
+        let attempt3 = pinned
+            .begin_execution()
+            .begin_attempt(pinned.route.identity());
+        let worker3 = tokio::spawn(async move {
+            process_completion_stream_with_options(
+                trace3.result.unwrap(),
+                "deepseek-v4-1-flash-1214",
+                attempt3,
+                &tx3,
+                Duration::from_secs(10),
+                Some(&exec3),
+                None,
+                1234,
+                PublicStreamUsageMode::FinalAggregateOnly,
+            )
+            .await
+        });
+        let _chunk = rx3.recv().await.expect("first streamed chunk");
+        exec3_cancel.cancel();
+        let res3 = timeout(Duration::from_secs(2), worker3)
+            .await
+            .unwrap()
+            .unwrap();
+        server3.abort();
+        assert_eq!(
+            res3.finalization,
+            StreamUsageFinalization::ExplicitCancellation
+        );
+        let usage3 = res3
+            .usage
+            .expect("mid-stream cancel after chunks must bill consumed tokens");
+        assert_usage(usage3, 1234, count_tokens("streamed output") as i32, None);
+    }
+
+    #[test]
+    fn default_non_streaming_response_limit_is_capped_at_32_mib() {
+        assert_eq!(
+            CompletionExecutionOptions::default().non_streaming_body_limit,
+            Some(32 * 1024 * 1024)
+        );
+        assert_eq!(
+            MAX_NON_STREAMING_COMPLETION_RESPONSE_BYTES,
+            32 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn invalid_completion_request_error_maps_to_http_400_openai_shape() {
+        let mut bad =
+            json!({"model": "deepseek-v4-1-flash-1214", "stream": "true", "messages": []});
+        let err = request_policy::validate_and_sanitize_chat_completion_request(&mut bad)
+            .expect_err("non-boolean stream must fail");
+        let response = err.into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response
+                .headers()
+                .get(crate::ERROR_CODE_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("invalid_request")
+        );
+    }
+
     fn auto_requirements() -> AutoModelRequirements<'static> {
         AutoModelRequirements {
             vision: false,
@@ -8249,12 +9469,15 @@ mod tests {
                         .lock()
                         .expect("model log lock")
                         .push(model.clone());
-                    if model == "ergo" {
+                    if matches!(
+                        model.as_str(),
+                        "deepseek-v4-1-flash-1214" | "deepseek-v4-1-flash"
+                    ) {
                         return axum::http::Response::builder()
                             .status(StatusCode::SERVICE_UNAVAILABLE)
                             .header(header::RETRY_AFTER, "40")
                             .body(axum::body::Body::empty())
-                            .expect("mock Ergo 503");
+                            .expect("mock DeepSeek 503");
                     }
                     axum::http::Response::builder()
                         .status(StatusCode::OK)
@@ -8269,32 +9492,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auto_quick_uses_continuum_flash_after_ergo_fails_without_replaying() {
+    async fn auto_quick_uses_continuum_flash_after_deepseek_fails_without_replaying() {
         use crate::inference::auto_model::{AutoCandidateRejection, AutoModelReason};
         use crate::inference::sticky_routes::StickyRoute;
         use crate::model_config::{
-            AUTO_POWERFUL_MODEL_ID, AUTO_QUICK_MODEL_ID, ERGO_MODEL_ID, GLM_5_3_FLASH_MODEL_ID,
-            QUICK_MODEL_ID,
+            AUTO_POWERFUL_MODEL_ID, AUTO_QUICK_MODEL_ID, DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+            DEEPSEEK_V4_1_FLASH_MODEL_ID, GLM_5_3_FLASH_MODEL_ID, QUICK_MODEL_ID,
         };
         use crate::provider_registry::MapleInstanceId;
 
         let maple_sends = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let tinfoil_sends = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let continuum_sends = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let (maple_url, maple_server) =
             start_mock_provider(model_dispatching_quick_mock(Arc::clone(&maple_sends))).await;
+        let (tinfoil_url, tinfoil_server) =
+            start_mock_provider(model_dispatching_quick_mock(Arc::clone(&tinfoil_sends))).await;
         let (continuum_url, continuum_server) =
             start_mock_provider(model_dispatching_quick_mock(Arc::clone(&continuum_sends))).await;
-        let provider_client = ProviderClient::for_test("http://tinfoil.example.com".to_string())
+        let provider_client = ProviderClient::for_test(tinfoil_url.clone())
             .expect("test provider client")
             .with_test_maple(MapleInstanceId::I03, maple_url)
             .expect("test maple client");
-        let proxy_router = ProxyRouter::new(
-            continuum_url,
-            None,
-            "http://tinfoil.example.com".to_string(),
-        )
-        .with_maple_api_key(Some("test-key".to_string()))
-        .with_maple_readiness(provider_client.maple_readiness());
+        let proxy_router = ProxyRouter::new(continuum_url, None, tinfoil_url)
+            .with_maple_api_key(Some("test-key".to_string()))
+            .with_maple_readiness(provider_client.maple_readiness());
         let provider_router = ProviderRouter::default();
         let account = Uuid::from_u128(0);
         let surface = InferenceSurface::ChatCompletions;
@@ -8303,7 +9525,11 @@ mod tests {
         // Each row is a distinct logical request. Its actual 503 is surfaced;
         // only the following request can use another provider or public model.
         for (index, (expected_model, expected_provider)) in [
-            (ERGO_MODEL_ID, ProviderId::Maple(MapleInstanceId::I03)),
+            (
+                DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+                ProviderId::Maple(MapleInstanceId::I03),
+            ),
+            (DEEPSEEK_V4_1_FLASH_MODEL_ID, ProviderId::Tinfoil),
             (GLM_5_3_FLASH_MODEL_ID, ProviderId::Continuum),
         ]
         .into_iter()
@@ -8320,7 +9546,10 @@ mod tests {
             .expect("Auto Quick resolution");
             assert_eq!(resolved.public_model_id(), expected_model);
             let decision = resolved.auto_decision().expect("Auto decision");
-            assert_eq!(decision.preferred_model_id, ERGO_MODEL_ID);
+            assert_eq!(
+                decision.preferred_model_id,
+                DEEPSEEK_V4_1_FLASH_1214_MODEL_ID
+            );
             let expected_reason = if index == 0 {
                 AutoModelReason::Primary
             } else {
@@ -8331,7 +9560,16 @@ mod tests {
                 assert!(matches!(
                     decision.rejected.as_slice(),
                     [(model, AutoCandidateRejection::Unavailable { retry_after })]
-                        if *model == ERGO_MODEL_ID && !retry_after.is_zero()
+                        if *model == DEEPSEEK_V4_1_FLASH_1214_MODEL_ID && !retry_after.is_zero()
+                ));
+            } else if index == 2 {
+                assert!(matches!(
+                    decision.rejected.as_slice(),
+                    [
+                        (first, AutoCandidateRejection::Unavailable { .. }),
+                        (second, AutoCandidateRejection::Unavailable { .. }),
+                    ] if *first == DEEPSEEK_V4_1_FLASH_1214_MODEL_ID
+                        && *second == DEEPSEEK_V4_1_FLASH_MODEL_ID
                 ));
             }
             let intent = resolved.intent(
@@ -8342,7 +9580,10 @@ mod tests {
                 WorkloadClass::Interactive,
             );
             assert_eq!(intent.requested_model_id, AUTO_QUICK_MODEL_ID);
-            assert_eq!(intent.preferred_model_id(), ERGO_MODEL_ID);
+            assert_eq!(
+                intent.preferred_model_id(),
+                DEEPSEEK_V4_1_FLASH_1214_MODEL_ID
+            );
             assert_eq!(intent.public_model_id, expected_model);
             assert_eq!(intent.auto_model_reason(), Some(expected_reason));
             let baseline = provider_router.shadow_completion_plan(&proxy_router, &intent);
@@ -8378,10 +9619,10 @@ mod tests {
             let attempt = intent
                 .begin_execution()
                 .begin_attempt(claim.route.identity());
-            if index == 0 {
+            if index < 2 {
                 let error = match trace.result {
                     Err(error) => error,
-                    Ok(_) => panic!("mock Ergo unexpectedly succeeded"),
+                    Ok(_) => panic!("mock DeepSeek unexpectedly succeeded"),
                 };
                 let failure = attempt_failure_from_provider_error(&error);
                 assert_eq!(failure.kind, AttemptFailureKind::CapacityRejected);
@@ -8426,10 +9667,18 @@ mod tests {
             drop(claim);
             assert_eq!(
                 maple_sends.lock().expect("Maple sends").as_slice(),
-                &[ERGO_MODEL_ID]
+                &[DEEPSEEK_V4_1_FLASH_1214_MODEL_ID]
+            );
+            let expected_tinfoil: &[&str] = match index {
+                0 => &[],
+                _ => &[DEEPSEEK_V4_1_FLASH_MODEL_ID],
+            };
+            assert_eq!(
+                tinfoil_sends.lock().expect("Tinfoil sends").as_slice(),
+                expected_tinfoil
             );
             let expected_continuum: &[&str] = match index {
-                0 => &[],
+                0 | 1 => &[],
                 _ => &["glm-5.3-flash"],
             };
             assert_eq!(
@@ -8438,22 +9687,25 @@ mod tests {
             );
         }
 
-        // Ergo's route is open. Explicit Ergo remains Ergo and makes
+        // DeepSeek 1214's route is open. Explicit 1214 remains 1214 and makes
         // zero additional sends even though the Auto alternate is healthy.
         let explicit = resolve_for_test(
             &provider_router,
             &proxy_router,
             account,
             surface,
-            ERGO_MODEL_ID,
+            DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
             plan,
         )
         .expect("explicit resolution");
         assert!(explicit.auto_decision().is_none());
-        assert_eq!(explicit.public_model_id(), ERGO_MODEL_ID);
+        assert_eq!(
+            explicit.public_model_id(),
+            DEEPSEEK_V4_1_FLASH_1214_MODEL_ID
+        );
         let explicit_intent = explicit.intent(
             account,
-            ERGO_MODEL_ID,
+            DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
             plan,
             surface,
             WorkloadClass::Interactive,
@@ -8465,7 +9717,7 @@ mod tests {
             &explicit_intent,
             baseline,
         )
-        .expect_err("explicit Ergo stays unavailable");
+        .expect_err("explicit DeepSeek 1214 stays unavailable");
         assert!(matches!(
             error,
             ApiError::InferenceCapacity {
@@ -8474,8 +9726,9 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(continuum_sends.lock().expect("Continuum sends").len(), 1);
         assert_eq!(maple_sends.lock().expect("Maple sends").len(), 1);
+        assert_eq!(continuum_sends.lock().expect("Continuum sends").len(), 1);
+        assert_eq!(tinfoil_sends.lock().expect("Tinfoil sends").len(), 1);
 
         let retained = resolve_for_test(
             &provider_router,
@@ -8519,9 +9772,9 @@ mod tests {
             ),
             Err(ApiError::ModelNotAvailableOnPlan)
         ));
-        // Free Quick shares the preferred model but has no paid alternate, so
-        // it reports capacity while Ergo's route is open.
-        assert_eq!(QUICK_MODEL_ID, ERGO_MODEL_ID);
+        // Free Quick has 1214 -> 1017 and no paid alternate, so once both
+        // DeepSeek routes are open it reports capacity.
+        assert_eq!(QUICK_MODEL_ID, DEEPSEEK_V4_1_FLASH_1214_MODEL_ID);
         assert!(matches!(
             resolve_for_test(
                 &provider_router,
@@ -8535,14 +9788,17 @@ mod tests {
         ));
 
         maple_server.abort();
+        tinfoil_server.abort();
         continuum_server.abort();
     }
 
     #[test]
-    fn auto_quick_remembers_glm_flash_until_idle_expiry_after_ergo_recovers() {
+    fn auto_quick_remembers_glm_flash_until_idle_expiry_after_deepseek_recovers() {
         use crate::inference::auto_model::AutoModelReason;
         use crate::inference::sticky_routes::{StickyRoute, STICKY_ROUTE_IDLE_TTL};
-        use crate::model_config::{AUTO_QUICK_MODEL_ID, ERGO_MODEL_ID, GLM_5_3_FLASH_MODEL_ID};
+        use crate::model_config::{
+            AUTO_QUICK_MODEL_ID, DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, GLM_5_3_FLASH_MODEL_ID,
+        };
         use crate::provider_registry::MapleInstanceId;
 
         let router = ProviderRouter::default();
@@ -8557,7 +9813,7 @@ mod tests {
                 provider: ProviderId::Continuum,
                 provider_model_id: "glm-5.3-flash".to_string(),
             };
-            // Ergo is healthy again, but the last accepted Auto request
+            // DeepSeek 1214 is healthy again, but the last accepted Auto request
             // warmed GLM Flash. A recent entry must retain that model.
             router
                 .sticky_routes()
@@ -8594,8 +9850,8 @@ mod tests {
                 AUTO_QUICK_MODEL_ID,
                 ModelPlan::Paid,
             )
-            .expect("Ergo primary after idle");
-            assert_eq!(primary.public_model_id(), ERGO_MODEL_ID);
+            .expect("DeepSeek 1214 primary after idle");
+            assert_eq!(primary.public_model_id(), DEEPSEEK_V4_1_FLASH_1214_MODEL_ID);
             assert_eq!(
                 primary.auto_decision().expect("decision").reason,
                 AutoModelReason::Primary
@@ -8609,14 +9865,17 @@ mod tests {
             );
             let selected = router
                 .select_active_completion_route(&proxy_router, &intent)
-                .expect("Ergo route");
+                .expect("DeepSeek 1214 route");
             assert_eq!(selected.provider, ProviderId::Maple(MapleInstanceId::I03));
         }
     }
 
     #[test]
     fn auto_selection_with_every_candidate_open_returns_the_capacity_contract_without_sends() {
-        use crate::model_config::{AUTO_QUICK_MODEL_ID, ERGO_MODEL_ID, GLM_5_3_FLASH_MODEL_ID};
+        use crate::model_config::{
+            AUTO_QUICK_MODEL_ID, DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            GLM_5_3_FLASH_MODEL_ID,
+        };
         use crate::provider_registry::MapleInstanceId;
         let provider_router = ProviderRouter::default();
         let proxy_router = probe_test_proxy_router();
@@ -8655,9 +9914,15 @@ mod tests {
                 );
             };
         open(
-            ERGO_MODEL_ID,
-            ERGO_MODEL_ID,
+            DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+            DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
             ProviderId::Maple(MapleInstanceId::I03),
+            85,
+        );
+        open(
+            DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            ProviderId::Tinfoil,
             90,
         );
         open(
@@ -8710,7 +9975,9 @@ mod tests {
     fn an_overflowing_remembered_alternate_yields_to_the_healthy_preferred_model() {
         use crate::inference::auto_model::{AutoCandidateRejection, AutoModelReason};
         use crate::inference::sticky_routes::StickyRoute;
-        use crate::model_config::{AUTO_QUICK_MODEL_ID, ERGO_MODEL_ID, GLM_5_3_FLASH_MODEL_ID};
+        use crate::model_config::{
+            AUTO_QUICK_MODEL_ID, DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, GLM_5_3_FLASH_MODEL_ID,
+        };
         let provider_router = ProviderRouter::default();
         let proxy_router = probe_test_proxy_router();
         let account = Uuid::from_u128(21);
@@ -8755,7 +10022,7 @@ mod tests {
             Some(&overflowed),
         )
         .expect("preferred model after overflow");
-        assert_eq!(second.public_model_id(), ERGO_MODEL_ID);
+        assert_eq!(second.public_model_id(), DEEPSEEK_V4_1_FLASH_1214_MODEL_ID);
         let decision = second.auto_decision().expect("decision");
         assert_eq!(decision.reason, AutoModelReason::Primary);
         assert_eq!(
@@ -8778,12 +10045,46 @@ mod tests {
     #[test]
     fn reselection_without_an_alternate_keeps_the_capacity_contract_and_zero_sends() {
         use crate::model_config::{
-            AUTO_POWERFUL_MODEL_ID, AUTO_QUICK_MODEL_ID, GLM_5_3_MODEL_ID, KIMI_K3_1_PRO_MODEL_ID,
-            QUICK_MODEL_ID,
+            AUTO_POWERFUL_MODEL_ID, AUTO_QUICK_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            GLM_5_3_MODEL_ID, KIMI_K3_1_PRO_MODEL_ID, QUICK_MODEL_ID,
         };
         let provider_router = ProviderRouter::default();
         let proxy_router = probe_test_proxy_router();
         let account = Uuid::from_u128(31);
+
+        // Open Free Quick's 1017 alternate with a longer cooldown so when
+        // primary 1214 loses its route before first send, no Free alternate
+        // remains and 1214's own 20s capacity hint survives.
+        let mut alt_failure = AttemptFailure::new(
+            AttemptFailureKind::CapacityRejected,
+            AttemptStage::AwaitingResponse,
+            ReplaySafety::ProvenPreAcceptance,
+        );
+        alt_failure.status = Some(503);
+        alt_failure.retry_after = Some(Duration::from_secs(45));
+        let alt_intent = InferenceIntent::new(
+            account,
+            DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            ModelPlan::Free,
+            InferenceSurface::ChatCompletions,
+            WorkloadClass::Interactive,
+        );
+        let alt_route = crate::inference::RouteIdentity::new(
+            ProviderId::Tinfoil,
+            DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            crate::provider_registry::RouteSelectionSource::StaticSplit,
+            None,
+        );
+        provider_router.observe_attempt_terminal(
+            &AttemptTerminal::Failed {
+                attempt: alt_intent.begin_execution().begin_attempt(alt_route),
+                failure: alt_failure,
+            },
+            ShadowObservationMode::Update,
+        );
 
         for surface in [
             InferenceSurface::ChatCompletions,
@@ -9035,13 +10336,30 @@ mod tests {
 
     #[test]
     fn paid_chat_auto_quick_with_reasoning_effort_none_uses_deepseek_without_sticky_pollution() {
+        use crate::inference::sticky_routes::StickyRoute;
         use crate::model_config::{
-            AUTO_QUICK_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID, ERGO_MODEL_ID,
+            AUTO_QUICK_MODEL_ID, DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, GLM_5_3_FLASH_MODEL_ID,
         };
+        use crate::provider_registry::MapleInstanceId;
         let provider_router = ProviderRouter::default();
         let proxy_router = probe_test_proxy_router();
         let account = Uuid::from_u128(42);
         let surface = InferenceSurface::ChatCompletions;
+
+        // Even when the account's sticky auto:quick route is mandatory-reasoning
+        // GLM-5.3 Flash, an explicit reasoning_effort="none" request routes to
+        // DeepSeek 1214 without overwriting sticky memory.
+        let sticky_flash = StickyRoute {
+            public_model_id: GLM_5_3_FLASH_MODEL_ID.to_string(),
+            provider: ProviderId::Continuum,
+            provider_model_id: "glm-5.3-flash".to_string(),
+        };
+        provider_router.sticky_routes().record(
+            account,
+            surface,
+            AUTO_QUICK_MODEL_ID,
+            sticky_flash.clone(),
+        );
 
         let title_body = json!({
             "model": AUTO_QUICK_MODEL_ID,
@@ -9059,14 +10377,17 @@ mod tests {
                 account_uuid: account,
                 surface,
                 requested_model_id: AUTO_QUICK_MODEL_ID,
-                alias_target: ERGO_MODEL_ID,
+                alias_target: DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
                 model_plan: ModelPlan::Paid,
                 excluded: None,
             },
             || chat_req.requirements(&exact),
         )
         .expect("thinking-off Paid Quick resolution");
-        assert_eq!(resolved.public_model_id(), DEEPSEEK_V4_1_FLASH_MODEL_ID);
+        assert_eq!(
+            resolved.public_model_id(),
+            DEEPSEEK_V4_1_FLASH_1214_MODEL_ID
+        );
         assert_eq!(
             resolved.auto_decision().expect("decision").reason,
             AutoModelReason::ThinkingOffCompatibility
@@ -9081,17 +10402,18 @@ mod tests {
         );
         let selected = provider_router
             .select_active_completion_route(&proxy_router, &intent)
-            .expect("Tinfoil DeepSeek route");
-        assert_eq!(selected.provider, ProviderId::Tinfoil);
+            .expect("Dedicated Maple DeepSeek 1214 route");
+        assert_eq!(selected.provider, ProviderId::Maple(MapleInstanceId::I03));
         let pinned = PinnedCompletionRequest::new(intent, selected.clone());
         remember_started_route(&provider_router, &pinned, &selected);
         assert_eq!(
             provider_router.sticky_route(account, surface, AUTO_QUICK_MODEL_ID),
-            None,
+            Some(sticky_flash),
             "thinking-off compatibility redirect must not pollute sticky auto:quick memory"
         );
 
-        // Next normal auto:quick request still lands on Ergo.
+        // Next normal auto:quick request still retains sticky GLM Flash, while
+        // a fresh account lands on primary DeepSeek 1214.
         let normal = resolve_for_test(
             &provider_router,
             &proxy_router,
@@ -9100,10 +10422,25 @@ mod tests {
             AUTO_QUICK_MODEL_ID,
             ModelPlan::Paid,
         )
-        .expect("normal Quick");
-        assert_eq!(normal.public_model_id(), ERGO_MODEL_ID);
+        .expect("normal Quick with sticky alternate");
+        assert_eq!(normal.public_model_id(), GLM_5_3_FLASH_MODEL_ID);
         assert_eq!(
             normal.auto_decision().expect("decision").reason,
+            AutoModelReason::RetainedHealthyChoice
+        );
+
+        let fresh = resolve_for_test(
+            &provider_router,
+            &proxy_router,
+            Uuid::from_u128(43),
+            surface,
+            AUTO_QUICK_MODEL_ID,
+            ModelPlan::Paid,
+        )
+        .expect("normal Quick primary");
+        assert_eq!(fresh.public_model_id(), DEEPSEEK_V4_1_FLASH_1214_MODEL_ID);
+        assert_eq!(
+            fresh.auto_decision().expect("decision").reason,
             AutoModelReason::Primary
         );
     }

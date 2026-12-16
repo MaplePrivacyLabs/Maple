@@ -3,7 +3,10 @@ use uuid::Uuid;
 
 use crate::{
     db::DBError,
-    models::schema::{remote_enrollment_records, users},
+    models::{
+        auth_sessions::AuthSessionRow,
+        schema::{remote_enrollment_records, users},
+    },
 };
 
 #[derive(Clone, Queryable, Insertable, AsChangeset)]
@@ -64,52 +67,111 @@ impl Record {
     }
 
     pub fn put(&self, conn: &mut PgConnection, now: i64) -> Result<Self, DBError> {
+        conn.transaction(|conn| self.put_in_tx(conn, now, None))
+    }
+
+    pub fn put_guarded(
+        &self,
+        conn: &mut PgConnection,
+        now: i64,
+        managed_host_session_id: Option<Uuid>,
+        deployment: &str,
+        enclave_key: &[u8],
+    ) -> Result<Self, DBError> {
         conn.transaction(|conn| {
-            // Serialize only this account's bounded enrollment writes across
-            // enclaves. No network awaits or process-local correctness cache.
-            users::table
-                .filter(users::uuid.eq(self.user_id))
-                .select(users::id)
-                .for_update()
-                .first::<i32>(conn)?;
-            diesel::delete(
-                remote_enrollment_records::table
-                    .filter(remote_enrollment_records::user_id.eq(self.user_id))
-                    .filter(remote_enrollment_records::expires_at.le(now))
-                    .filter(remote_enrollment_records::kind.ne("window")),
+            self.put_in_tx(
+                conn,
+                now,
+                Some((managed_host_session_id, deployment, enclave_key)),
             )
-            .execute(conn)?;
-            let previous = Self::get(conn, self.user_id, &self.kind, &self.record_id)?;
-            // An identical W registration never extends its original expiry.
-            if self.kind == "window" {
-                if let Some(ref record) = previous {
-                    if record.nonce == self.nonce {
-                        return Ok(record.clone());
-                    }
-                }
-            }
-            if previous.is_none() {
-                let count = remote_enrollment_records::table
-                    .filter(remote_enrollment_records::user_id.eq(self.user_id))
-                    .filter(remote_enrollment_records::kind.eq(&self.kind))
-                    .count()
-                    .get_result::<i64>(conn)?;
-                let limit = if self.kind == "admission" { 128 } else { 64 };
-                if count >= limit {
-                    return Err(DBError::RemoteEnrollmentCapacity);
-                }
-            }
-            diesel::insert_into(remote_enrollment_records::table)
-                .values(self)
-                .on_conflict((
-                    remote_enrollment_records::user_id,
-                    remote_enrollment_records::kind,
-                    remote_enrollment_records::record_id,
-                ))
-                .do_update()
-                .set(self)
-                .get_result(conn)
-                .map_err(Into::into)
         })
+    }
+
+    fn put_in_tx(
+        &self,
+        conn: &mut PgConnection,
+        now: i64,
+        guard: Option<(Option<Uuid>, &str, &[u8])>,
+    ) -> Result<Self, DBError> {
+        // Serialize only this account's bounded enrollment writes across
+        // enclaves. No network awaits or process-local correctness cache.
+        users::table
+            .filter(users::uuid.eq(self.user_id))
+            .select(users::id)
+            .for_update()
+            .first::<i32>(conn)?;
+
+        if let Some((managed_host_session_id, deployment, enclave_key)) = guard {
+            if let Some(session_id) = managed_host_session_id {
+                AuthSessionRow::verify_managed_host_active_in_tx(
+                    conn,
+                    session_id,
+                    self.user_id,
+                    self.project_id,
+                    &self.record_id,
+                    deployment,
+                    enclave_key,
+                    now,
+                )?;
+            }
+
+            if self.kind == "device" || self.kind == "window" {
+                let grants = AuthSessionRow::inspect_host_key_grants_in_tx(
+                    conn,
+                    &self.record_id,
+                    deployment,
+                    enclave_key,
+                    now,
+                )?;
+                if grants.any_managed_host_record
+                    && (grants
+                        .all_owner_user_ids
+                        .iter()
+                        .any(|owner| *owner != self.user_id)
+                        || !grants.active_owner_user_ids.contains(&self.user_id))
+                {
+                    return Err(DBError::RemoteEnrollmentForbidden);
+                }
+            }
+        }
+
+        diesel::delete(
+            remote_enrollment_records::table
+                .filter(remote_enrollment_records::user_id.eq(self.user_id))
+                .filter(remote_enrollment_records::expires_at.le(now))
+                .filter(remote_enrollment_records::kind.ne("window")),
+        )
+        .execute(conn)?;
+        let previous = Self::get(conn, self.user_id, &self.kind, &self.record_id)?;
+        // An identical W registration never extends its original expiry.
+        if self.kind == "window" {
+            if let Some(ref record) = previous {
+                if record.nonce == self.nonce {
+                    return Ok(record.clone());
+                }
+            }
+        }
+        if previous.is_none() {
+            let count = remote_enrollment_records::table
+                .filter(remote_enrollment_records::user_id.eq(self.user_id))
+                .filter(remote_enrollment_records::kind.eq(&self.kind))
+                .count()
+                .get_result::<i64>(conn)?;
+            let limit = if self.kind == "admission" { 128 } else { 64 };
+            if count >= limit {
+                return Err(DBError::RemoteEnrollmentCapacity);
+            }
+        }
+        diesel::insert_into(remote_enrollment_records::table)
+            .values(self)
+            .on_conflict((
+                remote_enrollment_records::user_id,
+                remote_enrollment_records::kind,
+                remote_enrollment_records::record_id,
+            ))
+            .do_update()
+            .set(self)
+            .get_result(conn)
+            .map_err(Into::into)
     }
 }

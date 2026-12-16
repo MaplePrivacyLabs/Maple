@@ -282,6 +282,8 @@ impl Harness {
             steer: false,
             queue_id: None,
             attachments: Vec::new(),
+            expected_settings: None,
+            action: None,
         }
     }
 
@@ -820,13 +822,18 @@ async fn tool_calls_and_thinking_are_summarized_by_auto_utility_without_thinking
     let requests = harness.side.requests();
     assert_eq!(requests.len(), 3);
     for request in &requests {
-        let body =
-            pi_ai::openai::build_request_body(&request.model, &request.context, &request.options)
-                .unwrap();
+        let body = super::provider::serialized_request_body(
+            &request.model,
+            &request.context,
+            request.options.clone(),
+        )
+        .await
+        .unwrap();
         assert_eq!(body["model"], "auto:utility");
         assert_eq!(body["reasoning_effort"], "none");
         assert_eq!(body["max_tokens"], 48);
         assert!(body.get("tools").is_none());
+        assert!(body.get("prompt_cache_key").is_none());
     }
     // Legacy callers keep the output-based request; a call summarized as it
     // starts sends only its input.
@@ -906,6 +913,14 @@ async fn a_side_question_streams_an_answer_and_leaves_the_task_alone() {
 
     // The question went with the task's history, framed, and nothing was saved.
     let request = harness.faux.requests().pop().unwrap();
+    let side_body = super::provider::serialized_request_body(
+        &request.model,
+        &request.context,
+        request.options.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(side_body["prompt_cache_key"], task);
     let texts = user_texts(&request);
     assert_eq!(texts[0], "Read main.rs");
     assert!(texts[1].ends_with("\n\nWhy main.rs?"), "{texts:?}");
@@ -3985,6 +4000,59 @@ async fn a_switch_to_a_smaller_window_compacts_with_the_previous_model() {
     );
 }
 
+#[tokio::test]
+async fn task_turns_and_compaction_keep_stable_prompt_cache_key_distinct_across_tasks() {
+    let (harness, task_one) = long_task().await;
+    harness.faux.push_text("Summary by GLM.");
+    harness.faux.push_text("Answer from Kimi.");
+    let mut run = harness
+        .handle
+        .send_message(on_kimi(&harness, &task_one, "Go on"))
+        .await
+        .unwrap();
+    assert_eq!(finished(&mut run).await, AgentRunTerminal::Completed);
+
+    // Every request for `task_one` — Turn 1, Turn 2, compaction summary, and
+    // post-compaction turn — sends the exact same `prompt_cache_key`.
+    let requests = harness.faux.requests();
+    assert_eq!(requests.len(), 4);
+    for request in &requests {
+        let body = super::provider::serialized_request_body(
+            &request.model,
+            &request.context,
+            request.options.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(body["prompt_cache_key"], task_one);
+    }
+
+    // A separate task with the exact same opening prompt gets its own distinct
+    // `prompt_cache_key`, so concurrent identical tasks spread across DP ranks.
+    let task_two = harness.create_task().await;
+    assert_ne!(task_two, task_one);
+    harness.faux.push_text("Second task reply.");
+    let mut run_two = harness
+        .send(
+            &task_two,
+            &format!("{OLDEST_MESSAGE} {}", "x".repeat(120_000)),
+        )
+        .await;
+    assert_eq!(finished(&mut run_two).await, AgentRunTerminal::Completed);
+
+    let all_requests = harness.faux.requests();
+    let second_task_req = all_requests.last().unwrap();
+    let second_body = super::provider::serialized_request_body(
+        &second_task_req.model,
+        &second_task_req.context,
+        second_task_req.options.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(second_body["prompt_cache_key"], task_two);
+    assert_ne!(second_body["prompt_cache_key"], task_one);
+}
+
 /// When the previous model cannot summarize, the new one summarizes the
 /// history trimmed to its window, and the run continues.
 #[tokio::test]
@@ -4485,7 +4553,12 @@ async fn an_older_builds_saved_model_is_adopted_as_the_pick_once() {
 
 #[tokio::test]
 async fn earlier_built_in_defaults_are_not_adopted_as_explicit_picks() {
-    for legacy_default in ["glm-5-3", "deepseek-v4-1-flash", DEFAULT_AGENT_MODEL] {
+    for legacy_default in [
+        "glm-5-3",
+        "ergo",
+        "deepseek-v4-1-flash",
+        DEFAULT_AGENT_MODEL,
+    ] {
         let harness = Harness::new().await;
         let mut config = harness.handle.load_config().await.unwrap();
         config.default_model = legacy_default.into();
@@ -4496,4 +4569,90 @@ async fn earlier_built_in_defaults_are_not_adopted_as_explicit_picks() {
             "{legacy_default} is a built-in default, not an explicit pick"
         );
     }
+}
+
+#[tokio::test]
+async fn update_task_settings_does_not_wait_on_loaded_sessions_and_completes_if_caller_cancels() {
+    let harness = Harness::new().await;
+    harness.start().await;
+    let task = harness.create_task().await;
+    let incarnation = harness.handle.store_incarnation().unwrap();
+    let runtime = harness.handle.runtime().await.unwrap();
+
+    // Even while `runtime.sessions` is held exclusively (e.g. during another
+    // task's session load), updating task settings completes immediately.
+    let held_sessions = runtime.hold_loaded_sessions_for_test().await;
+    let applied = tokio::time::timeout(
+        Duration::from_secs(5),
+        harness
+            .handle
+            .update_task_settings(AgentUpdateTaskSettingsRequest {
+                session_id: task.clone(),
+                expected_incarnation: incarnation.clone(),
+                base_revision: 0,
+                operation_id: Some("op-unlocked".into()),
+                patch: TaskSettingsPatch::permission_mode(AgentPermissionMode::ReadOnly),
+            }),
+    )
+    .await
+    .expect("update_task_settings must not block on runtime.sessions")
+    .unwrap();
+    drop(held_sessions);
+    assert!(matches!(
+        applied,
+        AgentUpdateTaskSettingsResult::Applied { ref snapshot, .. }
+            if snapshot.revision == 1
+                && snapshot.settings.permission_mode == AgentPermissionMode::ReadOnly
+    ));
+
+    // Dropping a caller future mid-commit still finishes the host-owned
+    // commit, updates the live TaskGate, and broadcasts SessionUpdated.
+    let mut events = harness.handle.subscribe();
+    let mut cancelled = Box::pin(harness.handle.update_task_settings(
+        AgentUpdateTaskSettingsRequest {
+            session_id: task.clone(),
+            expected_incarnation: incarnation,
+            base_revision: 1,
+            operation_id: Some("op-cancel".into()),
+            patch: TaskSettingsPatch::permission_mode(AgentPermissionMode::FullAccess),
+        },
+    ));
+    // Poll once to schedule the host-owned task, then drop the caller future.
+    let _ = tokio::time::timeout(Duration::from_nanos(1), &mut cancelled).await;
+    drop(cancelled);
+
+    let store = harness.handle.store().unwrap();
+    eventually(|| {
+        store.get(&task).ok().flatten().is_some_and(|row| {
+            row.config_revision() == 2 && row.permission_mode() == AgentPermissionMode::FullAccess
+        })
+    })
+    .await;
+    assert_eq!(
+        store.gate(&task).mode().await,
+        AgentPermissionMode::FullAccess
+    );
+    let mut saw_update = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(100), events.recv()).await {
+            Ok(Ok(AgentServiceEvent::SessionUpdated {
+                session_id,
+                session,
+                ..
+            })) if session_id == task
+                && session.config_revision == Some(2)
+                && session.permission_mode == AgentPermissionMode::FullAccess =>
+            {
+                saw_update = true;
+                break;
+            }
+            Ok(Ok(_)) => continue,
+            _ => break,
+        }
+    }
+    assert!(
+        saw_update,
+        "host-owned commit must still broadcast SessionUpdated after caller cancellation"
+    );
 }

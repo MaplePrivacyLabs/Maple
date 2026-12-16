@@ -19,6 +19,7 @@ pub(crate) struct ConfiguredProviders {
     maple_i01: bool,
     maple_i02: bool,
     maple_i03: bool,
+    maple_i04: bool,
 }
 
 impl ConfiguredProviders {
@@ -29,6 +30,7 @@ impl ConfiguredProviders {
             maple_i01: false,
             maple_i02: false,
             maple_i03: false,
+            maple_i04: false,
         }
     }
 
@@ -40,6 +42,7 @@ impl ConfiguredProviders {
             maple_i01: true,
             maple_i02: true,
             maple_i03: true,
+            maple_i04: true,
         }
     }
 
@@ -50,6 +53,7 @@ impl ConfiguredProviders {
             ProviderId::Maple(MapleInstanceId::I01) => self.maple_i01 = true,
             ProviderId::Maple(MapleInstanceId::I02) => self.maple_i02 = true,
             ProviderId::Maple(MapleInstanceId::I03) => self.maple_i03 = true,
+            ProviderId::Maple(MapleInstanceId::I04) => self.maple_i04 = true,
         }
         self
     }
@@ -61,6 +65,7 @@ impl ConfiguredProviders {
             ProviderId::Maple(MapleInstanceId::I01) => self.maple_i01,
             ProviderId::Maple(MapleInstanceId::I02) => self.maple_i02,
             ProviderId::Maple(MapleInstanceId::I03) => self.maple_i03,
+            ProviderId::Maple(MapleInstanceId::I04) => self.maple_i04,
         }
     }
 }
@@ -290,8 +295,8 @@ fn stable_account_bucket(account_uuid: uuid::Uuid) -> u8 {
 mod tests {
     use super::*;
     use crate::model_config::{
-        ModelPlan, AUTO_POWERFUL_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID, ERGO_MODEL_ID,
-        GLM_5_3_FLASH_MODEL_ID, GLM_5_3_MODEL_ID, KIMI_K3_1_PRO_MODEL_ID,
+        ModelPlan, AUTO_POWERFUL_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID, GLM_5_3_FLASH_MODEL_ID,
+        GLM_5_3_MODEL_ID, KIMI_K3_1_PRO_MODEL_ID,
     };
     use crate::provider_registry::{
         ProviderId, DUAL_INSTANCE_TEST_INSTANCES, DUAL_INSTANCE_TEST_REGISTRY, PROVIDER_REGISTRY,
@@ -773,7 +778,7 @@ mod tests {
     }
 
     #[test]
-    fn ergo_routes_only_to_i03_and_kimi_routes_only_to_shared_tinfoil() {
+    fn retired_ergo_is_unsupported_and_kimi_routes_only_to_shared_tinfoil() {
         use crate::inference::{InferenceSurface, WorkloadClass};
         let i03 = ProviderId::Maple(MapleInstanceId::I03);
         for (surface, workload) in [
@@ -787,33 +792,24 @@ mod tests {
             for bucket in [0u8, 1, 73, 99] {
                 let ergo_request = InferenceIntent::new(
                     Uuid::from_u128(u128::from(bucket)),
-                    ERGO_MODEL_ID,
-                    ERGO_MODEL_ID,
+                    "ergo",
+                    "ergo",
                     ModelPlan::Paid,
                     surface,
                     workload,
                 );
-                let ergo_plan = plan_completion_route(
-                    &PROVIDER_REGISTRY,
-                    RoutePlanningInput {
-                        intent: &ergo_request,
-                        configured_providers: ConfiguredProviders::all(),
-                        remembered_provider: None,
-                    },
-                )
-                .unwrap();
-                assert_eq!(ergo_plan.selected.provider, i03);
-                assert_eq!(ergo_plan.selected.public_model_id, ERGO_MODEL_ID);
-                assert_eq!(ergo_plan.selected.provider_model_id, ERGO_MODEL_ID);
-                assert_eq!(ergo_plan.selected.response_model_id, ERGO_MODEL_ID);
-                assert_eq!(ergo_plan.selected.bucket, None);
-                assert_eq!(ergo_plan.decision, PlanDecision::FixedRoute);
                 assert_eq!(
-                    ergo_plan.selected.selection_source,
-                    RouteSelectionSource::StaticSplit
+                    plan_completion_route(
+                        &PROVIDER_REGISTRY,
+                        RoutePlanningInput {
+                            intent: &ergo_request,
+                            configured_providers: ConfiguredProviders::all(),
+                            remembered_provider: Some(i03),
+                        },
+                    )
+                    .unwrap_err(),
+                    RoutePlanningError::UnsupportedModel("ergo".to_string())
                 );
-                assert_eq!(ergo_plan.eligible_routes.len(), 1);
-                assert_eq!(ergo_plan.policy_version, MAPLE_ROUTING_POLICY_VERSION);
 
                 let kimi_request = InferenceIntent::new(
                     Uuid::from_u128(u128::from(bucket)),
@@ -843,30 +839,8 @@ mod tests {
                     RouteSelectionSource::StaticSplit
                 );
                 assert_eq!(kimi_plan.eligible_routes.len(), 1);
+                assert_eq!(kimi_plan.policy_version, SHADOW_ROUTING_POLICY_VERSION);
             }
-        }
-
-        // Without i03, Ergo has no fallback route on any other provider or guest.
-        let mut without_i03 = ConfiguredProviders::none()
-            .with_provider(ProviderId::Tinfoil)
-            .with_provider(ProviderId::Continuum);
-        for instance in [MapleInstanceId::I01, MapleInstanceId::I02] {
-            without_i03 = without_i03.with_provider(ProviderId::Maple(instance));
-        }
-        let ergo_request = intent(ERGO_MODEL_ID, ERGO_MODEL_ID);
-        for remembered in [None, Some(i03), Some(ProviderId::Tinfoil)] {
-            assert_eq!(
-                plan_completion_route(
-                    &PROVIDER_REGISTRY,
-                    RoutePlanningInput {
-                        intent: &ergo_request,
-                        configured_providers: without_i03,
-                        remembered_provider: remembered,
-                    },
-                )
-                .unwrap_err(),
-                RoutePlanningError::NoEligibleRoute(ERGO_MODEL_ID.to_string())
-            );
         }
 
         // Without shared Tinfoil, Kimi does not fall back to i03 or any other guest.

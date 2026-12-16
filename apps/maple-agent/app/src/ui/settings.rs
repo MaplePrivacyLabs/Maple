@@ -39,6 +39,7 @@ mod advanced;
 mod api_credits;
 mod api_keys;
 mod billing;
+mod command_line;
 mod general;
 use general::{font_label, voice_label};
 mod catalog;
@@ -47,6 +48,7 @@ mod local_api;
 mod mcp;
 mod navigation;
 pub(crate) mod presentation;
+mod sessions;
 mod shortcut_labels;
 mod tools;
 mod usage;
@@ -56,12 +58,14 @@ use self::account::AccountState;
 use self::acp::AcpUiState;
 use self::api_keys::ApiKeysState;
 use self::billing::BillingState;
+use self::command_line::CommandLineState;
 #[cfg(feature = "proxy")]
 use self::local_api::LocalApiUiState;
 use self::mcp::{McpSecretAction, McpSecretField, definition_edit, name_collides};
 use self::navigation::{
     AppearanceTarget, GeneralTarget, SettingsApplicationVimState, SettingsTarget,
 };
+use self::sessions::SessionsState;
 use self::tools::ToolsState;
 pub(crate) use catalog::saved_description;
 
@@ -299,6 +303,7 @@ pub struct SettingsScreen {
     /// The multi-value row whose dropdown is open, if any.
     popup: Popup<SettingsScreen, SettingMenu>,
     account: AccountState,
+    sessions: SessionsState,
     billing: BillingState,
     api_keys: ApiKeysState,
     #[cfg(feature = "proxy")]
@@ -361,6 +366,7 @@ pub struct SettingsScreen {
     application_anchor: ScrollAnchor,
     advanced: advanced::AdvancedState,
     advanced_subscriptions: Vec<Subscription>,
+    command_line: CommandLineState,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -676,6 +682,7 @@ impl SettingsScreen {
             sidebar_sections: Section::ALL.to_vec(),
             popup: Popup::new(|this| &mut this.popup, cx),
             account: AccountState::new(application_vim_enabled, application_focus.clone(), cx),
+            sessions: SessionsState::new(),
             billing: BillingState::new(application_vim_enabled, application_focus.clone(), cx),
             api_keys: ApiKeysState::new(
                 application_vim_enabled,
@@ -726,8 +733,10 @@ impl SettingsScreen {
             application_anchor,
             advanced: advanced_state,
             advanced_subscriptions: Vec::new(),
+            command_line: CommandLineState::default(),
         };
         this.load_account(cx);
+        this.load_account_sessions(cx);
         this.load_billing(cx);
         this.load_api_keys(cx);
         this.load_plan(cx);
@@ -736,6 +745,7 @@ impl SettingsScreen {
         this.load_integrations(cx);
         this.load_tools(cx);
         this.load_advanced_status(cx);
+        this.load_command_line(cx);
         #[cfg(feature = "proxy")]
         let this = {
             let mut this = this;
@@ -1898,6 +1908,7 @@ impl Render for SettingsScreen {
             self.rebuild_sidebar_sections();
             self.refresh_credit_placeholder(cx);
             self.refresh_catalog();
+            self.sessions.rebuild_rows(&self.messages);
         }
         // First, so focus requested below wins over a dropdown handing it
         // back.

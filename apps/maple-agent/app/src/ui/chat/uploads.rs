@@ -226,7 +226,7 @@ impl ChatScreen {
         self.call_semantic(
             async move {
                 let result = backend
-                    .send_message_identified_presented(&user, request, send_id)
+                    .send_message_decision_identified_presented(&user, request, send_id)
                     .await
                     .map_err(UiFailure::from);
                 Ok::<_, UiFailure>((send, result))
@@ -242,7 +242,13 @@ impl ChatScreen {
         &mut self,
         send_id: String,
         mut retained: UnresolvedSend,
-        result: Result<(UnresolvedSend, Result<String, UiFailure>), UiFailure>,
+        result: Result<
+            (
+                UnresolvedSend,
+                Result<maple_agent::agent::AgentSendDecision, UiFailure>,
+            ),
+            UiFailure,
+        >,
         cx: &mut Context<Self>,
     ) {
         let mut pending = self.attachment_uploads.remove(&send_id);

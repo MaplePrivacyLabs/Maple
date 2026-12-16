@@ -49,6 +49,8 @@ pub enum SalvageTable {
     FileAttachments,
     SendReceipts,
     RemoteIdentities,
+    SandboxProviderCredentials,
+    SandboxProviderResources,
 }
 
 impl SalvageTable {
@@ -71,6 +73,8 @@ impl SalvageTable {
             Self::FileAttachments => "file_attachments",
             Self::SendReceipts => "send_receipts",
             Self::RemoteIdentities => "remote_identities",
+            Self::SandboxProviderCredentials => "sandbox_provider_credentials",
+            Self::SandboxProviderResources => "sandbox_provider_resources",
         }
     }
     /// Trusted schema-owned table source. NOT INDEXED does not exclude
@@ -101,19 +105,23 @@ impl SalvageTable {
 
             Self::SendReceipts => "send_receipts NOT INDEXED",
             Self::RemoteIdentities => "remote_identities NOT INDEXED",
+            Self::SandboxProviderCredentials => "sandbox_provider_credentials NOT INDEXED",
+            Self::SandboxProviderResources => "sandbox_provider_resources NOT INDEXED",
         }
     }
     fn key_columns(self) -> &'static [usize] {
         match self {
-            Self::AccountSettings => &[0, 1],
-            Self::McpServerSecrets | Self::ToolSummaries => &[0, 1, 2],
+            Self::AccountSettings | Self::SandboxProviderCredentials => &[0, 1],
+            Self::McpServerSecrets | Self::ToolSummaries | Self::SandboxProviderResources => {
+                &[0, 1, 2]
+            }
             _ => &[0],
         }
     }
 }
 
 // Derived timeline rows never determine whether authoritative source is readable.
-const TABLES: [SalvageTable; 16] = [
+const TABLES: [SalvageTable; 18] = [
     SalvageTable::StoreMeta,
     SalvageTable::Accounts,
     SalvageTable::Credentials,
@@ -130,6 +138,8 @@ const TABLES: [SalvageTable; 16] = [
     SalvageTable::FileAttachments,
     SalvageTable::SendReceipts,
     SalvageTable::RemoteIdentities,
+    SalvageTable::SandboxProviderCredentials,
+    SalvageTable::SandboxProviderResources,
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -475,6 +485,9 @@ fn validate_metadata(source: &Connection) -> StoreResult<()> {
         "SELECT EXISTS(SELECT 1 FROM projects NOT INDEXED WHERE NOT json_valid(mcp_defaults))",
         "SELECT EXISTS(SELECT 1 FROM mcp_servers NOT INDEXED WHERE NOT json_valid(definition))",
         "SELECT EXISTS(SELECT 1 FROM remote_identities NOT INDEXED WHERE NOT json_valid(record) OR length(secret)!=32)",
+        "SELECT EXISTS(SELECT 1 FROM sandbox_provider_credentials NOT INDEXED WHERE length(provider_kind)=0 OR length(provider_kind)>64 OR length(generation)!=32 OR revision<0 OR (payload IS NOT NULL AND (length(payload)=0 OR length(payload)>65536)))",
+        "SELECT EXISTS(SELECT 1 FROM sandbox_provider_resources NOT INDEXED WHERE length(provider_kind)=0 OR length(provider_kind)>64 OR length(resource_key)=0 OR length(resource_key)>256 OR length(display_name)=0 OR length(display_name)>128 OR NOT json_valid(metadata) OR (secret_blob IS NOT NULL AND (length(secret_blob)=0 OR length(secret_blob)>65536)))",
+        "SELECT EXISTS(SELECT 1 FROM credentials NOT INDEXED WHERE auth_kind NOT IN ('user','managed_work_host'))",
         "SELECT EXISTS(SELECT 1 FROM mcp_server_secrets INDEXED BY sqlite_autoindex_mcp_server_secrets_1 WHERE length(target)!=32)",
         "SELECT EXISTS(SELECT 1 FROM mcp_oauth_credentials NOT INDEXED WHERE length(target)!=32 OR length(generation)!=32 OR revision<0 OR (payload IS NOT NULL AND (length(payload)=0 OR length(payload)>65536)))",
         "SELECT EXISTS(SELECT 1 FROM send_receipts NOT INDEXED WHERE result IS NOT NULL AND NOT json_valid(result))",
@@ -633,29 +646,32 @@ fn valid_task(source: &Connection, row: &Row<'_>) -> StoreResult<bool> {
 }
 
 /// A subagent's hidden task belongs to a top-level task of the same account
-/// within `MAX_SUBAGENT_TREE_DEPTH` hops (cycle-safe).
+/// within `MAX_SUBAGENT_TREE_DEPTH` hops (cycle-safe). Live children require
+/// live ancestors so salvage never keeps a live child under a tombstone.
 fn valid_parent(source: &Connection, row: &Row<'_>) -> StoreResult<bool> {
     let Some(parent) = row.get::<_, Option<i64>>("parent_task_id")? else {
         return Ok(true);
     };
     let id: i64 = row.get(0)?;
     let account: i64 = row.get("account_id")?;
+    let deleted = row.get::<_, Option<i64>>("deleted_ms")?.is_some();
     Ok(source.query_row(
         "WITH RECURSIVE ancestors(id, parent_task_id, depth) AS (
             SELECT id, parent_task_id, 1 FROM tasks NOT INDEXED
-            WHERE id=?1 AND account_id=?2 AND id<>?3
+            WHERE id=?1 AND account_id=?2 AND id<>?3 AND (?5 OR deleted_ms IS NULL)
             UNION ALL
             SELECT t.id, t.parent_task_id, a.depth + 1
             FROM tasks t NOT INDEXED
             JOIN ancestors a ON t.id = a.parent_task_id
-            WHERE t.account_id=?2 AND t.id<>?3 AND a.depth < ?4
+            WHERE t.account_id=?2 AND t.id<>?3 AND (?5 OR t.deleted_ms IS NULL) AND a.depth < ?4
          )
          SELECT EXISTS(SELECT 1 FROM ancestors WHERE parent_task_id IS NULL)",
         params![
             parent,
             account,
             id,
-            i64::from(crate::store::MAX_SUBAGENT_TREE_DEPTH)
+            i64::from(crate::store::MAX_SUBAGENT_TREE_DEPTH),
+            deleted,
         ],
         |row| row.get::<_, bool>(0),
     )?)
@@ -764,6 +780,8 @@ fn copy_rows(source: &Connection, destination: &mut Connection, scan: &Scan) -> 
         SalvageTable::FileAttachments,
         SalvageTable::SendReceipts,
         SalvageTable::RemoteIdentities,
+        SalvageTable::SandboxProviderCredentials,
+        SalvageTable::SandboxProviderResources,
     ];
     let transaction = destination.transaction()?;
     // A recovered store keeps the source installation's workspace layout.

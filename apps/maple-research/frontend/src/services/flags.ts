@@ -3,12 +3,6 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 10 * 1000;
 const DEV_FLAGS_BASE_URL = "https://flags-dev.opensecret.cloud";
 const PROD_FLAGS_BASE_URL = "https://flags.opensecret.cloud";
 
-export const FEATURE_FLAGS = {
-  RECOVERY: "recovery",
-  AGENT_MODE: "agent_mode",
-  USAGE_PAGE: "usage_page"
-} as const;
-
 export type FlagValues = Readonly<Record<string, boolean>>;
 
 export type FlagsFetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
@@ -31,7 +25,7 @@ interface CacheEntry {
 
 // Local override to force specific feature flags on without a server-side flag.
 // Off by default; set VITE_FORCE_FEATURE_FLAGS to a comma-separated list of flag
-// keys (e.g. "agent_mode") to force them enabled. Intended for local/dev builds
+// keys to force them enabled. Intended for local/dev builds
 // only — real builds leave this unset so server flags remain authoritative.
 function isForcedOn(key: string): boolean {
   const raw = import.meta.env.VITE_FORCE_FEATURE_FLAGS;

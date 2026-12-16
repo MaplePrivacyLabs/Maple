@@ -18,9 +18,8 @@ Production identities and hosted Auth have separate owners.
   every platform; native OAuth uses the Rust SDK. Chat does not route through
   the user-facing local proxy.
 - Agent work belongs to Maple Work (`apps/maple-agent/`); Research has no
-  agent runtime. On desktop, the `agent_mode` flag shows a sidebar Chat | Agent
-  switch whose static Agent page points there. Never read, migrate, or delete
-  the local Agent Mode data that page sends users to Maple v3.4.5 for
+  agent runtime. Never read, migrate, or delete legacy local Agent Mode data
+  from Maple v3.4.5
   ([runtime map](docs/development-contracts.md#product-and-runtime-map));
   sign-out, history clearing, and account deletion leave it in place.
 - UI/routes/account-scoped state belong in `frontend/src/`; privileged device

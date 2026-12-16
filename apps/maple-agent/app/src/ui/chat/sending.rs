@@ -290,22 +290,49 @@ impl ChatScreen {
         &mut self,
         send_id: String,
         send: UnresolvedSend,
-        result: Result<String, UiFailure>,
+        result: Result<maple_agent::agent::AgentSendDecision, UiFailure>,
         cx: &mut Context<Self>,
     ) {
         let session = send.session.clone();
         match result {
-            Ok(run_id) => {
-                self.acknowledge_send_preview(&send_id, &run_id);
-                // A short run can finish before admission returns.
-                if !self.finished_runs.contains(&run_id) {
-                    self.run_began(&session, &run_id, cx);
-                    self.active_runs.insert(session, run_id);
-                    self.sync_sidebar(cx);
+            Ok(decision) => match super::action_intents::decode_send_decision(decision) {
+                super::action_intents::DecodedSendOutcome::Admitted { run_id, .. } => {
+                    self.acknowledge_send_preview(&send_id, &run_id);
+                    // Now that the queue edit was admitted, return the stashed
+                    // composer draft if the user is still on this task with an
+                    // empty composer.
+                    if let Some(edit) = send.queue_edit_restore
+                        && !edit.stashed_draft.is_empty()
+                        && self.is_selected(&session)
+                        && self.queue_edit.is_none()
+                    {
+                        self.fill_empty_composer(&edit.stashed_draft, cx);
+                    }
+                    // A short run can finish before admission returns.
+                    if !self.finished_runs.contains(&run_id) {
+                        self.run_began(&session, &run_id, cx);
+                        self.active_runs.insert(session, run_id);
+                        self.sync_sidebar(cx);
+                    }
                 }
-            }
+                super::action_intents::DecodedSendOutcome::Rejected { reason, current } => {
+                    self.sending_previews.remove(&send_id);
+                    if self.is_selected(&session) {
+                        self.awaiting_first_token = false;
+                    }
+                    self.handle_rejected_send(&send_id, send, reason, current, cx);
+                }
+                super::action_intents::DecodedSendOutcome::DefiniteFailure { .. }
+                | super::action_intents::DecodedSendOutcome::StillPending => {}
+            },
             Err(message) => {
                 self.sending_previews.remove(&send_id);
+                if matches!(
+                    message.host_code(),
+                    Some("remote-update-required" | "remote-task-settings-unsupported")
+                ) {
+                    self.remote_task_settings_supported = Some(false);
+                }
                 let raw = message.raw_message().map(str::to_owned);
                 let uncertain = raw
                     .as_deref()

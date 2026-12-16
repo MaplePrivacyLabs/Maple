@@ -330,15 +330,16 @@ impl ChatScreen {
     /// conversation here.
     pub(crate) fn refresh_navigation_if_due(&mut self, cx: &mut Context<Self>) {
         let now = std::time::Instant::now();
-        if now < self.next_navigation_refresh || self.host_recovery.ended {
-            return;
-        }
-        self.next_navigation_refresh = now + std::time::Duration::from_secs(30);
-        if self.navigation_only && !self.navigation_ready && self.host_recovery.events.is_none() {
-            self.recover_host(cx);
-        } else if !self.host_recovery.unavailable {
-            self.refresh_roots(cx);
-        }
+        let actions = self.recovery.on_tick(
+            now,
+            self.navigation_only,
+            self.navigation_ready,
+            self.settings_store.has_waiting_resolutions(),
+            self.unresolved_sends
+                .values()
+                .any(super::UnresolvedSend::awaiting_receipt),
+        );
+        self.execute_recovery_actions(actions, cx);
     }
 
     pub(crate) fn navigation_generation(&self) -> u64 {
@@ -844,6 +845,7 @@ mod tests {
             pinned_ms: None,
             web_enabled: false,
             permission_mode: None,
+            config_revision: None,
             model: None,
             thinking_level: None,
             message_count,

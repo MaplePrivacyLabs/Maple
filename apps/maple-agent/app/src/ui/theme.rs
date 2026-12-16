@@ -239,8 +239,17 @@ tokens! {
     permission_border: 0x784a38, 0xffbaa2;
 
     /// Panel docked inside the composer (the out-of-usage notice): half a
-    /// step above the composer's well.
+    /// step above the composer's well. It also fills the frame around the
+    /// composer.
     bg_composer_tray: 0x222228, 0xf7f7f9;
+    /// The hairline around the composer's frame: quieter than
+    /// `border` on dark, where the tray already sets the frame apart.
+    composer_frame_border: 0x2c2c34, 0xe8e8ed;
+    /// The composer's border while it holds focus: Maple coral, a step
+    /// deeper on white so the line still reads.
+    composer_focus: 0xff9771, 0xf67d57;
+    /// A firmer hairline for a hovered well, such as the attach drop zone.
+    border_strong: 0x4a4a56, 0xd1d2dc;
 
     user_bubble_border: 0x3a3a44, 0xe8e8ed;
 

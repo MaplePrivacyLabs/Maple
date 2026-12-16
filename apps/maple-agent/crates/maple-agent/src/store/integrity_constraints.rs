@@ -29,7 +29,10 @@ const CONSTRAINTS: &[Constraints] = &[
         table: "credentials",
         finding: IntegrityTable::Credentials,
         removed: None,
-        checks: &[(1, "slot = 1")],
+        checks: &[
+            (1, "slot = 1"),
+            (7, "auth_kind IN ('user', 'managed_work_host')"),
+        ],
     },
     Constraints {
         table: "app_settings",
@@ -124,6 +127,47 @@ const CONSTRAINTS: &[Constraints] = &[
         finding: IntegrityTable::RemoteIdentities,
         removed: None,
         checks: &[(1, "length(secret) = 32"), (1, "json_valid(record)")],
+    },
+    Constraints {
+        table: "sandbox_provider_credentials",
+        finding: IntegrityTable::SandboxProviderCredentials,
+        removed: None,
+        checks: &[
+            (
+                7,
+                "length(provider_kind) > 0 AND length(provider_kind) <= 64",
+            ),
+            (7, "length(generation) = 32"),
+            (7, "revision >= 0"),
+            (
+                7,
+                "payload IS NULL OR (length(payload) > 0 AND length(payload) <= 65536)",
+            ),
+        ],
+    },
+    Constraints {
+        table: "sandbox_provider_resources",
+        finding: IntegrityTable::SandboxProviderResources,
+        removed: None,
+        checks: &[
+            (
+                7,
+                "length(provider_kind) > 0 AND length(provider_kind) <= 64",
+            ),
+            (
+                7,
+                "length(resource_key) > 0 AND length(resource_key) <= 256",
+            ),
+            (
+                7,
+                "length(display_name) > 0 AND length(display_name) <= 128",
+            ),
+            (7, "json_valid(metadata)"),
+            (
+                7,
+                "secret_blob IS NULL OR (length(secret_blob) > 0 AND length(secret_blob) <= 65536)",
+            ),
+        ],
     },
 ];
 

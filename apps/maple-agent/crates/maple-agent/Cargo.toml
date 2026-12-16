@@ -41,10 +41,16 @@ chacha20poly1305 = { version = "=0.11.0", features = ["zeroize"] }
 zeroize = { workspace = true }
 unicode-normalization = "0.1"
 zxcvbn = { version = "=3.1.1", default-features = false }
-# Keep the existing compatible locked compression release for store payloads.
-zstd = "0.13.3"
+zstd = "0.13.6"
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.10"
+hex = "0.4"
+httparse = "1"
+# Native Tinfoil Bunker offline attestation (SEV-SNP/TDX + Sigstore) and pure-Rust SSH.
+# Pinned to tinfoilsh/tinfoil-rs v0.3.1 (releases are git tags, not published to crates.io).
+tinfoil-verifier = { git = "https://github.com/tinfoilsh/tinfoil-rs.git", rev = "f700e45458f6927f02213d3234fae16ec16588c6", package = "tinfoil-verifier" }
+russh = { version = "0.66.1", default-features = false, features = ["aws-lc-rs", "cipher-aes-gcm", "cipher-aes-ctr", "kex-ecdh", "kex-mlkem", "key-ecdsa"] }
+spki = { version = "0.7", default-features = false, features = ["alloc"] }
 tempfile = "3"
 maple-sdk = { workspace = true }
 pulldown-cmark = { version = "0.13.6", default-features = false }
@@ -86,6 +92,7 @@ zbus = { version = "5.19", default-features = false, features = ["blocking-api",
 cua-driver-sdk = { git = "https://github.com/trycua/cua.git", rev = "2a3975570a885f45ef83f7e81bba54a01804ebd0", package = "cua-driver-sdk", features = ["portal-input"] }
 
 [dev-dependencies]
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 hkdf = "0.12"
 axum = "0.8"
 ciborium = "0.2"

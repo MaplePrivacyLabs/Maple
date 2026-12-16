@@ -29,6 +29,7 @@ fn nested_and_pinned_completion_contexts_preserve_plan_without_provider_flag() {
         ProviderId::Maple(MapleInstanceId::I01),
         ProviderId::Maple(MapleInstanceId::I02),
         ProviderId::Maple(MapleInstanceId::I03),
+        ProviderId::Maple(MapleInstanceId::I04),
         ProviderId::Tinfoil,
     ] {
         let public_model = "deepseek-v4-1-flash";
@@ -131,14 +132,18 @@ fn maple_instance_routes_keep_shared_cache_namespace_and_billing_identity() {
     assert_eq!(route_keys.len(), 2);
 }
 
-/// Dedicated Ergo on i03 and stock Kimi on shared Tinfoil, end to end through
-/// the request rewrite a send applies and the usage event billing prices.
+/// Dedicated uncensored models on i01/i02 and stock Kimi on shared Tinfoil,
+/// end to end through the request rewrite a send applies and the usage event
+/// billing prices.
 #[test]
-fn ergo_i03_and_stock_kimi_routes_rewrite_and_bill_their_own_provider_family() {
-    let ergo = crate::model_config::ERGO_MODEL_ID;
+fn dedicated_maple_and_stock_kimi_routes_rewrite_and_bill_their_own_provider_family() {
+    let deepseek_uncensored = crate::model_config::DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID;
+    let deepseek_1214 = crate::model_config::DEEPSEEK_V4_1_FLASH_1214_MODEL_ID;
+    let inkling_uncensored = crate::model_config::INKLING_2_SMALL_UNCENSORED_MODEL_ID;
     let kimi = crate::model_config::KIMI_K3_1_PRO_MODEL_ID;
-    assert_eq!(ergo, "ergo");
     assert_eq!(kimi, "kimi-k3-1-pro");
+    let i01 = ProviderId::Maple(MapleInstanceId::I01);
+    let i02 = ProviderId::Maple(MapleInstanceId::I02);
     let i03 = ProviderId::Maple(MapleInstanceId::I03);
     let proxies = ProxyRouter::new(
         "http://continuum.invalid".to_owned(),
@@ -147,11 +152,14 @@ fn ergo_i03_and_stock_kimi_routes_rewrite_and_bill_their_own_provider_family() {
     )
     .with_maple_api_key(Some("synthetic-maple-key".to_owned()))
     .with_maple_readiness(crate::provider_client::MapleReadiness::for_test_instances(
-        &[MapleInstanceId::I03],
+        &MapleInstanceId::ALL,
     ));
 
     for (model, user, expected_provider, top_p) in [
-        (ergo, Uuid::from_u128(17), i03, 0.99),
+        (deepseek_uncensored, Uuid::from_u128(17), i01, 1.0),
+        (inkling_uncensored, Uuid::from_u128(17), i02, 1.0),
+        (deepseek_1214, Uuid::from_u128(17), i03, 1.0),
+        (deepseek_1214, Uuid::from_u128(75), i03, 1.0),
         (kimi, Uuid::from_u128(17), ProviderId::Tinfoil, 0.95),
     ] {
         let cache = CompletionCachePolicy(derive_provider_cache_namespaces(
@@ -212,7 +220,10 @@ fn ergo_i03_and_stock_kimi_routes_rewrite_and_bill_their_own_provider_family() {
             assert_eq!(body["model"], model);
             assert_eq!(body["temperature"], 1.0);
             assert_eq!(body["top_p"], top_p);
-            assert_eq!(body["stream_options"], json!({"include_usage": true}));
+            assert_eq!(
+                body["stream_options"],
+                json!({"include_usage": true, "continuous_usage_stats": true})
+            );
             assert_eq!(body["messages"][0]["content"][0]["text"], "synthetic");
 
             let CompletionCachePolicy(namespaces) = &cache;
@@ -327,4 +338,89 @@ fn direct_maple_cache_salt_is_private_and_provider_fields_are_rebuilt() {
         assert_eq!(body.get("cache_salt"), Some(&json!(continuum_expected)));
         assert_ne!(body.get("cache_salt"), Some(&json!(expected)));
     }
+}
+
+#[test]
+fn route_level_chat_admission_output_cap_serialization_and_sse_filter_end_to_end() {
+    let cache = CompletionCachePolicy(derive_provider_cache_namespaces(
+        &CacheNamespaceRoot::from_bytes([0x33; 32]),
+        Uuid::from_u128(99),
+    ));
+    // Realistic Maple Work / OpenAI SDK streaming payload omitting `max_tokens`
+    // and `stream_options`, plus caller `request_id`/`uuid` and Work `chat_template_kwargs`.
+    let mut body = json!({
+        "model": "deepseek-v4-1-flash-1214",
+        "stream": true,
+        "request_id": "caller-req-id",
+        "session_id": "caller-session-id",
+        "include_reasoning": false,
+        "chat_template_kwargs": {"enable_thinking": false},
+        "prompt_cache_key": "work-task-42",
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Summarize this image", "uuid": "drop-me"},
+                {"type": "image_url", "uuid": "drop-media-uuid", "image_url": {"url": "data:image/png;base64,AA=="}}
+            ]
+        }]
+    });
+
+    // 1. Admission validation + identifier sanitization + catalog output check.
+    request_policy::validate_and_sanitize_chat_completion_request(&mut body).unwrap();
+    request_policy::validate_model_output_token_limits(&body, "deepseek-v4-1-flash-1214").unwrap();
+    assert!(body.get("request_id").is_none());
+    assert!(body.get("session_id").is_none());
+    assert!(body["messages"][0]["content"][0].get("uuid").is_none());
+    assert!(body["messages"][0]["content"][1].get("uuid").is_none());
+
+    // 2. Capture caller's original stream_options preference BEFORE internal rewrites.
+    let mut obj = body.as_object().unwrap().clone();
+    let public_mode = PublicStreamUsageMode::from_request_body(&obj);
+    assert_eq!(public_mode, PublicStreamUsageMode::SuppressAll);
+    let estimated_prompt = estimate_fallback_prompt_tokens(&obj);
+    assert!(estimated_prompt > 256);
+
+    // 3. Apply provider fields, internal continuous usage, effective output cap, and sanitizer.
+    apply_provider_managed_request_fields(&mut obj, "maple", &cache);
+    ensure_stream_usage(&mut obj);
+    request_policy::apply_effective_output_token_cap(
+        &mut obj,
+        "deepseek-v4-1-flash-1214",
+        estimated_prompt,
+    );
+    let mut upstream_body = Value::Object(obj);
+    request_policy::strip_caller_identifiers_across_providers(&mut upstream_body);
+    crate::maple_inference::sanitize_completion_request(&mut upstream_body);
+
+    assert_eq!(
+        upstream_body["max_tokens"],
+        json!(crate::model_config::MAX_COMPLETION_TOKENS_CEILING)
+    );
+    assert_eq!(
+        upstream_body["stream_options"],
+        json!({"include_usage": true, "continuous_usage_stats": true})
+    );
+    assert_eq!(
+        upstream_body["chat_template_kwargs"],
+        json!({"enable_thinking": false})
+    );
+    assert!(upstream_body["cache_salt"].as_str().is_some());
+
+    // 4. Verify SSE filtering suppresses intermediate/finish usage and `choices: []`
+    //    frame for this caller who omitted `stream_options.include_usage`.
+    let mut delta_chunk = json!({
+        "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 300, "completion_tokens": 1}
+    });
+    assert!(filter_public_stream_chunk(&mut delta_chunk, public_mode));
+    assert!(delta_chunk.get("usage").is_none());
+
+    let mut usage_only_chunk = json!({
+        "choices": [],
+        "usage": {"prompt_tokens": 300, "completion_tokens": 1}
+    });
+    assert!(!filter_public_stream_chunk(
+        &mut usage_only_chunk,
+        public_mode
+    ));
 }

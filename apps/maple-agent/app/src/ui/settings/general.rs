@@ -123,6 +123,8 @@ impl SettingsScreen {
             .child(widgets::card_stack(voice_rows))
             .child(subsection_title(&tr("settings-agent-instructions")))
             .child(self.render_prompt_editor_card(cx))
+            .child(subsection_title(&tr("settings-command-line")))
+            .child(self.render_command_line_row(cx))
     }
 
     pub(super) fn render_appearance(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {

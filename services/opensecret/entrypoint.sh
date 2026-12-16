@@ -542,6 +542,7 @@ echo "127.0.0.39 router-5.tinfoil.sh" >> /etc/hosts
 echo "127.0.0.42 i01.tfinf.maple.ai" >> /etc/hosts
 echo "127.0.0.43 i02.tfinf.maple.ai" >> /etc/hosts
 echo "127.0.0.44 i03.tfinf.maple.ai" >> /etc/hosts
+echo "127.0.0.45 i04.tfinf.maple.ai" >> /etc/hosts
 # END MAPLE_INFERENCE_HOSTS
 # Legacy Tinfoil router domains (retained for discovery and fallback)
 echo "127.0.0.26 router.inf4.tinfoil.sh" >> /etc/hosts
@@ -688,6 +689,9 @@ run_forever tf_maple_inference_i02 python3 /app/traffic_forwarder.py 127.0.0.43 
 
 log "Starting Maple dedicated inference i03 traffic forwarder"
 run_forever tf_maple_inference_i03 python3 /app/traffic_forwarder.py 127.0.0.44 443 3 8052 &
+
+log "Starting Maple dedicated inference i04 traffic forwarder"
+run_forever tf_maple_inference_i04 python3 /app/traffic_forwarder.py 127.0.0.45 443 3 8053 &
 # END MAPLE_INFERENCE_FORWARDERS
 
 # Legacy Tinfoil router endpoints (retained for discovery and fallback)
@@ -1101,7 +1105,7 @@ fi
 # Start the opensecret
 log "Starting opensecret..."
 : "${RUST_LOG:=info,opensecret=debug}"
-RUST_LOG_STYLE=never RUST_LOG="$RUST_LOG" APP_MODE="$APP_MODE" OPENAI_API_BASE="$OPENAI_API_BASE" TINFOIL_API_KEY="$tinfoil_proxy_api_key" MAPLE_INFERENCE_API_KEY="${MAPLE_INFERENCE_API_KEY:-}" /app/opensecret &
+RUST_LOG_STYLE=never RUST_LOG="$RUST_LOG" APP_MODE="$APP_MODE" OPENAI_API_BASE="$OPENAI_API_BASE" TINFOIL_API_KEY="$tinfoil_proxy_api_key" MAPLE_INFERENCE_API_KEY="${MAPLE_INFERENCE_API_KEY:-}" ALLOW_LEGACY_STATELESS_USER_TOKENS="${ALLOW_LEGACY_STATELESS_USER_TOKENS:-}" /app/opensecret &
 
 # Wait for the opensecret to start
 log "Waiting for opensecret to start"

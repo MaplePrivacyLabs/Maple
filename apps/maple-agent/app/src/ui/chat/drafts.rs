@@ -249,6 +249,7 @@ mod tests {
             permission_mode: AgentPermissionMode::default(),
             web_enabled: false,
             acp: false,
+            config_revision: None,
         }
     }
 

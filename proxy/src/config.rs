@@ -1,14 +1,19 @@
 #[cfg(feature = "cli")]
-use clap::Parser;
+use clap::{builder::TypedValueParser, error::ErrorKind, Arg, Command, CommandFactory, Parser};
 use maple_sdk::{ClientApp, Pcr0Environment, TransportV2CacheNamespaceRoot};
 use serde::Serialize;
-use std::{net::SocketAddr, time::Duration};
+#[cfg(feature = "cli")]
+use std::{
+    collections::HashSet,
+    ffi::{OsStr, OsString},
+};
+use std::{fmt, net::SocketAddr, time::Duration};
 
 pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 300;
 // Leave room for the backend's 300s provider-idle error to reach the client.
 pub const DEFAULT_STREAM_IDLE_TIMEOUT_SECS: u64 = 360;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[cfg_attr(feature = "cli", derive(Parser))]
 #[cfg_attr(feature = "cli", command(name = "maple-proxy"))]
 #[cfg_attr(
@@ -63,7 +68,15 @@ pub struct Config {
     pub pcr0_environment: Pcr0Environment,
 
     /// Default API key for Maple/OpenSecret (can be overridden by client Authorization header)
-    #[cfg_attr(feature = "cli", arg(long, env = "MAPLE_API_KEY"))]
+    #[cfg_attr(
+        feature = "cli",
+        arg(
+            long,
+            env = "MAPLE_API_KEY",
+            hide_env_values = true,
+            value_parser = RedactedStringValueParser
+        )
+    )]
     pub default_api_key: Option<String>,
 
     /// Stable client secret used to namespace provider cache entries.
@@ -76,7 +89,8 @@ pub struct Config {
         arg(
             long,
             env = "MAPLE_CACHE_NAMESPACE_ROOT",
-            value_parser = parse_cache_namespace_root
+            hide_env_values = true,
+            value_parser = CacheNamespaceRootValueParser
         )
     )]
     pub cache_namespace_root: Option<TransportV2CacheNamespaceRoot>,
@@ -114,6 +128,41 @@ pub struct Config {
     pub stream_idle_timeout_secs: u64,
 }
 
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            client_app,
+            host,
+            port,
+            backend_url,
+            pcr0_environment,
+            default_api_key,
+            cache_namespace_root,
+            debug,
+            enable_cors,
+            request_timeout_secs,
+            stream_idle_timeout_secs,
+        } = self;
+
+        f.debug_struct("Config")
+            .field("client_app", client_app)
+            .field("host", host)
+            .field("port", port)
+            .field("backend_url", backend_url)
+            .field("pcr0_environment", pcr0_environment)
+            .field(
+                "default_api_key",
+                &default_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("cache_namespace_root", cache_namespace_root)
+            .field("debug", debug)
+            .field("enable_cors", enable_cors)
+            .field("request_timeout_secs", request_timeout_secs)
+            .field("stream_idle_timeout_secs", stream_idle_timeout_secs)
+            .finish()
+    }
+}
+
 impl Config {
     pub fn socket_addr(&self) -> anyhow::Result<SocketAddr> {
         let addr = format!("{}:{}", self.host, self.port);
@@ -126,7 +175,25 @@ impl Config {
         // Load from .env file if it exists
         let _ = dotenvy::dotenv();
 
-        Config::parse()
+        Self::parse_cli()
+    }
+
+    /// Parse CLI arguments while keeping option-looking secret values routed
+    /// through the redacting value parsers instead of Clap's unexpected-arg
+    /// diagnostics.
+    #[cfg(feature = "cli")]
+    pub fn parse_cli() -> Self {
+        Self::try_parse_cli_from(std::env::args_os()).unwrap_or_else(|error| error.exit())
+    }
+
+    /// Fallible counterpart to [`Config::parse_cli`] for explicit argv slices.
+    #[cfg(feature = "cli")]
+    pub fn try_parse_cli_from<I, T>(args: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString>,
+    {
+        Self::try_parse_from(normalize_secret_cli_args(args))
     }
 
     /// Create a new Config programmatically (for library usage)
@@ -219,10 +286,184 @@ fn parse_pcr0_environment(value: &str) -> Result<Pcr0Environment, String> {
 }
 
 #[cfg(feature = "cli")]
-fn parse_cache_namespace_root(value: &str) -> Result<TransportV2CacheNamespaceRoot, String> {
-    TransportV2CacheNamespaceRoot::from_base64(value).map_err(|_| {
-        "cache namespace root must be canonical padded base64 for exactly 32 bytes".to_string()
-    })
+#[derive(Clone, Debug)]
+struct RedactedStringValueParser;
+
+#[cfg(feature = "cli")]
+impl TypedValueParser for RedactedStringValueParser {
+    type Value = String;
+
+    fn parse_ref(
+        &self,
+        cmd: &Command,
+        arg: Option<&Arg>,
+        value: &OsStr,
+    ) -> Result<Self::Value, clap::Error> {
+        value.to_str().map(str::to_owned).ok_or_else(|| {
+            redacted_secret_value_error(
+                cmd,
+                arg,
+                ErrorKind::InvalidUtf8,
+                "secret value must be valid UTF-8",
+            )
+        })
+    }
+}
+
+#[cfg(feature = "cli")]
+#[derive(Clone, Debug)]
+struct CacheNamespaceRootValueParser;
+
+#[cfg(feature = "cli")]
+impl TypedValueParser for CacheNamespaceRootValueParser {
+    type Value = TransportV2CacheNamespaceRoot;
+
+    fn parse_ref(
+        &self,
+        cmd: &Command,
+        arg: Option<&Arg>,
+        value: &OsStr,
+    ) -> Result<Self::Value, clap::Error> {
+        let Some(value) = value.to_str() else {
+            return Err(redacted_secret_value_error(
+                cmd,
+                arg,
+                ErrorKind::InvalidUtf8,
+                "cache namespace root must be canonical padded base64 for exactly 32 bytes",
+            ));
+        };
+
+        TransportV2CacheNamespaceRoot::from_base64(value).map_err(|_| {
+            redacted_secret_value_error(
+                cmd,
+                arg,
+                ErrorKind::ValueValidation,
+                "cache namespace root must be canonical padded base64 for exactly 32 bytes",
+            )
+        })
+    }
+}
+
+#[cfg(feature = "cli")]
+fn redacted_secret_value_error(
+    cmd: &Command,
+    arg: Option<&Arg>,
+    kind: ErrorKind,
+    reason: &str,
+) -> clap::Error {
+    let message = match arg {
+        Some(arg) => format!("invalid value for '{arg}': {reason}"),
+        None => reason.to_string(),
+    };
+    cmd.clone().error(kind, message)
+}
+
+#[cfg(feature = "cli")]
+fn is_secret_cli_flag(arg: &OsStr) -> bool {
+    arg == "--default-api-key" || arg == "--cache-namespace-root"
+}
+
+#[cfg(feature = "cli")]
+fn should_fold_secret_value(
+    next: &OsStr,
+    known_longs: &HashSet<String>,
+    known_shorts: &HashSet<char>,
+) -> bool {
+    let bytes = next.as_encoded_bytes();
+    if !bytes.starts_with(b"-") || bytes == b"-" || bytes == b"--" {
+        return false;
+    }
+
+    let Some(text) = next.to_str() else {
+        // Non-UTF-8 token starting with `-`: fold into `--<flag>=<value>` so
+        // Clap hands it to our redacting TypedValueParser instead of echoing
+        // lossy bytes in an `unexpected argument` diagnostic.
+        return true;
+    };
+
+    if let Some(rest) = text.strip_prefix("--") {
+        let name = rest.split_once('=').map_or(rest, |(name, _)| name);
+        return !known_longs.contains(name);
+    }
+
+    if let Some(rest) = text.strip_prefix('-') {
+        // Preserve known short options (e.g. `-h`, `-V`, `-p`, `-d`, `-dp`).
+        // Fold any other dash-prefixed token so Clap routes it to our
+        // redacting parser instead of echoing it as an unexpected argument.
+        return !rest.chars().all(|short| known_shorts.contains(&short));
+    }
+
+    false
+}
+
+#[cfg(feature = "cli")]
+fn normalize_secret_cli_args<I, T>(args: I) -> Vec<OsString>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    let mut cmd = <Config as CommandFactory>::command();
+    cmd.build();
+
+    let mut known_longs = HashSet::from(["help".to_string(), "version".to_string()]);
+    let mut known_shorts = HashSet::from(['h', 'V']);
+    for arg in cmd.get_arguments() {
+        if let Some(long) = arg.get_long() {
+            known_longs.insert(long.to_string());
+        }
+        if let Some(aliases) = arg.get_all_aliases() {
+            known_longs.extend(aliases.into_iter().map(str::to_owned));
+        }
+        if let Some(short) = arg.get_short() {
+            known_shorts.insert(short);
+        }
+        if let Some(short_aliases) = arg.get_all_short_aliases() {
+            known_shorts.extend(short_aliases);
+        }
+    }
+
+    let mut iter = args.into_iter().map(Into::into).peekable();
+    let mut normalized = Vec::new();
+
+    // Preserve argv[0] (program name) verbatim.
+    if let Some(program) = iter.next() {
+        normalized.push(program);
+    }
+
+    let mut end_of_options = false;
+    while let Some(arg) = iter.next() {
+        if end_of_options {
+            normalized.push(arg);
+            continue;
+        }
+
+        if arg == "--" {
+            end_of_options = true;
+            normalized.push(arg);
+            continue;
+        }
+
+        if is_secret_cli_flag(&arg) {
+            if let Some(next) = iter.peek() {
+                if next == "--help" || next == "-h" {
+                    let help_flag = iter.next().expect("peeked argument should exist");
+                    return vec![normalized.swap_remove(0), help_flag];
+                }
+                if should_fold_secret_value(next, &known_longs, &known_shorts) {
+                    let next = iter.next().expect("peeked argument should exist");
+                    let mut combined = arg;
+                    combined.push("=");
+                    combined.push(next);
+                    normalized.push(combined);
+                    continue;
+                }
+            }
+        }
+
+        normalized.push(arg);
+    }
+
+    normalized
 }
 
 #[derive(Debug, Serialize)]
@@ -407,6 +648,64 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(error.kind(), ErrorKind::ValueValidation);
+        assert!(
+            !error.to_string().contains(unpadded),
+            "validation error leaked rejected value: {error}"
+        );
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn cache_namespace_root_validation_error_redacts_secret_value() {
+        let secret = "synthetic-bad-cache-root-secret-value";
+        let error =
+            Config::try_parse_from(["maple-proxy", "--cache-namespace-root", secret]).unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::ValueValidation);
+        let rendered = error.to_string();
+        assert!(rendered.contains("canonical padded base64 for exactly 32 bytes"));
+        assert!(!rendered.contains(secret));
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn try_parse_cli_from_handles_dash_prefixed_secrets_and_preserves_option_semantics() {
+        for secret in [
+            "--00000000000000000000000000000000000000000",
+            "-00000000000000000000000000000000000000000",
+            "-p-secret-value",
+        ] {
+            let error =
+                Config::try_parse_cli_from(["maple-proxy", "--cache-namespace-root", secret])
+                    .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::ValueValidation);
+            let rendered = error.to_string();
+            assert!(rendered.contains("canonical padded base64 for exactly 32 bytes"));
+            assert!(!rendered.contains(secret));
+
+            let config =
+                Config::try_parse_cli_from(["maple-proxy", "--default-api-key", secret]).unwrap();
+            assert_eq!(config.default_api_key.as_deref(), Some(secret));
+        }
+
+        for flag in ["--cache-namespace-root", "--default-api-key"] {
+            for help in ["--help", "-h"] {
+                let error = Config::try_parse_cli_from(["maple-proxy", flag, help]).unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::DisplayHelp);
+            }
+
+            let missing_before_known =
+                Config::try_parse_cli_from(["maple-proxy", flag, "--port", "3000"]).unwrap_err();
+            assert_eq!(missing_before_known.kind(), ErrorKind::InvalidValue);
+
+            let missing_at_end = Config::try_parse_cli_from(["maple-proxy", flag]).unwrap_err();
+            assert_eq!(missing_at_end.kind(), ErrorKind::InvalidValue);
+        }
+
+        let after_double_dash =
+            Config::try_parse_cli_from(["maple-proxy", "--", "--cache-namespace-root", "--0000"])
+                .unwrap_err();
+        assert_eq!(after_double_dash.kind(), ErrorKind::UnknownArgument);
     }
 
     #[test]
@@ -438,6 +737,21 @@ mod tests {
         let debug = format!("{config:?}");
         assert!(!debug.contains(CACHE_NAMESPACE_ROOT_BASE64));
         assert!(debug.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn default_api_key_is_redacted_from_config_debug_output() {
+        let secret = "sk-test-synthetic-api-key-do-not-leak";
+        let config = Config::new(
+            "127.0.0.1".to_string(),
+            8080,
+            "https://enclave.trymaple.ai".to_string(),
+        )
+        .with_api_key(secret.to_string());
+
+        let debug = format!("{config:?}");
+        assert!(!debug.contains(secret));
+        assert!(debug.contains("default_api_key: Some(\"[REDACTED]\")"));
     }
 
     #[test]

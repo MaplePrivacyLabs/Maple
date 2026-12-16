@@ -70,6 +70,8 @@ impl AcpConnectionContext {
                     vision_capable: catalog.and_then(|entry| entry.vision) == Some(true),
                     steer: true,
                     queue_id: None,
+                    expected_settings: None,
+                    action: None,
                 },
             )
             .await

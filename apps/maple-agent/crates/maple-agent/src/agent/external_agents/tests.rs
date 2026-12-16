@@ -93,7 +93,7 @@ fn answer_cards(harness: &Harness, answer: &'static str) -> Arc<StdMutex<Vec<Age
 fn task_gate(mode: AgentPermissionMode, events: AgentEventDispatcher) -> PermissionGate {
     PermissionGate {
         session_id: "task".to_string(),
-        mode: crate::agent::permissions::TaskPermissions::new(mode),
+        mode: crate::agent::permissions::TaskGate::for_test(mode),
         models: pi_coding_agent::ModelRegistry::new(Arc::new(crate::agent::provider::NoKeys)),
         questions: crate::agent::questions::QuestionBroker::new(events),
     }
@@ -496,6 +496,36 @@ fn fake_codex_app_server() {
                     }
                     send(
                         json!({ "method": "item/completed", "params": { "threadId": "thread-1", "item": { "id": "msg-q", "type": "agentMessage", "text": format!("Chosen: {chosen}") } } }),
+                    );
+                    send(
+                        json!({ "method": "turn/completed", "params": { "threadId": "thread-1", "turn": { "id": "turn-1", "status": "completed" } } }),
+                    );
+                    continue;
+                }
+                if mode == "huge-output" {
+                    // > 512 KiB (exceeds MAX_ACTIVITY_TEXT_BYTES) with a unique
+                    // marker right in the middle so we prove the spill file
+                    // gets the original response before the transcript cap.
+                    let half = "chunk-line-over-512k-payload-0123456789\n".repeat(8_000);
+                    let body = format!(
+                        "OVER_512K_HEAD\n{half}\nOVER_512K_MIDDLE_MARKER\n{half}\nOVER_512K_TAIL"
+                    );
+                    send(
+                        json!({ "method": "item/completed", "params": { "threadId": "thread-1", "item": { "id": "msg-huge", "type": "agentMessage", "text": body } } }),
+                    );
+                    send(
+                        json!({ "method": "turn/completed", "params": { "threadId": "thread-1", "turn": { "id": "turn-1", "status": "completed" } } }),
+                    );
+                    continue;
+                }
+                if mode == "big-output" {
+                    let body = format!(
+                        "HEAD_MARKER_ALPHA\n{}\nMIDDLE_NEEDLE_4242\n{}\nTAIL_MARKER_OMEGA",
+                        "section-a payload line for spill test\n".repeat(900),
+                        "section-b payload line for spill test\n".repeat(900),
+                    );
+                    send(
+                        json!({ "method": "item/completed", "params": { "threadId": "thread-1", "item": { "id": "msg-big", "type": "agentMessage", "text": body } } }),
                     );
                     send(
                         json!({ "method": "turn/completed", "params": { "threadId": "thread-1", "turn": { "id": "turn-1", "status": "completed" } } }),

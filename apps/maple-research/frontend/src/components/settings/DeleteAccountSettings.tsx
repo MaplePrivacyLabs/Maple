@@ -25,7 +25,6 @@ import { Label } from "@/components/ui/label";
 import { useSettingsNavigationLock } from "@/contexts/SettingsNavigationLockContext";
 import { useChatRuntimeStore } from "@/contexts/ChatRuntimeContext";
 import { useOpenAI } from "@/ai/useOpenAi";
-import { resetWorkspaceModePreference } from "@/services/workspaceModePreference";
 import { beginAllChatRuntimeDeletionFence } from "@/services/chatRuntimeDeletionFence";
 import { assertChatAccountCredential } from "@/services/chatAccountCredential";
 import { accountDeletionBillingErrorMessage } from "@/services/accountDeletionError";
@@ -124,8 +123,6 @@ export function DeleteAccountSettings() {
       // queued messages and attachment resources before credential cleanup,
       // which can fail independently during a cross-tab account transition.
       runtimeStore.clearAll();
-
-      resetWorkspaceModePreference();
 
       try {
         getBillingService().clearToken();

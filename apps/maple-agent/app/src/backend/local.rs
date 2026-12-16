@@ -56,7 +56,8 @@ pub struct PendingQuestion {
 // Re-exported for the settings screens; a headless build has no reader.
 #[cfg_attr(not(feature = "desktop"), allow(unused_imports))]
 pub use maple_agent::maple_api::{
-    MapleAccount, MapleAccountError, MapleApiKey, MapleApiKeyCreated, MapleLoginMethod,
+    MapleAccount, MapleAccountError, MapleAccountSession, MapleApiKey, MapleApiKeyCreated,
+    MapleLoginMethod, MapleRevokedOtherSessions, MapleRevokedSession,
 };
 
 /// The signed-in account identity.
@@ -509,7 +510,11 @@ impl Drop for OAuthAttemptGuard<'_> {
 impl LocalBackend {
     #[cfg(test)]
     pub(crate) fn isolated_for_test(root: &std::path::Path) -> Self {
-        let api_url = "http://127.0.0.1:1".to_string();
+        Self::isolated_for_test_with_api_url(root, "http://127.0.0.1:1".to_string())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn isolated_for_test_with_api_url(root: &std::path::Path, api_url: String) -> Self {
         let store = Arc::new(
             maple_agent::store::Store::open(maple_agent::store::StorePaths::new(root.join("data")))
                 .unwrap(),
@@ -647,6 +652,7 @@ fn gui_start_request(
 #[derive(Clone, Eq, PartialEq)]
 struct PersistedAuthRecord {
     owner: maple_agent::store::records::CredentialOwner,
+    auth_kind: maple_agent::store::records::CredentialAuthKind,
     user_id: String,
     api_url: String,
     access_token: String,
@@ -658,6 +664,7 @@ impl std::fmt::Debug for PersistedAuthRecord {
         formatter
             .debug_struct("PersistedAuthRecord")
             .field("owner", &self.owner)
+            .field("auth_kind", &self.auth_kind)
             .field("tokens", &"[REDACTED]")
             .finish_non_exhaustive()
     }
@@ -674,6 +681,7 @@ impl Drop for PersistedAuthRecord {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct PersistedAuthOwner {
     user_id: String,
+    auth_kind: maple_agent::store::records::CredentialAuthKind,
     durable: maple_agent::store::records::CredentialOwner,
 }
 
@@ -699,6 +707,7 @@ struct PersistedAuthState {
 struct PendingCredentialClaim {
     user_id: String,
     session_id: String,
+    auth_kind: maple_agent::store::records::CredentialAuthKind,
     expected: Option<maple_agent::store::records::CredentialOwner>,
 }
 
@@ -733,6 +742,7 @@ impl PersistedAuthStore {
         match store.credentials(&self.api_url) {
             Ok(record) => record.map(|record| PersistedAuthRecord {
                 owner: record.owner,
+                auth_kind: record.auth_kind,
                 user_id: record.user_id,
                 api_url: record.api_url,
                 access_token: record.tokens.access_token.expose().to_owned(),
@@ -762,6 +772,7 @@ impl PersistedAuthStore {
         state.live = Some((record.user_id.clone(), record.owner.session_id.clone()));
         state.owner = Some(PersistedAuthOwner {
             user_id: record.user_id.clone(),
+            auth_kind: record.auth_kind,
             durable: record.owner.clone(),
         });
         Some(record)
@@ -817,17 +828,27 @@ impl PersistedAuthStore {
         let account = store
             .upsert_account(&snapshot.user_id, Self::now_ms())
             .map_err(|error| error.to_string())?;
-        let expected = state
+        let (expected, auth_kind) = state
             .pending_claim
             .as_ref()
             .filter(|claim| claim.matches(snapshot))
-            .map(|claim| claim.expected.as_ref())
-            .unwrap_or_else(|| state.owner.as_ref().map(|owner| &owner.durable));
+            .map(|claim| (claim.expected.as_ref(), claim.auth_kind))
+            .unwrap_or_else(|| {
+                (
+                    state.owner.as_ref().map(|owner| &owner.durable),
+                    state
+                        .owner
+                        .as_ref()
+                        .map(|owner| owner.auth_kind)
+                        .unwrap_or(maple_agent::store::records::CredentialAuthKind::User),
+                )
+            });
         let durable = store
-            .replace_credentials(
+            .replace_credentials_with_kind(
                 expected,
                 account,
                 &self.api_url,
+                auth_kind,
                 &snapshot.session_id,
                 snapshot.revision,
                 &Self::tokens(snapshot),
@@ -836,6 +857,7 @@ impl PersistedAuthStore {
             .map_err(|_| "Current sign-in credentials could not be saved. Keep Maple open and retry saving.")?;
         state.owner = Some(PersistedAuthOwner {
             user_id: snapshot.user_id.clone(),
+            auth_kind,
             durable,
         });
         state.pending_clear = None;
@@ -915,7 +937,12 @@ impl PersistedAuthStore {
                 return false;
             }
         };
-        self.save_claim(&mut state, snapshot, current)
+        self.save_claim(
+            &mut state,
+            snapshot,
+            current,
+            maple_agent::store::records::CredentialAuthKind::User,
+        )
     }
 
     fn persist_restored(
@@ -941,7 +968,72 @@ impl PersistedAuthStore {
         state.live = Some((snapshot.user_id.clone(), snapshot.session_id.clone()));
         // Validation of saved credentials grants no authority over a row that
         // replaced them while the network request was outstanding.
-        self.save_claim(&mut state, snapshot, Some(restored.owner.clone()))
+        self.save_claim(
+            &mut state,
+            snapshot,
+            Some(restored.owner.clone()),
+            restored.auth_kind,
+        )
+    }
+
+    /// Persist a token rotation that happened during startup validation before
+    /// profile validation failed transiently (e.g. 503 or timeout). CASes
+    /// strictly against the exact loaded `restored` record so a concurrent
+    /// sign-out or replacement session can never be overwritten or resurrected.
+    fn persist_rotated_for_record(
+        &self,
+        access_token: &str,
+        refresh_token: Option<&str>,
+        restored: &PersistedAuthRecord,
+    ) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if restored.api_url != self.api_url
+            || !state.live.as_ref().is_some_and(|(user, session)| {
+                user == &restored.user_id && session == &restored.owner.session_id
+            })
+            || !state.owner.as_ref().is_some_and(|owner| {
+                owner.user_id == restored.user_id && owner.durable == restored.owner
+            })
+        {
+            return false;
+        }
+        let Some(store) = self.store.as_ref() else {
+            return false;
+        };
+        let Some(next_revision) = restored.owner.revision.checked_add(1) else {
+            return false;
+        };
+        let tokens = maple_agent::store::records::CredentialTokens {
+            access_token: maple_agent::store::records::SecretString::new(access_token.to_owned()),
+            refresh_token: refresh_token
+                .map(|token| maple_agent::store::records::SecretString::new(token.to_owned())),
+        };
+        match store.replace_credentials_with_kind(
+            Some(&restored.owner),
+            restored.owner.account,
+            &self.api_url,
+            restored.auth_kind,
+            &restored.owner.session_id,
+            next_revision,
+            &tokens,
+            Self::now_ms(),
+        ) {
+            Ok(durable) => {
+                state.owner = Some(PersistedAuthOwner {
+                    user_id: restored.user_id.clone(),
+                    auth_kind: restored.auth_kind,
+                    durable,
+                });
+                true
+            }
+            Err(error) => {
+                log::error!("Cannot save rotated credentials from validation: {error}");
+                false
+            }
+        }
     }
 
     fn save_claim(
@@ -949,6 +1041,7 @@ impl PersistedAuthStore {
         state: &mut PersistedAuthState,
         snapshot: &MapleApiAuthSnapshot,
         current: Option<maple_agent::store::records::CredentialOwner>,
+        auth_kind: maple_agent::store::records::CredentialAuthKind,
     ) -> bool {
         let Some(store) = self.store.as_ref() else {
             return false;
@@ -956,6 +1049,7 @@ impl PersistedAuthStore {
         state.pending_claim = Some(PendingCredentialClaim {
             user_id: snapshot.user_id.clone(),
             session_id: snapshot.session_id.clone(),
+            auth_kind,
             expected: current.clone(),
         });
         let result = store
@@ -968,10 +1062,11 @@ impl PersistedAuthStore {
                 }) {
                     return Err(maple_agent::store::StoreError::Conflict);
                 }
-                store.replace_credentials(
+                store.replace_credentials_with_kind(
                     current.as_ref(),
                     account,
                     &self.api_url,
+                    auth_kind,
                     &snapshot.session_id,
                     snapshot.revision,
                     &Self::tokens(snapshot),
@@ -983,6 +1078,7 @@ impl PersistedAuthStore {
                 // Publication follows the successful durable transaction.
                 state.owner = Some(PersistedAuthOwner {
                     user_id: snapshot.user_id.clone(),
+                    auth_kind,
                     durable,
                 });
                 state.pending_clear = None;
@@ -1019,10 +1115,11 @@ impl PersistedAuthStore {
         };
         // SDK revisions can jump after failed persistence. CAS the last durable
         // owner while storing the actual SDK revision, rather than incrementing.
-        match store.replace_credentials(
+        match store.replace_credentials_with_kind(
             Some(&owner.durable),
             owner.durable.account,
             &self.api_url,
+            owner.auth_kind,
             &snapshot.session_id,
             snapshot.revision,
             &Self::tokens(snapshot),
@@ -1814,6 +1911,32 @@ impl LocalBackend {
         self.persisted_auth.saved_user_id()
     }
 
+    fn load_managed_host_signer(
+        &self,
+        user_id: &str,
+    ) -> Result<Arc<dyn maple_sdk::ManagedHostPoPSigner>, String> {
+        let store = self
+            .store
+            .as_ref()
+            .ok_or_else(|| "Local storage is unavailable".to_owned())?;
+        let account = store
+            .account_id(user_id)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "No local account is selected".to_owned())?;
+        let namespace = maple_agent::store::records::RemoteNamespace {
+            api_url: self.api_url.clone(),
+            client_id: configured_client_id().to_string(),
+            profile: crate::profile::PROFILE.to_owned(),
+        };
+        let identity = store
+            .saved_remote_identity(account, &namespace)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "Managed-host remote identity key is missing".to_owned())?;
+        let key = maple_sdk::Ed25519ManagedHostKey::from_seed(*identity.secret.expose())
+            .map_err(|error| error.to_string())?;
+        Ok(Arc::new(key))
+    }
+
     /// Validate the saved credentials with the server and install the
     /// session on success. Definitive rejections compare-clear the saved record.
     pub(crate) async fn validate_persisted_auth(&self) -> RestoreOutcome {
@@ -1834,31 +1957,51 @@ impl LocalBackend {
             access_token: request_record.access_token.clone(),
             refresh_token: request_record.refresh_token.clone(),
         };
-        let result = match tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            self.auth.set_auth(self.auth_sink(), request),
-        )
-        .await
-        {
-            Ok(Ok(snapshot)) => Ok(snapshot),
-            Ok(Err(error)) => Err(error),
-            Err(_) => Err("timeout".to_string()),
+        let result = match request_record.auth_kind {
+            maple_agent::store::records::CredentialAuthKind::User => {
+                self.auth.set_auth_detailed(self.auth_sink(), request).await
+            }
+            maple_agent::store::records::CredentialAuthKind::ManagedWorkHost => {
+                let signer = match self.load_managed_host_signer(&request_record.user_id) {
+                    Ok(signer) => signer,
+                    Err(error) => {
+                        log::warn!(
+                            "Cannot restore managed-host signer for persisted credentials: {error}"
+                        );
+                        return RestoreOutcome::Unavailable;
+                    }
+                };
+                self.auth
+                    .set_managed_host_auth_detailed(self.auth_sink(), request, signer)
+                    .await
+            }
         };
         match result {
             Ok(snapshot) => {
                 self.persisted_auth.persist_restored(&snapshot, &persisted);
                 RestoreOutcome::Valid(snapshot.user_id)
             }
-            Err(error) if maple_agent::maple_api::is_auth_rejection(&error) => {
-                log::debug!("persisted auth rejected: {error:?}");
+            Err(error) if maple_agent::maple_api::is_auth_rejection(&error.message) => {
+                log::debug!("persisted auth rejected: {:?}", error.message);
                 let _ = self.service.sign_out(&persisted.user_id).await;
                 self.persisted_auth.clear_record_if_unchanged(&persisted);
                 RestoreOutcome::Rejected
             }
             Err(error) => {
                 // Offline, timeout, or a server fault: the credentials may
-                // still be good, so keep them for the next launch.
-                log::warn!("persisted auth could not be validated: {error}");
+                // still be good, so keep them for the next launch. If a
+                // preflight refresh rotated the token pair before validation
+                // failed transiently, persist the rotated pair against the
+                // exact loaded record so the next launch does not replay a
+                // spent refresh token.
+                if let Some(rotated) = error.rotated_tokens {
+                    self.persisted_auth.persist_rotated_for_record(
+                        &rotated.access_token,
+                        rotated.refresh_token.as_deref(),
+                        &persisted,
+                    );
+                }
+                log::warn!("persisted auth could not be validated: {}", error.message);
                 RestoreOutcome::Unavailable
             }
         }
@@ -2398,6 +2541,51 @@ impl LocalBackend {
         })
     }
 
+    /// Durable user and managed-host sessions on the account (`GET /v1/sessions`).
+    pub async fn list_account_sessions_presented(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<MapleAccountSession>, HostFailure> {
+        let session = self.session_for(user_id).await?;
+        session.list_sessions().await.map_err(|error| {
+            sessions_collection_error_message(error, "Could not load sessions", "sessions-load")
+        })
+    }
+
+    /// Revoke one user or managed-host session by ID (`POST /v1/sessions/:id/revoke`).
+    pub async fn revoke_account_session_presented(
+        &self,
+        user_id: &str,
+        session_id: &str,
+    ) -> Result<MapleRevokedSession, HostFailure> {
+        let parsed = uuid::Uuid::parse_str(session_id.trim())
+            .map_err(|_| HostFailure::new("session-id-invalid", "Invalid session identifier"))?;
+        let session = self.session_for(user_id).await?;
+        session.revoke_session(parsed).await.map_err(|error| {
+            revoke_session_error_message(error, "Could not revoke the session", "session-revoke")
+        })
+    }
+
+    /// Revoke all other active user sessions (and optionally managed hosts)
+    /// while preserving the current session (`POST /v1/sessions/revoke-others`).
+    pub async fn revoke_other_account_sessions_presented(
+        &self,
+        user_id: &str,
+        include_managed_hosts: bool,
+    ) -> Result<MapleRevokedOtherSessions, HostFailure> {
+        let session = self.session_for(user_id).await?;
+        session
+            .revoke_other_sessions(include_managed_hosts)
+            .await
+            .map_err(|error| {
+                sessions_collection_error_message(
+                    error,
+                    "Could not sign out other devices",
+                    "sessions-revoke-others",
+                )
+            })
+    }
+
     /// Plan usage for the sidebar card from the Maple billing API. Returns
     /// `None` when the subscription has no token meter.
     pub async fn plan_usage_presented(
@@ -2495,19 +2683,6 @@ impl LocalBackend {
                 "Could not load the latest balance. Refresh to try again.",
             )
         })
-    }
-
-    /// Whether the account sees the full Usage page. The web app reads the
-    /// same flag; when the flag service can't be reached the page stays thin.
-    pub async fn usage_page_enabled_presented(&self, user_id: &str) -> Result<bool, HostFailure> {
-        // Flags belong to a signed-in account.
-        self.session_for(user_id).await?;
-        crate::flags::is_enabled(user_id, crate::flags::USAGE_PAGE)
-            .await
-            .map_err(|error| {
-                log::warn!("Could not load feature flags: {error}");
-                HostFailure::new("usage-flags", "Could not load feature flags")
-            })
     }
 
     /// Usage history for the Usage page: daily and monthly rows for the
@@ -2647,6 +2822,35 @@ impl LocalBackend {
             .await
             .map_err(|failure| failure.message)
     }
+
+    pub async fn list_account_sessions(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<MapleAccountSession>, String> {
+        self.list_account_sessions_presented(user_id)
+            .await
+            .map_err(|failure| failure.message)
+    }
+
+    pub async fn revoke_account_session(
+        &self,
+        user_id: &str,
+        session_id: &str,
+    ) -> Result<MapleRevokedSession, String> {
+        self.revoke_account_session_presented(user_id, session_id)
+            .await
+            .map_err(|failure| failure.message)
+    }
+
+    pub async fn revoke_other_account_sessions(
+        &self,
+        user_id: &str,
+        include_managed_hosts: bool,
+    ) -> Result<MapleRevokedOtherSessions, String> {
+        self.revoke_other_account_sessions_presented(user_id, include_managed_hosts)
+            .await
+            .map_err(|failure| failure.message)
+    }
     pub async fn plan_usage(
         &self,
         user_id: &str,
@@ -2690,11 +2894,6 @@ impl LocalBackend {
         credits: u64,
     ) -> Result<(), String> {
         self.purchase_api_credits_presented(user_id, method, credits)
-            .await
-            .map_err(|failure| failure.message)
-    }
-    pub async fn usage_page_enabled(&self, user_id: &str) -> Result<bool, String> {
-        self.usage_page_enabled_presented(user_id)
             .await
             .map_err(|failure| failure.message)
     }
@@ -3088,6 +3287,33 @@ impl LocalBackend {
         Ok(run_id)
     }
 
+    pub async fn send_message_decision(
+        &self,
+        user_id: &str,
+        request: AgentSendMessageRequest,
+    ) -> Result<maple_agent::agent::AgentSendDecision, String> {
+        let outcome = self
+            .service
+            .handle_for_user(user_id)
+            .await?
+            .send_message_guarded(request)
+            .await?;
+        Ok(match outcome {
+            maple_agent::agent::AgentSendOutcome::Admitted {
+                handle,
+                disposition,
+                queue_id,
+            } => maple_agent::agent::AgentSendDecision::Admitted {
+                run_id: handle.run_id,
+                disposition,
+                queue_id,
+            },
+            maple_agent::agent::AgentSendOutcome::Rejected { reason, current } => {
+                maple_agent::agent::AgentSendDecision::Rejected { reason, current }
+            }
+        })
+    }
+
     pub async fn cancel_run(&self, user_id: &str, run_id: &str) -> Result<(), String> {
         self.service
             .handle_for_user(user_id)
@@ -3459,13 +3685,46 @@ impl LocalBackend {
             .await
     }
 
+    /// Uniform Strict CAS task settings update.
+    pub async fn update_task_settings(
+        &self,
+        user_id: &str,
+        request: maple_agent::agent::AgentUpdateTaskSettingsRequest,
+    ) -> Result<maple_agent::agent::AgentUpdateTaskSettingsResult, HostFailure> {
+        self.service
+            .handle_for_user(user_id)
+            .await?
+            .update_task_settings(request)
+            .await
+            .map_err(HostFailure::from)
+    }
+
+    /// Uniform conditional revision retirement for an uncertain task settings write.
+    pub async fn resolve_task_settings_change(
+        &self,
+        user_id: &str,
+        request: maple_agent::agent::AgentResolveTaskSettingsRequest,
+    ) -> Result<maple_agent::agent::AgentResolveTaskSettingsResult, HostFailure> {
+        self.service
+            .handle_for_user(user_id)
+            .await?
+            .resolve_task_settings_change(request)
+            .await
+            .map_err(HostFailure::from)
+    }
+
     /// Compact a session's history now; reload the session afterwards.
-    pub async fn compact_session(&self, user_id: &str, session_id: &str) -> Result<(), String> {
+    pub async fn compact_session(
+        &self,
+        user_id: &str,
+        session_id: &str,
+    ) -> Result<(), HostFailure> {
         self.service
             .handle_for_user(user_id)
             .await?
             .compact_session(session_id.to_string())
             .await
+            .map_err(compaction_failure)
     }
 
     /// The subagents still working for a task. A task whose run ended can
@@ -3832,6 +4091,38 @@ pub fn validate_api_key_name_presented(name: &str) -> Result<String, HostFailure
     Ok(name.to_string())
 }
 
+/// Session management errors for single-session revocation (`404` means that
+/// specific session ID no longer exists or is not owned by the user).
+fn revoke_session_error_message(
+    error: MapleAccountError,
+    fallback: &str,
+    code: &str,
+) -> HostFailure {
+    match error {
+        MapleAccountError::Status(404) => {
+            HostFailure::new("session-missing", "That session no longer exists")
+        }
+        other => account_error_message(other, fallback, code),
+    }
+}
+
+/// Session management errors for collection-level routes (`GET /v1/sessions`
+/// and `POST /v1/sessions/revoke-others`), where `404` indicates an older
+/// enclave that does not yet expose session management endpoints.
+fn sessions_collection_error_message(
+    error: MapleAccountError,
+    fallback: &str,
+    code: &str,
+) -> HostFailure {
+    match error {
+        MapleAccountError::Status(404) => HostFailure::new(
+            "sessions-unavailable",
+            "Session management is not available on this server yet.",
+        ),
+        other => account_error_message(other, fallback, code),
+    }
+}
+
 /// API key errors by status, matching the web app's wording.
 fn api_key_error_message(error: MapleAccountError, fallback: &str, code: &str) -> HostFailure {
     match error {
@@ -3917,6 +4208,18 @@ fn credit_amount_failure(error: crate::billing::CreditAmountError) -> HostFailur
     failure
 }
 
+/// A refused compaction, coded so the app can tell a task with nothing old
+/// enough to summarize yet or already compacting from an unexpected failure.
+fn compaction_failure(error: String) -> HostFailure {
+    if error == maple_agent::agent::NOTHING_TO_COMPACT_ERROR {
+        HostFailure::new("nothing-to-compact", error)
+    } else if error == maple_agent::agent::ALREADY_COMPACTING_ERROR {
+        HostFailure::new("already-compacting", error)
+    } else {
+        HostFailure::from(error)
+    }
+}
+
 #[cfg(test)]
 #[path = "project_names_tests.rs"]
 mod project_names_tests;
@@ -3924,6 +4227,20 @@ mod project_names_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nothing_to_compact_and_already_compacting_keep_their_codes() {
+        let nothing = compaction_failure(maple_agent::agent::NOTHING_TO_COMPACT_ERROR.into());
+        assert_eq!(nothing.code, "nothing-to-compact");
+        assert_eq!(
+            nothing.message,
+            maple_agent::agent::NOTHING_TO_COMPACT_ERROR
+        );
+        let running = compaction_failure(maple_agent::agent::ALREADY_COMPACTING_ERROR.into());
+        assert_eq!(running.code, "already-compacting");
+        let failed = compaction_failure("Compaction failed: the model refused".into());
+        assert_eq!(failed.code, "unknown");
+    }
 
     #[test]
     fn a_start_that_names_no_folder_is_a_gui_start_with_or_without_a_request() {
@@ -4118,8 +4435,10 @@ mod tests {
             "fixture-token"
         )));
         const TASK: &str = "0195f3a0-0000-7000-8000-000000000001";
-        // The command a paired viewer sends, as it travels on the wire.
-        let command: crate::remote::wire::Command = serde_json::from_value(serde_json::json!({
+
+        // Legacy unguarded remote mode setter is strictly refused with
+        // remote-update-required so older controllers cannot bypass Strict CAS.
+        let legacy: crate::remote::wire::Command = serde_json::from_value(serde_json::json!({
             "id": 1,
             "method": "set_session_permission_mode",
             "send_id": null,
@@ -4127,35 +4446,104 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            command.method,
+            legacy.method,
             crate::remote::wire::Method::SetSessionPermissionMode
         );
-        let dispatch = |params| {
-            super::super::dispatch_remote_inner(
+        let failure = super::super::dispatch_remote_inner_presented(
+            &backend,
+            crate::host::protocol::Request {
+                id: legacy.id,
+                method: legacy.method.name(),
+                params: legacy.params,
+                send_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(failure.code, "remote-update-required");
+
+        // Guarded update_task_settings and resolve_task_settings_change decode
+        // from wire commands and reach the task store cleanly.
+        for mode in ["readOnly", "auto", "fullAccess"] {
+            let command: crate::remote::wire::Command = serde_json::from_value(serde_json::json!({
+                "id": 2,
+                "method": "update_task_settings",
+                "send_id": null,
+                "params": ["fixture-user", {
+                    "sessionId": TASK,
+                    "expectedIncarnation": "inc-1",
+                    "baseRevision": 0,
+                    "patch": { "permissionMode": mode }
+                }]
+            }))
+            .unwrap();
+            assert_eq!(
+                command.method,
+                crate::remote::wire::Method::UpdateTaskSettings
+            );
+            let error = super::super::dispatch_remote_inner(
                 &backend,
                 crate::host::protocol::Request {
                     id: command.id,
                     method: command.method.name(),
-                    params,
+                    params: command.params,
                     send_id: None,
                 },
             )
-        };
-        // Every mode decodes and reaches the task setter, which has no
-        // such task here; an unknown mode never reaches it.
-        for mode in ["readOnly", "auto", "fullAccess"] {
+            .await
+            .unwrap_err();
             assert_eq!(
-                dispatch(serde_json::json!(["fixture-user", TASK, mode]))
-                    .await
-                    .unwrap_err(),
+                error,
                 format!("Failed to load Agent task: {TASK} was not found"),
                 "{mode}"
             );
         }
+        let resolve: crate::remote::wire::Command = serde_json::from_value(serde_json::json!({
+            "id": 3,
+            "method": "resolve_task_settings_change",
+            "send_id": null,
+            "params": ["fixture-user", {
+                "sessionId": TASK,
+                "expectedIncarnation": "inc-1",
+                "lostBaseRevision": 0
+            }]
+        }))
+        .unwrap();
         assert_eq!(
-            dispatch(serde_json::json!(["fixture-user", TASK, "anything"]))
-                .await
-                .unwrap_err(),
+            resolve.method,
+            crate::remote::wire::Method::ResolveTaskSettingsChange
+        );
+        assert_eq!(
+            super::super::dispatch_remote_inner(
+                &backend,
+                crate::host::protocol::Request {
+                    id: resolve.id,
+                    method: resolve.method.name(),
+                    params: resolve.params,
+                    send_id: None,
+                },
+            )
+            .await
+            .unwrap_err(),
+            format!("Failed to load Agent task: {TASK} was not found")
+        );
+        assert_eq!(
+            super::super::dispatch_remote_inner(
+                &backend,
+                crate::host::protocol::Request {
+                    id: 4,
+                    method: "update_task_settings".into(),
+                    params: serde_json::json!(["fixture-user", {
+                        "sessionId": TASK,
+                        "expectedIncarnation": "inc-1",
+                        "baseRevision": 0,
+                        "patch": { "permissionMode": "anything" }
+                    }]),
+                    send_id: None,
+                },
+            )
+            .await
+            .unwrap_err(),
             "Invalid host request parameters"
         );
     }
@@ -5371,6 +5759,129 @@ mod tests {
         database.close().unwrap();
     }
 
+    struct RotatingTransientValidator {
+        rotated_access: String,
+        rotated_refresh: String,
+        error: String,
+        entered: Option<Arc<tokio::sync::Notify>>,
+        release: Option<Arc<tokio::sync::Notify>>,
+    }
+
+    impl maple_agent::maple_api::MapleApiCredentialValidator for RotatingTransientValidator {
+        fn validate<'a>(
+            &'a self,
+            client: &'a OpenSecretClient,
+            _expected_user_id: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                client
+                    .set_tokens(
+                        self.rotated_access.clone(),
+                        Some(self.rotated_refresh.clone()),
+                    )
+                    .map_err(|error| error.to_string())?;
+                if let Some(entered) = &self.entered {
+                    entered.notify_one();
+                }
+                if let Some(release) = &self.release {
+                    release.notified().await;
+                }
+                Err(self.error.clone())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn validate_persisted_auth_persists_rotated_tokens_on_transient_503() {
+        let root = tempfile::tempdir().unwrap();
+        let mut backend = LocalBackend::isolated_for_test(root.path());
+        let verifier = backend.auth.release_verifier().clone();
+        backend.auth = MapleApiAuthState::with_validator(
+            Arc::new(RotatingTransientValidator {
+                rotated_access: "access-r1".to_string(),
+                rotated_refresh: "refresh-r1".to_string(),
+                error: "Maple API authentication failed".to_string(),
+                entered: None,
+                release: None,
+            }),
+            verifier,
+        );
+        let initial = MapleApiAuthSnapshot {
+            user_id: "user-a".to_string(),
+            access_token: "access-r0".to_string(),
+            refresh_token: Some("refresh-r0".to_string()),
+            native_instance_id: "native-test".to_string(),
+            session_id: "session-0".to_string(),
+            revision: 1,
+        };
+        assert!(backend.persisted_auth.claim_and_persist(&initial));
+
+        let outcome = backend.validate_persisted_auth().await;
+        assert_eq!(outcome, RestoreOutcome::Unavailable);
+
+        let saved = backend
+            .persisted_auth
+            .read_record()
+            .expect("rotated credentials must remain persisted");
+        assert_eq!(saved.user_id, "user-a");
+        assert_eq!(saved.owner.session_id, "session-0");
+        assert_eq!(saved.owner.revision, 2);
+        assert_eq!(saved.access_token, "access-r1");
+        assert_eq!(saved.refresh_token.as_deref(), Some("refresh-r1"));
+        backend.store.as_ref().unwrap().close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn validate_persisted_auth_concurrent_sign_out_prevents_persisting_rotated_tokens() {
+        let root = tempfile::tempdir().unwrap();
+        let mut backend = LocalBackend::isolated_for_test(root.path());
+        let verifier = backend.auth.release_verifier().clone();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        backend.auth = MapleApiAuthState::with_validator(
+            Arc::new(RotatingTransientValidator {
+                rotated_access: "access-r1".to_string(),
+                rotated_refresh: "refresh-r1".to_string(),
+                error: "Maple API authentication failed".to_string(),
+                entered: Some(Arc::clone(&entered)),
+                release: Some(Arc::clone(&release)),
+            }),
+            verifier,
+        );
+        let initial = MapleApiAuthSnapshot {
+            user_id: "user-a".to_string(),
+            access_token: "access-r0".to_string(),
+            refresh_token: Some("refresh-r0".to_string()),
+            native_instance_id: "native-test".to_string(),
+            session_id: "session-0".to_string(),
+            revision: 1,
+        };
+        assert!(backend.persisted_auth.claim_and_persist(&initial));
+
+        let backend = Arc::new(backend);
+        let validate_backend = Arc::clone(&backend);
+        let validate_task =
+            tokio::spawn(async move { validate_backend.validate_persisted_auth().await });
+
+        entered.notified().await;
+        // Concurrent sign-out bumps clear_epoch while validation is in flight.
+        backend.auth.clear_auth("user-a").await.unwrap();
+        release.notify_one();
+
+        let outcome = validate_task.await.unwrap();
+        assert_eq!(outcome, RestoreOutcome::Unavailable);
+
+        let saved = backend
+            .persisted_auth
+            .read_record()
+            .expect("original record remains untouched when clear_epoch bumped");
+        assert_eq!(saved.access_token, "access-r0");
+        assert_eq!(saved.refresh_token.as_deref(), Some("refresh-r0"));
+        assert_eq!(saved.owner.revision, 1);
+        backend.store.as_ref().unwrap().close().unwrap();
+    }
+
     #[test]
     fn oauth_callback_values_are_form_decoded() {
         let url = "http://localhost/cb?state=ab%20cd+ef&code=4%2F0AX4XfWh%3Dz&x=1#frag";
@@ -5473,5 +5984,43 @@ mod oauth_presentation_tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), exercise)
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn session_error_message_maps_not_found_and_unauthorized_cleanly() {
+        let missing = revoke_session_error_message(
+            MapleAccountError::Status(404),
+            "Could not revoke the session",
+            "session-revoke",
+        );
+        assert_eq!(missing.code, "session-missing");
+
+        let unavailable_list = sessions_collection_error_message(
+            MapleAccountError::Status(404),
+            "Could not load sessions",
+            "sessions-load",
+        );
+        assert_eq!(unavailable_list.code, "sessions-unavailable");
+
+        let unavailable_revoke_others = sessions_collection_error_message(
+            MapleAccountError::Status(404),
+            "Could not sign out other devices",
+            "sessions-revoke-others",
+        );
+        assert_eq!(unavailable_revoke_others.code, "sessions-unavailable");
+
+        let rejected = sessions_collection_error_message(
+            MapleAccountError::Unauthorized,
+            "Could not load sessions",
+            "sessions-load",
+        );
+        assert_eq!(rejected.code, "account-auth-rejected");
+
+        let server = sessions_collection_error_message(
+            MapleAccountError::Status(500),
+            "Could not load sessions",
+            "sessions-load",
+        );
+        assert_eq!(server.code, "sessions-load-status");
     }
 }

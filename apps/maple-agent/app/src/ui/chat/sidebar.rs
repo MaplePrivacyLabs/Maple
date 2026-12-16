@@ -144,6 +144,7 @@ pub(super) fn session_from_summary(
             _ => AgentTaskState::Active,
         },
         acp: summary.kind == "acp",
+        config_revision: summary.config_revision,
     }
 }
 
@@ -4956,6 +4957,7 @@ mod tests {
                         permission_mode: Default::default(),
                         state: AgentTaskState::Active,
                         acp: false,
+                        config_revision: None,
                     })
                     .collect(),
                 cx,
@@ -5083,6 +5085,7 @@ mod tests {
                         permission_mode: Default::default(),
                         state: AgentTaskState::Active,
                         acp: false,
+                        config_revision: None,
                     })
                     .collect(),
                 cx,
@@ -5160,6 +5163,7 @@ mod tests {
                     permission_mode: Default::default(),
                     state: AgentTaskState::Active,
                     acp: false,
+                    config_revision: None,
                 })
                 .collect();
             sidebar.computers = Arc::new(vec![computer]);
@@ -5267,6 +5271,7 @@ mod tests {
                         AgentTaskState::Active
                     },
                     acp: false,
+                    config_revision: None,
                 })
                 .collect();
             sidebar.pinned_tasks = (0..100).map(|ix| format!("s{ix}")).collect();

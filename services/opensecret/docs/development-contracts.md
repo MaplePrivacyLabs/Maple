@@ -54,6 +54,52 @@ transport; protected routes are not ordinary plaintext `fetch`, `curl`, or
   new-server and new-client / old-server behavior when they can update
   independently; gate or stage incompatible changes.
 
+### Durable sessions and managed-host isolation
+
+- User sessions (`category = "user"`) and managed work host grants
+  (`category = "managed_work_host"`) are persisted as AEAD-sealed rows in
+  `auth_sessions` bound to `(session_id, user_id, project_id, deployment, category)`.
+  Authorization checks the authenticated ciphertext rather than mutable SQL
+  index columns, which prevents cross-row swapping, tampering, or field forgery.
+  **Known storage-integrity limit:** someone with PostgreSQL write access can
+  still replay a prior pre-revocation ciphertext for the same `session_id` row
+  to un-revoke a session; enclave-side monotonic freshness is tracked as a
+  follow-up.
+- Durable user refresh tokens enforce RFC 9700 reuse detection with a bounded
+  60-second idempotent grace window (`previous_refresh_jti` /
+  `previous_refresh_grace_until`) so concurrent multi-tab refreshes converge
+  onto the rotated `active_refresh_jti`, while any post-grace or older replay
+  revokes the session (`refresh_reuse_detected`).
+- Managed-host access tokens use distinct audiences, never carry or construct
+  `AuthContext`, and are admitted only on explicitly wired host-safe routes
+  (`validate_user_or_managed_host_jwt` and the explicit 6-path allowlist in
+  `src/web/openai_auth.rs`, which fails closed on any unknown path). Managed
+  host grants intentionally outlive the user session that approved them (up to
+  the 30d inactivity / 90d absolute cap) until explicitly revoked or expired so
+  cloud sandboxes keep running autonomously when the approving app logs out.
+- Managed-host PoP requests, handoff grants, tokens, and session records carry
+  an explicit `proof_algorithm` (default `"ed25519"`). The `host_public_key`
+  column `CHECK` permits `64..=8192` bytes, while PostgreSQL B-tree index
+  entries cap around ~2,704 bytes on 8 KB pages — sufficient for Ed25519;
+  introducing larger PQ/hybrid public keys later will require switching the two
+  `host_public_key` indexes (`auth_sessions_user_host_key` and
+  `auth_sessions_host_key_global`) to a fixed-width digest/hash expression.
+- Password changes and seed-preserving password resets mark active sessions
+  revoked with `RevocationReason::PasswordChanged` (preserving 90-day audit
+  history), clear only managed-host relay leases/admissions, and advance
+  `users.legacy_tokens_revoked_before` so pre-rollout stateless tokens fail
+  closed; destructive password resets wipe `auth_sessions` and all
+  `remote_enrollment_records` in the same transaction.
+- `POST /v1/sessions/revoke-others` and legacy stateless `POST /logout` also
+  advance `users.legacy_tokens_revoked_before`. `ALLOW_LEGACY_STATELESS_USER_TOKENS`
+  controls whether pre-rollout stateless tokens without `sid` are accepted at all
+  (default `true`; unrecognized values log a warning and default to `true`
+  rather than failing startup; planned to flip to `false` 30–35 days after the
+  last pre-M1 enclave stops serving production, once all pre-rollout 30-day
+  refresh tokens have naturally expired). Hosted/durable DB auth lookups return
+  `503 ServiceUnavailable` on database lookup failure so clients retain saved
+  credentials rather than treating a transient outage as logout.
+
 ### Request limits
 
 `src/web/rate_limit.rs` holds every request limit. Limits run on the inner
@@ -178,7 +224,7 @@ including a correct one, since successful confirmation consumes its request.
 
 ### Responses context scope
 
-`responses_compaction` must never widen what a model can see. Each request's
+Responses compaction must never widen what a model can see. Each request's
 active context is the sliding window's own boundary: its newest metadata rows,
 model budget, instructions, required current input, and complete tool
 relationships. Source outside that boundary stays in canonical storage for

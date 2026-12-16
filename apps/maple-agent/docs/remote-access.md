@@ -291,20 +291,34 @@ offers and installation readiness are always read afresh.
 Input-only tool summaries require `tool_summary_start_v1`; without it, the
 controller summarizes that call from its output once it finishes, as earlier
 versions did, and the next call checks support again.
-Changing a task's [permission mode](permissions.md) requires
-`permission_modes_v1`. Agent 0.0.19 has the modes but not this capability, and
-earlier hosts have no modes, so a controller refuses the change itself and asks
-for the remote computer to be updated; their tasks keep the mode they have.
+Changing a task's [permission mode](permissions.md) and sending guarded
+messages on wire v7 (`PROTOCOL_VERSION` `7.2.0`) require `task_settings_v1`.
+The capability gates `update_task_settings`, `resolve_task_settings_change`,
+`resolve_send`, and guarded `send_message` on the controller side: an older v7
+host without `task_settings_v1` never receives those frames (refused locally
+with `remote-task-settings-unsupported`), shows the permission control
+read-only with a direct Update action, and keeps browsing, run cancellation and
+remote self-updates working. Conversely, a `7.2.0` host strictly refuses legacy
+remote `set_session_permission_mode` and unguarded remote `send_message` calls
+with `remote-update-required` while keeping remote update checks available.
 Answering a permission request needs no capability, since it is an ordinary
-question. The call id a request names is an optional field: a controller marks
-no step for a host that leaves it out. A controller rechecks account and grant authority after this
-discovery, as it does for folders.
+question. Both the call id (`callId`) and judged mode (`mode`) on permission
+requests are optional fields, and `configRevision` rides task summaries and
+rows while `incarnation` rides bootstrap and task-detail snapshots. A
+controller rechecks account and grant authority after capability discovery, as
+it does for folders.
 Listing and switching tools in Settings → Tools requires `tool_switches_v1`.
 Agent 0.0.21 and earlier cannot decode either call, so a controller refuses
 both itself and the page asks for the remote computer to be updated; its tasks
 keep the tools they have. The host needs the same account and pairing
 authority for these calls as for listing and switching integrations, and the
 controller rechecks it after this discovery.
+Manual compaction shares the host's task scheduler (`TaskActivity`) with chat
+runs while staying distinct from `active_runs`: `runtime_status` reports active
+compactions separately in `compacting_sessions` so reconnecting controllers
+reconcile the quiet strip status accurately without showing Stop or Queue
+controls. A second `/compact` while compacting returns `already-compacting`,
+and `/compact` while a chat run is active returns `compacting-busy`.
 
 Pictures in replies need no capability or method. The execution computer copies
 them as it saves the reply and lists them in the reply's row; a controller reads

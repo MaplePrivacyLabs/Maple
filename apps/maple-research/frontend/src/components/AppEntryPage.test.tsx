@@ -11,7 +11,7 @@ import { AppEntryPage } from "./AppEntryPage";
 
 async function authLinks(href: string): Promise<URL[]> {
   const root = createRootRoute();
-  const routes = ["/", "/agent", "/login", "/signup"].map((path) =>
+  const routes = ["/", "/settings/usage", "/login", "/signup"].map((path) =>
     createRoute({ getParentRoute: () => root, path })
   );
   const router = createRouter({
@@ -44,7 +44,7 @@ describe("signed-out app entry", () => {
     "/?conversation_id=conversation-fixture",
     "/?project_id=project-fixture#files",
     "/?credits_success=true",
-    "/agent"
+    "/settings/usage"
   ]) {
     test(`both auth choices preserve ${destination}`, async () => {
       const links = await authLinks(destination);

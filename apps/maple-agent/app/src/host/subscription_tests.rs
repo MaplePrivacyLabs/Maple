@@ -173,6 +173,8 @@ async fn new_task_subscription_ack_routes_rows_and_terminals_over_real_ipc() {
                     steer: false,
                     queue_id: None,
                     attachments: Vec::new(),
+                    expected_settings: None,
+                    action: None,
                 },
                 send_id.clone(),
             )

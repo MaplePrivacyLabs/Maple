@@ -60,18 +60,19 @@ pub use config::{
     maple_workspace_directory, startup_project_root,
 };
 pub use integrations::{begin_integration_setup, external_agent_icon};
+pub use login_path::login_search_path;
 pub use permissions::permission_answer_allows;
 pub(crate) use projects::owner_project_display_name;
 pub use provider::{CatalogEntry, USAGE_LIMIT_MESSAGE, catalog_thinking_state};
 pub use questions::QuestionResponder;
-pub use runs::AgentRunHandle;
+pub use runs::{AgentRunHandle, AgentSendOutcome};
 use runtime::AgentRuntime;
 pub use side_models::thinking_summary_input;
 use store::TaskStore;
 pub use surface::{
     AGENT_SURFACE_INACTIVE_ERROR, AgentSurfaceAccess, AgentSurfaceLease, AgentSurfaceSession,
 };
-pub use tasks::NOTHING_TO_COMPACT_ERROR;
+pub use tasks::{ALREADY_COMPACTING_ERROR, NOTHING_TO_COMPACT_ERROR};
 
 /// Run one cell in this build's bundled CPython, unpacking it first where it
 /// travels inside the executable, and return the interpreter's version and
@@ -83,10 +84,10 @@ pub use types::*;
 
 /// The model a new task starts on when the user has not picked one and the
 /// catalog suggests none it offers.
-const DEFAULT_AGENT_MODEL: &str = "ergo";
+const DEFAULT_AGENT_MODEL: &str = "deepseek-v4-1-flash-1214";
 /// Earlier built-in defaults; a saved legacy `defaultModel` equal to one of
 /// these was not an explicit pick.
-const PREVIOUS_BUILT_IN_AGENT_MODELS: &[&str] = &["glm-5-3", "deepseek-v4-1-flash"];
+const PREVIOUS_BUILT_IN_AGENT_MODELS: &[&str] = &["glm-5-3", "ergo", "deepseek-v4-1-flash"];
 /// Earlier defaults; an account still saved with one moves to the current one.
 const LEGACY_AGENT_DEFAULT_MODEL: &str = "auto:powerful";
 const PREVIOUS_RECOMMENDED_AGENT_MODEL: &str = "glm-5-2";

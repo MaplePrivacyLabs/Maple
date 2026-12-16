@@ -371,6 +371,8 @@ enum KnownContext {
     /// An open popup menu (see `ui::popup`).
     Menu,
     TextInput,
+    /// Paste: active inside `TextInput` or the composer's `AttachMenu` popover.
+    Paste,
     /// Text fields with Vim off or in Insert. Normal and Visual are excluded.
     StandardText,
     ComposerNormal,
@@ -392,6 +394,7 @@ fn known_context(context: Option<&str>) -> KnownContext {
         Some("Transcript") => KnownContext::Transcript,
         Some(crate::ui::popup::MENU_CONTEXT) => KnownContext::Menu,
         Some("TextInput") => KnownContext::TextInput,
+        Some(crate::keymap::PASTE_CONTEXT) => KnownContext::Paste,
         Some(crate::keymap::STANDARD_TEXT_CONTEXT) => KnownContext::StandardText,
         Some(vim_actions::NORMAL_CONTEXT) => KnownContext::ComposerNormal,
         Some(vim_actions::VISUAL_CONTEXT) => KnownContext::ComposerVisual,
@@ -430,6 +433,18 @@ fn context_overlap(left: Option<&str>, right: Option<&str>) -> Option<ShortcutCo
             // project's rename field in the switcher).
             | (KnownContext::Menu, KnownContext::TextInput)
             | (KnownContext::TextInput, KnownContext::Menu)
+            | (KnownContext::Menu, KnownContext::Paste)
+            | (KnownContext::Paste, KnownContext::Menu)
+            | (KnownContext::ApplicationVimMenu, KnownContext::Paste)
+            | (KnownContext::Paste, KnownContext::ApplicationVimMenu)
+            | (KnownContext::TextInput, KnownContext::Paste)
+            | (KnownContext::Paste, KnownContext::TextInput)
+            | (KnownContext::StandardText, KnownContext::Paste)
+            | (KnownContext::Paste, KnownContext::StandardText)
+            | (KnownContext::Paste, KnownContext::ApplicationVimOtherInput)
+            | (KnownContext::ApplicationVimOtherInput, KnownContext::Paste)
+            | (KnownContext::Paste, KnownContext::ApplicationVimComposerNormal)
+            | (KnownContext::ApplicationVimComposerNormal, KnownContext::Paste)
             | (KnownContext::Menu, KnownContext::StandardText)
             | (KnownContext::StandardText, KnownContext::Menu)
             | (KnownContext::Menu, KnownContext::ApplicationVimOtherInput)
@@ -497,7 +512,7 @@ fn context_overlap(left: Option<&str>, right: Option<&str>) -> Option<ShortcutCo
         // Their only overlapping legacy parents are handled above.
         return None;
     }
-    if matches!(left, KnownContext::TextInput)
+    if matches!(left, KnownContext::TextInput | KnownContext::Paste)
         && matches!(
             right,
             KnownContext::ComposerNormal
@@ -505,7 +520,7 @@ fn context_overlap(left: Option<&str>, right: Option<&str>) -> Option<ShortcutCo
                 | KnownContext::ComposerInsert
                 | KnownContext::ComposerWaiting
         )
-        || matches!(right, KnownContext::TextInput)
+        || matches!(right, KnownContext::TextInput | KnownContext::Paste)
             && matches!(
                 left,
                 KnownContext::ComposerNormal

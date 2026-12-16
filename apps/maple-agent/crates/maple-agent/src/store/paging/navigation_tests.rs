@@ -514,6 +514,7 @@ fn summary_fit_preserves_exact_identity_and_marks_shortened_metadata() {
         pinned_ms: None,
         web_enabled: true,
         permission_mode: None,
+        config_revision: None,
         model: Some("test".repeat(1024)),
         thinking_level: None,
         message_count: 1,
@@ -556,6 +557,153 @@ fn enclosing_project_budget_keeps_a_start_cursor_when_first_root_cannot_fit() {
         store.navigation_projects(bob, first.next_cursor.as_deref(), 50, PageTransport::Local),
         Err(StoreError::InvalidInput)
     ));
+}
+
+#[test]
+fn a_page_reads_valid_settings_revisions_and_normalizes_malformed_values() {
+    let (_dir, store, alice, _bob) = fixture();
+    let id = task(&store, alice, 1, &root("work"), "revisions");
+    let read_rev = |store: &Store| {
+        store
+            .get_task_summaries(alice, std::slice::from_ref(&id), PageTransport::Local)
+            .unwrap()
+            .tasks
+            .remove(0)
+            .config_revision
+    };
+    assert_eq!(read_rev(&store), Some(0));
+    for (saved, expected) in [
+        (json!(0), 0),
+        (json!(7), 7),
+        (json!(MAX_CONFIG_REVISION), MAX_CONFIG_REVISION),
+        (json!(-1), 0),
+        (json!("7"), 0),
+        (json!(null), 0),
+        (json!(true), 0),
+        (json!(u64::MAX), 0),
+        (json!(1e30), 0),
+    ] {
+        store
+            .update_task(
+                alice,
+                &id,
+                &TaskPatch {
+                    settings: Some(json!({"permissionMode": "auto", "configRevision": saved})),
+                    ..TaskPatch::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(read_rev(&store), Some(expected), "{saved}");
+    }
+}
+
+#[test]
+fn a_page_reads_a_member_named_twice_as_the_tasks_row_does() {
+    let (_dir, store, alice, _bob) = fixture();
+    let id = task(&store, alice, 1, &root("work"), "doubled");
+    for (raw, mode, revision) in [
+        (
+            r#"{"configRevision":100,"permissionMode":"readOnly","configRevision":1,"permissionMode":"fullAccess"}"#,
+            Some("fullAccess"),
+            1,
+        ),
+        (
+            r#"{"permissionMode":"fullAccess","configRevision":"7","permissionMode":"readOnly","configRevision":7}"#,
+            Some("readOnly"),
+            7,
+        ),
+        (
+            r#"{"permissionMode":"auto","configRevision":7,"permissionMode":5,"configRevision":"7"}"#,
+            Some(""),
+            0,
+        ),
+    ] {
+        store
+            .write(crate::store::Durability::Durable, |tx| {
+                tx.execute(
+                    "UPDATE tasks SET settings=?1 WHERE uuid=?2",
+                    rusqlite::params![raw, id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let row = store.task(alice, &id).unwrap().unwrap();
+        let page = store
+            .get_task_summaries(alice, std::slice::from_ref(&id), PageTransport::Local)
+            .unwrap()
+            .tasks
+            .remove(0);
+        assert_eq!(page.permission_mode.as_deref(), mode, "{raw}");
+        assert_eq!(page.config_revision, Some(revision), "{raw}");
+        assert_eq!(
+            row.settings["permissionMode"].as_str().unwrap_or_default(),
+            mode.unwrap_or_default(),
+            "{raw}"
+        );
+        assert_eq!(
+            row.settings["configRevision"].as_u64().unwrap_or(0),
+            revision,
+            "{raw}"
+        );
+    }
+}
+
+#[test]
+fn update_task_with_commits_atomically_and_noop_skips_change_events() {
+    let (_dir, store, alice, _bob) = fixture();
+    let project = root("work");
+    let id = task(&store, alice, 1, &project, "initial title");
+    let mut changes = store.subscribe_changes();
+
+    // Noop leaves row untouched and emits no StoreChange.
+    let (_, returned_root, outcome) = store
+        .update_task_with(alice, &id, |row, root| {
+            assert_eq!(row.title, "initial title");
+            assert_eq!(root, project);
+            Ok(crate::store::TaskUpdateDecision::Noop("conflict"))
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(returned_root, project);
+    assert_eq!(outcome, "conflict");
+    assert!(changes.try_recv().is_err());
+
+    // Concurrent title update does not prevent a settings-only transactional update.
+    store
+        .update_task(
+            alice,
+            &id,
+            &TaskPatch {
+                title: Some("renamed title".to_owned()),
+                title_user_set: Some(true),
+                ..TaskPatch::default()
+            },
+        )
+        .unwrap();
+    let _ = changes.try_recv();
+
+    let (updated, updated_root, rev) = store
+        .update_task_with(alice, &id, |row, _root| {
+            let mut settings = row.settings.clone();
+            settings["permissionMode"] = json!("readOnly");
+            settings["configRevision"] = json!(1);
+            Ok(crate::store::TaskUpdateDecision::Commit {
+                patch: TaskPatch {
+                    settings: Some(settings),
+                    ..TaskPatch::default()
+                },
+                output: 1u64,
+            })
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(rev, 1);
+    assert_eq!(updated_root, project);
+    assert_eq!(updated.title, "renamed title");
+    assert!(updated.title_user_set);
+    assert_eq!(updated.settings["permissionMode"], json!("readOnly"));
+    assert_eq!(updated.settings["configRevision"], json!(1));
+    assert!(changes.try_recv().is_ok());
 }
 
 #[test]

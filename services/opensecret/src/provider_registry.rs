@@ -6,13 +6,14 @@
 
 use crate::model_config::{
     DECISION_LARGE_MODEL_ID, DECISION_MEDIUM_MODEL_ID, DECISION_SMALL_MODEL_ID,
-    DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID, ERGO_MODEL_ID,
-    GLM_5_3_FLASH_MODEL_ID, GLM_5_3_MODEL_ID, GPT_OSS_120B_MODEL_ID, INKLING_2_SMALL_MODEL_ID,
+    DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
+    DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID, GLM_5_3_FLASH_MODEL_ID,
+    GLM_5_3_MODEL_ID, GPT_OSS_120B_MODEL_ID, INKLING_2_SMALL_MODEL_ID,
     INKLING_2_SMALL_UNCENSORED_MODEL_ID, KIMI_K3_1_PRO_MODEL_ID,
 };
 
 pub(crate) const SHADOW_ROUTING_POLICY_VERSION: &str = "routing-v2-weighted-v8";
-pub(crate) const MAPLE_ROUTING_POLICY_VERSION: &str = "routing-v2-maple-instances-v13";
+pub(crate) const MAPLE_ROUTING_POLICY_VERSION: &str = "routing-v2-maple-instances-v17";
 
 /// A backend-owned dedicated inference deployment. Its identity is internal to
 /// routing; customer pricing and accounting continue to use the Maple family.
@@ -21,10 +22,11 @@ pub(crate) enum MapleInstanceId {
     I01,
     I02,
     I03,
+    I04,
 }
 
 impl MapleInstanceId {
-    pub(crate) const ALL: [Self; 3] = [Self::I01, Self::I02, Self::I03];
+    pub(crate) const ALL: [Self; 4] = [Self::I01, Self::I02, Self::I03, Self::I04];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -43,6 +45,7 @@ impl ProviderId {
             Self::Maple(MapleInstanceId::I01) => "maple-i01",
             Self::Maple(MapleInstanceId::I02) => "maple-i02",
             Self::Maple(MapleInstanceId::I03) => "maple-i03",
+            Self::Maple(MapleInstanceId::I04) => "maple-i04",
         }
     }
 
@@ -66,6 +69,7 @@ impl ProviderId {
             "maple-i01" => Some(Self::Maple(MapleInstanceId::I01)),
             "maple-i02" => Some(Self::Maple(MapleInstanceId::I02)),
             "maple-i03" => Some(Self::Maple(MapleInstanceId::I03)),
+            "maple-i04" => Some(Self::Maple(MapleInstanceId::I04)),
             _ => None,
         }
     }
@@ -183,6 +187,11 @@ const PROVIDERS: &[ProviderSpec] = &[
         weight: 100,
         enabled: true,
     },
+    ProviderSpec {
+        id: ProviderId::Maple(MapleInstanceId::I04),
+        weight: 100,
+        enabled: true,
+    },
 ];
 
 const GPT_OSS_120B_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
@@ -205,16 +214,6 @@ const KIMI_K3_1_PRO_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
     provider: ProviderId::Tinfoil,
     provider_model_id: KIMI_K3_1_PRO_MODEL_ID,
     response_model_id: KIMI_K3_1_PRO_MODEL_ID,
-    weight: 100,
-    enabled: true,
-}];
-
-// Amazon Ergo is served exclusively by dedicated i03; no shared provider serves
-// this checkpoint, so there is no fallback route.
-const ERGO_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
-    provider: ProviderId::Maple(MapleInstanceId::I03),
-    provider_model_id: ERGO_MODEL_ID,
-    response_model_id: ERGO_MODEL_ID,
     weight: 100,
     enabled: true,
 }];
@@ -249,8 +248,7 @@ const GLM_5_3_FLASH_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
     enabled: true,
 }];
 
-// Stock DeepSeek V4.1 Flash routes 100% to shared Tinfoil while dedicated i02
-// is drained for reprovisioning. i01 serves uncensored only.
+// DeepSeek V4.1 Flash (1017) routes 100% to shared Tinfoil.
 const DEEPSEEK_V4_1_FLASH_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
     provider: ProviderId::Tinfoil,
     provider_model_id: DEEPSEEK_V4_1_FLASH_MODEL_ID,
@@ -258,6 +256,54 @@ const DEEPSEEK_V4_1_FLASH_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
     weight: 100,
     enabled: true,
 }];
+
+// DeepSeek V4.1 Flash 1214 routes 100% to dedicated 4x B300 DEP4 guest i03
+// while i04 is drained out of rotation. Removing i04's route excludes even a
+// healthy remembered i04; client readiness alone never authorizes a guest for
+// this model. Shared Tinfoil serves the 1017 checkpoint, so cross-checkpoint
+// fallback happens at the Auto tier (`auto:quick`, `auto:utility`,
+// `auto:vision`) rather than mixing checkpoints under one ID.
+const DEEPSEEK_V4_1_FLASH_1214_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
+    provider: ProviderId::Maple(MapleInstanceId::I03),
+    provider_model_id: DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+    response_model_id: DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+    weight: 100,
+    enabled: true,
+}];
+
+// Preserve coverage of the equal 50/50 dedicated HA split (i03 + i04) while i04
+// is drained from production rotation.
+#[cfg(test)]
+const DEEPSEEK_1214_HA_TEST_ROUTES: &[ModelRouteSpec] = &[
+    ModelRouteSpec {
+        provider: ProviderId::Maple(MapleInstanceId::I03),
+        provider_model_id: DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+        response_model_id: DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+        weight: 100,
+        enabled: true,
+    },
+    ModelRouteSpec {
+        provider: ProviderId::Maple(MapleInstanceId::I04),
+        provider_model_id: DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+        response_model_id: DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+        weight: 100,
+        enabled: true,
+    },
+];
+
+#[cfg(test)]
+pub(crate) static DEEPSEEK_1214_HA_TEST_REGISTRY: ProviderRegistry = ProviderRegistry {
+    providers: PROVIDERS,
+    completion_models: &[
+        completion_model(
+            DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+            DEEPSEEK_1214_HA_TEST_ROUTES,
+        ),
+        completion_model(DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_ROUTES),
+        completion_model(GLM_5_3_FLASH_MODEL_ID, GLM_5_3_FLASH_ROUTES),
+    ],
+    decision_models: &[],
+};
 
 // Preserve coverage of the normal shared/dedicated split independently of the
 // production maintenance topology. Provider multipliers allocate 1% shared and
@@ -291,11 +337,21 @@ pub(crate) static STOCK_REPLICA_TEST_REGISTRY: ProviderRegistry = ProviderRegist
 };
 
 // A distinct checkpoint has a distinct identity at every boundary. Stock
-// DeepSeek providers are not fallbacks for the uncensored model.
+// DeepSeek providers are not fallbacks for uncensored models.
 const DEEPSEEK_V4_1_FLASH_UNCENSORED_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
     provider: ProviderId::Maple(MapleInstanceId::I01),
     provider_model_id: DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
     response_model_id: DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
+    weight: 100,
+    enabled: true,
+}];
+
+// Dedicated hardened Gen-2 single-use DEP4 guest i04 serves Ben's
+// DeepSeek V4.1 Flash 1214 Uncensored and nothing else.
+const DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
+    provider: ProviderId::Maple(MapleInstanceId::I04),
+    provider_model_id: DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
+    response_model_id: DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
     weight: 100,
     enabled: true,
 }];
@@ -383,7 +439,6 @@ const INKLING_2_SMALL_UNCENSORED_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
 const COMPLETION_MODELS: &[CompletionModelSpec] = &[
     completion_model(GPT_OSS_120B_MODEL_ID, GPT_OSS_120B_ROUTES),
     completion_model("gemma4-31b", GEMMA4_31B_ROUTES),
-    completion_model(ERGO_MODEL_ID, ERGO_ROUTES),
     completion_model(KIMI_K3_1_PRO_MODEL_ID, KIMI_K3_1_PRO_ROUTES),
     completion_model(INKLING_2_SMALL_MODEL_ID, INKLING_2_SMALL_ROUTES),
     completion_model(
@@ -392,10 +447,18 @@ const COMPLETION_MODELS: &[CompletionModelSpec] = &[
     ),
     completion_model(GLM_5_3_MODEL_ID, GLM_5_3_ROUTES),
     completion_model(GLM_5_3_FLASH_MODEL_ID, GLM_5_3_FLASH_ROUTES),
+    completion_model(
+        DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+        DEEPSEEK_V4_1_FLASH_1214_ROUTES,
+    ),
     completion_model(DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_ROUTES),
     completion_model(
         DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
         DEEPSEEK_V4_1_FLASH_UNCENSORED_ROUTES,
+    ),
+    completion_model(
+        DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
+        DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_ROUTES,
     ),
     completion_model("llama3-3-70b", LLAMA3_3_70B_ROUTES),
     completion_model("gpt-oss-safeguard-120b", GPT_OSS_SAFEGUARD_120B_ROUTES),
@@ -474,16 +537,11 @@ mod tests {
     }
 
     #[test]
-    fn ergo_routes_exclusively_to_dedicated_i03_and_kimi_uses_shared_tinfoil() {
+    fn retired_ergo_has_no_route_i03_serves_1214_i04_serves_1214_uncensored_and_kimi_uses_shared_tinfoil(
+    ) {
         let i03 = ProviderId::Maple(MapleInstanceId::I03);
-        let ergo = PROVIDER_REGISTRY.completion_model(ERGO_MODEL_ID).unwrap();
-        assert_eq!(ergo.routes.len(), 1);
-        let route = ergo.routes[0];
-        assert_eq!(route.provider, i03);
-        assert_eq!(route.provider_model_id, ERGO_MODEL_ID);
-        assert_eq!(route.response_model_id, ERGO_MODEL_ID);
-        assert_eq!(route.weight, 100);
-        assert!(route.enabled);
+        let i04 = ProviderId::Maple(MapleInstanceId::I04);
+        assert!(PROVIDER_REGISTRY.completion_model("ergo").is_none());
 
         let kimi = PROVIDER_REGISTRY
             .completion_model(KIMI_K3_1_PRO_MODEL_ID)
@@ -498,13 +556,69 @@ mod tests {
         assert_eq!(kimi.routes[0].provider_model_id, KIMI_K3_1_PRO_MODEL_ID);
         assert_eq!(kimi.routes[0].response_model_id, KIMI_K3_1_PRO_MODEL_ID);
 
-        // i03 serves Amazon Ergo and nothing else.
+        let ds1214 = PROVIDER_REGISTRY
+            .completion_model(DEEPSEEK_V4_1_FLASH_1214_MODEL_ID)
+            .unwrap();
+        assert_eq!(
+            ds1214
+                .routes
+                .iter()
+                .map(|route| (
+                    route.provider,
+                    route.provider_model_id,
+                    route.response_model_id,
+                    route.weight,
+                    route.enabled,
+                ))
+                .collect::<Vec<_>>(),
+            vec![(
+                i03,
+                DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+                DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+                100,
+                true,
+            )]
+        );
+        // i03 serves only stock DeepSeek V4.1 Flash 1214, and i04 serves only
+        // Ben's DeepSeek V4.1 Flash 1214 Uncensored (never stock 1214).
+        let ds1214_uncensored = PROVIDER_REGISTRY
+            .completion_model(DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID)
+            .unwrap();
+        assert_eq!(
+            ds1214_uncensored
+                .routes
+                .iter()
+                .map(|route| (
+                    route.provider,
+                    route.provider_model_id,
+                    route.response_model_id,
+                    route.weight,
+                    route.enabled,
+                ))
+                .collect::<Vec<_>>(),
+            vec![(
+                i04,
+                DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
+                DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
+                100,
+                true,
+            )]
+        );
         for model in PROVIDER_REGISTRY.completion_models() {
-            let is_ergo = model.public_model_id == ERGO_MODEL_ID;
-            assert_eq!(
-                model.routes.iter().any(|route| route.provider == i03),
-                is_ergo
-            );
+            if model.public_model_id != DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID {
+                assert!(
+                    model.routes.iter().all(|route| route.provider != i04),
+                    "{}",
+                    model.public_model_id
+                );
+            }
+            if model.public_model_id != DEEPSEEK_V4_1_FLASH_1214_MODEL_ID {
+                assert!(
+                    model.routes.iter().all(|route| route.provider != i03),
+                    "{}",
+                    model.public_model_id
+                );
+            }
         }
     }
 
@@ -522,7 +636,7 @@ mod tests {
         }
         assert_eq!(
             names,
-            BTreeSet::from(["maple-i01", "maple-i02", "maple-i03"])
+            BTreeSet::from(["maple-i01", "maple-i02", "maple-i03", "maple-i04"])
         );
         assert_ne!(
             ProviderId::Maple(MapleInstanceId::I01),
@@ -537,18 +651,24 @@ mod tests {
             ProviderId::from_name("maple-i03"),
             Some(ProviderId::Maple(MapleInstanceId::I03))
         );
-        // There is no i04 guest; a name is valid only when a guest is compiled in.
+        assert_eq!(
+            ProviderId::from_name("maple-i04"),
+            Some(ProviderId::Maple(MapleInstanceId::I04))
+        );
+        // There is no i05 guest; a name is valid only when a guest is compiled in.
         for name in [
             "maple",
-            "maple-i04",
             "maple-i05",
             "maple-i3",
             "maple-i01.evil",
             "maple-i03.evil",
+            "maple-i04.evil",
             "MAPLE-I01",
             "MAPLE-I03",
+            "MAPLE-I04",
             "https://i01.tfinf.maple.ai",
             "i03.tfinf.maple.ai",
+            "i04.tfinf.maple.ai",
         ] {
             assert_eq!(ProviderId::from_name(name), None);
         }
@@ -597,14 +717,15 @@ mod tests {
             vec![
                 GPT_OSS_120B_MODEL_ID,
                 "gemma4-31b",
-                ERGO_MODEL_ID,
                 KIMI_K3_1_PRO_MODEL_ID,
                 INKLING_2_SMALL_MODEL_ID,
                 INKLING_2_SMALL_UNCENSORED_MODEL_ID,
                 GLM_5_3_MODEL_ID,
                 GLM_5_3_FLASH_MODEL_ID,
+                DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
                 DEEPSEEK_V4_1_FLASH_MODEL_ID,
                 DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
+                DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
                 "llama3-3-70b",
                 "gpt-oss-safeguard-120b",
             ]
@@ -656,12 +777,6 @@ mod tests {
                     "gemma4-31b"
                 ),
                 (
-                    ERGO_MODEL_ID,
-                    ProviderId::Maple(MapleInstanceId::I03),
-                    ERGO_MODEL_ID,
-                    ERGO_MODEL_ID
-                ),
-                (
                     KIMI_K3_1_PRO_MODEL_ID,
                     ProviderId::Tinfoil,
                     KIMI_K3_1_PRO_MODEL_ID,
@@ -698,6 +813,12 @@ mod tests {
                     GLM_5_3_FLASH_MODEL_ID
                 ),
                 (
+                    DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+                    ProviderId::Maple(MapleInstanceId::I03),
+                    DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+                    DEEPSEEK_V4_1_FLASH_1214_MODEL_ID
+                ),
+                (
                     DEEPSEEK_V4_1_FLASH_MODEL_ID,
                     ProviderId::Tinfoil,
                     DEEPSEEK_V4_1_FLASH_MODEL_ID,
@@ -708,6 +829,12 @@ mod tests {
                     ProviderId::Maple(MapleInstanceId::I01),
                     DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
                     DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID
+                ),
+                (
+                    DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
+                    ProviderId::Maple(MapleInstanceId::I04),
+                    DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
+                    DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID
                 ),
                 (
                     "llama3-3-70b",
@@ -759,11 +886,25 @@ mod tests {
         use crate::inference::ModelSelectionMode;
         use crate::model_config::{ModelAliasTargets, ModelPlan};
         let paid = ModelAliasTargets::for_plan(ModelPlan::Paid);
-        assert_eq!(paid.resolve("auto:quick"), ERGO_MODEL_ID);
+        assert_eq!(
+            paid.resolve("auto:quick"),
+            DEEPSEEK_V4_1_FLASH_1214_MODEL_ID
+        );
         assert_eq!(paid.resolve("auto:powerful"), GLM_5_3_MODEL_ID);
         assert_eq!(
             auto_model_candidates(ModelSelectionMode::AutoQuick, ModelPlan::Paid).unwrap(),
-            [ERGO_MODEL_ID, GLM_5_3_FLASH_MODEL_ID]
+            [
+                DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+                DEEPSEEK_V4_1_FLASH_MODEL_ID,
+                GLM_5_3_FLASH_MODEL_ID,
+            ]
+        );
+        assert_eq!(
+            auto_model_candidates(ModelSelectionMode::AutoQuick, ModelPlan::Free).unwrap(),
+            [
+                DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+                DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            ]
         );
         assert_eq!(
             auto_model_candidates(ModelSelectionMode::AutoPowerful, ModelPlan::Paid).unwrap(),

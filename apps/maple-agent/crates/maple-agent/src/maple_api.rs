@@ -119,6 +119,69 @@ impl<'de> Deserialize<'de> for MapleApiKeyCreated {
     }
 }
 
+/// One durable user or managed-host session returned by `GET /v1/sessions`.
+/// Contains only public/safe audit metadata (never bearer or refresh tokens).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MapleAccountSession {
+    pub session_id: String,
+    pub category: String,
+    pub is_current: bool,
+    #[serde(default)]
+    pub is_active: Option<bool>,
+    #[serde(default)]
+    pub client_app: Option<String>,
+    #[serde(default)]
+    pub device_name: Option<String>,
+    #[serde(default)]
+    pub host_public_key: Option<String>,
+    pub approved_at: i64,
+    pub last_refreshed_at: i64,
+    pub inactivity_expires_at: i64,
+    #[serde(default)]
+    pub absolute_expires_at: Option<i64>,
+    #[serde(default)]
+    pub revoked_at: Option<i64>,
+    #[serde(default)]
+    pub revocation_reason: Option<String>,
+}
+
+impl From<maple_sdk::SessionSummary> for MapleAccountSession {
+    fn from(summary: maple_sdk::SessionSummary) -> Self {
+        Self {
+            session_id: summary.session_id.to_string(),
+            category: summary.category,
+            is_current: summary.is_current,
+            is_active: Some(summary.is_active),
+            client_app: summary.client_app,
+            device_name: summary.device_name,
+            host_public_key: summary.host_public_key,
+            approved_at: summary.approved_at,
+            last_refreshed_at: summary.last_refreshed_at,
+            inactivity_expires_at: summary.inactivity_expires_at,
+            absolute_expires_at: summary.absolute_expires_at,
+            revoked_at: summary.revoked_at,
+            revocation_reason: summary.revocation_reason,
+        }
+    }
+}
+
+/// Response from revoking a single account session (`POST /v1/sessions/:id/revoke`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MapleRevokedSession {
+    pub session_id: String,
+    pub category: String,
+    pub revoked_at: i64,
+}
+
+/// Response from revoking all other account sessions (`POST /v1/sessions/revoke-others`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MapleRevokedOtherSessions {
+    pub revoked_count: u64,
+    pub revoked_user_count: u64,
+    pub revoked_managed_host_count: u64,
+    pub revoked_at: i64,
+}
+
 /// An account-management call that failed. The HTTP status is kept so the
 /// UI can name the cause (a wrong password, a duplicate key name) without
 /// echoing backend detail.
@@ -416,6 +479,43 @@ impl MapleApiSession {
         )
     }
 
+    /// Run an account-management response through refresh reconciliation
+    /// without letting missing/cleared tokens mask a 401/403 auth rejection.
+    async fn finish_account_response<T>(
+        &self,
+        snapshot: &ClientSnapshot,
+        response: maple_sdk::Result<T>,
+    ) -> Result<T, MapleAccountError> {
+        match response {
+            Ok(value) => {
+                self.record_refresh(snapshot).await?;
+                Ok(value)
+            }
+            Err(error) => {
+                let _ = self.record_refresh(snapshot).await;
+                Err(map_account_error(error))
+            }
+        }
+    }
+
+    async fn finish_sdk_response<T>(
+        &self,
+        snapshot: &ClientSnapshot,
+        response: maple_sdk::Result<T>,
+        map_error: fn(maple_sdk::Error) -> String,
+    ) -> Result<T, String> {
+        match response {
+            Ok(value) => {
+                self.record_refresh(snapshot).await?;
+                Ok(value)
+            }
+            Err(error) => {
+                let _ = self.record_refresh(snapshot).await;
+                Err(map_error(error))
+            }
+        }
+    }
+
     /// Mint a third-party JWT for `audience` (for example the Maple billing
     /// API) with the current enclave credentials.
     pub async fn third_party_token(&self, audience: String) -> Result<String, String> {
@@ -424,8 +524,10 @@ impl MapleApiSession {
             .client
             .generate_third_party_token(Some(audience))
             .await;
-        self.record_refresh(&snapshot).await?;
-        Ok(response.map_err(map_sdk_error)?.token)
+        Ok(self
+            .finish_sdk_response(&snapshot, response, map_sdk_error)
+            .await?
+            .token)
     }
 
     /// Whether this exact signed-in session has not been invalidated locally.
@@ -439,15 +541,15 @@ impl MapleApiSession {
     ) -> Result<maple_sdk::remote::RemoteDevice, String> {
         let snapshot = self.client_snapshot().await?;
         let response = snapshot.client.register_remote_device(request).await;
-        self.record_refresh(&snapshot).await?;
-        response.map_err(map_remote_error)
+        self.finish_sdk_response(&snapshot, response, map_remote_error)
+            .await
     }
 
     pub async fn list_remote_devices(&self) -> Result<maple_sdk::remote::RemoteDeviceList, String> {
         let snapshot = self.client_snapshot().await?;
         let response = snapshot.client.list_remote_devices().await;
-        self.record_refresh(&snapshot).await?;
-        response.map_err(map_remote_error)
+        self.finish_sdk_response(&snapshot, response, map_remote_error)
+            .await
     }
 
     pub async fn request_remote_admission(
@@ -456,8 +558,8 @@ impl MapleApiSession {
     ) -> Result<maple_sdk::remote::RemoteAdmission, String> {
         let snapshot = self.client_snapshot().await?;
         let response = snapshot.client.request_remote_admission(request).await;
-        self.record_refresh(&snapshot).await?;
-        response.map_err(map_remote_error)
+        self.finish_sdk_response(&snapshot, response, map_remote_error)
+            .await
     }
 
     pub async fn check_remote_admission(
@@ -466,24 +568,26 @@ impl MapleApiSession {
     ) -> Result<maple_sdk::remote::RemoteAdmissionCheck, String> {
         let snapshot = self.client_snapshot().await?;
         let response = snapshot.client.check_remote_admission(request).await;
-        self.record_refresh(&snapshot).await?;
-        response.map_err(map_remote_error)
+        self.finish_sdk_response(&snapshot, response, map_remote_error)
+            .await
     }
 
     /// The account profile behind this session.
     pub async fn account(&self) -> Result<MapleAccount, MapleAccountError> {
         let snapshot = self.client_snapshot().await?;
         let response = snapshot.client.get_user().await;
-        self.record_refresh(&snapshot).await?;
-        Ok(response.map_err(map_account_error)?.user.into())
+        Ok(self
+            .finish_account_response(&snapshot, response)
+            .await?
+            .user
+            .into())
     }
 
     /// Ask the backend to email a fresh verification code.
     pub async fn request_verification_email(&self) -> Result<(), MapleAccountError> {
         let snapshot = self.client_snapshot().await?;
         let response = snapshot.client.request_new_verification_code().await;
-        self.record_refresh(&snapshot).await?;
-        response.map_err(map_account_error)
+        self.finish_account_response(&snapshot, response).await
     }
 
     /// Change the password. The backend rotates the token pair; the SDK
@@ -498,8 +602,7 @@ impl MapleApiSession {
             .client
             .change_password(current_password, new_password)
             .await;
-        self.record_refresh(&snapshot).await?;
-        response.map_err(map_account_error)
+        self.finish_account_response(&snapshot, response).await
     }
 
     /// Start account deletion: the backend emails a confirmation code.
@@ -514,8 +617,7 @@ impl MapleApiSession {
             .client
             .request_account_deletion(hashed_secret)
             .await;
-        self.record_refresh(&snapshot).await?;
-        response.map_err(map_account_error)
+        self.finish_account_response(&snapshot, response).await
     }
 
     /// Finish account deletion with the emailed code. The account is gone
@@ -537,9 +639,9 @@ impl MapleApiSession {
     pub async fn list_api_keys(&self) -> Result<Vec<MapleApiKey>, MapleAccountError> {
         let snapshot = self.client_snapshot().await?;
         let response = snapshot.client.list_api_keys().await;
-        self.record_refresh(&snapshot).await?;
-        Ok(response
-            .map_err(map_account_error)?
+        Ok(self
+            .finish_account_response(&snapshot, response)
+            .await?
             .into_iter()
             .map(|key| MapleApiKey {
                 name: key.name,
@@ -555,8 +657,7 @@ impl MapleApiSession {
     ) -> Result<MapleApiKeyCreated, MapleAccountError> {
         let snapshot = self.client_snapshot().await?;
         let response = snapshot.client.create_api_key(name).await;
-        self.record_refresh(&snapshot).await?;
-        let created = response.map_err(map_account_error)?;
+        let created = self.finish_account_response(&snapshot, response).await?;
         Ok(MapleApiKeyCreated {
             name: created.name,
             key: created.key,
@@ -567,15 +668,95 @@ impl MapleApiSession {
     pub async fn delete_api_key(&self, name: &str) -> Result<(), MapleAccountError> {
         let snapshot = self.client_snapshot().await?;
         let response = snapshot.client.delete_api_key(name).await;
-        self.record_refresh(&snapshot).await?;
-        response.map_err(map_account_error)
+        self.finish_account_response(&snapshot, response).await
     }
 
-    /// Tell the server about the sign-out (`POST /logout`), as the web SDK
-    /// does. The backend does not revoke the refresh token yet; this is so
-    /// it can once it does. The session keeps its credentials object; the
-    /// caller invalidates it afterwards. Callers treat failure as best
-    /// effort: the local sign-out proceeds anyway.
+    /// Durable user and managed-host sessions on the account (`GET /v1/sessions`).
+    pub async fn list_sessions(&self) -> Result<Vec<MapleAccountSession>, MapleAccountError> {
+        let snapshot = self.client_snapshot().await?;
+        let response = snapshot.client.list_sessions().await;
+        Ok(self
+            .finish_account_response(&snapshot, response)
+            .await?
+            .sessions
+            .into_iter()
+            .map(MapleAccountSession::from)
+            .collect())
+    }
+
+    /// Revoke one user or managed-host session by ID (`POST /v1/sessions/:id/revoke`).
+    pub async fn revoke_session(
+        &self,
+        session_id: uuid::Uuid,
+    ) -> Result<MapleRevokedSession, MapleAccountError> {
+        let snapshot = self.client_snapshot().await?;
+        let response = snapshot.client.revoke_session(session_id).await;
+        let revoked = self.finish_account_response(&snapshot, response).await?;
+        Ok(MapleRevokedSession {
+            session_id: revoked.session_id.to_string(),
+            category: revoked.category,
+            revoked_at: revoked.revoked_at,
+        })
+    }
+
+    /// Revoke all other active user sessions (and optionally managed hosts)
+    /// while preserving this session (`POST /v1/sessions/revoke-others`).
+    pub async fn revoke_other_sessions(
+        &self,
+        include_managed_hosts: bool,
+    ) -> Result<MapleRevokedOtherSessions, MapleAccountError> {
+        let snapshot = self.client_snapshot().await?;
+        let response = snapshot
+            .client
+            .revoke_other_sessions(include_managed_hosts)
+            .await;
+        let revoked = self.finish_account_response(&snapshot, response).await?;
+        Ok(MapleRevokedOtherSessions {
+            revoked_count: revoked.revoked_count,
+            revoked_user_count: revoked.revoked_user_count,
+            revoked_managed_host_count: revoked.revoked_managed_host_count,
+            revoked_at: revoked.revoked_at,
+        })
+    }
+
+    /// Mint a 5-minute single-use managed-host handoff grant for a cloud
+    /// sandbox (`POST /auth/managed-host/grant`, controller user session only).
+    pub async fn create_managed_host_grant(
+        &self,
+        request: maple_sdk::ManagedHostGrantRequest,
+    ) -> Result<maple_sdk::ManagedHostGrantResponse, MapleAccountError> {
+        let snapshot = self.client_snapshot().await?;
+        let response = snapshot.client.create_managed_host_grant(request).await;
+        self.finish_account_response(&snapshot, response).await
+    }
+
+    /// List managed-host grants belonging to the authenticated user
+    /// (`GET /v1/managed-hosts`, controller user session only).
+    pub async fn list_managed_hosts(
+        &self,
+    ) -> Result<maple_sdk::ManagedHostListResponse, MapleAccountError> {
+        let snapshot = self.client_snapshot().await?;
+        let response = snapshot.client.list_managed_hosts().await;
+        self.finish_account_response(&snapshot, response).await
+    }
+
+    /// Revoke a managed-host grant and its active relay lease
+    /// (`POST /v1/managed-hosts/:session_id/revoke`, controller user session only).
+    pub async fn revoke_managed_host(
+        &self,
+        session_id: uuid::Uuid,
+    ) -> Result<maple_sdk::RevokeManagedHostResponse, MapleAccountError> {
+        let snapshot = self.client_snapshot().await?;
+        let response = snapshot.client.revoke_managed_host(session_id).await;
+        self.finish_account_response(&snapshot, response).await
+    }
+
+    /// Tell OpenSecret about the sign-out (`POST /logout` for user sessions,
+    /// `POST /auth/managed-host/logout` for managed hosts) so the server
+    /// durably revokes this session's access and refresh tokens (or advances
+    /// the legacy cutoff for pre-durable tokens). The session keeps its
+    /// credentials object; the caller invalidates it afterwards and treats
+    /// network failure as best effort so local sign-out always proceeds.
     pub async fn logout(&self) -> Result<(), MapleAccountError> {
         let snapshot = self.client_snapshot().await?;
         // No `record_refresh`: the SDK clears its tokens on success, and a
@@ -606,8 +787,8 @@ impl MapleApiSession {
         }
         let snapshot = self.client_snapshot().await?;
         let response = snapshot.client.get_model_catalog().await;
-        self.record_refresh(&snapshot).await?;
-        response.map_err(map_sdk_error)
+        self.finish_sdk_response(&snapshot, response, map_sdk_error)
+            .await
     }
 
     /// POST a JSON body to an audio endpoint and collect the whole
@@ -634,11 +815,17 @@ impl MapleApiSession {
 
         let snapshot = self.client_snapshot().await?;
         let response = snapshot.client.send_inference_request(request).await;
-        self.record_refresh(&snapshot).await?;
-        let response = response.map_err(|error| {
-            log::warn!("Maple audio request failed: {error}");
-            "The audio request failed".to_string()
-        })?;
+        let response = match response {
+            Ok(response) => {
+                self.record_refresh(&snapshot).await?;
+                response
+            }
+            Err(error) => {
+                let _ = self.record_refresh(&snapshot).await;
+                log::warn!("Maple audio request failed: {error}");
+                return Err("The audio request failed".to_string());
+            }
+        };
         let status = response.status().as_u16();
         let content_type = response
             .headers()
@@ -787,6 +974,7 @@ pub(crate) fn test_maple_api_session(user_id: &str) -> Arc<MapleApiSession> {
         "http://127.0.0.1:1",
         &test_release_verifier(),
         "test-access-token".to_string(),
+        None,
         None,
     )
     .unwrap();
@@ -978,11 +1166,25 @@ fn normalize_api_url(api_url: &str) -> Result<String, String> {
     Ok(url.as_str().trim_end_matches('/').to_string())
 }
 
+/// Construct an unauthenticated OpenSecret client configured with Maple Work's
+/// URL policy, release verifier, and `ClientApp::Work` identity. Used by
+/// headless managed-host bootstrap (`maple-agent host authorize-managed`).
+pub fn build_anonymous_client(
+    api_url: &str,
+    release_verifier: &ReleaseVerifier,
+) -> Result<OpenSecretClient, String> {
+    let api_url = normalize_api_url(api_url)?;
+    OpenSecretClient::new_with_release_verifier(&api_url, release_verifier.clone())
+        .map_err(map_sdk_error)
+        .map(|client| client.with_client_app(ClientApp::Work))
+}
+
 fn build_client(
     api_url: &str,
     release_verifier: &ReleaseVerifier,
     access_token: String,
     refresh_token: Option<String>,
+    managed_host_signer: Option<Arc<dyn maple_sdk::ManagedHostPoPSigner>>,
 ) -> Result<Arc<OpenSecretClient>, String> {
     if access_token.trim().is_empty() {
         return Err("Maple API access token is missing".to_string());
@@ -991,9 +1193,14 @@ fn build_client(
     let client = OpenSecretClient::new_with_release_verifier(api_url, release_verifier.clone())
         .map_err(map_sdk_error)?
         .with_client_app(ClientApp::Work);
-    client
-        .set_tokens(access_token, refresh_token)
-        .map_err(map_sdk_error)?;
+    match managed_host_signer {
+        Some(signer) => client
+            .set_managed_host_tokens(access_token, refresh_token, signer)
+            .map_err(map_sdk_error)?,
+        None => client
+            .set_tokens(access_token, refresh_token)
+            .map_err(map_sdk_error)?,
+    }
     Ok(Arc::new(client))
 }
 
@@ -1015,30 +1222,75 @@ pub struct MapleApiAuthState {
     release_verifier: ReleaseVerifier,
 }
 
-#[async_trait::async_trait]
-trait MapleApiCredentialValidator: Send + Sync {
-    async fn validate(
-        &self,
-        client: &OpenSecretClient,
-        expected_user_id: &str,
-    ) -> Result<(), String>;
+/// Rotated token pair produced by a preflight refresh during credential
+/// validation before a subsequent transient error (such as 503 or timeout).
+#[derive(Clone, PartialEq, Eq)]
+pub struct MapleApiRotatedTokens {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+}
+
+impl std::fmt::Debug for MapleApiRotatedTokens {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MapleApiRotatedTokens")
+            .field("tokens", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for MapleApiRotatedTokens {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.access_token.zeroize();
+        self.refresh_token.zeroize();
+    }
+}
+
+/// Failure details from [`MapleApiAuthState::set_auth_detailed`].
+#[derive(Debug)]
+pub struct MapleApiSetAuthError {
+    pub message: String,
+    /// Present only when the SDK rotated the token pair during validation, the
+    /// failure was non-rejection (e.g. transient 503 or timeout), and neither
+    /// a concurrent `clear_auth` (`clear_epoch`) nor a cross-account session
+    /// superseded this validation attempt.
+    pub rotated_tokens: Option<MapleApiRotatedTokens>,
+}
+
+impl MapleApiSetAuthError {
+    fn plain(message: String) -> Self {
+        Self {
+            message,
+            rotated_tokens: None,
+        }
+    }
+}
+
+pub trait MapleApiCredentialValidator: Send + Sync {
+    fn validate<'a>(
+        &'a self,
+        client: &'a OpenSecretClient,
+        expected_user_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>;
 }
 
 struct BackendCredentialValidator;
 
-#[async_trait::async_trait]
 impl MapleApiCredentialValidator for BackendCredentialValidator {
-    async fn validate(
-        &self,
-        client: &OpenSecretClient,
-        expected_user_id: &str,
-    ) -> Result<(), String> {
-        let response = client.get_user().await.map_err(map_sdk_error)?;
-        let actual_user_id = normalized_user_id(&response.user.id.to_string())?;
-        if actual_user_id != expected_user_id {
-            return Err(AUTH_WRONG_ACCOUNT_MESSAGE.to_string());
-        }
-        Ok(())
+    fn validate<'a>(
+        &'a self,
+        client: &'a OpenSecretClient,
+        expected_user_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let response = client.get_user().await.map_err(map_sdk_error)?;
+            let actual_user_id = normalized_user_id(&response.user.id.to_string())?;
+            if actual_user_id != expected_user_id {
+                return Err(AUTH_WRONG_ACCOUNT_MESSAGE.to_string());
+            }
+            Ok(())
+        })
     }
 }
 
@@ -1058,7 +1310,7 @@ impl MapleApiAuthState {
         Self::with_validator(Arc::new(BackendCredentialValidator), release_verifier)
     }
 
-    fn with_validator(
+    pub fn with_validator(
         credential_validator: Arc<dyn MapleApiCredentialValidator>,
         release_verifier: ReleaseVerifier,
     ) -> Self {
@@ -1082,60 +1334,141 @@ impl MapleApiAuthState {
         event_sink: Arc<dyn MapleApiAuthEventSink>,
         request: MapleApiAuthRequest,
     ) -> Result<MapleApiAuthSnapshot, String> {
-        self.set_auth_with_sink(event_sink, request).await
+        self.set_auth_detailed(event_sink, request)
+            .await
+            .map_err(|error| error.message)
     }
 
+    /// Validate credentials and install the session. When validation fails
+    /// transiently after an SDK preflight refresh already rotated the token
+    /// pair, the error carries [`MapleApiSetAuthError::rotated_tokens`] unless
+    /// a concurrent `clear_auth` or cross-account session superseded it.
+    pub async fn set_auth_detailed(
+        &self,
+        event_sink: Arc<dyn MapleApiAuthEventSink>,
+        request: MapleApiAuthRequest,
+    ) -> Result<MapleApiAuthSnapshot, MapleApiSetAuthError> {
+        self.set_auth_with_signer(event_sink, request, None).await
+    }
+
+    /// Validate managed-host credentials together with their Ed25519 PoP
+    /// signer and install the session in managed-host mode.
+    pub async fn set_managed_host_auth_detailed(
+        &self,
+        event_sink: Arc<dyn MapleApiAuthEventSink>,
+        request: MapleApiAuthRequest,
+        signer: Arc<dyn maple_sdk::ManagedHostPoPSigner>,
+    ) -> Result<MapleApiAuthSnapshot, MapleApiSetAuthError> {
+        self.set_auth_with_signer(event_sink, request, Some(signer))
+            .await
+    }
+
+    #[cfg(test)]
     async fn set_auth_with_sink(
         &self,
         event_sink: Arc<dyn MapleApiAuthEventSink>,
         request: MapleApiAuthRequest,
-    ) -> Result<MapleApiAuthSnapshot, String> {
-        let user_id = normalized_user_id(&request.user_id)?;
-        let requested_scope = account_scope(&user_id)?;
-        let api_url = normalize_api_url(&request.api_url)?;
+    ) -> Result<MapleApiAuthSnapshot, MapleApiSetAuthError> {
+        self.set_auth_with_signer(event_sink, request, None).await
+    }
+
+    async fn set_auth_with_signer(
+        &self,
+        event_sink: Arc<dyn MapleApiAuthEventSink>,
+        request: MapleApiAuthRequest,
+        managed_host_signer: Option<Arc<dyn maple_sdk::ManagedHostPoPSigner>>,
+    ) -> Result<MapleApiAuthSnapshot, MapleApiSetAuthError> {
+        let user_id = normalized_user_id(&request.user_id).map_err(MapleApiSetAuthError::plain)?;
+        let requested_scope = account_scope(&user_id).map_err(MapleApiSetAuthError::plain)?;
+        let api_url = normalize_api_url(&request.api_url).map_err(MapleApiSetAuthError::plain)?;
+        let initial_tokens = TokenPair {
+            access_token: request.access_token.clone(),
+            refresh_token: request
+                .refresh_token
+                .as_ref()
+                .filter(|token| !token.trim().is_empty())
+                .cloned(),
+        };
         let client = build_client(
             &api_url,
             &self.release_verifier,
             request.access_token,
             request.refresh_token,
-        )?;
+            managed_host_signer,
+        )
+        .map_err(MapleApiSetAuthError::plain)?;
         // Validate without holding `mutation`: validation can take up to
         // CREDENTIAL_VALIDATION_TIMEOUT and a sign-out must not wait for it.
         // Agent calls keep using the prior client until the replacement is
         // published atomically below.
         let epoch_before = self.clear_epoch.load(Ordering::SeqCst);
-        tokio::time::timeout(
+        let validation = tokio::time::timeout(
             CREDENTIAL_VALIDATION_TIMEOUT,
             self.credential_validator.validate(&client, &user_id),
         )
-        .await
-        .map_err(|_| "Maple API authentication validation timed out".to_string())??;
+        .await;
+        let validation_error = match validation {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(error),
+            Err(_) => Some("Maple API authentication validation timed out".to_string()),
+        };
 
         let _mutation = self.mutation.lock().await;
         if self.clear_epoch.load(Ordering::SeqCst) != epoch_before {
             // A sign-out during validation wins; do not resurrect the
-            // session with credentials the user asked to forget.
-            return Err("Maple API authentication was cleared during sign in".to_string());
+            // session or persist rotated credentials the user asked to forget.
+            return Err(MapleApiSetAuthError::plain(
+                "Maple API authentication was cleared during sign in".to_string(),
+            ));
         }
         let mut current = self.inner.lock().await;
+        if let Some(error) = validation_error {
+            let rotated_tokens = if !is_auth_rejection(&error)
+                && current
+                    .as_ref()
+                    .is_none_or(|session| session.account_scope() == requested_scope)
+            {
+                capture_tokens(&client).ok().and_then(|tokens_after| {
+                    (tokens_after != initial_tokens).then_some(MapleApiRotatedTokens {
+                        access_token: tokens_after.access_token,
+                        refresh_token: tokens_after.refresh_token,
+                    })
+                })
+            } else {
+                None
+            };
+            return Err(MapleApiSetAuthError {
+                message: error,
+                rotated_tokens,
+            });
+        }
         if let Some(session) = current.as_ref() {
             if session.account_scope() != requested_scope {
-                return Err(
+                return Err(MapleApiSetAuthError::plain(
                     "Maple API authentication belongs to a different signed-in account".to_string(),
-                );
+                ));
             }
-            return session.replace_client(api_url, client).await;
+            return session
+                .replace_client(api_url, client)
+                .await
+                .map_err(MapleApiSetAuthError::plain);
         }
 
-        let session = Arc::new(MapleApiSession::new(
-            event_sink,
-            user_id,
-            requested_scope,
-            self.native_instance_id.clone(),
-            api_url,
-            client,
-        )?);
-        let snapshot = session.auth_snapshot().await?;
+        let session = Arc::new(
+            MapleApiSession::new(
+                event_sink,
+                user_id,
+                requested_scope,
+                self.native_instance_id.clone(),
+                api_url,
+                client,
+            )
+            .map_err(MapleApiSetAuthError::plain)?,
+        );
+        let snapshot = session
+            .auth_snapshot()
+            .await
+            .map_err(MapleApiSetAuthError::plain)?;
         *current = Some(session);
         Ok(snapshot)
     }
@@ -1192,10 +1525,32 @@ mod tests {
             &test_release_verifier(),
             "fixture-access".into(),
             None,
+            None,
         )
         .unwrap();
         assert_eq!(client.client_app(), Some(ClientApp::Work));
         assert!(client.get_tokens().unwrap().is_some());
+        assert!(!client.is_managed_host_session().unwrap());
+    }
+
+    #[test]
+    fn managed_host_clients_bind_ed25519_signer_and_report_work() {
+        let signer = Arc::new(maple_sdk::Ed25519ManagedHostKey::from_seed([0x42; 32]).unwrap());
+        let expected_key = signer.host_public_key_hex();
+        let client = build_client(
+            "http://127.0.0.1:3000",
+            &test_release_verifier(),
+            "fixture-access".into(),
+            Some("fixture-refresh".into()),
+            Some(signer),
+        )
+        .unwrap();
+        assert_eq!(client.client_app(), Some(ClientApp::Work));
+        assert!(client.is_managed_host_session().unwrap());
+        assert_eq!(
+            client.managed_host_public_key().unwrap().as_deref(),
+            Some(expected_key.as_str())
+        );
     }
 
     #[test]
@@ -1235,6 +1590,7 @@ mod tests {
             "Maple API authentication validation timed out"
         ));
     }
+    use aws_lc_rs::kem;
     use axum::{
         Json, Router,
         body::Bytes,
@@ -1275,31 +1631,33 @@ mod tests {
 
     struct TokenPrefixCredentialValidator;
 
-    #[async_trait::async_trait]
     impl MapleApiCredentialValidator for TokenPrefixCredentialValidator {
-        async fn validate(
-            &self,
-            client: &OpenSecretClient,
-            expected_user_id: &str,
-        ) -> Result<(), String> {
-            let tokens = capture_tokens(client)?;
-            let actual_user_id = tokens
-                .access_token
-                .split_once('|')
-                .map(|(user_id, _)| user_id)
-                .ok_or_else(|| "test credential is missing its account prefix".to_string())?;
-            if actual_user_id != expected_user_id {
-                return Err(AUTH_WRONG_ACCOUNT_MESSAGE.to_string());
-            }
-            if tokens.access_token.ends_with("refresh-during-validation") {
-                client
-                    .set_tokens(
-                        format!("{expected_user_id}|validated-access"),
-                        Some(format!("{expected_user_id}|validated-refresh")),
-                    )
-                    .map_err(map_sdk_error)?;
-            }
-            Ok(())
+        fn validate<'a>(
+            &'a self,
+            client: &'a OpenSecretClient,
+            expected_user_id: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                let tokens = capture_tokens(client)?;
+                let actual_user_id = tokens
+                    .access_token
+                    .split_once('|')
+                    .map(|(user_id, _)| user_id)
+                    .ok_or_else(|| "test credential is missing its account prefix".to_string())?;
+                if actual_user_id != expected_user_id {
+                    return Err(AUTH_WRONG_ACCOUNT_MESSAGE.to_string());
+                }
+                if tokens.access_token.ends_with("refresh-during-validation") {
+                    client
+                        .set_tokens(
+                            format!("{expected_user_id}|validated-access"),
+                            Some(format!("{expected_user_id}|validated-refresh")),
+                        )
+                        .map_err(map_sdk_error)?;
+                }
+                Ok(())
+            })
         }
     }
 
@@ -1348,22 +1706,12 @@ mod tests {
             .collect()
     }
 
-    fn mock_attestation_document(
-        challenge: &[u8; 32],
-        client_public_key: &[u8; 32],
-        server_public_key: &[u8; 32],
-    ) -> String {
+    fn mock_attestation_document(challenge: &[u8; 32], user_data: Vec<u8>) -> String {
         let payload = CborValue::Map(vec![
-            (
-                CborValue::Text("public_key".to_string()),
-                CborValue::Bytes(server_public_key.to_vec()),
-            ),
+            (CborValue::Text("public_key".to_string()), CborValue::Null),
             (
                 CborValue::Text("user_data".to_string()),
-                CborValue::Bytes(fixture_context(
-                    b"opensecret/transport-v2/session/v1/client-public-key",
-                    &[client_public_key],
-                )),
+                CborValue::Bytes(user_data),
             ),
             (
                 CborValue::Text("nonce".to_string()),
@@ -1385,27 +1733,79 @@ mod tests {
 
     async fn session_handler(
         State(state): State<RefreshThenStallState>,
-        Json(request): Json<serde_json::Value>,
+        body: Bytes,
     ) -> Json<serde_json::Value> {
+        const VERSION: u8 = 3;
+        const KEY_EXCHANGE: &str = "X25519MLKEM768";
+        const ML_KEM_PUBLIC_KEY_BYTES: usize = 1184;
+        const X25519_PUBLIC_KEY_BYTES: usize = 32;
+        const SESSION_LIFETIME_SECONDS: u64 = 3600;
+
+        let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(request["version"], VERSION);
         let challenge: [u8; 32] = BASE64
             .decode(request["challenge"].as_str().unwrap())
             .unwrap()
             .try_into()
             .unwrap();
-        let client_public_bytes: [u8; 32] = BASE64
-            .decode(request["client_public_key"].as_str().unwrap())
+        let offer = request["key_shares"]
+            .as_array()
             .unwrap()
-            .try_into()
-            .unwrap();
-        let client_public_key = maple_sdk::crypto::PublicKey::from(client_public_bytes);
-        let shared_secret =
-            maple_sdk::crypto::derive_shared_secret(&state.key_pair.secret, &client_public_key);
-        let server_public_key = state.key_pair.public.as_bytes();
+            .iter()
+            .find(|offer| offer["key_exchange"] == KEY_EXCHANGE)
+            .expect("client offers X25519MLKEM768");
+        let client_share = BASE64.decode(offer["key_share"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            client_share.len(),
+            ML_KEM_PUBLIC_KEY_BYTES + X25519_PUBLIC_KEY_BYTES
+        );
+        let (ml_kem_public_key, client_x25519_bytes) =
+            client_share.split_at(ML_KEM_PUBLIC_KEY_BYTES);
+        let client_x25519_bytes: [u8; X25519_PUBLIC_KEY_BYTES] =
+            client_x25519_bytes.try_into().unwrap();
+        let client_x25519_key = maple_sdk::crypto::PublicKey::from(client_x25519_bytes);
+        let x25519_shared =
+            maple_sdk::crypto::derive_shared_secret(&state.key_pair.secret, &client_x25519_key);
+        assert!(x25519_shared.was_contributory());
+        let encapsulation_key =
+            kem::EncapsulationKey::new(&kem::ML_KEM_768, ml_kem_public_key).unwrap();
+        let (ciphertext, ml_kem_shared) = encapsulation_key.encapsulate().unwrap();
+
+        let server_share = [ciphertext.as_ref(), state.key_pair.public.as_bytes()].concat();
+        let server_hello = serde_json::to_vec(&serde_json::json!({
+            "key_exchange": KEY_EXCHANGE,
+            "key_share": BASE64.encode(server_share),
+        }))
+        .unwrap();
+        let body_len = u32::try_from(body.len()).unwrap().to_be_bytes();
+        let server_hello_len = u32::try_from(server_hello.len()).unwrap().to_be_bytes();
         let transcript = Sha256::digest(fixture_context(
-            b"opensecret/transport-v2/session/v1",
-            &[&challenge, &client_public_bytes, server_public_key],
+            b"opensecret/transport-v3/session/v1",
+            &[&body_len, &body, &server_hello_len, &server_hello],
         ));
-        let hkdf = Hkdf::<Sha256>::new(Some(&challenge), shared_secret.as_bytes());
+        let user_data = fixture_context(
+            b"opensecret/transport-v3/session/v1/transcript",
+            &[&transcript],
+        );
+        let shared_secret = [ml_kem_shared.as_ref(), x25519_shared.as_bytes()].concat();
+        let secrets = derive_fixture_session(&challenge, &shared_secret, &transcript);
+        let session_id = fixture_session_id(&secrets);
+        *state.secrets.lock().unwrap() = Some(secrets);
+        Json(serde_json::json!({
+            "version": VERSION,
+            "server_hello": BASE64.encode(server_hello),
+            "session_id": session_id,
+            "expires_in_seconds": SESSION_LIFETIME_SECONDS,
+            "attestation_document": mock_attestation_document(&challenge, user_data),
+        }))
+    }
+
+    fn derive_fixture_session(
+        challenge: &[u8; 32],
+        shared_secret: &[u8],
+        transcript: &[u8],
+    ) -> FixtureSessionSecrets {
+        let hkdf = Hkdf::<Sha256>::new(Some(challenge), shared_secret);
         let mut secrets = FixtureSessionSecrets {
             session_id: [0; 16],
             request_key: [0; 32],
@@ -1425,21 +1825,10 @@ mod tests {
                 secrets.session_id.as_mut_slice(),
             ),
         ] {
-            hkdf.expand(&fixture_context(label, &[&transcript]), output)
+            hkdf.expand(&fixture_context(label, &[transcript]), output)
                 .unwrap();
         }
-        let session_id = fixture_session_id(&secrets);
-        *state.secrets.lock().unwrap() = Some(secrets);
-        Json(serde_json::json!({
-            "version": 2,
-            "session_id": session_id,
-            "expires_in_seconds": 3600,
-            "attestation_document": mock_attestation_document(
-                &challenge,
-                &client_public_bytes,
-                server_public_key,
-            ),
-        }))
+        secrets
     }
 
     fn fixture_record_key(
@@ -1456,9 +1845,10 @@ mod tests {
         key
     }
 
-    fn fixture_json_response(
+    fn fixture_status_json_response(
         secrets: &FixtureSessionSecrets,
         request_id: &[u8; 16],
+        status: u16,
         body: serde_json::Value,
     ) -> Response {
         let key = fixture_record_key(
@@ -1469,7 +1859,7 @@ mod tests {
         );
         let cipher = ChaCha20Poly1305::new((&key).into());
         let metadata = serde_json::to_vec(&serde_json::json!({
-            "status": 200,
+            "status": status,
             "headers": [{"name": "content-type", "value": "application/json"}],
         }))
         .unwrap();
@@ -1500,6 +1890,14 @@ mod tests {
             wire.extend(encrypted);
         }
         ([(header::CONTENT_TYPE, "application/octet-stream")], wire).into_response()
+    }
+
+    fn fixture_json_response(
+        secrets: &FixtureSessionSecrets,
+        request_id: &[u8; 16],
+        body: serde_json::Value,
+    ) -> Response {
+        fixture_status_json_response(secrets, request_id, 200, body)
     }
 
     async fn refresh_then_stall_handler(
@@ -1573,7 +1971,7 @@ mod tests {
         };
         let requests = Arc::clone(&state.requests);
         let app = Router::new()
-            .route("/v2/session", post(session_handler))
+            .route("/v3/session", post(session_handler))
             .route("/v2/request", post(refresh_then_stall_handler))
             .with_state(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1643,18 +2041,20 @@ mod tests {
         );
     }
 
-    #[async_trait::async_trait]
     impl MapleApiCredentialValidator for BlockingCredentialValidator {
-        async fn validate(
-            &self,
-            client: &OpenSecretClient,
-            expected_user_id: &str,
-        ) -> Result<(), String> {
-            self.entered.notify_one();
-            self.release.notified().await;
-            TokenPrefixCredentialValidator
-                .validate(client, expected_user_id)
-                .await
+        fn validate<'a>(
+            &'a self,
+            client: &'a OpenSecretClient,
+            expected_user_id: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                self.entered.notify_one();
+                self.release.notified().await;
+                TokenPrefixCredentialValidator
+                    .validate(client, expected_user_id)
+                    .await
+            })
         }
     }
 
@@ -1671,17 +2071,19 @@ mod tests {
         seen: std::sync::Mutex<Option<ReleaseVerifier>>,
     }
 
-    #[async_trait::async_trait]
     impl MapleApiCredentialValidator for VerifierRecordingValidator {
-        async fn validate(
-            &self,
-            client: &OpenSecretClient,
-            expected_user_id: &str,
-        ) -> Result<(), String> {
-            *self.seen.lock().unwrap() = client.release_verifier().cloned();
-            TokenPrefixCredentialValidator
-                .validate(client, expected_user_id)
-                .await
+        fn validate<'a>(
+            &'a self,
+            client: &'a OpenSecretClient,
+            expected_user_id: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                *self.seen.lock().unwrap() = client.release_verifier().cloned();
+                TokenPrefixCredentialValidator
+                    .validate(client, expected_user_id)
+                    .await
+            })
         }
     }
 
@@ -1971,7 +2373,7 @@ mod tests {
             .await
             .expect_err("cross-account replacement must be rejected");
 
-        assert!(error.contains("different account"));
+        assert!(error.message.contains("different account"));
         let current = state
             .session_for("user-a")
             .await
@@ -2085,5 +2487,383 @@ mod tests {
         release.notify_one();
         assert!(second.await.unwrap().is_err());
         assert!(state.session_for("user-a").await.is_err());
+    }
+
+    type MockRouteResponder = Arc<dyn Fn(&str) -> (u16, serde_json::Value) + Send + Sync>;
+
+    #[derive(Clone)]
+    struct ScriptedV2State {
+        key_pair: Arc<maple_sdk::crypto::KeyPair>,
+        secrets: Arc<StdMutex<Option<FixtureSessionSecrets>>>,
+        responder: MockRouteResponder,
+    }
+
+    async fn scripted_session_handler(
+        State(state): State<ScriptedV2State>,
+        body: Bytes,
+    ) -> Json<serde_json::Value> {
+        const VERSION: u8 = 3;
+        const KEY_EXCHANGE: &str = "X25519MLKEM768";
+        const ML_KEM_PUBLIC_KEY_BYTES: usize = 1184;
+        const X25519_PUBLIC_KEY_BYTES: usize = 32;
+        const SESSION_LIFETIME_SECONDS: u64 = 3600;
+
+        let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(request["version"], VERSION);
+        let challenge: [u8; 32] = BASE64
+            .decode(request["challenge"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let offer = request["key_shares"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|offer| offer["key_exchange"] == KEY_EXCHANGE)
+            .expect("client offers X25519MLKEM768");
+        let client_share = BASE64.decode(offer["key_share"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            client_share.len(),
+            ML_KEM_PUBLIC_KEY_BYTES + X25519_PUBLIC_KEY_BYTES
+        );
+        let (ml_kem_public_key, client_x25519_bytes) =
+            client_share.split_at(ML_KEM_PUBLIC_KEY_BYTES);
+        let client_x25519_bytes: [u8; X25519_PUBLIC_KEY_BYTES] =
+            client_x25519_bytes.try_into().unwrap();
+        let client_x25519_key = maple_sdk::crypto::PublicKey::from(client_x25519_bytes);
+        let x25519_shared =
+            maple_sdk::crypto::derive_shared_secret(&state.key_pair.secret, &client_x25519_key);
+        assert!(x25519_shared.was_contributory());
+        let encapsulation_key =
+            kem::EncapsulationKey::new(&kem::ML_KEM_768, ml_kem_public_key).unwrap();
+        let (ciphertext, ml_kem_shared) = encapsulation_key.encapsulate().unwrap();
+
+        let server_share = [ciphertext.as_ref(), state.key_pair.public.as_bytes()].concat();
+        let server_hello = serde_json::to_vec(&serde_json::json!({
+            "key_exchange": KEY_EXCHANGE,
+            "key_share": BASE64.encode(server_share),
+        }))
+        .unwrap();
+        let body_len = u32::try_from(body.len()).unwrap().to_be_bytes();
+        let server_hello_len = u32::try_from(server_hello.len()).unwrap().to_be_bytes();
+        let transcript = Sha256::digest(fixture_context(
+            b"opensecret/transport-v3/session/v1",
+            &[&body_len, &body, &server_hello_len, &server_hello],
+        ));
+        let user_data = fixture_context(
+            b"opensecret/transport-v3/session/v1/transcript",
+            &[&transcript],
+        );
+        let shared_secret = [ml_kem_shared.as_ref(), x25519_shared.as_bytes()].concat();
+        let secrets = derive_fixture_session(&challenge, &shared_secret, &transcript);
+        let session_id = fixture_session_id(&secrets);
+        *state.secrets.lock().unwrap() = Some(secrets);
+        Json(serde_json::json!({
+            "version": VERSION,
+            "server_hello": BASE64.encode(server_hello),
+            "session_id": session_id,
+            "expires_in_seconds": SESSION_LIFETIME_SECONDS,
+            "attestation_document": mock_attestation_document(&challenge, user_data),
+        }))
+    }
+
+    async fn scripted_request_handler(
+        State(state): State<ScriptedV2State>,
+        body: Bytes,
+    ) -> Response {
+        let secrets = state.secrets.lock().unwrap().clone().unwrap();
+        let request_id: [u8; 16] = body[..16].try_into().unwrap();
+        let key = fixture_record_key(
+            &secrets.request_key,
+            b"opensecret/transport-v2/request-subkey/v1",
+            &secrets.session_id,
+            &request_id,
+        );
+        let aad = fixture_context(
+            b"opensecret/transport-v2/request-record/v1",
+            &[&secrets.session_id, &request_id],
+        );
+        let plaintext = ChaCha20Poly1305::new((&key).into())
+            .decrypt(
+                (&[0; 12]).into(),
+                Payload {
+                    msg: &body[16..],
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        let metadata_length = u32::from_be_bytes(plaintext[..4].try_into().unwrap()) as usize;
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&plaintext[4..4 + metadata_length]).unwrap();
+        let target = metadata["target"].as_str().unwrap();
+        let (status, response_body) = (state.responder)(target);
+        fixture_status_json_response(&secrets, &request_id, status, response_body)
+    }
+
+    fn timing_jwt(exp: i64) -> String {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let header = URL_SAFE_NO_PAD.encode(b"{}");
+        let payload = URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{exp}}}"#));
+        format!("{header}.{payload}.sig")
+    }
+
+    async fn scripted_session(
+        access_token: String,
+        refresh_token: Option<String>,
+        responder: MockRouteResponder,
+    ) -> (
+        Arc<MapleApiSession>,
+        Arc<RecordingEventSink>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let state = ScriptedV2State {
+            key_pair: Arc::new(maple_sdk::crypto::generate_key_pair()),
+            secrets: Arc::new(StdMutex::new(None)),
+            responder,
+        };
+        let app = Router::new()
+            .route("/v3/session", post(scripted_session_handler))
+            .route("/v2/request", post(scripted_request_handler))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = Arc::new(OpenSecretClient::new(api_url.clone()).unwrap());
+        client.set_tokens(access_token, refresh_token).unwrap();
+        client.perform_attestation_handshake().await.unwrap();
+        let sink = Arc::new(RecordingEventSink::default());
+        let session = Arc::new(
+            MapleApiSession::new(
+                sink.clone(),
+                "user-a".to_string(),
+                account_scope("user-a").unwrap(),
+                "native-test-instance".to_string(),
+                api_url,
+                client,
+            )
+            .unwrap(),
+        );
+        (session, sink, server)
+    }
+
+    #[tokio::test]
+    async fn preflight_refresh_401_preserves_unauthorized_instead_of_missing_token() {
+        let responder: MockRouteResponder = Arc::new(|target| match target {
+            "/refresh" => (401, serde_json::json!({"error": "revoked"})),
+            other => panic!("unexpected target after 401 refresh: {other}"),
+        });
+
+        // Each call starts with an expired access token so the SDK runs a
+        // preflight `/refresh`, receives 401, and clears its local tokens.
+        // `record_refresh` must not mask `Unauthorized` with "access token is missing".
+        let (session, _sink, server) =
+            scripted_session(timing_jwt(0), Some("r0".into()), Arc::clone(&responder)).await;
+        assert_eq!(
+            session.list_sessions().await.unwrap_err(),
+            MapleAccountError::Unauthorized
+        );
+        server.abort();
+
+        let (session, _sink, server) =
+            scripted_session(timing_jwt(0), Some("r0".into()), Arc::clone(&responder)).await;
+        assert_eq!(
+            session
+                .revoke_session(uuid::Uuid::new_v4())
+                .await
+                .unwrap_err(),
+            MapleAccountError::Unauthorized
+        );
+        server.abort();
+
+        let (session, _sink, server) =
+            scripted_session(timing_jwt(0), Some("r0".into()), Arc::clone(&responder)).await;
+        assert_eq!(
+            session.revoke_other_sessions(false).await.unwrap_err(),
+            MapleAccountError::Unauthorized
+        );
+        server.abort();
+
+        let (session, _sink, server) =
+            scripted_session(timing_jwt(0), Some("r0".into()), responder).await;
+        assert_eq!(
+            session.delete_api_key("my-key").await.unwrap_err(),
+            MapleAccountError::Unauthorized
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn endpoint_401_on_sessions_preserves_unauthorized_even_when_tokens_clear() {
+        let responder: MockRouteResponder = Arc::new(|target| match target {
+            "/v1/sessions" | "/refresh" => (401, serde_json::json!({"error": "revoked"})),
+            t if t.starts_with("/v1/sessions/") && t.ends_with("/revoke") => {
+                (401, serde_json::json!({"error": "revoked"}))
+            }
+            other => panic!("unexpected target: {other}"),
+        });
+
+        let (session, _sink, server) = scripted_session(
+            timing_jwt(4_102_444_800),
+            Some("r0".into()),
+            Arc::clone(&responder),
+        )
+        .await;
+        assert_eq!(
+            session.list_sessions().await.unwrap_err(),
+            MapleAccountError::Unauthorized
+        );
+        server.abort();
+
+        let (session, _sink, server) =
+            scripted_session(timing_jwt(4_102_444_800), Some("r0".into()), responder).await;
+        assert_eq!(
+            session
+                .revoke_session(uuid::Uuid::new_v4())
+                .await
+                .unwrap_err(),
+            MapleAccountError::Unauthorized
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn preflight_refresh_before_transient_503_still_reconciles_rotated_tokens() {
+        let responder: MockRouteResponder = Arc::new(|target| match target {
+            "/refresh" => (
+                200,
+                serde_json::json!({
+                    "access_token": "fresh_access",
+                    "refresh_token": "fresh_refresh",
+                }),
+            ),
+            "/v1/sessions" => (503, serde_json::json!({"error": "temporarily unavailable"})),
+            other => panic!("unexpected target: {other}"),
+        });
+
+        let (session, sink, server) =
+            scripted_session(timing_jwt(0), Some("r0".into()), responder).await;
+        assert_eq!(
+            session.list_sessions().await.unwrap_err(),
+            MapleAccountError::Status(503)
+        );
+        assert_eq!(
+            sink.tokens.lock().unwrap().as_slice(),
+            &[(
+                "fresh_access".to_string(),
+                Some("fresh_refresh".to_string())
+            )]
+        );
+        server.abort();
+    }
+
+    struct RotatingFailureValidator {
+        error: String,
+        entered: Option<Arc<Notify>>,
+        release: Option<Arc<Notify>>,
+    }
+
+    impl MapleApiCredentialValidator for RotatingFailureValidator {
+        fn validate<'a>(
+            &'a self,
+            client: &'a OpenSecretClient,
+            expected_user_id: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                client
+                    .set_tokens(
+                        format!("{expected_user_id}|access-r1"),
+                        Some(format!("{expected_user_id}|refresh-r1")),
+                    )
+                    .map_err(map_sdk_error)?;
+                if let Some(entered) = &self.entered {
+                    entered.notify_one();
+                }
+                if let Some(release) = &self.release {
+                    release.notified().await;
+                }
+                Err(self.error.clone())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn set_auth_detailed_captures_rotated_tokens_on_transient_error_unless_cleared() {
+        // Transient 503 after refresh R0 -> R1 returns rotated tokens.
+        let transient_state = MapleApiAuthState::with_validator(
+            Arc::new(RotatingFailureValidator {
+                error: map_sdk_error(maple_sdk::Error::Api {
+                    status: 503,
+                    message: "unavailable".into(),
+                }),
+                entered: None,
+                release: None,
+            }),
+            test_release_verifier(),
+        );
+        let err = transient_state
+            .set_auth_detailed(
+                Arc::new(RecordingEventSink::default()),
+                auth_request("user-a", "access-r0"),
+            )
+            .await
+            .unwrap_err();
+        assert!(!is_auth_rejection(&err.message));
+        let rotated = err
+            .rotated_tokens
+            .expect("transient error must return rotated tokens");
+        assert_eq!(rotated.access_token, "user-a|access-r1");
+        assert_eq!(rotated.refresh_token.as_deref(), Some("user-a|refresh-r1"));
+
+        // Auth rejection must NOT return rotated tokens.
+        let rejected_state = MapleApiAuthState::with_validator(
+            Arc::new(RotatingFailureValidator {
+                error: AUTH_REJECTED_MESSAGE.to_string(),
+                entered: None,
+                release: None,
+            }),
+            test_release_verifier(),
+        );
+        let err = rejected_state
+            .set_auth_detailed(
+                Arc::new(RecordingEventSink::default()),
+                auth_request("user-a", "access-r0"),
+            )
+            .await
+            .unwrap_err();
+        assert!(is_auth_rejection(&err.message));
+        assert!(err.rotated_tokens.is_none());
+
+        // Concurrent clear_auth (clear_epoch bump) suppresses rotated tokens.
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let cleared_state = Arc::new(MapleApiAuthState::with_validator(
+            Arc::new(RotatingFailureValidator {
+                error: map_sdk_error(maple_sdk::Error::Api {
+                    status: 503,
+                    message: "unavailable".into(),
+                }),
+                entered: Some(Arc::clone(&entered)),
+                release: Some(Arc::clone(&release)),
+            }),
+            test_release_verifier(),
+        ));
+        let setter_state = Arc::clone(&cleared_state);
+        let setter = tokio::spawn(async move {
+            setter_state
+                .set_auth_detailed(
+                    Arc::new(RecordingEventSink::default()),
+                    auth_request("user-a", "access-r0"),
+                )
+                .await
+        });
+        entered.notified().await;
+        cleared_state.clear_auth("user-a").await.unwrap();
+        release.notify_one();
+        let err = setter.await.unwrap().unwrap_err();
+        assert!(
+            err.rotated_tokens.is_none(),
+            "concurrent clear_auth must prevent returning rotated tokens"
+        );
     }
 }

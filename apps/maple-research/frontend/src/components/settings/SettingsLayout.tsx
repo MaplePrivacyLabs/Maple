@@ -33,11 +33,9 @@ import {
   useSettingsNavigationLock,
   useSettingsNavigationLockState
 } from "@/contexts/SettingsNavigationLockContext";
-import { resetWorkspaceModePreference } from "@/services/workspaceModePreference";
+import { SettingsSignOutContext } from "@/contexts/SettingsSignOutContext";
 import { beginAllChatRuntimeDeletionFence } from "@/services/chatRuntimeDeletionFence";
 import { assertChatAccountCredential } from "@/services/chatAccountCredential";
-import { FEATURE_FLAGS } from "@/services/flags";
-import { useFeatureFlag } from "@/services/useFeatureFlag";
 import { useBillingState } from "@/state/useLocalState";
 import type { TeamStatus } from "@/types/team";
 import { getTeamSeatMismatch } from "@/utils/teamSeats";
@@ -226,8 +224,6 @@ function SettingsLayoutContent() {
     enabled: !!os.auth.user && isTeamPlan
   });
 
-  const usagePageEnabled = useFeatureFlag(os.auth.user?.user.id, FEATURE_FLAGS.USAGE_PAGE) === true;
-
   if (os.auth.loading || !os.auth.user) {
     return null;
   }
@@ -248,9 +244,7 @@ function SettingsLayoutContent() {
       label: "Plan",
       items: [
         { label: "Billing", to: "/settings/billing", icon: CreditCard },
-        ...(usagePageEnabled
-          ? [{ label: "Usage", to: "/settings/usage" as const, icon: BarChart3 }]
-          : []),
+        { label: "Usage", to: "/settings/usage" as const, icon: BarChart3 },
         ...(isTeamPlan
           ? [
               {
@@ -319,7 +313,6 @@ function SettingsLayoutContent() {
       assertChatAccountCredential(userId);
       await os.signOut();
       signedOut = true;
-      resetWorkspaceModePreference();
       queryClient.clear();
       await router.invalidate();
       await router.navigate({ to: "/" });
@@ -484,7 +477,9 @@ function SettingsLayoutContent() {
             <p className="text-sm font-semibold">Settings</p>
           </div>
         )}
-        <Outlet />
+        <SettingsSignOutContext.Provider value={{ signOut, isSigningOut }}>
+          <Outlet />
+        </SettingsSignOutContext.Provider>
       </main>
     </div>
   );

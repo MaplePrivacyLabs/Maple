@@ -154,6 +154,8 @@ pub enum Method {
     EndQueuedMessageEdit,
     SendMessage,
     SendOutcome,
+    /// Only sent to a host advertising `task_settings_v1`.
+    ResolveSend,
     CancelRun,
     AvailableModelIds,
     ModelCatalogEntry,
@@ -172,6 +174,10 @@ pub enum Method {
     SetSessionWebEnabled,
     /// Only sent to a host advertising `permission_modes_v1`.
     SetSessionPermissionMode,
+    /// Only sent to a host advertising `task_settings_v1`.
+    UpdateTaskSettings,
+    /// Only sent to a host advertising `task_settings_v1`.
+    ResolveTaskSettingsChange,
     CompactSession,
     SessionSubagents,
     CancelExternalAgent,
@@ -220,6 +226,9 @@ impl Method {
                 | Self::CreateProjectFolder
                 | Self::CreateScratchProject
                 | Self::RecentProjectRoots
+                | Self::UpdateTaskSettings
+                | Self::ResolveTaskSettingsChange
+                | Self::ResolveSend
         ) {
             256 * 1024
         } else if matches!(
@@ -434,12 +443,14 @@ mod tests {
             "change_password",
             "create_api_key",
             "delete_api_key",
+            "list_account_sessions",
+            "revoke_account_session",
+            "revoke_other_account_sessions",
             "account",
             "plan_usage",
             "billing_status",
             "start_checkout",
             "api_credit_balance",
-            "usage_page_enabled",
             "usage_summary",
             "usage_requests",
             "usage_prices",
@@ -452,6 +463,19 @@ mod tests {
             "stop",
             "remote_enable",
             "remote_set_name",
+            "sandbox_feature_enabled",
+            "sandbox_provider_status",
+            "sandbox_exe_init_key",
+            "sandbox_exe_save_token",
+            "sandbox_tinfoil_save_api_key",
+            "sandbox_tinfoil_oauth_start",
+            "sandbox_tinfoil_export_recovery",
+            "sandbox_tinfoil_import_recovery",
+            "sandbox_provider_verify",
+            "sandbox_provider_disconnect",
+            "sandbox_list",
+            "sandbox_create",
+            "sandbox_action",
             "migrate_project_names",
             "save_settings",
             "update_settings",
@@ -506,9 +530,12 @@ mod tests {
         for name in [
             "send_message",
             "send_outcome",
+            "resolve_send",
             "cancel_run",
             "answer_question",
             "set_session_permission_mode",
+            "update_task_settings",
+            "resolve_task_settings_change",
             "set_thinking_level",
             "rename_project_root",
             "browse_project_folders",

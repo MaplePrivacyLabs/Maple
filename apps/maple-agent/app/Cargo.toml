@@ -18,6 +18,7 @@ default = ["desktop", "acp", "proxy"]
 # The gpui window. Without it the binary is headless and needs no display
 # libraries; only `acp` and `proxy` modes remain.
 desktop = [
+    "dep:maple-agent-updater",
     "dep:fluent-bundle",
     "dep:unic-langid",
     "dep:sys-locale",
@@ -31,7 +32,6 @@ desktop = [
     "dep:pulldown-cmark",
     "dep:cpal",
     "dep:rodio",
-    "dep:notify",
     "dep:spellbook",
     "dep:wayland-client",
     "dep:tray-icon",
@@ -53,7 +53,7 @@ sys-locale = { version = "0.3", optional = true }
 dirs = "6"
 maple-agent = { path = "../crates/maple-agent", default-features = false }
 maple-billing = { path = "../crates/maple-billing" }
-maple-agent-updater = { path = "../crates/maple-agent-updater" }
+maple-agent-updater = { path = "../crates/maple-agent-updater", optional = true }
 # gpui is pinned to one Zed commit; crates.io 0.2.2 is older than it.
 # `stacker` keeps gpui growing the stack under deep element trees, which it
 # did unconditionally before this revision. `profiler` keeps gpui's frame
@@ -86,7 +86,6 @@ unicode-segmentation = { version = "1", optional = true }
 pulldown-cmark = { version = "0.13.6", default-features = false, optional = true }
 cpal = { version = "0.17", optional = true }
 rodio = { version = "0.22", default-features = false, features = ["playback", "wav"], optional = true }
-notify = { version = "8", optional = true }
 spellbook = { version = "0.4", optional = true }
 chrono = { workspace = true }
 # The IANA zone the Usage page asks billing to bucket days in.

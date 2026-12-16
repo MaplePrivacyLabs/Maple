@@ -1,9 +1,9 @@
-//! Settings → Usage for accounts with the `usage_page` flag: under the plan
-//! card every account sees (`billing.rs`), credits against the allowance
-//! and where the pace leads, then the web app's Usage page in Maple Work: a
-//! chosen range by day, model and app, the last twelve months, recent
-//! requests and current model prices. The billing API and the arithmetic
-//! (`usage/model.rs`) are the web page's, so both show the same numbers.
+//! Settings → Usage for plans with credits: under the plan card every
+//! account sees (`billing.rs`), credits against the allowance and where the
+//! pace leads, then the web app's Usage page in Maple Work: a chosen range by
+//! day, model and app, the last twelve months, recent requests and current
+//! model prices. The billing API and the arithmetic (`usage/model.rs`) are the
+//! web page's, so both show the same numbers.
 
 mod chart;
 mod explorer;
@@ -65,12 +65,6 @@ struct RequestsState {
 }
 
 pub(super) struct UsageState {
-    /// The account's `usage_page` flag; `None` until it is known.
-    pub(super) enabled: Option<bool>,
-    flag_loading: bool,
-    /// The last flag read failed, so `enabled` is a fail-closed `false`
-    /// that the next billing load asks again.
-    flag_failed: bool,
     /// IANA zone the history is bucketed in.
     tz: String,
     pub(super) range: UsageRange,
@@ -95,9 +89,6 @@ pub(super) struct UsageState {
 impl UsageState {
     pub(super) fn new() -> Self {
         Self {
-            enabled: None,
-            flag_loading: false,
-            flag_failed: false,
             tz: iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".into()),
             range: UsageRange::Last30Days,
             metric: Metric::Credits,
@@ -115,10 +106,9 @@ impl UsageState {
         }
     }
 
-    /// The full page shows for flagged accounts on a plan with credits.
+    /// The full page shows for accounts on a plan with credits.
     pub(super) fn shows_insights(&self, status: Option<&crate::billing::BillingStatus>) -> bool {
-        self.enabled == Some(true)
-            && status.is_some_and(|status| model::plan_kind(status) != PlanKind::Free)
+        status.is_some_and(|status| model::plan_kind(status) != PlanKind::Free)
     }
 
     /// The selected range's last load failed and no retry is running.
@@ -176,48 +166,10 @@ impl UsageData {
 }
 
 impl SettingsScreen {
-    /// Ask whether this account sees the full page: once, or again after a
-    /// failed read.
-    pub(super) fn load_usage_flag(&mut self, cx: &mut Context<Self>) {
-        if self.usage.flag_loading || (self.usage.enabled.is_some() && !self.usage.flag_failed) {
-            return;
-        }
-        self.usage.flag_loading = true;
-        let backend = self.backend.clone();
-        let user_id = self.user_id.clone();
-        self.call_presented(
-            async move {
-                backend
-                    .call_presented::<bool>("usage_page_enabled", (&user_id,))
-                    .await
-            },
-            cx,
-            |this, result, cx| this.usage_flag_loaded(result.ok(), cx),
-        );
-    }
-
-    /// The flag read finished; `None` is a failed read, which stays off.
-    fn usage_flag_loaded(&mut self, enabled: Option<bool>, cx: &mut Context<Self>) {
-        self.usage.flag_loading = false;
-        self.usage.flag_failed = enabled.is_none();
-        self.usage.enabled = Some(enabled.unwrap_or(false));
-        // A billing status still on its way loads the page when it lands,
-        // with the plan window it brings; loading here as well would fetch
-        // everything twice.
-        if !self.usage.flag_failed
-            && self.section == Section::Usage
-            && self.billing.status_pending == 0
-        {
-            self.load_usage(cx);
-        }
-        self.usage_changed(cx);
-    }
-
-    /// Fetch the history, recent requests and prices for the page. Needs
-    /// the flag and billing status; runs again when either arrives.
+    /// Fetch the history, recent requests and prices for the page once billing
+    /// status confirms a plan with credits.
     pub(super) fn load_usage(&mut self, cx: &mut Context<Self>) {
         if !self.usage.shows_insights(self.billing.status.as_ref()) {
-            self.load_usage_flag(cx);
             return;
         }
         self.load_usage_summary(cx);
@@ -669,11 +621,9 @@ mod tests {
         });
         cx.simulate_resize(gpui::size(px(1280.), px(2400.)));
         cx.update(|window, _| window.activate_window());
-        // The test backend has no session: the flag and billing loads fail
-        // here, before the test sets its own state.
-        settle(&settings, cx, |this| {
-            this.billing.status_error.is_some() && !this.usage.flag_loading
-        });
+        // The test backend has no session: the billing load fails here, before
+        // the test sets its own state.
+        settle(&settings, cx, |this| this.billing.status_error.is_some());
         (settings, cx)
     }
 
@@ -731,22 +681,16 @@ mod tests {
     }
 
     #[gpui::test]
-    fn history_shows_for_flagged_accounts_and_metric_changes_keep_valid_splits(
+    fn history_shows_for_paid_accounts_and_metric_changes_keep_valid_splits(
         cx: &mut TestAppContext,
     ) {
         let (settings, cx) = usage_window(cx);
         let today = chrono::Local::now().date_naive();
         let start = today - Days::new(3);
         settings.update(cx, |this, cx| {
-            assert_eq!(this.usage.enabled, Some(false), "no session, no flag");
             this.billing.status = Some(BillingStatus {
-                is_subscribed: true,
-                product_name: Some("Pro".into()),
-                total_tokens: Some(20_000),
-                used_tokens: Some(240),
-                usage_period_start: Some(format!("{start}T12:00:00Z")),
-                usage_reset_date: Some(format!("{}T12:00:00Z", start + Days::new(30))),
-                api_credit_balance: Some(1_000),
+                is_subscribed: false,
+                product_name: Some("Free".into()),
                 ..BillingStatus::default()
             });
             this.plan = crate::billing::PlanUsage::from_status(
@@ -776,11 +720,25 @@ mod tests {
         assert!(
             cx.debug_bounds("usage-total-credits").is_none()
                 && cx.debug_bounds("usage-plan-details").is_none(),
-            "without the flag, Usage keeps the plan summary"
+            "Free accounts keep the plan summary"
         );
 
         settings.update(cx, |this, cx| {
-            this.usage.enabled = Some(true);
+            this.billing.status = Some(BillingStatus {
+                is_subscribed: true,
+                product_name: Some("Pro".into()),
+                total_tokens: Some(20_000),
+                used_tokens: Some(240),
+                usage_period_start: Some(format!("{start}T12:00:00Z")),
+                usage_reset_date: Some(format!("{}T12:00:00Z", start + Days::new(30))),
+                api_credit_balance: Some(1_000),
+                ..BillingStatus::default()
+            });
+            this.plan = crate::billing::PlanUsage::from_status(
+                this.billing.status.as_ref().expect("status"),
+                chrono::Local::now(),
+            );
+            this.rebuild_usage_data();
             cx.notify();
         });
         cx.run_until_parked();
@@ -855,20 +813,6 @@ mod tests {
         let (settings, cx) = usage_window(cx);
         let today = chrono::Local::now().date_naive();
         settings.update(cx, |this, cx| {
-            // The flag read failed at open: the page stays thin, and the next
-            // billing load asks again.
-            assert!(this.usage.flag_failed);
-            this.load_usage_flag(cx);
-            assert!(this.usage.flag_loading, "a failed flag read is retried");
-        });
-        settle(&settings, cx, |this| !this.usage.flag_loading);
-        settings.update(cx, |this, cx| {
-            assert_eq!(this.usage.enabled, Some(false));
-            this.usage.enabled = Some(true);
-            this.usage.flag_failed = false;
-            this.load_usage_flag(cx);
-            assert!(!this.usage.flag_loading, "a known flag is not asked again");
-
             this.billing.status = Some(BillingStatus {
                 is_subscribed: true,
                 product_name: Some("Pro".into()),
@@ -961,8 +905,6 @@ mod tests {
             ..BillingStatus::default()
         };
         settings.update(cx, |this, _| {
-            this.usage.enabled = Some(true);
-            this.usage.flag_failed = false;
             this.billing.status = Some(status(2_400, "Pro"));
             // A plan reading from an older, separate load.
             this.plan =
@@ -992,7 +934,7 @@ mod tests {
 
             assert!(
                 !this.usage.shows_insights(Some(&status(0, "Free"))),
-                "Free keeps the plan summary even with the flag"
+                "Free keeps the plan summary"
             );
         });
     }
@@ -1011,8 +953,6 @@ mod tests {
             ..BillingStatus::default()
         };
         settings.update(cx, |this, _| {
-            this.usage.enabled = Some(true);
-            this.usage.flag_failed = false;
             let mut pace = |used, credits| {
                 this.billing.status = Some(status(used, credits));
                 this.rebuild_usage_data();
@@ -1030,9 +970,8 @@ mod tests {
             assert!(ahead_covered.contains("your own Extra credits cover your usage"));
         });
     }
-    /// The flag and the billing status arrive in either order on a visit;
-    /// together they fetch the history once, and a status load that failed
-    /// does not fetch it again.
+    /// A successful status load fetches the history once, and a failed status
+    /// load leaves the running fetch alone.
     #[gpui::test]
     fn a_visit_fetches_the_history_once(cx: &mut TestAppContext) {
         let (settings, cx) = usage_window(cx);
@@ -1045,21 +984,12 @@ mod tests {
             });
             let fetched = this.usage.summary_seq;
 
-            // The flag lands while the status is still on its way.
-            this.billing.status_pending = 1;
-            this.usage_flag_loaded(Some(true), cx);
-            assert_eq!(this.usage.summary_seq, fetched, "the status will load it");
-            this.billing.status_pending = 0;
             this.usage_status_loaded(true, cx);
             assert_eq!(this.usage.summary_seq, fetched + 1);
 
             // A failed status load leaves the running fetch alone.
             this.usage_status_loaded(false, cx);
             assert_eq!(this.usage.summary_seq, fetched + 1);
-
-            // With no status load in flight, the flag loads the page itself.
-            this.usage_flag_loaded(Some(true), cx);
-            assert_eq!(this.usage.summary_seq, fetched + 2);
         });
     }
 }

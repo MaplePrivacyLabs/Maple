@@ -1,23 +1,19 @@
+use crate::bounded_ttl_cache::BoundedTtlCache;
+use crate::http_client::{read_body_limited, BodyReadError};
 use reqwest::StatusCode;
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::RwLock;
 use url::Url;
 use uuid::Uuid;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const USER_FLAGS_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
-const RESPONSES_COMPACTION_REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
-const RESPONSES_COMPACTION_CACHE_TTL: Duration = Duration::from_secs(30);
-
-// Keep canonical feature-flag keys together so callers do not duplicate
-// externally configured identifiers.
-#[allow(dead_code)]
-pub const AGENT_FEATURE_FLAG_KEY: &str = "agent";
-pub const RESPONSES_COMPACTION_FEATURE_FLAG_KEY: &str = "responses_compaction";
+const USER_FLAGS_CACHE_MAX_ENTRIES: usize = 10_000;
+const MAX_FLAGS_RESPONSE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum OsFlagsError {
@@ -26,6 +22,9 @@ pub enum OsFlagsError {
 
     #[error("HTTP request failed: {0}")]
     Request(#[from] reqwest::Error),
+
+    #[error("Invalid response: {0}")]
+    InvalidResponse(String),
 
     #[error("Service error: {status} - {message}")]
     Service { status: StatusCode, message: String },
@@ -43,9 +42,6 @@ pub struct OsFlagsClient {
     base_url: Url,
     api_key: Option<Arc<String>>,
     cache: UserFlagsCache,
-    // A generic evaluation of the same key must not extend this rollout's
-    // shorter decision lifetime. Keep its entries independently scoped.
-    responses_compaction_cache: UserFlagsCache,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -54,15 +50,9 @@ struct UserFlagsCacheKey {
     keys: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone)]
-struct UserFlagsCacheEntry {
-    response: UserFlagsResponse,
-    expires_at: Instant,
-}
-
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct UserFlagsCache {
-    inner: Arc<RwLock<HashMap<UserFlagsCacheKey, UserFlagsCacheEntry>>>,
+    inner: Arc<Mutex<BoundedTtlCache<UserFlagsCacheKey, UserFlagsResponse>>>,
     ttl: Duration,
 }
 
@@ -77,49 +67,43 @@ impl UserFlagsCacheKey {
 
 impl Default for UserFlagsCache {
     fn default() -> Self {
-        Self {
-            inner: Arc::new(RwLock::new(HashMap::new())),
-            ttl: USER_FLAGS_CACHE_TTL,
-        }
+        Self::with_capacity(
+            NonZeroUsize::new(USER_FLAGS_CACHE_MAX_ENTRIES).expect("cache capacity is non-zero"),
+            USER_FLAGS_CACHE_TTL,
+        )
     }
 }
 
 impl UserFlagsCache {
-    fn new(ttl: Duration) -> Self {
+    fn with_capacity(capacity: NonZeroUsize, ttl: Duration) -> Self {
         Self {
-            inner: Arc::new(RwLock::new(HashMap::new())),
+            inner: Arc::new(Mutex::new(BoundedTtlCache::new(capacity, ttl))),
             ttl,
         }
     }
 
-    async fn get(&self, key: &UserFlagsCacheKey) -> Option<UserFlagsResponse> {
-        let now = Instant::now();
-        {
-            let inner = self.inner.read().await;
-            let entry = inner.get(key)?;
-            if entry.expires_at > now {
-                return Some(entry.response.clone());
-            }
-        }
-
-        let mut inner = self.inner.write().await;
-        if inner.get(key).is_some_and(|entry| entry.expires_at <= now) {
-            inner.remove(key);
-        }
-        None
+    #[cfg(test)]
+    fn new(ttl: Duration) -> Self {
+        Self::with_capacity(
+            NonZeroUsize::new(USER_FLAGS_CACHE_MAX_ENTRIES).expect("cache capacity is non-zero"),
+            ttl,
+        )
     }
 
-    async fn insert(&self, key: UserFlagsCacheKey, response: UserFlagsResponse) {
-        let now = Instant::now();
-        let mut inner = self.inner.write().await;
-        evict_expired(&mut inner, now);
-        inner.insert(
-            key,
-            UserFlagsCacheEntry {
-                response,
-                expires_at: now + self.ttl,
-            },
-        );
+    fn get(&self, key: &UserFlagsCacheKey) -> Option<UserFlagsResponse> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.get_live_at(key, Instant::now()).cloned()
+    }
+
+    fn insert(&self, key: UserFlagsCacheKey, response: UserFlagsResponse) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.insert_evicting_at(key, response, Instant::now());
     }
 }
 
@@ -129,6 +113,8 @@ impl OsFlagsClient {
         let base_url = Url::parse(&base_url)?;
 
         let client = crate::http_client::client_builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .timeout(REQUEST_TIMEOUT)
             .connect_timeout(CONNECT_TIMEOUT)
             .pool_max_idle_per_host(100)
@@ -140,7 +126,6 @@ impl OsFlagsClient {
             base_url,
             api_key: api_key.map(Arc::new),
             cache: UserFlagsCache::default(),
-            responses_compaction_cache: UserFlagsCache::new(RESPONSES_COMPACTION_CACHE_TTL),
         })
     }
 
@@ -149,40 +134,8 @@ impl OsFlagsClient {
         user_uuid: Uuid,
         keys: Option<&[&str]>,
     ) -> Result<UserFlagsResponse, OsFlagsError> {
-        self.get_user_flags_with_cache(user_uuid, keys, &self.cache, REQUEST_TIMEOUT)
-            .await
-    }
-
-    /// A bounded admission-time decision for Responses compaction. This does
-    /// not change the established policy for any other feature-flag consumer.
-    pub(crate) async fn get_responses_compaction_flag(
-        &self,
-        user_uuid: Uuid,
-    ) -> Result<Option<bool>, OsFlagsError> {
-        let keys = [RESPONSES_COMPACTION_FEATURE_FLAG_KEY];
-        let response = self
-            .get_user_flags_with_cache(
-                user_uuid,
-                Some(&keys),
-                &self.responses_compaction_cache,
-                RESPONSES_COMPACTION_REQUEST_TIMEOUT,
-            )
-            .await?;
-        Ok(response
-            .flags
-            .get(RESPONSES_COMPACTION_FEATURE_FLAG_KEY)
-            .copied())
-    }
-
-    async fn get_user_flags_with_cache(
-        &self,
-        user_uuid: Uuid,
-        keys: Option<&[&str]>,
-        cache: &UserFlagsCache,
-        request_timeout: Duration,
-    ) -> Result<UserFlagsResponse, OsFlagsError> {
         let cache_key = UserFlagsCacheKey::new(user_uuid, keys);
-        if let Some(response) = cache.get(&cache_key).await {
+        if let Some(response) = self.cache.get(&cache_key) {
             return Ok(response);
         }
 
@@ -199,7 +152,7 @@ impl OsFlagsClient {
             }
         }
 
-        let mut req = self.client.get(url).timeout(request_timeout);
+        let mut req = self.client.get(url);
         if let Some(api_key) = &self.api_key {
             req = req.bearer_auth(api_key.as_str());
         }
@@ -208,21 +161,23 @@ impl OsFlagsClient {
         let status = resp.status();
 
         if status.is_success() {
-            let response = resp.json::<UserFlagsResponse>().await?;
-            cache.insert(cache_key, response.clone()).await;
+            let body = read_body_limited(resp, MAX_FLAGS_RESPONSE_BYTES)
+                .await
+                .map_err(|err| match err {
+                    BodyReadError::Transport(e) => OsFlagsError::Request(e),
+                    BodyReadError::TooLarge { max_bytes } => OsFlagsError::InvalidResponse(
+                        format!("os-flags response exceeds {max_bytes} bytes"),
+                    ),
+                })?;
+            let response = serde_json::from_slice::<UserFlagsResponse>(&body)
+                .map_err(|_| OsFlagsError::InvalidResponse("invalid os-flags JSON".to_owned()))?;
+            self.cache.insert(cache_key, response.clone());
             Ok(response)
         } else {
-            let text = resp.text().await.unwrap_or_default();
-            let message = serde_json::from_str::<serde_json::Value>(&text)
-                .ok()
-                .and_then(|v| {
-                    v.get("error")
-                        .and_then(|e| e.as_str())
-                        .map(ToOwned::to_owned)
-                })
-                .unwrap_or(text);
-
-            Err(OsFlagsError::Service { status, message })
+            Err(OsFlagsError::Service {
+                status,
+                message: format!("os-flags returned HTTP {}", status.as_u16()),
+            })
         }
     }
 
@@ -249,10 +204,6 @@ impl std::fmt::Debug for OsFlagsClient {
             .field("base_url", &self.base_url)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("cache_ttl", &self.cache.ttl)
-            .field(
-                "responses_compaction_cache_ttl",
-                &self.responses_compaction_cache.ttl,
-            )
             .finish()
     }
 }
@@ -271,10 +222,6 @@ fn normalize_keys(keys: Option<&[&str]>) -> Option<Vec<String>> {
     keys.sort_unstable();
     keys.dedup();
     Some(keys)
-}
-
-fn evict_expired(inner: &mut HashMap<UserFlagsCacheKey, UserFlagsCacheEntry>, now: Instant) {
-    inner.retain(|_, entry| entry.expires_at > now);
 }
 
 #[cfg(test)]
@@ -326,44 +273,6 @@ mod tests {
             "flags": { (TEST_FLAG_KEY): true }
         }))
         .into_response()
-    }
-
-    async fn changing_compaction_flag(
-        Path(user_uuid): Path<Uuid>,
-        Query(query): Query<HashMap<String, String>>,
-        State(state): State<FlagServerState>,
-    ) -> Json<serde_json::Value> {
-        assert_eq!(
-            query.get("keys").map(String::as_str),
-            Some(RESPONSES_COMPACTION_FEATURE_FLAG_KEY)
-        );
-        let call = state.calls.fetch_add(1, Ordering::SeqCst);
-        Json(json!({
-            "user_uuid": user_uuid,
-            "flags": { (RESPONSES_COMPACTION_FEATURE_FLAG_KEY): call > 0 }
-        }))
-    }
-
-    async fn transient_compaction_error(
-        Path(user_uuid): Path<Uuid>,
-        State(state): State<FlagServerState>,
-    ) -> Response {
-        if state.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        }
-        Json(json!({
-            "user_uuid": user_uuid,
-            "flags": { (RESPONSES_COMPACTION_FEATURE_FLAG_KEY): true }
-        }))
-        .into_response()
-    }
-
-    async fn slow_compaction_flag(Path(user_uuid): Path<Uuid>) -> Json<serde_json::Value> {
-        tokio::time::sleep(Duration::from_millis(1250)).await;
-        Json(json!({
-            "user_uuid": user_uuid,
-            "flags": { (RESPONSES_COMPACTION_FEATURE_FLAG_KEY): true }
-        }))
     }
 
     async fn spawn_flag_server(
@@ -418,11 +327,129 @@ mod tests {
         let user_uuid = Uuid::new_v4();
         let key = UserFlagsCacheKey::new(user_uuid, Some(&["flag_a"]));
 
-        cache.insert(key.clone(), response(user_uuid)).await;
-        assert!(cache.get(&key).await.is_some());
+        cache.insert(key.clone(), response(user_uuid));
+        assert!(cache.get(&key).is_some());
 
         tokio::time::sleep(Duration::from_millis(10)).await;
-        assert!(cache.get(&key).await.is_none());
+        assert!(cache.get(&key).is_none());
+    }
+
+    #[test]
+    fn cache_is_bounded_and_evicts_oldest() {
+        let cache =
+            UserFlagsCache::with_capacity(NonZeroUsize::new(2).unwrap(), Duration::from_secs(60));
+        let u1 = Uuid::new_v4();
+        let u2 = Uuid::new_v4();
+        let u3 = Uuid::new_v4();
+        let k1 = UserFlagsCacheKey::new(u1, Some(&["flag_a"]));
+        let k2 = UserFlagsCacheKey::new(u2, Some(&["flag_a"]));
+        let k3 = UserFlagsCacheKey::new(u3, Some(&["flag_a"]));
+
+        cache.insert(k1.clone(), response(u1));
+        cache.insert(k2.clone(), response(u2));
+        cache.insert(k3.clone(), response(u3));
+
+        assert_eq!(cache.inner.lock().unwrap().len(), 2);
+        assert!(cache.get(&k1).is_none());
+        assert!(cache.get(&k2).is_some());
+        assert!(cache.get(&k3).is_some());
+    }
+
+    #[tokio::test]
+    async fn client_refuses_redirects_and_oversized_responses() {
+        use axum::http::header;
+
+        let test_user = Uuid::new_v4();
+        let valid_flags =
+            format!(r#"{{"user_uuid":"{test_user}","flags":{{"{TEST_FLAG_KEY}":true}}}}"#);
+        let padded_valid_flags = format!(
+            "{}{}",
+            " ".repeat(MAX_FLAGS_RESPONSE_BYTES + 1 - valid_flags.len()),
+            valid_flags
+        );
+        assert!(padded_valid_flags.len() > MAX_FLAGS_RESPONSE_BYTES);
+        assert!(serde_json::from_str::<UserFlagsResponse>(&padded_valid_flags).is_ok());
+
+        let redirect_target_hits = Arc::new(AtomicUsize::new(0));
+        let hits = redirect_target_hits.clone();
+        let app = Router::new()
+            .route(
+                "/v1/users/:user_uuid/flags",
+                get(move |Path(user_uuid): Path<Uuid>| {
+                    let padded_valid_flags = padded_valid_flags.clone();
+                    async move {
+                        if user_uuid.is_nil() {
+                            (
+                                StatusCode::FOUND,
+                                [(header::LOCATION, "/stolen")],
+                                "secret-upstream-redirect-detail",
+                            )
+                                .into_response()
+                        } else if user_uuid == Uuid::max() {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "secret-upstream-500-detail",
+                            )
+                                .into_response()
+                        } else {
+                            (StatusCode::OK, padded_valid_flags).into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/stolen",
+                get(move || {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    async { StatusCode::OK }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client =
+            OsFlagsClient::new(format!("http://{address}"), Some("secret-key".into())).unwrap();
+
+        let redirect_err = client
+            .get_user_flags(Uuid::nil(), Some(&[TEST_FLAG_KEY]))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &redirect_err,
+                OsFlagsError::Service {
+                    status: StatusCode::FOUND,
+                    message,
+                } if !message.contains("secret-upstream-redirect-detail")
+            ),
+            "expected redacted 302 service error, got {redirect_err:?}"
+        );
+        assert_eq!(redirect_target_hits.load(Ordering::SeqCst), 0);
+
+        let server_err = client
+            .get_user_flags(Uuid::max(), Some(&[TEST_FLAG_KEY]))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &server_err,
+                OsFlagsError::Service {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    message,
+                } if message.contains("500") && !message.contains("secret-upstream-500-detail")
+            ),
+            "expected redacted 500 service error, got {server_err:?}"
+        );
+
+        let big_err = client
+            .get_user_flags(test_user, Some(&[TEST_FLAG_KEY]))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&big_err, OsFlagsError::InvalidResponse(msg) if msg.contains("exceeds")),
+            "expected size-limit error, got {big_err:?}"
+        );
+        server.abort();
     }
 
     #[tokio::test]
@@ -479,119 +506,6 @@ mod tests {
             Some(true)
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn compaction_cache_keeps_false_for_its_short_lifetime_then_refreshes() {
-        let state = FlagServerState::default();
-        let calls = state.calls.clone();
-        let (base_url, server) = spawn_flag_server(state, get(changing_compaction_flag)).await;
-        let client = OsFlagsClient::new(base_url, None).unwrap();
-        let user = Uuid::new_v4();
-        assert_eq!(
-            client.responses_compaction_cache.ttl,
-            Duration::from_secs(30)
-        );
-        for _ in 0..2 {
-            assert_eq!(
-                client.get_responses_compaction_flag(user).await.unwrap(),
-                Some(false)
-            );
-        }
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-
-        // Advance this one stored entry instead of sleeping for a rollout TTL.
-        let key = UserFlagsCacheKey::new(user, Some(&[RESPONSES_COMPACTION_FEATURE_FLAG_KEY]));
-        client
-            .responses_compaction_cache
-            .inner
-            .write()
-            .await
-            .get_mut(&key)
-            .unwrap()
-            .expires_at = Instant::now() - Duration::from_secs(1);
-        assert_eq!(
-            client.get_responses_compaction_flag(user).await.unwrap(),
-            Some(true)
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn compaction_and_generic_evaluations_never_reuse_each_others_entries() {
-        let state = FlagServerState::default();
-        let calls = state.calls.clone();
-        let (base_url, server) = spawn_flag_server(state, get(changing_compaction_flag)).await;
-        let client = OsFlagsClient::new(base_url, None).unwrap();
-        let user = Uuid::new_v4();
-        assert_eq!(client.cache.ttl, Duration::from_secs(10 * 60));
-        assert_eq!(REQUEST_TIMEOUT, Duration::from_secs(10));
-        assert_eq!(
-            client
-                .get_bool_flag(user, RESPONSES_COMPACTION_FEATURE_FLAG_KEY)
-                .await
-                .unwrap(),
-            Some(false)
-        );
-        assert_eq!(
-            client.get_responses_compaction_flag(user).await.unwrap(),
-            Some(true)
-        );
-        assert_eq!(
-            client
-                .get_bool_flag(user, RESPONSES_COMPACTION_FEATURE_FLAG_KEY)
-                .await
-                .unwrap(),
-            Some(false)
-        );
-        assert_eq!(
-            client.get_responses_compaction_flag(user).await.unwrap(),
-            Some(true)
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn compaction_errors_do_not_become_successful_cached_decisions() {
-        let state = FlagServerState::default();
-        let calls = state.calls.clone();
-        let (base_url, server) = spawn_flag_server(state, get(transient_compaction_error)).await;
-        let client = OsFlagsClient::new(base_url, None).unwrap();
-        let user = Uuid::new_v4();
-        assert!(client.get_responses_compaction_flag(user).await.is_err());
-        assert_eq!(
-            client.get_responses_compaction_flag(user).await.unwrap(),
-            Some(true)
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn compaction_has_a_one_second_timeout_without_shortening_generic_requests() {
-        let (base_url, server) =
-            spawn_flag_server(FlagServerState::default(), get(slow_compaction_flag)).await;
-        let client = OsFlagsClient::new(base_url, None).unwrap();
-        let user = Uuid::new_v4();
-        let outcome = tokio::time::timeout(
-            Duration::from_secs(3),
-            client.get_responses_compaction_flag(user),
-        )
-        .await
-        .expect("the scoped request must finish within its bounded timeout");
-        assert!(matches!(outcome, Err(OsFlagsError::Request(error)) if error.is_timeout()));
-        // The same slow endpoint remains valid through the existing ten-second
-        // generic policy; a failed scoped request cannot populate its cache.
-        assert_eq!(
-            client
-                .get_bool_flag(user, RESPONSES_COMPACTION_FEATURE_FLAG_KEY)
-                .await
-                .unwrap(),
-            Some(true)
-        );
         server.abort();
     }
 }

@@ -12,12 +12,14 @@ use super::{AccountId, Store, StoreError, StoreResult};
 const ROW_CAP: usize = 1_000;
 const BYTE_CAP: u64 = 1024 * 1024;
 
+type DeletedTaskCursor = (i64, i64, i64);
+
 /// Cursors affect scheduling only. Durable tombstones remain the authority, and
 /// restarting a host merely starts another bounded pass from the beginning.
 #[derive(Default)]
 pub(super) struct CollectionCursors {
     pub(super) unbound: Option<(i64, String)>,
-    deleted_task: Option<(i64, i64)>,
+    deleted_task: Option<DeletedTaskCursor>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,21 +82,37 @@ impl Store {
             .map_err(|_| StoreError::Busy)?
             .deleted_task;
         let candidates = self.read(|tx| {
-            let query = |after: Option<(i64, i64)>| -> StoreResult<Vec<((i64, i64), DeletedTask)>> {
-                let mut statement = tx.prepare_cached(
-                    "SELECT t.deleted_ms,t.id,t.account_id,t.uuid FROM tasks t INDEXED BY tasks_deleting
-                    JOIN accounts a ON a.id=t.account_id WHERE t.deleted_ms IS NOT NULL
-                    AND (a.deletion_phase IS NULL OR a.deletion_phase='confirmed')
-                    AND (?1 IS NULL OR (t.deleted_ms,t.id)>(?1,?2))
-                    ORDER BY t.deleted_ms,t.id LIMIT ?3",
-                )?;
-                Ok(statement.query_map(params![after.map(|key| key.0), after.map(|key| key.1), limit], |row| {
-                    Ok(((row.get(0)?, row.get(1)?), DeletedTask {
-                        account: AccountId(row.get(2)?),
-                        uuid: row.get(3)?,
-                    }))
-                })?.collect::<rusqlite::Result<Vec<_>>>()?)
-            };
+            let query =
+                |after: Option<DeletedTaskCursor>| -> StoreResult<Vec<(DeletedTaskCursor, DeletedTask)>> {
+                    let mut statement = tx.prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM tasks c WHERE c.parent_task_id=t.id) AS has_child,
+                            t.deleted_ms,-t.id,t.account_id,t.uuid
+                        FROM tasks t INDEXED BY tasks_deleting
+                        JOIN accounts a ON a.id=t.account_id WHERE t.deleted_ms IS NOT NULL
+                        AND (a.deletion_phase IS NULL OR a.deletion_phase='confirmed')
+                        AND (?1 IS NULL OR (EXISTS(SELECT 1 FROM tasks c WHERE c.parent_task_id=t.id),t.deleted_ms,-t.id)>(?1,?2,?3))
+                        ORDER BY has_child,t.deleted_ms,-t.id LIMIT ?4",
+                    )?;
+                    Ok(statement
+                        .query_map(
+                            params![
+                                after.map(|key| key.0),
+                                after.map(|key| key.1),
+                                after.map(|key| key.2),
+                                limit
+                            ],
+                            |row| {
+                                Ok((
+                                    (row.get(0)?, row.get(1)?, row.get(2)?),
+                                    DeletedTask {
+                                        account: AccountId(row.get(3)?),
+                                        uuid: row.get(4)?,
+                                    },
+                                ))
+                            },
+                        )?
+                        .collect::<rusqlite::Result<Vec<_>>>()?)
+                };
             let candidates = query(after)?;
             if candidates.is_empty() && after.is_some() { query(None) } else { Ok(candidates) }
         })?;
@@ -116,7 +134,7 @@ impl Store {
                 "SELECT t.account_id,t.uuid FROM tasks t INDEXED BY tasks_deleting
                 JOIN accounts a ON a.id=t.account_id WHERE t.deleted_ms IS NOT NULL
                 AND (a.deletion_phase IS NULL OR a.deletion_phase='confirmed')
-                ORDER BY t.deleted_ms,t.id LIMIT ?1",
+                ORDER BY EXISTS(SELECT 1 FROM tasks c WHERE c.parent_task_id=t.id),t.deleted_ms,-t.id LIMIT ?1",
             )?;
             Ok(statement
                 .query_map([limit], |row| {
@@ -226,6 +244,8 @@ impl Store {
                 ("mcp_servers", "length(CAST(key AS BLOB))+length(CAST(definition AS BLOB))"),
                 ("send_receipts", "length(CAST(id AS BLOB))+length(fingerprint)+length(CAST(task_uuid AS BLOB))+coalesce(length(CAST(result AS BLOB)),0)"),
                 ("remote_identities", "length(CAST(scope AS BLOB))+length(secret)+coalesce(length(CAST(name AS BLOB)),0)+length(CAST(record AS BLOB))"),
+                ("sandbox_provider_credentials", "length(CAST(provider_kind AS BLOB))+length(CAST(generation AS BLOB))+coalesce(length(payload),0)"),
+                ("sandbox_provider_resources", "length(CAST(provider_kind AS BLOB))+length(CAST(resource_key AS BLOB))+length(CAST(display_name AS BLOB))+length(CAST(metadata AS BLOB))+coalesce(length(secret_blob),0)"),
                 ("credentials", "length(access_token)+length(refresh_token)+length(CAST(api_url AS BLOB))+coalesce(length(CAST(session_id AS BLOB)),0)"),
             ] {
                 if let Some(progress) = delete_rowid_batch(tx, table, "account_id", account.0,

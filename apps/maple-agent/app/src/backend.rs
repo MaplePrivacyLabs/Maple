@@ -268,6 +268,9 @@ operations! {
     [dispatch_only] list_api_keys(user_id: (&str)) -> Vec<MapleApiKey>;
     [dispatch_only] create_api_key(user_id: (&str), name: (String)) -> MapleApiKeyCreated;
     [dispatch_only] delete_api_key(user_id: (&str), name: (&str)) -> ();
+    [dispatch_only] list_account_sessions(user_id: (&str)) -> Vec<MapleAccountSession>;
+    [dispatch_only] revoke_account_session(user_id: (&str), session_id: (&str)) -> MapleRevokedSession;
+    [dispatch_only] revoke_other_account_sessions(user_id: (&str), include_managed_hosts: (bool)) -> MapleRevokedOtherSessions;
     plan_usage(user_id: (&str)) -> Option<crate::billing::PlanUsage>;
     billing_status(user_id: (&str)) -> crate::billing::BillingStatus;
     [dispatch_only] billing_products() -> Vec<crate::billing::Product>;
@@ -275,7 +278,6 @@ operations! {
     [dispatch_only] start_checkout(user_id: (&str), product_id: (String)) -> ();
     [dispatch_only] api_credit_balance(user_id: (&str)) -> i64;
     [dispatch_only] purchase_api_credits(user_id: (&str), method: (crate::billing::PaymentMethod), credits: (u64)) -> ();
-    [dispatch_only] usage_page_enabled(user_id: (&str)) -> bool;
     [dispatch_only] usage_summary(user_id: (&str), query: (crate::billing::UsageQuery)) -> crate::billing::UsageSummary;
     [dispatch_only] usage_requests(user_id: (&str), cursor: (Option<String>), limit: (u32)) -> crate::billing::UsageRequestsPage;
     [dispatch_only] usage_prices() -> crate::billing::UsagePrices;
@@ -318,6 +320,8 @@ operations! {
     // Only controllers on older builds send it; the host refuses it.
     [dispatch_only] set_session_web_enabled(user_id: (&str), session_id: (&str), enabled: (bool)) -> AgentSessionSummary;
     [dispatch_only] set_session_permission_mode(user_id: (&str), session_id: (&str), mode: (maple_agent::agent::AgentPermissionMode)) -> AgentSessionSummary;
+    [dispatch_only] update_task_settings(user_id: (&str), request: (maple_agent::agent::AgentUpdateTaskSettingsRequest)) -> maple_agent::agent::AgentUpdateTaskSettingsResult;
+    [dispatch_only] resolve_task_settings_change(user_id: (&str), request: (maple_agent::agent::AgentResolveTaskSettingsRequest)) -> maple_agent::agent::AgentResolveTaskSettingsResult;
     [dispatch_only] compact_session(user_id: (&str), session_id: (&str)) -> ();
     session_subagents(user_id: (&str), session_id: (&str)) -> Vec<AgentSubagent>;
     [dispatch_only] cancel_external_agent(user_id: (&str), session_id: (&str), agent_id: (&str)) -> ();
@@ -327,7 +331,9 @@ operations! {
     summarize_tool_call_start(user_id: (&str), session_id: (&str), tool_name: (String), input: (Option<serde_json::Value>)) -> Option<String>;
     summarize_thinking(user_id: (&str), session_id: (&str), thinking_text: (String)) -> Option<String>;
     ask_side_question(user_id: (&str), session_id: (&str), request_id: (String), prior: (Vec<maple_agent::agent::SideQuestionTurn>), question: (String)) -> ();
-    context_usage(user_id: (&str), session_id: (&str), model: (Option<&str>)) -> Option<(i64, i64)>;
+    // Paired controllers from before the composer dropped its context bar
+    // still ask for it; the host answers them.
+    [dispatch_only] context_usage(user_id: (&str), session_id: (&str), model: (Option<&str>)) -> Option<(i64, i64)>;
     [dispatch_only] answer_question(user_id: (&str), request_id: (&str), answer: (String)) -> bool;
     thinking_state(user_id: (&str), session_id: (Option<&str>), model: (&str)) -> maple_agent::agent::AgentThinkingState;
     set_thinking_level(user_id: (&str), session_id: (Option<&str>), model: (&str), level: (maple_agent::agent::ThinkingLevel)) -> maple_agent::agent::AgentThinkingState;
@@ -529,6 +535,18 @@ impl AgentBackend {
         self.call(method, params).await
     }
 
+    #[cfg(any(feature = "desktop", test))]
+    pub async fn sandbox_setting<R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: impl Serialize,
+    ) -> Result<R, String> {
+        if !method.starts_with("sandbox_") || self.remote_host.is_some() {
+            return Err("Cloud sandbox settings require the local desktop".into());
+        }
+        self.call(method, params).await
+    }
+
     async fn call<R: DeserializeOwned>(
         &self,
         method: &str,
@@ -600,6 +618,7 @@ impl AgentBackend {
             .await
             .map_err(|failure| failure.message)
     }
+    #[cfg(test)]
     pub async fn send_message_identified_presented(
         &self,
         user: &str,
@@ -620,6 +639,49 @@ impl AgentBackend {
                 .await
                 .map_err(HostFailure::from),
         }
+    }
+    pub async fn send_message_decision_identified_presented(
+        &self,
+        user: &str,
+        request: AgentSendMessageRequest,
+        id: String,
+    ) -> Result<maple_agent::agent::AgentSendDecision, HostFailure> {
+        self.ensure_active()
+            .map_err(|message| HostFailure::new("host-updated", message))?;
+        match &self.client {
+            BackendClient::Host(client) => {
+                client
+                    .call_identified_presented("send_message", (user, request), Some(id))
+                    .await
+            }
+            #[cfg(test)]
+            BackendClient::InProcess(backend) => backend
+                .send_message_decision(user, request)
+                .await
+                .map_err(HostFailure::from),
+        }
+    }
+    pub async fn resolve_send_presented(
+        &self,
+        id: String,
+    ) -> Result<crate::host::receipts::Outcome, HostFailure> {
+        self.call_presented("resolve_send", id).await
+    }
+    pub async fn update_task_settings_presented(
+        &self,
+        user: &str,
+        request: maple_agent::agent::AgentUpdateTaskSettingsRequest,
+    ) -> Result<maple_agent::agent::AgentUpdateTaskSettingsResult, HostFailure> {
+        self.call_presented("update_task_settings", (user, request))
+            .await
+    }
+    pub async fn resolve_task_settings_change_presented(
+        &self,
+        user: &str,
+        request: maple_agent::agent::AgentResolveTaskSettingsRequest,
+    ) -> Result<maple_agent::agent::AgentResolveTaskSettingsResult, HostFailure> {
+        self.call_presented("resolve_task_settings_change", (user, request))
+            .await
     }
     #[cfg(test)]
     pub async fn send_outcome(&self, id: String) -> Result<crate::host::receipts::Outcome, String> {
@@ -774,8 +836,13 @@ async fn dispatch_special(
                 serde_json::from_value(request.params)
                     .map_err(|_| "Invalid host request parameters")?;
             backend.authorize_account(&user)?;
-            serde_json::to_value(backend.send_message(&user, message).await?)
-                .map_err(|_| "Could not encode host response".into())
+            if message.expected_settings.is_some() || message.action.is_some() {
+                serde_json::to_value(backend.send_message_decision(&user, message).await?)
+                    .map_err(|_| "Could not encode host response".into())
+            } else {
+                serde_json::to_value(backend.send_message(&user, message).await?)
+                    .map_err(|_| "Could not encode host response".into())
+            }
         }
 
         "restore_auth" => {
@@ -954,6 +1021,42 @@ async fn dispatch_inner_presented(
                     HostFailure::new("response-encoding", "Could not encode host response")
                 });
         }
+        "list_account_sessions" => {
+            let (user_id,): (String,) = serde_json::from_value(request.params).map_err(|_| {
+                HostFailure::new("request-parameters", "Invalid host request parameters")
+            })?;
+            backend.authorize_account_presented(&user_id)?;
+            return serde_json::to_value(backend.list_account_sessions_presented(&user_id).await?)
+                .map_err(|_| {
+                    HostFailure::new("response-encoding", "Could not encode host response")
+                });
+        }
+        "revoke_account_session" => {
+            let (user_id, session_id): (String, String) = serde_json::from_value(request.params)
+                .map_err(|_| {
+                    HostFailure::new("request-parameters", "Invalid host request parameters")
+                })?;
+            backend.authorize_account_presented(&user_id)?;
+            return serde_json::to_value(
+                backend
+                    .revoke_account_session_presented(&user_id, &session_id)
+                    .await?,
+            )
+            .map_err(|_| HostFailure::new("response-encoding", "Could not encode host response"));
+        }
+        "revoke_other_account_sessions" => {
+            let (user_id, include_managed_hosts): (String, bool) =
+                serde_json::from_value(request.params).map_err(|_| {
+                    HostFailure::new("request-parameters", "Invalid host request parameters")
+                })?;
+            backend.authorize_account_presented(&user_id)?;
+            return serde_json::to_value(
+                backend
+                    .revoke_other_account_sessions_presented(&user_id, include_managed_hosts)
+                    .await?,
+            )
+            .map_err(|_| HostFailure::new("response-encoding", "Could not encode host response"));
+        }
         "plan_usage" => {
             let (user_id,): (String,) = serde_json::from_value(request.params).map_err(|_| {
                 HostFailure::new("request-parameters", "Invalid host request parameters")
@@ -1026,16 +1129,6 @@ async fn dispatch_inner_presented(
                     .await?,
             )
             .map_err(|_| HostFailure::new("response-encoding", "Could not encode host response"));
-        }
-        "usage_page_enabled" => {
-            let (user_id,): (String,) = serde_json::from_value(request.params).map_err(|_| {
-                HostFailure::new("request-parameters", "Invalid host request parameters")
-            })?;
-            backend.authorize_account_presented(&user_id)?;
-            return serde_json::to_value(backend.usage_page_enabled_presented(&user_id).await?)
-                .map_err(|_| {
-                    HostFailure::new("response-encoding", "Could not encode host response")
-                });
         }
         "usage_summary" => {
             let (user_id, query): (String, crate::billing::UsageQuery) =
@@ -1259,6 +1352,15 @@ pub(crate) async fn dispatch_remote_inner_presented(
     ) {
         return Err("Signing in to an MCP server requires the local desktop.".into());
     }
+    // Strict mixed-version enforcement: older v7 controllers that still send
+    // the unguarded legacy permission setter must update rather than silently
+    // bypassing Strict CAS on this host.
+    if request.method == "set_session_permission_mode" {
+        return Err(HostFailure::new(
+            "remote-update-required",
+            "Update Maple on the viewing computer to change task permissions on this host.",
+        ));
+    }
     if paging::is_paging(&request.method) {
         return paging::dispatch_presented(
             backend,
@@ -1382,6 +1484,8 @@ mod tests {
                             steer: false,
                             queue_id: None,
                             attachments: Vec::new(),
+                            expected_settings: None,
+                            action: None,
                         },
                         "fixture-send".into(),
                     )

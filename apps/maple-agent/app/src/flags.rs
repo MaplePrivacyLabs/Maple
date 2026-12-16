@@ -5,8 +5,8 @@
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
-/// The full Usage page: per-day, per-model and per-app history.
-pub const USAGE_PAGE: &str = "usage_page";
+/// Cloud computers (managed sandboxes) section in Settings → Remote computers.
+pub const CLOUD_COMPUTERS: &str = "cloud_computers";
 
 const PROD_FLAGS_URL: &str = "https://flags.opensecret.cloud";
 const DEV_FLAGS_URL: &str = "https://flags-dev.opensecret.cloud";
@@ -101,12 +101,19 @@ mod tests {
     fn a_flag_is_read_only_from_this_accounts_boolean_answer() {
         let body = serde_json::json!({
             "user_uuid": "ABC-1",
-            "flags": { "usage_page": true, "other": "yes" }
+            "flags": { "cloud_computers": true, "other": "yes" }
         });
-        assert_eq!(flag_value(&body, "abc-1", USAGE_PAGE), Ok(true));
+        assert_eq!(flag_value(&body, "abc-1", CLOUD_COMPUTERS), Ok(true));
         assert_eq!(flag_value(&body, "abc-1", "missing"), Ok(false));
         assert!(flag_value(&body, "abc-1", "other").is_err());
-        assert!(flag_value(&body, "someone-else", USAGE_PAGE).is_err());
-        assert!(flag_value(&serde_json::json!({ "flags": {} }), "abc-1", USAGE_PAGE).is_err());
+        assert!(flag_value(&body, "someone-else", CLOUD_COMPUTERS).is_err());
+        assert!(
+            flag_value(
+                &serde_json::json!({ "flags": {} }),
+                "abc-1",
+                CLOUD_COMPUTERS
+            )
+            .is_err()
+        );
     }
 }

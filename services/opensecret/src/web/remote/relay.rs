@@ -1,8 +1,11 @@
 //! Stock iroh-relay 1.3 HTTP admission. This service credential is never in a
 //! desktop build. The relay supplies the endpoint identity it authenticated.
 use crate::{
-    db::DBConnection, models::users::User, remote_enrollment::Binding,
-    web::dev_spend_gate::verified_user_is_internal, AppMode, AppState, AwsCredentialManager, Error,
+    db::DBConnection,
+    models::{auth_sessions::HostKeyGrantSummary, users::User},
+    remote_enrollment::Binding,
+    web::dev_spend_gate::verified_user_is_internal,
+    AppMode, AppState, AwsCredentialManager, Error,
 };
 use axum::{
     extract::State,
@@ -116,10 +119,32 @@ fn authorized(headers: &HeaderMap, expected: Option<&str>) -> bool {
 /// Authenticate the bounded candidate set before looking up any account.
 /// The relay proves one endpoint, not which owner to charge if it is ambiguous.
 pub(crate) fn registered_owner(state: &AppState, endpoint: &str) -> Option<(User, i64)> {
-    let rows = state.db.remote_relay_candidates(endpoint).ok()?;
+    super::public_key(endpoint).ok()?;
     let deployment = state.app_mode.to_string();
     let now = chrono::Utc::now().timestamp();
+    let host_sessions = state
+        .db
+        .list_auth_sessions_by_host_public_key(endpoint)
+        .ok()?;
+    let grants = HostKeyGrantSummary::from_rows(
+        &host_sessions,
+        endpoint,
+        &deployment,
+        &state.enclave_key,
+        now,
+    );
+
+    let rows = state.db.remote_relay_candidates(endpoint).ok()?;
     let mut leases = rows.iter().filter_map(|row| {
+        if grants.any_managed_host_record
+            && (!grants.active_owner_user_ids.contains(&row.user_id)
+                || grants
+                    .all_owner_user_ids
+                    .iter()
+                    .any(|uid| *uid != row.user_id))
+        {
+            return None;
+        }
         let expected = Binding {
             account: row.user_id,
             project: row.project_id,
@@ -140,6 +165,7 @@ pub(crate) fn registered_owner(state: &AppState, endpoint: &str) -> Option<(User
     if leases.next().is_some() {
         return None;
     }
+
     let user = state.auth_user(owner).ok()?;
     (user.uuid == owner && user.project_id == project).then_some((user, expires_at))
 }

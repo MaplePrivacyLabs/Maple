@@ -457,10 +457,12 @@ fn converted_modules_do_not_reintroduce_inline_labels() {
     visitor.visit_file(&syn::parse_file(include_str!("../settings/general.rs")).unwrap());
     visitor.visit_file(&syn::parse_file(include_str!("../settings.rs")).unwrap());
     visitor.visit_file(&syn::parse_file(include_str!("../settings/account.rs")).unwrap());
+    visitor.visit_file(&syn::parse_file(include_str!("../settings/sessions.rs")).unwrap());
     visitor.visit_file(&syn::parse_file(include_str!("../settings/advanced.rs")).unwrap());
     visitor.visit_file(&syn::parse_file(include_str!("../settings/api_credits.rs")).unwrap());
     visitor.visit_file(&syn::parse_file(include_str!("../settings/api_keys.rs")).unwrap());
     visitor.visit_file(&syn::parse_file(include_str!("../settings/billing.rs")).unwrap());
+    visitor.visit_file(&syn::parse_file(include_str!("../settings/command_line.rs")).unwrap());
     visitor.visit_file(&syn::parse_file(include_str!("../settings/local_api.rs")).unwrap());
     visitor.visit_file(&syn::parse_file(include_str!("../settings/mcp.rs")).unwrap());
     visitor.visit_file(&syn::parse_file(include_str!("../settings/catalog.rs")).unwrap());
@@ -491,6 +493,7 @@ fn converted_modules_do_not_reintroduce_inline_labels() {
     visitor.visit_file(&syn::parse_file(include_str!("../effort_slider.rs")).unwrap());
     visitor.visit_file(&syn::parse_file(include_str!("../chat/project_folder.rs")).unwrap());
     visitor.visit_file(&syn::parse_file(include_str!("../chat/composer.rs")).unwrap());
+    visitor.visit_file(&syn::parse_file(include_str!("../chat/composer_frame.rs")).unwrap());
     visitor.visit_file(&syn::parse_file(include_str!("../chat/sidebar.rs")).unwrap());
     visitor.visit_file(&syn::parse_file(include_str!("../chat/sidebar_selection.rs")).unwrap());
     visitor.visit_file(&syn::parse_file(include_str!("../chat/sidebar_computers.rs")).unwrap());

@@ -67,7 +67,7 @@ settings-group-account = Konto & System
 settings-filter-placeholder = Einstellungen filtern…
 settings-filter-empty = Keine passenden Bereiche.
 # Hidden filter terms per section: former page names and the controls that moved there. Comma-separated, matched as plain substrings.
-settings-keywords-general = Standardeinstellungen, Sprache, Benachrichtigungen, Vim, Stimme, Sprachausgabe, Agentenanweisungen, Systemanweisung
+settings-keywords-general = Standardeinstellungen, Sprache, Benachrichtigungen, Vim, Stimme, Sprachausgabe, Agentenanweisungen, Systemanweisung, Befehlszeile, cli, maple-agent
 settings-keywords-appearance = Design, dunkel, hell, System, Bewegung, Schrift, Textgröße, Werkzeugdetails, Zusammenfassungen
 settings-keywords-shortcuts = Tastatur, Belegungen, Tastenkürzel
 settings-keywords-integrations = MCP, Server, Programmieragenten, Computerbedienung, benutzerdefinierter Server
@@ -1496,14 +1496,24 @@ chat-new-task = Neue Aufgabe
 chat-integrations = Integrationen
 chat-mode = Berechtigungen
 chat-mode-read-only = Nur lesen
-chat-mode-read-only-note = Lesen und Builds werden ausgeführt. Vor allem anderen fragt Maple nach.
+chat-mode-read-only-note = Lesen und Builds laufen. Alles andere erst nach Rückfrage.
 chat-mode-auto = Automatisch
-chat-mode-auto-note = Die meisten Arbeiten werden ausgeführt. Vor riskanten Aktionen fragt Maple nach.
+chat-mode-auto-note = Das meiste läuft. Bei Riskantem fragt Maple vorher nach.
 chat-mode-full-access = Vollzugriff
 chat-mode-full-access-note = Alles wird ohne Rückfrage ausgeführt.
 chat-mode-read-only-chip = Berechtigungen: Nur lesen
 chat-mode-auto-chip = Berechtigungen: Automatisch
 chat-mode-full-access-chip = Berechtigungen: Vollzugriff
+# The mode chip's accessible name while a change to the mode is being saved.
+# $mode is the mode picked, such as Read only.
+chat-mode-changing-chip = Berechtigungen: Wechsel zu { $mode }…
+# The mode chip's tooltip and accessible description while a change is being saved.
+# $mode is the mode the task keeps until then, such as Auto.
+chat-mode-changing-note = Bis die Änderung gespeichert ist, gilt weiter { $mode }.
+# The mode chip's tooltip and accessible description while an earlier change is
+# still being saved before the one picked: the task may run in that one meanwhile.
+# $mode is the mode of the earlier change, such as Full access.
+chat-mode-changing-between-note = Bis die Änderung gespeichert ist, kann { $mode } gelten.
 chat-attach = Dateien oder Bilder anhängen
 chat-stop-recording = Aufnahme stoppen
 chat-dictate = Diktieren
@@ -1512,8 +1522,27 @@ chat-choose-folder-menu = Vorhandenen Ordner verwenden…
 chat-recent-projects = Zuletzt verwendete Projekte
 chat-scratch-switched-computers = Nachricht nicht gesendet: Du hast den Computer gewechselt. Sende sie erneut, um fortzufahren.
 chat-no-integrations = Für diese Aufgabe sind keine Integrationen verfügbar.
+chat-integrations-loading = Integrationen werden geladen…
+chat-integrations-unavailable = Integrationen konnten nicht aufgelistet werden. Öffne Integrationen erneut, um es noch einmal zu versuchen.
 chat-setup-integrations = Unter Einstellungen → Integrationen einrichten
 chat-manage-integrations = Integrationen verwalten…
+# $count is the number of integrations turned on for the task. Shown beside a
+# puzzle icon in the composer; as it changes only the number should change.
+chat-integrations-on = { $count ->
+    [0] Keine Integrationen
+    [one] { $count } Integration
+   *[other] { $count } Integrationen
+}
+# $names is the comma-separated list of integrations turned on for the task.
+chat-integrations-on-tooltip = Für diese Aufgabe aktiv: { $names }
+chat-integrations-turn-on = Integrationen für diese Aufgabe aktivieren
+chat-integrations-for-task = Integrationen für diese Aufgabe
+chat-attach-drop = Zum Anhängen loslassen
+chat-attach-or-drop = oder hierher ziehen
+chat-attach-paste = Bild einfügen mit
+chat-queue = Einreihen
+chat-listening = Hört zu
+chat-transcribing = Wird transkribiert…
 chat-side-thread-hint = Nebengespräch; Nachrichten bleiben bis Esc hier
 chat-thinking = Denkt nach…
 chat-subagents = Subagenten
@@ -1541,11 +1570,6 @@ chat-model-new-row = { $model }, neu
 chat-model-popular = Beliebt
 # $model is the model's name. The model row's accessible name when it carries the Popular badge.
 chat-model-popular-row = { $model }, beliebt
-# $count is the number of integrations.
-chat-integration-count = { $count ->
-    [one] 1 Integration
-   *[other] { $count } Integrationen
-}
 # $count is the number of running agents.
 chat-agents-running = { $count } aktiv
 chat-folder-choose = Projektordner wählen
@@ -1765,12 +1789,28 @@ chat-send-failed-retained = Der fehlgeschlagene Entwurf wird aufbewahrt. Du kann
 chat-send-unknown = Das Sendeergebnis ist noch unbekannt. Deine Nachricht und Dateien werden aufbewahrt; Maple prüft nach dem Wiederverbinden erneut.
 # $message is the underlying error, which may be untranslated.
 chat-compaction-failed = Komprimierung fehlgeschlagen: { $message }
+chat-nothing-to-compact = Noch nichts zu komprimieren
+chat-already-compacting = Diese Aufgabe wird bereits komprimiert
 # $query is the text the user typed.
 chat-no-model-match = Kein Modell entspricht „{ $query }“
 # $message is the underlying error, which may be untranslated.
 chat-answer-failed = Antwort konnte nicht zugestellt werden: { $message }
 # $message is the underlying error, which may be untranslated.
 chat-mode-failed = Modus konnte nicht geändert werden: { $message }
+# $mode is the mode now active on the task, such as Auto.
+chat-mode-changed-elsewhere = Diese Aufgabe wurde auf einem anderen Computer geändert – jetzt gilt { $mode }. Wähle erneut, um den Modus zu ändern.
+# $mode is the mode still active on the task, such as Read only.
+chat-mode-change-not-saved = Die Modusänderung konnte nicht bestätigt werden; diese Aufgabe nutzt weiterhin { $mode }.
+chat-mode-wait-before-send = Warte, bis die Änderung der Berechtigungen abgeschlossen ist, bevor du sendest.
+# $mode is the mode now active on the task, such as Read only.
+chat-send-mode-changed-restored = Nachricht nicht gesendet: Die Berechtigungen wurden auf { $mode } geändert. Dein Entwurf wurde wiederhergestellt.
+# $mode is the mode now active on the task, such as Read only.
+chat-send-mode-changed-retained = Nachricht nicht gesendet: Die Berechtigungen wurden auf { $mode } geändert. Dein Entwurf bleibt erhalten.
+chat-compacting-wait = Diese Aufgabe wird gerade komprimiert; warte, bis der Vorgang abgeschlossen ist.
+chat-btw-no-attachments = Nebenfragen können keine Anhänge enthalten. Entferne sie oder sende sie im Hauptverlauf.
+chat-remote-update-action = Entfernten Computer aktualisieren…
+# $message is the underlying error, which may be untranslated.
+chat-mode-pick-dropped = Modus konnte nicht geändert werden: Die Verbindung ist abgebrochen, bevor die Änderung gesendet wurde. Wähle ihn erneut.
 chat-copy-link = Link kopieren
 chat-copy = Kopieren
 chat-select-all = Alles auswählen
@@ -1790,14 +1830,16 @@ chat-update-ready-detail = Zum Installieren neu starten
 chat-update-available-version = Maple { $version } ist verfügbar
 chat-update-available-detail = Lade es unter „Über Maple“ herunter.
 chat-store-updating = Lokale Daten werden aktualisiert…
-chat-host-unavailable = Der Maple-Host ist nicht verfügbar. Öffne Maple erneut, um deine Aufgaben neu zu laden. Es wurde keine Nachricht erneut gesendet.
+chat-host-unavailable = Der Maple-Host ist nicht verfügbar. Verbindung wird automatisch wiederhergestellt. Es wurde keine Nachricht erneut gesendet.
 # $message is the underlying error, which may be untranslated.
 chat-runtime-start-failed = Laufzeit konnte nicht gestartet werden: { $message }
 # $error is an untranslated diagnostic.
-chat-host-reload-failed = Hostzustand konnte nicht neu geladen werden: { $error }. Öffne Maple vor dem Senden erneut.
+chat-host-reload-failed = Hostzustand konnte nicht neu geladen werden: { $error }. Neuer Versuch läuft automatisch.
 # $error is an untranslated diagnostic.
 chat-thinking-save-failed = Denkstufe konnte nicht gespeichert werden: { $error }
 chat-composer-placeholder = Bitte Maple, in diesem Ordner zu arbeiten…
+chat-composer-placeholder-reply = Maple antworten…
+chat-composer-placeholder-queue = Folgenachricht einreihen…
 chat-side-thread-placeholder = Stelle eine Nebenfrage (Esc verlässt das Gespräch)…
 chat-queue-edit-placeholder = Bearbeite die eingereihte Nachricht und sende sie, um ihren Platz zu behalten. Escape verwirft sie.
 chat-status-failed = fehlgeschlagen
@@ -2037,6 +2079,9 @@ runtime-error-host-updated = Maple wurde aktualisiert. Beende Maple und öffne e
 runtime-error-local-desktop = Befehle zum Datenspeicher-Lebenszyklus benötigen den lokalen Desktop
 runtime-error-remote-permissions-unsupported = Aktualisiere zuerst Maple auf dem entfernten Computer.
 runtime-error-remote-permissions-unconfirmed = Der entfernte Computer konnte nicht geprüft werden. Versuche es erneut oder aktualisiere Maple dort.
+runtime-error-remote-update-required = Aktualisiere Maple auf dem gekoppelten Computer, um fortzufahren.
+runtime-error-remote-task-settings-unsupported = Aktualisiere Maple auf dem entfernten Computer, um Aufgabeneinstellungen zu ändern oder Nachrichten zu senden.
+runtime-error-remote-task-settings-unconfirmed = Die Version dieses entfernten Computers konnte nicht bestätigt werden. Versuche es erneut oder aktualisiere Maple dort.
 runtime-error-remote-tools-unsupported = Aktualisiere Maple auf dem entfernten Computer, um seine Werkzeuge von hier aus auszuwählen.
 runtime-error-remote-tools-unconfirmed = Die Werkzeuge des entfernten Computers konnten nicht geprüft werden. Versuche es erneut oder aktualisiere Maple dort.
 runtime-error-remote-task-files-unsupported = Aktualisiere Maple auf dem entfernten Computer, um Dateien von dort herunterzuladen.
@@ -2591,3 +2636,232 @@ settings-tools-web = Web
 settings-tools-web-description = Das Web durchsuchen und öffentliche Seiten lesen.
 settings-tools-python = Python
 settings-tools-python-description = Python in einer Arbeitsumgebung ausführen, deren Variablen zwischen Aufrufen erhalten bleiben.
+
+# Einstellungen → Konto → Sitzungen und Geräte
+runtime-error-sessions-load-status = Sitzungen konnten nicht geladen werden. Bitte erneut versuchen.
+runtime-error-sessions-load-connection = Sitzungen konnten nicht geladen werden. Prüfe deine Verbindung und versuche es erneut.
+runtime-error-session-revoke-status = Die Sitzung konnte nicht widerrufen werden. Bitte erneut versuchen.
+runtime-error-session-revoke-connection = Die Sitzung konnte nicht widerrufen werden. Prüfe deine Verbindung und versuche es erneut.
+runtime-error-sessions-revoke-others-status = Andere Geräte konnten nicht abgemeldet werden. Bitte erneut versuchen.
+runtime-error-sessions-revoke-others-connection = Andere Geräte konnten nicht abgemeldet werden. Prüfe deine Verbindung und versuche es erneut.
+runtime-error-session-missing = Diese Sitzung existiert nicht mehr.
+runtime-error-sessions-unavailable = Die Sitzungsverwaltung ist auf diesem Server noch nicht verfügbar.
+runtime-error-session-id-invalid = Ungültige Sitzungs-ID.
+
+settings-sessions-title = Sitzungen & Geräte
+settings-sessions-refresh = Aktualisieren
+settings-sessions-refreshing = Wird aktualisiert…
+settings-sessions-loading = Sitzungen werden geladen…
+settings-sessions-empty = Keine aktiven Sitzungen gefunden.
+settings-sessions-prerollout-note = Sitzungen, die vor der Einführung dauerhafter Sitzungen erstellt wurden, werden hier nicht einzeln aufgeführt, aber „Andere Geräte abmelden“ meldet sie dennoch sofort ab.
+settings-sessions-auth-expired = Diese Sitzung ist nicht mehr aktiv. Melde dich ab und erneut an, um fortzufahren.
+settings-sessions-sign-in-again = Erneut anmelden
+settings-sessions-current-badge = Aktuelle Sitzung
+settings-sessions-client-chat = Maple Research
+settings-sessions-client-work = Maple Work
+settings-sessions-client-proxy = Maple Proxy
+settings-sessions-client-managed-host = Cloud-Sandbox
+settings-sessions-client-unknown = Maple-Sitzung
+settings-sessions-category-device = Gerät
+settings-sessions-category-managed-host = Cloud-Sandbox
+settings-sessions-signed-in-on = Angemeldet am { $date }
+settings-sessions-last-active-on = Zuletzt aktiv am { $date }
+settings-sessions-expires-on = Läuft ab am { $date }
+settings-sessions-ended-on = Beendet am { $date }
+settings-sessions-revoke = Widerrufen
+settings-sessions-confirm-revoke = Widerruf bestätigen
+settings-sessions-revoking = Wird widerrufen…
+settings-sessions-revoked-one = Sitzung widerrufen.
+settings-sessions-revoke-others-title = Andere Geräte abmelden
+settings-sessions-revoke-others-subtitle = Meldet alle anderen angemeldeten Maple-Apps und gekoppelten persönlichen Computer ab, während dieses Gerät angemeldet bleibt. Cloud-Sandboxes laufen weiter, sofern du das Kontrollkästchen unten nicht aktivierst.
+settings-sessions-revoke-all-legacy-title = Alle Geräte abmelden (einschließlich dieses Geräts)
+settings-sessions-revoke-all-legacy-subtitle = Dieses Gerät nutzt noch eine Sitzung von vor der Einführung dauerhafter Sitzungen und wurde noch nicht aktualisiert. Beim Abmelden werden daher alle Geräte einschließlich dieses Geräts abgemeldet. Cloud-Sandboxes laufen weiter, sofern du das Kontrollkästchen unten nicht aktivierst.
+settings-sessions-include-managed-hosts = Cloud-Sandboxes ebenfalls widerrufen
+settings-sessions-revoke-others = Andere Geräte abmelden
+settings-sessions-revoke-all-legacy = Alle Geräte abmelden (einschließlich dieses Geräts)
+settings-sessions-confirm-revoke-others = Abmelden bestätigen
+settings-sessions-confirm-revoke-all-legacy = Abmelden bestätigen (inkl. dieses Geräts)
+settings-sessions-revoking-others = Wird abgemeldet…
+settings-sessions-revoked-none = Keine anderen aktiven Sitzungen zum Abmelden.
+settings-sessions-revoked-others = { $count ->
+    [one] { $count } andere Sitzung abgemeldet.
+   *[other] { $count } andere Sitzungen abgemeldet.
+}
+settings-sessions-ended-toggle = Kürzliche / beendete Sitzungen ({ $count })
+settings-sessions-reason-logout = Abgemeldet
+settings-sessions-reason-revoked = Widerrufen
+settings-sessions-reason-password-changed = Passwort geändert
+settings-sessions-reason-security-revoked = Aus Sicherheitsgründen widerrufen
+settings-sessions-reason-account-deleted = Konto gelöscht
+settings-sessions-reason-session-limit = Abgemeldet (Sitzungslimit)
+settings-sessions-reason-expired = Abgelaufen
+
+settings-sandbox-cloud-computers = Cloud-Computer
+settings-sandbox-cloud-computers-subtitle = Starte dauerhafte Maple-Work-Computer über dein eigenes Cloud-Anbieterkonto. Zugangsdaten bleiben auf diesem Computer.
+settings-sandbox-providers-heading = Cloud-Anbieter
+settings-sandbox-provider-options = Anbieteroptionen
+settings-sandbox-refresh = Liste aktualisieren
+settings-sandbox-loading = Wird aktualisiert…
+settings-sandbox-generating-key = Einrichtungsschlüssel wird erstellt…
+settings-sandbox-connecting = Verbindung wird hergestellt…
+settings-sandbox-testing = Verbindung wird getestet…
+settings-sandbox-disconnecting = Verbindung wird getrennt…
+settings-sandbox-in-progress = Wird eingerichtet
+settings-sandbox-setting-up = Cloud-Computer wird eingerichtet…
+settings-sandbox-setting-up-named = { $name } wird eingerichtet…
+settings-sandbox-creating-detail = VM wird erstellt, Maple Work wird installiert und automatisch gekoppelt. Dies dauert meist etwa eine Minute.
+settings-sandbox-pausing = VM wird pausiert, um Ressourcen zu sparen…
+settings-sandbox-resuming = VM wird fortgesetzt und neu verbunden…
+settings-sandbox-restarting = Host wird beendet und VM neu gestartet…
+settings-sandbox-upgrading = Maple Work auf diesem Cloud-Computer wird aktualisiert…
+settings-sandbox-reauthorizing = Maple Work wird autorisiert und automatisch gekoppelt…
+settings-sandbox-deleting = Zugriff wird widerrufen und Cloud-Computer gelöscht…
+settings-sandbox-badge-pausing = Pausiert…
+settings-sandbox-badge-resuming = Startet…
+settings-sandbox-badge-restarting = Startet neu…
+settings-sandbox-badge-upgrading = Aktualisiert…
+settings-sandbox-badge-authorizing = Autorisiert…
+settings-sandbox-badge-deleting = Löscht…
+settings-sandbox-badge-action-needed = Aktion nötig
+settings-sandbox-badge-ready = Bereit
+settings-sandbox-connected = Verbunden
+settings-sandbox-tier-standard-cloud = Standard-Cloud
+settings-sandbox-tier-confidential-tee = Vertrauliche TEE
+settings-sandbox-exe-connected-detail = Standard-Cloud · { $account }
+settings-sandbox-connect-provider = Verbinden
+settings-sandbox-new-computer = + Neuer Computer
+settings-sandbox-exe-step1 = 1. Kopiere diesen öffentlichen Schlüssel und füge ihn in den exe.dev-Sicherheitseinstellungen hinzu.
+settings-sandbox-exe-step2 = 2. Sobald hinzugefügt, prüfe die Verbindung zum Abschließen.
+settings-sandbox-verify-connect = Prüfen & verbinden
+settings-sandbox-prefer-token = Stattdessen ein API-Token (exe1.) verwenden?
+settings-sandbox-prefer-key = Stattdessen Einrichtungsschlüssel verwenden
+settings-sandbox-saved-setup-key = Gespeicherter öffentlicher Maple-Einrichtungsschlüssel
+settings-sandbox-show-key = Einrichtungsschlüssel anzeigen
+settings-sandbox-hide-key = Einrichtungsschlüssel ausblenden
+settings-sandbox-copy-key = Öffentlichen Schlüssel kopieren
+settings-sandbox-key-copied = Öffentlicher Schlüssel in die Zwischenablage kopiert.
+settings-sandbox-open-exe-security = exe.dev-Sicherheit öffnen
+settings-sandbox-exe-token-help = Füge ein begrenztes exe1.-API-Token von exe.dev ein. Es bleibt nur auf diesem Computer.
+settings-sandbox-exe-token-placeholder = exe1.…
+settings-sandbox-enter-token = Bitte füge zuerst ein exe1.-API-Token ein.
+settings-sandbox-test-connection = Verbindung testen
+settings-sandbox-connection-verified = Anbieterverbindung bestätigt.
+settings-sandbox-provider-connected = Mit exe.dev verbunden.
+settings-sandbox-disconnect = Trennen
+settings-sandbox-disconnect-warning = exe.dev von diesem Computer trennen? Bestehende Cloud-Computer bleiben auf exe.dev unverändert.
+settings-sandbox-confirm-disconnect = Trennen bestätigen
+settings-sandbox-provider-disconnected = Verbindung zu exe.dev getrennt. Bestehende Cloud-Computer bleiben unverändert.
+settings-sandbox-create-title = Neuer Cloud-Computer
+settings-sandbox-create-subtitle = Erstellt eine private exe.dev-VM, installiert Maple Work und koppelt sie automatisch.
+settings-sandbox-create-name-placeholder = Optionaler Name (z. B. dev-box)
+settings-sandbox-create-button = Erstellen
+settings-sandbox-created = { $name } ist bereit und in deiner Seitenleiste gekoppelt.
+settings-sandbox-card-meta-provider = { $provider } · { $tier }
+settings-sandbox-card-meta-provider-region = { $provider } · { $region } · { $tier }
+settings-sandbox-needs-auth-detail = Wähle Autorisieren, um Maple Work mit diesem Computer zu verbinden. Deine Dateien bleiben erhalten.
+settings-sandbox-paused-detail = { $meta } · Jederzeit fortsetzen, um weiterzuarbeiten.
+settings-sandbox-power-running = Aktiv
+settings-sandbox-power-paused = Pausiert
+settings-sandbox-power-provisioning = Startet…
+settings-sandbox-power-locked = Wartet auf Entsperrung
+settings-sandbox-power-error = Fehler
+settings-sandbox-power-unknown = Unbekannter Zustand
+settings-sandbox-authorize = Autorisieren
+settings-sandbox-reauthorize = Neu autorisieren
+settings-sandbox-pause = Pausieren
+settings-sandbox-resume = Fortsetzen
+settings-sandbox-restart = Neu starten
+settings-sandbox-upgrade = Maple Work aktualisieren
+settings-sandbox-delete = Löschen
+settings-sandbox-delete-warning = Löscht diesen Cloud-Computer und alle seine Dateien dauerhaft beim Anbieter.
+settings-sandbox-confirm-delete = Dauerhaft löschen
+settings-sandbox-paused-notice = Cloud-Computer pausiert.
+settings-sandbox-resumed-notice = Cloud-Computer fortgesetzt und bereit.
+settings-sandbox-resumed-cold-notice = Cloud-Computer fortgesetzt (Kaltstart).
+settings-sandbox-restarted-notice = Cloud-Computer neu gestartet.
+settings-sandbox-upgraded-notice = Maple Work auf diesem Cloud-Computer aktualisiert.
+settings-sandbox-reauthorized-notice = Cloud-Computer autorisiert und gekoppelt.
+settings-sandbox-deleted-notice = Cloud-Computer gelöscht.
+# $account is the verified Tinfoil account label (such as email or organization namespace).
+settings-sandbox-tinfoil-connected-detail = Vertrauliche TEE · { $account }
+settings-sandbox-tinfoil-oauth-button = Mit Tinfoil anmelden
+settings-sandbox-tinfoil-oauth-help = Melde dich im Browser mit deinem Tinfoil-Konto an. Persönliche und Organisationskonten werden unterstützt.
+settings-sandbox-tinfoil-prefer-api-key = Stattdessen Admin-API-Schlüssel verwenden
+settings-sandbox-tinfoil-prefer-oauth = Stattdessen im Browser anmelden
+settings-sandbox-tinfoil-api-key-help = Füge einen Tinfoil-Admin-API-Schlüssel (admin_…) ein. Er verbleibt nur auf diesem Computer.
+settings-sandbox-tinfoil-api-key-placeholder = admin_…
+settings-sandbox-enter-tinfoil-key = Füge zuerst einen Tinfoil-API-Schlüssel ein.
+settings-sandbox-open-tinfoil-console = Tinfoil-Dashboard öffnen
+settings-sandbox-tinfoil-connected = Mit Tinfoil verbunden.
+settings-sandbox-tinfoil-disconnect-warning = Tinfoil von diesem Computer trennen? Deine bestehenden Bunker und Workspace-Schlüssel bleiben erhalten.
+settings-sandbox-tinfoil-disconnected = Von Tinfoil getrennt.
+settings-sandbox-tinfoil-create-subtitle = Erstellt einen attestierten vertraulichen Tinfoil-Bunker, entsperrt den verschlüsselten Workspace, installiert Maple Work und koppelt automatisch.
+settings-sandbox-provider-picker-label = Cloud-Anbieter
+settings-sandbox-start = Starten
+settings-sandbox-stop = Stoppen
+settings-sandbox-unlock = Entsperren
+settings-sandbox-starting = Bunker wird gestartet, Attestierung geprüft und Workspace entsperrt…
+settings-sandbox-stopping = Host wird beendet und Bunker gestoppt…
+settings-sandbox-unlocking = Hardware-Attestierung wird geprüft und verschlüsselter Workspace entsperrt…
+settings-sandbox-badge-starting = Startet…
+settings-sandbox-badge-stopping = Stoppt…
+settings-sandbox-badge-unlocking = Entsperrt…
+settings-sandbox-power-stopped = Gestoppt
+# $meta is the provider, region, and tier metadata summary for a stopped cloud computer.
+settings-sandbox-stopped-detail = { $meta } · Starte jederzeit, um deinen verschlüsselten Workspace zu entsperren und dich wieder zu verbinden.
+# $meta is the provider, region, and tier metadata summary for a locked cloud computer.
+settings-sandbox-locked-detail = { $meta } · Wähle Entsperren, um diesen Bunker zu attestieren und seinen verschlüsselten Workspace zu öffnen.
+settings-sandbox-started-notice = Cloud-Computer gestartet und entsperrt.
+settings-sandbox-stopped-notice = Cloud-Computer gestoppt.
+settings-sandbox-unlocked-notice = Verschlüsselter Workspace geprüft und entsperrt.
+settings-sandbox-export-recovery = Wiederherstellung exportieren…
+settings-sandbox-import-recovery = Wiederherstellung importieren…
+settings-sandbox-export-recovery-title = Tinfoil-Wiederherstellungspaket exportieren
+settings-sandbox-export-recovery-help = Verschlüsselt deinen Eigentümerschlüssel, Bunker-Workspace-Schlüssel, Zuordnungen und Registry-ID mit einer Passphrase (mindestens 8 Zeichen), damit du deine Bunker auf einem Ersatzcomputer entsperren kannst.
+settings-sandbox-recovery-passphrase-placeholder = Wiederherstellungs-Passphrase (min. 8 Zeichen)
+settings-sandbox-export-copy-button = Verschlüsseln & kopieren
+# $count is the number of Tinfoil Bunkers included in the recovery bundle.
+settings-sandbox-export-recovery-copied = Verschlüsseltes Wiederherstellungspaket in die Zwischenablage kopiert ({ $count } Bunker). Bewahre es sicher auf.
+settings-sandbox-import-recovery-title = Tinfoil-Wiederherstellungspaket importieren
+settings-sandbox-import-recovery-help = Füge ein verschlüsseltes Maple-Work-Wiederherstellungspaket ein und gib die Passphrase ein, um deinen Eigentümerschlüssel und Bunker-Workspace-Schlüssel wiederherzustellen.
+settings-sandbox-recovery-bundle-placeholder = Verschlüsseltes Wiederherstellungs-JSON einfügen…
+settings-sandbox-import-button = Wiederherstellung importieren
+# $count is the number of Tinfoil Bunkers restored from the recovery bundle.
+settings-sandbox-import-recovery-done = Wiederherstellungspaket importiert ({ $count } Bunker wiederhergestellt).
+settings-sandbox-enter-recovery-passphrase = Gib eine Wiederherstellungs-Passphrase (mindestens 8 Zeichen) ein.
+settings-sandbox-enter-recovery-bundle = Füge zuerst ein verschlüsseltes Wiederherstellungspaket ein.
+settings-sandbox-exporting-recovery = Wiederherstellungspaket wird verschlüsselt…
+settings-sandbox-importing-recovery = Wiederherstellungspaket wird entschlüsselt und wiederhergestellt…
+settings-command-line = Befehlszeile
+settings-command-line-tool = Befehlszeilentool
+settings-command-line-checking = Wird geprüft…
+settings-command-line-install = Installieren
+settings-command-line-installing = Wird installiert…
+settings-command-line-update = Aktualisieren
+settings-command-line-updating = Wird aktualisiert…
+settings-command-line-remove = Entfernen
+settings-command-line-removing = Wird entfernt…
+settings-command-line-missing = Füge { $command } zu { $dir } hinzu, damit Terminals und ACP-Clients wie Zed oder Paseo „{ $command } acp“ ausführen können.
+settings-command-line-installed-off-path = Unter { $path } installiert, aber { $dir } ist nicht im PATH deiner Shell. Füge den Ordner zu PATH hinzu, um { $command } im Terminal auszuführen.
+settings-command-line-installed = { $command } startet diese App über { $path }. ACP-Clients können sie mit „{ $command } acp“ starten.
+settings-command-line-stale = { $path } startet eine andere Kopie von Maple Work. Aktualisiere den Befehl, um diese Kopie zu verwenden.
+settings-command-line-foreign = { $path } existiert bereits und wurde nicht von Maple Work erstellt. Entferne die Datei oder benenne sie um, um den Befehl zu installieren.
+settings-command-line-unavailable-unpackaged = In installierten Versionen von Maple Work verfügbar. Entwicklungs-Builds verwenden ihren eigenen Starter.
+settings-command-line-unavailable-no-home = Dein Benutzerordner konnte nicht gefunden werden.
+settings-command-line-unavailable-locate-app = Maple Work konnte nicht gefunden werden.
+settings-command-line-unavailable-macos-location = Verschiebe Maple Work in den Ordner „Programme“ und öffne es dort, um den Befehl zu installieren.
+settings-command-line-unavailable-flatpak = Im Flatpak-Build nicht verfügbar.
+settings-command-line-unavailable-windows = Unter Windows noch nicht verfügbar. Führe maple-agent.exe aus dem Installationsordner von Maple Work aus.
+settings-command-line-unavailable-platform = Auf dieser Plattform nicht verfügbar.
+settings-command-line-unavailable-check-failed = Der Befehl konnte nicht geprüft werden.
+settings-command-line-unavailable-non-utf8 = Der Installationspfad von Maple Work ist kein gültiges UTF-8.
+settings-command-line-error-cancelled = Abgebrochen; es wurde nichts geändert.
+settings-command-line-error-admin-prompt = Administratorrechte konnten nicht angefordert werden.
+settings-command-line-error-admin-change = /usr/local/bin konnte nicht mit Administratorrechten geändert werden.
+settings-command-line-error-admin-unavailable = Administratorrechte sind hier nicht verfügbar.
+settings-command-line-error-unsafe-dir = { $dir } hat keine sicheren reinen Root-Berechtigungen; es wurde nichts geändert.
+settings-command-line-error-foreign = { $path } wurde nicht von Maple Work erstellt; es wurde nichts geändert.
+settings-command-line-error-write = { $path } konnte nicht geschrieben werden: { $detail }
+settings-command-line-error-remove = { $path } konnte nicht entfernt werden: { $detail }
+settings-command-line-error-invalid-path = Der Befehlspfad ist ungültig.
+settings-command-line-error-task-failed = Die Änderung der Befehlszeile konnte nicht abgeschlossen werden.

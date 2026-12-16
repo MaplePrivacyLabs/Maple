@@ -35,7 +35,7 @@ use super::super::{
     emit_agent_event,
 };
 use super::app_server::AgentClient;
-use super::catalog::{Approvals, CatalogEntry};
+use super::catalog::CatalogEntry;
 use super::driver::{DriverMessage, OpenedThread, TurnOutcome, TurnRequest};
 use super::machine::{
     self, AgentMachine, AgentView, CallId, Effect, Input, LAUNCH_CANCELLED, NOT_RUNNING, Opened,
@@ -45,9 +45,10 @@ use super::{
     ACTIVITY_KEY, AGENT_SEND_TOOL, AGENT_STATUS_TOOL, BACKGROUND_QUESTION_MESSAGE,
     BACKGROUND_RESULT_MESSAGE, ExternalAgentActivity, ExternalAgentCall, ExternalAgentHost,
     INTERRUPT_REQUEST_TIMEOUT, INTERRUPT_SETTLE_TIMEOUT, LAUNCH_TIMEOUT, NOTICE_RESULT_KEY,
-    NOTICE_ROW_KEY, TURN_END_ENTRY, TurnInput, activity_result, activity_row_item, agent_command,
-    answered_prompt, background_guidance, background_result_message, completion_guidance,
-    external_run_id, latest_activity_label, lock, records, render_activity, subagent_row_id,
+    NOTICE_ROW_KEY, TURN_END_ENTRY, TurnInput, activity_result_with_text, activity_row_item,
+    agent_command, answered_prompt, background_guidance, background_result_message,
+    completion_guidance, external_run_id, latest_activity_label, lock, records, render_activity,
+    render_activity_with_text, subagent_row_id,
 };
 
 /// How long a process that finished its turn gets to exit by itself and
@@ -383,6 +384,11 @@ impl ExternalAgent {
         self.view().activity
     }
 
+    pub(super) fn activity_with_full_text(&self) -> (ExternalAgentActivity, Arc<String>) {
+        let view = self.view();
+        (view.activity, view.full_text)
+    }
+
     /// Whether no turn of the agent ever started.
     pub(super) fn never_ran(&self) -> bool {
         let view = self.view.borrow();
@@ -468,29 +474,44 @@ impl ExternalAgent {
         if let Some(runtime) = self.host.runtime.upgrade() {
             runtime.host.cancel_integrity_check();
         }
-        let mode = call.permissions.mode.get();
-        let spec = StartSpec {
-            prompt: input.prompt,
-            background: input.background,
-            model: input.model,
-            effort: input.effort,
-            mode,
-            mode_args: self.entry.mode_args(mode).to_vec(),
-            row_id: call.row_id.clone(),
-            gated: self.entry.approvals == Approvals::Task,
+        let (id, started) = {
+            // Hold the TaskGate shared read lock through synchronous Start
+            // enqueue so a concurrent permission tightening + bypass
+            // invalidation cannot land between reading FullAccess and queuing
+            // Command::Start on the FIFO inbox.
+            let gate_guard = call.permissions.mode.read().await;
+            let mode = match gate_guard.as_ref() {
+                Some(state) => state.mode,
+                None => {
+                    debug_assert!(false, "TaskGate read before initialization");
+                    AgentPermissionMode::ReadOnly
+                }
+            };
+            let spec = StartSpec {
+                prompt: input.prompt,
+                background: input.background,
+                model: input.model,
+                effort: input.effort,
+                mode,
+                mode_args: self.entry.mode_args(mode).to_vec(),
+                row_id: call.row_id.clone(),
+                review: self.entry.provider_review(mode),
+            };
+            let id = self.next_call();
+            let (reply, started) = oneshot::channel();
+            self.inbox
+                .send(Command::Start(Box::new(StartCommand {
+                    call: id,
+                    spec,
+                    gate: call.permissions.clone(),
+                    login_path: call.login_path.clone(),
+                    working,
+                    reply,
+                })))
+                .map_err(|_| SHUT_DOWN.to_string())?;
+            drop(gate_guard);
+            (id, started)
         };
-        let id = self.next_call();
-        let (reply, started) = oneshot::channel();
-        self.inbox
-            .send(Command::Start(Box::new(StartCommand {
-                call: id,
-                spec,
-                gate: call.permissions.clone(),
-                login_path: call.login_path.clone(),
-                working,
-                reply,
-            })))
-            .map_err(|_| SHUT_DOWN.to_string())?;
         let started = tokio::select! {
             biased;
             _ = call.cancel_token.cancelled() => {
@@ -503,16 +524,21 @@ impl ExternalAgent {
         };
         let wait = self.wait(id, started);
         if input.background {
-            let activity = self.activity();
+            let (activity, full_text) = self.activity_with_full_text();
             // A short turn can be over before this returns; say so rather
             // than promising a notice that already went out.
             if activity.status == "running" {
-                return Ok(AgentToolResult::text(render_activity(
+                return Ok(AgentToolResult::text(render_activity_with_text(
                     &activity,
+                    &full_text,
                     &background_guidance(),
                 )));
             }
-            return Ok(activity_result(&activity, &completion_guidance(&activity)));
+            return Ok(activity_result_with_text(
+                &activity,
+                &full_text,
+                &completion_guidance(&activity),
+            ));
         }
         Ok(self.wait_for_turn(call, wait).await)
     }
@@ -573,14 +599,20 @@ impl ExternalAgent {
                 () = wait.woken() => {}
             }
         }
-        let activity = self.activity();
-        activity_result(&activity, &completion_guidance(&activity))
+        let (activity, full_text) = self.activity_with_full_text();
+        activity_result_with_text(&activity, &full_text, &completion_guidance(&activity))
     }
 
     /// Stop the agent's turn and reclaim its process. The thread stays, and
     /// the next send resumes it in a fresh process.
     pub(super) async fn stop(&self) {
         self.stop_scoped(StopScope::Any).await;
+    }
+
+    /// Stop this agent only if it is currently launching or running a turn in
+    /// provider `Bypass` mode (such as Grok `--always-approve`).
+    pub(super) async fn stop_bypass(&self) {
+        self.stop_scoped(StopScope::Bypass).await;
     }
 
     /// Stop what `scope` names, if the agent is still on it.
@@ -635,38 +667,49 @@ impl AgentInfo {
         }
     }
 
-    pub(super) fn emit_subagent_started(&self, background: bool, model: Option<String>) {
-        if !self.is_top_level_child() {
-            return;
+    /// Row ID in the desktop `Subagents` card: unique across sibling depth-2+
+    /// subagents that may share the same local `agent_id` after restart.
+    pub(super) fn subagent_card_id(&self) -> String {
+        if self.is_top_level_child() {
+            subagent_row_id(&self.agent_id)
+        } else {
+            subagent_row_id(&self.lineage_path())
         }
+    }
+
+    /// Agent identifier shown in the `Subagents` card and passed to its Stop
+    /// button (`maple-1` for depth 1, `maple-1 › maple-2` for depth >= 2).
+    pub(super) fn subagent_card_agent_id(&self) -> String {
+        if self.is_top_level_child() {
+            self.agent_id.clone()
+        } else {
+            self.lineage_path()
+        }
+    }
+
+    pub(super) fn emit_subagent_started(&self, background: bool, model: Option<String>) {
         self.emit_run_event(AgentRunEvent::SubagentStarted {
-            id: subagent_row_id(&self.agent_id),
+            id: self.subagent_card_id(),
             task: self.task.clone(),
             background,
             external: Some(ExternalAgentRef {
                 provider: self.provider.clone(),
-                agent_id: self.agent_id.clone(),
+                agent_id: self.subagent_card_agent_id(),
                 model,
             }),
         });
     }
 
     pub(super) fn emit_subagent_activity(&self, tool: String) {
-        if !self.is_top_level_child() {
-            return;
-        }
         self.emit_run_event(AgentRunEvent::SubagentActivity {
-            id: subagent_row_id(&self.agent_id),
+            id: self.subagent_card_id(),
             tool,
         });
     }
 
     pub(super) fn emit_subagent_finished(&self) {
-        if !self.is_top_level_child() {
-            return;
-        }
         self.emit_run_event(AgentRunEvent::SubagentFinished {
-            id: subagent_row_id(&self.agent_id),
+            id: self.subagent_card_id(),
         });
     }
 
@@ -674,8 +717,8 @@ impl AgentInfo {
         emit_agent_event(
             &self.host.events,
             AgentServiceEvent::Run {
-                session_id: self.session_id.clone(),
-                run_id: external_run_id(&self.agent_id),
+                session_id: self.root_task_id.clone(),
+                run_id: external_run_id(&self.subagent_card_agent_id()),
                 event,
             },
         );
@@ -814,6 +857,7 @@ impl AgentInfo {
 async fn report_turn_end(
     info: Arc<AgentInfo>,
     activity: ExternalAgentActivity,
+    full_text: Arc<String>,
     row_id: String,
     outcome: TurnOutcome,
 ) {
@@ -837,8 +881,17 @@ async fn report_turn_end(
             return;
         }
     };
+    let output_dir = runtime.spill_output_dir(&info.session_id);
     let context = session.extension_context();
-    let for_model = leave_turn_end(&info, &context, activity, row_id, outcome);
+    let for_model = leave_turn_end(
+        &info,
+        &context,
+        activity,
+        &full_text,
+        row_id,
+        outcome,
+        output_dir.as_deref().map_err(String::as_str),
+    );
     info.deliver(&runtime, &context, BACKGROUND_RESULT_MESSAGE, for_model)
         .await;
 }
@@ -850,19 +903,28 @@ pub(super) fn leave_turn_end(
     info: &AgentInfo,
     context: &ExtensionContext,
     activity: ExternalAgentActivity,
+    full_text: &str,
     row_id: String,
     outcome: TurnOutcome,
+    output_dir: Result<&std::path::Path, &str>,
 ) -> String {
-    let result_text = render_activity(&activity, &completion_guidance(&activity));
+    let guidance = completion_guidance(&activity);
+    // Transcript row and notice keep the bounded activity text; the model
+    // notice spills from the full original response.
+    let result_text = render_activity(&activity, &guidance);
+    let full_result_text = render_activity_with_text(&activity, full_text, &guidance);
+    let spill_prefix = super::super::tools::output_spill::spill_file_prefix(&info.agent_id);
     let for_model = background_result_message(
         "A background agent has finished. Its result is included below; continue the task using this result without fetching it again.",
         &format!("external agent {} ({})", info.agent_id, info.provider),
         outcome.status(),
-        &result_text,
+        &full_result_text,
         &format!(
             "Use {AGENT_STATUS_TOOL}(provider: \"{}\", agent_id: \"{}\") only if you need to inspect its current state again.",
             info.provider, info.agent_id
         ),
+        &spill_prefix,
+        output_dir,
     );
     // The notices first, so a run the result starts follows them.
     context.append_entry(
@@ -923,22 +985,30 @@ pub(super) fn leave_turn_end(
 
 /// A background agent asked a question: hand it to the model that called
 /// the agent, which answers with its next send.
-async fn report_question(info: Arc<AgentInfo>, activity: ExternalAgentActivity) {
+async fn report_question(
+    info: Arc<AgentInfo>,
+    activity: ExternalAgentActivity,
+    full_text: Arc<String>,
+) {
     if info.cancel.is_cancelled() || activity.questions.is_empty() {
         return;
     }
     let Some(runtime) = info.host.runtime.upgrade() else {
         return;
     };
+    let output_dir = runtime.spill_output_dir(&info.session_id);
+    let spill_prefix = super::super::tools::output_spill::spill_file_prefix(&info.agent_id);
     let for_model = background_result_message(
         "A background agent asked a question and is waiting for your answer. Its questions are included below.",
         &format!("external agent {} ({})", info.agent_id, info.provider),
         &activity.status,
-        &render_activity(&activity, &completion_guidance(&activity)),
+        &render_activity_with_text(&activity, &full_text, &completion_guidance(&activity)),
         &format!(
             "Answer with {AGENT_SEND_TOOL}(provider: \"{}\", agent_id: \"{}\").",
             info.provider, info.agent_id
         ),
+        &spill_prefix,
+        output_dir.as_deref().map_err(String::as_str),
     );
     let session = match runtime.side_question_session(&info.session_id).await {
         Ok(session) => session,
@@ -1401,13 +1471,20 @@ impl Owner {
         exit
     }
 
-    /// Working, for maintenance, while the machine works or its records
-    /// and what waits on them are not through yet.
+    /// Working, for maintenance, while the machine works, a start is queued
+    /// behind `notice_exit`, or its records and what waits on them are not
+    /// through yet.
     fn update_working(&mut self) {
-        let working =
-            self.machine.working() || self.written < self.recorded || !self.held.is_empty();
+        let pending_start = self
+            .inputs
+            .iter()
+            .any(|input| matches!(input, Input::Start { .. }));
+        let working = self.machine.working()
+            || self.written < self.recorded
+            || !self.held.is_empty()
+            || pending_start;
         match (working, self.working.is_some()) {
-            (true, false) => self.working = Some(self.admission.enter(&self.info.session_id)),
+            (true, false) => self.working = Some(self.admission.enter(&self.info.root_task_id)),
             (false, true) => self.working = None,
             _ => {}
         }
@@ -1590,6 +1667,7 @@ impl Owner {
             Effect::Judge {
                 process,
                 turn,
+                review,
                 id,
                 item_id,
                 action,
@@ -1609,7 +1687,7 @@ impl Owner {
                         Some(gate) => tokio::select! {
                             biased;
                             () = ended.cancelled() => Err(Refusal::Stopped),
-                            verdict = gate.check_request(&tool_name, None, &input, &cwd, &stop) => verdict,
+                            verdict = gate.check_request(&tool_name, None, &input, &cwd, review, &stop) => verdict,
                         },
                         None => Err(Refusal::Stopped),
                     };
@@ -1698,18 +1776,23 @@ impl Owner {
             }
             Effect::ReportEnd {
                 activity,
+                full_text,
                 row_id,
                 outcome,
             } => {
                 tokio::spawn(report_turn_end(
                     Arc::clone(&self.info),
                     activity,
+                    full_text,
                     row_id,
                     outcome,
                 ));
             }
-            Effect::ReportQuestion { activity } => {
-                tokio::spawn(report_question(Arc::clone(&self.info), activity));
+            Effect::ReportQuestion {
+                activity,
+                full_text,
+            } => {
+                tokio::spawn(report_question(Arc::clone(&self.info), activity, full_text));
             }
             _ => {}
         }

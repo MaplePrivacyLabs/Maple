@@ -55,7 +55,6 @@ use crate::{
             },
             constants::*,
             context_observability::{ContextOutcome, ResponseContextObservation},
-            context_policy::{self, ContextPolicy, ContextStrategy},
             error_mapping,
             image_describer::{
                 describe_image_with_fallback, ImageDescriptionAttemptError,
@@ -63,10 +62,10 @@ use crate::{
                 ImageDescriptionCandidate, ImageDescriptionError, ImageDescriptionFailureClass,
                 ImageDescriptionInput, RetryNonTerminalImageDescriptionFallbackPolicy,
             },
-            legacy_context, prompt_token_budget, storage_task, tools, ContentPartBuilder,
-            DeletedObjectResponse, MessageContent, MessageContentConverter, MessageContentPart,
-            OutputItemBuilder, ResponseBuilder, ResponseEvent, ResponseExecution,
-            ResponseExecutionRegistry, ResponseExecutionTaskGuard, SseEventEmitter,
+            prompt_token_budget, storage_task, tools, ContentPartBuilder, DeletedObjectResponse,
+            MessageContent, MessageContentConverter, MessageContentPart, OutputItemBuilder,
+            ResponseBuilder, ResponseEvent, ResponseExecution, ResponseExecutionRegistry,
+            ResponseExecutionTaskGuard, SseEventEmitter,
         },
     },
     ApiError, AppState, ResponseMessageReservation, ResponseMessageReservationError,
@@ -877,9 +876,40 @@ mod tests {
         use crate::proxy_config::ProxyRouter;
         use crate::web::openai::{resolve_inference_model, ModelResolutionRequest};
 
-        // Free Quick lost its only route at pin time, after the image helper
-        // already performed billed work.
+        // Free Quick lost its primary 1214 route at pin time while its 1017
+        // alternate is already open, after the image helper already performed
+        // billed work.
         let provider_router = ProviderRouter::default();
+        let mut alt_failure = crate::inference::AttemptFailure::new(
+            crate::inference::AttemptFailureKind::CapacityRejected,
+            crate::inference::AttemptStage::AwaitingResponse,
+            crate::inference::ReplaySafety::ProvenPreAcceptance,
+        );
+        alt_failure.status = Some(503);
+        alt_failure.retry_after = Some(Duration::from_secs(45));
+        let alt_route = crate::inference::RouteIdentity::new(
+            crate::provider_registry::ProviderId::Tinfoil,
+            crate::model_config::DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            crate::model_config::DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            crate::model_config::DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            crate::provider_registry::RouteSelectionSource::StaticSplit,
+            None,
+        );
+        let alt_intent = crate::inference::InferenceIntent::new(
+            Uuid::nil(),
+            crate::model_config::DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            crate::model_config::DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            ModelPlan::Free,
+            InferenceSurface::Responses,
+            crate::inference::WorkloadClass::Interactive,
+        );
+        provider_router.observe_attempt_terminal(
+            &crate::inference::AttemptTerminal::Failed {
+                attempt: alt_intent.begin_execution().begin_attempt(alt_route),
+                failure: alt_failure,
+            },
+            crate::inference::health::ShadowObservationMode::Update,
+        );
         let proxy_router = ProxyRouter::new(
             "http://continuum.example.com".to_string(),
             None,
@@ -1765,13 +1795,7 @@ mod tests {
     }
 
     #[test]
-    fn server_context_strategy_cannot_be_enabled_by_request_controls_or_auto_reselection() {
-        use crate::web::responses::context_policy::ContextPolicy;
-
-        // The admitted snapshot remains authoritative even if the flag changes
-        // while Auto changes the selected model or a tool step is rebuilt.
-        let admitted = ContextPolicy::legacy();
-        let later_flag = ContextPolicy::compaction();
+    fn compaction_recovery_respects_request_context_management_controls() {
         for model in ["glm-5-3", "kimi-k3-1-pro", "deepseek-v4-1-flash"] {
             let mut body = responses_request_for_model(model);
             for control in [
@@ -1783,27 +1807,24 @@ mod tests {
             ] {
                 body.context_management = control;
                 let output_limit = body.max_output_tokens;
-                assert!(!super::compaction_recovery_enabled(admitted, &body));
-                assert_eq!(body.max_output_tokens, output_limit);
                 assert_eq!(
-                    super::compaction_recovery_enabled(later_flag, &body),
+                    super::compaction_recovery_enabled(&body),
                     body.context_management
                         .as_ref()
                         .is_none_or(|value| !value.is_empty()),
                 );
+                assert_eq!(body.max_output_tokens, output_limit);
             }
         }
         let mut body = responses_request_for_model("glm-5-3");
         body.context_management = Some(vec![super::ContextManagement::Compaction {
             compact_threshold: Some(0),
         }]);
-        assert!(!super::compaction_recovery_enabled(admitted, &body));
+        assert!(!super::compaction_recovery_enabled(&body));
     }
 
     #[test]
     fn free_accounts_prepare_compaction_before_acceptance() {
-        use crate::web::responses::context_policy::ContextPolicy;
-
         // A Free account's history check must stay an HTTP 403 that clients
         // turn into the upgrade prompt, including when the quota is exhausted.
         let free = [
@@ -1814,44 +1835,14 @@ mod tests {
             ChatBillingAccess::for_tests(true, false),
             ChatBillingAccess::for_tests(false, false),
         ];
-        let compaction = ContextPolicy::compaction();
         for access in free {
-            assert!(!super::streams_compaction_preparation(
-                compaction,
-                Some(access)
-            ));
+            assert!(!super::streams_compaction_preparation(Some(access)));
         }
         for access in paid {
-            assert!(super::streams_compaction_preparation(
-                compaction,
-                Some(access)
-            ));
+            assert!(super::streams_compaction_preparation(Some(access)));
         }
         // No billing access applies no plan limit, so nothing changes there.
-        assert!(super::streams_compaction_preparation(compaction, None));
-        for access in free.into_iter().chain(paid).map(Some).chain([None]) {
-            assert!(!super::streams_compaction_preparation(
-                ContextPolicy::legacy(),
-                access
-            ));
-        }
-    }
-
-    #[test]
-    fn legacy_terminal_recovery_never_reads_existing_checkpoint_data() {
-        use crate::web::responses::context_policy::ContextPolicy;
-
-        let outputs = super::recover_context_checkpoints(ContextPolicy::legacy(), || {
-            panic!("legacy mode must not read a missing or corrupt checkpoint")
-        })
-        .unwrap();
-        assert!(outputs.is_empty());
-        assert!(matches!(
-            super::recover_context_checkpoints(ContextPolicy::compaction(), || {
-                Err(crate::db::DBError::ConnectionError)
-            }),
-            Err(crate::db::DBError::ConnectionError)
-        ));
+        assert!(super::streams_compaction_preparation(None));
     }
 
     #[test]
@@ -2630,9 +2621,8 @@ mod tests {
 
     #[tokio::test]
     async fn rollout_outcome_waits_for_storage_ack_and_survives_client_disconnect() {
-        use crate::web::responses::{
-            context_observability::{ContextMetrics, ResponseContextObservation},
-            context_policy::ContextPolicy,
+        use crate::web::responses::context_observability::{
+            ContextMetrics, ResponseContextObservation,
         };
         use std::sync::Arc;
 
@@ -2640,7 +2630,6 @@ mod tests {
             let observation = ResponseContextObservation::new(
                 Uuid::new_v4(),
                 "glm-5-3",
-                ContextPolicy::legacy(),
                 Arc::new(ContextMetrics::default()),
             );
             observation.accepted();
@@ -3196,18 +3185,18 @@ mod tests {
             resolve_responses_model("glm-5-3-flash", "tinfoil", ModelPlan::Paid).unwrap(),
             "glm-5-3-flash"
         );
-        assert_eq!(
-            resolve_responses_model("ergo", "maple", ModelPlan::Free).unwrap(),
-            "ergo"
-        );
-        assert_eq!(
-            resolve_responses_model("ergo", "maple", ModelPlan::Paid).unwrap(),
-            "ergo"
-        );
         assert!(matches!(
-            resolve_responses_model("deepseek-v4-1-flash", "tinfoil", ModelPlan::Free),
-            Err(ApiError::ModelNotAvailableOnPlan)
+            resolve_responses_model("ergo", "tinfoil", ModelPlan::Free),
+            Err(ApiError::BadRequest)
         ));
+        assert!(matches!(
+            resolve_responses_model("ergo", "tinfoil", ModelPlan::Paid),
+            Err(ApiError::BadRequest)
+        ));
+        assert_eq!(
+            resolve_responses_model("deepseek-v4-1-flash", "tinfoil", ModelPlan::Free).unwrap(),
+            "deepseek-v4-1-flash"
+        );
         assert_eq!(
             resolve_responses_model("deepseek-v4-1-flash", "tinfoil", ModelPlan::Paid).unwrap(),
             "deepseek-v4-1-flash"
@@ -3231,10 +3220,10 @@ mod tests {
             resolve_responses_model(model, "tinfoil", ModelPlan::Paid).unwrap(),
             model
         );
-        assert!(matches!(
-            resolve_responses_model(model, "tinfoil", ModelPlan::Free),
-            Err(ApiError::ModelNotAvailableOnPlan)
-        ));
+        assert_eq!(
+            resolve_responses_model(model, "tinfoil", ModelPlan::Free).unwrap(),
+            model
+        );
         assert!(matches!(
             resolve_responses_model("deepseek-v4-1-flash-1017", "tinfoil", ModelPlan::Paid),
             Err(ApiError::BadRequest)
@@ -3295,8 +3284,8 @@ mod tests {
     #[test]
     fn test_resolve_responses_model_allows_free_model() {
         assert_eq!(
-            resolve_responses_model("ergo", "maple", ModelPlan::Free).unwrap(),
-            "ergo"
+            resolve_responses_model("deepseek-v4-1-flash", "tinfoil", ModelPlan::Free).unwrap(),
+            "deepseek-v4-1-flash"
         );
     }
 
@@ -3384,7 +3373,10 @@ mod tests {
         use crate::inference::auto_model::AutoModelReason;
         use crate::inference::health::ShadowObservationMode;
         use crate::inference::{AttemptFailure, AttemptFailureKind, AttemptStage, ReplaySafety};
-        use crate::model_config::{AUTO_QUICK_MODEL_ID, ERGO_MODEL_ID, GLM_5_3_FLASH_MODEL_ID};
+        use crate::model_config::{
+            AUTO_QUICK_MODEL_ID, DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            GLM_5_3_FLASH_MODEL_ID,
+        };
         use crate::provider_registry::{MapleInstanceId, ProviderId, RouteSelectionSource};
         use crate::provider_routing::ProviderRouter;
         use crate::proxy_config::ProxyRouter;
@@ -3412,39 +3404,61 @@ mod tests {
 
         for plan in [ModelPlan::Free, ModelPlan::Paid] {
             let healthy = resolve(plan).expect("healthy Quick model");
-            assert_eq!(healthy.public_model_id(), ERGO_MODEL_ID);
+            assert_eq!(healthy.public_model_id(), DEEPSEEK_V4_1_FLASH_1214_MODEL_ID);
         }
 
-        let mut failure = AttemptFailure::new(
-            AttemptFailureKind::CapacityRejected,
-            AttemptStage::AwaitingResponse,
-            ReplaySafety::ProvenPreAcceptance,
-        );
-        failure.status = Some(503);
-        failure.retry_after = Some(Duration::from_secs(60));
-        let route = RouteIdentity::new(
+        let open_route = |provider: ProviderId, model: &str| {
+            let mut failure = AttemptFailure::new(
+                AttemptFailureKind::CapacityRejected,
+                AttemptStage::AwaitingResponse,
+                ReplaySafety::ProvenPreAcceptance,
+            );
+            failure.status = Some(503);
+            failure.retry_after = Some(Duration::from_secs(60));
+            let route = RouteIdentity::new(
+                provider,
+                model,
+                model,
+                model,
+                RouteSelectionSource::StaticSplit,
+                None,
+            );
+            let intent = InferenceIntent::new(
+                account,
+                model,
+                model,
+                ModelPlan::Paid,
+                InferenceSurface::Responses,
+                WorkloadClass::Interactive,
+            );
+            provider_router.observe_attempt_terminal(
+                &AttemptTerminal::Failed {
+                    attempt: intent.begin_execution().begin_attempt(route),
+                    failure,
+                },
+                ShadowObservationMode::Update,
+            );
+        };
+
+        // Open active dedicated 1214 replica (i03): Free and Paid both fall back to 1017.
+        open_route(
             ProviderId::Maple(MapleInstanceId::I03),
-            ERGO_MODEL_ID,
-            ERGO_MODEL_ID,
-            ERGO_MODEL_ID,
-            RouteSelectionSource::StaticSplit,
-            None,
+            DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
         );
-        let intent = InferenceIntent::new(
-            account,
-            ERGO_MODEL_ID,
-            ERGO_MODEL_ID,
-            ModelPlan::Paid,
-            InferenceSurface::Responses,
-            WorkloadClass::Interactive,
-        );
-        provider_router.observe_attempt_terminal(
-            &AttemptTerminal::Failed {
-                attempt: intent.begin_execution().begin_attempt(route),
-                failure,
-            },
-            ShadowObservationMode::Update,
-        );
+        for plan in [ModelPlan::Free, ModelPlan::Paid] {
+            let fallback_1017 = resolve(plan).expect("DeepSeek 1017 alternate");
+            assert_eq!(
+                fallback_1017.public_model_id(),
+                DEEPSEEK_V4_1_FLASH_MODEL_ID
+            );
+            assert_eq!(
+                fallback_1017.auto_decision().expect("decision").reason,
+                AutoModelReason::HealthFallback
+            );
+        }
+
+        // Open shared 1017 as well: Paid moves to GLM Flash while Free reports capacity.
+        open_route(ProviderId::Tinfoil, DEEPSEEK_V4_1_FLASH_MODEL_ID);
 
         let fallback = resolve(ModelPlan::Paid).expect("GLM Flash alternate");
         assert_eq!(fallback.public_model_id(), GLM_5_3_FLASH_MODEL_ID);
@@ -3469,7 +3483,12 @@ mod tests {
     #[test]
     fn a_title_that_lost_its_model_decides_once_more_without_it() {
         use crate::inference::auto_model::ExcludedAutoCandidate;
-        use crate::model_config::{ERGO_MODEL_ID, GLM_5_3_FLASH_MODEL_ID};
+        use crate::inference::health::ShadowObservationMode;
+        use crate::inference::{AttemptFailure, AttemptFailureKind, AttemptStage, ReplaySafety};
+        use crate::model_config::{
+            DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID, GLM_5_3_FLASH_MODEL_ID,
+        };
+        use crate::provider_registry::{ProviderId, RouteSelectionSource};
         use crate::provider_routing::ProviderRouter;
         use crate::proxy_config::ProxyRouter;
 
@@ -3482,7 +3501,10 @@ mod tests {
         .with_maple_api_key(Some("test-key".to_string()))
         .with_maple_readiness(crate::provider_client::MapleReadiness::for_test(true));
         let prompt = title_user_prompt("hello");
-        let lost = ExcludedAutoCandidate::unavailable(ERGO_MODEL_ID, Some(Duration::from_secs(25)));
+        let lost = ExcludedAutoCandidate::unavailable(
+            DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+            Some(Duration::from_secs(25)),
+        );
         let resolve = |plan| {
             resolve_title_model(
                 &provider_router,
@@ -3494,9 +3516,47 @@ mod tests {
             )
         };
 
-        let second = resolve(ModelPlan::Paid).expect("paid alternate");
-        assert_eq!(second.public_model_id(), GLM_5_3_FLASH_MODEL_ID);
-        // Free Quick has no alternate, so the title is skipped with a capacity result.
+        // When 1214 is lost and 1017 is healthy, both Paid and Free move to 1017.
+        for plan in [ModelPlan::Paid, ModelPlan::Free] {
+            let second = resolve(plan).expect("1017 alternate");
+            assert_eq!(second.public_model_id(), DEEPSEEK_V4_1_FLASH_MODEL_ID);
+        }
+
+        // With 1017 also open, Paid moves to GLM Flash while Free returns capacity
+        // preserving 1214's 25s retry_after hint.
+        let mut alt_failure = AttemptFailure::new(
+            AttemptFailureKind::CapacityRejected,
+            AttemptStage::AwaitingResponse,
+            ReplaySafety::ProvenPreAcceptance,
+        );
+        alt_failure.status = Some(503);
+        alt_failure.retry_after = Some(Duration::from_secs(60));
+        let alt_route = RouteIdentity::new(
+            ProviderId::Tinfoil,
+            DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            RouteSelectionSource::StaticSplit,
+            None,
+        );
+        let alt_intent = InferenceIntent::new(
+            Uuid::from_u128(8),
+            DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            ModelPlan::Free,
+            InferenceSurface::Responses,
+            WorkloadClass::Interactive,
+        );
+        provider_router.observe_attempt_terminal(
+            &AttemptTerminal::Failed {
+                attempt: alt_intent.begin_execution().begin_attempt(alt_route),
+                failure: alt_failure,
+            },
+            ShadowObservationMode::Update,
+        );
+
+        let paid_second = resolve(ModelPlan::Paid).expect("paid alternate");
+        assert_eq!(paid_second.public_model_id(), GLM_5_3_FLASH_MODEL_ID);
         assert!(matches!(
             resolve(ModelPlan::Free),
             Err(ApiError::InferenceCapacity {
@@ -3511,7 +3571,10 @@ mod tests {
         let prompt = title_user_prompt(&"x".repeat(800));
         assert!(prompt.contains(&"x".repeat(500)) && !prompt.contains(&"x".repeat(501)));
         for (model, effort) in [
-            (crate::model_config::ERGO_MODEL_ID, "high"),
+            (
+                crate::model_config::DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+                "none",
+            ),
             (crate::model_config::DEEPSEEK_V4_1_FLASH_MODEL_ID, "none"),
             (crate::model_config::GLM_5_3_FLASH_MODEL_ID, "low"),
         ] {
@@ -3586,44 +3649,6 @@ mod tests {
         assert_eq!(turn(Some("medium"), false)["reasoning_effort"], "high");
     }
 
-    /// The complete Amazon Ergo model turn for dedicated i03: temperature 1.0,
-    /// top_p 0.99, no extra chat_template_kwargs, and fixed mandatory high effort.
-    #[test]
-    fn ergo_model_turn_carries_its_sampling_and_fixed_reasoning() {
-        let prompt = [
-            json!({"role": "system", "content": "Be terse."}),
-            json!({"role": "user", "content": "hello"}),
-        ];
-        let turn = |effort: Option<&str>| {
-            let mut body = match effort {
-                Some(effort) => responses_request_with_effort("ergo", effort),
-                None => responses_request_for_model("ergo"),
-            };
-            body.max_output_tokens = Some(4096);
-            build_model_turn_request(&body, &prompt, false)
-        };
-
-        assert_eq!(
-            turn(None),
-            json!({
-                "model": "ergo",
-                "messages": prompt,
-                "max_tokens": 4096,
-                "stream": true,
-                "stream_options": {"include_usage": true},
-                "repetition_detection": {
-                    "max_pattern_size": 64, "min_pattern_size": 4, "min_count": 16
-                },
-                "temperature": 1.0,
-                "top_p": 0.99,
-            })
-        );
-        assert!(turn(None).get("chat_template_kwargs").is_none());
-        assert_eq!(turn(Some("high"))["reasoning_effort"], "high");
-        assert_eq!(turn(Some("none"))["reasoning_effort"], "high");
-        assert_eq!(turn(Some("low"))["reasoning_effort"], "high");
-    }
-
     #[test]
     fn test_build_model_turn_request_applies_reasoning_history_template_kwargs() {
         let kimi = responses_request_for_model("kimi-k3-1-pro");
@@ -3682,10 +3707,10 @@ mod tests {
         );
         assert_eq!(
             paid_quick_request["model"],
-            crate::model_config::ERGO_MODEL_ID
+            crate::model_config::DEEPSEEK_V4_1_FLASH_1214_MODEL_ID
         );
-        // Ergo uses current-turn reasoning history and carries neither GLM's
-        // nor Kimi's history switch.
+        // DeepSeek V4.1 Flash uses tools-only reasoning replay and carries
+        // neither GLM's nor Kimi's history switch.
         assert!(paid_quick_request["chat_template_kwargs"]
             .get("clear_thinking")
             .is_none());
@@ -5752,41 +5777,20 @@ async fn describe_images(
     Ok(pairs)
 }
 
-fn reserved_response_output_tokens(body: &ResponsesCreateRequest) -> usize {
-    body.max_output_tokens
-        .and_then(|tokens| usize::try_from(tokens).ok())
-        .unwrap_or(0)
-}
-
 /// Whether compaction prepares the prompt after durable acceptance.
 ///
-/// Free accounts prepare before acceptance, as the legacy window does, so a
-/// conversation over the Free token limit stays an HTTP 403
-/// `free_tier_token_limit_exceeded`, which shipped clients turn into the
-/// upgrade prompt. After acceptance it could only be a generic failed
-/// Response. That limit sits far below any default compaction trigger, so
-/// Free turns never need the long paid preparation that streaming exists for.
-fn streams_compaction_preparation(
-    policy: ContextPolicy,
-    billing_access: Option<ChatBillingAccess>,
-) -> bool {
-    policy.strategy == ContextStrategy::Compaction
-        && billing_access.is_none_or(ChatBillingAccess::is_paid)
+/// Free accounts prepare before acceptance so a conversation over the Free
+/// token limit stays an HTTP 403 `free_tier_token_limit_exceeded`, which
+/// shipped clients turn into the upgrade prompt. After acceptance it could
+/// only be a generic failed Response. That limit sits far below any default
+/// compaction trigger, so Free turns never need the long paid preparation
+/// that streaming exists for.
+fn streams_compaction_preparation(billing_access: Option<ChatBillingAccess>) -> bool {
+    billing_access.is_none_or(ChatBillingAccess::is_paid)
 }
 
-fn compaction_recovery_enabled(policy: ContextPolicy, body: &ResponsesCreateRequest) -> bool {
-    policy.strategy == ContextStrategy::Compaction
-        && compaction::policy_for(body).is_ok_and(|(_, enabled)| enabled)
-}
-
-fn recover_context_checkpoints(
-    policy: ContextPolicy,
-    load: impl FnOnce() -> Result<Vec<CompactionOutput>, DBError>,
-) -> Result<Vec<CompactionOutput>, DBError> {
-    match policy.strategy {
-        ContextStrategy::LegacyWindow => Ok(Vec::new()),
-        ContextStrategy::Compaction => load(),
-    }
+fn compaction_recovery_enabled(body: &ResponsesCreateRequest) -> bool {
+    compaction::policy_for(body).is_ok_and(|(_, enabled)| enabled)
 }
 
 /// Context and conversation data after building prompt
@@ -5797,11 +5801,11 @@ struct BuiltContext {
     web_search_enabled: bool,
     compactions: Vec<CompactionOutput>,
     compaction_budget: Arc<CompactionBudget>,
-    context_policy: ContextPolicy,
     context_observation: ResponseContextObservation,
     current_user_uuid: Uuid,
     allowed_urls: HashSet<String>,
     client_app: Option<ClientApp>,
+    billing_access: Option<ChatBillingAccess>,
 }
 
 /// Persisted database records
@@ -6296,9 +6300,9 @@ fn initial_compaction_items(
 }
 
 /// Phase 2: plan context, execute/publish any checkpoint, then check final quota.
-/// Compaction is explicit paid preparation. Pending legacy requests retain the
-/// established provider-start boundary; accepted requests load their current
-/// user/image items from durable storage instead of appending them again.
+/// Compaction is explicit paid preparation. Free requests prepare before
+/// persistence; accepted requests load their current user/image items from
+/// durable storage instead of appending them again.
 ///
 /// Operations:
 /// - Reads the owned conversation's existing messages
@@ -6322,7 +6326,6 @@ async fn prepare_context_and_check_billing(
     routing: InferenceRoutingContext,
     cache_policy: &CompletionCachePolicy,
     client_app: Option<ClientApp>,
-    context_policy: ContextPolicy,
     context_observation: &ResponseContextObservation,
     force_compaction: bool,
     request_is_durable: bool,
@@ -6330,78 +6333,39 @@ async fn prepare_context_and_check_billing(
     let internal_system_prompt = build_internal_system_prompt(web_search_enabled, model_plan);
 
     context_observation.prepared_model(&body.model);
-    let prompt = match context_policy.strategy {
-        ContextStrategy::LegacyWindow => {
-            let mut incoming_messages = vec![json!({
-                "role": ROLE_USER,
-                "content": MessageContentConverter::to_model_format(&prepared.message_content)
-            })];
-            let mut incoming_tokens = prepared.user_message_tokens.max(0) as usize;
-            for pair in image_descriptions {
-                incoming_messages.extend(pair.prompt_messages());
-                incoming_tokens = incoming_tokens
-                    .saturating_add(pair.argument_tokens.max(0) as usize)
-                    .saturating_add(pair.output_tokens.max(0) as usize);
-            }
-            let metrics = compaction_budget.metrics();
-            let preparation = metrics.start_preparation(false);
-            let result = legacy_context::prepare_initial(
-                state.db.as_ref(),
-                conversation.id,
-                user.uuid,
-                &prepared.user_key,
-                &body.model,
-                body.instructions.as_deref(),
-                &internal_system_prompt,
-                model_reasoning_replay(&body.model, web_search_enabled).before_new_user_message(),
-                &incoming_messages,
-                incoming_tokens,
-                reserved_response_output_tokens(body),
-            );
-            preparation.finish(result.is_err());
-            let prepared = result?;
-            metrics.legacy_source_loaded(
-                prepared.stats.fetched_rows,
-                prepared.stats.fetch_batches,
-                prepared.stats.fetched_bytes,
-                prepared.stats.max_batch_bytes,
-                prepared.stats.projected_bytes,
-            );
-            prepared.prompt
-        }
-        ContextStrategy::Compaction => {
-            let incoming = initial_compaction_items(
-                prepared,
-                image_descriptions,
-                response_uuid,
-                request_is_durable,
-            );
-            let executor = SummaryExecutor {
-                state,
-                user,
-                body,
-                routing,
-                cache_policy,
-                client_app,
-                execution: response_execution,
-                budget: compaction_budget,
-                deadline,
-            };
-            compaction::prepare_prompt(
-                &executor,
-                conversation.id,
-                &prepared.user_key,
-                prepared.user_message_id,
-                response_uuid,
-                &internal_system_prompt,
-                model_reasoning_replay(&body.model, web_search_enabled).before_new_user_message(),
-                &incoming,
-                billing_access,
-                force_compaction,
-            )
-            .await?
-        }
+    let incoming = initial_compaction_items(
+        prepared,
+        image_descriptions,
+        response_uuid,
+        request_is_durable,
+    );
+    let executor = SummaryExecutor {
+        state,
+        user,
+        body,
+        routing,
+        cache_policy,
+        client_app,
+        execution: response_execution,
+        budget: compaction_budget,
+        deadline,
     };
+    let prompt = compaction::prepare_prompt(
+        &executor,
+        conversation.id,
+        &prepared.user_key,
+        prepared.user_message_id,
+        response_uuid,
+        &internal_system_prompt,
+        model_reasoning_replay(&body.model, web_search_enabled).before_new_user_message(),
+        &incoming,
+        billing_access.map_or(
+            compaction::CompactionBillingPolicy::None,
+            compaction::CompactionBillingPolicy::EnforceAdmission,
+        ),
+        force_compaction,
+    )
+    .await?;
     let total_prompt_tokens = prompt.estimated_tokens;
 
     // Recheck quota against the complete provider-ready projection. On the
@@ -6442,11 +6406,11 @@ async fn prepare_context_and_check_billing(
         web_search_enabled,
         compactions: prompt.compactions,
         compaction_budget: compaction_budget.clone(),
-        context_policy,
         context_observation: context_observation.clone(),
         current_user_uuid: prepared.user_message_id,
         allowed_urls: prompt.allowed_urls,
         client_app,
+        billing_access,
     })
 }
 
@@ -6914,7 +6878,7 @@ async fn start_responses_assistant_turn(
         prompt_token_estimate,
         prompt_message_count = prompt_messages.len(),
         tools_enabled,
-        chat_request_bytes = legacy_context::serialized_size(&chat_request).unwrap_or_default(),
+        chat_request_bytes = crate::web::openai::json_value_len(&chat_request),
         "Responses assistant turn request metadata"
     );
 
@@ -6924,11 +6888,16 @@ async fn start_responses_assistant_turn(
         client_app,
     );
 
+    let conversation_id = match body.conversation {
+        ConversationParam::String(id) | ConversationParam::Object { id } => id,
+    };
+
     start_chat_completion_response_for_execution(
         state,
         chat_request.take(),
         headers,
-        CompletionExecutionContext::for_pinned(billing_context, pinned_completion, cache_policy),
+        CompletionExecutionContext::for_pinned(billing_context, pinned_completion, cache_policy)
+            .with_dp_conversation_id(Some(conversation_id)),
         pinned_completion,
         response_execution,
     )
@@ -7301,7 +7270,7 @@ async fn setup_completion_processor(
                         Err(error)
                             if !compacted_after_rejection
                                 && compaction::is_context_rejection(&error)
-                                && compaction_recovery_enabled(context.context_policy, body) =>
+                                && compaction_recovery_enabled(body) =>
                         {
                             compacted_after_rejection = true;
                             let next = match prepare_persisted_context(
@@ -7449,60 +7418,34 @@ async fn prepare_persisted_context(
     force: bool,
 ) -> Result<compaction::PreparedPrompt, ApiError> {
     context.context_observation.prepared_model(&body.model);
-    match context.context_policy.strategy {
-        ContextStrategy::LegacyWindow => {
-            let metrics = context.compaction_budget.metrics();
-            let preparation = metrics.start_preparation(false);
-            let result = legacy_context::prepare_persisted(
-                state.db.as_ref(),
-                context.conversation.id,
-                user.uuid,
-                user_key,
-                &body.model,
-                body.instructions.as_deref(),
-                &build_internal_system_prompt(context.web_search_enabled, model_plan),
-                model_reasoning_replay(&body.model, tools_enabled),
-                reserved_response_output_tokens(body),
-            );
-            preparation.finish(result.is_err());
-            let prepared = result?;
-            metrics.legacy_source_loaded(
-                prepared.stats.fetched_rows,
-                prepared.stats.fetch_batches,
-                prepared.stats.fetched_bytes,
-                prepared.stats.max_batch_bytes,
-                prepared.stats.projected_bytes,
-            );
-            Ok(prepared.prompt)
-        }
-        ContextStrategy::Compaction => {
-            let routing = InferenceRoutingContext::new(model_plan);
-            let executor = SummaryExecutor {
-                state,
-                user,
-                body,
-                routing,
-                cache_policy,
-                client_app: context.client_app,
-                execution: &execution,
-                budget: &context.compaction_budget,
-                deadline,
-            };
-            compaction::prepare_prompt(
-                &executor,
-                context.conversation.id,
-                user_key,
-                context.current_user_uuid,
-                execution.response_id(),
-                &build_internal_system_prompt(context.web_search_enabled, model_plan),
-                model_reasoning_replay(&body.model, tools_enabled),
-                &[],
-                None,
-                force,
-            )
-            .await
-        }
-    }
+    let routing = InferenceRoutingContext::new(model_plan);
+    let executor = SummaryExecutor {
+        state,
+        user,
+        body,
+        routing,
+        cache_policy,
+        client_app: context.client_app,
+        execution: &execution,
+        budget: &context.compaction_budget,
+        deadline,
+    };
+    compaction::prepare_prompt(
+        &executor,
+        context.conversation.id,
+        user_key,
+        context.current_user_uuid,
+        execution.response_id(),
+        &build_internal_system_prompt(context.web_search_enabled, model_plan),
+        model_reasoning_replay(&body.model, tools_enabled),
+        &[],
+        context.billing_access.map_or(
+            compaction::CompactionBillingPolicy::None,
+            compaction::CompactionBillingPolicy::GuardTokenGrowthOnly,
+        ),
+        force,
+    )
+    .await
 }
 
 /// Run the independently owned response until an execution terminal is reached.
@@ -7601,12 +7544,10 @@ async fn supervise_response_execution(
         terminal_ack,
         Some(&context.context_observation),
         || {
-            recover_context_checkpoints(context.context_policy, || {
-                state
-                    .db
-                    .list_response_compactions(context.conversation.id, user.uuid, response_uuid)
-                    .map(|records| records.iter().map(CompactionOutput::from).collect())
-            })
+            state
+                .db
+                .list_response_compactions(context.conversation.id, user.uuid, response_uuid)
+                .map(|records| records.iter().map(CompactionOutput::from).collect())
         },
     )
     .await;
@@ -7714,7 +7655,6 @@ struct StreamingResponsePreparation {
     web_search_enabled: bool,
     routing: InferenceRoutingContext,
     cache_policy: CompletionCachePolicy,
-    context_policy: ContextPolicy,
     compaction_budget: Arc<CompactionBudget>,
     context_observation: ResponseContextObservation,
     client_app: Option<ClientApp>,
@@ -7837,7 +7777,6 @@ async fn create_streaming_preparation_response(
                         work.routing,
                         &work.cache_policy,
                         work.client_app,
-                        work.context_policy,
                         &work.context_observation,
                         false,
                         true,
@@ -7886,7 +7825,6 @@ async fn create_streaming_preparation_response(
                                 work.routing,
                                 &work.cache_policy,
                                 work.client_app,
-                                work.context_policy,
                                 &work.context_observation,
                                 false,
                                 true,
@@ -7914,7 +7852,7 @@ async fn create_streaming_preparation_response(
                         Ok(started) => started,
                         Err(error)
                             if compaction::is_context_rejection(&error)
-                                && compaction_recovery_enabled(work.context_policy, &work.body) =>
+                                && compaction_recovery_enabled(&work.body) =>
                         {
                             context = prepare_context_and_check_billing(
                                 &state,
@@ -7933,7 +7871,6 @@ async fn create_streaming_preparation_response(
                                 work.routing,
                                 &work.cache_policy,
                                 work.client_app,
-                                work.context_policy,
                                 &work.context_observation,
                                 true,
                                 true,
@@ -8196,6 +8133,17 @@ async fn create_response_stream_inner(
     };
     let mut resolved_model = resolve_model(None)?;
     apply_resolved_model(&mut body, &resolved_model);
+    if let Some(max_output_tokens) = body.max_output_tokens {
+        let max_allowed = crate::web::openai::request_policy::model_output_token_limit(&body.model);
+        if max_output_tokens <= 0 || (max_output_tokens as u64) > max_allowed {
+            return Err(ApiError::InvalidCompletionRequest(
+                crate::web::openai::ChatRequestPolicyError::new(
+                    Some("max_output_tokens"),
+                    "Requested max_output_tokens exceeds the model limit or is non-positive.",
+                ),
+            ));
+        }
+    }
 
     // Reserve the caller-visible message UUID before any descriptor or main-model
     // provider work. The database check catches completed prior requests, while
@@ -8215,20 +8163,11 @@ async fn create_response_stream_inner(
         .map_err(|_| ApiError::InternalServerError)?;
     let response_execution = response_execution_registration.execution();
     let compaction_budget = Arc::new(CompactionBudget::default());
-    let flag_started = Instant::now();
-    let context_policy = context_policy::resolve(&state, user.uuid).await;
-    compaction_budget
-        .metrics()
-        .record_flag_evaluation(flag_started.elapsed());
-    let context_observation = ResponseContextObservation::new(
-        response_uuid,
-        &body.model,
-        context_policy,
-        compaction_budget.metrics(),
-    );
+    let context_observation =
+        ResponseContextObservation::new(response_uuid, &body.model, compaction_budget.metrics());
     *admission_observation = Some(context_observation.clone());
 
-    if streams_compaction_preparation(context_policy, billing_access) {
+    if streams_compaction_preparation(billing_access) {
         // All provider-free controls remain real admission errors. The chosen
         // executing model is fixed before it becomes durable and caller-visible;
         // later within-model provider routing keeps its existing retry policy.
@@ -8288,7 +8227,6 @@ async fn create_response_stream_inner(
                 web_search_enabled,
                 routing,
                 cache_policy,
-                context_policy,
                 compaction_budget,
                 context_observation,
                 client_app,
@@ -8334,7 +8272,6 @@ async fn create_response_stream_inner(
                 routing,
                 &cache_policy,
                 client_app,
-                context_policy,
                 &context_observation,
                 false,
                 false,
@@ -8428,7 +8365,6 @@ async fn create_response_stream_inner(
                     routing,
                     &cache_policy,
                     client_app,
-                    context_policy,
                     &context_observation,
                     false,
                     false,
@@ -8556,8 +8492,7 @@ async fn create_response_stream_inner(
     {
         Ok(started) => started,
         Err(error)
-            if compaction::is_context_rejection(&error)
-                && compaction_recovery_enabled(context_policy, &body) =>
+            if compaction::is_context_rejection(&error) && compaction_recovery_enabled(&body) =>
         {
             context = await_initial_response_step(
                 &response_execution,
@@ -8580,7 +8515,6 @@ async fn create_response_stream_inner(
                         routing,
                         &cache_policy,
                         client_app,
-                        context_policy,
                         &context_observation,
                         true,
                         false,
@@ -9024,8 +8958,8 @@ fn response_client_sse(
                     client_state.mark_reasoning_completed(item_id);
                 }
                 StorageMessage::Usage { prompt_tokens, completion_tokens } => {
-                    total_prompt_tokens_used += prompt_tokens;
-                    total_completion_tokens += completion_tokens;
+                    total_prompt_tokens_used = total_prompt_tokens_used.saturating_add(prompt_tokens);
+                    total_completion_tokens = total_completion_tokens.saturating_add(completion_tokens);
                 }
                 StorageMessage::Terminal(terminal) => {
                     // The supervisor only forwards a storage-authoritative terminal.
@@ -9446,14 +9380,14 @@ async fn get_response(
         for msg in &messages {
             if let Some(token_count) = msg.token_count {
                 match msg.message_type.as_str() {
-                    "user" => input_tokens += token_count,
-                    "assistant" => output_tokens += token_count,
+                    "user" => input_tokens = input_tokens.saturating_add(token_count),
+                    "assistant" => output_tokens = output_tokens.saturating_add(token_count),
                     "reasoning" => {
-                        output_tokens += token_count;
-                        reasoning_tokens += token_count;
+                        output_tokens = output_tokens.saturating_add(token_count);
+                        reasoning_tokens = reasoning_tokens.saturating_add(token_count);
                     }
-                    "tool_call" => input_tokens += token_count,
-                    "tool_output" => input_tokens += token_count,
+                    "tool_call" => input_tokens = input_tokens.saturating_add(token_count),
+                    "tool_output" => input_tokens = input_tokens.saturating_add(token_count),
                     _ => {}
                 }
             }
@@ -9464,7 +9398,7 @@ async fn get_response(
             input_tokens_details: InputTokenDetails { cached_tokens: 0 },
             output_tokens,
             output_tokens_details: OutputTokenDetails { reasoning_tokens },
-            total_tokens: input_tokens + output_tokens,
+            total_tokens: input_tokens.saturating_add(output_tokens),
         })
     } else {
         None

@@ -596,7 +596,6 @@ export function ProjectDetailView({ projectId }: ProjectDetailViewProps) {
       <ResizableSidebarLayout
         isCompactLayout={isCompactLayout}
         isOpen={isSidebarOpen}
-        mode="chat"
         onOpenChange={setIsSidebarOpen}
         onTransitionChange={setIsSidebarTransitioning}
         sidebar={<Sidebar isOpen={isSidebarOpen} onToggle={toggleSidebar} />}
@@ -618,7 +617,6 @@ export function ProjectDetailView({ projectId }: ProjectDetailViewProps) {
     <ResizableSidebarLayout
       isCompactLayout={isCompactLayout}
       isOpen={isSidebarOpen}
-      mode="chat"
       onOpenChange={setIsSidebarOpen}
       onTransitionChange={setIsSidebarTransitioning}
       sidebar={<Sidebar isOpen={isSidebarOpen} onToggle={toggleSidebar} />}

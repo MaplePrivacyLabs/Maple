@@ -64,6 +64,8 @@ impl Subscription {
                         | AgentRunEvent::Finished(_)
                         | AgentRunEvent::SessionUpdated(_)
                         | AgentRunEvent::HistoryReplaced
+                        | AgentRunEvent::Compacting
+                        | AgentRunEvent::Compacted
                 ) || tasks.contains(session_id)
             }
             _ => true,
@@ -159,6 +161,37 @@ mod tests {
         assert!(subscription.allows(&AgentServiceEvent::StoreStateChanged {
             state: maple_agent::store::StoreState::Open
         }));
+    }
+
+    #[test]
+    fn compaction_events_and_runtime_status_reach_clients_watching_another_task() {
+        let mut subscription = Subscription::default();
+        subscription
+            .set(SubscribeRequest {
+                intent: 0,
+                tasks: vec![A.into()],
+            })
+            .unwrap();
+        for event in [AgentRunEvent::Compacting, AgentRunEvent::Compacted] {
+            assert!(subscription.allows(&AgentServiceEvent::Run {
+                session_id: B.into(),
+                run_id: "run".into(),
+                event,
+            }));
+        }
+        assert!(subscription.allows(&AgentServiceEvent::RuntimeStatus(
+            maple_agent::agent::AgentRuntimeStatus {
+                running: true,
+                project_root: None,
+                model: None,
+                active_runs: std::collections::HashMap::new(),
+                compacting_sessions: vec![maple_agent::agent::AgentCompactingActivity {
+                    session_id: B.into(),
+                    run_id: None,
+                }],
+            }
+        )));
+        assert!(!subscription.allows(&delta(B)));
     }
 
     #[test]

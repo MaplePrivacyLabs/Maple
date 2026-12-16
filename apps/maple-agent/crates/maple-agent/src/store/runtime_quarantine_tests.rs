@@ -100,6 +100,47 @@ fn operational_read_and_write_errors_do_not_persist_database_damage() {
     }
 }
 
+/// A committed write must still report success even if notifying the
+/// background checkpointer fails because its lock was poisoned.
+#[test]
+fn a_committed_write_stands_when_the_checkpointer_cannot_hear_of_it() {
+    for keyed in [false, true] {
+        let (_directory, _paths, store) = fixture(keyed);
+        std::thread::scope(|scope| {
+            let poisoned = scope.spawn(|| {
+                let _worker = store.checkpoint_worker.lock().unwrap();
+                panic!("poison the checkpoint worker's lock");
+            });
+            assert!(poisoned.join().is_err());
+        });
+        assert!(store.checkpoint_worker.is_poisoned());
+        let saved = store.upsert_account("after-poison", 2);
+        assert!(saved.is_ok(), "{saved:?}");
+        assert_eq!(store.account_id("after-poison").unwrap(), saved.ok());
+        store.checkpoint_worker.clear_poison();
+        store.close().unwrap();
+    }
+}
+
+/// Store incarnation stays stable while open, clears on close, and rotates
+/// whenever fresh connections are installed (restart, unlock, restore).
+#[test]
+fn store_incarnation_rotates_across_reopen() {
+    let (_directory, paths, store) = fixture(false);
+    let first = store.incarnation();
+    assert!(!first.is_empty());
+    assert_eq!(store.incarnation(), first);
+    store.close().unwrap();
+    assert!(store.incarnation().is_empty());
+    drop(store);
+
+    let reopened = Store::open(paths).unwrap();
+    let second = reopened.incarnation();
+    assert!(!second.is_empty());
+    assert_ne!(first, second);
+    reopened.close().unwrap();
+}
+
 #[test]
 fn checkpoint_corruption_exits_its_worker_and_quarantines_without_joining_itself() {
     for keyed in [false, true] {

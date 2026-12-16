@@ -11,6 +11,7 @@ RUN apt-get update && apt-get install -y \
 # Copy source code and build the application
 COPY proxy/Cargo.toml proxy/Cargo.lock ./proxy/
 COPY proxy/src ./proxy/src
+COPY proxy/examples ./proxy/examples
 COPY sdk/rust/Cargo.toml ./sdk/rust/
 COPY sdk/rust/src ./sdk/rust/src
 COPY sdk/rust/assets ./sdk/rust/assets

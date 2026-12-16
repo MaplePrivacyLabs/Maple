@@ -237,7 +237,6 @@ impl<V: 'static, K: Clone + PartialEq + 'static> Popup<V, K> {
         self.open.as_ref()
     }
 
-    #[cfg(test)]
     pub(crate) fn highlighted(&self) -> Option<&ElementId> {
         self.highlighted.as_ref()
     }
@@ -547,6 +546,7 @@ impl<V: 'static, K: Clone + PartialEq + 'static> Popup<V, K> {
             application_vim,
             adjust,
             footer,
+            pinned,
         } = menu;
 
         // What the keyboard needs about each item: its id, its action,
@@ -606,19 +606,41 @@ impl<V: 'static, K: Clone + PartialEq + 'static> Popup<V, K> {
                         .child(text)
                         .into_any_element(),
                 ),
-                Entry::Separator => children.push(
-                    div()
-                        // A menu taller than its limit scrolls, and a column
-                        // that overflows would shrink this line to nothing.
-                        .flex_none()
-                        .my_1()
-                        .h(px(1.))
-                        .bg(gpui::rgb(theme::border()))
-                        .into_any_element(),
-                ),
+                Entry::Separator => children.push(separator_line().into_any_element()),
                 Entry::Element(element) => children.push(element),
             }
         }
+        // Pinned rows follow every scrolling row for the keyboard, and
+        // reaching one scrolls the list to its end.
+        let last_row = children.len().saturating_sub(1);
+        let mut pinned_rows: Vec<AnyElement> = Vec::with_capacity(pinned.len());
+        for item in pinned {
+            let highlighted = self.highlighted.as_ref() == Some(&item.id);
+            picks.push(Pick {
+                id: item.id.clone(),
+                on_select: item.on_select.clone(),
+                enabled: item.enabled,
+                keep_open: item.keep_open,
+                submenu: false,
+                initial: initial(&item.label),
+                child: last_row,
+            });
+            pinned_rows.push(item_row(item, highlighted, self.keyboard, get, cx));
+        }
+        let footer = if pinned_rows.is_empty() {
+            footer
+        } else {
+            Some(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .child(separator_line())
+                    .children(pinned_rows)
+                    .children(footer)
+                    .into_any_element(),
+            )
+        };
         match self.reveal.get() {
             Reveal::Done | Reveal::NextFrame => {}
             Reveal::AfterLayout => {
@@ -1077,6 +1099,8 @@ pub(crate) struct Menu<V: 'static> {
     application_vim: bool,
     adjust: Option<OnAdjust<V>>,
     footer: Option<AnyElement>,
+    /// Rows held under the scrolling ones, such as a list's "Manage…".
+    pinned: Vec<MenuItem<V>>,
 }
 
 enum Entry<V: 'static> {
@@ -1098,7 +1122,16 @@ impl<V: 'static> Menu<V> {
             application_vim: false,
             adjust: None,
             footer: None,
+            pinned: Vec::new(),
         }
+    }
+
+    /// A row held under the scrolling rows, after a separator, so it stays
+    /// in view however long the list runs. The keyboard reaches it after
+    /// the last row.
+    pub(crate) fn pinned(mut self, item: MenuItem<V>) -> Self {
+        self.pinned.push(item);
+        self
     }
 
     /// Left and Right step a control of the menu's own, such as a slider,
@@ -1194,6 +1227,9 @@ pub(crate) struct MenuItem<V: 'static> {
     style: Option<RowStyle>,
     on_select: OnSelect<V>,
     submenu: Option<Box<Submenu<V>>>,
+    /// Draws no plate under the pointer or the keyboard: its content
+    /// shows its own highlight, such as a segmented control.
+    plain: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1222,7 +1258,16 @@ impl<V: 'static> MenuItem<V> {
             style: None,
             on_select: Rc::new(on_select),
             submenu: None,
+            plain: false,
         }
+    }
+
+    /// A row that is a control of its own, such as a segmented control:
+    /// the keyboard stops on it, but it draws no plate or press, and its
+    /// content shows the highlight.
+    pub(crate) fn plain(mut self) -> Self {
+        self.plain = true;
+        self
     }
 
     pub(crate) fn icon(mut self, name: &'static str) -> Self {
@@ -1309,6 +1354,17 @@ struct Pick<V: 'static> {
     child: usize,
 }
 
+/// The line between a menu's groups, and above its pinned rows.
+fn separator_line() -> Div {
+    div()
+        // A menu taller than its limit scrolls, and a column that overflows
+        // would shrink this line to nothing.
+        .flex_none()
+        .my_1()
+        .h(px(1.))
+        .bg(gpui::rgb(theme::border()))
+}
+
 /// The lowercase letter `text` starts with, for type-ahead.
 fn initial(text: &str) -> Option<char> {
     text.chars().next()?.to_lowercase().next()
@@ -1335,6 +1391,7 @@ fn item_row<V: 'static, K: Clone + PartialEq + 'static>(
         style,
         on_select,
         submenu,
+        plain,
     } = item;
     let role = match state {
         None => Role::MenuItem,
@@ -1354,10 +1411,16 @@ fn item_row<V: 'static, K: Clone + PartialEq + 'static>(
         .id(id)
         .role(role)
         .aria_label(label.clone())
-        .when(opens_submenu, |row| {
-            row.aria_expanded(expanded).a11y_synthetic_children(|tree| {
-                tree.parent_node()
-                    .set_has_popup(gpui::accesskit::HasPopup::Menu);
+        .when(opens_submenu, |row| row.aria_expanded(expanded))
+        .when(opens_submenu || !enabled, |row| {
+            row.a11y_synthetic_children(move |tree| {
+                if opens_submenu {
+                    tree.parent_node()
+                        .set_has_popup(gpui::accesskit::HasPopup::Menu);
+                }
+                if !enabled {
+                    tree.parent_node().set_disabled();
+                }
             })
         })
         .when_some(state, |row, state| {
@@ -1429,8 +1492,10 @@ fn item_row<V: 'static, K: Clone + PartialEq + 'static>(
         }))
         .when(enabled, |row_element| {
             row_element
-                .cursor_pointer()
-                .active(|style| style.bg(gpui::rgb(theme::bg_sidebar_row_selected())))
+                .when(!plain, |row| {
+                    row.cursor_pointer()
+                        .active(|style| style.bg(gpui::rgb(theme::bg_sidebar_row_selected())))
+                })
                 .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
                     cx.stop_propagation();
                     if get(view).closes_on_select(opens_submenu, keep_open) {
@@ -1511,6 +1576,12 @@ fn item_row<V: 'static, K: Clone + PartialEq + 'static>(
         Some(style) => style(row_element),
         None => row_element,
     };
+    if plain {
+        return row_element
+            .hover_bg(gpui::transparent_black())
+            .highlighted(false)
+            .into_any_element();
+    }
     row_element
         .hover_bg(gpui::rgb(theme::bg_sidebar_row_hover()))
         .highlighted(highlighted)

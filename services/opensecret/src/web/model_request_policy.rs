@@ -238,20 +238,22 @@ fn rename_developer_role(body: &mut Map<String, Value>) {
 mod tests {
     use super::*;
     use crate::model_config::{
-        DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID, ERGO_MODEL_ID,
+        DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
+        DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
         GLM_5_3_FLASH_MODEL_ID, GLM_5_3_MODEL_ID, GPT_OSS_120B_MODEL_ID, KIMI_K3_1_PRO_MODEL_ID,
     };
 
-    const REASONING_MODELS: [&str; 9] = [
+    const REASONING_MODELS: [&str; 10] = [
         GPT_OSS_120B_MODEL_ID,
         "gpt-oss-safeguard-120b",
         "gemma4-31b",
-        ERGO_MODEL_ID,
         KIMI_K3_1_PRO_MODEL_ID,
         GLM_5_3_MODEL_ID,
         GLM_5_3_FLASH_MODEL_ID,
         DEEPSEEK_V4_1_FLASH_MODEL_ID,
+        DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
         DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
+        DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
     ];
 
     /// Tinfoil's deployed vLLM passes top-level `reasoning_effort` to the
@@ -387,6 +389,8 @@ mod tests {
             (KIMI_K3_1_PRO_MODEL_ID, "xhigh", "max"),
             (DEEPSEEK_V4_1_FLASH_MODEL_ID, "minimal", "low"),
             (DEEPSEEK_V4_1_FLASH_MODEL_ID, "medium", "high"),
+            (DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, "minimal", "low"),
+            (DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, "medium", "high"),
             ("gemma4-31b", "none", "none"),
             ("gemma4-31b", "medium", "medium"),
         ] {
@@ -493,7 +497,6 @@ mod tests {
     #[test]
     fn mandatory_models_drop_thinking_off_switches_and_keep_the_rest() {
         for model in [
-            ERGO_MODEL_ID,
             GLM_5_3_MODEL_ID,
             GLM_5_3_FLASH_MODEL_ID,
             GPT_OSS_120B_MODEL_ID,
@@ -540,6 +543,7 @@ mod tests {
     fn optional_models_keep_their_thinking_switches() {
         for model in [
             DEEPSEEK_V4_1_FLASH_MODEL_ID,
+            DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
             DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
             "gemma4-31b",
         ] {
@@ -581,13 +585,5 @@ mod tests {
             EffectiveReasoningEffort::Unchanged,
         );
         assert_eq!(gpt_oss["messages"][0]["role"], "developer");
-
-        let mut ergo = body(json!({"model": ERGO_MODEL_ID, "messages": messages}));
-        apply_model_request_policy(
-            &mut ergo,
-            ERGO_MODEL_ID,
-            EffectiveReasoningEffort::Unchanged,
-        );
-        assert_eq!(ergo["messages"][0]["role"], "developer");
     }
 }

@@ -35,13 +35,14 @@ approved development stack. Check [effective destinations](../README.md#configur
 | C5 | Voice input | Dictate a message | The transcript of the dictation lands in the composer |
 | C6 | Per-task pickers | Switch the model and an integration on the draft, then send | The created task carries both choices |
 | C7 | Switch models mid-task | In a task with history, pick another model and send; reopen the task after a restart | The reply comes from the new model with the earlier context, the transcript shows "Switched to …", and the task reopens on the new model (**automated**: `a_run_wakes_a_settled_task_and_a_started_task_switches_models`) |
+| C8 | Narrow window | In a compacting task with integrations on and Full access, narrow the window with the sidebar open, then widen it | The strip drops the integrations' word, then the mode's name, never overlapping the Compacting status, and they come back as it widens (**automated**: `the_strip_fits_a_narrow_window`) |
 
 ## Slash commands and skills
 
 | # | Scenario | How | Pass when |
 |---|---|---|---|
 | S1 | `/new`, `/pin`, `/model`, `/help` | Run each | Each does what `/help` says |
-| S2 | `/compact` | After a few turns | "Compaction completed." and the context ring drops |
+| S2 | `/compact` | After a few turns | The strip says Compacting… until it ends, then "Conversation compacted" |
 | S3 | Skill command | Run a bundled skill such as `/handoff` | The skill's instructions load and the task follows them |
 | S4 | Project skill behind trust | Open an untrusted project with `.agents/skills` | The trust prompt appears; after trusting, the skill is offered |
 | S5 | Instruction files and system prompt | Put distinct synthetic markers in the fixture's `AGENTS.md` and custom system prompt. Repeat at the workspace, repo and component levels with and without trust | Both markers reach the model. Check only the markers, never request real instructions or prompt contents |
@@ -121,9 +122,9 @@ before launching.
 |---|---|---|---|
 | D1 | Tool and thinking summaries | Setting on; run a tool | One-line summaries appear and turn off with the setting |
 | D2 | Image descriptions for text models | Attach an image on a text-only model | The description reaches the model |
-| D3 | Context ring and compaction | A long task | The ring fills toward the model's catalog window and the task compacts by itself before it is full; `/compact` empties it |
-| D4 | Plan meter | Settings > Usage on an account without the `usage_page` flag | The plan, percent used and reset date show, nothing else |
-| D9 | Usage history | Settings > Usage on a Pro, Max or Team account with the `usage_page` flag (or `MAPLE_FORCE_FEATURE_FLAGS=usage_page` locally) | The plan card leads, as in D4, with credits used of the allowance and the pace; below it, the range's totals, daily chart, models, apps, months, requests and prices match the web Usage page for the same range; Load more adds requests; switching the range, Show and Split by redraws without a reload |
+| D3 | Compaction | A long task | The task compacts by itself before its window is full; the strip shows nothing about the context window except Compacting… while that runs (the strip's part is **automated**: `the_strip_shows_context_only_while_compacting`) |
+| D4 | Plan meter | Settings > Usage on a Free account | The plan, percent used and reset date show, nothing else |
+| D9 | Usage history | Settings > Usage on a Pro, Max or Team account | The plan card leads, as in D4, with credits used of the allowance and the pace; below it, the range's totals, daily chart, models, apps, months, requests and prices match the web Usage page for the same range; Load more adds requests; switching the range, Show and Split by redraws without a reload |
 | D5 | Notifications | Finish a task and ask a question with the window in the background | Two notifications, none for permissions |
 | D6 | Appearance, fonts, motion, Vim | Change each setting | Each applies live |
 | D8 | Compaction after a switch to a smaller window | A long task on a large-window model, then a model whose window it exceeds | The task compacts before the next reply, summarized by the previous model (log line "summarized by"), and the reply comes from the new one (**automated**: `a_switch_to_a_smaller_window_compacts_with_the_previous_model`) |

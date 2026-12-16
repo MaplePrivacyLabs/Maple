@@ -93,11 +93,9 @@ function FakeSidebar({ isOpen, onToggle }: { isOpen: boolean; onToggle: () => vo
 
 function Harness({
   isCompactLayout = false,
-  mode = "chat",
   userId
 }: {
   isCompactLayout?: boolean;
-  mode?: "agent" | "chat";
   userId?: string;
 }) {
   const [isOpen, setIsOpen] = useState(true);
@@ -106,7 +104,6 @@ function Harness({
       data-testid="layout"
       isCompactLayout={isCompactLayout}
       isOpen={isOpen}
-      mode={mode}
       onOpenChange={setIsOpen}
       sidebar={<FakeSidebar isOpen={isOpen} onToggle={() => setIsOpen((open) => !open)} />}
       userId={userId}
@@ -295,9 +292,9 @@ describe("resizable sidebar layout", () => {
     expect(layout().props.className).not.toContain("grid-cols-[var(--sidebar-grid-template)]");
   });
 
-  test("shares the persisted width between Agent and Chat", () => {
+  test("restores the persisted width across remounts", () => {
     act(() => {
-      renderer = create(<Harness mode="chat" userId="account/a" />);
+      renderer = create(<Harness userId="account/a" />);
     });
     const target = new PointerCaptureTarget();
 
@@ -308,7 +305,7 @@ describe("resizable sidebar layout", () => {
     act(() => renderer?.unmount());
     renderer = null;
     act(() => {
-      renderer = create(<Harness mode="agent" userId="account/a" />);
+      renderer = create(<Harness userId="account/a" />);
     });
     expect(layout().props.style["--sidebar-width"]).toBe("360px");
   });

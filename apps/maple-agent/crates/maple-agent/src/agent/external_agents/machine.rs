@@ -12,12 +12,13 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::mem;
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::Value;
 
 use super::super::config::unix_ms;
-use super::super::permissions::{Refusal, card_action};
+use super::super::permissions::{ProviderReview, Refusal, card_action};
 use super::super::runs::next_timeline_revision;
 use super::super::{
     ActivityRefusal, ActivityRefusalKind, AgentLiveRowIdentity, AgentPermissionDecision,
@@ -27,9 +28,9 @@ use super::driver::{self, AgentEvent, AgentItem, AgentReply, AgentRequest, TurnO
 use super::{
     AGENT_STATUS_TOOL, ActivityCommand, ActivityFileChange, ActivityQuestion, ActivityTodo,
     ExternalAgentActivity, FileChangeEntry, LIVE_ROW_INTERVAL, MAX_ACTIVITY_COMMAND_CHARS,
-    MAX_ACTIVITY_COMMANDS, MAX_ACTIVITY_FILE_CHANGES, MAX_ACTIVITY_TODOS, MAX_RESULT_TEXT_CHARS,
-    TodoEntry, activity_row_item, bounded_timeline_text, caller_answers, external_run_id,
-    latest_activity_label, question_text, tail_bounded,
+    MAX_ACTIVITY_COMMANDS, MAX_ACTIVITY_FILE_CHANGES, MAX_ACTIVITY_TODOS, MAX_ACTIVITY_TOOL_KINDS,
+    TodoEntry, activity_row_item, bounded_activity_text, bounded_timeline_text, caller_answers,
+    external_run_id, latest_activity_label, question_text,
 };
 
 /// One of the agent's processes. A new process gets a new number, so news
@@ -58,10 +59,9 @@ pub(super) struct StartSpec {
     pub(super) mode_args: Vec<String>,
     /// The caller's transcript row, which the turn's progress joins.
     pub(super) row_id: Option<String>,
-    /// Whether the agent's requests go to the task's permission gate, as its
-    /// catalog entry's `approvals` say. Otherwise they are accepted once and
-    /// the agent's own settings govern.
-    pub(super) gated: bool,
+    /// How the provider reviews actions for this turn, derived from its
+    /// actual catalog launch/config settings for `mode`.
+    pub(super) review: ProviderReview,
 }
 
 /// What a turn's options and prompt go to the agent with.
@@ -92,6 +92,10 @@ pub(super) enum StopScope {
     Start(CallId),
     /// This turn: a caller waiting on it gave up.
     Turn(u32),
+    /// Any in-flight launch or turn running in provider `Bypass` mode
+    /// (for example Grok `--always-approve`) after the task tightened away
+    /// from FullAccess.
+    Bypass,
 }
 
 /// Why a caller waiting on a turn stops waiting.
@@ -220,6 +224,7 @@ pub(super) enum Effect {
     Judge {
         process: ProcessId,
         turn: u32,
+        review: ProviderReview,
         id: Value,
         item_id: String,
         action: String,
@@ -242,12 +247,18 @@ pub(super) enum Effect {
     /// A turn nobody waited on ended: tell the model.
     ReportEnd {
         activity: ExternalAgentActivity,
+        /// The un-truncated turn response text, before `activity.text`'s
+        /// transcript cap, so background spillover saves the real full output.
+        full_text: Arc<String>,
         row_id: String,
         outcome: TurnOutcome,
     },
     /// The agent asked a question nobody waited on: tell the model.
     ReportQuestion {
         activity: ExternalAgentActivity,
+        /// The un-truncated turn response text, before `activity.text`'s
+        /// transcript cap.
+        full_text: Arc<String>,
     },
     /// Answer a caller's [`Input::Start`] with the turn's number.
     Started {
@@ -278,8 +289,10 @@ pub(super) enum Effect {
 /// What the agent's callers and Maple's interface read of it.
 #[derive(Debug, Clone, Default)]
 pub(super) struct AgentView {
-    /// The agent's activity, as of its owner's last step.
+    /// The agent's activity, as of its owner's last step (transcript-bounded).
     pub(super) activity: ExternalAgentActivity,
+    /// The un-truncated turn response text, for model results and spilling.
+    pub(super) full_text: Arc<String>,
     pub(super) turn: Option<TurnView>,
     pub(super) last_row_revision: u64,
     /// Shut down: its owner is exiting.
@@ -363,6 +376,8 @@ struct Turn {
     row_id: String,
     turn_id: Option<String>,
     background: bool,
+    /// How the provider itself reviews actions during this turn.
+    review: ProviderReview,
     /// Callers waiting on the turn. A turn nobody waits on reports its end
     /// to the model as a notice.
     waiters: Vec<CallId>,
@@ -394,13 +409,14 @@ pub(super) struct AgentMachine {
     /// answered once it is.
     prompting: Option<(u32, CallId)>,
     activity: ExternalAgentActivity,
+    /// Un-truncated joined message text for the current turn.
+    full_text: Arc<String>,
     /// Streamed agent messages of the current turn, in order.
     messages: Vec<(String, String)>,
     /// The question that holds the turn; the agent asks one at a time.
     question: Option<Asked>,
     /// Questions asked while another waits.
     queued: VecDeque<Asked>,
-    gated: bool,
     /// Requests the gate is judging: the process that asked, its id, and
     /// what the row says the agent waits for.
     judging: Vec<(ProcessId, Value, String)>,
@@ -439,10 +455,10 @@ impl AgentMachine {
                 status: "idle".to_string(),
                 ..Default::default()
             },
+            full_text: Arc::new(String::new()),
             messages: Vec::new(),
             question: None,
             queued: VecDeque::new(),
-            gated: false,
             judging: Vec::new(),
             shutting_down: false,
             stop_calls: Vec::new(),
@@ -468,6 +484,7 @@ impl AgentMachine {
             started,
         );
         machine.thread_id = activity.thread_id.clone();
+        machine.full_text = Arc::new(activity.text.clone());
         machine.activity = activity;
         machine
     }
@@ -495,6 +512,7 @@ impl AgentMachine {
     pub(super) fn view(&self) -> AgentView {
         AgentView {
             activity: self.activity.clone(),
+            full_text: Arc::clone(&self.full_text),
             turn: self.turn.as_ref().map(|turn| TurnView {
                 row_id: turn.row_id.clone(),
                 background: turn.background,
@@ -566,6 +584,13 @@ impl AgentMachine {
                     .is_some_and(|turn| turn.started_by == call),
             },
             StopScope::Turn(number) => self.turn.as_ref().is_some_and(|turn| turn.number == number),
+            StopScope::Bypass => match &self.phase {
+                Phase::Starting { spec, .. } => spec.review == ProviderReview::Bypass,
+                _ => self
+                    .turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.review == ProviderReview::Bypass),
+            },
         }
     }
 
@@ -589,7 +614,6 @@ impl AgentMachine {
                 result: Err(busy),
             });
         }
-        self.gated = spec.gated;
         let step = match &self.process {
             Some(process) if process.mode_args == spec.mode_args => {
                 let turn = turn_spec(&spec, &process.thread_id);
@@ -709,6 +733,7 @@ impl AgentMachine {
             return self.rest();
         };
         self.messages.clear();
+        self.full_text = Arc::new(String::new());
         self.activity.begin_turn();
         // A one-turn-per-process agent (such as Claude Code) starts a fresh
         // process on each turn with its defaults unless this turn overrides
@@ -744,6 +769,7 @@ impl AgentMachine {
             row_id,
             turn_id: None,
             background: spec.background,
+            review: spec.review,
             // A blocking call waits from the start, so a turn that ends at
             // once is not also reported as a notice.
             waiters: if spec.background {
@@ -1232,7 +1258,10 @@ impl AgentMachine {
                             .collect();
                         Some("Asked a question".to_string())
                     }
-                    AgentItem::Other { .. } => None,
+                    AgentItem::Other { kind, .. } => {
+                        self.activity.record_other_tool(&kind);
+                        None
+                    }
                 };
                 if let Some(label) = label {
                     self.push(Effect::SubagentActivity(label));
@@ -1282,7 +1311,11 @@ impl AgentMachine {
                 ..
             } => {
                 // A request after its turn, or while it stops, is refused.
-                let Some(number) = self.turn.as_ref().map(|turn| turn.number).filter(|_| open)
+                let Some((number, review)) = self
+                    .turn
+                    .as_ref()
+                    .map(|turn| (turn.number, turn.review))
+                    .filter(|_| open)
                 else {
                     return self.push(Effect::Reply {
                         process,
@@ -1290,7 +1323,7 @@ impl AgentMachine {
                         reply: AgentReply::Decision(AgentPermissionDecision::Cancel),
                     });
                 };
-                if !self.gated {
+                if review == ProviderReview::AgentManaged {
                     log::info!(
                         "External agent {} approval accepted for {tool_name}",
                         self.agent_id
@@ -1314,6 +1347,7 @@ impl AgentMachine {
                 self.push(Effect::Judge {
                     process,
                     turn: number,
+                    review,
                     id,
                     item_id,
                     action,
@@ -1391,6 +1425,7 @@ impl AgentMachine {
         self.question = Some(asked);
         let report = (!self.shutting_down).then(|| Effect::ReportQuestion {
             activity: self.activity_now(),
+            full_text: Arc::clone(&self.full_text),
         });
         if waiters.is_empty() {
             self.effects.extend(report);
@@ -1518,6 +1553,7 @@ impl AgentMachine {
         // left to tell.
         let report = (!self.shutting_down).then(|| Effect::ReportEnd {
             activity: self.activity_now(),
+            full_text: Arc::clone(&self.full_text),
             row_id: turn.row_id,
             outcome,
         });
@@ -1571,7 +1607,8 @@ impl AgentMachine {
             .filter(|text| !text.trim().is_empty())
             .collect::<Vec<_>>()
             .join("\n\n");
-        self.activity.text = tail_bounded(&joined, MAX_RESULT_TEXT_CHARS);
+        self.activity.text = bounded_activity_text(&joined);
+        self.full_text = Arc::new(joined);
     }
 
     /// Repaint the turn's row with the activity so far. Streamed text is
@@ -1736,6 +1773,20 @@ impl ExternalAgentActivity {
         };
         self.declined.push(detail);
         self.refusals.push(refusal);
+    }
+
+    pub(super) fn record_other_tool(&mut self, kind: &str) {
+        let normalized = match kind.to_ascii_lowercase().as_str() {
+            "read" => "read",
+            "search" | "filesearch" | "file_search" => "search",
+            "fetch" | "websearch" | "web_search" => "fetch",
+            _ => return,
+        };
+        if let Some(count) = self.tool_counts.get_mut(normalized) {
+            *count = count.saturating_add(1);
+        } else if self.tool_counts.len() < MAX_ACTIVITY_TOOL_KINDS {
+            self.tool_counts.insert(normalized.to_string(), 1);
+        }
     }
 
     pub(super) fn begin_turn(&mut self) {

@@ -104,6 +104,7 @@ pub struct ProviderRequest<'a> {
     content_type: Option<&'a str>,
     body: Option<Bytes>,
     response_start_timeout: Duration,
+    data_parallel_rank: Option<u8>,
 }
 
 impl<'a> ProviderRequest<'a> {
@@ -115,6 +116,7 @@ impl<'a> ProviderRequest<'a> {
             content_type: None,
             body: None,
             response_start_timeout,
+            data_parallel_rank: None,
         }
     }
 
@@ -130,6 +132,11 @@ impl<'a> ProviderRequest<'a> {
 
     pub fn body(mut self, body: impl Into<Bytes>) -> Self {
         self.body = Some(body.into());
+        self
+    }
+
+    pub fn data_parallel_rank(mut self, data_parallel_rank: Option<u8>) -> Self {
+        self.data_parallel_rank = data_parallel_rank;
         self
     }
 }
@@ -773,6 +780,37 @@ impl MapleReadiness {
         transport.snapshot().is_ok()
     }
 
+    pub(crate) fn has_transport(&self, instance: MapleInstanceId) -> bool {
+        self.transports.contains_key(&instance)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_unready_instances(unready: &[MapleInstanceId]) -> Self {
+        Self {
+            transports: unready
+                .iter()
+                .map(|instance| {
+                    let endpoint = crate::maple_inference::endpoint(*instance);
+                    let policy = endpoint
+                        .direct_policy()
+                        .expect("test endpoint policy must be valid")
+                        .expect("unready test endpoint must be pinned");
+                    let mut transport = SecureTinfoilTransport::new(
+                        "dedicated-test-key".to_owned(),
+                        AttestationTarget::MapleDirect {
+                            instance: *instance,
+                            host: endpoint.host,
+                            policy,
+                        },
+                    );
+                    transport.client_factory =
+                        Some(Arc::new(|_, _| Box::pin(std::future::pending())));
+                    (*instance, TinfoilTransport::Secure(Arc::new(transport)))
+                })
+                .collect(),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn any_ready(&self) -> bool {
         // Check every configured guest so one ready replica does not suppress
@@ -963,10 +1001,11 @@ impl ProviderClient {
         instance: MapleInstanceId,
         base_url: String,
     ) -> Result<Self, ProviderClientError> {
+        let client = test_http_client()?;
         self.maple.insert(
             instance,
             TinfoilTransport::Plain {
-                client: test_http_client()?,
+                client,
                 base_url,
                 api_key: "test-maple-key".to_string(),
             },
@@ -1166,6 +1205,7 @@ impl ProviderClient {
             source_headers,
             content_type,
             body,
+            data_parallel_rank,
             ..
         } = request;
         let (base_url, api_key) = match attempt {
@@ -1192,9 +1232,16 @@ impl ProviderClient {
             *request.headers_mut() = forwarded_headers(headers);
         }
         if ProviderId::from_name(&provider.provider_name).is_some_and(ProviderId::is_maple) {
-            // vLLM accepts this header as an override of body priority. The
-            // dedicated node's scheduling policy is owned by the server.
-            request.headers_mut().remove("x-vllm-priority");
+            // Intra-node DP rank routing is owned exclusively by the server;
+            // caller-supplied x-vllm-priority and x-data-parallel-rank headers
+            // are already stripped across all providers by `forwarded_headers`.
+            if let Some(rank) = data_parallel_rank {
+                let rank_value = HeaderValue::from_str(&rank.to_string())
+                    .map_err(|error| ProviderRequestError::Build(error.to_string()))?;
+                request
+                    .headers_mut()
+                    .insert(HeaderName::from_static("x-data-parallel-rank"), rank_value);
+            }
         }
         if let Some(content_type) = content_type {
             let content_type = HeaderValue::from_str(content_type)
@@ -1230,6 +1277,7 @@ impl ProviderClient {
             content_type,
             body,
             response_start_timeout,
+            data_parallel_rank: _,
         } = request;
         let url = format!(
             "{}/{}",
@@ -1290,47 +1338,33 @@ fn standard_http_client() -> Result<StandardHttpClient, reqwest::Error> {
         .build()
 }
 
-fn skipped_forward_headers(source: &HeaderMap) -> HashSet<HeaderName> {
-    let mut skipped = HashSet::from([
-        header::AUTHORIZATION,
-        header::CONNECTION,
-        header::CONTENT_LENGTH,
-        header::CONTENT_TYPE,
-        header::HOST,
-        header::PROXY_AUTHENTICATE,
-        header::PROXY_AUTHORIZATION,
-        header::TE,
-        header::TRAILER,
-        header::TRANSFER_ENCODING,
-        header::UPGRADE,
-    ]);
-    skipped.insert(HeaderName::from_static("keep-alive"));
-    skipped.insert(HeaderName::from_static("proxy-connection"));
-    // Client attribution is for our usage telemetry, never an upstream header.
-    skipped.insert(HeaderName::from_static(
-        crate::client_app::CLIENT_APP_HEADER,
-    ));
+const ALLOWED_FORWARD_HEADERS: &[HeaderName] = &[header::ACCEPT];
 
+fn connection_nominated_headers(source: &HeaderMap) -> HashSet<HeaderName> {
+    let mut nominated = HashSet::new();
     for value in source.get_all(header::CONNECTION) {
         for token in value.as_bytes().split(|byte| *byte == b',') {
             let token = trim_ascii_whitespace(token);
             if !token.is_empty() {
                 if let Ok(name) = HeaderName::from_bytes(token) {
-                    skipped.insert(name);
+                    nominated.insert(name);
                 }
             }
         }
     }
-
-    skipped
+    nominated
 }
 
+/// Forward only explicitly allowlisted, non-identifying client headers to
+/// upstream inference providers (and never anything nominated in `Connection`).
+/// Prevents leaking cookies, client IPs, User-Agent, API keys, tracing IDs, or
+/// provider-control headers such as `x-vllm-priority`.
 fn forwarded_headers(source: &HeaderMap) -> HeaderMap {
-    let skipped = skipped_forward_headers(source);
+    let nominated = connection_nominated_headers(source);
 
     let mut forwarded = HeaderMap::new();
     for (name, value) in source {
-        if !skipped.contains(name) {
+        if ALLOWED_FORWARD_HEADERS.contains(name) && !nominated.contains(name) {
             forwarded.append(name.clone(), value.clone());
         }
     }
@@ -1498,14 +1532,19 @@ mod tests {
     }
 
     #[test]
-    fn every_production_guest_has_a_direct_target_on_its_own_host() {
+    fn every_pinned_production_guest_has_a_direct_target_on_its_own_host() {
         let targets = maple_direct_targets(crate::maple_inference::endpoints()).unwrap();
         assert_eq!(
             targets
                 .iter()
                 .map(|(instance, _)| *instance)
                 .collect::<Vec<_>>(),
-            MapleInstanceId::ALL
+            [
+                MapleInstanceId::I01,
+                MapleInstanceId::I02,
+                MapleInstanceId::I03,
+                MapleInstanceId::I04,
+            ]
         );
         let mut hosts = Vec::new();
         let mut policies = Vec::new();
@@ -1534,33 +1573,50 @@ mod tests {
             [
                 "i01.tfinf.maple.ai",
                 "i02.tfinf.maple.ai",
-                "i03.tfinf.maple.ai"
+                "i03.tfinf.maple.ai",
+                "i04.tfinf.maple.ai",
             ]
         );
-        // i03's target carries its own release, which is on no other guest's.
-        let i03 = "MaplePrivacyLabs/inference-ergo";
-        let i03_digest = "8bd7f560a241347cb29753994b7ba54e01e14e5c01c1bb9b54d169bc96171d38";
-        assert!(policies[2].contains(i03) && policies[2].contains(i03_digest));
-        for other in &policies[..2] {
-            assert!(!other.contains(i03) && !other.contains(i03_digest));
-            assert_ne!(other, &policies[2]);
+        assert_ne!(policies[0], policies[1]);
+        assert_ne!(policies[0], policies[2]);
+        assert_ne!(policies[0], policies[3]);
+        assert_ne!(policies[1], policies[2]);
+        assert_ne!(policies[1], policies[3]);
+        assert_ne!(policies[2], policies[3]);
+        // Retired Ergo release is not approved on any pinned guest.
+        let retired_ergo = "MaplePrivacyLabs/inference-ergo";
+        let retired_ergo_digest =
+            "8bd7f560a241347cb29753994b7ba54e01e14e5c01c1bb9b54d169bc96171d38";
+        for policy in &policies {
+            assert!(!policy.contains(retired_ergo) && !policy.contains(retired_ergo_digest));
         }
     }
 
     #[tokio::test]
     async fn guest_without_an_approved_release_has_no_target_transport_or_readiness() {
-        let unpinned = &crate::maple_inference::UNPINNED_I03_TEST_ENDPOINT;
+        let unpinned = crate::maple_inference::unpinned_endpoint_for_test();
         assert!(matches!(unpinned.direct_policy(), Ok(None)));
-        // Alone it yields no target; among the production guests it is the
-        // only one left out.
+        // Alone it yields no target; mixed with pinned guests it is left out.
         assert!(maple_direct_targets([unpinned]).unwrap().is_empty());
-        let targets =
-            maple_direct_targets(crate::maple_inference::endpoints_with_unpinned_i03()).unwrap();
+        let mixed = [
+            crate::maple_inference::endpoint(MapleInstanceId::I01),
+            crate::maple_inference::endpoint(MapleInstanceId::I02),
+            crate::maple_inference::endpoint(MapleInstanceId::I03),
+            unpinned,
+        ];
+        let targets = maple_direct_targets(mixed).unwrap();
         let targeted = targets
             .iter()
             .map(|(instance, _)| *instance)
             .collect::<Vec<_>>();
-        assert_eq!(targeted, [MapleInstanceId::I01, MapleInstanceId::I02]);
+        assert_eq!(
+            targeted,
+            [
+                MapleInstanceId::I01,
+                MapleInstanceId::I02,
+                MapleInstanceId::I03,
+            ]
+        );
         let unpinned = unpinned.instance;
         assert!(!targeted.contains(&unpinned));
         for (instance, target) in &targets {
@@ -1575,15 +1631,15 @@ mod tests {
             assert_eq!(target_instance, instance);
             assert_eq!(*host, crate::maple_inference::endpoint(*instance).host);
         }
-        let from_targets = MapleReadiness::for_test_endpoints(
-            crate::maple_inference::endpoints_with_unpinned_i03(),
-        );
+        let from_targets = MapleReadiness::for_test_endpoints(mixed);
         assert!(from_targets.is_ready(MapleInstanceId::I01));
         assert!(from_targets.is_ready(MapleInstanceId::I02));
+        assert!(from_targets.is_ready(MapleInstanceId::I03));
         assert!(!from_targets.is_ready(unpinned));
-        // With its release approved, the same guest is targeted like the rest.
-        let pinned = MapleReadiness::for_test_endpoints(crate::maple_inference::endpoints());
-        assert!(pinned.is_ready(unpinned));
+        let all_prod = MapleReadiness::for_test_endpoints(crate::maple_inference::endpoints());
+        for instance in MapleInstanceId::ALL {
+            assert!(all_prod.is_ready(instance), "{instance:?}");
+        }
 
         // Build the client the way the key-bearing constructor does, with
         // loopback transports in place of attestation: one per target only.
@@ -1644,8 +1700,13 @@ mod tests {
 
     #[tokio::test]
     async fn direct_target_factories_keep_each_immutable_host_policy_and_shared_maple_key() {
+        let pinned_instances = MapleInstanceId::ALL;
+        assert!(crate::maple_inference::unpinned_endpoint_for_test()
+            .direct_policy()
+            .unwrap()
+            .is_none());
         let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
-        for instance in MapleInstanceId::ALL {
+        for instance in pinned_instances {
             let observed = Arc::clone(&captured);
             let mut transport = SecureTinfoilTransport::new(
                 "dedicated-test-key".to_owned(),
@@ -1676,8 +1737,8 @@ mod tests {
             assert!(transport.create_client().await.is_err());
         }
         let captured = captured.lock().unwrap();
-        assert_eq!(captured.len(), MapleInstanceId::ALL.len() * 2);
-        for (index, instance) in MapleInstanceId::ALL.into_iter().enumerate() {
+        assert_eq!(captured.len(), pinned_instances.len() * 2);
+        for (index, instance) in pinned_instances.into_iter().enumerate() {
             let first = &captured[index * 2];
             assert_eq!(first, &captured[index * 2 + 1]);
             assert_eq!(first.0, instance);
@@ -1799,12 +1860,13 @@ mod tests {
             }
             for invalid in [
                 "maple",
-                "maple-i04",
                 "maple-i05",
                 "maple-i01.attacker",
                 "maple-i03.attacker",
+                "maple-i04.attacker",
                 "MAPLE-I01",
                 "MAPLE-I03",
+                "MAPLE-I04",
                 "unknown",
             ] {
                 provider.provider_name = invalid.to_owned();
@@ -2031,6 +2093,7 @@ mod tests {
             );
             headers.insert("x-private-hop", HeaderValue::from_static("must-be-removed"));
             headers.insert("x-vllm-priority", HeaderValue::from_static("-100"));
+            headers.insert("x-data-parallel-rank", HeaderValue::from_static("0"));
             let body = Bytes::from_static(br#"{"model":"deepseek-v4-1-flash","cache_salt":"backend-owned-synthetic-user","stream":true}"#);
             let response = client
                 .send(
@@ -2058,6 +2121,7 @@ mod tests {
             assert_eq!(headers[header::HOST], address.to_string());
             assert!(!headers.contains_key("x-private-hop"));
             assert!(!headers.contains_key("x-vllm-priority"));
+            assert!(!headers.contains_key("x-data-parallel-rank"));
             assert_eq!(captured_body, body);
             let mut stream = response.bytes_stream();
             let mut received = Vec::new();
@@ -2213,8 +2277,16 @@ mod tests {
         );
         headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("999"));
         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        headers.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("text/event-stream"),
+        );
         headers.insert("x-hop", HeaderValue::from_static("remove-me"));
         headers.insert("x-request-id", HeaderValue::from_static("request-123"));
+        headers.insert(header::COOKIE, HeaderValue::from_static("session=secret"));
+        headers.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.7"));
+        headers.insert(header::USER_AGENT, HeaderValue::from_static("MapleApp/1.0"));
+        headers.insert("x-api-key", HeaderValue::from_static("caller-key"));
         headers.append(
             crate::client_app::CLIENT_APP_HEADER,
             HeaderValue::from_static("work"),
@@ -2249,11 +2321,16 @@ mod tests {
             "application/json"
         );
         assert_eq!(
-            request.headers().get("x-request-id").unwrap(),
-            "request-123"
+            request.headers().get(header::ACCEPT).unwrap(),
+            "text/event-stream"
         );
         assert!(!request.headers().contains_key(header::CONNECTION));
         assert!(!request.headers().contains_key("x-hop"));
+        assert!(!request.headers().contains_key("x-request-id"));
+        assert!(!request.headers().contains_key(header::COOKIE));
+        assert!(!request.headers().contains_key("x-forwarded-for"));
+        assert!(!request.headers().contains_key(header::USER_AGENT));
+        assert!(!request.headers().contains_key("x-api-key"));
         assert!(!request
             .headers()
             .contains_key(crate::client_app::CLIENT_APP_HEADER));
@@ -2274,15 +2351,21 @@ mod tests {
             crate::client_app::CLIENT_APP_HEADER,
             HeaderValue::from_static("work"),
         );
-        source.insert("x-safe", HeaderValue::from_static("preserved"));
+        source.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
+        source.insert("x-safe", HeaderValue::from_static("dropped"));
         let forwarded = forwarded_headers(&source);
         assert!(!forwarded.contains_key(crate::client_app::CLIENT_APP_HEADER));
-        assert_eq!(forwarded["x-safe"], "preserved");
+        assert!(!forwarded.contains_key("x-safe"));
+        assert_eq!(forwarded[header::ACCEPT], "application/json");
     }
 
     #[test]
-    fn forwarded_headers_strip_hop_by_hop_fields() {
+    fn forwarded_headers_use_strict_allowlist_and_strip_identifying_headers() {
         let mut source = HeaderMap::new();
+        source.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("text/event-stream"),
+        );
         source.insert("keep-alive", HeaderValue::from_static("timeout=5"));
         source.insert("proxy-connection", HeaderValue::from_static("keep-alive"));
         source.insert(
@@ -2292,21 +2375,56 @@ mod tests {
         source.insert(header::TE, HeaderValue::from_static("trailers"));
         source.insert(header::TRAILER, HeaderValue::from_static("x-checksum"));
         source.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
-        source.insert("x-safe", HeaderValue::from_static("yes"));
+        source.insert(header::COOKIE, HeaderValue::from_static("sid=abc"));
+        source.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.4"));
+        source.insert(header::USER_AGENT, HeaderValue::from_static("SecretUA"));
+        source.insert("x-api-key", HeaderValue::from_static("sk-client"));
+        source.insert("x-request-id", HeaderValue::from_static("req-123"));
+        source.insert("x-vllm-priority", HeaderValue::from_static("-100"));
+        source.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://trymaple.ai"),
+        );
+        source.insert(
+            header::REFERER,
+            HeaderValue::from_static("https://trymaple.ai/chat"),
+        );
+        source.insert("x-unknown-custom", HeaderValue::from_static("leak"));
 
         let forwarded = forwarded_headers(&source);
 
-        assert_eq!(forwarded.get("x-safe").unwrap(), "yes");
-        assert!(!forwarded.contains_key("keep-alive"));
-        assert!(!forwarded.contains_key("proxy-connection"));
-        assert!(!forwarded.contains_key(header::PROXY_AUTHORIZATION));
-        assert!(!forwarded.contains_key(header::TE));
-        assert!(!forwarded.contains_key(header::TRAILER));
-        assert!(!forwarded.contains_key(header::UPGRADE));
+        assert_eq!(forwarded.len(), 1);
+        assert_eq!(forwarded.get(header::ACCEPT).unwrap(), "text/event-stream");
+        for forbidden in [
+            "keep-alive",
+            "proxy-connection",
+            "proxy-authorization",
+            "te",
+            "trailer",
+            "upgrade",
+            "cookie",
+            "x-forwarded-for",
+            "user-agent",
+            "x-api-key",
+            "x-request-id",
+            "x-vllm-priority",
+            "origin",
+            "referer",
+            "x-unknown-custom",
+        ] {
+            assert!(
+                !forwarded.contains_key(forbidden),
+                "header {forbidden} must not be forwarded upstream"
+            );
+        }
+
+        // Connection-nominated allowlisted headers are also stripped.
+        source.insert(header::CONNECTION, HeaderValue::from_static("accept"));
+        assert!(forwarded_headers(&source).is_empty());
     }
 
     #[test]
-    fn maple_strips_priority_headers_without_changing_shared_tinfoil_headers() {
+    fn allowlist_strips_priority_and_request_id_across_all_providers() {
         let client = ProviderClient::for_test("https://router.example.test".to_owned()).unwrap();
         let attempt = client.tinfoil.snapshot().unwrap();
         let mut headers = HeaderMap::new();
@@ -2315,13 +2433,17 @@ mod tests {
             HeaderValue::from_static("-100"),
         );
         headers.append("x-vllm-priority", HeaderValue::from_static("-200"));
+        headers.insert("x-data-parallel-rank", HeaderValue::from_static("0"));
+        headers.append("x-data-parallel-rank", HeaderValue::from_static("3"));
         headers.insert("x-request-id", HeaderValue::from_static("request-123"));
+        headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
 
-        for (provider, expect_priority) in [
-            (maple_proxy_for(MapleInstanceId::I01), false),
-            (maple_proxy_for(MapleInstanceId::I02), false),
-            (maple_proxy_for(MapleInstanceId::I03), false),
-            (tinfoil_proxy(), true),
+        for (provider, server_rank) in [
+            (maple_proxy_for(MapleInstanceId::I01), None),
+            (maple_proxy_for(MapleInstanceId::I02), None),
+            (maple_proxy_for(MapleInstanceId::I03), None),
+            (maple_proxy_for(MapleInstanceId::I04), Some(2)),
+            (tinfoil_proxy(), Some(2)),
         ] {
             let request = client
                 .build_tinfoil_request_for_attempt(
@@ -2331,27 +2453,35 @@ mod tests {
                         "/v1/chat/completions",
                         Duration::from_secs(5),
                     )
-                    .source_headers(&headers),
+                    .source_headers(&headers)
+                    .data_parallel_rank(server_rank),
                     &attempt,
                 )
                 .unwrap();
-            assert_eq!(
-                request.headers().contains_key("x-vllm-priority"),
-                expect_priority
-            );
-            if expect_priority {
-                assert_eq!(
-                    request.headers().get_all("x-vllm-priority").iter().count(),
-                    2
-                );
+            assert!(!request.headers().contains_key("x-vllm-priority"));
+            assert!(!request.headers().contains_key("x-request-id"));
+            assert_eq!(request.headers()[header::ACCEPT], "application/json");
+            let rank_values: Vec<&str> = request
+                .headers()
+                .get_all("x-data-parallel-rank")
+                .iter()
+                .map(|value| value.to_str().unwrap())
+                .collect();
+            if ProviderId::from_name(&provider.provider_name).is_some_and(ProviderId::is_maple) {
+                match server_rank {
+                    Some(rank) => assert_eq!(rank_values, vec![rank.to_string()]),
+                    None => assert!(rank_values.is_empty()),
+                }
+            } else {
+                assert!(rank_values.is_empty());
             }
-            assert_eq!(request.headers()["x-request-id"], "request-123");
             assert_eq!(
                 request.headers()[header::AUTHORIZATION],
                 "Bearer test-tinfoil-key"
             );
         }
         assert_eq!(headers.get_all("x-vllm-priority").iter().count(), 2);
+        assert_eq!(headers.get_all("x-data-parallel-rank").iter().count(), 2);
     }
 
     #[test]
@@ -2601,7 +2731,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn standard_request_strips_hop_headers_and_preserves_opaque_values() {
+    async fn standard_request_forwards_only_allowlisted_headers() {
         let (capture_tx, mut capture_rx) = mpsc::channel(1);
         let app = Router::new().route(
             "/v1/chat/completions",
@@ -2642,7 +2772,9 @@ mod tests {
             header::TRANSFER_ENCODING,
             HeaderValue::from_static("chunked"),
         );
+        headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
         headers.insert("x-safe", HeaderValue::from_static("yes"));
+        headers.insert(header::COOKIE, HeaderValue::from_static("session=secret"));
         headers.insert(
             "x-opaque",
             HeaderValue::from_bytes(b"\x80raw").expect("opaque header value"),
@@ -2668,11 +2800,13 @@ mod tests {
             captured_headers.get(header::AUTHORIZATION).unwrap(),
             "Bearer provider-key"
         );
-        assert_eq!(captured_headers.get("x-safe").unwrap(), "yes");
         assert_eq!(
-            captured_headers.get("x-opaque").unwrap().as_bytes(),
-            b"\x80raw"
+            captured_headers.get(header::ACCEPT).unwrap(),
+            "application/json"
         );
+        assert!(!captured_headers.contains_key("x-safe"));
+        assert!(!captured_headers.contains_key("x-opaque"));
+        assert!(!captured_headers.contains_key(header::COOKIE));
         assert!(!captured_headers.contains_key(header::CONNECTION));
         assert!(!captured_headers.contains_key("keep-alive"));
         assert!(!captured_headers.contains_key("proxy-connection"));
@@ -2764,6 +2898,10 @@ mod tests {
             header::CONNECTION,
             HeaderValue::from_static("keep-alive, x-hop"),
         );
+        headers.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("text/event-stream"),
+        );
         headers.insert("x-hop", HeaderValue::from_static("remove-me"));
         headers.insert("x-request-id", HeaderValue::from_static("request-123"));
         let body = br#"{"model":"glm-5-3","messages":[],"stream":true}"#.to_vec();
@@ -2801,7 +2939,11 @@ mod tests {
             captured_headers.get(header::CONTENT_TYPE).unwrap(),
             "application/json"
         );
-        assert_eq!(captured_headers.get("x-request-id").unwrap(), "request-123");
+        assert_eq!(
+            captured_headers.get(header::ACCEPT).unwrap(),
+            "text/event-stream"
+        );
+        assert!(!captured_headers.contains_key("x-request-id"));
         assert!(!captured_headers.contains_key(header::CONNECTION));
         assert!(!captured_headers.contains_key("x-hop"));
         assert_eq!(captured_body.as_ref(), body.as_slice());

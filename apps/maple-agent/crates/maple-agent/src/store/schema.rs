@@ -6,7 +6,7 @@ use super::{StoreError, StoreResult};
 
 pub(super) const APPLICATION_ID: i64 = 1_296_126_028;
 pub(super) const SCHEMA_EPOCH: i64 = 1;
-pub(super) const VERSION: i64 = 6;
+pub(super) const VERSION: i64 = 7;
 pub(super) const NESTED_MAPLE_WORKSPACE_KEY: &str = "nested_maple_workspace";
 
 /// Original migration schema, including partial indexes and constraints.
@@ -312,6 +312,39 @@ ALTER TABLE tasks ADD COLUMN parent_task_id INTEGER REFERENCES tasks(id);
 CREATE INDEX tasks_parent ON tasks(parent_task_id) WHERE parent_task_id IS NOT NULL;
 "#;
 
+const SANDBOX_PROVIDERS_DDL: &str = r#"
+ALTER TABLE credentials
+  ADD COLUMN auth_kind TEXT NOT NULL DEFAULT 'user' CONSTRAINT credentials_auth_kind_check CHECK (auth_kind IN ('user', 'managed_work_host'));
+
+CREATE TABLE sandbox_provider_credentials (
+  account_id    INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  provider_kind TEXT NOT NULL CHECK (length(provider_kind) > 0 AND length(provider_kind) <= 64),
+  generation    TEXT NOT NULL CHECK (length(generation) = 32),
+  revision      INTEGER NOT NULL CHECK (revision >= 0),
+  payload       BLOB CHECK (payload IS NULL OR (length(payload) > 0 AND length(payload) <= 65536)),
+  updated_ms    INTEGER NOT NULL,
+  PRIMARY KEY (account_id, provider_kind)
+) STRICT;
+
+CREATE TABLE sandbox_provider_resources (
+  account_id         INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  provider_kind      TEXT NOT NULL CHECK (length(provider_kind) > 0 AND length(provider_kind) <= 64),
+  resource_key       TEXT NOT NULL CHECK (length(resource_key) > 0 AND length(resource_key) <= 256),
+  display_name       TEXT NOT NULL CHECK (length(display_name) > 0 AND length(display_name) <= 128),
+  region             TEXT,
+  region_display     TEXT,
+  linked_endpoint_id TEXT,
+  metadata           TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(metadata)),
+  secret_blob        BLOB CHECK (secret_blob IS NULL OR (length(secret_blob) > 0 AND length(secret_blob) <= 65536)),
+  created_ms         INTEGER NOT NULL,
+  updated_ms         INTEGER NOT NULL,
+  PRIMARY KEY (account_id, provider_kind, resource_key)
+) STRICT;
+CREATE INDEX sandbox_provider_resources_endpoint
+  ON sandbox_provider_resources (account_id, linked_endpoint_id)
+  WHERE linked_endpoint_id IS NOT NULL;
+"#;
+
 const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -336,6 +369,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 6,
         sql: CHILD_TASKS_DDL,
+    },
+    Migration {
+        version: 7,
+        sql: SANDBOX_PROVIDERS_DDL,
     },
 ];
 
@@ -546,7 +583,7 @@ mod tests {
         migrate(&mut connection, 42).unwrap();
         validate(&connection).unwrap();
         let tables: i64 = connection.query_row("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'", [], |r| r.get(0)).unwrap();
-        assert_eq!(tables, 17);
+        assert_eq!(tables, 19);
         assert_eq!(
             connection
                 .pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))

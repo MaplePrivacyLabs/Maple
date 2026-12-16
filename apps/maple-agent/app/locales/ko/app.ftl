@@ -67,7 +67,7 @@ settings-group-account = 계정 및 시스템
 settings-filter-placeholder = 설정 필터…
 settings-filter-empty = 일치하는 섹션이 없어요.
 # Hidden filter terms per section: former page names and the controls that moved there. Comma-separated, matched as plain substrings.
-settings-keywords-general = 기본값, 언어, 알림, 음성, 읽기, 에이전트 지침, 시스템 프롬프트, defaults, language, notifications, vim, voice, speech, agent instructions, system prompt
+settings-keywords-general = 기본값, 언어, 알림, 음성, 읽기, 에이전트 지침, 시스템 프롬프트, 명령줄, defaults, language, notifications, vim, voice, speech, agent instructions, system prompt, command line, cli, maple-agent
 settings-keywords-appearance = 테마, 다크, 라이트, 어두운, 밝은, 시스템, 동작, 글꼴, 폰트, 텍스트 크기, 도구 세부 정보, 요약, theme, dark, light, system, motion, font, text size, tool details, summaries
 settings-keywords-shortcuts = 키보드, 단축키, 키 바인딩, 핫키, keyboard, bindings, hotkeys
 settings-keywords-integrations = 서버, 코딩 에이전트, 컴퓨터 사용, 사용자 지정 서버, mcp, servers, coding agents, computer use, custom server
@@ -1453,6 +1453,16 @@ chat-mode-full-access-note = 모든 작업을 묻지 않고 실행해요.
 chat-mode-read-only-chip = 권한: 읽기 전용
 chat-mode-auto-chip = 권한: 자동
 chat-mode-full-access-chip = 권한: 전체 접근
+# The mode chip's accessible name while a change to the mode is being saved.
+# $mode is the mode picked, such as Read only.
+chat-mode-changing-chip = 권한: { $mode } 모드로 바꾸는 중…
+# The mode chip's tooltip and accessible description while a change is being saved.
+# $mode is the mode the task keeps until then, such as Auto.
+chat-mode-changing-note = 변경이 저장될 때까지 { $mode } 모드가 계속 적용돼요.
+# The mode chip's tooltip and accessible description while an earlier change is
+# still being saved before the one picked: the task may run in that one meanwhile.
+# $mode is the mode of the earlier change, such as Full access.
+chat-mode-changing-between-note = 변경이 저장될 때까지 { $mode } 모드가 적용될 수 있어요.
 chat-attach = 파일 또는 이미지 첨부
 chat-stop-recording = 녹음 중지
 chat-dictate = 받아쓰기
@@ -1461,8 +1471,26 @@ chat-choose-folder-menu = 기존 폴더 사용…
 chat-recent-projects = 최근 프로젝트
 chat-scratch-switched-computers = 메시지를 보내지 못했어요. 컴퓨터가 전환됐어요. 계속하려면 다시 보내 주세요.
 chat-no-integrations = 이 작업에 사용할 수 있는 연동이 없어요.
+chat-integrations-loading = 연동을 불러오는 중…
+chat-integrations-unavailable = 연동 목록을 불러오지 못했어요. 연동을 다시 열어 재시도해 주세요.
 chat-setup-integrations = 설정 → 연동에서 설정
 chat-manage-integrations = 연동 관리…
+# $count is the number of integrations turned on for the task. Shown beside a
+# puzzle icon in the composer; as it changes only the number should change.
+chat-integrations-on = { $count ->
+    [0] 연동 없음
+   *[other] 연동 { $count }개
+}
+# $names is the comma-separated list of integrations turned on for the task.
+chat-integrations-on-tooltip = 이 작업에서 켜짐: { $names }
+chat-integrations-turn-on = 이 작업에 연동 켜기
+chat-integrations-for-task = 이 작업의 연동
+chat-attach-drop = 놓으면 첨부돼요
+chat-attach-or-drop = 또는 여기에 놓기
+chat-attach-paste = 이미지 붙여넣기
+chat-queue = 대기열
+chat-listening = 듣는 중
+chat-transcribing = 받아쓰는 중…
 chat-side-thread-hint = 곁가지 스레드예요. Esc를 누를 때까지 메시지가 여기에 머물러요
 chat-thinking = 생각하는 중…
 chat-subagents = 서브에이전트
@@ -1490,8 +1518,6 @@ chat-model-new-row = { $model }, 신규
 chat-model-popular = 인기
 # $model is the model's name. The model row's accessible name when it carries the Popular badge.
 chat-model-popular-row = { $model }, 인기
-# $count is the number of integrations.
-chat-integration-count = 연동 { $count }개
 # $count is the number of running agents.
 chat-agents-running = { $count }개 실행 중
 chat-folder-choose = 프로젝트 폴더 선택
@@ -1682,12 +1708,28 @@ chat-send-failed-retained = 실패한 초안은 보존했어요. 계속 진행�
 chat-send-unknown = 전송 결과를 아직 알 수 없어요. 메시지와 파일은 보존했으며, 다시 연결되면 Maple이 다시 확인해요.
 # $message is the underlying error, which may be untranslated.
 chat-compaction-failed = 압축하지 못했어요: { $message }
+chat-nothing-to-compact = 아직 압축할 내용이 없어요
+chat-already-compacting = 이 작업은 이미 압축하는 중이에요
 # $query is the text the user typed.
 chat-no-model-match = “{ $query }”과(와) 일치하는 모델이 없어요
 # $message is the underlying error, which may be untranslated.
 chat-answer-failed = 답변을 전달하지 못했어요: { $message }
 # $message is the underlying error, which may be untranslated.
 chat-mode-failed = 모드를 변경하지 못했어요: { $message }
+# $mode is the mode now active on the task, such as Auto.
+chat-mode-changed-elsewhere = 이 작업이 다른 컴퓨터에서 변경되어 지금은 { $mode } 모드예요. 변경하려면 다시 선택해 주세요.
+# $mode is the mode still active on the task, such as Read only.
+chat-mode-change-not-saved = 모드 변경을 확인하지 못했어요. 이 작업은 계속 { $mode } 모드를 사용해요.
+chat-mode-wait-before-send = 메시지를 보내기 전에 권한 모드 변경이 끝날 때까지 기다려 주세요.
+# $mode is the mode now active on the task, such as Read only.
+chat-send-mode-changed-restored = 메시지를 보내지 않았어요: 권한이 { $mode } 모드로 바뀌었어요. 초안을 복원했어요.
+# $mode is the mode now active on the task, such as Read only.
+chat-send-mode-changed-retained = 메시지를 보내지 않았어요: 권한이 { $mode } 모드로 바뀌었어요. 초안은 보존했어요.
+chat-compacting-wait = 이 작업을 압축하는 중이에요. 끝날 때까지 기다려 주세요.
+chat-btw-no-attachments = 곁가지 질문에는 첨부 파일을 포함할 수 없어요. 파일을 제거하거나 기본 대화에서 보내 주세요.
+chat-remote-update-action = 원격 컴퓨터 업데이트…
+# $message is the underlying error, which may be untranslated.
+chat-mode-pick-dropped = 모드를 변경하지 못했어요: 변경을 보내기 전에 연결이 끊겼어요. 다시 선택해 주세요.
 chat-copy-link = 링크 복사
 chat-copy = 복사
 chat-select-all = 모두 선택
@@ -1707,14 +1749,16 @@ chat-update-ready-detail = 다시 시작하여 설치
 chat-update-available-version = Maple { $version } 사용 가능
 chat-update-available-detail = '정보'에서 다운로드하세요.
 chat-store-updating = 로컬 데이터 업데이트하는 중…
-chat-host-unavailable = Maple 호스트를 사용할 수 없어요. 작업을 다시 불러오려면 Maple을 다시 여세요. 다시 전송된 메시지는 없어요.
+chat-host-unavailable = Maple 호스트를 사용할 수 없어요. 자동으로 다시 연결되기를 기다리고 있어요. 다시 전송된 메시지는 없어요.
 # $message is the underlying error, which may be untranslated.
 chat-runtime-start-failed = 런타임을 시작하지 못했어요: { $message }
 # $error is an untranslated diagnostic.
-chat-host-reload-failed = 호스트 상태를 다시 불러오지 못했어요: { $error }. 보내기 전에 Maple을 다시 여세요.
+chat-host-reload-failed = 호스트 상태를 다시 불러오지 못했어요: { $error }. 자동으로 다시 시도하고 있어요.
 # $error is an untranslated diagnostic.
 chat-thinking-save-failed = 사고 수준을 저장하지 못했어요: { $error }
 chat-composer-placeholder = 이 폴더에서 할 작업을 Maple에 요청하세요…
+chat-composer-placeholder-reply = Maple에 답하세요…
+chat-composer-placeholder-queue = 다음 메시지를 대기열에 추가하세요…
 chat-side-thread-placeholder = 곁가지 질문을 입력하세요(Esc로 스레드 나가기)…
 chat-queue-edit-placeholder = 대기 중인 메시지를 편집한 뒤 보내면 순서가 유지돼요. Escape를 누르면 취소돼요.
 chat-status-failed = 실패
@@ -1951,6 +1995,9 @@ runtime-error-host-updated = Maple이 업데이트됐어요. 계속하려면 Map
 runtime-error-local-desktop = 저장소 수명 주기 명령은 로컬 데스크톱에서만 사용할 수 있어요
 runtime-error-remote-permissions-unsupported = 먼저 원격 컴퓨터의 Maple을 업데이트하세요.
 runtime-error-remote-permissions-unconfirmed = 원격 컴퓨터를 확인하지 못했어요. 다시 시도하거나 해당 컴퓨터의 Maple을 업데이트하세요.
+runtime-error-remote-update-required = 계속하려면 연결된 컴퓨터의 Maple을 업데이트하세요.
+runtime-error-remote-task-settings-unsupported = 작업 설정을 바꾸거나 메시지를 보내려면 원격 컴퓨터의 Maple을 업데이트하세요.
+runtime-error-remote-task-settings-unconfirmed = 이 원격 컴퓨터의 버전을 확인하지 못했어요. 다시 시도하거나 해당 컴퓨터의 Maple을 업데이트하세요.
 runtime-error-remote-tools-unsupported = 여기에서 원격 컴퓨터의 도구를 선택하려면 해당 컴퓨터의 Maple을 업데이트하세요.
 runtime-error-remote-tools-unconfirmed = 원격 컴퓨터의 도구를 확인하지 못했어요. 다시 시도하거나 해당 컴퓨터의 Maple을 업데이트하세요.
 runtime-error-remote-task-files-unsupported = 원격 컴퓨터에서 파일을 다운로드하려면 해당 컴퓨터의 Maple을 업데이트하세요.
@@ -2505,3 +2552,229 @@ settings-tools-web = 웹
 settings-tools-web-description = 웹을 검색하고 공개 페이지를 읽어요.
 settings-tools-python = Python
 settings-tools-python-description = 호출 간에 변수가 유지되는 스크래치패드에서 Python을 실행해요.
+
+# 설정 → 계정 → 세션 및 기기
+runtime-error-sessions-load-status = 세션을 불러올 수 없어요. 다시 시도해 주세요.
+runtime-error-sessions-load-connection = 세션을 불러올 수 없어요. 연결을 확인한 뒤 다시 시도해 주세요.
+runtime-error-session-revoke-status = 세션을 해지할 수 없어요. 다시 시도해 주세요.
+runtime-error-session-revoke-connection = 세션을 해지할 수 없어요. 연결을 확인한 뒤 다시 시도해 주세요.
+runtime-error-sessions-revoke-others-status = 다른 기기에서 로그아웃할 수 없어요. 다시 시도해 주세요.
+runtime-error-sessions-revoke-others-connection = 다른 기기에서 로그아웃할 수 없어요. 연결을 확인한 뒤 다시 시도해 주세요.
+runtime-error-session-missing = 해당 세션이 더 이상 존재하지 않아요.
+runtime-error-sessions-unavailable = 이 서버에서는 아직 세션 관리를 사용할 수 없어요.
+runtime-error-session-id-invalid = 잘못된 세션 식별자예요.
+
+settings-sessions-title = 세션 및 기기
+settings-sessions-refresh = 새로고침
+settings-sessions-refreshing = 새로고침 중…
+settings-sessions-loading = 세션을 불러오는 중…
+settings-sessions-empty = 활성 세션이 없어요.
+settings-sessions-prerollout-note = 영구 세션이 도입되기 전에 생성된 세션은 여기에 개별적으로 표시되지 않지만, "다른 기기에서 로그아웃"을 사용하면 모두 즉시 로그아웃돼요.
+settings-sessions-auth-expired = 이 세션은 더 이상 활성 상태가 아니에요. 계속하려면 로그아웃한 뒤 다시 로그인해 주세요.
+settings-sessions-sign-in-again = 다시 로그인
+settings-sessions-current-badge = 현재 세션
+settings-sessions-client-chat = Maple Research
+settings-sessions-client-work = Maple Work
+settings-sessions-client-proxy = Maple Proxy
+settings-sessions-client-managed-host = 클라우드 샌드박스
+settings-sessions-client-unknown = Maple 세션
+settings-sessions-category-device = 기기
+settings-sessions-category-managed-host = 클라우드 샌드박스
+settings-sessions-signed-in-on = 로그인: { $date }
+settings-sessions-last-active-on = 최근 활동: { $date }
+settings-sessions-expires-on = 만료: { $date }
+settings-sessions-ended-on = 종료: { $date }
+settings-sessions-revoke = 해지
+settings-sessions-confirm-revoke = 해지 확인
+settings-sessions-revoking = 해지 중…
+settings-sessions-revoked-one = 세션을 해지했어요.
+settings-sessions-revoke-others-title = 다른 기기에서 로그아웃
+settings-sessions-revoke-others-subtitle = 이 기기의 로그인을 유지한 채 다른 모든 Maple 앱과 페어링된 개인 컴퓨터에서 로그아웃해요. 아래 항목을 선택하지 않으면 클라우드 샌드박스는 계속 실행돼요.
+settings-sessions-revoke-all-legacy-title = 모든 기기에서 로그아웃(이 기기 포함)
+settings-sessions-revoke-all-legacy-subtitle = 이 기기는 영구 세션 도입 이전의 세션을 아직 사용 중이며 업그레이드되지 않아, 로그아웃하면 이 기기를 포함한 모든 기기에서 로그아웃돼요. 아래 항목을 선택하지 않으면 클라우드 샌드박스는 계속 실행돼요.
+settings-sessions-include-managed-hosts = 클라우드 샌드박스도 함께 해지
+settings-sessions-revoke-others = 다른 기기에서 로그아웃
+settings-sessions-revoke-all-legacy = 모든 기기에서 로그아웃(이 기기 포함)
+settings-sessions-confirm-revoke-others = 로그아웃 확인
+settings-sessions-confirm-revoke-all-legacy = 로그아웃 확인(이 기기 포함)
+settings-sessions-revoking-others = 로그아웃 중…
+settings-sessions-revoked-none = 로그아웃할 다른 활성 세션이 없어요.
+settings-sessions-revoked-others = 다른 세션 { $count }개를 로그아웃했어요.
+settings-sessions-ended-toggle = 최근 / 종료된 세션 ({ $count })
+settings-sessions-reason-logout = 로그아웃됨
+settings-sessions-reason-revoked = 해지됨
+settings-sessions-reason-password-changed = 비밀번호 변경됨
+settings-sessions-reason-security-revoked = 보안 해지됨
+settings-sessions-reason-account-deleted = 계정 삭제됨
+settings-sessions-reason-session-limit = 로그아웃됨 (세션 한도)
+settings-sessions-reason-expired = 만료됨
+
+settings-sandbox-cloud-computers = 클라우드 컴퓨터
+settings-sandbox-cloud-computers-subtitle = 개인 클라우드 공급자 계정에서 영구 Maple Work 컴퓨터를 실행합니다. 공급자 자격 증명은 이 컴퓨터에만 저장됩니다.
+settings-sandbox-providers-heading = 클라우드 공급자
+settings-sandbox-provider-options = 공급자 옵션
+settings-sandbox-refresh = 목록 새로고침
+settings-sandbox-loading = 새로고침 중…
+settings-sandbox-generating-key = 설정 키 생성 중…
+settings-sandbox-connecting = 연결 중…
+settings-sandbox-testing = 연결 확인 중…
+settings-sandbox-disconnecting = 연결 해제 중…
+settings-sandbox-in-progress = 설정 중
+settings-sandbox-setting-up = 클라우드 컴퓨터를 설정하는 중…
+settings-sandbox-setting-up-named = { $name }을(를) 설정하는 중…
+settings-sandbox-creating-detail = VM을 생성하고 Maple Work를 설치한 뒤 자동으로 페어링합니다. 보통 약 1분 걸립니다.
+settings-sandbox-pausing = 리소스 절약을 위해 VM을 일시 중지하는 중…
+settings-sandbox-resuming = VM을 재개하고 다시 연결하는 중…
+settings-sandbox-restarting = 호스트를 안전하게 종료하고 VM을 다시 시작하는 중…
+settings-sandbox-upgrading = 이 클라우드 컴퓨터의 Maple Work를 업그레이드하는 중…
+settings-sandbox-reauthorizing = Maple Work를 인증하고 자동으로 페어링하는 중…
+settings-sandbox-deleting = 액세스를 취소하고 클라우드 컴퓨터를 삭제하는 중…
+settings-sandbox-badge-pausing = 일시 중지 중…
+settings-sandbox-badge-resuming = 재개 중…
+settings-sandbox-badge-restarting = 다시 시작 중…
+settings-sandbox-badge-upgrading = 업데이트 중…
+settings-sandbox-badge-authorizing = 인증 중…
+settings-sandbox-badge-deleting = 삭제 중…
+settings-sandbox-badge-action-needed = 조치 필요
+settings-sandbox-badge-ready = 준비됨
+settings-sandbox-connected = 연결됨
+settings-sandbox-tier-standard-cloud = 일반 클라우드
+settings-sandbox-tier-confidential-tee = 기밀 TEE
+settings-sandbox-exe-connected-detail = 일반 클라우드 · { $account }
+settings-sandbox-connect-provider = 연결
+settings-sandbox-new-computer = + 새 컴퓨터
+settings-sandbox-exe-step1 = 1. 이 공개 키를 복사해 exe.dev 보안 설정에 추가하세요.
+settings-sandbox-exe-step2 = 2. 추가한 뒤 확인을 눌러 연결을 완료하세요.
+settings-sandbox-verify-connect = 확인 및 연결
+settings-sandbox-prefer-token = 대신 API 토큰(exe1.)을 사용하시겠어요?
+settings-sandbox-prefer-key = 대신 설정 키 사용
+settings-sandbox-saved-setup-key = 저장된 Maple 설정 공개 키
+settings-sandbox-show-key = 설정 키 보기
+settings-sandbox-hide-key = 설정 키 숨기기
+settings-sandbox-copy-key = 공개 키 복사
+settings-sandbox-key-copied = 공개 키를 클립보드에 복사했습니다.
+settings-sandbox-open-exe-security = exe.dev 보안 설정 열기
+settings-sandbox-exe-token-help = exe.dev의 범위 지정 exe1. API 토큰을 붙여넣으세요. 이 컴퓨터에만 저장됩니다.
+settings-sandbox-exe-token-placeholder = exe1.…
+settings-sandbox-enter-token = 먼저 exe1. API 토큰을 붙여넣으세요.
+settings-sandbox-test-connection = 연결 테스트
+settings-sandbox-connection-verified = 공급자 연결이 확인되었습니다.
+settings-sandbox-provider-connected = exe.dev에 연결되었습니다.
+settings-sandbox-disconnect = 연결 해제
+settings-sandbox-disconnect-warning = 이 컴퓨터에서 exe.dev 연결을 해제할까요? exe.dev의 기존 클라우드 컴퓨터는 그대로 유지됩니다.
+settings-sandbox-confirm-disconnect = 연결 해제 확인
+settings-sandbox-provider-disconnected = exe.dev 연결이 해제되었습니다. 기존 클라우드 컴퓨터는 그대로 유지됩니다.
+settings-sandbox-create-title = 새 클라우드 컴퓨터
+settings-sandbox-create-subtitle = 비공개 exe.dev VM을 생성하고 Maple Work를 설치한 뒤 자동으로 페어링합니다.
+settings-sandbox-create-name-placeholder = 선택적 이름(예: dev-box)
+settings-sandbox-create-button = 생성
+settings-sandbox-created = { $name }이(가) 준비되어 사이드바에 페어링되었습니다.
+settings-sandbox-card-meta-provider = { $provider } · { $tier }
+settings-sandbox-card-meta-provider-region = { $provider } · { $region } · { $tier }
+settings-sandbox-needs-auth-detail = 인증을 선택해 Maple Work를 이 컴퓨터에 연결하세요. 파일은 그대로 유지됩니다.
+settings-sandbox-paused-detail = { $meta } · 언제든 재개해 이어서 작업할 수 있습니다.
+settings-sandbox-power-running = 실행 중
+settings-sandbox-power-paused = 일시 중지됨
+settings-sandbox-power-provisioning = 시작 중…
+settings-sandbox-power-locked = 잠금 해제 대기 중
+settings-sandbox-power-error = 오류
+settings-sandbox-power-unknown = 알 수 없는 상태
+settings-sandbox-authorize = 인증
+settings-sandbox-reauthorize = 다시 인증
+settings-sandbox-pause = 일시 중지
+settings-sandbox-resume = 재개
+settings-sandbox-restart = 다시 시작
+settings-sandbox-upgrade = Maple Work 업그레이드
+settings-sandbox-delete = 삭제
+settings-sandbox-delete-warning = 공급자에서 이 클라우드 컴퓨터와 모든 파일을 영구적으로 삭제합니다.
+settings-sandbox-confirm-delete = 영구 삭제
+settings-sandbox-paused-notice = 클라우드 컴퓨터를 일시 중지했습니다.
+settings-sandbox-resumed-notice = 클라우드 컴퓨터가 재개되어 준비되었습니다.
+settings-sandbox-resumed-cold-notice = 클라우드 컴퓨터를 재개했습니다(콜드 부팅).
+settings-sandbox-restarted-notice = 클라우드 컴퓨터를 다시 시작했습니다.
+settings-sandbox-upgraded-notice = 이 클라우드 컴퓨터의 Maple Work를 업그레이드했습니다.
+settings-sandbox-reauthorized-notice = 클라우드 컴퓨터가 인증 및 페어링되었습니다.
+settings-sandbox-deleted-notice = 클라우드 컴퓨터를 삭제했습니다.
+# $account is the verified Tinfoil account label (such as email or organization namespace).
+settings-sandbox-tinfoil-connected-detail = 기밀 TEE · { $account }
+settings-sandbox-tinfoil-oauth-button = Tinfoil로 로그인
+settings-sandbox-tinfoil-oauth-help = 브라우저에서 Tinfoil 계정으로 로그인하세요. 개인 계정과 조직 계정 모두 지원됩니다.
+settings-sandbox-tinfoil-prefer-api-key = 대신 Admin API 키 사용
+settings-sandbox-tinfoil-prefer-oauth = 대신 브라우저로 로그인
+settings-sandbox-tinfoil-api-key-help = Tinfoil Admin API 키(admin_…)를 붙여넣으세요. 이 컴퓨터에만 저장됩니다.
+settings-sandbox-tinfoil-api-key-placeholder = admin_…
+settings-sandbox-enter-tinfoil-key = 먼저 Tinfoil API 키를 붙여넣으세요.
+settings-sandbox-open-tinfoil-console = Tinfoil 대시보드 열기
+settings-sandbox-tinfoil-connected = Tinfoil에 연결되었습니다.
+settings-sandbox-tinfoil-disconnect-warning = 이 컴퓨터에서 Tinfoil 연결을 해제할까요? 기존 Bunker와 워크스페이스 키는 그대로 유지됩니다.
+settings-sandbox-tinfoil-disconnected = Tinfoil 연결이 해제되었습니다.
+settings-sandbox-tinfoil-create-subtitle = 하드웨어 증명을 거친 기밀 Tinfoil Bunker를 만들고, 암호화된 워크스페이스 잠금을 해제한 뒤, Maple Work를 설치하고 자동으로 페어링합니다.
+settings-sandbox-provider-picker-label = 클라우드 공급자
+settings-sandbox-start = 시작
+settings-sandbox-stop = 중지
+settings-sandbox-unlock = 잠금 해제
+settings-sandbox-starting = Bunker를 시작하고 증명을 확인한 뒤 워크스페이스 잠금을 해제하는 중…
+settings-sandbox-stopping = 호스트를 안전하게 종료하고 Bunker를 중지하는 중…
+settings-sandbox-unlocking = 하드웨어 증명을 확인하고 암호화된 워크스페이스 잠금을 해제하는 중…
+settings-sandbox-badge-starting = 시작 중…
+settings-sandbox-badge-stopping = 중지 중…
+settings-sandbox-badge-unlocking = 잠금 해제 중…
+settings-sandbox-power-stopped = 중지됨
+# $meta is the provider, region, and tier metadata summary for a stopped cloud computer.
+settings-sandbox-stopped-detail = { $meta } · 언제든 시작하여 암호화된 워크스페이스 잠금을 해제하고 다시 연결할 수 있습니다.
+# $meta is the provider, region, and tier metadata summary for a locked cloud computer.
+settings-sandbox-locked-detail = { $meta } · 잠금 해제를 선택하여 이 Bunker를 증명하고 암호화된 워크스페이스를 여세요.
+settings-sandbox-started-notice = 클라우드 컴퓨터가 시작되고 잠금이 해제되었습니다.
+settings-sandbox-stopped-notice = 클라우드 컴퓨터를 중지했습니다.
+settings-sandbox-unlocked-notice = 암호화된 워크스페이스가 확인되고 잠금 해제되었습니다.
+settings-sandbox-export-recovery = 복구 번들 내보내기…
+settings-sandbox-import-recovery = 복구 번들 가져오기…
+settings-sandbox-export-recovery-title = Tinfoil 복구 번들 내보내기
+settings-sandbox-export-recovery-help = 소유자 키, Bunker 워크스페이스 키, 바인딩, 레지스트리 ID를 암호문구(최소 8자)로 암호화하여 새 컴퓨터에서도 Bunker 잠금을 해제할 수 있게 합니다.
+settings-sandbox-recovery-passphrase-placeholder = 복구 암호문구(최소 8자)
+settings-sandbox-export-copy-button = 암호화하여 복사
+# $count is the number of Tinfoil Bunkers included in the recovery bundle.
+settings-sandbox-export-recovery-copied = 암호화된 복구 번들을 클립보드에 복사했습니다(Bunker { $count }개). 안전한 곳에 보관하세요.
+settings-sandbox-import-recovery-title = Tinfoil 복구 번들 가져오기
+settings-sandbox-import-recovery-help = 암호화된 Maple Work 복구 번들을 붙여넣고 암호문구를 입력하여 소유자 키와 Bunker 워크스페이스 키를 복원하세요.
+settings-sandbox-recovery-bundle-placeholder = 암호화된 복구 JSON 붙여넣기…
+settings-sandbox-import-button = 복구 가져오기
+# $count is the number of Tinfoil Bunkers restored from the recovery bundle.
+settings-sandbox-import-recovery-done = 복구 번들을 가져왔습니다(Bunker { $count }개 복원됨).
+settings-sandbox-enter-recovery-passphrase = 복구 암호문구(최소 8자)를 입력하세요.
+settings-sandbox-enter-recovery-bundle = 먼저 암호화된 복구 번들을 붙여넣으세요.
+settings-sandbox-exporting-recovery = 복구 번들을 암호화하는 중…
+settings-sandbox-importing-recovery = 복구 번들을 복호화하고 복원하는 중…
+settings-command-line = 명령줄
+settings-command-line-tool = 명령줄 도구
+settings-command-line-checking = 확인하는 중…
+settings-command-line-install = 설치
+settings-command-line-installing = 설치하는 중…
+settings-command-line-update = 업데이트
+settings-command-line-updating = 업데이트하는 중…
+settings-command-line-remove = 제거
+settings-command-line-removing = 제거하는 중…
+settings-command-line-missing = 터미널과 Zed, Paseo 같은 ACP 클라이언트가 “{ $command } acp”를 실행할 수 있도록 { $dir }에 { $command } 명령을 추가해요.
+settings-command-line-installed-off-path = { $path }에 설치되었지만 { $dir } 폴더가 셸 PATH에 없어요. 터미널에서 { $command } 명령을 실행하려면 PATH에 추가하세요.
+settings-command-line-installed = { $command } 명령이 { $path }에서 이 앱을 실행해요. ACP 클라이언트는 “{ $command } acp”로 시작할 수 있어요.
+settings-command-line-stale = { $path } 파일이 다른 Maple Work 사본을 실행하고 있어요. 이 앱을 실행하도록 업데이트하세요.
+settings-command-line-foreign = { $path } 경로가 이미 존재하며 Maple Work가 만든 파일이 아니에요. 명령을 설치하려면 해당 파일을 제거하거나 이름을 바꾸세요.
+settings-command-line-unavailable-unpackaged = 설치된 Maple Work 빌드에서 사용할 수 있어요. 개발 빌드는 자체 런처를 사용해요.
+settings-command-line-unavailable-no-home = 홈 폴더를 찾을 수 없어요.
+settings-command-line-unavailable-locate-app = Maple Work 위치를 찾을 수 없어요.
+settings-command-line-unavailable-macos-location = 명령을 설치하려면 Maple Work를 응용 프로그램 폴더로 옮긴 뒤 그곳에서 여세요.
+settings-command-line-unavailable-flatpak = Flatpak 빌드에서는 사용할 수 없어요.
+settings-command-line-unavailable-windows = Windows에서는 아직 지원되지 않아요. Maple Work 설치 폴더에서 maple-agent.exe를 실행하세요.
+settings-command-line-unavailable-platform = 이 플랫폼에서는 사용할 수 없어요.
+settings-command-line-unavailable-check-failed = 명령 상태를 확인할 수 없어요.
+settings-command-line-unavailable-non-utf8 = Maple Work 설치 경로가 올바른 UTF-8이 아니에요.
+settings-command-line-error-cancelled = 취소되었어요. 변경된 내용이 없어요.
+settings-command-line-error-admin-prompt = 관리자 권한을 요청할 수 없어요.
+settings-command-line-error-admin-change = 관리자 권한으로 /usr/local/bin을 변경할 수 없어요.
+settings-command-line-error-admin-unavailable = 여기서는 관리자 권한을 사용할 수 없어요.
+settings-command-line-error-unsafe-dir = { $dir }에 안전한 root 전용 권한이 없어요. 변경된 내용이 없어요.
+settings-command-line-error-foreign = { $path } 파일은 Maple Work가 만든 파일이 아니에요. 변경된 내용이 없어요.
+settings-command-line-error-write = { $path }에 쓸 수 없어요: { $detail }
+settings-command-line-error-remove = { $path } 파일을 제거할 수 없어요: { $detail }
+settings-command-line-error-invalid-path = 명령 경로가 올바르지 않아요.
+settings-command-line-error-task-failed = 명령줄 변경을 완료할 수 없어요.

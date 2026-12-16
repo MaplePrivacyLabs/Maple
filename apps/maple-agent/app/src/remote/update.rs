@@ -6,7 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::sync::{Arc, Weak};
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "7.1.0";
+pub const PROTOCOL_VERSION: &str = "7.2.0";
 pub const PEER_INFO_CAPABILITY: &str = "peer_info_v1";
 pub const INSTALL_CAPABILITY: &str = "remote_update_install_v1";
 pub const REFRESH_CAPABILITY: &str = "remote_update_refresh_v1";
@@ -26,6 +26,10 @@ pub const TOOL_SWITCHES_CAPABILITY: &str = "tool_switches_v1";
 /// A paired controller may download a file a task's reply links, from
 /// inside the task's folder. Agent 0.0.25 and earlier cannot decode it.
 pub const TASK_FILES_CAPABILITY: &str = "task_files_v1";
+/// Strict CAS `update_task_settings`, conditional retirement
+/// `resolve_task_settings_change`, guarded `send_message` decisions, and
+/// atomic `resolve_send` receipt sealing.
+pub const TASK_SETTINGS_CAPABILITY: &str = "task_settings_v1";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtocolInfo {
@@ -50,6 +54,7 @@ impl ProtocolInfo {
                 PERMISSION_MODES_CAPABILITY.into(),
                 TOOL_SWITCHES_CAPABILITY.into(),
                 TASK_FILES_CAPABILITY.into(),
+                TASK_SETTINGS_CAPABILITY.into(),
             ],
         }
     }
@@ -265,6 +270,10 @@ impl PeerInfo {
 
     pub fn supports_task_files(&self) -> bool {
         self.protocol.supports(TASK_FILES_CAPABILITY)
+    }
+
+    pub fn supports_task_settings(&self) -> bool {
+        self.protocol.supports(TASK_SETTINGS_CAPABILITY)
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
@@ -1132,6 +1141,28 @@ mod tests {
         assert!(running.matches_release(&release));
         running.build = Some("552".into());
         assert!(!running.matches_release(&release));
+    }
+
+    #[test]
+    fn task_settings_require_the_capability_and_current_major() {
+        let mut info = current_peer_for_compatibility();
+        assert_eq!(info.protocol.version, "7.2.0");
+        assert!(info.supports_task_settings());
+        info.protocol
+            .capabilities
+            .retain(|value| value != TASK_SETTINGS_CAPABILITY);
+        assert!(!info.supports_task_settings());
+        info.protocol
+            .capabilities
+            .push(TASK_SETTINGS_CAPABILITY.into());
+        for version in ["7.0.0", "7.1.0", "7.2.0"] {
+            info.protocol.version = version.into();
+            assert!(info.supports_task_settings(), "{version}");
+        }
+        for version in ["6.2.0", "8.0.0", "invalid"] {
+            info.protocol.version = version.into();
+            assert!(!info.supports_task_settings(), "{version}");
+        }
     }
 
     #[test]

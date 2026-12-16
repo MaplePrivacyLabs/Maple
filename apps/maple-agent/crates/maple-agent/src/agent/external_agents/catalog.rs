@@ -13,6 +13,7 @@ use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::mpsc;
 
 use super::super::AgentPermissionMode;
+use super::super::permissions::ProviderReview;
 use super::acp_client;
 use super::app_server::{AgentClient, RpcClient};
 use super::claude;
@@ -100,7 +101,7 @@ pub(crate) struct AcpModes {
 
 /// How one of an agent's modes is set: arguments before its ACP arguments,
 /// which only a new process takes, or a value of the session's `mode`
-/// option, set before each prompt.
+/// option, set before each prompt, plus how that provider mode reviews calls.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct AcpMode {
@@ -108,6 +109,7 @@ pub(crate) struct AcpMode {
     pub(crate) args: Vec<String>,
     #[serde(default)]
     pub(crate) option: Option<String>,
+    pub(crate) review: ProviderReview,
 }
 
 /// What Maple says about an agent, word for word.
@@ -192,6 +194,15 @@ impl CatalogEntry {
     /// The arguments that put a new process in the agent's mode for `mode`.
     pub(super) fn mode_args(&self, mode: AgentPermissionMode) -> &[String] {
         self.mode(mode).map_or(&[], |mode| mode.args.as_slice())
+    }
+
+    /// How this provider reviews actions when a turn starts in `mode`.
+    pub(super) fn provider_review(&self, mode: AgentPermissionMode) -> ProviderReview {
+        if self.approvals == Approvals::Agent {
+            return ProviderReview::AgentManaged;
+        }
+        self.mode(mode)
+            .map_or(ProviderReview::Default, |acp_mode| acp_mode.review)
     }
 
     /// The arguments to start a process for `existing_thread`, or for a new
@@ -325,16 +336,44 @@ pub(super) fn cli_names() -> String {
     )
 }
 
+/// Summary for one built-in agent adjusted for the caller's nesting budget:
+/// when a spawned child can itself spawn nested subagents (`caller_depth + 1 <
+/// max_depth`), replace the default "no ... subagents of its own" clause.
+pub(super) fn built_in_summary_for_depth(
+    entry: &CatalogEntry,
+    max_depth: u8,
+    caller_depth: u8,
+) -> String {
+    if caller_depth.saturating_add(1) < max_depth {
+        entry.summary.replace(
+            "no Python, computer use or subagents of its own",
+            &format!(
+                "no Python or computer use, can spawn nested Maple subagents (up to depth {max_depth} total)"
+            ),
+        )
+    } else {
+        entry.summary.clone()
+    }
+}
+
 /// The built-in agents, each as its name, id and summary, for text that
 /// says what they can do.
+#[cfg(test)]
 pub(super) fn built_in_summaries() -> String {
+    built_in_summaries_for_depth(1, 0)
+}
+
+/// The built-in agents' summaries adjusted for `max_depth` and `caller_depth`.
+pub(super) fn built_in_summaries_for_depth(max_depth: u8, caller_depth: u8) -> String {
     entries()
         .iter()
         .filter(|entry| entry.is_built_in())
         .map(|entry| {
             format!(
                 "{} (`{}`) is built in. {}",
-                entry.name, entry.id, entry.summary
+                entry.name,
+                entry.id,
+                built_in_summary_for_depth(entry, max_depth, caller_depth)
             )
         })
         .collect::<Vec<_>>()
@@ -514,5 +553,34 @@ mod tests {
         assert_eq!(option(FULL_ACCESS), Some("auto"));
         assert!(claude.mode(AUTO).is_none() && entry("codex").unwrap().mode(AUTO).is_none());
         assert_eq!(claude.startup_timeout(), None);
+
+        // Provider review provenance follows actual provider configuration, not
+        // Maple's task mode name (Antigravity uses `auto` even in FullAccess).
+        for mode in [READ_ONLY, AUTO, FULL_ACCESS] {
+            assert_eq!(
+                entry("codex").unwrap().provider_review(mode),
+                ProviderReview::AgentManaged
+            );
+            assert_eq!(claude.provider_review(mode), ProviderReview::AgentManaged);
+            assert_eq!(
+                entry("maple").unwrap().provider_review(mode),
+                ProviderReview::Default
+            );
+        }
+        assert_eq!(grok.provider_review(READ_ONLY), ProviderReview::Default);
+        assert_eq!(grok.provider_review(AUTO), ProviderReview::AutoReviewed);
+        assert_eq!(grok.provider_review(FULL_ACCESS), ProviderReview::Bypass);
+        assert_eq!(
+            antigravity.provider_review(READ_ONLY),
+            ProviderReview::Default
+        );
+        assert_eq!(
+            antigravity.provider_review(AUTO),
+            ProviderReview::AutoReviewed
+        );
+        assert_eq!(
+            antigravity.provider_review(FULL_ACCESS),
+            ProviderReview::AutoReviewed
+        );
     }
 }

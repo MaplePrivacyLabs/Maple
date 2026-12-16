@@ -197,7 +197,10 @@ the dark background.
 | `on_accent` | `#f7f7f9` | same | on primary (stays bright so coral stays readable) |
 | `accent_container`, `permission_fill` | `#ffe8e0` Maple 100 | `#3a2118` / `#2a1a14` | primary container |
 | `accent_ink` | `#d04926` Maple 800 | `#ff9771` Maple 500 | coral icon on a primary container, 3:1 or better |
-| `bg_composer_tray` | `#f7f7f9` Pebble 50 | `#222228` | panel docked inside the composer |
+| `bg_composer_tray` | `#f7f7f9` Pebble 50 | `#222228` | panel docked inside the composer; the frame around it |
+| `composer_frame_border` | `#e8e8ed` | `#2c2c34` | the hairline around the composer's frame |
+| `composer_focus` | `#f67d57` Maple 600 | `#ff9771` Maple 500 | the composer's 1 px border while it has focus; the deeper coral keeps the line readable on white |
+| `border_strong` | `#d1d2dc` | `#4a4a56` | a hovered well's hairline, such as the attach drop zone |
 | `bg_default_button`, `text_on_default_button` | `#171717` / `#f7f7f9` | `#e8e8ed` / `#18181c` | `default_button`: the inverted pill, held to 7:1 at rest, hover and press |
 | `link` | `#9e7469` Bark 500 | `#c29a8d` Bark 300 | tertiary |
 | `status_success` | `#7b8f4a` | `#8fa35a` | success |
@@ -304,5 +307,19 @@ it is used up; just short of that it reads 99%.
 ### Spacing
 
 gpui's 4 px helpers cover the kit's 8 and 12 px steps. `theme::SPACE_MD`
-(20 px) is the pill padding. The composer toolbar icons take
-`accent_container` on hover, the kit's primary container.
+(20 px) is the pill padding.
+
+### Composer
+
+The box's row holds `+`, which only attaches, the model and one round
+button. The box sits in a frame (`bg_composer_tray`, a
+`composer_frame_border` hairline, 4 px around the box, radius concentric
+with it), on a new task and in a conversation alike, whose 38 px strip
+carries the integrations and the permission mode in 12 px text whose
+buttons fill only under the pointer, and a quiet Compacting status only
+while a compaction runs; nothing else about the context window shows.
+Every control's menu opens from the control itself. Full access stays
+`accent_ink` wherever it shows, since it runs everything without asking,
+once the task has it: a mode change on its way shows `text_muted` until
+the computer saves it, and after 300 ms a spinner in place of the mode's
+icon. The round button's coral gradient is kept for Send.

@@ -69,6 +69,16 @@ pub struct TaskFacts {
     pub context_base: Option<Value>,
 }
 
+#[derive(Clone, Debug)]
+pub enum TaskUpdateDecision<T> {
+    /// Apply `patch` inside the same `BEGIN IMMEDIATE` transaction and return
+    /// the updated row, its project root, and `output`.
+    Commit { patch: TaskPatch, output: T },
+    /// Leave the row unchanged without emitting a `StoreChange` and return
+    /// the current row, its project root, and `output`.
+    Noop(T),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TaskRecord {
     pub key: TaskKey,
@@ -341,17 +351,23 @@ impl Store {
         self.write(Durability::Durable, |tx| {
             writable_account(tx, account)?;
             tx.execute(
-                "WITH RECURSIVE subtree(id) AS (
-                    SELECT child.id FROM tasks child
+                "WITH RECURSIVE subtree(id, depth) AS (
+                    SELECT child.id, 0 FROM tasks child
                     JOIN tasks parent ON child.parent_task_id=parent.id
                     WHERE child.account_id=?1 AND child.uuid=?2 AND child.deleted_ms IS NULL
                       AND parent.account_id=?1 AND parent.uuid=?3
                     UNION ALL
-                    SELECT t.id FROM tasks t JOIN subtree s ON t.parent_task_id=s.id
-                    WHERE t.account_id=?1 AND t.deleted_ms IS NULL
+                    SELECT t.id, s.depth + 1 FROM tasks t JOIN subtree s ON t.parent_task_id=s.id
+                    WHERE t.account_id=?1 AND t.deleted_ms IS NULL AND s.depth < ?5
                  )
                  UPDATE tasks SET deleted_ms=?4 WHERE id IN (SELECT id FROM subtree)",
-                params![account.0, uuid, parent, pi_ai::now_ms()],
+                params![
+                    account.0,
+                    uuid,
+                    parent,
+                    pi_ai::now_ms(),
+                    i64::from(super::MAX_SUBAGENT_TREE_DEPTH)
+                ],
             )?;
             Ok(())
         })
@@ -424,6 +440,38 @@ impl Store {
         self.update_task_checked(account, uuid, Some(expected), patch)
     }
 
+    /// Run a domain-specific read/modify/write closure inside a single
+    /// `BEGIN IMMEDIATE` Durable transaction. Returns `Ok(None)` if the task
+    /// does not exist (or is deleted); otherwise returns the authoritative
+    /// `TaskRecord`, its canonical `project_root`, and the closure's `output`
+    /// without needing a second fallible read after commit.
+    pub fn update_task_with<T>(
+        &self,
+        account: AccountId,
+        uuid: &str,
+        mutate: impl FnOnce(&TaskRecord, &str) -> StoreResult<TaskUpdateDecision<T>>,
+    ) -> StoreResult<Option<(TaskRecord, String, T)>> {
+        validate_uuid(uuid)?;
+        self.write_with_change(Durability::Durable, |tx| {
+            writable_account(tx, account)?;
+            let Some(row) = task_by_uuid(tx, account, uuid)? else {
+                return Ok((None, None));
+            };
+            let project_root = project_root_tx(tx, account, row.project)?;
+            match mutate(&row, &project_root)? {
+                TaskUpdateDecision::Noop(output) => Ok((Some((row, project_root, output)), None)),
+                TaskUpdateDecision::Commit { patch, output } => {
+                    let (updated, updated_root) =
+                        apply_task_patch(tx, account, &row, &project_root, &patch)?;
+                    Ok((
+                        Some((updated, updated_root, output)),
+                        Some(task_change(account, uuid)),
+                    ))
+                }
+            }
+        })
+    }
+
     fn update_task_checked(
         &self,
         account: AccountId,
@@ -433,7 +481,6 @@ impl Store {
     ) -> StoreResult<Option<TaskRecord>> {
         validate_uuid(uuid)?;
         validate_patch(patch)?;
-        let settings = patch.settings.as_ref().map(encode_settings).transpose()?;
         self.write_with_change(Durability::Durable, |tx| {
             writable_account(tx, account)?;
             let Some(row) = task_by_uuid(tx, account, uuid)? else {
@@ -442,54 +489,9 @@ impl Store {
             if expected.is_some_and(|expected| !same_task_metadata(expected, &row)) {
                 return Err(StoreError::Conflict);
             }
-            let project = match &patch.project_root {
-                Some(root) => ensure_project(tx, account, root, row.updated_ms)?,
-                None => row.project,
-            };
-            let title = patch.title.as_deref().unwrap_or(&row.title);
-            tx.execute(
-                "UPDATE tasks SET title = ?3, title_fold = ?4, title_user_set = ?5,
-                    project_id = ?6, state = ?7, provisional = ?8, web_enabled = ?9,
-                    settings = ?10, model = ?11
-                 WHERE account_id = ?1 AND id = ?2 AND deleted_ms IS NULL",
-                params![
-                    account.0,
-                    row.key.0,
-                    title,
-                    title.to_lowercase(),
-                    patch.title_user_set.unwrap_or(row.title_user_set),
-                    project.0,
-                    patch.state.unwrap_or(row.state).as_str(),
-                    patch.provisional.unwrap_or(row.provisional),
-                    patch.web_enabled.unwrap_or(row.web_enabled),
-                    settings.unwrap_or_else(|| row.settings.to_string()),
-                    patch.model.as_ref().or(row.facts.model.as_ref())
-                ],
-            )?;
-            if let Some(state) = patch.state {
-                let archived = state == TaskState::Archived;
-                if archived != (row.state == TaskState::Archived) {
-                    let child_state = if archived {
-                        TaskState::Archived
-                    } else {
-                        TaskState::Active
-                    };
-                    tx.execute(
-                        "WITH RECURSIVE subtree(id) AS (
-                            SELECT id FROM tasks WHERE parent_task_id=?1 AND deleted_ms IS NULL
-                            UNION ALL
-                            SELECT t.id FROM tasks t JOIN subtree s ON t.parent_task_id=s.id
-                            WHERE t.deleted_ms IS NULL
-                         )
-                         UPDATE tasks SET state=?2 WHERE id IN (SELECT id FROM subtree)",
-                        params![row.key.0, child_state.as_str()],
-                    )?;
-                }
-            }
-            Ok((
-                task_by_uuid(tx, account, uuid)?,
-                Some(task_change(account, uuid)),
-            ))
+            let project_root = project_root_tx(tx, account, row.project)?;
+            let (updated, _) = apply_task_patch(tx, account, &row, &project_root, patch)?;
+            Ok((Some(updated), Some(task_change(account, uuid))))
         })
     }
 
@@ -1599,6 +1601,80 @@ fn task_by_uuid(
     Ok(tx
         .query_row(&sql, params![account.0, uuid], read_task)
         .optional()?)
+}
+
+fn project_root_tx(
+    tx: &Transaction<'_>,
+    account: AccountId,
+    project: ProjectKey,
+) -> StoreResult<String> {
+    tx.query_row(
+        "SELECT root FROM projects WHERE account_id=?1 AND id=?2",
+        params![account.0, project.0],
+        |row| row.get(0),
+    )
+    .optional()?
+    .ok_or(StoreError::InvalidData)
+}
+
+fn apply_task_patch(
+    tx: &Transaction<'_>,
+    account: AccountId,
+    row: &TaskRecord,
+    current_project_root: &str,
+    patch: &TaskPatch,
+) -> StoreResult<(TaskRecord, String)> {
+    validate_patch(patch)?;
+    let settings = patch.settings.as_ref().map(encode_settings).transpose()?;
+    let (project, project_root) = match &patch.project_root {
+        Some(root) => (
+            ensure_project(tx, account, root, row.updated_ms)?,
+            root.clone(),
+        ),
+        None => (row.project, current_project_root.to_owned()),
+    };
+    let title = patch.title.as_deref().unwrap_or(&row.title);
+    tx.execute(
+        "UPDATE tasks SET title = ?3, title_fold = ?4, title_user_set = ?5,
+            project_id = ?6, state = ?7, provisional = ?8, web_enabled = ?9,
+            settings = ?10, model = ?11
+         WHERE account_id = ?1 AND id = ?2 AND deleted_ms IS NULL",
+        params![
+            account.0,
+            row.key.0,
+            title,
+            title.to_lowercase(),
+            patch.title_user_set.unwrap_or(row.title_user_set),
+            project.0,
+            patch.state.unwrap_or(row.state).as_str(),
+            patch.provisional.unwrap_or(row.provisional),
+            patch.web_enabled.unwrap_or(row.web_enabled),
+            settings.unwrap_or_else(|| row.settings.to_string()),
+            patch.model.as_ref().or(row.facts.model.as_ref())
+        ],
+    )?;
+    if let Some(state) = patch.state {
+        let archived = state == TaskState::Archived;
+        if archived != (row.state == TaskState::Archived) {
+            let child_state = if archived {
+                TaskState::Archived
+            } else {
+                TaskState::Active
+            };
+            tx.execute(
+                "WITH RECURSIVE subtree(id) AS (
+                    SELECT id FROM tasks WHERE parent_task_id=?1 AND deleted_ms IS NULL
+                    UNION ALL
+                    SELECT t.id FROM tasks t JOIN subtree s ON t.parent_task_id=s.id
+                    WHERE t.deleted_ms IS NULL
+                 )
+                 UPDATE tasks SET state=?2 WHERE id IN (SELECT id FROM subtree)",
+                params![row.key.0, child_state.as_str()],
+            )?;
+        }
+    }
+    let updated = task_by_uuid(tx, account, &row.uuid)?.ok_or(StoreError::NotFound)?;
+    Ok((updated, project_root))
 }
 
 fn list_tasks_tx(

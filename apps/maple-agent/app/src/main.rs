@@ -9,6 +9,8 @@ mod audio;
 mod backend;
 mod billing;
 #[cfg(feature = "desktop")]
+mod cli_launcher;
+#[cfg(feature = "desktop")]
 mod desktop;
 mod env;
 #[cfg(feature = "desktop")]
@@ -28,6 +30,7 @@ mod platform;
 mod profile;
 mod remote;
 mod remote_updates;
+mod sandbox;
 mod self_launch;
 mod settings;
 #[cfg(feature = "desktop")]
@@ -164,6 +167,9 @@ enum HostCommand {
     Serve,
     /// Stop this profile's host and all its running tasks.
     Stop,
+    /// Headless managed-host authorization used inside cloud sandboxes.
+    #[command(hide = true)]
+    AuthorizeManaged(sandbox::auth::AuthorizeManagedArgs),
 }
 
 #[derive(Debug, Subcommand, PartialEq, Eq)]
@@ -615,6 +621,9 @@ fn main() {
             let result = match &command {
                 HostCommand::Serve => host::run(configured_api_url()),
                 HostCommand::Stop => host::stop(&configured_api_url()),
+                HostCommand::AuthorizeManaged(args) => {
+                    sandbox::auth::run_authorize_managed(configured_api_url(), args.clone())
+                }
             };
             if let Err(error) = result {
                 exit_host_error(&command, &error);
@@ -718,6 +727,7 @@ fn exit_host_error(command: &HostCommand, error: &str) -> ! {
     let operation = match command {
         HostCommand::Serve => "serve",
         HostCommand::Stop => "stop",
+        HostCommand::AuthorizeManaged(_) => "authorize-managed",
     };
     // env_logger's Pipe target writes and flushes each record synchronously,
     // and TeeWriter also flushes ERROR records. process::exit skips destructors.

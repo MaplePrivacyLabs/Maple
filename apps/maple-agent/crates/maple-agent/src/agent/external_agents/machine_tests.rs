@@ -24,7 +24,7 @@ fn spec(background: bool) -> StartSpec {
         mode: AgentPermissionMode::ReadOnly,
         mode_args: vec!["--permission-mode".to_string(), "default".to_string()],
         row_id: Some("row".to_string()),
-        gated: true,
+        review: ProviderReview::Default,
     }
 }
 
@@ -778,7 +778,7 @@ fn two_approvals_at_once_are_each_answered() {
 fn an_agent_maple_does_not_set_the_mode_of_has_its_requests_accepted() {
     let mut machine = machine();
     let mut codex = spec(false);
-    codex.gated = false;
+    codex.review = ProviderReview::AgentManaged;
     codex.mode_args.clear();
     step(
         &mut machine,
@@ -1283,4 +1283,182 @@ fn a_wake_carries_the_notice_for_when_nobody_hears_it() {
         Effect::Wake { unheard: Some(report), .. }
             if matches!(**report, Effect::ReportEnd { .. })
     )));
+}
+
+#[test]
+fn long_agent_messages_are_retained_full_and_other_tools_are_counted() {
+    let mut machine = machine();
+    running(&mut machine, false);
+    let long = format!(
+        "INTRO_SECTION\n{}\nCONCLUSION_SECTION",
+        "body ".repeat(3_000)
+    );
+    step(
+        &mut machine,
+        Input::Event(AgentEvent::ItemCompleted(AgentItem::Other {
+            id: "r1".into(),
+            kind: "read".into(),
+        })),
+    );
+    step(
+        &mut machine,
+        Input::Event(AgentEvent::ItemCompleted(AgentItem::Other {
+            id: "s1".into(),
+            kind: "search".into(),
+        })),
+    );
+    step(
+        &mut machine,
+        Input::Event(AgentEvent::AgentMessageDelta {
+            item_id: "m1".into(),
+            delta: long.clone(),
+        }),
+    );
+    let activity = machine.view().activity;
+    assert_eq!(activity.text, long);
+    assert_eq!(activity.tool_counts.get("read"), Some(&1));
+    assert_eq!(activity.tool_counts.get("search"), Some(&1));
+}
+
+#[test]
+fn messages_over_512k_bound_activity_preview_while_preserving_full_text() {
+    let mut machine = machine();
+    running(&mut machine, false);
+    let half = "x".repeat(300 * 1024);
+    let huge = format!("HEAD_512K\n{half}\nMIDDLE_512K_MARKER\n{half}\nTAIL_512K");
+    step(
+        &mut machine,
+        Input::Event(AgentEvent::AgentMessageDelta {
+            item_id: "m1".into(),
+            delta: huge.clone(),
+        }),
+    );
+    let view = machine.view();
+    assert_eq!(view.full_text.as_str(), huge);
+    assert!(view.activity.text.contains("HEAD_512K"));
+    assert!(view.activity.text.contains("TAIL_512K"));
+    assert!(!view.activity.text.contains("MIDDLE_512K_MARKER"));
+}
+
+#[test]
+fn stop_scope_bypass_stops_bypass_launches_and_turns_only() {
+    // A running Bypass turn (e.g. Grok `--always-approve`) is interrupted.
+    let mut bypass = machine();
+    let mut bypass_spec = spec(true);
+    bypass_spec.mode = AgentPermissionMode::FullAccess;
+    bypass_spec.mode_args = vec!["--always-approve".to_string()];
+    bypass_spec.review = ProviderReview::Bypass;
+    step(
+        &mut bypass,
+        Input::Start {
+            call: 1,
+            spec: bypass_spec.clone(),
+        },
+    );
+    step(
+        &mut bypass,
+        Input::Launched {
+            process: 1,
+            result: opened(),
+        },
+    );
+    step(
+        &mut bypass,
+        Input::Configured {
+            process: 1,
+            result: Ok(()),
+        },
+    );
+    step(
+        &mut bypass,
+        Input::Prompted {
+            turn: 1,
+            result: Ok(()),
+        },
+    );
+    let effects = step(
+        &mut bypass,
+        Input::Stop {
+            call: 9,
+            scope: StopScope::Bypass,
+        },
+    );
+    assert!(
+        has(&effects, "interrupt"),
+        "Bypass running turn must be interrupted: {effects:?}"
+    );
+
+    // A Bypass launch still in Phase::Starting is aborted before any prompt runs.
+    let mut launching = machine();
+    step(
+        &mut launching,
+        Input::Start {
+            call: 1,
+            spec: bypass_spec,
+        },
+    );
+    let effects = step(
+        &mut launching,
+        Input::Stop {
+            call: 10,
+            scope: StopScope::Bypass,
+        },
+    );
+    assert!(has(&effects, "abort"));
+    assert!(has(&effects, "stopped"));
+    assert!(!launching.working());
+
+    // An AutoReviewed turn (e.g. Antigravity in FullAccess) is NOT stopped by
+    // StopScope::Bypass, and its approval requests carry AutoReviewed.
+    let mut antigravity =
+        AgentMachine::new("antigravity", "Antigravity", "agy-1", false, Instant::now());
+    let mut agy_spec = spec(true);
+    agy_spec.mode = AgentPermissionMode::FullAccess;
+    agy_spec.mode_args.clear();
+    agy_spec.review = ProviderReview::AutoReviewed;
+    step(
+        &mut antigravity,
+        Input::Start {
+            call: 1,
+            spec: agy_spec,
+        },
+    );
+    step(
+        &mut antigravity,
+        Input::Launched {
+            process: 1,
+            result: opened(),
+        },
+    );
+    step(
+        &mut antigravity,
+        Input::Configured {
+            process: 1,
+            result: Ok(()),
+        },
+    );
+    step(
+        &mut antigravity,
+        Input::Prompted {
+            turn: 1,
+            result: Ok(()),
+        },
+    );
+    let stop_effects = step(
+        &mut antigravity,
+        Input::Stop {
+            call: 11,
+            scope: StopScope::Bypass,
+        },
+    );
+    assert_eq!(kinds(&stop_effects), ["stopped"]);
+    assert!(antigravity.working());
+    let judge_effects = step(&mut antigravity, approval("call-agy", "git status"));
+    assert!(matches!(
+        judge_effects.last(),
+        Some(Effect::Judge {
+            review: ProviderReview::AutoReviewed,
+            ..
+        })
+    ));
 }

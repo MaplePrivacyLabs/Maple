@@ -19,13 +19,16 @@ use crate::models::platform_password_reset::NewPlatformPasswordResetRequest;
 use crate::models::platform_users::PlatformUser;
 use crate::sqs::SqsEventPublisher;
 use crate::web::dev_spend_gate::require_internal;
-use crate::web::openai_auth::{validate_openai_auth, validate_optional_openai_auth};
+use crate::web::openai_auth::{
+    reject_managed_work_host, validate_openai_auth, validate_optional_openai_auth,
+};
 use crate::web::platform_login_routes;
 use crate::web::platform_routes;
 use crate::web::{
     conversation_projects_routes, conversations_routes, health_routes, instructions_routes,
-    login_routes, native_handoff_routes, oauth_routes, openai_models_routes, openai_routes,
-    protected_routes, recovery_router, responses_routes, system_one_routes, web_routes,
+    login_routes, managed_host_routes, native_handoff_routes, oauth_routes, openai_models_routes,
+    openai_routes, protected_host_safe_routes, protected_routes, recovery_router, responses_routes,
+    system_one_routes, web_routes,
 };
 
 use crate::jwt::{AuthContext, AuthMethod};
@@ -53,7 +56,10 @@ use crate::{
     db::{setup_db, DBConnection, DBError},
     models::users::{NewUser, User, UserError},
 };
-use crate::{encrypt::create_new_encryption_key, jwt::validate_jwt};
+use crate::{
+    encrypt::create_new_encryption_key,
+    jwt::{validate_jwt, validate_user_or_managed_host_jwt},
+};
 use aws_credentials::{AwsCredentialManager, AwsCredentials};
 use axum::{
     http::{header, HeaderName, HeaderValue, StatusCode},
@@ -88,6 +94,7 @@ use vsock::{VsockAddr, VsockStream};
 use web::attestation_routes;
 
 mod apple_signin;
+mod auth_sessions;
 mod aws_credentials;
 mod billing;
 mod bounded_ttl_cache;
@@ -364,6 +371,10 @@ pub enum ApiError {
     #[error("{0}")]
     UnsupportedReasoningEffort(web::model_request_policy::UnsupportedReasoningEffort),
 
+    /// A `/v1/chat/completions` payload rejected by the gateway request policy.
+    #[error("{0}")]
+    InvalidCompletionRequest(web::openai::ChatRequestPolicyError),
+
     #[error("{0}")]
     Transcription(web::transcription::TranscriptionError),
 
@@ -378,6 +389,9 @@ pub enum ApiError {
 
     #[error("Unauthorized")]
     Unauthorized,
+
+    #[error("Forbidden")]
+    Forbidden,
 
     #[error("Invalid invite code")]
     InvalidInviteCode,
@@ -472,6 +486,7 @@ impl IntoResponse for ApiError {
             ApiError::InvalidJwt => StatusCode::UNAUTHORIZED,
             ApiError::AccessTokenExpired => StatusCode::UNAUTHORIZED,
             ApiError::Unauthorized => StatusCode::UNAUTHORIZED,
+            ApiError::Forbidden => StatusCode::FORBIDDEN,
             ApiError::InternalServerError => StatusCode::INTERNAL_SERVER_ERROR,
             ApiError::ServiceUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::BillingCleanupUnavailable => StatusCode::SERVICE_UNAVAILABLE,
@@ -482,6 +497,7 @@ impl IntoResponse for ApiError {
             ApiError::Transcription(error) => error.status(),
             ApiError::SystemOneRequest(error) => error.status(),
             ApiError::UnsupportedReasoningEffort(_) => StatusCode::BAD_REQUEST,
+            ApiError::InvalidCompletionRequest(_) => StatusCode::BAD_REQUEST,
             ApiError::BadRequest => StatusCode::BAD_REQUEST,
             ApiError::PasswordTooShort => StatusCode::BAD_REQUEST,
             ApiError::PasswordTooLong => StatusCode::BAD_REQUEST,
@@ -521,6 +537,7 @@ impl IntoResponse for ApiError {
             ApiError::SystemOneRequest(error) => Some(error.code()),
             ApiError::Transcription(error) => Some(error.code()),
             ApiError::UnsupportedReasoningEffort(_) => Some("unsupported_value"),
+            ApiError::InvalidCompletionRequest(_) => Some("invalid_request"),
             ApiError::InferenceProvider(error) => Some(error.code()),
             _ => None,
         };
@@ -532,6 +549,9 @@ impl IntoResponse for ApiError {
             ApiError::InferenceProvider(error) => (Some(error.error_type()), None),
             ApiError::UnsupportedReasoningEffort(error) => {
                 (Some("invalid_request_error"), Some(error.param()))
+            }
+            ApiError::InvalidCompletionRequest(error) => {
+                (Some("invalid_request_error"), error.param())
             }
             _ => (None, None),
         };
@@ -893,6 +913,7 @@ pub struct Config {
     jwt_keys: jwt::JwtKeys,
     access_token_maxage: i64,
     refresh_token_maxage: i64,
+    allow_legacy_stateless_user_tokens: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1041,6 +1062,7 @@ pub struct AppState {
     config: Config,
     aws_credential_manager: Arc<tokio::sync::RwLock<Option<AwsCredentialManager>>>,
     enclave_key: Vec<u8>,
+    maple_dp_rank_hmac_key: zeroize::Zeroizing<[u8; 32]>,
     provider_client: Arc<ProviderClient>,
     proxy_router: Arc<ProxyRouter>,
     provider_router: Arc<ProviderRouter>,
@@ -1354,10 +1376,30 @@ impl AppStateBuilder {
             })?;
         let provider_client = Arc::new(provider_client);
 
+        let raw_legacy_policy = optional_env("ALLOW_LEGACY_STATELESS_USER_TOKENS");
+        let allow_legacy_stateless_user_tokens = match raw_legacy_policy.as_deref() {
+            None => true,
+            Some(raw) => match raw.to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => true,
+                "0" | "false" | "no" | "off" => false,
+                other => {
+                    tracing::warn!(
+                        value = other,
+                        "Unrecognized ALLOW_LEGACY_STATELESS_USER_TOKENS value; defaulting to true"
+                    );
+                    true
+                }
+            },
+        };
+        tracing::info!(
+            allow_legacy_stateless_user_tokens,
+            "Resolved legacy stateless user token policy"
+        );
         let config = Config {
             jwt_keys: jwt::JwtKeys::new(jwt_secret)?,
             access_token_maxage: 60,  // 60 minutes
             refresh_token_maxage: 30, // 30 days
+            allow_legacy_stateless_user_tokens,
         };
 
         // Log the public key in hex format
@@ -1472,6 +1514,12 @@ impl AppStateBuilder {
             None
         };
 
+        let maple_dp_rank_hmac_key = zeroize::Zeroizing::new(
+            maple_inference::derive_dp_rank_hmac_key(&enclave_key).map_err(|_| {
+                Error::EncryptionError("Failed to derive Maple DP rank HMAC key".to_string())
+            })?,
+        );
+
         Ok(AppState {
             hosted: hosted::MapleProject::resolve(&app_mode, db.as_ref())?,
             hosted_oauth: None,
@@ -1480,6 +1528,7 @@ impl AppStateBuilder {
             config,
             aws_credential_manager,
             enclave_key,
+            maple_dp_rank_hmac_key,
             provider_client,
             proxy_router,
             provider_router,
@@ -1499,6 +1548,10 @@ impl AppStateBuilder {
 }
 
 impl AppState {
+    pub(crate) fn maple_dp_rank_hmac_key(&self) -> &[u8; 32] {
+        &self.maple_dp_rank_hmac_key
+    }
+
     pub fn os_flags(&self) -> Option<&os_flags::OsFlagsClient> {
         self.os_flags_client.as_ref()
     }
@@ -2395,6 +2448,7 @@ impl AppState {
             self.new_password_seed_wrapping_for_user(user, &password_hash, &plaintext_seed)?;
         let new_auth_context = self.password_auth_context_for_user(user, &password_hash)?;
 
+        let deployment = self.app_mode.to_string();
         self.db
             .complete_preserving_password_reset(
                 user,
@@ -2402,6 +2456,8 @@ impl AppState {
                 &recovery_wrap,
                 encrypted_password,
                 new_wrapping,
+                &deployment,
+                &self.enclave_key,
             )
             .map_err(Error::from)?;
 
@@ -2578,12 +2634,15 @@ impl AppState {
             self.new_password_seed_wrapping_for_user(user, &password_hash, &plaintext_seed)?;
         let new_auth_context = self.password_auth_context_for_user(user, &password_hash)?;
 
+        let deployment = self.app_mode.to_string();
         self.db
             .update_user_password_and_seed_wrap(
                 user,
                 expected_password_enc,
                 encrypted_password,
                 new_wrapping,
+                &deployment,
+                &self.enclave_key,
             )
             .map_err(|err| match err {
                 DBError::StaleCredentialState => Error::AuthenticationError,
@@ -3771,10 +3830,17 @@ async fn retrieve_kagi_api_key(
 fn application_routes(app_state: Arc<AppState>) -> Router<()> {
     protected_routes(app_state.clone())
         .merge(
-            web::remote::router(app_state.clone())
+            web::remote::user_only_router(app_state.clone())
                 .route_layer(from_fn_with_state(app_state.clone(), require_internal)),
         )
         .route_layer(from_fn_with_state(app_state.clone(), validate_jwt))
+        .merge(
+            protected_host_safe_routes(app_state.clone()).route_layer(from_fn_with_state(
+                app_state.clone(),
+                validate_user_or_managed_host_jwt,
+            )),
+        )
+        .merge(web::remote::host_safe_router(app_state.clone()))
         .merge(recovery_router(app_state.clone()))
         .merge(login_routes(app_state.clone()))
         .merge(
@@ -3790,6 +3856,7 @@ fn application_routes(app_state: Arc<AppState>) -> Router<()> {
         )
         .merge(
             system_one_routes(app_state.clone())
+                .route_layer(from_fn(reject_managed_work_host))
                 .route_layer(from_fn_with_state(app_state.clone(), require_internal))
                 .route_layer(from_fn_with_state(app_state.clone(), validate_openai_auth)),
         )
@@ -3801,7 +3868,10 @@ fn application_routes(app_state: Arc<AppState>) -> Router<()> {
         .merge(
             web_routes(app_state.clone())
                 .route_layer(from_fn_with_state(app_state.clone(), require_internal))
-                .route_layer(from_fn_with_state(app_state.clone(), validate_jwt)),
+                .route_layer(from_fn_with_state(
+                    app_state.clone(),
+                    validate_user_or_managed_host_jwt,
+                )),
         )
         .merge(
             conversations_routes(app_state.clone())
@@ -3827,7 +3897,8 @@ fn application_routes(app_state: Arc<AppState>) -> Router<()> {
 fn transport_v2_application(app_state: Arc<AppState>) -> Router<()> {
     application_routes(app_state.clone())
         .merge(health_routes())
-        .merge(native_handoff_routes(app_state))
+        .merge(native_handoff_routes(app_state.clone()))
+        .merge(managed_host_routes(app_state))
         .layer(from_fn(add_error_contract_header))
 }
 
