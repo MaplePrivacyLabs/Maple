@@ -238,12 +238,12 @@ fn rename_developer_role(body: &mut Map<String, Value>) {
 mod tests {
     use super::*;
     use crate::model_config::{
-        DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID,
-        DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID, GLM_5_3_FLASH_MODEL_ID, GLM_5_3_MODEL_ID,
-        GPT_OSS_120B_MODEL_ID, KIMI_K3_1_PRO_MODEL_ID,
+        DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
+        DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
+        GLM_5_3_FLASH_MODEL_ID, GLM_5_3_MODEL_ID, GPT_OSS_120B_MODEL_ID, KIMI_K3_1_PRO_MODEL_ID,
     };
 
-    const REASONING_MODELS: [&str; 9] = [
+    const REASONING_MODELS: [&str; 10] = [
         GPT_OSS_120B_MODEL_ID,
         "gpt-oss-safeguard-120b",
         "gemma4-31b",
@@ -253,6 +253,7 @@ mod tests {
         DEEPSEEK_V4_1_FLASH_MODEL_ID,
         DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
         DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
+        DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
     ];
 
     /// Tinfoil's deployed vLLM passes top-level `reasoning_effort` to the

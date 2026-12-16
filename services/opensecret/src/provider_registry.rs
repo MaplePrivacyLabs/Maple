@@ -6,14 +6,14 @@
 
 use crate::model_config::{
     DECISION_LARGE_MODEL_ID, DECISION_MEDIUM_MODEL_ID, DECISION_SMALL_MODEL_ID,
-    DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID,
-    DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID, GLM_5_3_FLASH_MODEL_ID, GLM_5_3_MODEL_ID,
-    GPT_OSS_120B_MODEL_ID, INKLING_2_SMALL_MODEL_ID, INKLING_2_SMALL_UNCENSORED_MODEL_ID,
-    KIMI_K3_1_PRO_MODEL_ID,
+    DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
+    DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID, GLM_5_3_FLASH_MODEL_ID,
+    GLM_5_3_MODEL_ID, GPT_OSS_120B_MODEL_ID, INKLING_2_SMALL_MODEL_ID,
+    INKLING_2_SMALL_UNCENSORED_MODEL_ID, KIMI_K3_1_PRO_MODEL_ID,
 };
 
 pub(crate) const SHADOW_ROUTING_POLICY_VERSION: &str = "routing-v2-weighted-v8";
-pub(crate) const MAPLE_ROUTING_POLICY_VERSION: &str = "routing-v2-maple-instances-v16";
+pub(crate) const MAPLE_ROUTING_POLICY_VERSION: &str = "routing-v2-maple-instances-v17";
 
 /// A backend-owned dedicated inference deployment. Its identity is internal to
 /// routing; customer pricing and accounting continue to use the Maple family.
@@ -337,11 +337,21 @@ pub(crate) static STOCK_REPLICA_TEST_REGISTRY: ProviderRegistry = ProviderRegist
 };
 
 // A distinct checkpoint has a distinct identity at every boundary. Stock
-// DeepSeek providers are not fallbacks for the uncensored model.
+// DeepSeek providers are not fallbacks for uncensored models.
 const DEEPSEEK_V4_1_FLASH_UNCENSORED_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
     provider: ProviderId::Maple(MapleInstanceId::I01),
     provider_model_id: DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
     response_model_id: DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
+    weight: 100,
+    enabled: true,
+}];
+
+// Dedicated hardened Gen-2 single-use DEP4 guest i04 serves Ben's
+// DeepSeek V4.1 Flash 1214 Uncensored and nothing else.
+const DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
+    provider: ProviderId::Maple(MapleInstanceId::I04),
+    provider_model_id: DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
+    response_model_id: DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
     weight: 100,
     enabled: true,
 }];
@@ -446,6 +456,10 @@ const COMPLETION_MODELS: &[CompletionModelSpec] = &[
         DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
         DEEPSEEK_V4_1_FLASH_UNCENSORED_ROUTES,
     ),
+    completion_model(
+        DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
+        DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_ROUTES,
+    ),
     completion_model("llama3-3-70b", LLAMA3_3_70B_ROUTES),
     completion_model("gpt-oss-safeguard-120b", GPT_OSS_SAFEGUARD_120B_ROUTES),
 ];
@@ -523,7 +537,7 @@ mod tests {
     }
 
     #[test]
-    fn retired_ergo_has_no_route_i03_serves_deepseek_1214_i04_is_drained_and_kimi_uses_shared_tinfoil(
+    fn retired_ergo_has_no_route_i03_serves_1214_i04_serves_1214_uncensored_and_kimi_uses_shared_tinfoil(
     ) {
         let i03 = ProviderId::Maple(MapleInstanceId::I03);
         let i04 = ProviderId::Maple(MapleInstanceId::I04);
@@ -565,13 +579,39 @@ mod tests {
                 true,
             )]
         );
-        // i03 serves only DeepSeek V4.1 Flash 1214, and drained i04 serves no completion model.
+        // i03 serves only stock DeepSeek V4.1 Flash 1214, and i04 serves only
+        // Ben's DeepSeek V4.1 Flash 1214 Uncensored (never stock 1214).
+        let ds1214_uncensored = PROVIDER_REGISTRY
+            .completion_model(DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID)
+            .unwrap();
+        assert_eq!(
+            ds1214_uncensored
+                .routes
+                .iter()
+                .map(|route| (
+                    route.provider,
+                    route.provider_model_id,
+                    route.response_model_id,
+                    route.weight,
+                    route.enabled,
+                ))
+                .collect::<Vec<_>>(),
+            vec![(
+                i04,
+                DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
+                DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
+                100,
+                true,
+            )]
+        );
         for model in PROVIDER_REGISTRY.completion_models() {
-            assert!(
-                model.routes.iter().all(|route| route.provider != i04),
-                "{}",
-                model.public_model_id
-            );
+            if model.public_model_id != DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID {
+                assert!(
+                    model.routes.iter().all(|route| route.provider != i04),
+                    "{}",
+                    model.public_model_id
+                );
+            }
             if model.public_model_id != DEEPSEEK_V4_1_FLASH_1214_MODEL_ID {
                 assert!(
                     model.routes.iter().all(|route| route.provider != i03),
@@ -685,6 +725,7 @@ mod tests {
                 DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
                 DEEPSEEK_V4_1_FLASH_MODEL_ID,
                 DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
+                DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
                 "llama3-3-70b",
                 "gpt-oss-safeguard-120b",
             ]
@@ -788,6 +829,12 @@ mod tests {
                     ProviderId::Maple(MapleInstanceId::I01),
                     DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
                     DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID
+                ),
+                (
+                    DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
+                    ProviderId::Maple(MapleInstanceId::I04),
+                    DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
+                    DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID
                 ),
                 (
                     "llama3-3-70b",
