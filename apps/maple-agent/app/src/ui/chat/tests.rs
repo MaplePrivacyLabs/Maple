@@ -5900,6 +5900,40 @@ mod state_tests {
         });
     }
 
+    /// Deep in a long run of failed sends, out of reach of any message's
+    /// time, the date chip keeps the day it last showed, and with none
+    /// shown says no day rather than the epoch's.
+    #[gpui::test]
+    fn test_a_long_run_of_rows_without_a_time_keeps_the_last_day(cx: &mut TestAppContext) {
+        let screen = screen(cx);
+        screen.update(cx, |chat, _| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis();
+            let errors = |from: usize| {
+                (from..from + 20).map(|i| item(&format!("e{i}"), "error", Some("Send failed")))
+            };
+            let sent = AgentTimelineItem {
+                created_ms: now,
+                ..user_item("u1", "Hello")
+            };
+            let top = |chat: &mut ChatScreen, item_ix: usize| {
+                chat.list_state.scroll_to(gpui::ListOffset {
+                    item_ix,
+                    offset_in_item: px(0.),
+                });
+                chat.date_chip_label()
+            };
+            chat.replace_timeline(std::iter::once(sent).chain(errors(1)).collect());
+            assert_eq!(top(chat, 3), Some(chat.date_label(now)));
+            assert_eq!(top(chat, 15), Some(chat.date_label(now)), "the day stays");
+            chat.floating.reset();
+            chat.replace_timeline(errors(0).collect());
+            assert_eq!(top(chat, 10), None, "no day to tell");
+        });
+    }
+
     /// Screen readers hear the empty screen's title as its level 1 heading,
     /// named by the words on screen in the chosen language.
     #[test]
@@ -14034,6 +14068,19 @@ mod state_tests {
             .collect()
     }
 
+    /// `long_timeline`, each message sent a minute after the one before:
+    /// the date chip tells only times it knows.
+    fn dated_timeline() -> Vec<AgentTimelineItem> {
+        long_timeline()
+            .into_iter()
+            .enumerate()
+            .map(|(i, row)| AgentTimelineItem {
+                created_ms: 1_765_000_000_000 + i as u128 * 60_000,
+                ..row
+            })
+            .collect()
+    }
+
     fn wheel_pixels(dy: f32) -> gpui::ScrollDelta {
         gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(dy)))
     }
@@ -15336,7 +15383,13 @@ mod state_tests {
             chat.bound_transcript_window(false);
             chat.rebuild_window(anchor);
             assert!(chat.pages.after);
-            assert!(!chat.timeline_index.contains_key("streamed"));
+            assert!(
+                !chat
+                    .timeline
+                    .iter()
+                    .any(|row| row.live.as_ref() == Some(&live)),
+                "the empty reply left the window"
+            );
             assert_eq!(chat.floating.unseen, 0);
             chat.apply_incoming_item("s1", chunk("Hello"), cx);
             assert_eq!(chat.floating.unseen, 1, "its first text, below, counts");
@@ -15720,7 +15773,7 @@ mod state_tests {
     fn test_scrolling_back_shows_the_date_chip(cx: &mut TestAppContext) {
         let (chat, cx) = chat_window(cx, |chat, _cx| {
             chat.sidebar_collapsed = true;
-            chat.replace_timeline(long_timeline());
+            chat.replace_timeline(dated_timeline());
         });
         assert!(cx.debug_bounds("date-chip").is_none());
         let start = std::time::Instant::now();
@@ -15748,7 +15801,7 @@ mod state_tests {
     fn test_dragging_the_scrollbar_shows_the_date_chip(cx: &mut TestAppContext) {
         let (chat, cx) = chat_window(cx, |chat, _cx| {
             chat.sidebar_collapsed = true;
-            chat.replace_timeline(long_timeline());
+            chat.replace_timeline(dated_timeline());
         });
         let start = std::time::Instant::now();
         motion::set_test_now(Some(start));
@@ -15780,7 +15833,7 @@ mod state_tests {
     fn test_rows_landing_above_bring_no_date_chip(cx: &mut TestAppContext) {
         let (chat, cx) = chat_window(cx, |chat, _cx| {
             chat.sidebar_collapsed = true;
-            chat.replace_timeline(long_timeline());
+            chat.replace_timeline(dated_timeline());
         });
         let start = std::time::Instant::now();
         motion::set_test_now(Some(start));
@@ -15825,7 +15878,7 @@ mod state_tests {
     fn test_going_up_by_keys_shows_the_date_chip(cx: &mut TestAppContext) {
         let (chat, cx) = chat_window(cx, |chat, cx| {
             chat.sidebar_collapsed = true;
-            chat.replace_timeline(long_timeline());
+            chat.replace_timeline(dated_timeline());
             chat.set_application_vim_enabled(true, cx);
         });
         cx.update(|window, app| {
@@ -15854,7 +15907,7 @@ mod state_tests {
     fn test_scrolling_back_slowly_shows_the_date_chip(cx: &mut TestAppContext) {
         let (chat, cx) = chat_window(cx, |chat, _cx| {
             chat.sidebar_collapsed = true;
-            chat.replace_timeline(long_timeline());
+            chat.replace_timeline(dated_timeline());
         });
         let start = std::time::Instant::now();
         motion::set_test_now(Some(start));

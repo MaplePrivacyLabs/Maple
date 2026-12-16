@@ -411,6 +411,18 @@ impl Floating {
         }
     }
 
+    /// The date chip's last words, while they are today's and in the
+    /// current language.
+    fn last_date(&self) -> Option<SharedString> {
+        let today = chrono::Local::now().date_naive();
+        let locale = crate::ui::i18n::current_locale();
+        self.date_text
+            .borrow()
+            .as_ref()
+            .filter(|(_, day, language, _)| *day == today && *language == locale)
+            .map(|(_, _, _, words)| words.clone())
+    }
+
     /// Whether a reply counted below the rows loaded in page `generation`
     /// is still out of the window.
     pub(super) fn counted_below(&self, generation: u64) -> bool {
@@ -418,17 +430,23 @@ impl Floating {
     }
 
     /// Records a reply as accounted for: by the live identity its chunks
-    /// and save share, or by id when it has none. Whether it was new.
+    /// and save share, and by its id, which a save shares with the stored
+    /// copy history loads. Either one already known is the same reply.
+    /// Whether it was new.
     fn account_for(&mut self, item: &AgentTimelineItem) -> bool {
         // Looked up before it is copied: a reply's every chunk comes here.
-        match &item.live {
-            Some(live) => {
-                !self.counted_live.contains(live) && self.counted_live.insert(live.clone())
-            }
-            None => {
-                !self.counted_ids.contains(&item.id) && self.counted_ids.insert(item.id.clone())
-            }
+        let live_new = item
+            .live
+            .as_ref()
+            .is_some_and(|live| !self.counted_live.contains(live));
+        let id_new = !self.counted_ids.contains(&item.id);
+        if live_new && let Some(live) = &item.live {
+            self.counted_live.insert(live.clone());
         }
+        if id_new {
+            self.counted_ids.insert(item.id.clone());
+        }
+        id_new && (live_new || item.live.is_none())
     }
 
     /// The selected task's run ended. Only the latest outcome shows: a
@@ -647,9 +665,12 @@ impl ChatScreen {
         if first && let Some(start) = self.thread_start_label() {
             return Some(start);
         }
-        // Only a row with no time anywhere near it falls back to its own.
-        let sent = self.sent_ms(ix).unwrap_or(self.timeline[ix].created_ms);
-        Some(self.date_label(sent))
+        // Deep in a long run of rows with no time (failed sends), the day
+        // last shown stays; with none shown yet there is no day to tell.
+        match self.sent_ms(ix) {
+            Some(sent) => Some(self.date_label(sent)),
+            None => self.floating.last_date(),
+        }
     }
 
     /// "Start of task" with the day the task's first message was sent.
@@ -1592,5 +1613,30 @@ mod tests {
         floating.caught_up();
         assert_eq!(floating.unseen, 0);
         assert!(!floating.failed);
+    }
+
+    /// A reply read as its stored copy, which carries no live identity,
+    /// is not new when its save arrives below with that key and its live
+    /// identity, nor when its live chunks do.
+    #[test]
+    fn a_save_of_a_reply_read_as_its_stored_copy_is_not_new() {
+        let live = AgentLiveRowIdentity {
+            run_id: "run".to_string(),
+            occurrence: 1,
+        };
+        let mut floating = Floating::default();
+        // Read in the window, then pushed out by older history.
+        floating.note_left_below(&row("stored:t:1:5", "message", Some("assistant")));
+        let mut saved = row("stored:t:1:5", "message", Some("assistant"));
+        saved.live = Some(live.clone());
+        floating.note_below(&saved, 0);
+        assert_eq!(floating.unseen, 0, "its save is the reply already read");
+        let mut chunk = row("live:run:1", "message", Some("assistant"));
+        chunk.live = Some(live);
+        floating.note_below(&chunk, 0);
+        assert_eq!(floating.unseen, 0, "and so is a late chunk of it");
+        // Another reply below still counts.
+        floating.note_below(&row("stored:t:1:6", "message", Some("assistant")), 0);
+        assert_eq!(floating.unseen, 1);
     }
 }
