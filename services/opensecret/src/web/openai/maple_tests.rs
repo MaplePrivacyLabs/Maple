@@ -220,7 +220,10 @@ fn dedicated_maple_and_stock_kimi_routes_rewrite_and_bill_their_own_provider_fam
             assert_eq!(body["model"], model);
             assert_eq!(body["temperature"], 1.0);
             assert_eq!(body["top_p"], top_p);
-            assert_eq!(body["stream_options"], json!({"include_usage": true}));
+            assert_eq!(
+                body["stream_options"],
+                json!({"include_usage": true, "continuous_usage_stats": true})
+            );
             assert_eq!(body["messages"][0]["content"][0]["text"], "synthetic");
 
             let CompletionCachePolicy(namespaces) = &cache;

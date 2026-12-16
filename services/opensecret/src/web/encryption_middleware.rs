@@ -5,8 +5,10 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use serde::de::{DeserializeOwned, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{Deserialize, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::Serialize;
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fmt;
 
 use crate::{transport_v2::crypto::SessionId, ApiError, AppState};
@@ -21,12 +23,47 @@ const MAX_JSON_NODES: usize = 1_048_576;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum JsonComplexityError {
     Invalid,
+    DuplicateKey,
     TooManyNodes,
 }
 
 struct JsonNodeBudget {
     remaining: usize,
     exceeded: bool,
+    duplicate_key: bool,
+}
+
+struct JsonKey<'de>(Cow<'de, str>);
+
+impl<'de> Deserialize<'de> for JsonKey<'de> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct JsonKeyVisitor;
+
+        impl<'de> Visitor<'de> for JsonKeyVisitor {
+            type Value = JsonKey<'de>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object key string")
+            }
+
+            fn visit_borrowed_str<E>(self, value: &'de str) -> Result<Self::Value, E> {
+                Ok(JsonKey(Cow::Borrowed(value)))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(JsonKey(Cow::Owned(value.to_owned())))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                Ok(JsonKey(Cow::Owned(value)))
+            }
+        }
+
+        deserializer.deserialize_str(JsonKeyVisitor)
+    }
 }
 
 impl JsonNodeBudget {
@@ -114,7 +151,12 @@ impl<'de> Visitor<'de> for JsonNodeVisitor<'_> {
     where
         A: MapAccess<'de>,
     {
-        while map.next_key::<IgnoredAny>()?.is_some() {
+        let mut seen_keys: HashSet<Cow<'de, str>> = HashSet::new();
+        while let Some(JsonKey(key)) = map.next_key::<JsonKey<'de>>()? {
+            if !seen_keys.insert(key) {
+                self.budget.duplicate_key = true;
+                return Err(serde::de::Error::custom("duplicate JSON object key"));
+            }
             map.next_value_seed(JsonNode {
                 budget: &mut *self.budget,
             })?;
@@ -127,6 +169,7 @@ fn validate_json_complexity(input: &[u8], max_nodes: usize) -> Result<(), JsonCo
     let mut budget = JsonNodeBudget {
         remaining: max_nodes,
         exceeded: false,
+        duplicate_key: false,
     };
     let mut deserializer = serde_json::Deserializer::from_slice(input);
     let parsed = JsonNode {
@@ -137,6 +180,9 @@ fn validate_json_complexity(input: &[u8], max_nodes: usize) -> Result<(), JsonCo
     if budget.exceeded {
         return Err(JsonComplexityError::TooManyNodes);
     }
+    if budget.duplicate_key {
+        return Err(JsonComplexityError::DuplicateKey);
+    }
     parsed.map_err(|_| JsonComplexityError::Invalid)?;
     deserializer.end().map_err(|_| JsonComplexityError::Invalid)
 }
@@ -144,7 +190,9 @@ fn validate_json_complexity(input: &[u8], max_nodes: usize) -> Result<(), JsonCo
 fn validate_json_body(input: &[u8], max_nodes: usize) -> Result<(), ApiError> {
     match validate_json_complexity(input, max_nodes) {
         Ok(()) => Ok(()),
-        Err(JsonComplexityError::Invalid) => Err(ApiError::BadRequest),
+        Err(JsonComplexityError::Invalid | JsonComplexityError::DuplicateKey) => {
+            Err(ApiError::BadRequest)
+        }
         Err(JsonComplexityError::TooManyNodes) => Err(ApiError::PayloadTooLarge),
     }
 }
@@ -340,6 +388,33 @@ mod tests {
         assert!(validate_json_body(br#"[1,2]"#, 3).is_ok());
     }
 
+    #[test]
+    fn json_preflight_rejects_duplicate_keys_at_top_level_and_nested() {
+        for duplicate in [
+            br#"{"stream":false,"stream":true}"#.as_slice(),
+            br#"{"stream":false,"\u0073tream":true}"#.as_slice(),
+            br#"{"outer":{"a":1,"b":2,"a":3}}"#.as_slice(),
+            br#"{"messages":[{"role":"user","content":"hi","role":"system"}]}"#.as_slice(),
+            br#"[{"a":1},{"b":2,"b":3}]"#.as_slice(),
+        ] {
+            assert_eq!(
+                validate_json_complexity(duplicate, 128),
+                Err(JsonComplexityError::DuplicateKey),
+                "expected duplicate key rejection for {}",
+                String::from_utf8_lossy(duplicate)
+            );
+            assert!(matches!(
+                validate_json_body(duplicate, 128),
+                Err(ApiError::BadRequest)
+            ));
+        }
+
+        // Distinct sibling objects may legitimately reuse the same key names.
+        let valid_siblings =
+            br#"{"messages":[{"role":"user","content":"a"},{"role":"assistant","content":"b"}]}"#;
+        assert_eq!(validate_json_complexity(valid_siblings, 128), Ok(()));
+    }
+
     #[derive(Clone, Deserialize)]
     struct Echo {
         value: String,
@@ -444,10 +519,22 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
         let response = router
+            .clone()
             .oneshot(request("/echo", "not json", Some(gateway_session())))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let duplicate_response = router
+            .oneshot(request(
+                "/echo",
+                r#"{"value":"first","value":"second"}"#,
+                Some(gateway_session()),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(duplicate_response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }
