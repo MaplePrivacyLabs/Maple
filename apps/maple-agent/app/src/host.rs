@@ -17,6 +17,8 @@ mod recovery_tests;
 mod repair;
 #[cfg(test)]
 mod send_receipt_tests;
+#[cfg(test)]
+mod settings_concurrency_tests;
 pub(crate) mod subscription;
 #[cfg(test)]
 mod subscription_tests;
@@ -479,7 +481,13 @@ async fn maintain_connection(
                 }
                 attempt = attempt.wrapping_add(1);
                 let jitter_ms = (attempt.wrapping_mul(37)) % 120;
-                tokio::time::sleep(delay + Duration::from_millis(jitter_ms)).await;
+                let mut wait = delay + Duration::from_millis(jitter_ms);
+                if endpoint.remote_host.is_none() && !reported_unavailable {
+                    wait = wait.min(notice_after.saturating_sub(started.elapsed()));
+                }
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
                 delay = (delay * 2).min(Duration::from_secs(5));
             }
         };

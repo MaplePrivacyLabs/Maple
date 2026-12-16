@@ -41,6 +41,8 @@ mod commands;
 mod composer;
 mod composer_frame;
 mod composer_policy;
+#[cfg(test)]
+mod composer_ui_tests;
 pub(crate) mod computers;
 use computers::{Computer, Destination, Navigate, NavigationChanged};
 mod dialogs;
@@ -49,6 +51,8 @@ mod effort;
 mod feedback;
 mod navigation;
 mod paging;
+#[cfg(test)]
+mod permission_ui_tests;
 mod project_folder;
 mod queue;
 mod recovery;
@@ -6418,35 +6422,36 @@ impl ChatScreen {
             composer_empty,
             self.draft_attachments.is_empty(),
         );
-        let mode_text = tr(composer::mode_label(mode)).to_string();
+        let mode_ui = UiText::key(composer::mode_label(mode));
         match plan {
             action_intents::DraftRestorationPlan::DiscardNotFromComposer => {
                 self.unresolved_sends.remove(send_id);
-                self.notice = Some(UiText::message(
+                self.notice = Some(UiText::context(
                     "chat-send-mode-changed-retained",
-                    [("mode", mode_text.into())],
+                    "mode",
+                    mode_ui,
                 ));
             }
             action_intents::DraftRestorationPlan::RestoreIntoComposer => {
                 self.unresolved_sends.remove(send_id);
                 if let Some(edit) = send.queue_edit_restore {
                     self.restore_queue_edit(edit, &send.text, cx);
-                } else {
-                    if let Some(composer) = self.composer.clone() {
-                        composer.update(cx, |input, cx| input.set_text(&send.text, cx));
-                    }
-                    self.draft_attachments = send.attachments;
+                } else if let Some(composer) = self.composer.clone() {
+                    composer.update(cx, |input, cx| input.set_text(&send.text, cx));
                 }
-                self.notice = Some(UiText::message(
+                self.draft_attachments = send.attachments;
+                self.notice = Some(UiText::context(
                     "chat-send-mode-changed-restored",
-                    [("mode", mode_text.into())],
+                    "mode",
+                    mode_ui,
                 ));
             }
             action_intents::DraftRestorationPlan::KeepRetained => {
                 self.unresolved_sends.insert(send_id.to_owned(), send);
-                self.notice = Some(UiText::message(
+                self.notice = Some(UiText::context(
                     "chat-send-mode-changed-retained",
-                    [("mode", mode_text.into())],
+                    "mode",
+                    mode_ui,
                 ));
             }
         }

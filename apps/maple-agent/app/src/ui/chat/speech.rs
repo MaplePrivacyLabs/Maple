@@ -144,7 +144,7 @@ impl ChatScreen {
 
     /// Append a transcript to the originating task/draft where dictation began
     /// so switching tasks mid-recording never pollutes another task's composer.
-    fn insert_transcript_for_session(
+    pub(super) fn insert_transcript_for_session(
         &mut self,
         session: Option<&super::action_intents::DictationSession>,
         transcript: &str,
