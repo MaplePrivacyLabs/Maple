@@ -13,7 +13,7 @@ use crate::model_config::{
 };
 
 pub(crate) const SHADOW_ROUTING_POLICY_VERSION: &str = "routing-v2-weighted-v8";
-pub(crate) const MAPLE_ROUTING_POLICY_VERSION: &str = "routing-v2-maple-instances-v15";
+pub(crate) const MAPLE_ROUTING_POLICY_VERSION: &str = "routing-v2-maple-instances-v16";
 
 /// A backend-owned dedicated inference deployment. Its identity is internal to
 /// routing; customer pricing and accounting continue to use the Maple family.
@@ -257,11 +257,24 @@ const DEEPSEEK_V4_1_FLASH_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
     enabled: true,
 }];
 
-// DeepSeek V4.1 Flash 1214 runs on dedicated 4x B300 DEP4 HA replicas (i03 and
-// i04, equal 50/50 split). Shared Tinfoil serves the 1017 checkpoint, so
-// cross-checkpoint fallback happens at the Auto tier (`auto:quick`,
-// `auto:utility`, `auto:vision`) rather than mixing checkpoints under one ID.
-const DEEPSEEK_V4_1_FLASH_1214_ROUTES: &[ModelRouteSpec] = &[
+// DeepSeek V4.1 Flash 1214 routes 100% to dedicated 4x B300 DEP4 guest i03
+// while i04 is drained out of rotation. Removing i04's route excludes even a
+// healthy remembered i04; client readiness alone never authorizes a guest for
+// this model. Shared Tinfoil serves the 1017 checkpoint, so cross-checkpoint
+// fallback happens at the Auto tier (`auto:quick`, `auto:utility`,
+// `auto:vision`) rather than mixing checkpoints under one ID.
+const DEEPSEEK_V4_1_FLASH_1214_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
+    provider: ProviderId::Maple(MapleInstanceId::I03),
+    provider_model_id: DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+    response_model_id: DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+    weight: 100,
+    enabled: true,
+}];
+
+// Preserve coverage of the equal 50/50 dedicated HA split (i03 + i04) while i04
+// is drained from production rotation.
+#[cfg(test)]
+const DEEPSEEK_1214_HA_TEST_ROUTES: &[ModelRouteSpec] = &[
     ModelRouteSpec {
         provider: ProviderId::Maple(MapleInstanceId::I03),
         provider_model_id: DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
@@ -277,6 +290,20 @@ const DEEPSEEK_V4_1_FLASH_1214_ROUTES: &[ModelRouteSpec] = &[
         enabled: true,
     },
 ];
+
+#[cfg(test)]
+pub(crate) static DEEPSEEK_1214_HA_TEST_REGISTRY: ProviderRegistry = ProviderRegistry {
+    providers: PROVIDERS,
+    completion_models: &[
+        completion_model(
+            DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+            DEEPSEEK_1214_HA_TEST_ROUTES,
+        ),
+        completion_model(DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_ROUTES),
+        completion_model(GLM_5_3_FLASH_MODEL_ID, GLM_5_3_FLASH_ROUTES),
+    ],
+    decision_models: &[],
+};
 
 // Preserve coverage of the normal shared/dedicated split independently of the
 // production maintenance topology. Provider multipliers allocate 1% shared and
@@ -496,7 +523,8 @@ mod tests {
     }
 
     #[test]
-    fn retired_ergo_has_no_route_i03_and_i04_serve_deepseek_1214_and_kimi_uses_shared_tinfoil() {
+    fn retired_ergo_has_no_route_i03_serves_deepseek_1214_i04_is_drained_and_kimi_uses_shared_tinfoil(
+    ) {
         let i03 = ProviderId::Maple(MapleInstanceId::I03);
         let i04 = ProviderId::Maple(MapleInstanceId::I04);
         assert!(PROVIDER_REGISTRY.completion_model("ergo").is_none());
@@ -529,31 +557,24 @@ mod tests {
                     route.enabled,
                 ))
                 .collect::<Vec<_>>(),
-            vec![
-                (
-                    i03,
-                    DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-                    DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-                    100,
-                    true,
-                ),
-                (
-                    i04,
-                    DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-                    DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-                    100,
-                    true,
-                ),
-            ]
+            vec![(
+                i03,
+                DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+                DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+                100,
+                true,
+            )]
         );
-        // i03 and i04 serve only DeepSeek V4.1 Flash 1214.
+        // i03 serves only DeepSeek V4.1 Flash 1214, and drained i04 serves no completion model.
         for model in PROVIDER_REGISTRY.completion_models() {
+            assert!(
+                model.routes.iter().all(|route| route.provider != i04),
+                "{}",
+                model.public_model_id
+            );
             if model.public_model_id != DEEPSEEK_V4_1_FLASH_1214_MODEL_ID {
                 assert!(
-                    model
-                        .routes
-                        .iter()
-                        .all(|route| route.provider != i03 && route.provider != i04),
+                    model.routes.iter().all(|route| route.provider != i03),
                     "{}",
                     model.public_model_id
                 );
@@ -753,12 +774,6 @@ mod tests {
                 (
                     DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
                     ProviderId::Maple(MapleInstanceId::I03),
-                    DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-                    DEEPSEEK_V4_1_FLASH_1214_MODEL_ID
-                ),
-                (
-                    DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-                    ProviderId::Maple(MapleInstanceId::I04),
                     DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
                     DEEPSEEK_V4_1_FLASH_1214_MODEL_ID
                 ),

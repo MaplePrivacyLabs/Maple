@@ -145,7 +145,6 @@ fn dedicated_maple_and_stock_kimi_routes_rewrite_and_bill_their_own_provider_fam
     let i01 = ProviderId::Maple(MapleInstanceId::I01);
     let i02 = ProviderId::Maple(MapleInstanceId::I02);
     let i03 = ProviderId::Maple(MapleInstanceId::I03);
-    let i04 = ProviderId::Maple(MapleInstanceId::I04);
     let proxies = ProxyRouter::new(
         "http://continuum.invalid".to_owned(),
         None,
@@ -160,7 +159,7 @@ fn dedicated_maple_and_stock_kimi_routes_rewrite_and_bill_their_own_provider_fam
         (deepseek_uncensored, Uuid::from_u128(17), i01, 1.0),
         (inkling_uncensored, Uuid::from_u128(17), i02, 1.0),
         (deepseek_1214, Uuid::from_u128(17), i03, 1.0),
-        (deepseek_1214, Uuid::from_u128(75), i04, 1.0),
+        (deepseek_1214, Uuid::from_u128(75), i03, 1.0),
         (kimi, Uuid::from_u128(17), ProviderId::Tinfoil, 0.95),
     ] {
         let cache = CompletionCachePolicy(derive_provider_cache_namespaces(

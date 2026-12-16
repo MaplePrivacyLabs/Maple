@@ -567,8 +567,8 @@ mod tests {
         KIMI_K3_1_PRO_MODEL_ID, QUICK_MODEL_ID,
     };
     use crate::provider_registry::{
-        MapleInstanceId, DUAL_INSTANCE_TEST_INSTANCES, DUAL_INSTANCE_TEST_REGISTRY,
-        STOCK_REPLICA_TEST_REGISTRY,
+        MapleInstanceId, DEEPSEEK_1214_HA_TEST_REGISTRY, DUAL_INSTANCE_TEST_INSTANCES,
+        DUAL_INSTANCE_TEST_REGISTRY, STOCK_REPLICA_TEST_REGISTRY,
     };
     use std::time::Duration;
 
@@ -774,14 +774,14 @@ mod tests {
 
         let cases = [
             Case {
-                name: "free auto quick routes to DeepSeek 1214 on dedicated Maple HA pair",
+                name: "free auto quick routes to DeepSeek 1214 on dedicated Maple i03",
                 selector: AUTO_QUICK_MODEL_ID,
                 plan: ModelPlan::Free,
                 bucket: 73,
                 continuum_available: true,
                 expected_access: true,
                 expected_public_model: QUICK_MODEL_ID,
-                expected_provider: "maple-i04",
+                expected_provider: "maple-i03",
                 expected_provider_model: QUICK_MODEL_ID,
                 expected_source: RouteSelectionSource::StaticSplit,
             },
@@ -798,14 +798,14 @@ mod tests {
                 expected_source: RouteSelectionSource::StaticSplit,
             },
             Case {
-                name: "paid auto quick routes to DeepSeek 1214 on dedicated Maple HA pair",
+                name: "paid auto quick routes to DeepSeek 1214 on dedicated Maple i03",
                 selector: AUTO_QUICK_MODEL_ID,
                 plan: ModelPlan::Paid,
                 bucket: 73,
                 continuum_available: true,
                 expected_access: true,
                 expected_public_model: QUICK_MODEL_ID,
-                expected_provider: "maple-i04",
+                expected_provider: "maple-i03",
                 expected_provider_model: QUICK_MODEL_ID,
                 expected_source: RouteSelectionSource::StaticSplit,
             },
@@ -964,10 +964,7 @@ mod tests {
                 "{}",
                 case.name
             );
-            let weighted_model = matches!(
-                case.expected_public_model,
-                GLM_5_3_MODEL_ID | DEEPSEEK_V4_1_FLASH_1214_MODEL_ID
-            );
+            let weighted_model = matches!(case.expected_public_model, GLM_5_3_MODEL_ID);
             let expected_bucket = if weighted_model && case.continuum_available {
                 Some(case.bucket)
             } else {
@@ -1710,8 +1707,73 @@ mod tests {
     }
 
     #[test]
-    fn resolved_free_auto_quick_uses_dedicated_maple_1214_ha_pair() {
+    fn resolved_free_auto_quick_routes_100_percent_to_i03_while_i04_is_drained() {
         let router = ProviderRouter::default();
+        let proxy_router = proxy_router_with_maple();
+
+        let targets = ModelAliasTargets::for_plan(ModelPlan::Free);
+        let request = InferenceIntent::new(
+            uuid_for_bucket(50),
+            AUTO_QUICK_MODEL_ID,
+            targets.resolve(AUTO_QUICK_MODEL_ID),
+            ModelPlan::Free,
+            InferenceSurface::ChatCompletions,
+            WorkloadClass::Interactive,
+        );
+        let selected = router
+            .select_active_completion_route(&proxy_router, &request)
+            .expect("route");
+
+        assert_eq!(selected.proxy.provider_name, "maple-i03");
+        assert_eq!(selected.public_model_id, DEEPSEEK_V4_1_FLASH_1214_MODEL_ID);
+        assert_eq!(
+            selected.provider_model_id,
+            DEEPSEEK_V4_1_FLASH_1214_MODEL_ID
+        );
+        assert_eq!(
+            selected.response_model_id,
+            DEEPSEEK_V4_1_FLASH_1214_MODEL_ID
+        );
+        assert_eq!(selected.bucket, None);
+        assert_eq!(selected.selection_source, RouteSelectionSource::StaticSplit);
+
+        // 100% of buckets route to i03 even while i04 is ready.
+        for bucket in 0..100u8 {
+            let mut req = request.clone();
+            req.account_uuid = uuid_for_bucket(bucket);
+            let route = router
+                .select_active_completion_route(&proxy_router, &req)
+                .expect("1214 route");
+            assert_eq!(
+                route.provider,
+                ProviderId::Maple(MapleInstanceId::I03),
+                "bucket {bucket}"
+            );
+            assert_eq!(route.bucket, None, "bucket {bucket}");
+            assert_eq!(
+                route.selection_source,
+                RouteSelectionSource::StaticSplit,
+                "bucket {bucket}"
+            );
+        }
+
+        // Drained i04 readiness alone never authorizes traffic to i04 when i03 is absent.
+        let i04_only = proxy_router_with_both_providers()
+            .with_maple_api_key(Some("test-key".to_string()))
+            .with_maple_readiness(crate::provider_client::MapleReadiness::for_test_instances(
+                &[MapleInstanceId::I04],
+            ));
+        assert_eq!(
+            router
+                .select_active_completion_route(&i04_only, &request)
+                .expect_err("drained i04 must not serve 1214"),
+            ProviderRoutingError::NoEligibleRoute(DEEPSEEK_V4_1_FLASH_1214_MODEL_ID.to_string())
+        );
+    }
+
+    #[test]
+    fn synthetic_deepseek_1214_ha_pair_splits_50_50_and_fails_over_between_i03_and_i04() {
+        let router = ProviderRouter::with_test_registry(&DEEPSEEK_1214_HA_TEST_REGISTRY);
         let proxy_router = proxy_router_with_maple();
 
         let targets = ModelAliasTargets::for_plan(ModelPlan::Free);
@@ -1740,7 +1802,7 @@ mod tests {
         assert_eq!(selected.bucket, Some(50));
 
         // 50/50 split across i03 (buckets 0..50) and i04 (buckets 50..100),
-        // with transparent same-model failover when one replica is unready.
+        // with transparent same-model failover when one replica is unready or open.
         let mut counts = [0usize; 2];
         for bucket in 0..100u8 {
             let mut req = request.clone();
@@ -1772,6 +1834,27 @@ mod tests {
             .expect("failover to i03 when i04 is down");
         assert_eq!(failover.provider, ProviderId::Maple(MapleInstanceId::I03));
         assert_eq!(failover.selection_source, RouteSelectionSource::Fallback);
+
+        // Opening i04 capacity fails over transparently to healthy i03.
+        open_route_with_capacity_failure(
+            &router,
+            ProviderId::Maple(MapleInstanceId::I04),
+            DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+            DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+            503,
+            45,
+        );
+        let capacity_failover = router
+            .select_active_completion_route(&proxy_router, &request)
+            .expect("capacity failover to i03 when i04 opens");
+        assert_eq!(
+            capacity_failover.provider,
+            ProviderId::Maple(MapleInstanceId::I03)
+        );
+        assert_eq!(
+            capacity_failover.selection_source,
+            RouteSelectionSource::Fallback
+        );
     }
 
     #[test]
@@ -2069,33 +2152,15 @@ mod tests {
                 selected
             };
 
-            // Healthy: Quick runs DeepSeek 1214 on dedicated Maple (bucket 75 -> i04).
+            // Healthy: Quick runs DeepSeek 1214 on dedicated Maple i03 while i04 is drained.
             for sticky in [None, Some(DEEPSEEK_V4_1_FLASH_1214_MODEL_ID), Some("ergo")] {
                 let selected = deepseek_1214_route(sticky);
-                assert_eq!(selected.provider, ProviderId::Maple(MapleInstanceId::I04));
+                assert_eq!(selected.provider, ProviderId::Maple(MapleInstanceId::I03));
                 assert_eq!(selected.selection_source, RouteSelectionSource::StaticSplit);
             }
 
-            // One replica (i04) opens: 1214 stays on 1214 via healthy i03.
-            open_route_with_capacity_failure(
-                &router,
-                ProviderId::Maple(MapleInstanceId::I04),
-                DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-                DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-                503,
-                45,
-            );
-            let i03_failover = deepseek_1214_route(None);
-            assert_eq!(
-                i03_failover.provider,
-                ProviderId::Maple(MapleInstanceId::I03)
-            );
-            assert_eq!(
-                i03_failover.selection_source,
-                RouteSelectionSource::Fallback
-            );
-
-            // Both 1214 replicas out: Auto Quick falls back to 1017 on shared Tinfoil.
+            // Active 1214 replica (i03) out: Auto Quick falls back to 1017 on shared Tinfoil
+            // without routing to drained i04.
             open_route_with_capacity_failure(
                 &router,
                 ProviderId::Maple(MapleInstanceId::I03),
@@ -2199,7 +2264,6 @@ mod tests {
             .with_maple_readiness(
                 crate::provider_client::MapleReadiness::for_test_unready_instances(&[
                     MapleInstanceId::I03,
-                    MapleInstanceId::I04,
                 ]),
             );
         let snapshot = router.model_availability(
@@ -2232,7 +2296,7 @@ mod tests {
                 },
                 availability: &|model| snapshot[model],
             })
-            .expect("falls back cleanly to 1017 while i03/i04 attestation is unready");
+            .expect("falls back cleanly to 1017 while i03 attestation is unready");
             assert_eq!(decision.chosen_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
             assert_eq!(decision.reason, AutoModelReason::HealthFallback);
         }
@@ -2584,6 +2648,20 @@ mod tests {
                     DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
                     MapleInstanceId::I02,
                     ProviderId::Maple(MapleInstanceId::I01),
+                    1,
+                ),
+                (
+                    AUTO_QUICK_MODEL_ID,
+                    DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+                    MapleInstanceId::I04,
+                    ProviderId::Maple(MapleInstanceId::I03),
+                    1,
+                ),
+                (
+                    DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+                    DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+                    MapleInstanceId::I04,
+                    ProviderId::Maple(MapleInstanceId::I03),
                     1,
                 ),
             ] {
