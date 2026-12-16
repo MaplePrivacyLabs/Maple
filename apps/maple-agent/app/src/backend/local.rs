@@ -3603,6 +3603,34 @@ impl LocalBackend {
             .await
     }
 
+    /// Uniform Strict CAS task settings update.
+    pub async fn update_task_settings(
+        &self,
+        user_id: &str,
+        request: maple_agent::agent::AgentUpdateTaskSettingsRequest,
+    ) -> Result<maple_agent::agent::AgentUpdateTaskSettingsResult, HostFailure> {
+        self.service
+            .handle_for_user(user_id)
+            .await?
+            .update_task_settings(request)
+            .await
+            .map_err(HostFailure::from)
+    }
+
+    /// Uniform conditional revision retirement for an uncertain task settings write.
+    pub async fn resolve_task_settings_change(
+        &self,
+        user_id: &str,
+        request: maple_agent::agent::AgentResolveTaskSettingsRequest,
+    ) -> Result<maple_agent::agent::AgentResolveTaskSettingsResult, HostFailure> {
+        self.service
+            .handle_for_user(user_id)
+            .await?
+            .resolve_task_settings_change(request)
+            .await
+            .map_err(HostFailure::from)
+    }
+
     /// Compact a session's history now; reload the session afterwards.
     pub async fn compact_session(
         &self,
@@ -4325,8 +4353,10 @@ mod tests {
             "fixture-token"
         )));
         const TASK: &str = "0195f3a0-0000-7000-8000-000000000001";
-        // The command a paired viewer sends, as it travels on the wire.
-        let command: crate::remote::wire::Command = serde_json::from_value(serde_json::json!({
+
+        // Legacy unguarded remote mode setter is strictly refused with
+        // remote-update-required so older controllers cannot bypass Strict CAS.
+        let legacy: crate::remote::wire::Command = serde_json::from_value(serde_json::json!({
             "id": 1,
             "method": "set_session_permission_mode",
             "send_id": null,
@@ -4334,35 +4364,104 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            command.method,
+            legacy.method,
             crate::remote::wire::Method::SetSessionPermissionMode
         );
-        let dispatch = |params| {
-            super::super::dispatch_remote_inner(
+        let failure = super::super::dispatch_remote_inner_presented(
+            &backend,
+            crate::host::protocol::Request {
+                id: legacy.id,
+                method: legacy.method.name(),
+                params: legacy.params,
+                send_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(failure.code, "remote-update-required");
+
+        // Guarded update_task_settings and resolve_task_settings_change decode
+        // from wire commands and reach the task store cleanly.
+        for mode in ["readOnly", "auto", "fullAccess"] {
+            let command: crate::remote::wire::Command = serde_json::from_value(serde_json::json!({
+                "id": 2,
+                "method": "update_task_settings",
+                "send_id": null,
+                "params": ["fixture-user", {
+                    "sessionId": TASK,
+                    "expectedIncarnation": "inc-1",
+                    "baseRevision": 0,
+                    "patch": { "permissionMode": mode }
+                }]
+            }))
+            .unwrap();
+            assert_eq!(
+                command.method,
+                crate::remote::wire::Method::UpdateTaskSettings
+            );
+            let error = super::super::dispatch_remote_inner(
                 &backend,
                 crate::host::protocol::Request {
                     id: command.id,
                     method: command.method.name(),
-                    params,
+                    params: command.params,
                     send_id: None,
                 },
             )
-        };
-        // Every mode decodes and reaches the task setter, which has no
-        // such task here; an unknown mode never reaches it.
-        for mode in ["readOnly", "auto", "fullAccess"] {
+            .await
+            .unwrap_err();
             assert_eq!(
-                dispatch(serde_json::json!(["fixture-user", TASK, mode]))
-                    .await
-                    .unwrap_err(),
+                error,
                 format!("Failed to load Agent task: {TASK} was not found"),
                 "{mode}"
             );
         }
+        let resolve: crate::remote::wire::Command = serde_json::from_value(serde_json::json!({
+            "id": 3,
+            "method": "resolve_task_settings_change",
+            "send_id": null,
+            "params": ["fixture-user", {
+                "sessionId": TASK,
+                "expectedIncarnation": "inc-1",
+                "lostBaseRevision": 0
+            }]
+        }))
+        .unwrap();
         assert_eq!(
-            dispatch(serde_json::json!(["fixture-user", TASK, "anything"]))
-                .await
-                .unwrap_err(),
+            resolve.method,
+            crate::remote::wire::Method::ResolveTaskSettingsChange
+        );
+        assert_eq!(
+            super::super::dispatch_remote_inner(
+                &backend,
+                crate::host::protocol::Request {
+                    id: resolve.id,
+                    method: resolve.method.name(),
+                    params: resolve.params,
+                    send_id: None,
+                },
+            )
+            .await
+            .unwrap_err(),
+            format!("Failed to load Agent task: {TASK} was not found")
+        );
+        assert_eq!(
+            super::super::dispatch_remote_inner(
+                &backend,
+                crate::host::protocol::Request {
+                    id: 4,
+                    method: "update_task_settings".into(),
+                    params: serde_json::json!(["fixture-user", {
+                        "sessionId": TASK,
+                        "expectedIncarnation": "inc-1",
+                        "baseRevision": 0,
+                        "patch": { "permissionMode": "anything" }
+                    }]),
+                    send_id: None,
+                },
+            )
+            .await
+            .unwrap_err(),
             "Invalid host request parameters"
         );
     }

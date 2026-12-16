@@ -254,3 +254,55 @@ async fn known_support_never_replaces_the_current_account_and_grant() {
     a.close().await;
     b.close().await;
 }
+
+#[tokio::test]
+async fn an_older_host_without_task_settings_capability_refuses_settings_and_send_calls() {
+    let (a, b, connection, server) = endpoints().await;
+    let client = Client::new(connection);
+    let peer = async {
+        let (probe, mut tx) = request(&server).await;
+        assert_eq!(probe.method, Method::PeerInfo);
+        let mut info = information(true);
+        info.protocol
+            .capabilities
+            .retain(|cap| cap != crate::remote::update::TASK_SETTINGS_CAPABILITY);
+        response(&mut tx, probe.id, serde_json::to_value(info).unwrap()).await;
+        // Browsing and stopping remain available on older hosts; none of the
+        // gated settings/send methods are ever transmitted on the wire.
+        for method in [Method::ListTasks, Method::CancelRun] {
+            let (call, mut tx) = request(&server).await;
+            assert_eq!(call.method, method);
+            response(&mut tx, call.id, json!(method.name())).await;
+        }
+    };
+    let viewer = async {
+        for (id, method) in [
+            (1, Method::UpdateTaskSettings),
+            (2, Method::ResolveTaskSettingsChange),
+            (3, Method::ResolveSend),
+            (4, Method::SendMessage),
+        ] {
+            let refused = client
+                .call(super::tests::command(id, method), async {
+                    panic!("unsupported task_settings_v1 method must not authorize")
+                })
+                .await
+                .unwrap();
+            assert_eq!(refusal_code(refused), "remote-task-settings-unsupported");
+        }
+        for (id, method) in [(5, Method::ListTasks), (6, Method::CancelRun)] {
+            let reply = client
+                .call(super::tests::command(id, method), async { Ok(()) })
+                .await
+                .unwrap();
+            assert!(matches!(reply, Message::Response { result: Ok(_), .. }));
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(peer, viewer);
+    })
+    .await
+    .unwrap();
+    a.close().await;
+    b.close().await;
+}

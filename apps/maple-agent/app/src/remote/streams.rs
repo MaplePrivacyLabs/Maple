@@ -44,6 +44,9 @@ const TASK_FILES_UNCONFIRMED: &str =
     "Could not confirm that the remote computer can send files. Try again, or update Maple there.";
 const TASK_FILES_UNSUPPORTED: &str =
     "Update Maple on the remote computer to download files from it.";
+const TASK_SETTINGS_UNCONFIRMED: &str = "Could not confirm that the remote computer supports guarded task settings. Try again, or update Maple there.";
+const TASK_SETTINGS_UNSUPPORTED: &str =
+    "Update Maple on the remote computer to change task settings or send messages there.";
 // Attachments may take longer than control traffic on a slow link, but cannot
 // retain an admitted stream indefinitely.
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
@@ -149,6 +152,7 @@ pub struct Client {
     permission_modes: OnceCell<bool>,
     tool_switches: OnceCell<bool>,
     task_files: OnceCell<bool>,
+    task_settings: OnceCell<bool>,
     scratch_project: OnceCell<bool>,
     recent_projects: OnceCell<bool>,
     discovery_timeout: Duration,
@@ -174,6 +178,7 @@ impl Client {
             permission_modes: OnceCell::new(),
             tool_switches: OnceCell::new(),
             task_files: OnceCell::new(),
+            task_settings: OnceCell::new(),
             scratch_project: OnceCell::new(),
             recent_projects: OnceCell::new(),
             discovery_timeout: DISCOVERY_TIMEOUT,
@@ -200,6 +205,21 @@ impl Client {
                 check: super::update::PeerInfo::supports_task_files,
                 unconfirmed: ("remote-task-files-unconfirmed", TASK_FILES_UNCONFIRMED),
                 unsupported: ("remote-task-files-unsupported", TASK_FILES_UNSUPPORTED),
+            },
+            Method::UpdateTaskSettings
+            | Method::ResolveTaskSettingsChange
+            | Method::ResolveSend
+            | Method::SendMessage => CodedGate {
+                support: &self.task_settings,
+                check: super::update::PeerInfo::supports_task_settings,
+                unconfirmed: (
+                    "remote-task-settings-unconfirmed",
+                    TASK_SETTINGS_UNCONFIRMED,
+                ),
+                unsupported: (
+                    "remote-task-settings-unsupported",
+                    TASK_SETTINGS_UNSUPPORTED,
+                ),
             },
             _ => return None,
         })

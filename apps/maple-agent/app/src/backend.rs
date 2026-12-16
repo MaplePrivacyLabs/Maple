@@ -320,6 +320,8 @@ operations! {
     // Only controllers on older builds send it; the host refuses it.
     [dispatch_only] set_session_web_enabled(user_id: (&str), session_id: (&str), enabled: (bool)) -> AgentSessionSummary;
     [dispatch_only] set_session_permission_mode(user_id: (&str), session_id: (&str), mode: (maple_agent::agent::AgentPermissionMode)) -> AgentSessionSummary;
+    [dispatch_only] update_task_settings(user_id: (&str), request: (maple_agent::agent::AgentUpdateTaskSettingsRequest)) -> maple_agent::agent::AgentUpdateTaskSettingsResult;
+    [dispatch_only] resolve_task_settings_change(user_id: (&str), request: (maple_agent::agent::AgentResolveTaskSettingsRequest)) -> maple_agent::agent::AgentResolveTaskSettingsResult;
     [dispatch_only] compact_session(user_id: (&str), session_id: (&str)) -> ();
     session_subagents(user_id: (&str), session_id: (&str)) -> Vec<AgentSubagent>;
     [dispatch_only] cancel_external_agent(user_id: (&str), session_id: (&str), agent_id: (&str)) -> ();
@@ -651,6 +653,24 @@ impl AgentBackend {
         id: String,
     ) -> Result<crate::host::receipts::Outcome, HostFailure> {
         self.call_presented("resolve_send", id).await
+    }
+    #[allow(dead_code)] // Wired by UI SettingsState in Commit 8.
+    pub async fn update_task_settings_presented(
+        &self,
+        user: &str,
+        request: maple_agent::agent::AgentUpdateTaskSettingsRequest,
+    ) -> Result<maple_agent::agent::AgentUpdateTaskSettingsResult, HostFailure> {
+        self.call_presented("update_task_settings", (user, request))
+            .await
+    }
+    #[allow(dead_code)] // Wired by UI SettingsState in Commit 8.
+    pub async fn resolve_task_settings_change_presented(
+        &self,
+        user: &str,
+        request: maple_agent::agent::AgentResolveTaskSettingsRequest,
+    ) -> Result<maple_agent::agent::AgentResolveTaskSettingsResult, HostFailure> {
+        self.call_presented("resolve_task_settings_change", (user, request))
+            .await
     }
     #[cfg(test)]
     pub async fn send_outcome(&self, id: String) -> Result<crate::host::receipts::Outcome, String> {
@@ -1320,6 +1340,15 @@ pub(crate) async fn dispatch_remote_inner_presented(
         "sign_in_mcp_server" | "cancel_mcp_sign_in" | "connect_mcp_app"
     ) {
         return Err("Signing in to an MCP server requires the local desktop.".into());
+    }
+    // Strict mixed-version enforcement: older v7 controllers that still send
+    // the unguarded legacy permission setter must update rather than silently
+    // bypassing Strict CAS on this host.
+    if request.method == "set_session_permission_mode" {
+        return Err(HostFailure::new(
+            "remote-update-required",
+            "Update Maple on the viewing computer to change task permissions on this host.",
+        ));
     }
     if paging::is_paging(&request.method) {
         return paging::dispatch_presented(

@@ -178,6 +178,15 @@ impl RemoteClient {
     }
 
     fn attach(endpoint: ipc::Endpoint, connection: ipc::Connection, welcome: Welcome) -> Self {
+        Self::attach_with_notice_delay(endpoint, connection, welcome, RECONNECT_TIMEOUT)
+    }
+
+    fn attach_with_notice_delay(
+        endpoint: ipc::Endpoint,
+        connection: ipc::Connection,
+        welcome: Welcome,
+        notice_after: Duration,
+    ) -> Self {
         let state = Arc::new(ClientState {
             pending: Mutex::new(Some(HashMap::new())),
             user_id: RwLock::new(welcome.user_id),
@@ -192,6 +201,7 @@ impl RemoteClient {
             state.clone(),
             request_rx,
             event_tx,
+            notice_after,
         ));
         Self {
             endpoint,
@@ -332,7 +342,33 @@ impl RemoteClient {
         if sent.is_err() {
             self.state.disconnect();
         }
-        let result = match (sent, reply.await) {
+        let bounded_deadline = matches!(
+            method,
+            "update_task_settings"
+                | "resolve_task_settings_change"
+                | "resolve_send"
+                | "send_outcome"
+        )
+        .then(|| {
+            if self.endpoint.remote_host.is_some() {
+                Duration::from_secs(45)
+            } else {
+                Duration::from_secs(20)
+            }
+        });
+        let received = match bounded_deadline {
+            Some(limit) => match tokio::time::timeout(limit, reply).await {
+                Ok(received) => received,
+                Err(_) => {
+                    return Err(HostFailure::new(
+                        "settings-sync-timeout",
+                        "The host did not respond in time. Try again.",
+                    ));
+                }
+            },
+            None => reply.await,
+        };
+        let result = match (sent, received) {
             (Ok(()), Ok(Err(error)))
                 if error.message.starts_with("Send outcome unknown") && send_id.is_some() =>
             {
@@ -365,12 +401,16 @@ pub fn is_host_disconnect(error: &str) -> bool {
 
 /// Own the socket independently of the UI. Reconnection never starts a host or
 /// replays a request: pending callers fail (sends query their admission receipt).
+/// Local IPC keeps retrying with bounded exponential backoff + jitter while the
+/// client remains attached (emitting one non-terminal `HostDisconnected` notice
+/// after `notice_after`) rather than giving up permanently after 15 seconds.
 async fn maintain_connection(
     endpoint: ipc::Endpoint,
     mut connection: ipc::Connection,
     state: Arc<ClientState>,
     mut requests: mpsc::Receiver<protocol::SensitiveRequest>,
     events: mpsc::Sender<AgentServiceEvent>,
+    notice_after: Duration,
 ) {
     loop {
         let graceful = client_connection(connection, &state, &mut requests, &events).await;
@@ -383,7 +423,10 @@ async fn maintain_connection(
                 .send(AgentServiceEvent::HostReconnecting)
                 .await
                 .map_err(|_| ())?;
+            let started = tokio::time::Instant::now();
+            let mut reported_unavailable = false;
             let mut delay = Duration::from_millis(250);
+            let mut attempt: u64 = 0;
             loop {
                 if requests.is_closed() || events.is_closed() {
                     return Err(());
@@ -427,22 +470,23 @@ async fn maintain_connection(
                         .map_err(|_| ())?;
                     return Ok::<_, ()>(next);
                 }
-                tokio::time::sleep(delay).await;
+                if endpoint.remote_host.is_none()
+                    && !reported_unavailable
+                    && started.elapsed() >= notice_after
+                {
+                    reported_unavailable = true;
+                    let _ = events.send(AgentServiceEvent::HostDisconnected).await;
+                }
+                attempt = attempt.wrapping_add(1);
+                let jitter_ms = (attempt.wrapping_mul(37)) % 120;
+                tokio::time::sleep(delay + Duration::from_millis(jitter_ms)).await;
                 delay = (delay * 2).min(Duration::from_secs(5));
             }
         };
-        let recovered = if endpoint.remote_host.is_some() {
-            recovery.await
-        } else {
-            tokio::time::timeout(RECONNECT_TIMEOUT, recovery)
-                .await
-                .unwrap_or(Err(()))
-        };
-        match recovered {
+        match recovery.await {
             Ok(next) => connection = next,
-            _ => {
+            Err(()) => {
                 state.disconnect();
-                let _ = events.send(AgentServiceEvent::HostDisconnected).await;
                 return;
             }
         }
@@ -3452,6 +3496,17 @@ async fn dispatch_receipt(
         } else {
             backend::dispatch_presented(backend, request).await
         };
+    }
+    if remote_guarded
+        && request
+            .params
+            .pointer("/1/expectedSettings")
+            .is_none_or(serde_json::Value::is_null)
+    {
+        return Err(HostFailure::new(
+            "remote-update-required",
+            "Update Maple on the viewing computer before sending messages to this host.",
+        ));
     }
     let id = request
         .send_id

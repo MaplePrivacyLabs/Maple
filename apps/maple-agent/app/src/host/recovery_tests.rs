@@ -589,3 +589,100 @@ async fn presented_calls_preserve_legacy_unknown_and_typed_failures_over_ipc() {
     assert_eq!(id, 1);
     assert_eq!(result.unwrap_err(), "original fallback");
 }
+
+#[tokio::test]
+async fn local_host_recovery_continues_after_disconnected_notice_without_spawning() {
+    let (_root, endpoint) = endpoint();
+    let mut listener = endpoint.bind().unwrap();
+    let (connect_res, server) = tokio::join!(
+        connect(&endpoint, ConnectionMode::Client, false),
+        accept(&mut listener, &endpoint, "first-user")
+    );
+    let (connection, welcome) = connect_res.unwrap();
+    let client = RemoteClient::attach_with_notice_delay(
+        endpoint.clone(),
+        connection,
+        welcome,
+        Duration::from_millis(200),
+    );
+    let mut events = client.take_events().await.unwrap();
+    drop(listener);
+    drop(server);
+
+    assert!(matches!(
+        events.recv().await,
+        Some(AgentServiceEvent::HostReconnecting)
+    ));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(3), events.recv())
+            .await
+            .unwrap(),
+        Some(AgentServiceEvent::HostDisconnected)
+    ));
+    // Reconnection never spawns a host on its own.
+    assert!(endpoint.connect().await.is_err());
+
+    // Once the local host returns after prolonged unavailability, the same
+    // attached client reconnects automatically and resumes serving calls.
+    let mut replacement = endpoint.bind().unwrap();
+    let mut server = tokio::time::timeout(
+        Duration::from_secs(5),
+        accept(&mut replacement, &endpoint, "first-user"),
+    )
+    .await
+    .unwrap();
+    reconnected(&mut events).await;
+    let (result, ()) = tokio::join!(
+        client.call::<bool>("inspect", ()),
+        response(&mut server, "inspect", serde_json::json!(true))
+    );
+    assert!(result.unwrap());
+    let ((), ()) = tokio::join!(
+        client.detach(),
+        response(&mut server, "detach", serde_json::Value::Null)
+    );
+}
+
+#[tokio::test]
+async fn remote_unguarded_send_is_rejected_with_update_required_without_reserving_receipt() {
+    let root = tempfile::tempdir().unwrap();
+    let backend = LocalBackend::isolated_for_test(root.path());
+    let store = backend.store().unwrap().clone();
+    let account = store.upsert_account("alice", 1).unwrap();
+    let task = uuid::Uuid::now_v7().to_string();
+    store
+        .create_task(
+            account,
+            &maple_agent::store::NewTask {
+                uuid: task.clone(),
+                project_root: root.path().to_string_lossy().into(),
+                kind: maple_agent::store::TaskKind::Desktop,
+                title: "fixture".into(),
+                provisional: false,
+                model: None,
+                created_ms: 1,
+            },
+        )
+        .unwrap();
+    let receipts = Arc::new(receipts::Receipts::new(store.clone()));
+    let send_id = uuid::Uuid::new_v4().to_string();
+    let failure = dispatch_receipt(
+        &backend,
+        Request {
+            id: 1,
+            send_id: Some(send_id.clone()),
+            method: "send_message".into(),
+            params: serde_json::json!(["alice", { "sessionId": task, "text": "legacy unguarded" }]),
+        },
+        receipts.clone(),
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(failure.code, "remote-update-required");
+    assert_eq!(
+        receipts.outcome("alice", &send_id).unwrap(),
+        receipts::Outcome::Missing,
+        "rejected legacy remote send must not write a receipt row"
+    );
+}

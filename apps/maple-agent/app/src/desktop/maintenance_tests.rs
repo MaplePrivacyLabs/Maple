@@ -208,6 +208,7 @@ impl FixtureHost {
                                     runtime_status: runtime_status(running), project_root: runtime_status(running).project_root,
                                     recent_projects: Vec::new(), projects_next: None, default_project: None,
                                     pending_questions: Vec::new(), persistence_status: Default::default(),
+                                    store_incarnation: None,
                                 }).unwrap()),
                                 "subscribe" | "set_ui_settings" | "flush_ui_settings" | "cancel_oauth" | "detach" => Ok(Value::Null),
                                 "open_task" => Ok(serde_json::to_value(crate::backend::PagedTaskDetail {
@@ -215,6 +216,7 @@ impl FixtureHost {
                                     before: None, rows_epoch: 1, plan: None, summaries: HashMap::new(),
                                     queue: maple_agent::agent::AgentDesktopQueueSnapshot { revision: 0, items: Vec::new() },
                                     queue_previews: Vec::new(), mcp_errors: Vec::new(), live_has_more: false,
+                                    store_incarnation: None,
                                 }).unwrap()),
                                 "start_runtime" => {
                                     assert_eq!(state, StoreState::Open, "runtime start must follow verified Open");
