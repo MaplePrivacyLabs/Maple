@@ -49,6 +49,8 @@ pub enum SalvageTable {
     FileAttachments,
     SendReceipts,
     RemoteIdentities,
+    SandboxProviderCredentials,
+    SandboxProviderResources,
 }
 
 impl SalvageTable {
@@ -71,6 +73,8 @@ impl SalvageTable {
             Self::FileAttachments => "file_attachments",
             Self::SendReceipts => "send_receipts",
             Self::RemoteIdentities => "remote_identities",
+            Self::SandboxProviderCredentials => "sandbox_provider_credentials",
+            Self::SandboxProviderResources => "sandbox_provider_resources",
         }
     }
     /// Trusted schema-owned table source. NOT INDEXED does not exclude
@@ -101,19 +105,23 @@ impl SalvageTable {
 
             Self::SendReceipts => "send_receipts NOT INDEXED",
             Self::RemoteIdentities => "remote_identities NOT INDEXED",
+            Self::SandboxProviderCredentials => "sandbox_provider_credentials NOT INDEXED",
+            Self::SandboxProviderResources => "sandbox_provider_resources NOT INDEXED",
         }
     }
     fn key_columns(self) -> &'static [usize] {
         match self {
-            Self::AccountSettings => &[0, 1],
-            Self::McpServerSecrets | Self::ToolSummaries => &[0, 1, 2],
+            Self::AccountSettings | Self::SandboxProviderCredentials => &[0, 1],
+            Self::McpServerSecrets | Self::ToolSummaries | Self::SandboxProviderResources => {
+                &[0, 1, 2]
+            }
             _ => &[0],
         }
     }
 }
 
 // Derived timeline rows never determine whether authoritative source is readable.
-const TABLES: [SalvageTable; 16] = [
+const TABLES: [SalvageTable; 18] = [
     SalvageTable::StoreMeta,
     SalvageTable::Accounts,
     SalvageTable::Credentials,
@@ -130,6 +138,8 @@ const TABLES: [SalvageTable; 16] = [
     SalvageTable::FileAttachments,
     SalvageTable::SendReceipts,
     SalvageTable::RemoteIdentities,
+    SalvageTable::SandboxProviderCredentials,
+    SalvageTable::SandboxProviderResources,
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -475,6 +485,9 @@ fn validate_metadata(source: &Connection) -> StoreResult<()> {
         "SELECT EXISTS(SELECT 1 FROM projects NOT INDEXED WHERE NOT json_valid(mcp_defaults))",
         "SELECT EXISTS(SELECT 1 FROM mcp_servers NOT INDEXED WHERE NOT json_valid(definition))",
         "SELECT EXISTS(SELECT 1 FROM remote_identities NOT INDEXED WHERE NOT json_valid(record) OR length(secret)!=32)",
+        "SELECT EXISTS(SELECT 1 FROM sandbox_provider_credentials NOT INDEXED WHERE length(provider_kind)=0 OR length(provider_kind)>64 OR length(generation)!=32 OR revision<0 OR (payload IS NOT NULL AND (length(payload)=0 OR length(payload)>65536)))",
+        "SELECT EXISTS(SELECT 1 FROM sandbox_provider_resources NOT INDEXED WHERE length(provider_kind)=0 OR length(provider_kind)>64 OR length(resource_key)=0 OR length(resource_key)>256 OR length(display_name)=0 OR length(display_name)>128 OR NOT json_valid(metadata) OR (secret_blob IS NOT NULL AND (length(secret_blob)=0 OR length(secret_blob)>65536)))",
+        "SELECT EXISTS(SELECT 1 FROM credentials NOT INDEXED WHERE auth_kind NOT IN ('user','managed_work_host'))",
         "SELECT EXISTS(SELECT 1 FROM mcp_server_secrets INDEXED BY sqlite_autoindex_mcp_server_secrets_1 WHERE length(target)!=32)",
         "SELECT EXISTS(SELECT 1 FROM mcp_oauth_credentials NOT INDEXED WHERE length(target)!=32 OR length(generation)!=32 OR revision<0 OR (payload IS NOT NULL AND (length(payload)=0 OR length(payload)>65536)))",
         "SELECT EXISTS(SELECT 1 FROM send_receipts NOT INDEXED WHERE result IS NOT NULL AND NOT json_valid(result))",
@@ -767,6 +780,8 @@ fn copy_rows(source: &Connection, destination: &mut Connection, scan: &Scan) -> 
         SalvageTable::FileAttachments,
         SalvageTable::SendReceipts,
         SalvageTable::RemoteIdentities,
+        SalvageTable::SandboxProviderCredentials,
+        SalvageTable::SandboxProviderResources,
     ];
     let transaction = destination.transaction()?;
     // A recovered store keeps the source installation's workspace layout.

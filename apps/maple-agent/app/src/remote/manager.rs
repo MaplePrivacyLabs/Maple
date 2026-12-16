@@ -211,6 +211,10 @@ impl Manager {
         }
     }
 
+    pub(crate) fn backend(&self) -> Arc<LocalBackend> {
+        Arc::clone(&self.backend)
+    }
+
     pub fn stays_running(&self) -> bool {
         self.resident.load(Ordering::Acquire)
     }

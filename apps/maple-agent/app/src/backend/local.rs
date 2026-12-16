@@ -510,7 +510,11 @@ impl Drop for OAuthAttemptGuard<'_> {
 impl LocalBackend {
     #[cfg(test)]
     pub(crate) fn isolated_for_test(root: &std::path::Path) -> Self {
-        let api_url = "http://127.0.0.1:1".to_string();
+        Self::isolated_for_test_with_api_url(root, "http://127.0.0.1:1".to_string())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn isolated_for_test_with_api_url(root: &std::path::Path, api_url: String) -> Self {
         let store = Arc::new(
             maple_agent::store::Store::open(maple_agent::store::StorePaths::new(root.join("data")))
                 .unwrap(),
@@ -648,6 +652,7 @@ fn gui_start_request(
 #[derive(Clone, Eq, PartialEq)]
 struct PersistedAuthRecord {
     owner: maple_agent::store::records::CredentialOwner,
+    auth_kind: maple_agent::store::records::CredentialAuthKind,
     user_id: String,
     api_url: String,
     access_token: String,
@@ -659,6 +664,7 @@ impl std::fmt::Debug for PersistedAuthRecord {
         formatter
             .debug_struct("PersistedAuthRecord")
             .field("owner", &self.owner)
+            .field("auth_kind", &self.auth_kind)
             .field("tokens", &"[REDACTED]")
             .finish_non_exhaustive()
     }
@@ -675,6 +681,7 @@ impl Drop for PersistedAuthRecord {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct PersistedAuthOwner {
     user_id: String,
+    auth_kind: maple_agent::store::records::CredentialAuthKind,
     durable: maple_agent::store::records::CredentialOwner,
 }
 
@@ -700,6 +707,7 @@ struct PersistedAuthState {
 struct PendingCredentialClaim {
     user_id: String,
     session_id: String,
+    auth_kind: maple_agent::store::records::CredentialAuthKind,
     expected: Option<maple_agent::store::records::CredentialOwner>,
 }
 
@@ -734,6 +742,7 @@ impl PersistedAuthStore {
         match store.credentials(&self.api_url) {
             Ok(record) => record.map(|record| PersistedAuthRecord {
                 owner: record.owner,
+                auth_kind: record.auth_kind,
                 user_id: record.user_id,
                 api_url: record.api_url,
                 access_token: record.tokens.access_token.expose().to_owned(),
@@ -763,6 +772,7 @@ impl PersistedAuthStore {
         state.live = Some((record.user_id.clone(), record.owner.session_id.clone()));
         state.owner = Some(PersistedAuthOwner {
             user_id: record.user_id.clone(),
+            auth_kind: record.auth_kind,
             durable: record.owner.clone(),
         });
         Some(record)
@@ -818,17 +828,27 @@ impl PersistedAuthStore {
         let account = store
             .upsert_account(&snapshot.user_id, Self::now_ms())
             .map_err(|error| error.to_string())?;
-        let expected = state
+        let (expected, auth_kind) = state
             .pending_claim
             .as_ref()
             .filter(|claim| claim.matches(snapshot))
-            .map(|claim| claim.expected.as_ref())
-            .unwrap_or_else(|| state.owner.as_ref().map(|owner| &owner.durable));
+            .map(|claim| (claim.expected.as_ref(), claim.auth_kind))
+            .unwrap_or_else(|| {
+                (
+                    state.owner.as_ref().map(|owner| &owner.durable),
+                    state
+                        .owner
+                        .as_ref()
+                        .map(|owner| owner.auth_kind)
+                        .unwrap_or(maple_agent::store::records::CredentialAuthKind::User),
+                )
+            });
         let durable = store
-            .replace_credentials(
+            .replace_credentials_with_kind(
                 expected,
                 account,
                 &self.api_url,
+                auth_kind,
                 &snapshot.session_id,
                 snapshot.revision,
                 &Self::tokens(snapshot),
@@ -837,6 +857,7 @@ impl PersistedAuthStore {
             .map_err(|_| "Current sign-in credentials could not be saved. Keep Maple open and retry saving.")?;
         state.owner = Some(PersistedAuthOwner {
             user_id: snapshot.user_id.clone(),
+            auth_kind,
             durable,
         });
         state.pending_clear = None;
@@ -916,7 +937,12 @@ impl PersistedAuthStore {
                 return false;
             }
         };
-        self.save_claim(&mut state, snapshot, current)
+        self.save_claim(
+            &mut state,
+            snapshot,
+            current,
+            maple_agent::store::records::CredentialAuthKind::User,
+        )
     }
 
     fn persist_restored(
@@ -942,7 +968,12 @@ impl PersistedAuthStore {
         state.live = Some((snapshot.user_id.clone(), snapshot.session_id.clone()));
         // Validation of saved credentials grants no authority over a row that
         // replaced them while the network request was outstanding.
-        self.save_claim(&mut state, snapshot, Some(restored.owner.clone()))
+        self.save_claim(
+            &mut state,
+            snapshot,
+            Some(restored.owner.clone()),
+            restored.auth_kind,
+        )
     }
 
     /// Persist a token rotation that happened during startup validation before
@@ -980,10 +1011,11 @@ impl PersistedAuthStore {
             refresh_token: refresh_token
                 .map(|token| maple_agent::store::records::SecretString::new(token.to_owned())),
         };
-        match store.replace_credentials(
+        match store.replace_credentials_with_kind(
             Some(&restored.owner),
             restored.owner.account,
             &self.api_url,
+            restored.auth_kind,
             &restored.owner.session_id,
             next_revision,
             &tokens,
@@ -992,6 +1024,7 @@ impl PersistedAuthStore {
             Ok(durable) => {
                 state.owner = Some(PersistedAuthOwner {
                     user_id: restored.user_id.clone(),
+                    auth_kind: restored.auth_kind,
                     durable,
                 });
                 true
@@ -1008,6 +1041,7 @@ impl PersistedAuthStore {
         state: &mut PersistedAuthState,
         snapshot: &MapleApiAuthSnapshot,
         current: Option<maple_agent::store::records::CredentialOwner>,
+        auth_kind: maple_agent::store::records::CredentialAuthKind,
     ) -> bool {
         let Some(store) = self.store.as_ref() else {
             return false;
@@ -1015,6 +1049,7 @@ impl PersistedAuthStore {
         state.pending_claim = Some(PendingCredentialClaim {
             user_id: snapshot.user_id.clone(),
             session_id: snapshot.session_id.clone(),
+            auth_kind,
             expected: current.clone(),
         });
         let result = store
@@ -1027,10 +1062,11 @@ impl PersistedAuthStore {
                 }) {
                     return Err(maple_agent::store::StoreError::Conflict);
                 }
-                store.replace_credentials(
+                store.replace_credentials_with_kind(
                     current.as_ref(),
                     account,
                     &self.api_url,
+                    auth_kind,
                     &snapshot.session_id,
                     snapshot.revision,
                     &Self::tokens(snapshot),
@@ -1042,6 +1078,7 @@ impl PersistedAuthStore {
                 // Publication follows the successful durable transaction.
                 state.owner = Some(PersistedAuthOwner {
                     user_id: snapshot.user_id.clone(),
+                    auth_kind,
                     durable,
                 });
                 state.pending_clear = None;
@@ -1078,10 +1115,11 @@ impl PersistedAuthStore {
         };
         // SDK revisions can jump after failed persistence. CAS the last durable
         // owner while storing the actual SDK revision, rather than incrementing.
-        match store.replace_credentials(
+        match store.replace_credentials_with_kind(
             Some(&owner.durable),
             owner.durable.account,
             &self.api_url,
+            owner.auth_kind,
             &snapshot.session_id,
             snapshot.revision,
             &Self::tokens(snapshot),
@@ -1873,6 +1911,32 @@ impl LocalBackend {
         self.persisted_auth.saved_user_id()
     }
 
+    fn load_managed_host_signer(
+        &self,
+        user_id: &str,
+    ) -> Result<Arc<dyn maple_sdk::ManagedHostPoPSigner>, String> {
+        let store = self
+            .store
+            .as_ref()
+            .ok_or_else(|| "Local storage is unavailable".to_owned())?;
+        let account = store
+            .account_id(user_id)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "No local account is selected".to_owned())?;
+        let namespace = maple_agent::store::records::RemoteNamespace {
+            api_url: self.api_url.clone(),
+            client_id: configured_client_id().to_string(),
+            profile: crate::profile::PROFILE.to_owned(),
+        };
+        let identity = store
+            .saved_remote_identity(account, &namespace)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "Managed-host remote identity key is missing".to_owned())?;
+        let key = maple_sdk::Ed25519ManagedHostKey::from_seed(*identity.secret.expose())
+            .map_err(|error| error.to_string())?;
+        Ok(Arc::new(key))
+    }
+
     /// Validate the saved credentials with the server and install the
     /// session on success. Definitive rejections compare-clear the saved record.
     pub(crate) async fn validate_persisted_auth(&self) -> RestoreOutcome {
@@ -1893,7 +1957,25 @@ impl LocalBackend {
             access_token: request_record.access_token.clone(),
             refresh_token: request_record.refresh_token.clone(),
         };
-        let result = self.auth.set_auth_detailed(self.auth_sink(), request).await;
+        let result = match request_record.auth_kind {
+            maple_agent::store::records::CredentialAuthKind::User => {
+                self.auth.set_auth_detailed(self.auth_sink(), request).await
+            }
+            maple_agent::store::records::CredentialAuthKind::ManagedWorkHost => {
+                let signer = match self.load_managed_host_signer(&request_record.user_id) {
+                    Ok(signer) => signer,
+                    Err(error) => {
+                        log::warn!(
+                            "Cannot restore managed-host signer for persisted credentials: {error}"
+                        );
+                        return RestoreOutcome::Unavailable;
+                    }
+                };
+                self.auth
+                    .set_managed_host_auth_detailed(self.auth_sink(), request, signer)
+                    .await
+            }
+        };
         match result {
             Ok(snapshot) => {
                 self.persisted_auth.persist_restored(&snapshot, &persisted);

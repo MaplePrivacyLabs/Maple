@@ -30,6 +30,7 @@ use std::{
 };
 
 mod presentation;
+mod sandbox;
 #[cfg(test)]
 mod tests;
 
@@ -659,6 +660,7 @@ pub struct RemoteScreen {
     install_confirmation: Option<InstallConfirmation>,
     /// One overflow menu per paired computer, keyed by its endpoint.
     popup: Popup<RemoteScreen, String>,
+    sandbox: sandbox::SandboxUiState,
     bridges: RefCell<Vec<gpui::Task<()>>>,
 }
 impl EventEmitter<ComputersChanged> for RemoteScreen {}
@@ -718,9 +720,13 @@ impl RemoteScreen {
             next_update_generation: 0,
             install_confirmation: None,
             popup: Popup::new(|this| &mut this.popup, cx),
+            sandbox: sandbox::SandboxUiState::new(cx),
             bridges: RefCell::new(Vec::new()),
         };
         screen.refresh(false, cx);
+        if screen.active {
+            screen.check_cloud_computers_flag(false, cx);
+        }
         let timer = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
@@ -738,10 +744,12 @@ impl RemoteScreen {
                                 "Pairing code expired. Show a new code when you are ready.".into(),
                             );
                         }
-                        if counting {
+                        let now = Instant::now();
+                        let expired_sandbox_notice = screen.sandbox.tick(now);
+                        if counting || expired_sandbox_notice {
                             cx.notify();
                         }
-                        screen.follow_installs(Instant::now(), cx);
+                        screen.follow_installs(now, cx);
                     })
                     .is_err()
                 {
@@ -771,6 +779,13 @@ impl RemoteScreen {
         self.active = active;
         if active {
             self.refresh_peer_versions(cx);
+            if self.sandbox.is_enabled() {
+                if !self.sandbox.loaded {
+                    self.refresh_sandboxes(cx);
+                }
+            } else {
+                self.check_cloud_computers_flag(false, cx);
+            }
         } else {
             self.install_confirmation = None;
         }
@@ -1405,6 +1420,7 @@ impl RemoteScreen {
         if discover {
             self.clear_selection(cx);
             self.notice = None;
+            self.check_cloud_computers_flag(true, cx);
         }
         self.error = None;
         let backend = self.backend.clone();
@@ -1575,8 +1591,15 @@ impl Render for RemoteScreen {
             )
             .child(self.render_this_computer(cx))
             .child(self.render_discovery(cx))
+            .when(self.sandbox.is_enabled(), |view| {
+                view.child(self.render_cloud_sandboxes(window, cx))
+            })
             .when(
-                self.status.as_ref().is_some_and(|s| !s.peers.is_empty()),
+                self.status.as_ref().is_some_and(|s| {
+                    s.peers
+                        .keys()
+                        .any(|key| !self.sandbox.is_managed_endpoint(key))
+                }),
                 |view| view.child(self.render_paired(window, cx)),
             )
     }
@@ -1908,6 +1931,7 @@ impl RemoteScreen {
                 self.status
                     .iter()
                     .flat_map(|status| status.peers.iter())
+                    .filter(|(key, _)| !self.sandbox.is_managed_endpoint(key))
                     .map(|(key, peer)| self.render_computer(key, peer, window, cx)),
             )
     }

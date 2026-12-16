@@ -15,7 +15,11 @@ use zeroize::Zeroizing;
 use super::{AccountId, Durability, Store, StoreError, StoreResult, tasks};
 
 mod oauth;
+mod sandbox;
 pub use oauth::McpOAuthCredentials;
+pub use sandbox::{
+    SandboxProviderCredentials, SandboxProviderKind, SandboxProviderResource, SandboxResourceUpsert,
+};
 
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
 // Match the host's bounded 160 MiB request envelope, which admits image-heavy
@@ -92,11 +96,39 @@ pub struct CredentialTokens {
     pub refresh_token: Option<SecretString>,
 }
 
+/// Whether persisted OpenSecret tokens belong to an ordinary user session or
+/// a headless managed cloud sandbox host (`managed_work_host` audience + PoP).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialAuthKind {
+    #[default]
+    User,
+    ManagedWorkHost,
+}
+
+impl CredentialAuthKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::ManagedWorkHost => "managed_work_host",
+        }
+    }
+
+    pub fn parse(value: &str) -> StoreResult<Self> {
+        match value {
+            "user" => Ok(Self::User),
+            "managed_work_host" => Ok(Self::ManagedWorkHost),
+            _ => Err(StoreError::InvalidData),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct StoredCredentials {
     pub owner: CredentialOwner,
     pub user_id: String,
     pub api_url: String,
+    pub auth_kind: CredentialAuthKind,
     pub tokens: CredentialTokens,
     pub updated_ms: i64,
 }
@@ -318,21 +350,22 @@ impl Store {
                 if !matches { return Err(StoreError::Conflict); }
             }
             let record = tx.query_row(
-                "SELECT c.account_id,c.session_id,c.revision,a.user_id,c.api_url,c.access_token,c.refresh_token,c.updated_ms \
+                "SELECT c.account_id,c.session_id,c.revision,a.user_id,c.api_url,c.auth_kind,c.access_token,c.refresh_token,c.updated_ms \
                  FROM credentials c JOIN accounts a ON a.id=c.account_id \
                  WHERE c.slot=1 AND c.api_url=?1 AND ((?2 IS NULL AND a.deleting_ms IS NULL AND a.deletion_phase IS NULL) \
                  OR (a.id=?2 AND a.deletion_phase='pending_server' AND a.deletion_generation=?3 AND a.deleting_ms IS NOT NULL))",
                 params![api_url,pending.map(|(account,_)|account.0),pending.map(|(_,generation)|generation)], |row| {
                     Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?,
-                        row.get::<_, String>(3)?,row.get::<_, String>(4)?,Zeroizing::new(row.get::<_, Vec<u8>>(5)?),
-                        Zeroizing::new(row.get::<_, Vec<u8>>(6)?),row.get::<_, i64>(7)?))
+                        row.get::<_, String>(3)?,row.get::<_, String>(4)?,row.get::<_, String>(5)?,
+                        Zeroizing::new(row.get::<_, Vec<u8>>(6)?),
+                        Zeroizing::new(row.get::<_, Vec<u8>>(7)?),row.get::<_, i64>(8)?))
                 },
             ).optional()?;
-            record.map(|(account,session_id,revision,user_id,api_url,access,refresh,updated_ms)| {
+            record.map(|(account,session_id,revision,user_id,api_url,auth_kind,access,refresh,updated_ms)| {
                 Ok(StoredCredentials {
                     owner: CredentialOwner { account: AccountId(account), session_id,
                         revision: revision.try_into().map_err(|_| StoreError::InvalidData)? },
-                    user_id, api_url, tokens: CredentialTokens {
+                    user_id, api_url, auth_kind: CredentialAuthKind::parse(&auth_kind)?, tokens: CredentialTokens {
                         access_token: secret_from_owned_bytes(access)?, refresh_token: if refresh.is_empty() { None } else { Some(secret_from_owned_bytes(refresh)?) },
                     }, updated_ms,
                 })
@@ -353,9 +386,35 @@ impl Store {
         tokens: &CredentialTokens,
         updated_ms: i64,
     ) -> StoreResult<CredentialOwner> {
+        self.replace_credentials_with_kind(
+            expected,
+            account,
+            api_url,
+            CredentialAuthKind::User,
+            session_id,
+            revision,
+            tokens,
+            updated_ms,
+        )
+    }
+
+    /// Install a validated sign-in with an explicit auth kind (`user` or `managed_work_host`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn replace_credentials_with_kind(
+        &self,
+        expected: Option<&CredentialOwner>,
+        account: AccountId,
+        api_url: &str,
+        auth_kind: CredentialAuthKind,
+        session_id: &str,
+        revision: u64,
+        tokens: &CredentialTokens,
+        updated_ms: i64,
+    ) -> StoreResult<CredentialOwner> {
         let replacement = CredentialReplacement {
             account,
             api_url,
+            auth_kind,
             session_id,
             revision,
             tokens,
@@ -402,6 +461,7 @@ impl Store {
         let replacement = CredentialReplacement {
             account: expected.account,
             api_url,
+            auth_kind: CredentialAuthKind::User,
             session_id,
             revision,
             tokens,
@@ -603,6 +663,7 @@ fn secret_from_owned_bytes(mut bytes: Zeroizing<Vec<u8>>) -> StoreResult<SecretS
 struct CredentialReplacement<'a> {
     account: AccountId,
     api_url: &'a str,
+    auth_kind: CredentialAuthKind,
     session_id: &'a str,
     revision: u64,
     tokens: &'a CredentialTokens,
@@ -627,6 +688,7 @@ fn replace_credentials_tx(
     let CredentialReplacement {
         account,
         api_url,
+        auth_kind,
         session_id,
         revision,
         tokens,
@@ -648,8 +710,8 @@ fn replace_credentials_tx(
         && current.session_id == *session_id
         && *revision == current.revision
     {
-        let identical: bool = tx.query_row("SELECT api_url=?1 AND access_token=?2 AND refresh_token=?3 FROM credentials WHERE slot=1",
-            params![api_url,tokens.access_token.expose().as_bytes(),refresh_token_bytes(tokens)],|row|row.get(0))?;
+        let identical: bool = tx.query_row("SELECT api_url=?1 AND auth_kind=?2 AND access_token=?3 AND refresh_token=?4 FROM credentials WHERE slot=1",
+            params![api_url,auth_kind.as_str(),tokens.access_token.expose().as_bytes(),refresh_token_bytes(tokens)],|row|row.get(0))?;
         return if identical {
             Ok(current.clone())
         } else {
@@ -657,11 +719,11 @@ fn replace_credentials_tx(
         };
     }
     tx.execute(
-        "INSERT INTO credentials(slot,account_id,api_url,session_id,revision,access_token,refresh_token,updated_ms) \
-         VALUES (1,?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(slot) DO UPDATE SET \
-         account_id=excluded.account_id,api_url=excluded.api_url,session_id=excluded.session_id,revision=excluded.revision,\
+        "INSERT INTO credentials(slot,account_id,api_url,auth_kind,session_id,revision,access_token,refresh_token,updated_ms) \
+         VALUES (1,?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(slot) DO UPDATE SET \
+         account_id=excluded.account_id,api_url=excluded.api_url,auth_kind=excluded.auth_kind,session_id=excluded.session_id,revision=excluded.revision,\
          access_token=excluded.access_token,refresh_token=excluded.refresh_token,updated_ms=excluded.updated_ms",
-        params![account.0,api_url,session_id,revision_i64(*revision)?,tokens.access_token.expose().as_bytes(),
+        params![account.0,api_url,auth_kind.as_str(),session_id,revision_i64(*revision)?,tokens.access_token.expose().as_bytes(),
             refresh_token_bytes(tokens),updated_ms],
     )?;
     Ok(CredentialOwner {
