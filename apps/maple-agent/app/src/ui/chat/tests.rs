@@ -15322,6 +15322,74 @@ mod state_tests {
         });
     }
 
+    /// A reply still empty when older history drops it from the window
+    /// was not read there: its first text, arriving below, counts once
+    /// across its later chunks and its save.
+    #[gpui::test]
+    fn test_a_reply_that_left_the_window_empty_counts_its_first_text(cx: &mut TestAppContext) {
+        let live = maple_agent::agent::AgentLiveRowIdentity {
+            run_id: "run".to_string(),
+            occurrence: 1,
+        };
+        let chunk = |text: &str| AgentTimelineItem {
+            live: Some(live.clone()),
+            merge: "append".to_string(),
+            ..assistant("streamed", text)
+        };
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.selected_session = Some("s1".to_string());
+            chat.replace_timeline(long_timeline());
+        });
+        cx.update(|_, app| app.set_reduce_motion(true));
+        chat.update(cx, |chat, cx| {
+            chat.apply_incoming_item("s1", chunk(""), cx);
+        });
+        redraw_chat(&chat, cx);
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, cx| {
+            // Older history fills the window past its bound, which drops
+            // its two newest rows, the empty reply among them.
+            let anchor = chat.scroll_anchor();
+            let extra = crate::ui::chat::paging::MAX_ROWS + 2 - chat.timeline.len();
+            let mut older: Vec<_> = (0..extra)
+                .map(|i| item(&format!("older{i}"), "message", Some("Older")))
+                .collect();
+            older.append(&mut chat.timeline);
+            chat.timeline = older;
+            chat.bound_transcript_window(false);
+            chat.rebuild_window(anchor);
+            assert!(chat.pages.after);
+            assert!(!chat.timeline_index.contains_key("streamed"));
+            assert_eq!(chat.floating.unseen, 0);
+            chat.apply_incoming_item("s1", chunk("Hello"), cx);
+            assert_eq!(chat.floating.unseen, 1, "its first text, below, counts");
+            chat.apply_incoming_item("s1", chunk(" there"), cx);
+            assert_eq!(chat.floating.unseen, 1, "its next chunk is the same reply");
+            let mut saved = assistant("saved", "Hello there");
+            saved.live = Some(live.clone());
+            saved.persisted = Some(maple_agent::agent::AgentPersistedRowIdentity {
+                task_id: "s1".to_string(),
+                rows_epoch: 1,
+                row_seq: 500,
+                update_seq: 1,
+            });
+            chat.apply_incoming_item("s1", saved, cx);
+            assert_eq!(chat.floating.unseen, 1, "and so is its save");
+        });
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| {
+            assert_eq!(
+                chat.jump_state(),
+                crate::ui::chat::jump::Jump::New {
+                    count: 1,
+                    running: false,
+                }
+            );
+        });
+    }
+
     /// A run that ends as the next begins, in one batch of events, leaves
     /// the button Working: "Maple is working" is still said for the new run.
     #[gpui::test]

@@ -402,10 +402,11 @@ impl Floating {
         }
     }
 
-    /// A row left the bottom of the window for older history: it was read
-    /// or counted there, so its later chunks or its save are not new.
+    /// A row left the bottom of the window for older history: a reply with
+    /// text was read or counted there, so its later chunks or its save are
+    /// not new. One still empty was neither: its first text counts.
     pub(super) fn note_left_below(&mut self, item: &AgentTimelineItem) {
-        if is_reply(item) {
+        if shows_reply(item) {
             self.account_for(item);
         }
     }
