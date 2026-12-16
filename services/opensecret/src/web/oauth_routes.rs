@@ -1,5 +1,6 @@
 use crate::apple_signin::{generate_apple_client_secret, validate_apple_native_token};
 use crate::client_app::ClientApp;
+use crate::http_client::{read_body_limited, BodyReadError};
 use crate::log_redaction::JsonErrorSummary;
 #[cfg(test)]
 use crate::models::oauth::NewUserOAuthConnection;
@@ -41,9 +42,28 @@ use oauth2::{
 use reqwest::header::AUTHORIZATION;
 use secp256k1::SecretKey;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 use tracing::{debug, error};
 use uuid::Uuid;
+
+const OAUTH_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const OAUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_OAUTH_RESPONSE_BYTES: usize = 256 * 1024;
+
+static OAUTH_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    crate::http_client::client_builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .connect_timeout(OAUTH_CONNECT_TIMEOUT)
+        .timeout(OAUTH_REQUEST_TIMEOUT)
+        .build()
+        .expect("failed to build OAuth HTTP client")
+});
+
+fn oauth_http_client() -> reqwest::Client {
+    OAUTH_HTTP_CLIENT.clone()
+}
 
 pub fn router(app_state: Arc<AppState>) -> Router {
     Router::new()
@@ -642,8 +662,7 @@ pub async fn oauth_callback(
         // Perform the token exchange
         let token_url = "https://appleid.apple.com/auth/token";
 
-        // Let's try a custom approach matching your successful Postman request
-        let client = crate::http_client::client();
+        let client = oauth_http_client();
 
         // Get the parameters from the OAuth client
         let client_id = oauth_client.client_id().as_str();
@@ -778,20 +797,23 @@ pub async fn oauth_callback(
             return Err(ApiError::InternalServerError);
         }
 
-        // Parse the successful response
-        let token_json = response.text().await.map_err(|_| {
-            error!("Failed to read Apple token response");
-            ApiError::InternalServerError
-        })?;
+        // Parse the successful response with a bounded reader
+        let token_bytes = read_body_limited(response, MAX_OAUTH_RESPONSE_BYTES)
+            .await
+            .map_err(|_| {
+                error!("Failed to read Apple token response");
+                ApiError::InternalServerError
+            })?;
 
         // Parse the JSON using our custom AppleTokenResponse struct
-        let apple_token: AppleTokenResponse = serde_json::from_str(&token_json).map_err(|e| {
-            error!(
-                "Failed to parse Apple token response: {}",
-                JsonErrorSummary(&e)
-            );
-            ApiError::InternalServerError
-        })?;
+        let apple_token: AppleTokenResponse =
+            serde_json::from_slice(&token_bytes).map_err(|e| {
+                error!(
+                    "Failed to parse Apple token response: {}",
+                    JsonErrorSummary(&e)
+                );
+                ApiError::InternalServerError
+            })?;
 
         debug!("Successfully parsed Apple token response");
 
@@ -804,16 +826,8 @@ pub async fn oauth_callback(
         // Return both the token and the ID token
         (token, Some(id_token))
     } else {
-        // For other providers, use the standard OAuth client
-        let http_client = crate::http_client::client_builder()
-            // OAuth token endpoints must not follow redirects: doing so could
-            // send client credentials to an attacker-controlled destination.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| {
-                error!("Failed to build OAuth HTTP client");
-                ApiError::InternalServerError
-            })?;
+        // For other providers, use the shared hardened OAuth client
+        let http_client = oauth_http_client();
         // The code is exchanged only with this session's PKCE verifier.
         let exchange = oauth_client
             .exchange_code(AuthorizationCode::new(callback_request.code.clone()))
@@ -828,14 +842,18 @@ pub async fn oauth_callback(
                     for (name, value) in request.headers() {
                         builder = builder.header(name, value);
                     }
-                    let response = builder.body(request.into_body()).send().await?;
+                    let response = builder
+                        .body(request.into_body())
+                        .send()
+                        .await
+                        .map_err(BodyReadError::Transport)?;
                     let status = response.status();
                     let headers = response.headers().clone();
-                    let body = response.bytes().await?.to_vec();
+                    let body = read_body_limited(response, MAX_OAUTH_RESPONSE_BYTES).await?;
                     let mut http_response = oauth2::http::Response::new(body);
                     *http_response.status_mut() = status;
                     *http_response.headers_mut() = headers;
-                    Ok::<oauth2::HttpResponse, reqwest::Error>(http_response)
+                    Ok::<oauth2::HttpResponse, BodyReadError>(http_response)
                 }
             })
             .await
@@ -1019,8 +1037,20 @@ async fn fetch_github_user(
     access_token: &str,
     github_provider: &GithubProvider,
 ) -> Result<GithubUser, ApiError> {
-    let client = crate::http_client::client();
-    let user_url = &github_provider.user_info_url;
+    fetch_github_user_from_urls(
+        access_token,
+        &github_provider.user_info_url,
+        "https://api.github.com/user/emails",
+    )
+    .await
+}
+
+async fn fetch_github_user_from_urls(
+    access_token: &str,
+    user_url: &str,
+    emails_url: &str,
+) -> Result<GithubUser, ApiError> {
+    let client = oauth_http_client();
 
     debug!("Sending request to GitHub API");
     let response = client
@@ -1046,12 +1076,14 @@ async fn fetch_github_user(
         return Err(ApiError::InternalServerError);
     }
 
-    let user_body = response.text().await.map_err(|_| {
-        error!("Failed to read GitHub user response body");
-        ApiError::InternalServerError
-    })?;
+    let user_body = read_body_limited(response, MAX_OAUTH_RESPONSE_BYTES)
+        .await
+        .map_err(|_| {
+            error!("Failed to read GitHub user response body");
+            ApiError::InternalServerError
+        })?;
 
-    let mut github_user: GithubUser = serde_json::from_str(&user_body).map_err(|e| {
+    let mut github_user: GithubUser = serde_json::from_slice(&user_body).map_err(|e| {
         error!("Failed to parse GitHub user JSON: {}", JsonErrorSummary(&e));
         ApiError::InternalServerError
     })?;
@@ -1060,7 +1092,6 @@ async fn fetch_github_user(
     // the separate email lookup fails: only an existing linked subject can
     // sign in without an email; new accounts require a verified address.
     github_user.email = None;
-    let emails_url = "https://api.github.com/user/emails";
     debug!("Fetching GitHub user emails");
     let emails_response = match client
         .get(emails_url)
@@ -1087,7 +1118,7 @@ async fn fetch_github_user(
         return Ok(github_user);
     }
 
-    let emails_body = match emails_response.text().await {
+    let emails_body = match read_body_limited(emails_response, MAX_OAUTH_RESPONSE_BYTES).await {
         Ok(body) => body,
         Err(_) => {
             error!("Failed to read GitHub emails response body");
@@ -1095,7 +1126,7 @@ async fn fetch_github_user(
         }
     };
 
-    let emails: Vec<GithubEmail> = match serde_json::from_str(&emails_body) {
+    let emails: Vec<GithubEmail> = match serde_json::from_slice(&emails_body) {
         Ok(emails) => emails,
         Err(e) => {
             error!(
@@ -1135,8 +1166,23 @@ async fn fetch_google_user(
     access_token: &str,
     google_provider: &GoogleProvider,
 ) -> Result<GoogleUser, ApiError> {
-    let client = crate::http_client::client();
-    let user_url = &google_provider.user_info_url;
+    let google_user =
+        fetch_google_user_from_url(access_token, &google_provider.user_info_url).await?;
+
+    // Ensure email is present and verified
+    if google_user.email.is_empty() || !google_user.email_verified {
+        error!("Google user email is not present or not verified");
+        return Err(ApiError::BadRequest);
+    }
+
+    Ok(google_user)
+}
+
+async fn fetch_google_user_from_url(
+    access_token: &str,
+    user_url: &str,
+) -> Result<GoogleUser, ApiError> {
+    let client = oauth_http_client();
 
     debug!("Sending request to Google API");
     let response = client
@@ -1155,16 +1201,17 @@ async fn fetch_google_user(
         return Err(ApiError::InternalServerError);
     }
 
-    let google_user: GoogleUser = response.json().await.map_err(|_| {
+    let body = read_body_limited(response, MAX_OAUTH_RESPONSE_BYTES)
+        .await
+        .map_err(|_| {
+            error!("Failed to read Google user response body");
+            ApiError::InternalServerError
+        })?;
+
+    let google_user: GoogleUser = serde_json::from_slice(&body).map_err(|_| {
         error!("Failed to parse Google user JSON");
         ApiError::InternalServerError
     })?;
-
-    // Ensure email is present and verified
-    if google_user.email.is_empty() || !google_user.email_verified {
-        error!("Google user email is not present or not verified");
-        return Err(ApiError::BadRequest);
-    }
 
     Ok(google_user)
 }
@@ -2087,5 +2134,170 @@ mod tests {
             .expect("test OAuth seed wrap should insert");
 
         user
+    }
+
+    #[tokio::test]
+    async fn oauth_http_client_refuses_redirects_and_bounds_userinfo_responses() {
+        use axum::{
+            http::{header, StatusCode},
+            routing::get,
+            Router,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let valid_google = r#"{"sub":"google-123","email":"user@example.com","email_verified":true,"name":"Test"}"#;
+        let oversized_google = format!(
+            "{}{}",
+            " ".repeat(MAX_OAUTH_RESPONSE_BYTES + 1 - valid_google.len()),
+            valid_google
+        );
+        assert!(oversized_google.len() > MAX_OAUTH_RESPONSE_BYTES);
+        assert!(serde_json::from_str::<GoogleUser>(&oversized_google).is_ok());
+
+        let valid_github = r#"{"id":42,"login":"octo","name":"Octo","email":"public@example.com"}"#;
+        let oversized_github = format!(
+            "{}{}",
+            " ".repeat(MAX_OAUTH_RESPONSE_BYTES + 1 - valid_github.len()),
+            valid_github
+        );
+        assert!(oversized_github.len() > MAX_OAUTH_RESPONSE_BYTES);
+        assert!(serde_json::from_str::<GithubUser>(&oversized_github).is_ok());
+
+        let valid_emails = r#"[{"email":"verified@example.com","primary":true,"verified":true}]"#;
+        let oversized_emails = format!(
+            "{}{}",
+            " ".repeat(MAX_OAUTH_RESPONSE_BYTES + 1 - valid_emails.len()),
+            valid_emails
+        );
+        assert!(oversized_emails.len() > MAX_OAUTH_RESPONSE_BYTES);
+        assert!(serde_json::from_str::<Vec<GithubEmail>>(&oversized_emails).is_ok());
+
+        let stolen_hits = Arc::new(AtomicUsize::new(0));
+        let hits = stolen_hits.clone();
+        let app = Router::new()
+            .route(
+                "/redirect",
+                get(|| async { (StatusCode::FOUND, [(header::LOCATION, "/stolen")]) }),
+            )
+            .route(
+                "/stolen",
+                get(move || {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    async { StatusCode::OK }
+                }),
+            )
+            .route(
+                "/google-ok",
+                get(move || async move { (StatusCode::OK, valid_google) }),
+            )
+            .route(
+                "/google-big",
+                get(move || {
+                    let body = oversized_google.clone();
+                    async move { (StatusCode::OK, body) }
+                }),
+            )
+            .route(
+                "/github-ok",
+                get(move || async move { (StatusCode::OK, valid_github) }),
+            )
+            .route(
+                "/github-big",
+                get(move || {
+                    let body = oversized_github.clone();
+                    async move { (StatusCode::OK, body) }
+                }),
+            )
+            .route(
+                "/github-emails-ok",
+                get(move || async move { (StatusCode::OK, valid_emails) }),
+            )
+            .route(
+                "/github-emails-big",
+                get(move || {
+                    let body = oversized_emails.clone();
+                    async move { (StatusCode::OK, body) }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // Shared OAuth client never follows redirects with bearer/token credentials.
+        let redirect_resp = oauth_http_client()
+            .get(format!("http://{address}/redirect"))
+            .header(AUTHORIZATION, "Bearer secret-oauth-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(redirect_resp.status(), StatusCode::FOUND);
+
+        // Google userinfo: accepts valid payload, rejects redirects and valid oversized JSON.
+        let google_ok =
+            fetch_google_user_from_url("secret-token", &format!("http://{address}/google-ok"))
+                .await
+                .unwrap();
+        assert_eq!(google_ok.sub, "google-123");
+        assert!(matches!(
+            fetch_google_user_from_url("secret-token", &format!("http://{address}/redirect")).await,
+            Err(ApiError::InternalServerError)
+        ));
+        assert!(matches!(
+            fetch_google_user_from_url("secret-token", &format!("http://{address}/google-big"))
+                .await,
+            Err(ApiError::InternalServerError)
+        ));
+
+        // GitHub userinfo: rejects redirects and valid oversized profile JSON;
+        // preserves linked-account fallback (`email: None`) on redirected or
+        // oversized `/user/emails` responses while verifying normal emails.
+        assert!(matches!(
+            fetch_github_user_from_urls(
+                "secret-token",
+                &format!("http://{address}/redirect"),
+                &format!("http://{address}/github-emails-ok"),
+            )
+            .await,
+            Err(ApiError::InternalServerError)
+        ));
+        assert!(matches!(
+            fetch_github_user_from_urls(
+                "secret-token",
+                &format!("http://{address}/github-big"),
+                &format!("http://{address}/github-emails-ok"),
+            )
+            .await,
+            Err(ApiError::InternalServerError)
+        ));
+        let github_ok = fetch_github_user_from_urls(
+            "secret-token",
+            &format!("http://{address}/github-ok"),
+            &format!("http://{address}/github-emails-ok"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(github_ok.email.as_deref(), Some("verified@example.com"));
+
+        let github_emails_redirect = fetch_github_user_from_urls(
+            "secret-token",
+            &format!("http://{address}/github-ok"),
+            &format!("http://{address}/redirect"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(github_emails_redirect.email, None);
+
+        let github_emails_big = fetch_github_user_from_urls(
+            "secret-token",
+            &format!("http://{address}/github-ok"),
+            &format!("http://{address}/github-emails-big"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(github_emails_big.email, None);
+
+        assert_eq!(stolen_hits.load(Ordering::SeqCst), 0);
+        server.abort();
     }
 }

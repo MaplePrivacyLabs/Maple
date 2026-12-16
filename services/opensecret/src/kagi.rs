@@ -179,6 +179,8 @@ impl KagiClient {
 
         let base_url = Url::parse(&format!("{}/", base_url.trim_end_matches('/')))?;
         let client = crate::http_client::client_builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(KAGI_REQUEST_TIMEOUT)
             .pool_max_idle_per_host(100)
@@ -1014,5 +1016,52 @@ mod tests {
         assert!(display.contains("HTTP 400"));
         assert!(display.contains("safe-trace"));
         assert!(!display.contains("private query"));
+    }
+
+    #[tokio::test]
+    async fn kagi_client_does_not_follow_redirects_with_api_key() {
+        use axum::{http::header as axum_header, routing::post, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let stolen_hits = Arc::new(AtomicUsize::new(0));
+        let hits = stolen_hits.clone();
+        let app = Router::new()
+            .route(
+                "/search",
+                post(|| async {
+                    (
+                        StatusCode::TEMPORARY_REDIRECT,
+                        [(axum_header::LOCATION, "/stolen")],
+                        "redirect",
+                    )
+                }),
+            )
+            .route(
+                "/stolen",
+                post(move || {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    async { StatusCode::OK }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = KagiClient::new_with_base_url_for_test(
+            "secret-kagi-key".into(),
+            &format!("http://{address}"),
+        )
+        .unwrap();
+        let err = client.search("privacy").await.unwrap_err();
+        assert!(matches!(
+            err,
+            KagiError::Api {
+                status: StatusCode::TEMPORARY_REDIRECT,
+                ..
+            }
+        ));
+        assert_eq!(stolen_hits.load(Ordering::SeqCst), 0);
+        server.abort();
     }
 }
