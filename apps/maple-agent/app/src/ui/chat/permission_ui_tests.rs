@@ -615,3 +615,117 @@ fn non_terminal_host_disconnect_never_wedges_or_says_reopen_maple(cx: &mut TestA
         assert!(this.connection_ended());
     });
 }
+
+/// Fail-safe uncertainty: even an uncoded transport error on
+/// `update_task_settings` must trigger conditional revision retirement
+/// (`resolve_task_settings_change`) rather than clearing pending state.
+#[gpui::test]
+fn uncoded_transport_error_on_mode_change_triggers_conditional_retirement(cx: &mut TestAppContext) {
+    let host = SettingsHost::new();
+    let (chat, cx) = open_settings_window(host.backend.clone(), cx, |this, _| {
+        this.sessions = vec![task_row("s1", AgentPermissionMode::ReadOnly, 1)];
+        this.settings_store
+            .observe_snapshot("s1", snap("inc-1", 1, AgentPermissionMode::ReadOnly));
+        this.sync_displayed_permission_mode();
+    });
+
+    chat.update(cx, |this, cx| {
+        this.set_permission_mode(AgentPermissionMode::FullAccess, cx);
+    });
+    wait_for(cx, "update dispatched", |_| {
+        host.calls("update_task_settings").len() == 1
+    });
+    let call = host.calls("update_task_settings")[0].clone();
+    // Reply with an uncoded stream/transport error (just like a dropped QUIC reply).
+    host.reply(&call, Err("Remote transfer stopped making progress".into()));
+
+    wait_for(cx, "retirement issued on uncoded transport error", |_| {
+        host.calls("resolve_task_settings_change").len() == 1
+    });
+    let retire = host.calls("resolve_task_settings_change")[0].clone();
+    assert_eq!(retire.params[1]["lostBaseRevision"], json!(1));
+}
+
+/// Editing a queued message when the composer already holds a stashed draft
+/// must defer restoring the stashed draft until `Admitted` so a `Rejected`
+/// response restores the queue edit cleanly instead of losing it in KeepRetained.
+#[gpui::test]
+fn queue_edit_with_stashed_draft_restores_edit_on_rejected_and_stashed_draft_on_admitted(
+    cx: &mut TestAppContext,
+) {
+    let host = SettingsHost::new();
+    let (chat, cx) = open_settings_window(host.backend.clone(), cx, |this, cx| {
+        this.sessions = vec![task_row("s1", AgentPermissionMode::Auto, 1)];
+        this.settings_store
+            .observe_snapshot("s1", snap("inc-1", 1, AgentPermissionMode::Auto));
+        this.sync_displayed_permission_mode();
+        this.active_runs.insert("s1".into(), "run-1".into());
+        this.set_queue(vec![AgentQueuedMessage {
+            queue_id: "q-1".into(),
+            message_id: "m-1".into(),
+            session_id: "s1".into(),
+            text: "old queued".into(),
+            attachments: Vec::new(),
+            created_ms: 1,
+        }]);
+        this.queue_edit = Some(QueueEdit {
+            queue_id: "q-1".into(),
+            draft: "stashed composer draft".into(),
+        });
+        this.composer
+            .clone()
+            .unwrap()
+            .update(cx, |input, cx| input.set_text("edited queued text", cx));
+    });
+
+    // Submit the queue edit through the REAL dispatch path.
+    chat.update(cx, |this, cx| {
+        this.send_inner(cx);
+        // While awaiting admission, composer is empty (stashed draft deferred).
+        assert_eq!(this.composer_text(cx).as_deref(), Some(""));
+    });
+    wait_for(cx, "queue edit send_message", |_| {
+        host.calls("send_message").len() == 1
+    });
+    let call1 = host.calls("send_message")[0].clone();
+
+    // Host rejects due to settings mismatch -> queue edit AND stashed draft restore!
+    let rejected = AgentSendDecision::Rejected {
+        reason: SendRejectionReason::SettingsMismatch,
+        current: snap("inc-1", 2, AgentPermissionMode::ReadOnly),
+    };
+    host.reply(&call1, Ok(serde_json::to_value(rejected).unwrap()));
+
+    wait_for(cx, "queue edit restored", |cx| {
+        chat.read_with(cx, |this, _| this.queue_edit.is_some())
+    });
+    chat.update(cx, |this, cx| {
+        assert_eq!(
+            this.composer_text(cx).as_deref(),
+            Some("edited queued text")
+        );
+        assert_eq!(
+            this.queue_edit.as_ref().map(|e| e.draft.as_str()),
+            Some("stashed composer draft")
+        );
+        // Now re-submit against rev 2 -> Admitted restores the stashed draft!
+        this.send_inner(cx);
+    });
+    wait_for(cx, "second queue edit send_message", |_| {
+        host.calls("send_message").len() == 2
+    });
+    let call2 = host.calls("send_message")[1].clone();
+    assert_eq!(call2.params[1]["expectedSettings"]["revision"], json!(2));
+    let admitted = AgentSendDecision::Admitted {
+        run_id: "run-1".into(),
+        disposition: maple_agent::agent::SendDisposition::UpdatedQueued,
+        queue_id: Some("q-1".into()),
+    };
+    host.reply(&call2, Ok(serde_json::to_value(admitted).unwrap()));
+
+    wait_for(cx, "stashed draft restored after admission", |cx| {
+        chat.update(cx, |this, cx| {
+            this.composer_text(cx).as_deref() == Some("stashed composer draft")
+        })
+    });
+}

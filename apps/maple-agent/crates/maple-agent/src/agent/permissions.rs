@@ -263,13 +263,6 @@ impl TaskGate {
         }
     }
 
-    /// The task's current permission mode when the gate has been seeded, or
-    /// `None` if uninitialized (used by background queue promotion in synthetic
-    /// tests that bypass normal task load/send).
-    pub(in crate::agent) async fn initialized_mode(&self) -> Option<AgentPermissionMode> {
-        self.0.read().await.as_ref().map(|state| state.mode)
-    }
-
     #[cfg(test)]
     pub(in crate::agent) async fn set_mode(&self, mode: AgentPermissionMode) {
         let mut guard = self.0.write().await;

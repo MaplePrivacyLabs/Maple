@@ -3498,6 +3498,12 @@ async fn dispatch_receipt(
         .map_err(HostFailure::from)?;
         return Ok(value);
     }
+    if request.method == "set_session_permission_mode" {
+        return Err(HostFailure::new(
+            "remote-update-required",
+            "Legacy permission mode updates are retired; use update_task_settings instead.",
+        ));
+    }
     if request.method != "send_message" {
         return if remote_guarded {
             backend::dispatch_remote_inner_presented(backend, request).await

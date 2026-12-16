@@ -93,6 +93,9 @@ struct Outgoing {
     /// timeline does not show. It is never a chip the user sees, and goes
     /// to the model on its own.
     hidden: Option<&'static str>,
+    /// Permission mode active when this message was queued (preserved across
+    /// cancellation requeue so widening checks cannot be bypassed).
+    enqueued_mode: Option<AgentPermissionMode>,
 }
 
 impl Outgoing {
@@ -581,6 +584,7 @@ impl Chip {
             attachments: self.message.attachments,
             images: self.images,
             hidden: self.hidden,
+            enqueued_mode: self.enqueued_mode,
         }
     }
 }
@@ -945,8 +949,10 @@ async fn join_tasks(mut tasks: Vec<tokio::task::JoinHandle<()>>, timeout: Durati
 struct NewRun {
     run_id: String,
     prompts: Vec<Outgoing>,
-    /// Chips the run sends; they leave the queue once it starts.
-    consumed: Vec<String>,
+    /// Chips atomically reserved from the queue at registration; published as
+    /// removed when the run launches, or restored if startup fails.
+    consumed_chips: Vec<Chip>,
+    consumed_snapshot: Option<AgentDesktopQueueSnapshot>,
     stopped: CancellationToken,
     receiver: mpsc::Receiver<AgentRunEvent>,
     events: RunEvents,
@@ -961,6 +967,8 @@ enum Plan {
     Start(NewRun),
     /// The task's run is ending; try again once it has.
     Wait,
+    /// Admission was rejected because queued work would run under widened permissions.
+    Rejected(SendRejectionReason, TaskSettingsSnapshot),
 }
 
 enum TakeChips {
@@ -1539,10 +1547,14 @@ impl AgentRuntime {
                         });
                     }
                 }
+                let live_snapshot = live.snapshot();
                 let live_mode = Some(live.mode);
-                self.plan_desktop_send(&request, &message, live_mode)?
+                self.plan_desktop_send(&request, &message, live_mode, Some(&live_snapshot))?
             };
             match plan {
+                Plan::Rejected(reason, current) => {
+                    return Ok(AgentSendOutcome::Rejected { reason, current });
+                }
                 Plan::Joined(handle, disposition) => {
                     let queue_id = handle.queued.as_ref().map(|item| item.queue_id.clone());
                     return Ok(AgentSendOutcome::Admitted {
@@ -1606,6 +1618,7 @@ impl AgentRuntime {
             attachments,
             images,
             hidden: None,
+            enqueued_mode: None,
         })
     }
 
@@ -1616,6 +1629,7 @@ impl AgentRuntime {
         request: &AgentSendMessageRequest,
         message: &Outgoing,
         live_mode: Option<AgentPermissionMode>,
+        live_snapshot: Option<&TaskSettingsSnapshot>,
     ) -> Result<Plan, String> {
         let text = message.text.as_str();
         let session_id = request.session_id.as_str();
@@ -1673,7 +1687,9 @@ impl AgentRuntime {
                         steered.extend(items.into_iter().map(Chip::outgoing));
                         Some(snapshot)
                     } else {
-                        steered.push(message.clone());
+                        let mut steered_msg = message.clone();
+                        steered_msg.enqueued_mode = live_mode;
+                        steered.push(steered_msg);
                         None
                     };
                     let run = state.runs.get_mut(&run_id).expect("the run was just found");
@@ -1722,6 +1738,20 @@ impl AgentRuntime {
         // and runs the queue in order without duplicating it; otherwise
         // leftover chips go first and the draft after them. Chips are removed
         // only once the run launches, so a setup failure leaves them in place.
+        let leftover_widened = |state: &RunsState, exclude_id: Option<&str>| {
+            let Some(live) = live_mode else {
+                return false;
+            };
+            state.queues.get(session_id).is_some_and(|queue| {
+                queue.items.iter().any(|chip| {
+                    chip.hidden.is_none()
+                        && exclude_id != Some(chip.message.queue_id.as_str())
+                        && chip
+                            .enqueued_mode
+                            .is_some_and(|enqueued| mode_widened(enqueued, live))
+                })
+            })
+        };
         let (prompts, consumed) = match action {
             EffectiveAction::SteerQueued(queue_id) => {
                 if !text.is_empty() {
@@ -1740,6 +1770,14 @@ impl AgentRuntime {
                 (vec![chip.clone().outgoing()], vec![queue_id.to_string()])
             }
             EffectiveAction::EditQueued(queue_id) => {
+                if leftover_widened(&state, Some(queue_id))
+                    && let Some(snapshot) = live_snapshot
+                {
+                    return Ok(Plan::Rejected(
+                        SendRejectionReason::SettingsMismatch,
+                        snapshot.clone(),
+                    ));
+                }
                 update_chip_text(&mut state, session_id, queue_id, text, live_mode)?;
                 let leftover: Vec<Chip> = state
                     .queues
@@ -1757,6 +1795,14 @@ impl AgentRuntime {
                 (prompts, consumed)
             }
             EffectiveAction::Send | EffectiveAction::Enqueue | EffectiveAction::Steer => {
+                if leftover_widened(&state, None)
+                    && let Some(snapshot) = live_snapshot
+                {
+                    return Ok(Plan::Rejected(
+                        SendRejectionReason::SettingsMismatch,
+                        snapshot.clone(),
+                    ));
+                }
                 let leftover: Vec<Chip> = state
                     .queues
                     .get(session_id)
@@ -1797,6 +1843,17 @@ impl AgentRuntime {
         // Stopping the runtime stops the run, also before it has a task.
         let stopped = self.lifetime.child_token();
         let (steers, steering) = mpsc::unbounded_channel();
+        // Atomically reserve consumed queue chips at registration so no
+        // concurrent edit or steer can mutate a chip whose clone is already
+        // preparing to launch. Restored if startup fails.
+        let mut consumed_chips = Vec::with_capacity(consumed.len());
+        let mut consumed_snapshot = None;
+        for queue_id in &consumed {
+            if let Ok((chip, snapshot)) = state.remove_chip(session_id, queue_id) {
+                consumed_chips.push(chip);
+                consumed_snapshot = Some(snapshot);
+            }
+        }
         state.runs.insert(
             run_id.clone(),
             ActiveRun {
@@ -1813,7 +1870,8 @@ impl AgentRuntime {
         NewRun {
             run_id,
             prompts,
-            consumed,
+            consumed_chips,
+            consumed_snapshot,
             stopped,
             receiver,
             events,
@@ -1833,10 +1891,42 @@ impl AgentRuntime {
         {
             Ok(session) => self.launch_run(&request.session_id, run, session),
             Err(error) => {
-                self.forget_run(&run.run_id);
+                self.restore_failed_run_start(&request.session_id, run);
                 Err(error)
             }
         }
+    }
+
+    /// Drop a registered run that could not start, restoring any reserved queue
+    /// chips and any steering messages accepted while session prep ran.
+    fn restore_failed_run_start(&self, session_id: &str, mut run: NewRun) {
+        let mut accepted_steers = Vec::new();
+        while let Ok(message) = run.steers.try_recv() {
+            if message.hidden.is_none() {
+                accepted_steers.push(message);
+            }
+        }
+        let snapshot = {
+            let mut state = self.runs.state();
+            state.runs.remove(&run.run_id);
+            if run.consumed_chips.is_empty() && accepted_steers.is_empty() {
+                None
+            } else {
+                let queue = state.queue(session_id);
+                for message in accepted_steers.into_iter().rev() {
+                    let mode = message.enqueued_mode;
+                    queue.items.push_front(Chip::new(session_id, message, mode));
+                }
+                for chip in run.consumed_chips.into_iter().rev() {
+                    queue.items.push_front(chip);
+                }
+                Some(queue.changed())
+            }
+        };
+        if let Some(snapshot) = snapshot {
+            run.events.publish(AgentRunEvent::QueueChanged(snapshot));
+        }
+        self.runs.finished.notify_waiters();
     }
 
     /// Drop a registered run that could not start.
@@ -1891,7 +1981,7 @@ impl AgentRuntime {
                 }
             };
             match plan {
-                Plan::Joined(_, _) => return Ok(()),
+                Plan::Joined(_, _) | Plan::Rejected(_, _) => return Ok(()),
                 Plan::Wait => {
                     tokio::select! {
                         _ = &mut finished => {}
@@ -1952,11 +2042,12 @@ impl AgentRuntime {
         let NewRun {
             run_id,
             prompts,
-            consumed,
+            consumed_chips,
+            consumed_snapshot,
             stopped,
             receiver,
             events,
-            steers,
+            mut steers,
         } = run;
 
         // Desktop sends and background hidden deliveries share this path.
@@ -1970,15 +2061,31 @@ impl AgentRuntime {
         let mut state = self.runs.state();
         if self.lifetime.is_cancelled() || !state.runs.contains_key(&run_id) {
             state.runs.remove(&run_id);
+            let mut accepted_steers = Vec::new();
+            while let Ok(message) = steers.try_recv() {
+                if message.hidden.is_none() {
+                    accepted_steers.push(message);
+                }
+            }
+            let restored = if consumed_chips.is_empty() && accepted_steers.is_empty() {
+                None
+            } else {
+                let queue = state.queue(session_id);
+                for message in accepted_steers.into_iter().rev() {
+                    let mode = message.enqueued_mode;
+                    queue.items.push_front(Chip::new(session_id, message, mode));
+                }
+                for chip in consumed_chips.into_iter().rev() {
+                    queue.items.push_front(chip);
+                }
+                Some(queue.changed())
+            };
             drop(state);
+            if let Some(snapshot) = restored {
+                events.publish(AgentRunEvent::QueueChanged(snapshot));
+            }
             self.runs.finished.notify_waiters();
             return Err(super::RUNTIME_NOT_RUNNING_ERROR.to_string());
-        }
-        let mut changed = None;
-        for queue_id in &consumed {
-            if let Ok((_, snapshot)) = state.remove_chip(session_id, queue_id) {
-                changed = Some(snapshot);
-            }
         }
         let queue = state.snapshot(session_id);
         let run = state
@@ -1986,7 +2093,7 @@ impl AgentRuntime {
             .get_mut(&run_id)
             .expect("checked above, under the same lock");
         run.session = Some(session.clone());
-        if let Some(snapshot) = changed {
+        if let Some(snapshot) = consumed_snapshot {
             events.publish(AgentRunEvent::QueueChanged(snapshot));
         }
         events.publish(AgentRunEvent::Started);
@@ -2232,8 +2339,15 @@ impl AgentRuntime {
             // Revalidate queued user chips against the live TaskGate so a
             // widening permission change never promotes previously queued work
             // without explicit confirmation.
-            let live_mode = self.store.gate(&session_id).initialized_mode().await;
-            let chips = self.take_chips_or_close(&run_id, &session_id, live_mode);
+            // Hold the task gate's shared read lock across synchronous
+            // `take_chips_or_close` so a concurrent widening commit cannot land
+            // between reading `live_mode` and promoting previously queued chips.
+            let chips = {
+                let gate = self.store.gate(&session_id);
+                let gate_guard = gate.read().await;
+                let live_mode = gate_guard.as_ref().map(|state| state.mode);
+                self.take_chips_or_close(&run_id, &session_id, live_mode)
+            };
             while let Ok(message) = steers.try_recv() {
                 deferred
                     .steer(message, &session, &attachments, &session_id, &events)
@@ -2432,7 +2546,8 @@ impl AgentRuntime {
             let mut state = self.runs.state();
             let queue = state.queue(session_id);
             for message in messages.into_iter().rev() {
-                queue.items.push_front(Chip::new(session_id, message, None));
+                let mode = message.enqueued_mode;
+                queue.items.push_front(Chip::new(session_id, message, mode));
             }
             queue.changed()
         };
@@ -2812,7 +2927,7 @@ mod tests {
                 action: None,
             };
             let Plan::Start(run) = runtime
-                .plan_desktop_send(&request, &Outgoing::text("First"), None)
+                .plan_desktop_send(&request, &Outgoing::text("First"), None, None)
                 .unwrap()
             else {
                 panic!("the first message starts a run");
@@ -2825,7 +2940,7 @@ mod tests {
                 };
                 assert!(matches!(
                     runtime
-                        .plan_desktop_send(&steer, &Outgoing::text(text), None)
+                        .plan_desktop_send(&steer, &Outgoing::text(text), None, None)
                         .unwrap(),
                     Plan::Joined(_, _)
                 ));
@@ -3388,6 +3503,7 @@ mod tests {
                 &first_request,
                 &Outgoing::text("First turn under ReadOnly"),
                 Some(AgentPermissionMode::ReadOnly),
+                None,
             )
             .unwrap()
         else {

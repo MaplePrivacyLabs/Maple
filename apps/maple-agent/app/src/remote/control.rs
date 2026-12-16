@@ -773,10 +773,20 @@ pub async fn bridge(
                         }
                         match client.call(wire::Command { id, method, send_id: request.send_id, params: request.params }, authorize).await {
                             Ok(frame) => streams::decode_result(method, frame),
-                            Err(error) => Message::Response { failure: None, id, result: Err(match send_id {
-                                Some(id) => format!("Send outcome unknown ({id}). {error}. Checking the host receipt is safe; resending is not."),
-                                None => error,
-                            }) },
+                            Err(error) => {
+                                let message = match send_id {
+                                    Some(id) => format!("Send outcome unknown ({id}). {error}. Checking the host receipt is safe; resending is not."),
+                                    None => error,
+                                };
+                                Message::Response {
+                                    failure: Some(crate::backend::HostFailure::new(
+                                        "host-disconnected-retry",
+                                        message.clone(),
+                                    )),
+                                    id,
+                                    result: Err(message),
+                                }
+                            }
                         }
                     });
                 }

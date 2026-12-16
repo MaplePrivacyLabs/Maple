@@ -255,6 +255,76 @@ impl SettingsStore {
         Vec::new()
     }
 
+    /// Observe a snapshot carried by a historical send receipt (`Rejected`).
+    /// Never rotates `current_incarnation` backwards to a retired host
+    /// incarnation: if the receipt belongs to an older incarnation, requests a
+    /// live snapshot refresh instead of clobbering other tasks' confirmed state.
+    pub(super) fn observe_receipt_snapshot(
+        &mut self,
+        task_id: &str,
+        snapshot: TaskSettingsSnapshot,
+    ) -> Vec<SettingsEffect> {
+        if self
+            .current_incarnation
+            .as_deref()
+            .is_some_and(|current| current != snapshot.incarnation)
+        {
+            return vec![SettingsEffect::NeedSnapshot {
+                task_id: task_id.to_owned(),
+            }];
+        }
+        self.observe_snapshot(task_id, snapshot)
+    }
+
+    /// Register an uncertain settings write initiated outside the normal
+    /// `pick_permission_mode` path (for example new-task initial setup timing
+    /// out mid-flight) so conditional revision retirement always runs and
+    /// prevents a delayed write from committing unretired.
+    pub(super) fn register_uncertain_write(
+        &mut self,
+        task_id: &str,
+        base: TaskSettingsSnapshot,
+        lost_mode: AgentPermissionMode,
+        now: Instant,
+        connected: bool,
+    ) -> Vec<SettingsEffect> {
+        let mut effects = self.observe_incarnation(&base.incarnation);
+        let operation_id = self.alloc_operation_id("settings-res");
+        let entry = self
+            .entries
+            .entry(ResourceKey::Task(task_id.to_owned()))
+            .or_default();
+        if entry.confirmed.is_none() {
+            entry.observed_mode = Some(base.settings.permission_mode);
+            entry.confirmed = Some(base.clone());
+        }
+        let uncertain = UncertainWrite {
+            operation_id: operation_id.clone(),
+            expected_incarnation: base.incarnation.clone(),
+            lost_base_revision: base.revision,
+            lost_patch: TaskSettingsPatch::permission_mode(lost_mode),
+            started_at: now,
+            resolve_in_flight: connected,
+        };
+        if entry.spinner_since.is_none() {
+            entry.spinner_since = Some(now);
+        }
+        if connected {
+            entry.phase = SyncPhase::Resolving(uncertain);
+            effects.push(SettingsEffect::SendResolve(
+                AgentResolveTaskSettingsRequest {
+                    session_id: task_id.to_owned(),
+                    expected_incarnation: base.incarnation,
+                    lost_base_revision: base.revision,
+                    operation_id: Some(operation_id),
+                },
+            ));
+        } else {
+            entry.phase = SyncPhase::WaitingForConnection(uncertain);
+        }
+        effects
+    }
+
     /// Observe an authoritative host [`TaskSettingsSnapshot`].
     ///
     /// - Ignores stale snapshots from the same incarnation with a lower revision.
@@ -301,7 +371,44 @@ impl SettingsStore {
                     });
                 }
             }
-            SyncPhase::Resolving(uncertain) | SyncPhase::WaitingForConnection(uncertain) => {
+            SyncPhase::Resolving(uncertain) => {
+                if uncertain.expected_incarnation != snapshot.incarnation {
+                    entry.phase = SyncPhase::Idle;
+                    entry.next = None;
+                    entry.spinner_since = None;
+                    effects.push(SettingsEffect::ShowConflictNotice {
+                        task_id: task_id.to_owned(),
+                        authoritative: authoritative_mode,
+                        reason: TaskSettingsRejectionReason::IncarnationMismatch,
+                    });
+                } else if snapshot.revision > uncertain.lost_base_revision.saturating_add(1) {
+                    // A third party advanced the task strictly past the single
+                    // revision our in-flight retirement would produce: settle
+                    // cleanly and surface a conflict instead of overwriting it.
+                    let lost_mode = uncertain.lost_patch.permission_mode;
+                    let queued_differs = entry
+                        .next
+                        .as_ref()
+                        .and_then(|patch| patch.permission_mode)
+                        .is_some_and(|desired| desired != authoritative_mode);
+                    entry.phase = SyncPhase::Idle;
+                    entry.next = None;
+                    entry.spinner_since = None;
+                    if queued_differs || lost_mode != Some(authoritative_mode) {
+                        effects.push(SettingsEffect::ShowConflictNotice {
+                            task_id: task_id.to_owned(),
+                            authoritative: authoritative_mode,
+                            reason: TaskSettingsRejectionReason::RevisionConflict,
+                        });
+                    }
+                }
+                // If `snapshot.revision == lost_base_revision + 1`, this
+                // `SessionUpdated` may be our own retirement's broadcast
+                // arriving before `on_resolve_result`: keep `Resolving` open
+                // (like `Saving`) so `on_resolve_result` decides without
+                // dropping a coalesced user pick.
+            }
+            SyncPhase::WaitingForConnection(uncertain) => {
                 if uncertain.expected_incarnation != snapshot.incarnation {
                     entry.phase = SyncPhase::Idle;
                     entry.next = None;
@@ -312,10 +419,9 @@ impl SettingsStore {
                         reason: TaskSettingsRejectionReason::IncarnationMismatch,
                     });
                 } else if snapshot.revision > uncertain.lost_base_revision {
-                    // The lost write's base revision is already dead under Strict
-                    // CAS. Settle cleanly to host truth; drop any queued follow-up
-                    // that differs from host truth so we never overwrite an
-                    // intervening remote change silently.
+                    // No resolve RPC is in flight yet and the lost write's base
+                    // revision is already dead under Strict CAS. Settle cleanly
+                    // to host truth; drop any queued follow-up that differs.
                     let lost_mode = uncertain.lost_patch.permission_mode;
                     let queued_differs = entry
                         .next
@@ -444,35 +550,57 @@ impl SettingsStore {
         }
 
         let next_patch = entry.next.take();
-        let confirmed = entry.confirmed.clone().unwrap_or(snapshot);
-        if let Some(patch) = next_patch
-            && patch.permission_mode != Some(confirmed.settings.permission_mode)
-        {
-            if connected {
-                let next_op = self.alloc_operation_id("settings-upd");
-                let request = AgentUpdateTaskSettingsRequest {
-                    session_id: task_id.to_owned(),
-                    expected_incarnation: confirmed.incarnation.clone(),
-                    base_revision: confirmed.revision,
-                    operation_id: Some(next_op.clone()),
-                    patch: patch.clone(),
-                };
-                let entry = self.entries.get_mut(&key).expect("entry exists");
-                entry.phase = SyncPhase::Saving(PendingWrite {
-                    operation_id: next_op,
-                    expected_incarnation: confirmed.incarnation,
-                    base_revision: confirmed.revision,
-                    patch,
-                    started_at: now,
-                });
-                if entry.spinner_since.is_none() {
-                    entry.spinner_since = Some(now);
+        let confirmed = entry.confirmed.clone().unwrap_or_else(|| snapshot.clone());
+        let superseded =
+            confirmed.incarnation != snapshot.incarnation || confirmed.revision > snapshot.revision;
+        if let Some(patch) = next_patch {
+            if superseded {
+                // Another computer changed this task after our in-flight write
+                // committed and before our coalesced pick was dispatched. Never
+                // rebase a coalesced pick onto a revision the user never saw.
+                entry.phase = SyncPhase::Idle;
+                entry.spinner_since = None;
+                if patch.permission_mode != Some(confirmed.settings.permission_mode) {
+                    effects.push(SettingsEffect::ShowConflictNotice {
+                        task_id: task_id.to_owned(),
+                        authoritative: confirmed.settings.permission_mode,
+                        reason: if confirmed.incarnation != snapshot.incarnation {
+                            TaskSettingsRejectionReason::IncarnationMismatch
+                        } else {
+                            TaskSettingsRejectionReason::RevisionConflict
+                        },
+                    });
                 }
-                effects.push(SettingsEffect::SendUpdate(request));
+            } else if patch.permission_mode != Some(snapshot.settings.permission_mode) {
+                if connected {
+                    let next_op = self.alloc_operation_id("settings-upd");
+                    let request = AgentUpdateTaskSettingsRequest {
+                        session_id: task_id.to_owned(),
+                        expected_incarnation: snapshot.incarnation.clone(),
+                        base_revision: snapshot.revision,
+                        operation_id: Some(next_op.clone()),
+                        patch: patch.clone(),
+                    };
+                    let entry = self.entries.get_mut(&key).expect("entry exists");
+                    entry.phase = SyncPhase::Saving(PendingWrite {
+                        operation_id: next_op,
+                        expected_incarnation: snapshot.incarnation,
+                        base_revision: snapshot.revision,
+                        patch,
+                        started_at: now,
+                    });
+                    if entry.spinner_since.is_none() {
+                        entry.spinner_since = Some(now);
+                    }
+                    effects.push(SettingsEffect::SendUpdate(request));
+                } else {
+                    entry.phase = SyncPhase::Idle;
+                    entry.spinner_since = None;
+                    effects.push(SettingsEffect::ShowDisconnectedNotice);
+                }
             } else {
                 entry.phase = SyncPhase::Idle;
                 entry.spinner_since = None;
-                effects.push(SettingsEffect::ShowDisconnectedNotice);
             }
         } else {
             entry.phase = SyncPhase::Idle;
@@ -624,42 +752,65 @@ impl SettingsStore {
         };
 
         let next_patch = entry.next.take();
-        let confirmed = entry.confirmed.clone().unwrap_or(result.snapshot);
+        let reply_snapshot = result.snapshot;
+        let confirmed = entry
+            .confirmed
+            .clone()
+            .unwrap_or_else(|| reply_snapshot.clone());
         let authoritative = confirmed.settings.permission_mode;
+        let superseded = confirmed.incarnation != reply_snapshot.incarnation
+            || confirmed.revision > reply_snapshot.revision;
 
         if result.retired {
             // Host proved the lost write never applied and permanently retired
-            // `lost_base_revision`. Safe to flush a newer queued user pick!
-            if let Some(patch) = next_patch
-                && patch.permission_mode != Some(authoritative)
-            {
-                if connected {
-                    let next_op = self.alloc_operation_id("settings-upd");
-                    let request = AgentUpdateTaskSettingsRequest {
-                        session_id: task_id.to_owned(),
-                        expected_incarnation: confirmed.incarnation.clone(),
-                        base_revision: confirmed.revision,
-                        operation_id: Some(next_op.clone()),
-                        patch: patch.clone(),
-                    };
-                    let entry = self.entries.get_mut(&key).expect("entry exists");
-                    entry.phase = SyncPhase::Saving(PendingWrite {
-                        operation_id: next_op,
-                        expected_incarnation: confirmed.incarnation,
-                        base_revision: confirmed.revision,
-                        patch,
-                        started_at: now,
-                    });
-                    if entry.spinner_since.is_none() {
-                        entry.spinner_since = Some(now);
+            // `lost_base_revision`. Flush a queued user pick ONLY against the
+            // exact retired snapshot — never rebase onto a newer remote change.
+            if let Some(patch) = next_patch {
+                if superseded {
+                    entry.phase = SyncPhase::Idle;
+                    entry.spinner_since = None;
+                    if patch.permission_mode != Some(authoritative) {
+                        effects.push(SettingsEffect::ShowConflictNotice {
+                            task_id: task_id.to_owned(),
+                            authoritative,
+                            reason: if confirmed.incarnation != reply_snapshot.incarnation {
+                                TaskSettingsRejectionReason::IncarnationMismatch
+                            } else {
+                                TaskSettingsRejectionReason::RevisionConflict
+                            },
+                        });
                     }
-                    effects.push(SettingsEffect::SendUpdate(request));
                     return effects;
                 }
-                entry.phase = SyncPhase::Idle;
-                entry.spinner_since = None;
-                effects.push(SettingsEffect::ShowDisconnectedNotice);
-                return effects;
+                if patch.permission_mode != Some(reply_snapshot.settings.permission_mode) {
+                    if connected {
+                        let next_op = self.alloc_operation_id("settings-upd");
+                        let request = AgentUpdateTaskSettingsRequest {
+                            session_id: task_id.to_owned(),
+                            expected_incarnation: reply_snapshot.incarnation.clone(),
+                            base_revision: reply_snapshot.revision,
+                            operation_id: Some(next_op.clone()),
+                            patch: patch.clone(),
+                        };
+                        let entry = self.entries.get_mut(&key).expect("entry exists");
+                        entry.phase = SyncPhase::Saving(PendingWrite {
+                            operation_id: next_op,
+                            expected_incarnation: reply_snapshot.incarnation,
+                            base_revision: reply_snapshot.revision,
+                            patch,
+                            started_at: now,
+                        });
+                        if entry.spinner_since.is_none() {
+                            entry.spinner_since = Some(now);
+                        }
+                        effects.push(SettingsEffect::SendUpdate(request));
+                        return effects;
+                    }
+                    entry.phase = SyncPhase::Idle;
+                    entry.spinner_since = None;
+                    effects.push(SettingsEffect::ShowDisconnectedNotice);
+                    return effects;
+                }
             }
             entry.phase = SyncPhase::Idle;
             entry.spinner_since = None;
@@ -1266,5 +1417,131 @@ mod tests {
         assert_eq!(chip.displayed_mode, AgentPermissionMode::Auto);
         assert!(chip.read_only_unsupported);
         assert!(!chip.is_pending);
+    }
+
+    #[test]
+    fn coalesced_next_conflicts_instead_of_rebasing_over_intervening_remote_change() {
+        let mut store = SettingsStore::new();
+        let t0 = Instant::now();
+        store.observe_snapshot("t1", snapshot("inc-1", 0, AgentPermissionMode::ReadOnly));
+
+        // Window A starts Auto (base 0) and queues FullAccess.
+        let fx1 = store.pick_permission_mode("t1", AgentPermissionMode::Auto, t0, true, true);
+        let op1 = match &fx1[0] {
+            SettingsEffect::SendUpdate(req) => req.operation_id.clone().unwrap(),
+            other => panic!("expected SendUpdate, got {other:?}"),
+        };
+        assert!(
+            store
+                .pick_permission_mode("t1", AgentPermissionMode::FullAccess, t0, true, true)
+                .is_empty()
+        );
+
+        // Window B tightens to ReadOnly at rev 2, and its SessionUpdated arrives
+        // at Window A BEFORE Window A's own Applied(rev 1) reply!
+        let _ = store.observe_snapshot("t1", snapshot("inc-1", 2, AgentPermissionMode::ReadOnly));
+
+        // Now Window A's Applied(rev 1, Auto) arrives: it must NOT rebase
+        // FullAccess onto rev 2 — it must surface a conflict and keep ReadOnly!
+        let fx2 = store.on_update_applied(
+            "t1",
+            &op1,
+            snapshot("inc-1", 1, AgentPermissionMode::Auto),
+            t0,
+            true,
+        );
+        assert!(
+            !fx2.iter()
+                .any(|e| matches!(e, SettingsEffect::SendUpdate(_))),
+            "coalesced pick must never rebase onto a newer remote revision: {fx2:?}"
+        );
+        assert!(fx2.iter().any(|e| matches!(
+            e,
+            SettingsEffect::ShowConflictNotice {
+                authoritative: AgentPermissionMode::ReadOnly,
+                reason: TaskSettingsRejectionReason::RevisionConflict,
+                ..
+            }
+        )));
+        assert!(!store.is_pending("t1"));
+    }
+
+    #[test]
+    fn resolving_keeps_queued_pick_when_own_retirement_session_updated_arrives_first() {
+        let mut store = SettingsStore::new();
+        let t0 = Instant::now();
+        store.observe_snapshot("t1", snapshot("inc-1", 1, AgentPermissionMode::Auto));
+
+        // Pick FullAccess (lost), queue ReadOnly while retiring.
+        let fx1 = store.pick_permission_mode("t1", AgentPermissionMode::FullAccess, t0, true, true);
+        let op1 = match &fx1[0] {
+            SettingsEffect::SendUpdate(req) => req.operation_id.clone().unwrap(),
+            other => panic!("expected SendUpdate, got {other:?}"),
+        };
+        let fx_res = store.on_update_uncertain("t1", &op1, true);
+        let res_op = match &fx_res[0] {
+            SettingsEffect::SendResolve(req) => req.operation_id.clone().unwrap(),
+            other => panic!("expected SendResolve, got {other:?}"),
+        };
+        assert!(
+            store
+                .pick_permission_mode("t1", AgentPermissionMode::ReadOnly, t0, true, true)
+                .is_empty()
+        );
+
+        // Host broadcasts retirement's SessionUpdated (rev = lost_base + 1 = 2)
+        // BEFORE the resolve RPC reply lands: must NOT drop queued ReadOnly!
+        let fx_ev = store.observe_snapshot("t1", snapshot("inc-1", 2, AgentPermissionMode::Auto));
+        assert!(
+            fx_ev.is_empty(),
+            "own retirement broadcast must keep Resolving open: {fx_ev:?}"
+        );
+        assert!(store.is_pending("t1"));
+
+        // Now resolve reply (retired: true, rev 2) lands -> flushes queued ReadOnly!
+        let fx_reply = store.on_resolve_result(
+            "t1",
+            &res_op,
+            AgentResolveTaskSettingsResult {
+                retired: true,
+                snapshot: snapshot("inc-1", 2, AgentPermissionMode::Auto),
+                session: summary("t1", 2, AgentPermissionMode::Auto),
+            },
+            t0,
+            true,
+        );
+        assert!(matches!(
+            fx_reply.as_slice(),
+            [SettingsEffect::SendUpdate(req)]
+                if req.base_revision == 2
+                    && req.patch.permission_mode == Some(AgentPermissionMode::ReadOnly)
+        ));
+    }
+
+    #[test]
+    fn historical_receipt_snapshot_never_rolls_back_current_incarnation() {
+        let mut store = SettingsStore::new();
+        store.observe_snapshot("t1", snapshot("inc-new", 3, AgentPermissionMode::ReadOnly));
+        store.observe_snapshot("t2", snapshot("inc-new", 1, AgentPermissionMode::Auto));
+
+        let fx = store.observe_receipt_snapshot(
+            "t1",
+            snapshot("inc-old", 9, AgentPermissionMode::FullAccess),
+        );
+        assert_eq!(
+            fx,
+            vec![SettingsEffect::NeedSnapshot {
+                task_id: "t1".into()
+            }]
+        );
+        assert_eq!(store.current_incarnation(), Some("inc-new"));
+        assert_eq!(
+            store.send_gate("t2", true),
+            SendSettingsGate::Ready(SettingsPrecondition {
+                incarnation: "inc-new".into(),
+                revision: 1,
+                permission_mode: AgentPermissionMode::Auto,
+            })
+        );
     }
 }

@@ -37,6 +37,10 @@ pub(super) struct ActionIntent<A> {
     pub send_id: String,
     pub origin_session: String,
     pub text: String,
+    /// Original user-typed command/text to restore into the composer if a
+    /// resolved skill send is rejected or fails (avoids pasting the giant
+    /// expanded skill prompt into the composer).
+    pub restore_text: Option<String>,
     pub attachments: Vec<A>,
     pub model: Option<String>,
     pub vision_capable: bool,
@@ -130,6 +134,7 @@ impl<A> SkillIntent<A> {
             send_id,
             origin_session: self.origin_session,
             text: resolved_prompt,
+            restore_text: Some(self.invocation),
             attachments: self.attachments,
             model: self.model,
             vision_capable: self.vision_capable,
@@ -384,6 +389,7 @@ mod tests {
             send_id: "send-q1".to_owned(),
             origin_session: "task-1".to_owned(),
             text: "updated queued message".to_owned(),
+            restore_text: None,
             attachments: Vec::new(),
             model: Some("gpt-5".to_owned()),
             vision_capable: false,

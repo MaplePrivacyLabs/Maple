@@ -298,6 +298,16 @@ impl ChatScreen {
             Ok(decision) => match super::action_intents::decode_send_decision(decision) {
                 super::action_intents::DecodedSendOutcome::Admitted { run_id, .. } => {
                     self.acknowledge_send_preview(&send_id, &run_id);
+                    // Now that the queue edit was admitted, return the stashed
+                    // composer draft if the user is still on this task with an
+                    // empty composer.
+                    if let Some(edit) = send.queue_edit_restore
+                        && !edit.stashed_draft.is_empty()
+                        && self.is_selected(&session)
+                        && self.queue_edit.is_none()
+                    {
+                        self.fill_empty_composer(&edit.stashed_draft, cx);
+                    }
                     // A short run can finish before admission returns.
                     if !self.finished_runs.contains(&run_id) {
                         self.run_began(&session, &run_id, cx);

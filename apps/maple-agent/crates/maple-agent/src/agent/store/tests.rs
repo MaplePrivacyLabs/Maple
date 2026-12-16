@@ -338,7 +338,7 @@ async fn strict_cas_update_task_settings_advances_revision_and_rejects_stale_or_
         })
         .await;
     assert!(missing.is_err());
-    assert!(!store.gates.lock().unwrap().contains_key(&id(999)));
+    assert!(!store.gates.lock().unwrap().entries.contains_key(&id(999)));
 
     // Matching (incarnation, base_revision = 0) commits ReadOnly at revision 1.
     let applied = store

@@ -184,6 +184,15 @@ impl SessionFacts {
     }
 }
 
+/// Per-task live configuration gates bound to a specific open store incarnation.
+/// Whenever the underlying `Store` reopens (password change, encryption toggle,
+/// maintenance recovery), its incarnation rotates and stale cached gates are
+/// cleared before any new settings commit or guarded send runs.
+struct GateCache {
+    incarnation: String,
+    entries: HashMap<String, TaskGate>,
+}
+
 /// An account-bound view of the host's one store.
 pub(crate) struct TaskStore {
     store: Arc<Store>,
@@ -192,15 +201,13 @@ pub(crate) struct TaskStore {
     store_generation: Option<String>,
     revoked: AtomicBool,
     sources: Mutex<HashMap<String, WeakSourceReceipts>>,
-    /// Per-task live configuration gates, shared across settings commits,
-    /// send admission, and runtime permission enforcement. Cleared on delete
-    /// and when this adapter is revoked on account drain / store replacement.
-    gates: Mutex<HashMap<String, TaskGate>>,
+    gates: Mutex<GateCache>,
 }
 
 impl TaskStore {
     pub(crate) fn new(store: Arc<Store>, account: AccountId, user_id: &str) -> Self {
         let store_generation = store.persistence_status().store_id;
+        let incarnation = store.incarnation();
         Self {
             store,
             account,
@@ -208,7 +215,10 @@ impl TaskStore {
             store_generation,
             revoked: AtomicBool::new(false),
             sources: Mutex::new(HashMap::new()),
-            gates: Mutex::new(HashMap::new()),
+            gates: Mutex::new(GateCache {
+                incarnation,
+                entries: HashMap::new(),
+            }),
         }
     }
 
@@ -220,10 +230,17 @@ impl TaskStore {
     }
 
     /// Return the strong per-task configuration gate, creating an unseeded
-    /// slot if absent. Never performs blocking I/O under the map lock.
+    /// slot if absent. Clears stale gates automatically if the open store
+    /// incarnation rotated. Never performs blocking I/O under the map lock.
     pub(super) fn gate(&self, id: &str) -> TaskGate {
-        let mut gates = self.gates.lock().unwrap_or_else(|error| error.into_inner());
-        gates
+        let live_incarnation = self.store.incarnation();
+        let mut cache = self.gates.lock().unwrap_or_else(|error| error.into_inner());
+        if cache.incarnation != live_incarnation {
+            cache.entries.clear();
+            cache.incarnation = live_incarnation;
+        }
+        cache
+            .entries
             .entry(id.to_owned())
             .or_insert_with(TaskGate::uninitialized)
             .clone()
@@ -299,6 +316,7 @@ impl TaskStore {
         self.gates
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+            .entries
             .remove(id);
     }
 
@@ -306,9 +324,13 @@ impl TaskStore {
         if state.is_some() {
             return;
         }
-        let mut gates = self.gates.lock().unwrap_or_else(|error| error.into_inner());
-        if gates.get(id).is_some_and(|existing| existing.same_as(gate)) {
-            gates.remove(id);
+        let mut cache = self.gates.lock().unwrap_or_else(|error| error.into_inner());
+        if cache
+            .entries
+            .get(id)
+            .is_some_and(|existing| existing.same_as(gate))
+        {
+            cache.entries.remove(id);
         }
     }
 
@@ -339,10 +361,9 @@ impl TaskStore {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clear();
-        self.gates
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clear();
+        let mut cache = self.gates.lock().unwrap_or_else(|error| error.into_inner());
+        cache.entries.clear();
+        cache.incarnation.clear();
     }
 
     pub(crate) fn store(&self) -> &Arc<Store> {

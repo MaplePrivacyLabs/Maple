@@ -474,29 +474,44 @@ impl ExternalAgent {
         if let Some(runtime) = self.host.runtime.upgrade() {
             runtime.host.cancel_integrity_check();
         }
-        let mode = call.permissions.mode.mode().await;
-        let spec = StartSpec {
-            prompt: input.prompt,
-            background: input.background,
-            model: input.model,
-            effort: input.effort,
-            mode,
-            mode_args: self.entry.mode_args(mode).to_vec(),
-            row_id: call.row_id.clone(),
-            review: self.entry.provider_review(mode),
+        let (id, started) = {
+            // Hold the TaskGate shared read lock through synchronous Start
+            // enqueue so a concurrent permission tightening + bypass
+            // invalidation cannot land between reading FullAccess and queuing
+            // Command::Start on the FIFO inbox.
+            let gate_guard = call.permissions.mode.read().await;
+            let mode = match gate_guard.as_ref() {
+                Some(state) => state.mode,
+                None => {
+                    debug_assert!(false, "TaskGate read before initialization");
+                    AgentPermissionMode::ReadOnly
+                }
+            };
+            let spec = StartSpec {
+                prompt: input.prompt,
+                background: input.background,
+                model: input.model,
+                effort: input.effort,
+                mode,
+                mode_args: self.entry.mode_args(mode).to_vec(),
+                row_id: call.row_id.clone(),
+                review: self.entry.provider_review(mode),
+            };
+            let id = self.next_call();
+            let (reply, started) = oneshot::channel();
+            self.inbox
+                .send(Command::Start(Box::new(StartCommand {
+                    call: id,
+                    spec,
+                    gate: call.permissions.clone(),
+                    login_path: call.login_path.clone(),
+                    working,
+                    reply,
+                })))
+                .map_err(|_| SHUT_DOWN.to_string())?;
+            drop(gate_guard);
+            (id, started)
         };
-        let id = self.next_call();
-        let (reply, started) = oneshot::channel();
-        self.inbox
-            .send(Command::Start(Box::new(StartCommand {
-                call: id,
-                spec,
-                gate: call.permissions.clone(),
-                login_path: call.login_path.clone(),
-                working,
-                reply,
-            })))
-            .map_err(|_| SHUT_DOWN.to_string())?;
         let started = tokio::select! {
             biased;
             _ = call.cancel_token.cancelled() => {

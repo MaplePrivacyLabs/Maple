@@ -530,6 +530,8 @@ impl ChatScreen {
         }
         self.unresolved_sends
             .retain(|_, send| send.session != session_id);
+        self.settings_store.remove_task(session_id);
+        self.compacting_sessions.remove(session_id);
         self.sidebar.update(cx, |sidebar, cx| {
             sidebar.forget_tasks(&[session_id.to_owned()], cx)
         });
@@ -543,8 +545,6 @@ impl ChatScreen {
         let removed = self.sessions.remove(index);
         self.mark_seen(session_id);
         self.timeline_revisions.remove(session_id);
-        self.settings_store.remove_task(session_id);
-        self.compacting_sessions.remove(session_id);
         self.pending_questions
             .retain(|question| question.session_id != session_id);
         self.sidebar.update(cx, |sidebar, cx| {

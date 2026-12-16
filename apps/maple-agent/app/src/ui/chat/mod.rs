@@ -3104,38 +3104,53 @@ impl ChatScreen {
                     let incarnation = match known_incarnation {
                         Some(incarnation) => incarnation,
                         None => {
-                            let boot = backend
+                            let boot = match backend
                                 .call_presented::<crate::backend::NavigationBootstrap>(
                                     "navigation_bootstrap",
                                     (&user_id,),
                                 )
                                 .await
-                                .map_err(UiFailure::from)?;
-                            boot.store_incarnation.ok_or_else(|| {
-                                UiFailure::from(crate::backend::HostFailure::new(
-                                    "remote-task-settings-unsupported",
-                                    "Update Maple on the remote computer to change task settings or send messages.",
-                                ))
-                            })?
+                            {
+                                Ok(boot) => boot,
+                                Err(err) => return Ok(Err((UiFailure::from(err), None))),
+                            };
+                            let Some(incarnation) = boot.store_incarnation else {
+                                return Ok(Err((
+                                    UiFailure::from(crate::backend::HostFailure::new(
+                                        "remote-task-settings-unsupported",
+                                        "Update Maple on the remote computer to change task settings or send messages.",
+                                    )),
+                                    None,
+                                )));
+                            };
+                            incarnation
                         }
                     };
+                    let base_revision = session.config_revision.unwrap_or(0);
                     let request = maple_agent::agent::AgentUpdateTaskSettingsRequest {
                         session_id: session.id.clone(),
-                        expected_incarnation: incarnation,
-                        base_revision: session.config_revision.unwrap_or(0),
+                        expected_incarnation: incarnation.clone(),
+                        base_revision,
                         operation_id: Some(format!("new-task-{}", uuid::Uuid::new_v4())),
                         patch: maple_agent::agent::TaskSettingsPatch::permission_mode(mode),
                     };
-                    let outcome = backend
+                    let outcome = match backend
                         .update_task_settings_presented(&user_id, request)
                         .await
-                        .map_err(UiFailure::from)
-                        .map_err(|failure| {
+                    {
+                        Ok(outcome) => outcome,
+                        Err(err) => {
+                            let failure = UiFailure::from(err);
+                            let uncertain = !Self::is_definite_settings_refusal(failure.host_code());
                             let fallback = failure
                                 .raw_message()
                                 .map(|raw| format!("Could not change the mode: {raw}"));
-                            failure.with_context("chat-mode-change-error", vec![], fallback)
-                        })?;
+                            return Ok(Err((
+                                failure.with_context("chat-mode-change-error", vec![], fallback),
+                                uncertain.then_some((incarnation, base_revision, mode)),
+                            )));
+                        }
+                    };
                     match outcome {
                         maple_agent::agent::AgentUpdateTaskSettingsResult::Applied {
                             snapshot,
@@ -3148,24 +3163,27 @@ impl ChatScreen {
                             current,
                             ..
                         } => {
-                            return Err(UiFailure::Local(
-                                "chat-mode-changed-elsewhere",
-                                "This task changed on another computer before the first send.",
-                            )
-                            .with_context(
-                                "chat-mode-changed-elsewhere",
-                                vec![(
-                                    "mode",
-                                    tr(composer::mode_label(current.settings.permission_mode))
-                                        .to_string(),
-                                )],
+                            return Ok(Err((
+                                UiFailure::Local(
+                                    "chat-mode-changed-elsewhere",
+                                    "This task changed on another computer before the first send.",
+                                )
+                                .with_context(
+                                    "chat-mode-changed-elsewhere",
+                                    vec![(
+                                        "mode",
+                                        tr(composer::mode_label(current.settings.permission_mode))
+                                            .to_string(),
+                                    )],
+                                    None,
+                                ),
                                 None,
-                            ));
+                            )));
                         }
                     }
                 }
                 for change in &changes.mcp {
-                    task_mcp = backend
+                    task_mcp = match backend
                         .call_presented::<Vec<maple_agent::agent::AgentSessionMcpServer>>(
                             "set_session_mcp_server_enabled",
                             (
@@ -3177,23 +3195,29 @@ impl ChatScreen {
                             ),
                         )
                         .await
-                        .map_err(UiFailure::from)
-                        .map_err(|message| {
+                    {
+                        Ok(mcp) => mcp,
+                        Err(err) => {
+                            let message = UiFailure::from(err);
                             let fallback = message
                                 .raw_message()
                                 .map(|raw| format!("Could not change {}: {raw}", change.name));
-                            message.with_context(
-                                "chat-integration-change-error",
-                                vec![("name", change.name.clone())],
-                                fallback,
-                            )
-                        })?;
+                            return Ok(Err((
+                                message.with_context(
+                                    "chat-integration-change-error",
+                                    vec![("name", change.name.clone())],
+                                    fallback,
+                                ),
+                                None,
+                            )));
+                        }
+                    };
                 }
-                Ok::<_, UiFailure>((session, task_mcp, observed_snapshot))
+                Ok::<_, UiFailure>(Ok((session, task_mcp, observed_snapshot)))
             },
             cx,
             move |this, result, cx| match result {
-                Ok((session, task_mcp, snapshot)) => {
+                Ok(Ok((session, task_mcp, snapshot))) => {
                     if let Some(snapshot) = snapshot {
                         let effects = this.settings_store.observe_snapshot(&session.id, snapshot);
                         this.execute_settings_effects(effects, cx);
@@ -3202,12 +3226,52 @@ impl ChatScreen {
                     }
                     this.settle_new_session(session, task_mcp, selection_generation, cx);
                 }
-                Err(message) => {
+                Ok(Err((message, uncertain))) => {
                     if matches!(
                         message.host_code(),
                         Some("remote-update-required" | "remote-task-settings-unsupported")
                     ) {
                         this.remote_task_settings_supported = Some(false);
+                    }
+                    if let Some((incarnation, base_rev, lost_mode)) = uncertain {
+                        let base = maple_agent::agent::TaskSettingsSnapshot {
+                            incarnation,
+                            revision: base_rev,
+                            settings: maple_agent::agent::TaskSettingsValues {
+                                permission_mode: fallback.permission_mode,
+                            },
+                        };
+                        let effects = this.settings_store.register_uncertain_write(
+                            &fallback.id,
+                            base,
+                            lost_mode,
+                            motion::now(),
+                            !this.is_host_unavailable(),
+                        );
+                        this.execute_settings_effects(effects, cx);
+                    }
+                    this.fail_new_session_setup(fallback, message.into(), selection_generation, cx)
+                }
+                Err(message) => {
+                    if let Some(mode) = changes.mode
+                        && let Some(incarnation) =
+                            this.settings_store.current_incarnation().map(str::to_owned)
+                    {
+                        let base = maple_agent::agent::TaskSettingsSnapshot {
+                            incarnation,
+                            revision: fallback.config_revision.unwrap_or(0),
+                            settings: maple_agent::agent::TaskSettingsValues {
+                                permission_mode: fallback.permission_mode,
+                            },
+                        };
+                        let effects = this.settings_store.register_uncertain_write(
+                            &fallback.id,
+                            base,
+                            mode,
+                            motion::now(),
+                            !this.is_host_unavailable(),
+                        );
+                        this.execute_settings_effects(effects, cx);
                     }
                     this.fail_new_session_setup(fallback, message.into(), selection_generation, cx)
                 }
@@ -4607,6 +4671,28 @@ impl ChatScreen {
         self.sync_displayed_permission_mode();
     }
 
+    /// Fail-safe classification for settings writes: ONLY explicit pre-commit
+    /// host refusals are definite; every timeout, disconnect, cancellation, or
+    /// uncoded transport error is treated as uncertain so conditional revision
+    /// retirement (`resolve_task_settings_change`) always runs.
+    fn is_definite_settings_refusal(code: Option<&str>) -> bool {
+        matches!(
+            code,
+            Some(
+                "remote-update-required"
+                    | "remote-task-settings-unsupported"
+                    | "remote-permissions-unsupported"
+                    | "deletion-account-changed"
+                    | "storage-locked"
+                    | "storage-setup"
+                    | "storage-not-found"
+                    | "storage-input"
+                    | "storage-data"
+                    | "storage-conflict"
+            )
+        )
+    }
+
     fn finish_task_settings_update(
         &mut self,
         task_id: &str,
@@ -4649,18 +4735,9 @@ impl ChatScreen {
                 ) {
                     self.remote_task_settings_supported = Some(false);
                 }
-                let uncertain = matches!(
-                    code,
-                    Some(
-                        "settings-sync-timeout"
-                            | "host-disconnected"
-                            | "host-disconnected-current"
-                            | "host-disconnected-retry"
-                            | "host-disconnected-before-send"
-                            | "remote-task-settings-unconfirmed"
-                    )
-                ) || matches!(failure, UiFailure::Cancelled(_));
-                if uncertain {
+                let definite = !matches!(failure, UiFailure::Cancelled(_))
+                    && Self::is_definite_settings_refusal(code);
+                if !definite {
                     let effects =
                         self.settings_store
                             .on_update_uncertain(task_id, operation_id, connected);
@@ -5982,28 +6059,62 @@ impl ChatScreen {
                             this.send_resolved_skill(skill_intent, prompt, cx);
                         }
                         Ok(None) => {
-                            if this.is_selected(&skill_intent.origin_session)
-                                && this.draft_attachments.is_empty()
-                            {
-                                this.draft_attachments = skill_intent.attachments;
-                            }
-                            this.notice = Some(UiText::key("chat-skill-removed"));
-                            cx.notify();
+                            this.restore_failed_skill_intent(
+                                skill_intent,
+                                UiText::key("chat-skill-removed"),
+                                cx,
+                            );
                         }
                         Err(message) => {
-                            if this.is_selected(&skill_intent.origin_session)
-                                && this.draft_attachments.is_empty()
-                            {
-                                this.draft_attachments = skill_intent.attachments;
-                            }
-                            this.notice = Some(message.into());
-                            cx.notify();
+                            this.restore_failed_skill_intent(skill_intent, message.into(), cx);
                         }
                     },
                 );
                 true
             }
         }
+    }
+
+    fn restore_failed_skill_intent(
+        &mut self,
+        skill: action_intents::SkillIntent<DraftAttachment>,
+        notice: UiText,
+        cx: &mut Context<Self>,
+    ) {
+        self.remember_prompt(&skill.invocation);
+        let composer_empty = self
+            .composer
+            .as_ref()
+            .is_some_and(|c| c.read(cx).text_ref().trim().is_empty());
+        if self.is_selected(&skill.origin_session)
+            && composer_empty
+            && self.draft_attachments.is_empty()
+        {
+            self.fill_empty_composer(&skill.invocation, cx);
+            self.draft_attachments = skill.attachments;
+        } else if !skill.attachments.is_empty() {
+            // Preserve staged attachments on the originating task without
+            // overwriting the currently focused task's composer.
+            let retain_id = format!("skill-failed-{}", uuid::Uuid::new_v4());
+            self.unresolved_sends.insert(
+                retain_id,
+                UnresolvedSend {
+                    backend: self.backend.clone(),
+                    outcome: Some(crate::host::receipts::Outcome::Finished(Err(
+                        "skill-resolution-failed".into(),
+                    ))),
+                    session: skill.origin_session.clone(),
+                    text: skill.invocation,
+                    attachments: skill.attachments,
+                    from_composer: true,
+                    queue_edit_restore: None,
+                },
+            );
+        }
+        if self.is_selected(&skill.origin_session) {
+            self.notice = Some(notice);
+        }
+        cx.notify();
     }
 
     /// Skill expansion can finish after the user switches tasks or another
@@ -6036,6 +6147,22 @@ impl ChatScreen {
             self.is_selected(&origin_session) && self.fill_empty_composer(&invocation, cx);
         if restored && self.draft_attachments.is_empty() {
             self.draft_attachments = attachments_backup;
+        } else if !attachments_backup.is_empty() {
+            let retain_id = format!("skill-retained-{}", uuid::Uuid::new_v4());
+            self.unresolved_sends.insert(
+                retain_id,
+                UnresolvedSend {
+                    backend: self.backend.clone(),
+                    outcome: Some(crate::host::receipts::Outcome::Finished(Err(
+                        "skill-not-sent".into(),
+                    ))),
+                    session: origin_session.clone(),
+                    text: invocation,
+                    attachments: attachments_backup,
+                    from_composer: true,
+                    queue_edit_restore: None,
+                },
+            );
         }
         self.notice = Some(if restored {
             UiText::key("chat-skill-send-restored")
@@ -6128,6 +6255,7 @@ impl ChatScreen {
             send_id: uuid::Uuid::new_v4().to_string(),
             origin_session: session_id.to_owned(),
             text,
+            restore_text: None,
             attachments: drafts,
             model: self.selected_model.clone(),
             vision_capable: self.selected_model_supports_vision(),
@@ -6206,20 +6334,24 @@ impl ChatScreen {
         let editing = intent.queue_edit_restore.is_some();
         let from_composer = intent.from_composer;
         let text = intent.text.clone();
+        let retained_text = intent.restore_text.clone().unwrap_or_else(|| text.clone());
         let queue_edit_restore = intent.queue_edit_restore.clone();
         let mut request = intent.to_send_request(Vec::new());
         self.notice = None;
 
         if clear_active_composer && from_composer {
-            self.remember_prompt(&text);
+            self.remember_prompt(&retained_text);
             self.clear_composer_for_send(cx);
             self.composer_view.send_launched = Some(motion::now());
             self.composer_view.draft_generation =
                 self.composer_view.draft_generation.wrapping_add(1);
         }
         if clear_active_composer && editing {
-            // The edit is on its way; give the stashed draft back.
-            self.finish_queue_edit(cx);
+            // Defer restoring the stashed draft until the host admits the edit
+            // so a Rejected/failed edit finds the composer empty and restores
+            // the active queue edit cleanly.
+            self.queue_edit = None;
+            self.sync_composer_placeholder(cx);
         }
         // Sending closes any open menu.
         self.popup.close(cx);
@@ -6249,7 +6381,7 @@ impl ChatScreen {
             backend: backend.clone(),
             outcome: None,
             session: session_id.clone(),
-            text: text.clone(),
+            text: retained_text.clone(),
             attachments: drafts.clone(),
             from_composer,
             queue_edit_restore: queue_edit_restore.clone(),
@@ -6290,7 +6422,7 @@ impl ChatScreen {
                         backend: backend.clone(),
                         outcome: None,
                         session: session_id,
-                        text,
+                        text: retained_text,
                         attachments: drafts,
                         from_composer,
                         queue_edit_restore,
@@ -6401,13 +6533,15 @@ impl ChatScreen {
     fn handle_rejected_send(
         &mut self,
         send_id: &str,
-        send: UnresolvedSend,
+        mut send: UnresolvedSend,
         _reason: maple_agent::agent::SendRejectionReason,
         current: maple_agent::agent::TaskSettingsSnapshot,
         cx: &mut Context<Self>,
     ) {
         let mode = current.settings.permission_mode;
-        let effects = self.settings_store.observe_snapshot(&send.session, current);
+        let effects = self
+            .settings_store
+            .observe_receipt_snapshot(&send.session, current);
         self.execute_settings_effects(effects, cx);
         self.sync_displayed_permission_mode();
 
@@ -6423,14 +6557,17 @@ impl ChatScreen {
             self.draft_attachments.is_empty(),
         );
         let mode_ui = UiText::key(composer::mode_label(mode));
+        let selected = self.is_selected(&send.session);
         match plan {
             action_intents::DraftRestorationPlan::DiscardNotFromComposer => {
                 self.unresolved_sends.remove(send_id);
-                self.notice = Some(UiText::context(
-                    "chat-send-mode-changed-retained",
-                    "mode",
-                    mode_ui,
-                ));
+                if selected {
+                    self.notice = Some(UiText::context(
+                        "chat-send-mode-changed-retained",
+                        "mode",
+                        mode_ui,
+                    ));
+                }
             }
             action_intents::DraftRestorationPlan::RestoreIntoComposer => {
                 self.unresolved_sends.remove(send_id);
@@ -6440,19 +6577,32 @@ impl ChatScreen {
                     composer.update(cx, |input, cx| input.set_text(&send.text, cx));
                 }
                 self.draft_attachments = send.attachments;
-                self.notice = Some(UiText::context(
-                    "chat-send-mode-changed-restored",
-                    "mode",
-                    mode_ui,
-                ));
+                if selected {
+                    self.notice = Some(UiText::context(
+                        "chat-send-mode-changed-restored",
+                        "mode",
+                        mode_ui,
+                    ));
+                }
             }
             action_intents::DraftRestorationPlan::KeepRetained => {
+                // Mark outcome settled so a retained rejection never blocks
+                // future sends on this task, and record prompt history for
+                // Up-arrow recall in an empty composer.
+                if send.outcome.is_none() {
+                    send.outcome = Some(crate::host::receipts::Outcome::Finished(Err(
+                        "send-rejected-settings-mismatch".into(),
+                    )));
+                }
+                self.remember_prompt(&send.text);
                 self.unresolved_sends.insert(send_id.to_owned(), send);
-                self.notice = Some(UiText::context(
-                    "chat-send-mode-changed-retained",
-                    "mode",
-                    mode_ui,
-                ));
+                if selected {
+                    self.notice = Some(UiText::context(
+                        "chat-send-mode-changed-retained",
+                        "mode",
+                        mode_ui,
+                    ));
+                }
             }
         }
     }
@@ -6473,8 +6623,18 @@ impl ChatScreen {
         }
         match decode_receipt_outcome(outcome) {
             DecodedSendOutcome::Admitted { .. } => {
-                self.unresolved_sends.remove(id);
-                self.notice = Some(UiText::key("chat-host-received"));
+                if let Some(admitted) = self.unresolved_sends.remove(id) {
+                    if let Some(edit) = admitted.queue_edit_restore
+                        && !edit.stashed_draft.is_empty()
+                        && self.is_selected(&admitted.session)
+                        && self.queue_edit.is_none()
+                    {
+                        self.fill_empty_composer(&edit.stashed_draft, cx);
+                    }
+                    if self.is_selected(&admitted.session) {
+                        self.notice = Some(UiText::key("chat-host-received"));
+                    }
+                }
             }
             DecodedSendOutcome::Rejected { reason, current } => {
                 let Some(send) = self.unresolved_sends.remove(id) else {
@@ -6504,12 +6664,10 @@ impl ChatScreen {
                         let send = self.unresolved_sends.remove(id).unwrap();
                         if let Some(edit) = send.queue_edit_restore {
                             self.restore_queue_edit(edit, &send.text, cx);
-                        } else {
-                            if let Some(composer) = self.composer.clone() {
-                                composer.update(cx, |input, cx| input.set_text(&send.text, cx));
-                            }
-                            self.draft_attachments = send.attachments;
+                        } else if let Some(composer) = self.composer.clone() {
+                            composer.update(cx, |input, cx| input.set_text(&send.text, cx));
                         }
+                        self.draft_attachments = send.attachments;
                         self.notice = Some(if interrupted {
                             UiText::key("chat-send-interrupted-restored")
                         } else {
@@ -7560,20 +7718,26 @@ impl ChatScreen {
                     .await
                     .map_err(UiFailure::from)?;
                 let selected = match selected {
-                    Some(task) => Some(
-                        backend
-                            .open_task_presented(
-                                &user,
-                                crate::backend::OpenTaskPageRequest {
-                                    task,
-                                    limit_rows: None,
-                                    limit_bytes: None,
-                                },
-                                subscription_intent,
-                            )
-                            .await
-                            .map_err(UiFailure::from)?,
-                    ),
+                    Some(task) => match backend
+                        .open_task_presented(
+                            &user,
+                            crate::backend::OpenTaskPageRequest {
+                                task,
+                                limit_rows: None,
+                                limit_bytes: None,
+                            },
+                            subscription_intent,
+                        )
+                        .await
+                    {
+                        Ok(detail) => Some(detail),
+                        // An offline-deleted selected task is authoritative
+                        // absence, not a transport failure: complete recovery
+                        // with `selected: None` instead of wedging in infinite
+                        // retries.
+                        Err(failure) if failure.code == "storage-not-found" => None,
+                        Err(failure) => return Err(UiFailure::from(failure)),
+                    },
                     None => None,
                 };
                 Ok::<_, UiFailure>((boot, selected))
@@ -7779,8 +7943,19 @@ impl ChatScreen {
                 self.reconcile_queue_edit_after_snapshot(&session_id, &queue_items, cx);
             } else if let Some(deleted) = self.selected_session.clone() {
                 // The selected task was deleted while this client was away.
+                // Preserve any unsent composer draft before moving to a clean
+                // new task so user text is never silently lost.
+                let unsent = self
+                    .composer_text(cx)
+                    .filter(|text| !text.trim().is_empty());
+                self.settings_store.remove_task(&deleted);
+                self.compacting_sessions.remove(&deleted);
                 self.discard_session_draft(&deleted, cx);
                 self.new_session(cx);
+                if let Some(text) = unsent {
+                    self.remember_prompt(&text);
+                    self.fill_empty_composer(&text, cx);
+                }
             }
         }
         self.sync_sidebar(cx);
