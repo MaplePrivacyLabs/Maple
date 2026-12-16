@@ -275,7 +275,7 @@ THE SOFTWARE.
 
 ## @noble/curves and @noble/hashes
 
-Versions `2.4.0` and `2.5.0`
+Version `2.5.0`
 
 ```text
 The MIT License (MIT)
