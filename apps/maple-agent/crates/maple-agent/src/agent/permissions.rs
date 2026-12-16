@@ -281,7 +281,7 @@ impl TaskGate {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(in crate::agent) fn set_mode_sync(&self, mode: AgentPermissionMode) {
         let mut guard = self
             .0
