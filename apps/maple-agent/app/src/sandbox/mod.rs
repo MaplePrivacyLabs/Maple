@@ -257,19 +257,6 @@ impl Manager {
         TinfoilProvider::with_base_url(credential, DEFAULT_CONTROLPLANE_URL, Some(hook))
     }
 
-    fn build_tinfoil_provider(
-        &self,
-        account: AccountId,
-        credential: TinfoilCredential,
-    ) -> Result<TinfoilProvider, String> {
-        let cas = self
-            .load_tinfoil_credential_record(account)
-            .ok()
-            .flatten()
-            .map(|(_, generation, rev)| (generation, rev));
-        self.build_tinfoil_provider_with_cas(account, credential, cas)
-    }
-
     fn load_tinfoil_credential_record(
         &self,
         account: AccountId,
@@ -685,9 +672,11 @@ impl Manager {
         passphrase: &str,
     ) -> Result<TinfoilRecoveryImportResponse, String> {
         let (_user_id, account) = self.current_account()?;
-        let mut cred = self.load_tinfoil_credential(account)?.ok_or_else(|| {
-            "Connect your Tinfoil account first, then import your recovery bundle.".to_owned()
-        })?;
+        let (mut cred, expected_generation, expected_revision) = self
+            .load_tinfoil_credential_record(account)?
+            .ok_or_else(|| {
+                "Connect your Tinfoil account first, then import your recovery bundle.".to_owned()
+            })?;
         let payload = decrypt_recovery_bundle(bundle_json, passphrase)?;
         payload.validate()?;
         let owner_seed = payload.decode_owner_seed()?;
@@ -765,6 +754,7 @@ impl Manager {
             ));
         }
 
+        let owner_key_changed = cred.owner_ed25519_seed != owner_seed;
         cred.owner_ed25519_seed = owner_seed;
         cred.owner_public_key = imported_owner_pub;
         if let Some(reg) = payload
@@ -792,7 +782,15 @@ impl Manager {
 
         let now_ms = chrono::Utc::now().timestamp_millis();
         let imported = store
-            .import_tinfoil_recovery_atomic(account, cred.to_secret_payload()?, &upserts, now_ms)
+            .import_tinfoil_recovery_atomic(
+                account,
+                &expected_generation,
+                expected_revision,
+                owner_key_changed,
+                cred.to_secret_payload()?,
+                &upserts,
+                now_ms,
+            )
             .map_err(|e| format!("Could not commit Tinfoil recovery import: {e}"))?;
 
         Ok(TinfoilRecoveryImportResponse {
@@ -827,10 +825,14 @@ impl Manager {
                 Ok(Self::exe_status_from_cred(Some(&cred), Some(label)))
             }
             SandboxProviderKind::TinfoilBunker => {
-                let cred = self
-                    .load_tinfoil_credential(account)?
+                let (cred, generation, revision) = self
+                    .load_tinfoil_credential_record(account)?
                     .ok_or_else(|| "Tinfoil is not configured yet.".to_owned())?;
-                let provider = self.build_tinfoil_provider(account, cred)?;
+                let provider = self.build_tinfoil_provider_with_cas(
+                    account,
+                    cred,
+                    Some((generation, revision)),
+                )?;
                 let label = provider.verify_credentials().await?;
                 let updated = provider.credential_snapshot().await;
                 Ok(Self::tinfoil_status_from_cred(Some(&updated), Some(label)))
@@ -890,7 +892,6 @@ impl Manager {
         let (user_id, account) = self.current_account()?;
         let store = self.database()?;
         let exe_cred = self.load_exe_credential(account)?;
-        let tinfoil_cred = self.load_tinfoil_credential(account)?;
         let mut sync_errors: Vec<String> = Vec::new();
         let mut live_by_key: HashMap<String, ProviderResourceSnapshot> = HashMap::new();
 
@@ -947,8 +948,17 @@ impl Manager {
             }
         }
 
-        if let Some(cred) = tinfoil_cred.as_ref().filter(|c| c.is_connected()) {
-            match self.build_tinfoil_provider(account, cred.clone()) {
+        // Load the Tinfoil credential and its CAS `(generation, revision)` as one
+        // fresh snapshot right before syncing Tinfoil (after `exe.dev` I/O completes).
+        let tinfoil_record = self.load_tinfoil_credential_record(account)?;
+        if let Some((cred, generation, revision)) =
+            tinfoil_record.as_ref().filter(|(c, _, _)| c.is_connected())
+        {
+            match self.build_tinfoil_provider_with_cas(
+                account,
+                cred.clone(),
+                Some((generation.clone(), *revision)),
+            ) {
                 Ok(provider) => {
                     match tokio::time::timeout(LIST_TIMEOUT, provider.list_bunker_containers())
                         .await
@@ -1061,7 +1071,10 @@ impl Manager {
         Ok(SandboxListResponse {
             providers: vec![
                 Self::exe_status_from_cred(exe_cred.as_ref(), None),
-                Self::tinfoil_status_from_cred(tinfoil_cred.as_ref(), None),
+                Self::tinfoil_status_from_cred(
+                    tinfoil_record.as_ref().map(|(cred, _, _)| cred),
+                    None,
+                ),
             ],
             computers,
             sync_error,
@@ -1178,10 +1191,17 @@ impl Manager {
         account: AccountId,
         requested_name: Option<&str>,
     ) -> Result<SandboxComputerView, String> {
-        let cred = self.load_tinfoil_credential(account)?.ok_or_else(|| {
-            "Connect Tinfoil in Settings before creating a confidential cloud computer.".to_owned()
-        })?;
-        let provider = self.build_tinfoil_provider(account, cred)?;
+        let (cred, cred_generation, cred_revision) = self
+            .load_tinfoil_credential_record(account)?
+            .ok_or_else(|| {
+                "Connect Tinfoil in Settings before creating a confidential cloud computer."
+                    .to_owned()
+            })?;
+        let provider = self.build_tinfoil_provider_with_cas(
+            account,
+            cred,
+            Some((cred_generation.clone(), cred_revision)),
+        )?;
         let session = self.backend.remote_session(user_id).await?;
 
         let mut storage_key = [0u8; 32];
@@ -1190,7 +1210,9 @@ impl Manager {
             .map_err(|_| "Could not generate Bunker workspace storage key.".to_owned())?;
 
         // 1. Provision standalone Bunker (NO_MONITOR=1) and persist immediately
-        //    with its 32-byte `storage_key` so workspace unlock survives interruption.
+        //    with its 32-byte `storage_key` using an insert-only, generation-fenced
+        //    write so a duplicate container ID or concurrent recovery import can
+        //    never overwrite an existing Bunker's key or attach to a replaced owner.
         let created = match provider.create_bunker(requested_name).await {
             Ok(c) => c,
             Err(err) => {
@@ -1199,14 +1221,20 @@ impl Manager {
             }
         };
         let snapshot = created.snapshot;
+        let expected_instance = created.metadata.instance_id.trim().to_owned();
+        if expected_instance.is_empty() {
+            storage_key.zeroize();
+            return Err("Created Tinfoil Bunker is missing its SANDBOX_INSTANCE_ID.".into());
+        }
         let display_name = requested_name.unwrap_or(&snapshot.vm_name).to_owned();
         let store = self.database()?;
         let now_ms = chrono::Utc::now().timestamp_millis();
         let meta_json =
             serde_json::to_value(&created.metadata).unwrap_or_else(|_| serde_json::json!({}));
         let row = store
-            .upsert_sandbox_provider_resource(
+            .insert_new_tinfoil_bunker_for_generation(
                 account,
+                &cred_generation,
                 &SandboxResourceUpsert {
                     provider_kind: SandboxProviderKind::TinfoilBunker,
                     resource_key: &snapshot.resource_key,
@@ -1221,14 +1249,14 @@ impl Manager {
             )
             .map_err(|error| {
                 storage_key.zeroize();
-                format!("Could not save new Tinfoil Bunker metadata: {error}")
+                format!(
+                    "Could not save new Tinfoil Bunker metadata (owner key changed or container ID already exists): {error}"
+                )
             })?;
 
         // 2. Verify SEV-SNP/TDX + Sigstore attestation and unlock `/workspace`.
-        let expected_instance = (!created.metadata.instance_id.is_empty())
-            .then_some(created.metadata.instance_id.as_str());
         let unlock_res = provider
-            .attest_and_unlock_workspace(&snapshot.resource_key, &storage_key, expected_instance)
+            .attest_and_unlock_workspace(&snapshot.resource_key, &storage_key, &expected_instance)
             .await;
         storage_key.zeroize();
         unlock_res?;
@@ -1243,7 +1271,7 @@ impl Manager {
         let install_out = provider
             .exec_guest_pinned(
                 &snapshot.resource_key,
-                expected_instance,
+                &expected_instance,
                 &install_script,
                 INSTALL_TIMEOUT,
             )
@@ -1261,7 +1289,7 @@ impl Manager {
         let endpoint_id = self
             .authorize_and_pair_guest(
                 &provider_ref,
-                expected_instance,
+                Some(expected_instance.as_str()),
                 GuestLayout::WorkspaceRoot,
                 &session,
                 user_id,
@@ -1306,10 +1334,14 @@ impl Manager {
                 ActiveProvider::Exe(self.build_exe_provider(cred)?)
             }
             SandboxProviderKind::TinfoilBunker => {
-                let cred = self
-                    .load_tinfoil_credential(account)?
+                let (cred, generation, revision) = self
+                    .load_tinfoil_credential_record(account)?
                     .ok_or_else(|| "Connect Tinfoil before managing cloud computers.".to_owned())?;
-                ActiveProvider::Tinfoil(self.build_tinfoil_provider(account, cred)?)
+                ActiveProvider::Tinfoil(self.build_tinfoil_provider_with_cas(
+                    account,
+                    cred,
+                    Some((generation, revision)),
+                )?)
             }
         };
 
@@ -1331,12 +1363,15 @@ impl Manager {
                         .as_ref()
                         .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
                 {
+                    let Some(expected_instance) = saved_instance_id.as_deref() else {
+                        key.zeroize();
+                        return Err(
+                            "This controller is missing the pinned SANDBOX_INSTANCE_ID for this Bunker. Import your Tinfoil recovery bundle first."
+                                .into(),
+                        );
+                    };
                     let res = tf
-                        .attest_and_unlock_workspace(
-                            &req.resource_key,
-                            &key,
-                            saved_instance_id.as_deref(),
-                        )
+                        .attest_and_unlock_workspace(&req.resource_key, &key, expected_instance)
                         .await;
                     key.zeroize();
                     res?;
@@ -1347,7 +1382,7 @@ impl Manager {
                     let _ = active_provider
                         .exec_guest_pinned(
                             &req.resource_key,
-                            saved_instance_id.as_deref(),
+                            Some(expected_instance),
                             &ensure,
                             DRAIN_TIMEOUT,
                         )
@@ -1361,15 +1396,20 @@ impl Manager {
                 })
             }
             SandboxAction::Stop => {
-                let drain = build_graceful_drain_script();
-                let _ = active_provider
-                    .exec_guest_pinned(
-                        &req.resource_key,
-                        saved_instance_id.as_deref(),
-                        &drain,
-                        DRAIN_TIMEOUT,
-                    )
-                    .await;
+                // Best-effort graceful drain: for Tinfoil, only run over SSH when
+                // we hold a locally pinned `instance_id` so unpinned/broken rows
+                // can still be stopped cleanly via the control plane.
+                if active_provider.as_tinfoil().is_none() || saved_instance_id.is_some() {
+                    let drain = build_graceful_drain_script();
+                    let _ = active_provider
+                        .exec_guest_pinned(
+                            &req.resource_key,
+                            saved_instance_id.as_deref(),
+                            &drain,
+                            DRAIN_TIMEOUT,
+                        )
+                        .await;
+                }
                 active_provider
                     .as_provider()
                     .stop_resource(&req.resource_key)
@@ -1385,6 +1425,10 @@ impl Manager {
                 let tf = active_provider.as_tinfoil().ok_or_else(|| {
                     "Unlock is only needed for confidential Tinfoil Bunkers.".to_owned()
                 })?;
+                let expected_instance = saved_instance_id.as_deref().ok_or_else(|| {
+                    "This controller is missing the pinned SANDBOX_INSTANCE_ID for this Bunker. Import your Tinfoil recovery bundle first."
+                        .to_owned()
+                })?;
                 let mut key = saved
                     .secret_blob
                     .as_ref()
@@ -1393,11 +1437,7 @@ impl Manager {
                         "This controller does not hold the workspace key for this Bunker. Import your Tinfoil recovery bundle first.".to_owned()
                     })?;
                 let res = tf
-                    .attest_and_unlock_workspace(
-                        &req.resource_key,
-                        &key,
-                        saved_instance_id.as_deref(),
-                    )
+                    .attest_and_unlock_workspace(&req.resource_key, &key, expected_instance)
                     .await;
                 key.zeroize();
                 res?;
@@ -1406,7 +1446,7 @@ impl Manager {
                 let _ = active_provider
                     .exec_guest_pinned(
                         &req.resource_key,
-                        saved_instance_id.as_deref(),
+                        Some(expected_instance),
                         &ensure,
                         DRAIN_TIMEOUT,
                     )
@@ -1443,15 +1483,17 @@ impl Manager {
                 })
             }
             SandboxAction::Restart => {
-                let drain = build_graceful_drain_script();
-                let _ = active_provider
-                    .exec_guest_pinned(
-                        &req.resource_key,
-                        saved_instance_id.as_deref(),
-                        &drain,
-                        DRAIN_TIMEOUT,
-                    )
-                    .await;
+                if active_provider.as_tinfoil().is_none() || saved_instance_id.is_some() {
+                    let drain = build_graceful_drain_script();
+                    let _ = active_provider
+                        .exec_guest_pinned(
+                            &req.resource_key,
+                            saved_instance_id.as_deref(),
+                            &drain,
+                            DRAIN_TIMEOUT,
+                        )
+                        .await;
+                }
                 active_provider
                     .as_provider()
                     .restart_resource(&req.resource_key)
@@ -1462,12 +1504,15 @@ impl Manager {
                         .as_ref()
                         .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
                 {
+                    let Some(expected_instance) = saved_instance_id.as_deref() else {
+                        key.zeroize();
+                        return Err(
+                            "This controller is missing the pinned SANDBOX_INSTANCE_ID for this Bunker. Import your Tinfoil recovery bundle first."
+                                .into(),
+                        );
+                    };
                     let res = tf
-                        .attest_and_unlock_workspace(
-                            &req.resource_key,
-                            &key,
-                            saved_instance_id.as_deref(),
-                        )
+                        .attest_and_unlock_workspace(&req.resource_key, &key, expected_instance)
                         .await;
                     key.zeroize();
                     res?;
@@ -1478,7 +1523,7 @@ impl Manager {
                     let _ = active_provider
                         .exec_guest_pinned(
                             &req.resource_key,
-                            saved_instance_id.as_deref(),
+                            Some(expected_instance),
                             &ensure,
                             DRAIN_TIMEOUT,
                         )
@@ -1492,6 +1537,12 @@ impl Manager {
                 })
             }
             SandboxAction::Upgrade => {
+                if active_provider.as_tinfoil().is_some() && saved_instance_id.is_none() {
+                    return Err(
+                        "This controller is missing the pinned SANDBOX_INSTANCE_ID for this Bunker. Import your Tinfoil recovery bundle first."
+                            .into(),
+                    );
+                }
                 let drain = build_graceful_drain_script();
                 let _ = active_provider
                     .exec_guest_pinned(
@@ -1545,21 +1596,22 @@ impl Manager {
                 })
             }
             SandboxAction::Reauthorize => {
-                if let Some(tf) = active_provider.as_tinfoil()
-                    && let Some(mut key) = saved
+                if let Some(tf) = active_provider.as_tinfoil() {
+                    let expected_instance = saved_instance_id.as_deref().ok_or_else(|| {
+                        "This controller is missing the pinned SANDBOX_INSTANCE_ID for this Bunker. Import your Tinfoil recovery bundle first."
+                            .to_owned()
+                    })?;
+                    if let Some(mut key) = saved
                         .secret_blob
                         .as_ref()
                         .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
-                {
-                    let res = tf
-                        .attest_and_unlock_workspace(
-                            &req.resource_key,
-                            &key,
-                            saved_instance_id.as_deref(),
-                        )
-                        .await;
-                    key.zeroize();
-                    res?;
+                    {
+                        let res = tf
+                            .attest_and_unlock_workspace(&req.resource_key, &key, expected_instance)
+                            .await;
+                        key.zeroize();
+                        res?;
+                    }
                 }
                 let session = self.backend.remote_session(&user_id).await?;
                 let display_name = saved.display_name.clone();
@@ -1905,7 +1957,14 @@ impl ActiveProvider {
         match self {
             Self::Exe(p) => p.exec_guest(resource_key, script, timeout).await,
             Self::Tinfoil(p) => {
-                p.exec_guest_pinned(resource_key, expected_instance_id, script, timeout)
+                let expected = expected_instance_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "This controller is missing the pinned SANDBOX_INSTANCE_ID for this Bunker. Import your Tinfoil recovery bundle first."
+                            .to_owned()
+                    })?;
+                p.exec_guest_pinned(resource_key, expected, script, timeout)
                     .await
             }
         }

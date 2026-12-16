@@ -321,39 +321,87 @@ impl Store {
     }
 
     /// Atomically commit restored provider credentials and all recovered Bunker
-    /// resource rows inside a single SQLite transaction. Validates every input
-    /// upfront so partial failures never leave a clobbered owner key on disk.
+    /// resource rows inside a single SQLite transaction. Enforces credential CAS
+    /// (`expected_generation`, `expected_revision`), rejects owner replacement
+    /// whenever any local keyed Bunker exists, and rejects differing local
+    /// `secret_blob` values inside the same write transaction.
+    #[allow(clippy::too_many_arguments)]
     pub fn import_tinfoil_recovery_atomic(
         &self,
         account: AccountId,
+        expected_generation: &str,
+        expected_revision: i64,
+        owner_key_changed: bool,
         cred_payload: SecretString,
         resources: &[SandboxResourceUpsert<'_>],
         now_ms: i64,
     ) -> StoreResult<usize> {
         check_sandbox_payload(&cred_payload)?;
+        if expected_generation.len() != 32 || expected_revision < 0 {
+            return Err(StoreError::InvalidInput);
+        }
         let mut encoded_meta = Vec::with_capacity(resources.len());
         for upsert in resources {
+            if upsert.provider_kind != SandboxProviderKind::TinfoilBunker {
+                return Err(StoreError::InvalidInput);
+            }
             encoded_meta.push(check_resource_input(upsert)?);
         }
         let generation = uuid::Uuid::new_v4().simple().to_string();
         self.write(Durability::Durable, |tx| {
             tasks::writable_account(tx, account)?;
-            tx.execute(
-                "INSERT INTO sandbox_provider_credentials(account_id,provider_kind,generation,revision,payload,updated_ms) \
-                 VALUES (?1,?2,?3,0,?4,?5) \
-                 ON CONFLICT(account_id,provider_kind) DO UPDATE SET \
-                   generation=excluded.generation, \
-                   revision=0, \
-                   payload=excluded.payload, \
-                   updated_ms=excluded.updated_ms",
+            let kind = SandboxProviderKind::TinfoilBunker.as_str();
+
+            if owner_key_changed {
+                let has_keyed: i64 = tx.query_row(
+                    "SELECT EXISTS( \
+                       SELECT 1 FROM sandbox_provider_resources \
+                       WHERE account_id=?1 AND provider_kind=?2 AND secret_blob IS NOT NULL \
+                     )",
+                    params![account.0, kind],
+                    |row| row.get(0),
+                )?;
+                if has_keyed != 0 {
+                    return Err(StoreError::Conflict);
+                }
+            }
+
+            for upsert in resources {
+                if let Some(Some(new_key)) = upsert.secret_blob {
+                    let existing_key: Option<Option<Vec<u8>>> = tx
+                        .query_row(
+                            "SELECT secret_blob FROM sandbox_provider_resources \
+                             WHERE account_id=?1 AND provider_kind=?2 AND resource_key=?3",
+                            params![account.0, kind, upsert.resource_key],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    if let Some(Some(existing_bytes)) = existing_key
+                        && existing_bytes.as_slice() != new_key
+                    {
+                        return Err(StoreError::Conflict);
+                    }
+                }
+            }
+
+            let changed = tx.execute(
+                "UPDATE sandbox_provider_credentials \
+                 SET generation=?1, revision=0, payload=?2, updated_ms=?3 \
+                 WHERE account_id=?4 AND provider_kind=?5 AND generation=?6 AND revision=?7",
                 params![
-                    account.0,
-                    SandboxProviderKind::TinfoilBunker.as_str(),
                     generation,
                     cred_payload.expose().as_bytes(),
-                    now_ms
+                    now_ms,
+                    account.0,
+                    kind,
+                    expected_generation,
+                    expected_revision,
                 ],
             )?;
+            if changed != 1 {
+                return Err(StoreError::Conflict);
+            }
+
             for (upsert, metadata_json) in resources.iter().zip(encoded_meta.iter()) {
                 let initial_secret = match upsert.secret_blob {
                     Some(Some(bytes)) => Some(bytes),
@@ -389,6 +437,79 @@ impl Store {
                 )?;
             }
             Ok(resources.len())
+        })
+    }
+
+    /// Insert a newly provisioned Tinfoil Bunker row atomically, failing with
+    /// `StoreError::Conflict` if either:
+    /// 1. The saved Tinfoil credential `generation` changed since provisioning
+    ///    started (e.g., an intervening recovery import replaced the owner key;
+    ///    OAuth token rotation via `rotate_sandbox_provider_credentials` preserves
+    ///    `generation` and still succeeds), or
+    /// 2. A row with the same `(account_id, provider_kind, resource_key)` already
+    ///    exists (so a duplicate container ID can never overwrite an existing
+    ///    Bunker's workspace key or instance pin).
+    pub fn insert_new_tinfoil_bunker_for_generation(
+        &self,
+        account: AccountId,
+        expected_generation: &str,
+        upsert: &SandboxResourceUpsert<'_>,
+        now_ms: i64,
+    ) -> StoreResult<SandboxProviderResource> {
+        if upsert.provider_kind != SandboxProviderKind::TinfoilBunker
+            || expected_generation.len() != 32
+        {
+            return Err(StoreError::InvalidInput);
+        }
+        let metadata_json = check_resource_input(upsert)?;
+        self.write(Durability::Durable, |tx| {
+            tasks::writable_account(tx, account)?;
+            let kind = SandboxProviderKind::TinfoilBunker.as_str();
+            let current_gen: Option<String> = tx
+                .query_row(
+                    "SELECT generation FROM sandbox_provider_credentials \
+                     WHERE account_id=?1 AND provider_kind=?2",
+                    params![account.0, kind],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if current_gen.as_deref() != Some(expected_generation) {
+                return Err(StoreError::Conflict);
+            }
+            let initial_secret = match upsert.secret_blob {
+                Some(Some(bytes)) => Some(bytes),
+                Some(None) | None => None,
+            };
+            let inserted = tx.execute(
+                "INSERT INTO sandbox_provider_resources(
+                   account_id,provider_kind,resource_key,display_name,region,region_display,
+                   linked_endpoint_id,metadata,secret_blob,created_ms,updated_ms
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10)
+                 ON CONFLICT(account_id,provider_kind,resource_key) DO NOTHING",
+                params![
+                    account.0,
+                    kind,
+                    upsert.resource_key,
+                    upsert.display_name,
+                    upsert.region,
+                    upsert.region_display,
+                    upsert.linked_endpoint_id,
+                    metadata_json,
+                    initial_secret,
+                    now_ms,
+                ],
+            )?;
+            if inserted != 1 {
+                return Err(StoreError::Conflict);
+            }
+            tx.query_row(
+                "SELECT provider_kind,resource_key,display_name,region,region_display,
+                        linked_endpoint_id,metadata,secret_blob,created_ms,updated_ms
+                 FROM sandbox_provider_resources
+                 WHERE account_id=?1 AND provider_kind=?2 AND resource_key=?3",
+                params![account.0, kind, upsert.resource_key],
+                parse_resource_row,
+            )?
         })
     }
 
@@ -707,5 +828,183 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn tinfoil_insert_new_and_recovery_import_enforce_conflicts_and_cas_in_tx() {
+        let (_dir, store, account) = open_test_store();
+        let saved_cred = store
+            .save_sandbox_provider_credentials(
+                account,
+                SandboxProviderKind::TinfoilBunker,
+                SecretString::new(r#"{"owner":"A"}"#.into()),
+                1_000,
+            )
+            .unwrap();
+
+        // Mid-create OAuth token rotation preserves `generation` and increments `revision`.
+        let rotated = store
+            .rotate_sandbox_provider_credentials(
+                account,
+                SandboxProviderKind::TinfoilBunker,
+                &saved_cred.generation,
+                saved_cred.revision,
+                SecretString::new(r#"{"owner":"A","tok":2}"#.into()),
+                1_500,
+            )
+            .unwrap();
+        assert_eq!(rotated.generation, saved_cred.generation);
+        assert_eq!(rotated.revision, 1);
+
+        let key_orig = [0x11u8; 32];
+        let key_evil = [0x22u8; 32];
+        let meta_orig = serde_json::json!({"container_id":"b-1","instance_id":"inst-1"});
+        let meta_evil = serde_json::json!({"container_id":"b-1","instance_id":"inst-evil"});
+
+        // Insert succeeds with matching generation even after OAuth rotation.
+        let inserted = store
+            .insert_new_tinfoil_bunker_for_generation(
+                account,
+                &saved_cred.generation,
+                &SandboxResourceUpsert {
+                    provider_kind: SandboxProviderKind::TinfoilBunker,
+                    resource_key: "b-1",
+                    display_name: "Bunker 1",
+                    region: None,
+                    region_display: None,
+                    linked_endpoint_id: None,
+                    metadata: &meta_orig,
+                    secret_blob: Some(Some(&key_orig)),
+                },
+                2_000,
+            )
+            .unwrap();
+        assert_eq!(
+            inserted.secret_blob.as_ref().map(|v| v.as_slice()),
+            Some(key_orig.as_slice())
+        );
+
+        // Duplicate container ID MUST be refused without clobbering existing key or metadata.
+        let dup_err = store
+            .insert_new_tinfoil_bunker_for_generation(
+                account,
+                &saved_cred.generation,
+                &SandboxResourceUpsert {
+                    provider_kind: SandboxProviderKind::TinfoilBunker,
+                    resource_key: "b-1",
+                    display_name: "Clobber",
+                    region: None,
+                    region_display: None,
+                    linked_endpoint_id: None,
+                    metadata: &meta_evil,
+                    secret_blob: Some(Some(&key_evil)),
+                },
+                2_500,
+            )
+            .unwrap_err();
+        assert_eq!(dup_err, StoreError::Conflict);
+        let kept = store
+            .sandbox_provider_resource(account, SandboxProviderKind::TinfoilBunker, "b-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            kept.secret_blob.as_ref().map(|v| v.as_slice()),
+            Some(key_orig.as_slice())
+        );
+        assert_eq!(kept.metadata, meta_orig);
+
+        // Recovery import with stale CAS revision is refused.
+        let stale_cas = store
+            .import_tinfoil_recovery_atomic(
+                account,
+                &saved_cred.generation,
+                0, // stale: rotated to 1
+                false,
+                SecretString::new(r#"{"owner":"A","tok":3}"#.into()),
+                &[],
+                3_000,
+            )
+            .unwrap_err();
+        assert_eq!(stale_cas, StoreError::Conflict);
+
+        // Recovery import with owner_key_changed=true is refused in-tx while keyed row exists.
+        let owner_conflict = store
+            .import_tinfoil_recovery_atomic(
+                account,
+                &rotated.generation,
+                rotated.revision,
+                true,
+                SecretString::new(r#"{"owner":"B"}"#.into()),
+                &[],
+                3_100,
+            )
+            .unwrap_err();
+        assert_eq!(owner_conflict, StoreError::Conflict);
+
+        // Recovery import with differing key for b-1 is refused in-tx.
+        let key_conflict = store
+            .import_tinfoil_recovery_atomic(
+                account,
+                &rotated.generation,
+                rotated.revision,
+                false,
+                SecretString::new(r#"{"owner":"A","tok":3}"#.into()),
+                &[SandboxResourceUpsert {
+                    provider_kind: SandboxProviderKind::TinfoilBunker,
+                    resource_key: "b-1",
+                    display_name: "Bunker 1",
+                    region: None,
+                    region_display: None,
+                    linked_endpoint_id: None,
+                    metadata: &meta_orig,
+                    secret_blob: Some(Some(&key_evil)),
+                }],
+                3_200,
+            )
+            .unwrap_err();
+        assert_eq!(key_conflict, StoreError::Conflict);
+
+        // Same-owner recovery import with matching CAS succeeds and rotates generation.
+        let imported = store
+            .import_tinfoil_recovery_atomic(
+                account,
+                &rotated.generation,
+                rotated.revision,
+                false,
+                SecretString::new(r#"{"owner":"A","restored":true}"#.into()),
+                &[SandboxResourceUpsert {
+                    provider_kind: SandboxProviderKind::TinfoilBunker,
+                    resource_key: "b-1",
+                    display_name: "Bunker 1",
+                    region: None,
+                    region_display: None,
+                    linked_endpoint_id: None,
+                    metadata: &meta_orig,
+                    secret_blob: Some(Some(&key_orig)),
+                }],
+                3_300,
+            )
+            .unwrap();
+        assert_eq!(imported, 1);
+
+        // An in-flight Create holding the old generation is now refused in-tx!
+        let stale_create = store
+            .insert_new_tinfoil_bunker_for_generation(
+                account,
+                &saved_cred.generation,
+                &SandboxResourceUpsert {
+                    provider_kind: SandboxProviderKind::TinfoilBunker,
+                    resource_key: "b-2",
+                    display_name: "Bunker 2",
+                    region: None,
+                    region_display: None,
+                    linked_endpoint_id: None,
+                    metadata: &serde_json::json!({"container_id":"b-2","instance_id":"inst-2"}),
+                    secret_blob: Some(Some(&key_evil)),
+                },
+                3_400,
+            )
+            .unwrap_err();
+        assert_eq!(stale_create, StoreError::Conflict);
     }
 }

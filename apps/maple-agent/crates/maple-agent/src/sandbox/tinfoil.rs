@@ -718,12 +718,20 @@ impl TinfoilProvider {
 
     pub async fn get_container(&self, container_id: &str) -> Result<TinfoilContainer, String> {
         let clean = validate_container_id(container_id)?;
-        self.api_request(
-            reqwest::Method::GET,
-            &format!("/api/containers/{clean}"),
-            None,
-        )
-        .await
+        let row: TinfoilContainer = self
+            .api_request(
+                reqwest::Method::GET,
+                &format!("/api/containers/{clean}"),
+                None,
+            )
+            .await?;
+        if !row.id.trim().eq_ignore_ascii_case(clean) {
+            return Err(format!(
+                "Tinfoil control plane returned unexpected container ID '{}' when polling '{clean}'.",
+                row.id
+            ));
+        }
+        Ok(row)
     }
 
     pub async fn list_bunker_containers(&self) -> Result<Vec<TinfoilContainer>, String> {
@@ -875,7 +883,7 @@ impl TinfoilProvider {
     pub async fn attest_bunker(
         &self,
         container: &TinfoilContainer,
-        expected_instance_id: Option<&str>,
+        expected_instance_id: &str,
     ) -> Result<AttestedBunker, String> {
         let clean = validate_container_id(&container.id)?;
         let (registry_id, owner_pub) = {
@@ -985,7 +993,7 @@ impl TinfoilProvider {
     pub async fn check_workspace_state(
         &self,
         container_id: &str,
-        expected_instance_id: Option<&str>,
+        expected_instance_id: &str,
     ) -> Result<BunkerWorkspaceState, String> {
         let container = self.assert_owned_standalone_bunker(container_id).await?;
         if !container.status.trim().eq_ignore_ascii_case("running") {
@@ -1010,7 +1018,7 @@ impl TinfoilProvider {
         &self,
         container_id: &str,
         storage_key: &[u8; 32],
-        expected_instance_id: Option<&str>,
+        expected_instance_id: &str,
     ) -> Result<AttestedBunker, String> {
         let container = self.assert_owned_standalone_bunker(container_id).await?;
         if !container.status.trim().eq_ignore_ascii_case("running") {
@@ -1054,7 +1062,7 @@ impl TinfoilProvider {
     pub async fn exec_guest_pinned(
         &self,
         resource_key: &str,
-        expected_instance_id: Option<&str>,
+        expected_instance_id: &str,
         script: &str,
         timeout: Duration,
     ) -> Result<GuestExecOutput, String> {
@@ -1250,12 +1258,14 @@ impl SandboxProvider for TinfoilProvider {
 
     async fn exec_guest(
         &self,
-        resource_key: &str,
-        script: &str,
-        timeout: Duration,
+        _resource_key: &str,
+        _script: &str,
+        _timeout: Duration,
     ) -> Result<GuestExecOutput, String> {
-        self.exec_guest_pinned(resource_key, None, script, timeout)
-            .await
+        Err(
+            "Tinfoil Bunker guest commands require a locally persisted instance_id pin via exec_guest_pinned."
+                .into(),
+        )
     }
 }
 
@@ -1330,17 +1340,17 @@ fn extract_container_env(container: &serde_json::Value) -> HashMap<String, Strin
 /// `container.config` JSON before hashing it into `Pin::project`:
 /// 1. Single container whose pinned image is `tinfoilsh/confidential-agent-sandbox@sha256:<64hex>`
 ///    (and matching GitHub provenance repo when a `provenance` block is present).
-/// 2. `NO_MONITOR` is `"1"` (or `"true"`).
+/// 2. `NO_MONITOR` is strictly `"1"` (matching Tinfoil `v0.1.60` `entrypoint.sh`/`main.go`).
 /// 3. `SANDBOX_OWNER_PUBLIC_KEY` exactly equals this controller's Ed25519 owner public key.
-/// 4. `SANDBOX_INSTANCE_ID` is non-empty and matches the locally persisted `expected_instance_id`
-///    whenever known.
+/// 4. `SANDBOX_INSTANCE_ID` is non-empty and matches the required locally persisted
+///    `expected_instance_id`.
 ///
 /// Extra/future config fields added by Tinfoil are intentionally ignored so Bunker upgrades
 /// remain non-brittle while preventing a compromised control plane from substituting workloads.
 pub fn validate_bunker_config(
     config_json: &str,
     expected_owner_pub: &str,
-    expected_instance_id: Option<&str>,
+    expected_instance_id: &str,
 ) -> Result<String, String> {
     if config_json.trim().is_empty() {
         return Err("Bunker container is missing its measured config body.".into());
@@ -1391,7 +1401,7 @@ pub fn validate_bunker_config(
         .get(SANDBOX_NO_MONITOR_ENV)
         .map(|s| s.trim())
         .unwrap_or("");
-    if no_monitor != "1" && !no_monitor.eq_ignore_ascii_case("true") {
+    if no_monitor != "1" {
         return Err("Bunker measured config does not enforce NO_MONITOR=1.".into());
     }
 
@@ -1404,6 +1414,13 @@ pub fn validate_bunker_config(
         );
     }
 
+    let expected_id = expected_instance_id.trim();
+    if expected_id.is_empty() {
+        return Err(
+            "Refusing Bunker attestation: this controller has no locally pinned SANDBOX_INSTANCE_ID for this Bunker. Import your Tinfoil recovery bundle first."
+                .into(),
+        );
+    }
     let actual_instance = env
         .get(SANDBOX_INSTANCE_ENV)
         .map(|s| s.trim())
@@ -1411,11 +1428,7 @@ pub fn validate_bunker_config(
     if actual_instance.is_empty() {
         return Err("Bunker measured config is missing SANDBOX_INSTANCE_ID.".into());
     }
-    if let Some(expected_id) = expected_instance_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && !actual_instance.eq_ignore_ascii_case(expected_id)
-    {
+    if !actual_instance.eq_ignore_ascii_case(expected_id) {
         return Err(
             "Bunker measured config SANDBOX_INSTANCE_ID does not match the saved Bunker instance."
                 .into(),
@@ -1434,7 +1447,7 @@ pub fn validate_bunker_config(
 pub fn build_attestation_pin(
     container: &TinfoilContainer,
     expected_owner_pub: &str,
-    expected_instance_id: Option<&str>,
+    expected_instance_id: &str,
 ) -> Result<Pin, String> {
     let config_name = container
         .config_name
@@ -1649,8 +1662,12 @@ fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>, String> {
 
 async fn probe_workspace_state(
     session: &Handle<PinnedHostHandler>,
-    expected_instance_id: Option<&str>,
+    expected_instance_id: &str,
 ) -> Result<BunkerWorkspaceState, String> {
+    let expected = expected_instance_id.trim();
+    if expected.is_empty() {
+        return Err("Missing locally pinned SANDBOX_INSTANCE_ID.".into());
+    }
     match owner_socket_http(session, "GET", "/status", None, Duration::from_secs(15)).await {
         Ok(body) => {
             let status: OwnerStatusResponse = serde_json::from_slice(&body)
@@ -1661,37 +1678,32 @@ async fn probe_workspace_state(
                     status.protocol
                 ));
             }
-            if let Some(expected) = expected_instance_id
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let actual = status.instance_id.trim();
-                if actual.is_empty() || !actual.eq_ignore_ascii_case(expected) {
-                    return Err(
-                        "Bunker owner status reports a missing or mismatched instance_id.".into(),
-                    );
-                }
+            let actual = status.instance_id.trim();
+            if actual.is_empty() || !actual.eq_ignore_ascii_case(expected) {
+                return Err(
+                    "Bunker owner status reports a missing or mismatched instance_id.".into(),
+                );
             }
             parse_volume_state(&status.volume)
         }
         Err(OwnerSocketError::ChannelRefused) => {
-            if let Some(expected) = expected_instance_id
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let id_out = run_ssh_command(
-                    session,
-                    "printf '%s' \"${SANDBOX_INSTANCE_ID:-}\"",
-                    None,
-                    Duration::from_secs(10),
-                )
-                .await?;
-                let actual = id_out.stdout.trim();
-                if !actual.is_empty() && !actual.eq_ignore_ascii_case(expected) {
-                    return Err(
-                        "Bunker environment reports a mismatched SANDBOX_INSTANCE_ID.".into(),
-                    );
-                }
+            // Note: Tinfoil's `sshd-unlock.conf` / `sshd_config` sets `UsePAM yes`
+            // and `PermitUserEnvironment no`, so OpenSSH strips container PID 1's
+            // environment when spawning the `sandbox` exec shell (`$SANDBOX_INSTANCE_ID`
+            // may legitimately be empty). Hardware SEV-SNP/TDX + Sigstore attestation
+            // (`validate_bunker_config` -> `Pin::project` -> `PinnedHostHandler`) has
+            // already cryptographically bound this SSH host key to `expected_instance_id`;
+            // still fail closed if a non-empty value disagrees.
+            let id_out = run_ssh_command(
+                session,
+                "printf '%s' \"${SANDBOX_INSTANCE_ID:-}\"",
+                None,
+                Duration::from_secs(10),
+            )
+            .await?;
+            let actual = id_out.stdout.trim();
+            if !actual.is_empty() && !actual.eq_ignore_ascii_case(expected) {
+                return Err("Bunker environment reports a mismatched SANDBOX_INSTANCE_ID.".into());
             }
             let out = run_ssh_command(
                 session,
@@ -1760,25 +1772,25 @@ async fn unlock_via_owner_socket(
 async fn unlock_via_cli_fallback(
     session: &Handle<PinnedHostHandler>,
     storage_key: &[u8; 32],
-    expected_instance_id: Option<&str>,
+    expected_instance_id: &str,
 ) -> Result<(), String> {
-    if let Some(expected) = expected_instance_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let id_out = run_ssh_command(
-            session,
-            "printf '%s' \"${SANDBOX_INSTANCE_ID:-}\"",
-            None,
-            Duration::from_secs(10),
-        )
-        .await?;
-        let actual = id_out.stdout.trim();
-        if !actual.is_empty() && !actual.eq_ignore_ascii_case(expected) {
-            return Err(
-                "Refusing CLI unlock: Bunker reports a mismatched SANDBOX_INSTANCE_ID.".into(),
-            );
-        }
+    let expected = expected_instance_id.trim();
+    if expected.is_empty() {
+        return Err("Refusing CLI unlock: missing locally pinned SANDBOX_INSTANCE_ID.".into());
+    }
+    // See `probe_workspace_state`: `sshd-unlock.conf` strips container PID 1's
+    // environment, while hardware attestation + `Pin::project` already proved
+    // `expected_instance_id` for this SSH host key; reject any mismatch if set.
+    let id_out = run_ssh_command(
+        session,
+        "printf '%s' \"${SANDBOX_INSTANCE_ID:-}\"",
+        None,
+        Duration::from_secs(10),
+    )
+    .await?;
+    let actual = id_out.stdout.trim();
+    if !actual.is_empty() && !actual.eq_ignore_ascii_case(expected) {
+        return Err("Refusing CLI unlock: Bunker reports a mismatched SANDBOX_INSTANCE_ID.".into());
     }
     let out = run_ssh_command(
         session,
@@ -2004,7 +2016,7 @@ mod tests {
         }))
         .unwrap();
         assert!(standalone.is_standalone_bunker());
-        let pin = build_attestation_pin(&standalone, owner_pub, Some(instance_id)).unwrap();
+        let pin = build_attestation_pin(&standalone, owner_pub, instance_id).unwrap();
         let expected_digest = hex::encode(Sha256::digest(valid_config.as_bytes()));
         assert_eq!(
             pin.project.as_deref(),
@@ -2275,15 +2287,19 @@ mod tests {
         .to_string();
 
         assert_eq!(
-            validate_bunker_config(&valid, owner, Some("inst-42")).unwrap(),
+            validate_bunker_config(&valid, owner, "inst-42").unwrap(),
             "inst-42"
         );
-        assert!(validate_bunker_config(&valid, owner, Some("inst-other")).is_err());
-        assert!(validate_bunker_config(&valid, "ssh-ed25519 AAAAwrong", Some("inst-42")).is_err());
-        let no_mon = valid.replace(r#""NO_MONITOR":"1""#, r#""NO_MONITOR":"0""#);
-        assert!(validate_bunker_config(&no_mon, owner, Some("inst-42")).is_err());
+        assert!(validate_bunker_config(&valid, owner, "").is_err());
+        assert!(validate_bunker_config(&valid, owner, "   ").is_err());
+        assert!(validate_bunker_config(&valid, owner, "inst-other").is_err());
+        assert!(validate_bunker_config(&valid, "ssh-ed25519 AAAAwrong", "inst-42").is_err());
+        let no_mon_zero = valid.replace(r#""NO_MONITOR":"1""#, r#""NO_MONITOR":"0""#);
+        assert!(validate_bunker_config(&no_mon_zero, owner, "inst-42").is_err());
+        let no_mon_true = valid.replace(r#""NO_MONITOR":"1""#, r#""NO_MONITOR":"true""#);
+        assert!(validate_bunker_config(&no_mon_true, owner, "inst-42").is_err());
         let wrong_img = valid.replace("confidential-agent-sandbox", "confidential-inference");
-        assert!(validate_bunker_config(&wrong_img, owner, Some("inst-42")).is_err());
+        assert!(validate_bunker_config(&wrong_img, owner, "inst-42").is_err());
     }
 
     #[test]
