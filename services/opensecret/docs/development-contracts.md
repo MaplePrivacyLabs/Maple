@@ -330,8 +330,10 @@ stored seed wraps and signed sessions. The server checks project membership
 on authentication and refresh. A missing account returns 401. An unavailable
 account lookup returns 503 so clients can retain their saved credentials.
 
-Hosted billing tokens use ES256K and the exact origin for that environment,
-`https://billing-dev.opensecret.cloud` or `https://billing.opensecret.cloud`.
+Hosted third-party tokens use ES256K and an exact per-environment allowlisted
+origin: `https://billing-dev.opensecret.cloud` or
+`https://referrals-dev.maple.ai` in Dev, and `https://billing.opensecret.cloud`
+or `https://referrals.maple.ai` in Prod.
 Keep the Maple client ID as the authorized party. Test a saved session,
 refresh, profile, reading existing encrypted data, and billing with both a
 Free and a Pro account before rollout. The disposable database tests also

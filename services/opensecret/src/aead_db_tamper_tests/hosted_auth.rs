@@ -106,9 +106,18 @@ async fn db_existing_sessions_and_billing_survive_hosted_route_restrictions() {
     for (path, body) in &keys {
         check(&app, &access, path, body.clone(), StatusCode::OK).await;
     }
-    let dev = "https://billing-dev.opensecret.cloud";
-    let prod = "https://billing.opensecret.cloud";
-    for (mode, audience, other) in [(AppMode::Dev, dev, prod), (AppMode::Prod, prod, dev)] {
+    let dev_audiences = [
+        "https://billing-dev.opensecret.cloud",
+        "https://referrals-dev.maple.ai",
+    ];
+    let prod_audiences = [
+        "https://billing.opensecret.cloud",
+        "https://referrals.maple.ai",
+    ];
+    for (mode, allowed, other) in [
+        (AppMode::Dev, dev_audiences, prod_audiences),
+        (AppMode::Prod, prod_audiences, dev_audiences),
+    ] {
         let mut hosted = local.clone();
         hosted.hosted = MapleProject::resolve(&mode, hosted.db.as_ref()).unwrap();
         hosted.app_mode = mode;
@@ -119,25 +128,39 @@ async fn db_existing_sessions_and_billing_survive_hosted_route_restrictions() {
         for (path, body) in &keys {
             check(&app, renewed, path, body.clone(), StatusCode::NOT_FOUND).await;
         }
-        let billing = "/protected/third_party_token";
+        let third_party = "/protected/third_party_token";
         for body in [
             json!({}),
-            json!({"audience":other}),
-            json!({"audience":format!("{audience}/")}),
+            json!({"audience": other[0]}),
+            json!({"audience": other[1]}),
+            json!({"audience": format!("{}/", allowed[0])}),
+            json!({"audience": format!("{}/", allowed[1])}),
+            json!({"audience": "https://maple.ai"}),
+            json!({"audience": "https://unknown.maple.ai"}),
         ] {
-            check(&app, renewed, billing, Some(body), StatusCode::BAD_REQUEST).await;
+            check(
+                &app,
+                renewed,
+                third_party,
+                Some(body),
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
         }
-        let issued = check(
-            &app,
-            renewed,
-            billing,
-            Some(json!({"audience":audience})),
-            StatusCode::OK,
-        )
-        .await;
-        let claims = validate_token(issued["token"].as_str().unwrap(), &hosted, audience).unwrap();
-        assert_eq!(claims.azp, Some(project.client_id.to_string()));
-        assert_eq!(claims.sub, user.uuid.to_string());
+        for audience in allowed {
+            let issued = check(
+                &app,
+                renewed,
+                third_party,
+                Some(json!({"audience": audience})),
+                StatusCode::OK,
+            )
+            .await;
+            let claims =
+                validate_token(issued["token"].as_str().unwrap(), &hosted, audience).unwrap();
+            assert_eq!(claims.azp, Some(project.client_id.to_string()));
+            assert_eq!(claims.sub, user.uuid.to_string());
+        }
         assert!(hosted.get_org_project_by_client_id(Uuid::new_v4()).is_err());
         hosted.hosted.as_mut().unwrap().project_id += 1;
         let wrong = application_routes(Arc::new(hosted));

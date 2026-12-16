@@ -331,15 +331,25 @@ impl TokenType {
     }
 }
 
-// Match the exact audience submitted by the shipped clients. No host-only,
-// URL normalization or absent-audience fallback in a hosted deployment.
-fn validate_billing_audience(mode: &crate::AppMode, aud: Option<&str>) -> Result<(), ApiError> {
+// Match an exact third-party service audience submitted by shipped clients for
+// each hosted environment. No host-only, wildcard, URL normalization, or
+// absent-audience fallback in a hosted deployment.
+fn validate_hosted_third_party_audience(
+    mode: &crate::AppMode,
+    aud: Option<&str>,
+) -> Result<(), ApiError> {
     use crate::AppMode;
     match (mode, aud) {
         (AppMode::Local, None) => Ok(()),
         (AppMode::Local, Some(aud)) => TokenType::validate_third_party_audience(aud),
-        (AppMode::Dev, Some("https://billing-dev.opensecret.cloud"))
-        | (AppMode::Prod, Some("https://billing.opensecret.cloud")) => Ok(()),
+        (
+            AppMode::Dev,
+            Some("https://billing-dev.opensecret.cloud" | "https://referrals-dev.maple.ai"),
+        )
+        | (
+            AppMode::Prod,
+            Some("https://billing.opensecret.cloud" | "https://referrals.maple.ai"),
+        ) => Ok(()),
         _ => Err(ApiError::BadRequest),
     }
 }
@@ -348,7 +358,7 @@ impl NewToken {
     pub fn new(user: &User, token_type: TokenType, app_state: &AppState) -> Result<Self, ApiError> {
         let (aud, azp, role, duration) = match &token_type {
             TokenType::ThirdParty { aud, azp } => {
-                validate_billing_audience(&app_state.app_mode, aud.as_deref())?;
+                validate_hosted_third_party_audience(&app_state.app_mode, aud.as_deref())?;
                 if !app_state.allows_project(user.project_id)
                     || app_state
                         .hosted
@@ -1930,30 +1940,89 @@ mod tests {
     }
 
     #[test]
-    fn billing_audiences_are_exact_and_mode_specific() {
+    fn hosted_third_party_audiences_are_exact_and_mode_specific() {
         use crate::AppMode;
-        let dev = "https://billing-dev.opensecret.cloud";
-        let prod = "https://billing.opensecret.cloud";
-        for (mode, expected) in [(AppMode::Prod, prod), (AppMode::Dev, dev)] {
+        let billing_dev = "https://billing-dev.opensecret.cloud";
+        let billing_prod = "https://billing.opensecret.cloud";
+        let referrals_dev = "https://referrals-dev.maple.ai";
+        let referrals_prod = "https://referrals.maple.ai";
+
+        let cases: &[(AppMode, &[&str])] = &[
+            (AppMode::Dev, &[billing_dev, referrals_dev]),
+            (AppMode::Prod, &[billing_prod, referrals_prod]),
+        ];
+
+        for (mode, allowed) in cases {
             for aud in [
                 None,
-                Some(dev),
-                Some(prod),
+                Some(billing_dev),
+                Some(billing_prod),
+                Some(referrals_dev),
+                Some(referrals_prod),
+                Some("https://billing-dev.opensecret.cloud/"),
                 Some("https://billing.opensecret.cloud/"),
                 Some("https://billing.opensecret.cloud:443"),
                 Some("https://billing.opensecret.cloud.example"),
+                Some("https://referrals-dev.maple.ai/"),
+                Some("https://referrals-dev.maple.ai:443"),
+                Some("https://referrals-dev.maple.ai.example"),
+                Some("https://referrals.maple.ai/"),
+                Some("https://referrals.maple.ai:443"),
+                Some("https://referrals.maple.ai.example"),
+                Some("http://referrals-dev.maple.ai"),
+                Some("http://referrals.maple.ai"),
+                Some("referrals-dev.maple.ai"),
+                Some("referrals.maple.ai"),
+                Some("https://maple.ai"),
+                Some("https://unknown.maple.ai"),
+                Some("https://evil.maple.ai"),
                 Some(""),
                 Some(TRANSPORT_V2_USER_ACCESS),
             ] {
-                assert_eq!(
-                    validate_billing_audience(&mode, aud).is_ok(),
-                    aud == Some(expected)
-                );
+                let result = validate_hosted_third_party_audience(mode, aud);
+                let expected_ok = aud.is_some_and(|value| allowed.contains(&value));
+                if expected_ok {
+                    assert!(result.is_ok(), "mode {mode:?} should allow {aud:?}");
+                } else {
+                    assert!(
+                        matches!(result, Err(ApiError::BadRequest)),
+                        "mode {mode:?} should reject {aud:?} with BadRequest"
+                    );
+                }
             }
         }
-        assert!(validate_billing_audience(&AppMode::Preview, Some(dev)).is_err());
-        assert!(validate_billing_audience(&AppMode::Local, Some("http://127.0.0.1:36849")).is_ok());
-        assert!(validate_billing_audience(&AppMode::Local, None).is_ok());
+
+        for aud in [
+            None,
+            Some(billing_dev),
+            Some(billing_prod),
+            Some(referrals_dev),
+            Some(referrals_prod),
+        ] {
+            assert!(matches!(
+                validate_hosted_third_party_audience(&AppMode::Preview, aud),
+                Err(ApiError::BadRequest)
+            ));
+        }
+
+        assert!(validate_hosted_third_party_audience(
+            &AppMode::Local,
+            Some("http://127.0.0.1:36849")
+        )
+        .is_ok());
+        assert!(validate_hosted_third_party_audience(&AppMode::Local, Some(referrals_dev)).is_ok());
+        assert!(
+            validate_hosted_third_party_audience(&AppMode::Local, Some(referrals_prod)).is_ok()
+        );
+        assert!(validate_hosted_third_party_audience(&AppMode::Local, None).is_ok());
+        assert!(matches!(
+            validate_hosted_third_party_audience(&AppMode::Local, Some("")),
+            Err(ApiError::BadRequest)
+        ));
+        assert!(matches!(
+            validate_hosted_third_party_audience(&AppMode::Local, Some(TRANSPORT_V2_USER_ACCESS)),
+            Err(ApiError::BadRequest)
+        ));
     }
 
     #[test]
