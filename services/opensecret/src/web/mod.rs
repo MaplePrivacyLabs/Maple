@@ -8,7 +8,7 @@ pub(crate) mod managed_host_routes;
 pub(crate) mod model_request_policy;
 mod native_handoff_routes;
 mod oauth_routes;
-mod openai;
+pub(crate) mod openai;
 pub mod openai_auth;
 pub(crate) mod password_policy;
 pub mod platform;

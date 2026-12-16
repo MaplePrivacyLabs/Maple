@@ -233,7 +233,7 @@ pub fn build_usage(prompt_tokens: i32, completion_tokens: i32) -> ResponseUsage 
         output_tokens_details: OutputTokenDetails {
             reasoning_tokens: 0,
         },
-        total_tokens: prompt_tokens + completion_tokens,
+        total_tokens: prompt_tokens.saturating_add(completion_tokens),
     }
 }
 

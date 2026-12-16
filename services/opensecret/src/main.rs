@@ -371,6 +371,10 @@ pub enum ApiError {
     #[error("{0}")]
     UnsupportedReasoningEffort(web::model_request_policy::UnsupportedReasoningEffort),
 
+    /// A `/v1/chat/completions` payload rejected by the gateway request policy.
+    #[error("{0}")]
+    InvalidCompletionRequest(web::openai::ChatRequestPolicyError),
+
     #[error("{0}")]
     Transcription(web::transcription::TranscriptionError),
 
@@ -493,6 +497,7 @@ impl IntoResponse for ApiError {
             ApiError::Transcription(error) => error.status(),
             ApiError::SystemOneRequest(error) => error.status(),
             ApiError::UnsupportedReasoningEffort(_) => StatusCode::BAD_REQUEST,
+            ApiError::InvalidCompletionRequest(_) => StatusCode::BAD_REQUEST,
             ApiError::BadRequest => StatusCode::BAD_REQUEST,
             ApiError::PasswordTooShort => StatusCode::BAD_REQUEST,
             ApiError::PasswordTooLong => StatusCode::BAD_REQUEST,
@@ -532,6 +537,7 @@ impl IntoResponse for ApiError {
             ApiError::SystemOneRequest(error) => Some(error.code()),
             ApiError::Transcription(error) => Some(error.code()),
             ApiError::UnsupportedReasoningEffort(_) => Some("unsupported_value"),
+            ApiError::InvalidCompletionRequest(_) => Some("invalid_request"),
             ApiError::InferenceProvider(error) => Some(error.code()),
             _ => None,
         };
@@ -543,6 +549,9 @@ impl IntoResponse for ApiError {
             ApiError::InferenceProvider(error) => (Some(error.error_type()), None),
             ApiError::UnsupportedReasoningEffort(error) => {
                 (Some("invalid_request_error"), Some(error.param()))
+            }
+            ApiError::InvalidCompletionRequest(error) => {
+                (Some("invalid_request_error"), error.param())
             }
             _ => (None, None),
         };
@@ -1053,6 +1062,7 @@ pub struct AppState {
     config: Config,
     aws_credential_manager: Arc<tokio::sync::RwLock<Option<AwsCredentialManager>>>,
     enclave_key: Vec<u8>,
+    maple_dp_rank_hmac_key: zeroize::Zeroizing<[u8; 32]>,
     provider_client: Arc<ProviderClient>,
     proxy_router: Arc<ProxyRouter>,
     provider_router: Arc<ProviderRouter>,
@@ -1504,6 +1514,12 @@ impl AppStateBuilder {
             None
         };
 
+        let maple_dp_rank_hmac_key = zeroize::Zeroizing::new(
+            maple_inference::derive_dp_rank_hmac_key(&enclave_key).map_err(|_| {
+                Error::EncryptionError("Failed to derive Maple DP rank HMAC key".to_string())
+            })?,
+        );
+
         Ok(AppState {
             hosted: hosted::MapleProject::resolve(&app_mode, db.as_ref())?,
             hosted_oauth: None,
@@ -1512,6 +1528,7 @@ impl AppStateBuilder {
             config,
             aws_credential_manager,
             enclave_key,
+            maple_dp_rank_hmac_key,
             provider_client,
             proxy_router,
             provider_router,
@@ -1531,6 +1548,10 @@ impl AppStateBuilder {
 }
 
 impl AppState {
+    pub(crate) fn maple_dp_rank_hmac_key(&self) -> &[u8; 32] {
+        &self.maple_dp_rank_hmac_key
+    }
+
     pub fn os_flags(&self) -> Option<&os_flags::OsFlagsClient> {
         self.os_flags_client.as_ref()
     }

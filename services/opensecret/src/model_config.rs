@@ -4,6 +4,25 @@ use crate::inference::auto_model::auto_model_candidates;
 use crate::inference::ModelSelectionMode;
 use serde_json::{json, Value};
 
+/// Hard maximum completion/output tokens allowed in a single request across
+/// every model and surface (Chat Completions, Responses, and public catalogs).
+/// Matches the dedicated vLLM generation ceiling (`max_new_tokens: 131072`) so
+/// advertised catalog limits always agree with admission enforcement.
+pub const MAX_COMPLETION_TOKENS_CEILING: usize = 131_072;
+
+const fn effective_max_completion_tokens(context_window: usize, requested: usize) -> usize {
+    let bounded_by_window = if requested < context_window {
+        requested
+    } else {
+        context_window
+    };
+    if bounded_by_window < MAX_COMPLETION_TOKENS_CEILING {
+        bounded_by_window
+    } else {
+        MAX_COMPLETION_TOKENS_CEILING
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ModelConfig {
     pub context_window: usize,
@@ -635,7 +654,10 @@ impl ModelConfigEntry {
             sort_order,
             config: ModelConfig {
                 context_window,
-                max_completion_tokens: context_window,
+                max_completion_tokens: effective_max_completion_tokens(
+                    context_window,
+                    context_window,
+                ),
                 responses,
                 reasoning: None,
                 developer_role_as_system: false,
@@ -679,7 +701,10 @@ impl ModelConfigEntry {
             sort_order,
             config: ModelConfig {
                 context_window,
-                max_completion_tokens: context_window,
+                max_completion_tokens: effective_max_completion_tokens(
+                    context_window,
+                    context_window,
+                ),
                 responses,
                 reasoning: None,
                 developer_role_as_system: false,
@@ -709,7 +734,8 @@ impl ModelConfigEntry {
     }
 
     const fn with_max_completion_tokens(mut self, max_completion_tokens: usize) -> Self {
-        self.config.max_completion_tokens = max_completion_tokens;
+        self.config.max_completion_tokens =
+            effective_max_completion_tokens(self.config.context_window, max_completion_tokens);
         self
     }
 
@@ -2413,7 +2439,10 @@ mod tests {
         assert_eq!(deepseek["group"], "fast");
         assert_eq!(deepseek["badges"], json!(["New"]));
         assert_eq!(deepseek["context_window"], 1_048_576);
-        assert_eq!(deepseek["max_completion_tokens"], 1_048_576);
+        assert_eq!(
+            deepseek["max_completion_tokens"],
+            MAX_COMPLETION_TOKENS_CEILING
+        );
         assert_eq!(deepseek["input_modalities"], json!(["text", "image"]));
         assert_eq!(deepseek["output_modalities"], json!(["text"]));
         assert_eq!(deepseek["parameter_size"], "552B");
@@ -2435,7 +2464,7 @@ mod tests {
         assert_eq!(kimi["display_name"], "Kimi K3.1 Pro");
         assert_eq!(kimi["provider_id"], "kimi-k3-1-pro");
         assert_eq!(kimi["context_window"], 1_048_576);
-        assert_eq!(kimi["max_completion_tokens"], 262_144);
+        assert_eq!(kimi["max_completion_tokens"], MAX_COMPLETION_TOKENS_CEILING);
         let listed_models = openai_models_response();
         let listed_kimi = catalog_model(&listed_models, KIMI_K3_1_PRO_MODEL_ID);
         assert_eq!(listed_kimi["context_window"], kimi["context_window"]);

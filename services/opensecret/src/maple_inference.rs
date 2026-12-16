@@ -20,9 +20,22 @@ use uuid::Uuid;
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Domain separation label for intra-node data-parallel rank affinity on
-/// dedicated Maple DEP deployments (e.g. DEP4 on i03/i04).
+/// Message-level domain separation label for intra-node data-parallel rank
+/// affinity on dedicated Maple DEP deployments (e.g. DEP4 on i03/i04).
 const MAPLE_DP_RANK_V1_LABEL: &[u8] = b"opensecret/maple-dp-rank/v1";
+
+/// HKDF-SHA256 info label used to derive the 32-byte enclave-keyed HMAC key
+/// for intra-node data-parallel rank affinity. Deterministic across all Nitro
+/// Enclave replicas sharing `enclave_key`, while unpredictable to clients.
+pub(crate) const MAPLE_DP_RANK_HMAC_KEY_INFO: &[u8] = b"opensecret/maple-dp-rank-hmac/v1";
+
+/// Derives the 32-byte deterministic HMAC key for DP-rank affinity from the
+/// shared enclave key via HKDF-SHA256.
+pub(crate) fn derive_dp_rank_hmac_key(
+    enclave_key: &[u8],
+) -> Result<[u8; 32], crate::encrypt::EncryptError> {
+    crate::encrypt::derive_key(enclave_key, MAPLE_DP_RANK_HMAC_KEY_INFO)
+}
 
 /// Maximum bytes hashed from each leading message when deriving a stateless
 /// chat-completions prefix affinity key. Keeps CPU overhead bounded to a few
@@ -201,7 +214,9 @@ enum DpRoutingKey<'a> {
 ///   `max_tokens` or `max_completion_tokens <= 256`).
 ///
 /// Sticky affinity hierarchy (ALWAYS salted with `account_uuid` via
-/// HMAC-SHA256 so two tenants never correlate onto the same DP rank):
+/// HMAC-SHA256 keyed with the enclave-derived DP rank key so clients cannot
+/// predict or correlate another tenant's rank; separate provider cache salts
+/// remain the cross-tenant KV isolation boundary when accounts share a rank):
 /// 1. Responses API `conversation_id`
 /// 2. Non-empty request `prompt_cache_key`
 /// 3. SHA-256 of the leading conversation prefix (first system/developer
@@ -211,6 +226,7 @@ enum DpRoutingKey<'a> {
 /// 4. Account UUID fallback
 pub(crate) fn select_data_parallel_rank(
     instance: MapleInstanceId,
+    dp_rank_hmac_key: &[u8; 32],
     account_uuid: Uuid,
     surface: InferenceSurface,
     workload_class: WorkloadClass,
@@ -239,7 +255,12 @@ pub(crate) fn select_data_parallel_rank(
         DpRoutingKey::AccountOnly
     };
 
-    Some(derive_dp_rank(account_uuid, &key, dp_ranks))
+    Some(derive_dp_rank(
+        dp_rank_hmac_key,
+        account_uuid,
+        &key,
+        dp_ranks,
+    ))
 }
 
 fn is_stateless_tiny_helper(body: &serde_json::Map<String, serde_json::Value>) -> bool {
@@ -406,9 +427,16 @@ fn hash_content_bounded(hasher: &mut Sha256, content: &serde_json::Value, remain
     }
 }
 
-fn derive_dp_rank(account_uuid: Uuid, key: &DpRoutingKey<'_>, dp_ranks: u8) -> u8 {
-    let mut hmac = HmacSha256::new_from_slice(MAPLE_DP_RANK_V1_LABEL)
-        .expect("HMAC-SHA256 accepts keys of any length");
+fn derive_dp_rank(
+    dp_rank_hmac_key: &[u8; 32],
+    account_uuid: Uuid,
+    key: &DpRoutingKey<'_>,
+    dp_ranks: u8,
+) -> u8 {
+    let mut hmac =
+        HmacSha256::new_from_slice(dp_rank_hmac_key).expect("HMAC-SHA256 accepts 32-byte keys");
+    hmac.update(MAPLE_DP_RANK_V1_LABEL);
+    hmac.update(&[0]);
     hmac.update(account_uuid.as_bytes());
     hmac.update(&[0]);
     match key {
@@ -1578,6 +1606,7 @@ mod tests {
 
     #[test]
     fn dp_rank_affinity_is_sticky_tenant_salted_and_unpinned_for_helpers_and_tp_guests() {
+        let dp_hmac_key = derive_dp_rank_hmac_key(&[0x42u8; 32]).unwrap();
         let user_a = Uuid::from_u128(101);
         let user_b = Uuid::from_u128(202);
         let conv_1 = Uuid::from_u128(1001);
@@ -1605,6 +1634,7 @@ mod tests {
             assert_eq!(
                 select_data_parallel_rank(
                     tp_instance,
+                    &dp_hmac_key,
                     user_a,
                     InferenceSurface::ChatCompletions,
                     WorkloadClass::Interactive,
@@ -1619,6 +1649,7 @@ mod tests {
         for dep_instance in [MapleInstanceId::I03, MapleInstanceId::I04] {
             let r1 = select_data_parallel_rank(
                 dep_instance,
+                &dp_hmac_key,
                 user_a,
                 InferenceSurface::Responses,
                 WorkloadClass::Interactive,
@@ -1631,6 +1662,7 @@ mod tests {
             assert_eq!(
                 select_data_parallel_rank(
                     dep_instance,
+                    &dp_hmac_key,
                     user_a,
                     InferenceSurface::Responses,
                     WorkloadClass::Interactive,
@@ -1644,6 +1676,7 @@ mod tests {
             // of the same conversation produce the exact same prefix hash & rank.
             let chat_t1 = select_data_parallel_rank(
                 dep_instance,
+                &dp_hmac_key,
                 user_a,
                 InferenceSurface::ChatCompletions,
                 WorkloadClass::Interactive,
@@ -1653,6 +1686,7 @@ mod tests {
             .expect("chat turn 1 rank");
             let chat_t2 = select_data_parallel_rank(
                 dep_instance,
+                &dp_hmac_key,
                 user_a,
                 InferenceSurface::ChatCompletions,
                 WorkloadClass::Interactive,
@@ -1668,6 +1702,7 @@ mod tests {
             assert_eq!(
                 select_data_parallel_rank(
                     dep_instance,
+                    &dp_hmac_key,
                     user_a,
                     InferenceSurface::ChatCompletions,
                     WorkloadClass::Interactive,
@@ -1676,6 +1711,7 @@ mod tests {
                 ),
                 select_data_parallel_rank(
                     dep_instance,
+                    &dp_hmac_key,
                     user_a,
                     InferenceSurface::ChatCompletions,
                     WorkloadClass::Interactive,
@@ -1689,6 +1725,7 @@ mod tests {
             assert_eq!(
                 select_data_parallel_rank(
                     dep_instance,
+                    &dp_hmac_key,
                     user_a,
                     InferenceSurface::ChatCompletions,
                     WorkloadClass::Background,
@@ -1700,6 +1737,7 @@ mod tests {
             assert_eq!(
                 select_data_parallel_rank(
                     dep_instance,
+                    &dp_hmac_key,
                     user_a,
                     InferenceSurface::Internal,
                     WorkloadClass::Interactive,
@@ -1718,6 +1756,7 @@ mod tests {
                 assert_eq!(
                     select_data_parallel_rank(
                         dep_instance,
+                        &dp_hmac_key,
                         user_a,
                         InferenceSurface::ChatCompletions,
                         WorkloadClass::Interactive,
@@ -1735,6 +1774,7 @@ mod tests {
             });
             assert!(select_data_parallel_rank(
                 dep_instance,
+                &dp_hmac_key,
                 user_a,
                 InferenceSurface::ChatCompletions,
                 WorkloadClass::Interactive,
@@ -1754,6 +1794,7 @@ mod tests {
             assert_eq!(
                 select_data_parallel_rank(
                     dep_instance,
+                    &dp_hmac_key,
                     user_a,
                     InferenceSurface::ChatCompletions,
                     WorkloadClass::Interactive,
@@ -1762,6 +1803,7 @@ mod tests {
                 ),
                 select_data_parallel_rank(
                     dep_instance,
+                    &dp_hmac_key,
                     user_a,
                     InferenceSurface::ChatCompletions,
                     WorkloadClass::Interactive,
@@ -1777,6 +1819,7 @@ mod tests {
             assert_eq!(
                 select_data_parallel_rank(
                     dep_instance,
+                    &dp_hmac_key,
                     user_a,
                     InferenceSurface::Responses,
                     WorkloadClass::Interactive,
@@ -1785,6 +1828,7 @@ mod tests {
                 ),
                 select_data_parallel_rank(
                     dep_instance,
+                    &dp_hmac_key,
                     user_a,
                     InferenceSurface::Responses,
                     WorkloadClass::Interactive,
@@ -1806,6 +1850,7 @@ mod tests {
             });
             assert!(select_data_parallel_rank(
                 dep_instance,
+                &dp_hmac_key,
                 user_a,
                 InferenceSurface::ChatCompletions,
                 WorkloadClass::Interactive,
@@ -1823,6 +1868,7 @@ mod tests {
             });
             assert!(select_data_parallel_rank(
                 dep_instance,
+                &dp_hmac_key,
                 user_a,
                 InferenceSurface::ChatCompletions,
                 WorkloadClass::Interactive,
@@ -1841,6 +1887,7 @@ mod tests {
             user_a_ranks.push(
                 select_data_parallel_rank(
                     MapleInstanceId::I03,
+                    &dp_hmac_key,
                     user_a,
                     InferenceSurface::Responses,
                     WorkloadClass::Interactive,
@@ -1852,6 +1899,7 @@ mod tests {
             user_b_ranks.push(
                 select_data_parallel_rank(
                     MapleInstanceId::I03,
+                    &dp_hmac_key,
                     user_b,
                     InferenceSurface::Responses,
                     WorkloadClass::Interactive,
@@ -1867,6 +1915,83 @@ mod tests {
         assert_eq!(unique_b, std::collections::BTreeSet::from([0, 1, 2, 3]));
         assert_ne!(user_a_ranks, user_b_ranks, "must be salted by account_uuid");
         let _ = conv_2;
+    }
+
+    #[test]
+    fn dp_rank_hkdf_key_is_deterministic_domain_separated_and_unpredictable_without_enclave_key() {
+        let enclave_key_a = [0x11u8; 32];
+        let enclave_key_b = [0x22u8; 32];
+
+        let derived_a1 = derive_dp_rank_hmac_key(&enclave_key_a).unwrap();
+        let derived_a2 = derive_dp_rank_hmac_key(&enclave_key_a).unwrap();
+        let derived_b = derive_dp_rank_hmac_key(&enclave_key_b).unwrap();
+
+        // Deterministic across replicas sharing the same enclave key.
+        assert_eq!(derived_a1, derived_a2);
+        // Matches the exact documented HKDF info label.
+        assert_eq!(
+            derived_a1,
+            crate::encrypt::derive_key(&enclave_key_a, b"opensecret/maple-dp-rank-hmac/v1")
+                .unwrap()
+        );
+        // Domain-separated from other child keys derived from the same enclave key.
+        assert_ne!(
+            derived_a1,
+            crate::encrypt::derive_key(&enclave_key_a, b"opensecret/other-domain/v1").unwrap()
+        );
+        assert_ne!(derived_a1, enclave_key_a);
+        assert_ne!(derived_a1, derived_b);
+
+        // Ranks derived under enclave_key_a are identical across calls, and diverge
+        // from ranks derived under enclave_key_b (preventing offline rank targeting).
+        let account = Uuid::from_u128(42);
+        let ranks_a1: Vec<u8> = (0..64)
+            .map(|i| {
+                let body = json!({"prompt_cache_key": format!("attacker-probe-{i}")});
+                select_data_parallel_rank(
+                    MapleInstanceId::I03,
+                    &derived_a1,
+                    account,
+                    InferenceSurface::ChatCompletions,
+                    WorkloadClass::Interactive,
+                    None,
+                    &body,
+                )
+                .unwrap()
+            })
+            .collect();
+        let ranks_a2: Vec<u8> = (0..64)
+            .map(|i| {
+                let body = json!({"prompt_cache_key": format!("attacker-probe-{i}")});
+                select_data_parallel_rank(
+                    MapleInstanceId::I03,
+                    &derived_a2,
+                    account,
+                    InferenceSurface::ChatCompletions,
+                    WorkloadClass::Interactive,
+                    None,
+                    &body,
+                )
+                .unwrap()
+            })
+            .collect();
+        let ranks_b: Vec<u8> = (0..64)
+            .map(|i| {
+                let body = json!({"prompt_cache_key": format!("attacker-probe-{i}")});
+                select_data_parallel_rank(
+                    MapleInstanceId::I03,
+                    &derived_b,
+                    account,
+                    InferenceSurface::ChatCompletions,
+                    WorkloadClass::Interactive,
+                    None,
+                    &body,
+                )
+                .unwrap()
+            })
+            .collect();
+        assert_eq!(ranks_a1, ranks_a2);
+        assert_ne!(ranks_a1, ranks_b);
     }
 
     #[test]
