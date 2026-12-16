@@ -571,3 +571,346 @@ fn sign_out_ignores_preference_failure_but_preserves_runtime_failure(cx: &mut Te
     });
     crate::settings::install_test_settings(crate::settings::AppSettings::default());
 }
+
+/// Chips carry their element id as their debug selector.
+fn selector(id: &str) -> &'static str {
+    Box::leak(id.to_owned().into_boxed_str())
+}
+
+/// The selector of the chip shown for a send.
+fn chip_selector(sent: &ObservedRequest) -> &'static str {
+    selector(&format!(
+        "queue-chip-send-{}",
+        sent.send_id.as_deref().unwrap()
+    ))
+}
+
+fn queued_chip(id: &str, text: &str) -> AgentQueuedMessage {
+    AgentQueuedMessage {
+        queue_id: id.into(),
+        message_id: id.into(),
+        session_id: "s1".into(),
+        text: text.into(),
+        attachments: Vec::new(),
+        created_ms: 0,
+    }
+}
+
+/// The host's chip for a message with the file `UploadHost` stores.
+fn with_file(mut chip: AgentQueuedMessage) -> AgentQueuedMessage {
+    chip.attachments.push(maple_agent::agent::AgentAttachment {
+        id: "0123456789abcdef0123456789abcdef".into(),
+        name: "file.txt".into(),
+        mime_type: "application/octet-stream".into(),
+        source: "maple-attachment://0123456789abcdef0123456789abcdef".into(),
+        size: 15,
+        execution_path: "/synthetic-execution/file.txt".into(),
+    });
+    chip
+}
+
+/// The host's queue changed, delivered the way the event pump delivers it.
+fn queue_changed(
+    chat: &Entity<ChatScreen>,
+    cx: &mut gpui::VisualTestContext,
+    items: Vec<AgentQueuedMessage>,
+) {
+    chat.update(cx, |chat, cx| {
+        chat.handle_service_event(
+            AgentServiceEvent::Run {
+                session_id: "s1".into(),
+                run_id: "run-1".into(),
+                event: maple_agent::agent::AgentRunEvent::QueueChanged(
+                    maple_agent::agent::AgentDesktopQueueSnapshot { revision: 1, items },
+                ),
+            },
+            cx,
+        )
+    });
+}
+
+fn redraw(chat: &Entity<ChatScreen>, cx: &mut gpui::VisualTestContext) {
+    chat.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+}
+
+/// A chip's last action, Remove, inside its right padding.
+fn remove_button(chip: gpui::Bounds<gpui::Pixels>) -> gpui::Point<gpui::Pixels> {
+    gpui::point(chip.right() - px(23.), chip.center().y)
+}
+
+/// Send `text` while run-1 works with steering off. Returns its request,
+/// its chip's element id and where the chip rests once it has risen in.
+fn send_queued(
+    chat: &Entity<ChatScreen>,
+    cx: &mut gpui::VisualTestContext,
+    host: &UploadHost,
+    text: &str,
+) -> (ObservedRequest, &'static str, gpui::Bounds<gpui::Pixels>) {
+    type_followup(chat, cx, text, false);
+    wait_for(cx, "queued admission", |_| {
+        host.requests("send_message").len() == 1
+    });
+    let sent = host.requests("send_message")[0].clone();
+    assert_eq!(sent.params[1]["steer"], false);
+    let chip = chip_selector(&sent);
+    redraw(chat, cx);
+    let entering = cx
+        .debug_bounds(chip)
+        .expect("the chip shows before the host answers");
+    cx.executor().advance_clock(motion::ENTER.duration * 2);
+    redraw(chat, cx);
+    let rest = cx.debug_bounds(chip).expect("the chip stays");
+    assert!(entering.origin.y > rest.origin.y, "the chip rises in");
+    (sent, chip, rest)
+}
+
+/// The host's chip took the sent chip's element: one chip, at rest, with
+/// no second entrance.
+fn assert_took_place(
+    chat: &Entity<ChatScreen>,
+    cx: &mut gpui::VisualTestContext,
+    chip: &'static str,
+    rest: gpui::Bounds<gpui::Pixels>,
+) {
+    redraw(chat, cx);
+    let id = chat.update(cx, |chat, _| {
+        assert!(chat.queued_sends().is_empty(), "the sent chip is gone");
+        chat.queue.last().map(|chip| chip.id.clone())
+    });
+    let taken = selector(&id.expect("the host's chip shows"));
+    assert_eq!(
+        cx.debug_bounds(taken),
+        Some(rest),
+        "the host's chip does not rise in a second time"
+    );
+    assert_eq!(taken, chip, "the host's chip keeps the sent chip's element");
+}
+
+#[gpui::test]
+fn queued_send_shows_its_chip_at_once_without_a_status_line(cx: &mut TestAppContext) {
+    let host = UploadHost::new();
+    let (chat, cx) = chat_window(&host, cx);
+    type_followup(&chat, cx, "queue this\nand this", false);
+    wait_for(cx, "queued admission", |_| {
+        host.requests("send_message").len() == 1
+    });
+    let sent = host.requests("send_message")[0].clone();
+    assert_eq!(sent.params[1]["steer"], false);
+    redraw(&chat, cx);
+    let chip = chip_selector(&sent);
+    let bounds = cx
+        .debug_bounds(chip)
+        .expect("the chip shows before the host answers");
+    assert!(
+        cx.debug_bounds("pending-send").is_none(),
+        "no status line under the transcript"
+    );
+    chat.update(cx, |chat, cx| {
+        assert!(chat.send_pending(), "admission still gates the next send");
+        assert!(chat.composer_text(cx).unwrap().is_empty());
+        let sends = chat.queued_sends();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].preview.as_ref(), "queue this");
+    });
+    // Its actions wait for the host's chip.
+    cx.simulate_click(remove_button(bounds), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert!(host.requests("cancel_queued_message").is_empty());
+    host.reply(&sent, Ok(json!("run-1")));
+    wait_for(cx, "queue acknowledgement", |cx| {
+        chat.update(cx, |chat, _| !chat.send_pending())
+    });
+}
+
+#[gpui::test]
+fn hosts_chip_after_the_reply_takes_the_sent_chips_place(cx: &mut TestAppContext) {
+    let host = UploadHost::new();
+    let (chat, cx) = chat_window(&host, cx);
+    let (sent, chip, rest) = send_queued(&chat, cx, &host, "queue this");
+    host.reply(&sent, Ok(json!("run-1")));
+    wait_for(cx, "queue acknowledgement", |cx| {
+        chat.update(cx, |chat, _| !chat.send_pending())
+    });
+    redraw(&chat, cx);
+    assert_eq!(
+        cx.debug_bounds(chip),
+        Some(rest),
+        "the chip stays until the host's chip arrives"
+    );
+    queue_changed(&chat, cx, vec![queued_chip("q1", "queue this")]);
+    assert_took_place(&chat, cx, chip, rest);
+    chat.update(cx, |chat, _| assert!(chat.sending_previews.is_empty()));
+    // Its actions work now.
+    cx.simulate_click(remove_button(rest), gpui::Modifiers::default());
+    wait_for(cx, "remove request", |_| {
+        host.requests("cancel_queued_message").len() == 1
+    });
+    assert_eq!(
+        host.requests("cancel_queued_message")[0].params,
+        json!(["user", "s1", "q1"])
+    );
+}
+
+#[gpui::test]
+fn hosts_chip_before_the_reply_takes_the_sent_chips_place(cx: &mut TestAppContext) {
+    let host = UploadHost::new();
+    let (chat, cx) = chat_window(&host, cx);
+    queue_changed(&chat, cx, vec![queued_chip("q0", "queued earlier")]);
+    let (sent, chip, rest) = send_queued(&chat, cx, &host, "queue this");
+    queue_changed(
+        &chat,
+        cx,
+        vec![
+            queued_chip("q0", "queued earlier"),
+            queued_chip("q1", "queue this"),
+        ],
+    );
+    assert_took_place(&chat, cx, chip, rest);
+    assert!(cx.debug_bounds("pending-send").is_none());
+    chat.update(cx, |chat, _| {
+        assert!(chat.send_pending(), "the reply still gates the next send");
+    });
+    host.reply(&sent, Ok(json!("run-1")));
+    wait_for(cx, "queue acknowledgement", |cx| {
+        chat.update(cx, |chat, _| chat.sending_previews.is_empty())
+    });
+    redraw(&chat, cx);
+    assert_eq!(cx.debug_bounds(chip), Some(rest));
+    chat.update(cx, |chat, _| assert_eq!(chat.queue.len(), 2));
+}
+
+#[gpui::test]
+fn reply_naming_a_new_run_drops_the_sent_chip(cx: &mut TestAppContext) {
+    let host = UploadHost::new();
+    let (chat, cx) = chat_window(&host, cx);
+    let (sent, chip, _) = send_queued(&chat, cx, &host, "queue this");
+    // run-1 ended before the host took the message: it started run-2.
+    host.reply(&sent, Ok(json!("run-2")));
+    wait_for(cx, "acknowledgement", |cx| {
+        chat.update(cx, |chat, _| !chat.send_pending())
+    });
+    redraw(&chat, cx);
+    assert!(cx.debug_bounds(chip).is_none(), "it never joined the queue");
+    chat.update(cx, |chat, _| {
+        assert!(chat.sending_previews.is_empty());
+        assert_eq!(chat.active_runs["s1"], "run-2");
+    });
+}
+
+#[gpui::test]
+fn failed_queued_send_drops_its_chip_and_restores_the_text(cx: &mut TestAppContext) {
+    let host = UploadHost::new();
+    let (chat, cx) = chat_window(&host, cx);
+    let (sent, chip, _) = send_queued(&chat, cx, &host, "queue this");
+    host.reply(&sent, Err("Synthetic queue refusal".into()));
+    wait_for(cx, "failed send", |cx| {
+        chat.update(cx, |chat, _| !chat.send_pending())
+    });
+    redraw(&chat, cx);
+    assert!(cx.debug_bounds(chip).is_none());
+    chat.update(cx, |chat, cx| {
+        assert!(chat.sending_previews.is_empty());
+        assert_eq!(chat.composer_text(cx).as_deref(), Some("queue this"));
+    });
+}
+
+#[gpui::test]
+fn steering_send_shows_no_queued_chip(cx: &mut TestAppContext) {
+    let host = UploadHost::new();
+    let (chat, cx) = chat_window(&host, cx);
+    chat.update(cx, |chat, _| chat.steer_active_run_messages = true);
+    type_followup(&chat, cx, "steer this", false);
+    wait_for(cx, "steering admission", |_| {
+        host.requests("send_message").len() == 1
+    });
+    let sent = host.requests("send_message")[0].clone();
+    assert_eq!(sent.params[1]["steer"], true);
+    redraw(&chat, cx);
+    let chip = chip_selector(&sent);
+    assert!(cx.debug_bounds(chip).is_none());
+    assert!(
+        cx.debug_bounds("pending-send").is_some(),
+        "a steer keeps its status line"
+    );
+    chat.update(cx, |chat, _| assert!(chat.queued_sends().is_empty()));
+    host.reply(&sent, Ok(json!("run-1")));
+    wait_for(cx, "steering acknowledgement", |cx| {
+        chat.update(cx, |chat, _| !chat.send_pending())
+    });
+}
+
+#[gpui::test]
+fn queued_send_with_files_shows_its_chip_once_they_upload(cx: &mut TestAppContext) {
+    let host = UploadHost::new();
+    let (chat, cx) = chat_window(&host, cx);
+    start_upload(&chat, cx, &host);
+    redraw(&chat, cx);
+    chat.update(cx, |chat, _| {
+        assert!(
+            chat.queued_sends().is_empty(),
+            "no chip while its files upload"
+        )
+    });
+    // Another client queues the same message meanwhile.
+    let other = with_file(queued_chip("qx", "with file"));
+    queue_changed(&chat, cx, vec![other.clone()]);
+    host.finish_upload();
+    wait_for(cx, "admission after the upload", |_| {
+        host.requests("send_message").len() == 1
+    });
+    let sent = host.requests("send_message")[0].clone();
+    assert_eq!(sent.params[1]["steer"], false);
+    let chip = chip_selector(&sent);
+    redraw(&chat, cx);
+    assert!(
+        cx.debug_bounds(chip).is_some(),
+        "the chip shows as the message goes"
+    );
+    cx.executor().advance_clock(motion::ENTER.duration * 2);
+    redraw(&chat, cx);
+    let rest = cx.debug_bounds(chip).expect("the chip stays");
+    queue_changed(
+        &chat,
+        cx,
+        vec![other, with_file(queued_chip("q1", "with file"))],
+    );
+    assert_took_place(&chat, cx, chip, rest);
+    host.reply(&sent, Ok(json!("run-1")));
+    wait_for(cx, "queue acknowledgement", |cx| {
+        chat.update(cx, |chat, _| chat.sending_previews.is_empty())
+    });
+}
+
+#[gpui::test]
+fn run_ending_before_the_host_has_the_message_drops_its_chip(cx: &mut TestAppContext) {
+    let host = UploadHost::new();
+    let (chat, cx) = chat_window(&host, cx);
+    let (sent, chip, _) = send_queued(&chat, cx, &host, "queue this");
+    // run-1 ends before the host takes the message, which starts run-2.
+    chat.update(cx, |chat, cx| {
+        chat.handle_service_event(
+            AgentServiceEvent::Run {
+                session_id: "s1".into(),
+                run_id: "run-1".into(),
+                event: maple_agent::agent::AgentRunEvent::Finished(
+                    maple_agent::agent::AgentRunTerminal::Completed,
+                ),
+            },
+            cx,
+        )
+    });
+    redraw(&chat, cx);
+    assert!(
+        cx.debug_bounds(chip).is_none(),
+        "the chip goes with the run it waited behind"
+    );
+    assert!(
+        cx.debug_bounds("pending-send").is_some(),
+        "the message shows as sending instead"
+    );
+    host.reply(&sent, Ok(json!("run-2")));
+    wait_for(cx, "acknowledgement", |cx| {
+        chat.update(cx, |chat, _| chat.sending_previews.is_empty())
+    });
+}

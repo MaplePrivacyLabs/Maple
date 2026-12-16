@@ -2230,7 +2230,7 @@ mod state_tests {
                 this.pending_questions.is_empty(),
                 "resolved questions must not reappear"
             );
-            assert_eq!(this.queue[0].text, "pending message");
+            assert_eq!(this.queue[0].item.text, "pending message");
             assert_eq!(this.sessions[0].title, "Recovered title");
             this.handle_service_event(
                 AgentServiceEvent::TimelineItem {
@@ -17632,6 +17632,283 @@ mod state_tests {
                 this.acknowledge_send_preview("queued", "existing-run");
                 assert!(!this.send_pending());
                 assert!(!this.has_send_feedback());
+            });
+        }
+
+        fn queue_item(id: &str, text: &str) -> AgentQueuedMessage {
+            AgentQueuedMessage {
+                queue_id: id.into(),
+                message_id: id.into(),
+                session_id: "s1".into(),
+                text: text.into(),
+                attachments: Vec::new(),
+                created_ms: 0,
+            }
+        }
+
+        /// A message sent behind run-1, going to the host with the queue
+        /// showing as it is.
+        fn queued_send(this: &mut ChatScreen, id: &str, text: &str) {
+            this.active_runs.insert("s1".into(), "run-1".into());
+            this.sending_previews.insert(
+                id.into(),
+                sending::SendPreview::new(Some("s1".into()), text, &[]).status_only(),
+            );
+            this.show_queued_send(
+                id,
+                &AgentSendMessageRequest {
+                    session_id: "s1".into(),
+                    text: text.into(),
+                    model: None,
+                    context_limit: None,
+                    vision_capable: false,
+                    steer: false,
+                    queue_id: None,
+                    attachments: Vec::new(),
+                },
+            );
+        }
+
+        fn chip_ids(this: &ChatScreen) -> Vec<&str> {
+            this.queue.iter().map(|chip| chip.id.as_ref()).collect()
+        }
+
+        fn sent_chip_ids(this: &ChatScreen) -> Vec<&str> {
+            this.queued_sends()
+                .into_iter()
+                .map(|send| send.id.as_ref())
+                .collect()
+        }
+
+        /// The selected task's snapshot loads again, as after a reconnect,
+        /// with run-1 working and `items` queued.
+        fn recover(
+            this: &mut ChatScreen,
+            items: Vec<AgentQueuedMessage>,
+            cx: &mut Context<ChatScreen>,
+        ) {
+            let selected = summary("s1", "Task");
+            this.apply_recovery_snapshot(
+                crate::backend::RecoverySnapshot {
+                    bootstrap: crate::backend::LocalBootstrap {
+                        project_root: None,
+                        recent_roots: Vec::new(),
+                        latest: None,
+                        sessions: vec![selected.clone()],
+                        questions: Vec::new(),
+                    },
+                    status: maple_agent::agent::AgentRuntimeStatus {
+                        running: true,
+                        project_root: None,
+                        model: None,
+                        active_runs: HashMap::from([("s1".into(), "run-1".into())]),
+                    },
+                    selected: Some(maple_agent::agent::AgentSessionDetail {
+                        timeline_revision: 1,
+                        session: selected,
+                        timeline: Vec::new(),
+                        mcp_errors: Vec::new(),
+                        queue: maple_agent::agent::AgentDesktopQueueSnapshot { revision: 2, items },
+                    }),
+                },
+                this.selection_generation,
+                cx,
+            );
+        }
+
+        #[gpui::test]
+        fn sent_chip_waits_for_a_new_chip_with_its_own_text(cx: &mut TestAppContext) {
+            let chat = screen(cx);
+            chat.update(cx, |this, _| {
+                this.set_queue(vec![queue_item("q0", "mine")]);
+                queued_send(this, "send", "mine");
+                // Another client's message lands first, on its own.
+                this.set_queue(vec![
+                    queue_item("q0", "mine"),
+                    queue_item("qx", "another client's"),
+                ]);
+                assert_eq!(
+                    chip_ids(this),
+                    ["queue-chip-q0", "queue-chip-qx"],
+                    "another client's chip keeps its own element"
+                );
+                assert_eq!(
+                    sent_chip_ids(this),
+                    ["queue-chip-send-send"],
+                    "the sent chip stays while another client's lands"
+                );
+                this.set_queue(vec![
+                    queue_item("q0", "mine"),
+                    queue_item("qx", "another client's"),
+                    queue_item("q1", "mine"),
+                ]);
+                assert_eq!(
+                    chip_ids(this),
+                    ["queue-chip-q0", "queue-chip-qx", "queue-chip-send-send"],
+                    "the sent chip's element goes to the host's chip for it"
+                );
+                assert!(this.queued_sends().is_empty());
+            });
+        }
+
+        #[gpui::test]
+        fn sent_chip_shows_and_matches_the_text_as_the_host_trims_it(cx: &mut TestAppContext) {
+            let chat = screen(cx);
+            chat.update(cx, |this, _| {
+                queued_send(this, "send", "\n  mine\nmore  ");
+                assert_eq!(
+                    this.queued_sends()[0].preview.as_ref(),
+                    "mine",
+                    "the sent chip shows the first line the host's chip will"
+                );
+                this.set_queue(vec![queue_item("q1", "mine\nmore")]);
+                assert_eq!(
+                    chip_ids(this),
+                    ["queue-chip-send-send"],
+                    "the host's trimmed text matches the sent chip's"
+                );
+            });
+        }
+
+        #[gpui::test]
+        fn sent_chips_take_the_hosts_chips_in_the_order_they_went(cx: &mut TestAppContext) {
+            let chat = screen(cx);
+            chat.update(cx, |this, _| {
+                // Three answered before the host's chips arrive, and a
+                // fourth still out, all with the same text.
+                for id in ["a", "b", "c"] {
+                    queued_send(this, id, "ok");
+                    this.acknowledge_send_preview(id, "run-1");
+                }
+                queued_send(this, "d", "ok");
+                assert_eq!(
+                    sent_chip_ids(this),
+                    [
+                        "queue-chip-send-a",
+                        "queue-chip-send-b",
+                        "queue-chip-send-c",
+                        "queue-chip-send-d"
+                    ],
+                    "the sent chips show in the order they went"
+                );
+                let mut items = Vec::new();
+                for id in ["q1", "q2", "q3"] {
+                    items.push(queue_item(id, "ok"));
+                    this.set_queue(items.clone());
+                }
+                assert_eq!(
+                    chip_ids(this),
+                    [
+                        "queue-chip-send-a",
+                        "queue-chip-send-b",
+                        "queue-chip-send-c"
+                    ],
+                    "each host chip takes the chip of the send it queued"
+                );
+                assert_eq!(
+                    sent_chip_ids(this),
+                    ["queue-chip-send-d"],
+                    "the newest still waits for its own"
+                );
+                // The newest fails: no chip is left waiting for one taken.
+                this.sending_previews.remove("d");
+                assert!(this.sending_previews.is_empty());
+            });
+        }
+
+        #[gpui::test]
+        fn reloaded_queue_never_gives_a_sent_chip_one_queued_before_it(cx: &mut TestAppContext) {
+            let chat = screen(cx);
+            chat.update(cx, |this, _| {
+                this.set_queue(vec![queue_item("q0", "mine")]);
+                queued_send(this, "send", "mine");
+                // The task is left and opened again while the send is out.
+                this.set_queue(Vec::new());
+                this.set_queue(vec![queue_item("q0", "mine")]);
+                assert_eq!(
+                    chip_ids(this),
+                    ["queue-chip-q0"],
+                    "a chip queued before the send is never the send's"
+                );
+                assert_eq!(sent_chip_ids(this), ["queue-chip-send-send"]);
+                this.set_queue(vec![queue_item("q0", "mine"), queue_item("q1", "mine")]);
+                assert_eq!(chip_ids(this), ["queue-chip-q0", "queue-chip-send-send"]);
+            });
+        }
+
+        #[gpui::test]
+        fn reloading_the_task_keeps_the_element_a_host_chip_took(cx: &mut TestAppContext) {
+            let chat = screen(cx);
+            chat.update(cx, |this, cx| {
+                queued_send(this, "send", "mine");
+                this.set_queue(vec![queue_item("q1", "mine")]);
+                assert_eq!(chip_ids(this), ["queue-chip-send-send"]);
+                recover(this, vec![queue_item("q1", "mine")], cx);
+                assert_eq!(
+                    chip_ids(this),
+                    ["queue-chip-send-send"],
+                    "the same task's snapshot keeps the chip's element, so it does not rise in again"
+                );
+            });
+        }
+
+        #[gpui::test]
+        fn loaded_queue_settles_an_answered_chip_the_host_no_longer_holds(cx: &mut TestAppContext) {
+            let chat = screen(cx);
+            chat.update(cx, |this, cx| {
+                queued_send(this, "send", "mine");
+                this.acknowledge_send_preview("send", "run-1");
+                assert_eq!(
+                    this.queued_sends().len(),
+                    1,
+                    "the chip waits for the host's"
+                );
+                // The host's chip came and went while this client was away.
+                recover(this, Vec::new(), cx);
+                assert!(this.queued_sends().is_empty());
+                assert!(this.sending_previews.is_empty());
+            });
+        }
+
+        #[gpui::test]
+        fn bootstrap_shows_the_restored_tasks_queued_messages(cx: &mut TestAppContext) {
+            let chat = screen(cx);
+            chat.update(cx, |this, cx| {
+                this.selected_session = None;
+                let restored = summary("s1", "Task");
+                this.apply_bootstrap(
+                    crate::backend::LocalBootstrap {
+                        questions: Vec::new(),
+                        project_root: None,
+                        sessions: vec![restored.clone()],
+                        recent_roots: Vec::new(),
+                        latest: Some(maple_agent::agent::AgentSessionDetail {
+                            timeline_revision: 0,
+                            session: restored,
+                            timeline: Vec::new(),
+                            mcp_errors: Vec::new(),
+                            queue: maple_agent::agent::AgentDesktopQueueSnapshot {
+                                revision: 1,
+                                items: vec![
+                                    queue_item("q1", "first\nsecond"),
+                                    queue_item("q2", "two"),
+                                ],
+                            },
+                        }),
+                    },
+                    HashMap::new(),
+                    cx,
+                );
+                let chips: Vec<(&str, &str)> = this
+                    .queue
+                    .iter()
+                    .map(|chip| (chip.id.as_ref(), chip.preview.as_ref()))
+                    .collect();
+                assert_eq!(
+                    chips,
+                    [("queue-chip-q1", "first"), ("queue-chip-q2", "two")],
+                    "each restored chip shows its first line"
+                );
             });
         }
 

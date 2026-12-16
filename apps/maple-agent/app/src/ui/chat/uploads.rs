@@ -219,6 +219,7 @@ impl ChatScreen {
             );
             return;
         }
+        self.show_queued_send(&id, &request);
         let backend = send.backend.clone();
         let user = self.user_id.clone();
         let send_id = id.clone();

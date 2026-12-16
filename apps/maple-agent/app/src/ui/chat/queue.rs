@@ -17,14 +17,40 @@ use crate::ui::motion;
 use crate::ui::task::Failure as UiFailure;
 use crate::ui::theme;
 
+/// A message waiting behind the active run, as its chip shows it.
+pub(super) struct QueueChip {
+    pub item: AgentQueuedMessage,
+    /// The first line of the message.
+    pub preview: SharedString,
+    /// The chip's element id. One that took over the chip shown while its
+    /// message was sent keeps that chip's.
+    pub id: SharedString,
+}
+
 impl ChatScreen {
-    /// Replace the queue and the one-line preview each chip shows.
+    /// Replace the queue. A chip already showing keeps its element, and
+    /// with it its finished entrance; a new one can take the element of
+    /// the chip shown while its message was sent (`adopt_queued_sends`).
     pub(super) fn set_queue(&mut self, items: Vec<AgentQueuedMessage>) {
-        self.queue_previews = items
+        let mut ids: Vec<Option<SharedString>> = items
             .iter()
-            .map(|item| SharedString::from(item.text.lines().next().unwrap_or("").to_string()))
+            .map(|item| {
+                self.queue
+                    .iter()
+                    .find(|chip| chip.item.queue_id == item.queue_id)
+                    .map(|chip| chip.id.clone())
+            })
             .collect();
-        self.queue = items;
+        self.adopt_queued_sends(&items, &mut ids);
+        self.queue = items
+            .into_iter()
+            .zip(ids)
+            .map(|(item, id)| QueueChip {
+                preview: item.text.lines().next().unwrap_or("").to_string().into(),
+                id: id.unwrap_or_else(|| format!("queue-chip-{}", item.queue_id).into()),
+                item,
+            })
+            .collect();
     }
 
     /// Send a queued chip into the active run now.
@@ -32,7 +58,7 @@ impl ChatScreen {
         let Some(session_id) = self.selected_session.clone() else {
             return;
         };
-        if self.queue_busy || !self.queue.iter().any(|item| item.queue_id == queue_id) {
+        if self.queue_busy || !self.queue.iter().any(|chip| chip.item.queue_id == queue_id) {
             return;
         }
         // Open-task replies may contain only a queue preview. Fetch the full
@@ -134,7 +160,7 @@ impl ChatScreen {
         if self.queue_busy || self.queue_edit.is_some() {
             return;
         }
-        if !self.queue.iter().any(|item| item.queue_id == queue_id) {
+        if !self.queue.iter().any(|chip| chip.item.queue_id == queue_id) {
             return;
         }
         self.queue_busy = true;
@@ -313,13 +339,14 @@ impl ChatScreen {
         );
     }
 
-    /// Chips for messages waiting behind the active run.
+    /// Chips for messages waiting behind the active run, then for
+    /// messages being sent to wait there.
     pub(super) fn render_queue(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if self.queue.is_empty() {
+        let sending = self.queued_sends();
+        if self.queue.is_empty() && sending.is_empty() {
             return None;
         }
-        let busy = self.queue_busy;
-        let action = |id: String, icon_name: &'static str, label: &'static str| {
+        let action = |id: String, icon_name: &'static str, label: &'static str, busy: bool| {
             div()
                 .id(SharedString::from(id))
                 .role(gpui::Role::Button)
@@ -336,6 +363,41 @@ impl ChatScreen {
                 .when(!busy, |button| button.hover(|style| style.cursor_pointer()))
                 .child(icon(icon_name, px(12.), theme::text_secondary()))
         };
+        let chip = |id: &SharedString, preview: SharedString, attachments: bool| {
+            let selector = id.clone();
+            div()
+                .debug_selector(move || selector.to_string())
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .rounded(theme::RADIUS_MD)
+                .bg(gpui::rgb(theme::bg_elevated()))
+                .border_1()
+                .border_color(gpui::rgb(theme::border_subtle()))
+                .text_sm()
+                .text_color(gpui::rgb(theme::text_secondary()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .line_clamp(1)
+                        .text_ellipsis()
+                        .child(gpui::text!(preview)),
+                )
+                .when(attachments, |row| {
+                    row.child(icon("paperclip", px(12.), theme::text_muted()))
+                })
+        };
+        // A chip rises in when its message is sent and leaves at once. The
+        // host's chip takes over the element of the chip shown while the
+        // message was sent, so it does not rise in a second time.
+        let rise = |chip: Div, id: SharedString| {
+            motion::slide_in(chip, id, motion::ENTER, point(px(0.), motion::RISE))
+        };
+        let busy = self.queue_busy;
+        let count = self.queue.len() + sending.len();
         Some(
             div()
                 .flex()
@@ -349,10 +411,11 @@ impl ChatScreen {
                         .text_color(gpui::rgb(theme::text_muted()))
                         .child(
                             self.messages
-                                .get("chat-queue-count", [("count", self.queue.len().into())]),
+                                .get("chat-queue-count", [("count", count.into())]),
                         ),
                 )
-                .children(self.queue.iter().enumerate().map(|(index, item)| {
+                .children(self.queue.iter().map(|queued| {
+                    let item = &queued.item;
                     let steer_id = item.queue_id.clone();
                     let edit_id = item.queue_id.clone();
                     let remove_id = item.queue_id.clone();
@@ -363,37 +426,12 @@ impl ChatScreen {
                     let preview: SharedString = if editing {
                         tr("chat-queue-editing")
                     } else {
-                        self.queue_previews.get(index).cloned().unwrap_or_default()
+                        queued.preview.clone()
                     };
-                    // A chip rises in when its message is queued and
-                    // leaves at once.
-                    let chip_id = SharedString::from(format!("queue-chip-{}", item.queue_id));
-                    let chip = div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_3()
-                        .py_1()
-                        .rounded(theme::RADIUS_MD)
-                        .bg(gpui::rgb(theme::bg_elevated()))
-                        .border_1()
-                        .border_color(gpui::rgb(theme::border_subtle()))
-                        .text_sm()
-                        .text_color(gpui::rgb(theme::text_secondary()))
+                    let chip = chip(&queued.id, preview, !item.attachments.is_empty())
                         .when(editing, |row| {
                             row.border_color(gpui::rgb(theme::accent()))
                                 .text_color(gpui::rgb(theme::text_muted()))
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .line_clamp(1)
-                                .text_ellipsis()
-                                .child(preview),
-                        )
-                        .when(!item.attachments.is_empty(), |row| {
-                            row.child(icon("paperclip", px(12.), theme::text_muted()))
                         })
                         .when(!editing, |row| {
                             row.child(
@@ -401,6 +439,7 @@ impl ChatScreen {
                                     format!("queue-steer-{}", item.queue_id),
                                     "arrow-up",
                                     "chat-queue-send-now",
+                                    busy,
                                 )
                                 .on_click(cx.listener(
                                     move |this, _event, _window, cx| {
@@ -413,6 +452,7 @@ impl ChatScreen {
                                     format!("queue-edit-{}", item.queue_id),
                                     "pencil",
                                     "chat-queue-edit",
+                                    busy,
                                 )
                                 .on_click(cx.listener(
                                     move |this, _event, _window, cx| {
@@ -425,6 +465,7 @@ impl ChatScreen {
                                     format!("queue-remove-{}", item.queue_id),
                                     "x",
                                     "chat-queue-remove",
+                                    busy,
                                 )
                                 .on_click(cx.listener(
                                     move |this, _event, _window, cx| {
@@ -439,6 +480,7 @@ impl ChatScreen {
                                     format!("queue-discard-{}", item.queue_id),
                                     "x",
                                     "chat-queue-discard",
+                                    busy,
                                 )
                                 .on_click(cx.listener(
                                     |this, _event, _window, cx| {
@@ -447,7 +489,32 @@ impl ChatScreen {
                                 )),
                             )
                         });
-                    motion::slide_in(chip, chip_id, motion::ENTER, point(px(0.), motion::RISE))
+                    rise(chip, queued.id.clone())
+                }))
+                // Until the host's chip arrives there is nothing to act on:
+                // the actions show as busy and take no clicks. Their ids
+                // are scoped under the chip's own element.
+                .children(sending.into_iter().map(|send| {
+                    let chip = chip(&send.id, send.preview.clone(), send.attachments)
+                        .child(action(
+                            "queue-steer".into(),
+                            "arrow-up",
+                            "chat-queue-send-now",
+                            true,
+                        ))
+                        .child(action(
+                            "queue-edit".into(),
+                            "pencil",
+                            "chat-queue-edit",
+                            true,
+                        ))
+                        .child(action(
+                            "queue-remove".into(),
+                            "x",
+                            "chat-queue-remove",
+                            true,
+                        ));
+                    rise(chip, send.id.clone())
                 })),
         )
     }
