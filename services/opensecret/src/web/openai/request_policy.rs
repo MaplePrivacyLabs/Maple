@@ -55,6 +55,13 @@ pub(crate) const MAX_RESPONSE_FORMAT_SCHEMA_NESTING: usize = 64;
 pub(crate) const MAX_REGEX_PATTERN_BYTES: usize = 1024;
 pub(crate) const MAX_REGEX_GROUP_NESTING: usize = 64;
 
+/// Bounds on `tools` schemas (vLLM compiles `tools[*].function.parameters` into
+/// xgrammar when `tool_choice` is `"required"`, a named tool, or strict mode).
+pub(crate) const MAX_TOOL_SCHEMA_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_TOOL_SCHEMA_NESTING: usize = 64;
+pub(crate) const MAX_TOOLS_REQUIRED_TOTAL_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_TOOLS_TOTAL_BYTES: usize = 1024 * 1024;
+
 /// Maximum total inline image parts across all messages in one request.
 pub(crate) const MAX_CHAT_MEDIA_ITEMS: usize = 64;
 
@@ -256,7 +263,7 @@ pub(crate) fn validate_and_sanitize_chat_completion_request(
     }
 
     if let Some(tools) = obj.get("tools") {
-        inspect_patterns(tools, Some("tools"))?;
+        validate_tools(tools, obj.get("tool_choice"))?;
     }
 
     if let Some(messages) = obj.get_mut("messages") {
@@ -376,10 +383,11 @@ fn validate_logit_bias(value: &Value) -> Result<(), ApiError> {
 }
 
 fn is_canonical_token_id(key: &str) -> bool {
+    // vLLM's GPU LogitBiasState stores token IDs in signed `torch.int32`.
     !key.is_empty()
         && key.bytes().all(|b| b.is_ascii_digit())
         && !(key.len() > 1 && key.starts_with('0'))
-        && key.parse::<u32>().is_ok()
+        && key.parse::<i32>().is_ok()
 }
 
 fn validate_choices(value: &Value) -> Result<(), ApiError> {
@@ -575,6 +583,12 @@ fn validate_repetition_detection(value: &Value) -> Result<(), ApiError> {
                 "Field 'repetition_detection.min_count' must be 0 or between 2 and 64.",
             ));
         }
+    }
+    if max_pattern_size.unwrap_or(0) > 0 && min_count.unwrap_or(0) < MIN_REPETITION_COUNT {
+        return Err(reject(
+            Some("repetition_detection"),
+            "Field 'repetition_detection.min_count' must be >= 2 when max_pattern_size > 0.",
+        ));
     }
 
     Ok(())
@@ -817,6 +831,76 @@ fn bound_regex_groups(pattern: &str, param: Option<&'static str>) -> Result<(), 
     Ok(())
 }
 
+fn is_forced_tool_choice(tool_choice: Option<&Value>) -> bool {
+    match tool_choice {
+        Some(Value::String(choice)) => choice == "required",
+        Some(Value::Object(_)) => true,
+        _ => false,
+    }
+}
+
+fn validate_tools(tools_value: &Value, tool_choice: Option<&Value>) -> Result<(), ApiError> {
+    if tools_value.is_null() {
+        return Ok(());
+    }
+    let Some(tools) = tools_value.as_array() else {
+        return Err(reject(Some("tools"), "Field 'tools' must be an array."));
+    };
+    let total_limit = if is_forced_tool_choice(tool_choice) {
+        MAX_TOOLS_REQUIRED_TOTAL_BYTES
+    } else {
+        MAX_TOOLS_TOTAL_BYTES
+    };
+    if !json_value_within_bytes(tools_value, total_limit) {
+        return Err(reject(
+            Some("tools"),
+            "Field 'tools' exceeds maximum allowed serialized size.",
+        ));
+    }
+    for tool in tools {
+        let Some(tool_obj) = tool.as_object() else {
+            return Err(reject(
+                Some("tools"),
+                "Each entry in 'tools' must be an object.",
+            ));
+        };
+        if json_nesting_depth(tool) > MAX_TOOL_SCHEMA_NESTING + 4 {
+            return Err(reject(
+                Some("tools"),
+                "Tool definition exceeds maximum JSON nesting depth.",
+            ));
+        }
+        let parameters = tool_obj
+            .get("function")
+            .and_then(Value::as_object)
+            .and_then(|func| func.get("parameters"))
+            .or_else(|| tool_obj.get("parameters"));
+        if let Some(params) = parameters {
+            if !params.is_null() {
+                if !params.is_object() {
+                    return Err(reject(
+                        Some("tools"),
+                        "Tool 'parameters' schema must be an object.",
+                    ));
+                }
+                if !json_value_within_bytes(params, MAX_TOOL_SCHEMA_BYTES) {
+                    return Err(reject(
+                        Some("tools"),
+                        "Tool 'parameters' schema exceeds 256 KiB limit.",
+                    ));
+                }
+                if json_nesting_depth(params) > MAX_TOOL_SCHEMA_NESTING {
+                    return Err(reject(
+                        Some("tools"),
+                        "Tool 'parameters' schema exceeds nesting limit of 64.",
+                    ));
+                }
+            }
+        }
+    }
+    inspect_patterns(tools_value, Some("tools"))
+}
+
 fn validate_and_sanitize_messages(messages_value: &mut Value) -> Result<(), ApiError> {
     let Some(messages) = messages_value.as_array_mut() else {
         return Err(reject(
@@ -832,6 +916,19 @@ fn validate_and_sanitize_messages(messages_value: &mut Value) -> Result<(), ApiE
                 "Each entry in 'messages' must be an object.",
             ));
         };
+        // vLLM v0.35.0 renames `reasoning_content` -> `reasoning` and passes
+        // dict values (`{"type": "prompt_embeds", ...}`) to content-part parsing.
+        // Restrict both fields strictly to string or null.
+        for &reasoning_field in &["reasoning", "reasoning_content"] {
+            if let Some(val) = message_obj.get(reasoning_field) {
+                if !val.is_null() && !val.is_string() {
+                    return Err(reject(
+                        Some("messages"),
+                        "Message reasoning fields must be strings or null.",
+                    ));
+                }
+            }
+        }
         let Some(content) = message_obj.get_mut("content") else {
             continue;
         };
@@ -1207,7 +1304,12 @@ mod tests {
         too_many["logit_bias"] = Value::Object(ok_map);
         assert_rejected(too_many, "logit_bias > 512");
 
-        // Out of range, non-numeric values, non-numeric / malformed keys rejected.
+        // i32::MAX token ID accepted; i32::MAX + 1 rejected (torch.int32 bound).
+        let mut max_i32_bias = base_chat_body();
+        max_i32_bias["logit_bias"] = json!({"2147483647": 1.0});
+        validate_and_sanitize_chat_completion_request(&mut max_i32_bias).unwrap();
+
+        // Out of range, non-numeric values, non-numeric / malformed / > i32::MAX keys rejected.
         for bad_bias in [
             json!({"1": 100.1}),
             json!({"1": -100.1}),
@@ -1222,6 +1324,8 @@ mod tests {
             json!({"01": 1.0}),
             json!({"1.0": 1.0}),
             json!({" 1": 1.0}),
+            json!({"2147483648": 1.0}),
+            json!({"4294967295": 1.0}),
             json!({"99999999999999999999": 1.0}),
             json!([1, 2]),
             json!("bias"),
@@ -1326,6 +1430,7 @@ mod tests {
         for ok_rep in [
             json!({"max_pattern_size": 64, "min_pattern_size": 4, "min_count": 16}),
             json!({"max_pattern_size": 0, "min_pattern_size": 0, "min_count": 0}),
+            json!({"max_pattern_size": 0}),
             json!({"max_pattern_size": 32, "min_count": 2}),
             json!({"max_pattern_size": 64, "min_pattern_size": 64, "min_count": 64}),
         ] {
@@ -1334,13 +1439,16 @@ mod tests {
             validate_and_sanitize_chat_completion_request(&mut b).unwrap();
         }
         for bad_rep in [
-            json!({"max_pattern_size": 65}),
-            json!({"max_pattern_size": 10, "min_pattern_size": 11}),
-            json!({"min_pattern_size": 4}),
+            json!({"max_pattern_size": 65, "min_count": 2}),
+            json!({"max_pattern_size": 10, "min_pattern_size": 11, "min_count": 2}),
+            json!({"min_pattern_size": 4, "min_count": 2}),
+            json!({"max_pattern_size": 16}),
+            json!({"max_pattern_size": 16, "min_count": 0}),
+            json!({"max_pattern_size": 16, "min_count": null}),
             json!({"max_pattern_size": 16, "min_count": 1}),
             json!({"max_pattern_size": 16, "min_count": 65}),
-            json!({"max_pattern_size": -1}),
-            json!({"max_pattern_size": 16, "unknown_key": 1}),
+            json!({"max_pattern_size": -1, "min_count": 2}),
+            json!({"max_pattern_size": 16, "min_count": 2, "unknown_key": 1}),
             json!("invalid"),
         ] {
             let mut b = base_chat_body();
@@ -1455,6 +1563,78 @@ mod tests {
             }
         }]);
         assert_rejected(bad_tool, "nested tool pattern > 64");
+
+        // Oversized (> 256 KiB) or deeply nested (> 64) tool parameters schema rejected.
+        let mut big_tool_params = base_chat_body();
+        big_tool_params["tools"] = json!([{
+            "type": "function",
+            "function": {
+                "name": "big",
+                "parameters": {"type": "object", "description": "x".repeat(257 * 1024)}
+            }
+        }]);
+        assert_rejected(big_tool_params, "tool parameters > 256 KiB");
+
+        let mut deep_tool_params = base_chat_body();
+        deep_tool_params["tools"] = json!([{
+            "type": "function",
+            "function": {
+                "name": "deep",
+                "parameters": depth_65.clone()
+            }
+        }]);
+        assert_rejected(deep_tool_params, "tool parameters nesting > 64");
+
+        // Multi-tool combined size > 256 KiB allowed under `auto` (within 1 MiB)
+        // for Maple Work compatibility, but rejected under `tool_choice: "required"`
+        // or named tool_choice where vLLM compiles combined tool schemas into xgrammar.
+        let medium_tools = json!([
+            {"type": "function", "function": {"name": "t1", "parameters": {"type": "object", "description": "a".repeat(150 * 1024)}}},
+            {"type": "function", "function": {"name": "t2", "parameters": {"type": "object", "description": "b".repeat(150 * 1024)}}}
+        ]);
+        let mut ok_auto_tools = base_chat_body();
+        ok_auto_tools["tools"] = medium_tools.clone();
+        ok_auto_tools["tool_choice"] = json!("auto");
+        validate_and_sanitize_chat_completion_request(&mut ok_auto_tools).unwrap();
+
+        for forced_choice in [
+            json!("required"),
+            json!({"type": "function", "function": {"name": "t1"}}),
+        ] {
+            let mut bad_forced = base_chat_body();
+            bad_forced["tools"] = medium_tools.clone();
+            bad_forced["tool_choice"] = forced_choice;
+            assert_rejected(bad_forced, "forced tool_choice combined tools > 256 KiB");
+        }
+    }
+
+    #[test]
+    fn rejects_non_string_message_reasoning_and_reasoning_content_prompt_embeds_bypass() {
+        let mut ok = json!({
+            "model": "deepseek-v4-1-flash-1214",
+            "messages": [
+                {"role": "assistant", "content": "ok", "reasoning": "plain thinking text"},
+                {"role": "assistant", "content": "ok", "reasoning": null, "reasoning_content": "legacy text"}
+            ]
+        });
+        validate_and_sanitize_chat_completion_request(&mut ok).unwrap();
+
+        for field in ["reasoning", "reasoning_content"] {
+            for bad_val in [
+                json!({"type": "prompt_embeds", "data": "AAAA"}),
+                json!([{"type": "image_url", "image_url": {"url": "http://127.0.0.1:18001/metrics"}}]),
+                json!(42),
+                json!(true),
+            ] {
+                let mut msg = json!({"role": "assistant", "content": "hi"});
+                msg[field] = bad_val;
+                let body = json!({
+                    "model": "deepseek-v4-1-flash-1214",
+                    "messages": [msg]
+                });
+                assert_rejected(body, field);
+            }
+        }
     }
 
     #[test]

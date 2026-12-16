@@ -813,6 +813,7 @@ struct StreamUsageAccumulator {
     finalized: bool,
     fallback_prompt_tokens: i32,
     estimated_completion_tokens: i32,
+    estimated_completion_tokens_since_last_usage: i32,
     observed_stream_chunks: usize,
 }
 
@@ -832,6 +833,9 @@ impl StreamUsageAccumulator {
             self.estimated_completion_tokens = self
                 .estimated_completion_tokens
                 .saturating_add(chunk_delta_tokens);
+            self.estimated_completion_tokens_since_last_usage = self
+                .estimated_completion_tokens_since_last_usage
+                .saturating_add(chunk_delta_tokens);
         } else if json
             .get("choices")
             .and_then(Value::as_array)
@@ -845,6 +849,9 @@ impl StreamUsageAccumulator {
         };
         if observed.is_empty() {
             return;
+        }
+        if observed.completion_tokens.is_some() {
+            self.estimated_completion_tokens_since_last_usage = 0;
         }
 
         if let Some(previous) = &self.latest_usage {
@@ -917,6 +924,10 @@ impl StreamUsageAccumulator {
                 }
                 if usage.completion_tokens == 0 && self.estimated_completion_tokens > 0 {
                     usage.completion_tokens = self.estimated_completion_tokens;
+                } else if self.estimated_completion_tokens_since_last_usage > 0 {
+                    usage.completion_tokens = usage
+                        .completion_tokens
+                        .saturating_add(self.estimated_completion_tokens_since_last_usage);
                 }
             }
             usage.cached_prompt_tokens = usage
@@ -8502,6 +8513,47 @@ mod tests {
         assert!(accumulator
             .take_final_usage(StreamUsageFinalization::ConsumerDropped)
             .is_none());
+    }
+
+    #[test]
+    fn consumer_drop_after_early_partial_usage_bills_subsequent_unreported_chunks() {
+        let mut accumulator = StreamUsageAccumulator::with_fallback_prompt_tokens(250);
+        // Chunk 1 reports authoritative usage (1 completion token).
+        accumulator.observe(&json!({
+            "choices": [{"delta": {"content": "hello"}, "finish_reason": null}],
+            "usage": {"prompt_tokens": 1000, "completion_tokens": 1}
+        }));
+        // Chunks 2..3 omit usage before the client disconnects.
+        accumulator.observe(&json!({
+            "choices": [{"delta": {"content": " world"}, "finish_reason": null}]
+        }));
+        accumulator.observe(&json!({
+            "choices": [{"delta": {"content": " from maple"}, "finish_reason": null}]
+        }));
+
+        let usage = accumulator
+            .take_final_usage(StreamUsageFinalization::ConsumerDropped)
+            .expect("disconnect after partial usage must include subsequent chunks");
+        let extra = count_tokens(" world") + count_tokens(" from maple");
+        assert_usage(usage, 1000, 1 + extra as i32, None);
+
+        // When upstream resumes reporting usage on a later chunk, the delta resets to 0.
+        let mut exact_again = StreamUsageAccumulator::with_fallback_prompt_tokens(250);
+        exact_again.observe(&json!({
+            "choices": [{"delta": {"content": "hello"}, "finish_reason": null}],
+            "usage": {"prompt_tokens": 1000, "completion_tokens": 1}
+        }));
+        exact_again.observe(&json!({
+            "choices": [{"delta": {"content": " world"}, "finish_reason": null}]
+        }));
+        exact_again.observe(&json!({
+            "choices": [{"delta": {"content": "!"}, "finish_reason": null}],
+            "usage": {"prompt_tokens": 1000, "completion_tokens": 3}
+        }));
+        let exact_usage = exact_again
+            .take_final_usage(StreamUsageFinalization::ConsumerDropped)
+            .expect("authoritative usage resets delta");
+        assert_usage(exact_usage, 1000, 3, None);
     }
 
     #[test]
