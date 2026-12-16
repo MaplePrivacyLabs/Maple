@@ -5,6 +5,9 @@
 
 pub mod bootstrap;
 pub mod exe_dev;
+pub mod oauth;
+pub mod recovery;
+pub mod tinfoil;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -64,8 +67,12 @@ pub struct SandboxProviderStatus {
     /// Public key string (`ssh-ed25519 ... maple-work`) for zero-Terminal `exe0.` setup.
     /// Never secret material.
     pub setup_public_key: Option<String>,
-    /// Help/console URL for pasting the public key or generating a scoped token.
+    /// Optional help/console URL for pasting the public key or generating a scoped token.
     pub setup_url: Option<String>,
+    /// True when browser 1-click OAuth sign-in is configured for this provider
+    /// (for Tinfoil: true once `MAPLE_TINFOIL_OAUTH_CLIENT_ID` is registered/set).
+    #[serde(default)]
+    pub oauth_available: bool,
 }
 
 /// Live provider metadata snapshot returned by `list_resources` / `create_resource`.
@@ -138,6 +145,9 @@ pub trait SandboxProvider: Send + Sync {
         &self,
         requested_name: Option<&str>,
     ) -> Result<ProviderResourceSnapshot, String>;
+
+    /// Start a stopped sandbox (for providers that support cold Start/Stop).
+    async fn start_resource(&self, resource_key: &str) -> Result<(), String>;
 
     /// Pause a running sandbox (live RAM snapshot when supported).
     async fn pause_resource(&self, resource_key: &str) -> Result<(), String>;

@@ -13,6 +13,54 @@ pub const SYSTEMD_UNIT_NAME: &str = "maple-work-host.service";
 pub const GUEST_INSTALL_ROOT: &str = "$HOME/.local/share/maple-work";
 pub const GUEST_BIN_LINK: &str = "$HOME/.local/share/maple-work/current/AppRun";
 
+/// Guest filesystem persistence layout.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GuestLayout {
+    /// Standard Linux VM (`exe.dev`) where `$HOME` is persistent NVMe.
+    #[default]
+    StandardHome,
+    /// Tinfoil confidential Bunker where `/workspace` is the persistent encrypted
+    /// disk and `$HOME`/`/etc` sit on an ephemeral/overlay root.
+    WorkspaceRoot,
+}
+
+impl GuestLayout {
+    pub fn for_provider(provider: super::SandboxProviderKind) -> Self {
+        match provider {
+            super::SandboxProviderKind::ExeDev => Self::StandardHome,
+            super::SandboxProviderKind::TinfoilBunker => Self::WorkspaceRoot,
+        }
+    }
+
+    fn xdg_data_home_expr(self) -> &'static str {
+        match self {
+            Self::StandardHome => "$HOME/.local/share",
+            Self::WorkspaceRoot => "/workspace/.local/share",
+        }
+    }
+
+    fn install_root_expr(self) -> &'static str {
+        match self {
+            Self::StandardHome => "$HOME/.local/share/maple-work",
+            Self::WorkspaceRoot => "/workspace/.local/share/maple-work",
+        }
+    }
+
+    pub fn bin_link_expr(self) -> &'static str {
+        match self {
+            Self::StandardHome => "$HOME/.local/share/maple-work/current/AppRun",
+            Self::WorkspaceRoot => "/workspace/.local/share/maple-work/current/AppRun",
+        }
+    }
+
+    fn working_dir_expr(self) -> &'static str {
+        match self {
+            Self::StandardHome => "$HOME_DIR",
+            Self::WorkspaceRoot => "/workspace",
+        }
+    }
+}
+
 /// Optional overrides for installing/upgrading the Linux `maple-agent` guest
 /// package (for example, pointing a Dev qualification run at a CI Linux artifact
 /// and Dev OpenSecret API URL).
@@ -25,6 +73,8 @@ pub struct BootstrapConfig {
     pub tarball_url: Option<String>,
     /// Optional expected 64-char hex SHA-256 for `tarball_url`.
     pub tarball_sha256: Option<String>,
+    /// Guest persistence layout (`StandardHome` for `exe.dev`, `WorkspaceRoot` for Tinfoil).
+    pub layout: GuestLayout,
 }
 
 impl BootstrapConfig {
@@ -44,6 +94,7 @@ impl BootstrapConfig {
                 api_url,
                 tarball_url: None,
                 tarball_sha256: None,
+                layout: GuestLayout::StandardHome,
             });
         }
         let tarball_url = std::env::var("MAPLE_SANDBOX_LINUX_TARBALL_URL")
@@ -76,7 +127,13 @@ impl BootstrapConfig {
             api_url,
             tarball_url,
             tarball_sha256,
+            layout: GuestLayout::StandardHome,
         })
+    }
+
+    pub fn with_layout(mut self, layout: GuestLayout) -> Self {
+        self.layout = layout;
+        self
     }
 }
 
@@ -181,16 +238,48 @@ pub fn build_install_script(config: &BootstrapConfig) -> Result<String, String> 
         shell_quote(&clean_sha),
     );
 
+    let root_expr = config.layout.install_root_expr();
+    let data_home_expr = config.layout.xdg_data_home_expr();
+    let work_dir_expr = config.layout.working_dir_expr();
+    let unit_data_home = match config.layout {
+        GuestLayout::StandardHome => "$HOME_DIR/.local/share",
+        GuestLayout::WorkspaceRoot => "/workspace/.local/share",
+    };
+    let unit_bin = match config.layout {
+        GuestLayout::StandardHome => "$HOME_DIR/.local/share/maple-work/current/AppRun",
+        GuestLayout::WorkspaceRoot => "/workspace/.local/share/maple-work/current/AppRun",
+    };
+
     let script = format!(
         r#"set -euo pipefail
-ROOT="{GUEST_INSTALL_ROOT}"
-mkdir -p "$ROOT/releases" "$HOME/.local/share"
+ROOT="{root_expr}"
+mkdir -p "$ROOT/releases" "{data_home_expr}"
 TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR"' EXIT
 {fetch_block}
 REL_DIR="$ROOT/releases/$(date -u +%Y%m%dT%H%M%SZ)-$$"
 mkdir -p "$REL_DIR"
-if file "$ARCHIVE" | grep -qi 'gzip\|tar'; then
+ARCHIVE_KIND="$(python3 -c '
+import sys, tarfile, zipfile
+p = sys.argv[1]
+if zipfile.is_zipfile(p):
+    print("zip")
+elif tarfile.is_tarfile(p):
+    print("tar")
+else:
+    print("bin")
+' "$ARCHIVE")"
+if [ "$ARCHIVE_KIND" = "zip" ]; then
+  ZIP_DIR="$TMPDIR/zip"
+  mkdir -p "$ZIP_DIR"
+  python3 -c 'import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$ARCHIVE" "$ZIP_DIR"
+  INNER_TAR="$(find "$ZIP_DIR" -maxdepth 2 -name '*.tar.gz' -type f | head -n 1 || true)"
+  if [ -n "$INNER_TAR" ]; then
+    ARCHIVE="$INNER_TAR"
+    ARCHIVE_KIND="tar"
+  fi
+fi
+if [ "$ARCHIVE_KIND" = "tar" ]; then
   tar -xzf "$ARCHIVE" -C "$REL_DIR"
   if [ ! -x "$REL_DIR/AppRun" ]; then
     SUB="$(find "$REL_DIR" -maxdepth 3 -name AppRun -type f | head -n 1 || true)"
@@ -221,11 +310,11 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=$USER_NAME
-WorkingDirectory=$HOME_DIR
+WorkingDirectory={work_dir_expr}
 Environment="HOME=$HOME_DIR"
-Environment="XDG_DATA_HOME=$HOME_DIR/.local/share"
-{api_env_line}ExecStart=$HOME_DIR/.local/share/maple-work/current/AppRun host serve
-ExecStop=$HOME_DIR/.local/share/maple-work/current/AppRun host stop
+Environment="XDG_DATA_HOME={unit_data_home}"
+{api_env_line}ExecStart={unit_bin} host serve
+ExecStop={unit_bin} host stop
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=30
@@ -252,6 +341,20 @@ pub fn build_prepare_managed_auth_script(
     device_name: &str,
     api_url: Option<&str>,
 ) -> Result<String, String> {
+    build_prepare_managed_auth_script_with_layout(
+        account_id,
+        device_name,
+        api_url,
+        GuestLayout::StandardHome,
+    )
+}
+
+pub fn build_prepare_managed_auth_script_with_layout(
+    account_id: &str,
+    device_name: &str,
+    api_url: Option<&str>,
+    layout: GuestLayout,
+) -> Result<String, String> {
     let api_export = match api_url {
         Some(url) => format!(
             "export MAPLE_API_URL={}\n",
@@ -259,10 +362,12 @@ pub fn build_prepare_managed_auth_script(
         ),
         None => String::new(),
     };
+    let data_home = layout.xdg_data_home_expr();
+    let bin_link = format!("{}/current/AppRun", layout.install_root_expr());
     let script = format!(
         r#"set -euo pipefail
-{api_export}export XDG_DATA_HOME="$HOME/.local/share"
-BIN="{GUEST_BIN_LINK}"
+{api_export}export XDG_DATA_HOME="{data_home}"
+BIN="{bin_link}"
 test -x "$BIN"
 sudo systemctl stop "{SYSTEMD_UNIT_NAME}" >/dev/null 2>&1 || true
 DIR="$(mktemp -d /tmp/maple-auth-XXXXXX)"
@@ -306,6 +411,22 @@ pub fn build_deliver_grant_script(
     api_url: Option<&str>,
     open_pairing_window: bool,
 ) -> Result<String, String> {
+    build_deliver_grant_script_with_layout(
+        auth_dir,
+        grant_jwt,
+        api_url,
+        open_pairing_window,
+        GuestLayout::StandardHome,
+    )
+}
+
+pub fn build_deliver_grant_script_with_layout(
+    auth_dir: &str,
+    grant_jwt: &str,
+    api_url: Option<&str>,
+    open_pairing_window: bool,
+    layout: GuestLayout,
+) -> Result<String, String> {
     if !auth_dir.starts_with("/tmp/maple-auth-")
         || auth_dir.contains("..")
         || auth_dir
@@ -329,6 +450,8 @@ pub fn build_deliver_grant_script(
         ),
         None => String::new(),
     };
+    let data_home = layout.xdg_data_home_expr();
+    let bin_link = format!("{}/current/AppRun", layout.install_root_expr());
     let pairing_block = if open_pairing_window {
         r#"PAIR_JSON="$("$BIN" remote begin-pairing)""#
     } else {
@@ -336,8 +459,8 @@ pub fn build_deliver_grant_script(
     };
     let script = format!(
         r#"set -euo pipefail
-{api_export}export XDG_DATA_HOME="$HOME/.local/share"
-BIN="{GUEST_BIN_LINK}"
+{api_export}export XDG_DATA_HOME="{data_home}"
+BIN="{bin_link}"
 DIR={dir}
 trap 'rm -rf "$DIR"' EXIT
 test -p "$DIR/grant.fifo"
@@ -379,6 +502,64 @@ python3 -c 'import json,sys; print(json.dumps({{"auth":json.loads(sys.argv[1]),"
     Ok(script)
 }
 
+/// Re-ensure the systemd unit exists (e.g. after a Tinfoil Bunker cold boot /
+/// image update where `/etc/systemd/system` overlay reset while `/workspace`
+/// kept the installed binary and `maple.db`) and start `maple-work-host.service`.
+pub fn build_ensure_unit_and_start_script(
+    layout: GuestLayout,
+    api_url: Option<&str>,
+) -> Result<String, String> {
+    let api_env_line = match api_url {
+        Some(url) => {
+            let clean = validate_https_api_url(url)?;
+            format!("Environment=\"MAPLE_API_URL={clean}\"\n")
+        }
+        None => String::new(),
+    };
+    let work_dir_expr = layout.working_dir_expr();
+    let unit_data_home = match layout {
+        GuestLayout::StandardHome => "$HOME_DIR/.local/share",
+        GuestLayout::WorkspaceRoot => "/workspace/.local/share",
+    };
+    let unit_bin = match layout {
+        GuestLayout::StandardHome => "$HOME_DIR/.local/share/maple-work/current/AppRun",
+        GuestLayout::WorkspaceRoot => "/workspace/.local/share/maple-work/current/AppRun",
+    };
+    Ok(format!(
+        r#"set -euo pipefail
+HOME_DIR="$HOME"
+BIN="{unit_bin}"
+test -x "$BIN"
+if [ ! -f "/etc/systemd/system/{SYSTEMD_UNIT_NAME}" ]; then
+  USER_NAME="$(id -un)"
+  sudo tee "/etc/systemd/system/{SYSTEMD_UNIT_NAME}" >/dev/null <<UNIT
+[Unit]
+Description=Maple Work Headless Host
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=$USER_NAME
+WorkingDirectory={work_dir_expr}
+Environment="HOME=$HOME_DIR"
+Environment="XDG_DATA_HOME={unit_data_home}"
+{api_env_line}ExecStart={unit_bin} host serve
+ExecStop={unit_bin} host stop
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  sudo systemctl daemon-reload
+fi
+sudo systemctl enable --now "{SYSTEMD_UNIT_NAME}"
+"#
+    ))
+}
+
 /// Graceful host drain executed over the provider channel before `restart` or `upgrade`.
 pub fn build_graceful_drain_script() -> String {
     format!("set -euo pipefail\nsudo systemctl stop {SYSTEMD_UNIT_NAME} || true\n")
@@ -403,6 +584,7 @@ mod tests {
                 "https://updates.maple.ai/agent/stable/linux/maple.tar.gz?sv=2025&sig=abc".into(),
             ),
             tarball_sha256: Some("a".repeat(64)),
+            layout: GuestLayout::StandardHome,
         };
         let script = build_install_script(&valid).unwrap();
         assert!(script.len() < MAX_EXEC_BODY_BYTES);

@@ -2156,6 +2156,7 @@ fn cloud_sandbox_ui_renders_provider_setup_and_reauthorize_state(cx: &mut TestAp
             account_label: Some("tester@maple.ai".into()),
             setup_public_key: Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA test".into()),
             setup_url: Some("https://exe.dev/settings".into()),
+            oauth_available: false,
         }];
         screen.sandbox.computers = vec![maple_agent::sandbox::SandboxComputerView {
             provider_kind: maple_agent::sandbox::SandboxProviderKind::ExeDev,
