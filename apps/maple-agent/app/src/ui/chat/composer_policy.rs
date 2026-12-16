@@ -5,8 +5,6 @@
 //! single module so the primary button, placeholder, disabled state, and
 //! keyboard/click actions can never diverge.
 
-#![allow(dead_code)] // Wired into composer.rs and ChatScreen in Commit 8.
-
 /// Which composer controls are currently visible for keyboard/Application Vim
 /// navigation (derived purely from inputs; replaces stale render booleans).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -291,7 +289,9 @@ pub(super) fn derive_controls(inputs: &ComposerInputs) -> ComposerControls {
     } else if inputs.recording_starting {
         "chat-dictate"
     } else if inputs.booting {
-        "chat-starting-runtime"
+        "chat-starting"
+    } else if inputs.loading_session {
+        "chat-opening-task"
     } else if inputs.is_compacting {
         "chat-compacting"
     } else if pending_create {
@@ -303,7 +303,7 @@ pub(super) fn derive_controls(inputs: &ComposerInputs) -> ComposerControls {
     };
 
     let busy_status_shown =
-        inputs.booting || pending_create || inputs.send_pending || inputs.is_compacting;
+        inputs.booting || inputs.loading_session || pending_create || inputs.send_pending;
 
     // Determine whether submitting the current draft is blocked.
     let disabled_reason = if inputs.loading_session {
@@ -368,7 +368,7 @@ pub(super) fn derive_controls(inputs: &ComposerInputs) -> ComposerControls {
         // Draft is present, waiting on a pending mode save / question / remote update:
         // render disabled Send arrow rather than spinner or mic.
         PrimaryAction::Idle
-    } else if drafting || busy_status_shown {
+    } else if drafting || busy_status_shown || inputs.is_compacting {
         PrimaryAction::Busy
     } else if inputs.audio_transcription_available && !inputs.host_unavailable {
         PrimaryAction::Dictate
@@ -745,7 +745,7 @@ mod tests {
         let controls = derive_controls(&inputs);
         assert_eq!(controls.primary, PrimaryAction::Busy);
         assert_eq!(controls.status_label_key, "chat-compacting");
-        assert!(controls.busy_status_shown);
+        assert!(!controls.busy_status_shown);
 
         inputs.has_text = true;
         inputs.draft_kind = DraftKind::PlainMessage;

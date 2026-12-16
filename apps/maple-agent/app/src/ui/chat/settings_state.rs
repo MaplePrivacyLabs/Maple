@@ -17,8 +17,6 @@
 //! `thinking_level`, `session_mcp`, project defaults, and account defaults
 //! ride the exact same reducer in follow-up changes.
 
-#![allow(dead_code)] // Wired into ChatScreen and composer_frame in Commit 8.
-
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -149,7 +147,6 @@ pub(super) enum SettingsEffect {
     },
     ShowSaveError {
         task_id: String,
-        message: String,
     },
     ShowDisconnectedNotice,
     ShowUnsupportedRemoteHostNotice,
@@ -173,10 +170,6 @@ impl SettingsStore {
 
     pub(super) fn current_incarnation(&self) -> Option<&str> {
         self.current_incarnation.as_deref()
-    }
-
-    pub(super) fn entry(&self, task_id: &str) -> Option<&TaskSettingsEntry> {
-        self.entries.get(&ResourceKey::Task(task_id.to_owned()))
     }
 
     fn alloc_operation_id(&mut self, prefix: &str) -> String {
@@ -541,7 +534,6 @@ impl SettingsStore {
         &mut self,
         task_id: &str,
         operation_id: &str,
-        message: String,
     ) -> Vec<SettingsEffect> {
         let Some(entry) = self.entries.get_mut(&ResourceKey::Task(task_id.to_owned())) else {
             return Vec::new();
@@ -558,7 +550,6 @@ impl SettingsStore {
         entry.spinner_since = None;
         vec![SettingsEffect::ShowSaveError {
             task_id: task_id.to_owned(),
-            message,
         }]
     }
 

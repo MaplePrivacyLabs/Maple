@@ -16,11 +16,9 @@
 //! 3. Queue-edit rejections and failures restore both the edited text and the
 //!    stashed composer draft cleanly.
 
-#![allow(dead_code)] // Wired into ChatScreen, sending.rs, uploads.rs in Commit 8.
-
 use maple_agent::agent::{
-    AgentPermissionMode, AgentSendDecision, AgentSendMessageRequest, MessageAction,
-    SendDisposition, SendRejectionReason, SettingsPrecondition, TaskSettingsSnapshot,
+    AgentSendDecision, AgentSendMessageRequest, MessageAction, SendDisposition,
+    SendRejectionReason, SettingsPrecondition, TaskSettingsSnapshot,
 };
 
 use crate::host::receipts::Outcome;
@@ -147,72 +145,6 @@ impl<A> SkillIntent<A> {
     }
 }
 
-/// What a draft's first send requested before its task existed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum FirstSendAction {
-    Message { text: String, steer: bool },
-    Command(String),
-    SideQuestion(String),
-}
-
-impl FirstSendAction {
-    pub(super) fn text(&self) -> String {
-        match self {
-            Self::Message { text, .. } | Self::Command(text) => text.clone(),
-            Self::SideQuestion(question) => format!("/btw {question}"),
-        }
-    }
-
-    pub(super) fn steer(&self) -> bool {
-        matches!(self, Self::Message { steer: true, .. })
-    }
-}
-
-/// Coordinates new-task creation -> settling -> first send while dropping
-/// stale creations cleanly whenever navigation changes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct PendingFirstSend<A> {
-    pub selection_generation: u64,
-    pub action: FirstSendAction,
-    pub attachments: Vec<A>,
-    pub requested_mode: AgentPermissionMode,
-}
-
-#[derive(Debug, Default)]
-pub(super) struct FirstSendCoordinator<A> {
-    pending: Option<PendingFirstSend<A>>,
-}
-
-impl<A> FirstSendCoordinator<A> {
-    pub(super) fn start(&mut self, pending: PendingFirstSend<A>) {
-        self.pending = Some(pending);
-    }
-
-    pub(super) fn is_pending(&self) -> bool {
-        self.pending.is_some()
-    }
-
-    pub(super) fn peek(&self) -> Option<&PendingFirstSend<A>> {
-        self.pending.as_ref()
-    }
-
-    pub(super) fn take_if_current(&mut self, generation: u64) -> Option<PendingFirstSend<A>> {
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.selection_generation == generation)
-        {
-            self.pending.take()
-        } else {
-            None
-        }
-    }
-
-    pub(super) fn abandon(&mut self) -> Option<PendingFirstSend<A>> {
-        self.pending.take()
-    }
-}
-
 /// Operation-scoped voice dictation session owned by the composer so switching
 /// tasks mid-recording or mid-transcription routes transcript back to the
 /// originating task's draft instead of polluting the newly selected task.
@@ -329,7 +261,7 @@ pub(super) fn plan_draft_restoration(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maple_agent::agent::TaskSettingsValues;
+    use maple_agent::agent::{AgentPermissionMode, TaskSettingsValues};
     use serde_json::json;
 
     fn snapshot(inc: &str, rev: u64, mode: AgentPermissionMode) -> TaskSettingsSnapshot {
@@ -496,24 +428,5 @@ mod tests {
             plan_draft_restoration(false, Some("task-a"), "task-a", true, true),
             DraftRestorationPlan::DiscardNotFromComposer
         );
-    }
-
-    #[test]
-    fn first_send_coordinator_drops_on_stale_generation() {
-        let mut coord = FirstSendCoordinator::<String>::default();
-        coord.start(PendingFirstSend {
-            selection_generation: 4,
-            action: FirstSendAction::Message {
-                text: "hello".to_owned(),
-                steer: false,
-            },
-            attachments: vec!["a.txt".to_owned()],
-            requested_mode: AgentPermissionMode::ReadOnly,
-        });
-        assert!(coord.take_if_current(5).is_none());
-        assert!(coord.is_pending());
-        let taken = coord.take_if_current(4).expect("matching generation");
-        assert_eq!(taken.action.text(), "hello");
-        assert!(!coord.is_pending());
     }
 }

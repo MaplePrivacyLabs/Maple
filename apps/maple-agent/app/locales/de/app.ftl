@@ -1496,14 +1496,24 @@ chat-new-task = Neue Aufgabe
 chat-integrations = Integrationen
 chat-mode = Berechtigungen
 chat-mode-read-only = Nur lesen
-chat-mode-read-only-note = Lesen und Builds werden ausgeführt. Vor allem anderen fragt Maple nach.
+chat-mode-read-only-note = Lesen und Builds laufen. Alles andere erst nach Rückfrage.
 chat-mode-auto = Automatisch
-chat-mode-auto-note = Die meisten Arbeiten werden ausgeführt. Vor riskanten Aktionen fragt Maple nach.
+chat-mode-auto-note = Das meiste läuft. Bei Riskantem fragt Maple vorher nach.
 chat-mode-full-access = Vollzugriff
 chat-mode-full-access-note = Alles wird ohne Rückfrage ausgeführt.
 chat-mode-read-only-chip = Berechtigungen: Nur lesen
 chat-mode-auto-chip = Berechtigungen: Automatisch
 chat-mode-full-access-chip = Berechtigungen: Vollzugriff
+# The mode chip's accessible name while a change to the mode is being saved.
+# $mode is the mode picked, such as Read only.
+chat-mode-changing-chip = Berechtigungen: Wechsel zu { $mode }…
+# The mode chip's tooltip and accessible description while a change is being saved.
+# $mode is the mode the task keeps until then, such as Auto.
+chat-mode-changing-note = Bis die Änderung gespeichert ist, gilt weiter { $mode }.
+# The mode chip's tooltip and accessible description while an earlier change is
+# still being saved before the one picked: the task may run in that one meanwhile.
+# $mode is the mode of the earlier change, such as Full access.
+chat-mode-changing-between-note = Bis die Änderung gespeichert ist, kann { $mode } gelten.
 chat-attach = Dateien oder Bilder anhängen
 chat-stop-recording = Aufnahme stoppen
 chat-dictate = Diktieren
@@ -1512,8 +1522,27 @@ chat-choose-folder-menu = Vorhandenen Ordner verwenden…
 chat-recent-projects = Zuletzt verwendete Projekte
 chat-scratch-switched-computers = Nachricht nicht gesendet: Du hast den Computer gewechselt. Sende sie erneut, um fortzufahren.
 chat-no-integrations = Für diese Aufgabe sind keine Integrationen verfügbar.
+chat-integrations-loading = Integrationen werden geladen…
+chat-integrations-unavailable = Integrationen konnten nicht aufgelistet werden. Öffne Integrationen erneut, um es noch einmal zu versuchen.
 chat-setup-integrations = Unter Einstellungen → Integrationen einrichten
 chat-manage-integrations = Integrationen verwalten…
+# $count is the number of integrations turned on for the task. Shown beside a
+# puzzle icon in the composer; as it changes only the number should change.
+chat-integrations-on = { $count ->
+    [0] Keine Integrationen
+    [one] { $count } Integration
+   *[other] { $count } Integrationen
+}
+# $names is the comma-separated list of integrations turned on for the task.
+chat-integrations-on-tooltip = Für diese Aufgabe aktiv: { $names }
+chat-integrations-turn-on = Integrationen für diese Aufgabe aktivieren
+chat-integrations-for-task = Integrationen für diese Aufgabe
+chat-attach-drop = Zum Anhängen loslassen
+chat-attach-or-drop = oder hierher ziehen
+chat-attach-paste = Bild einfügen mit
+chat-queue = Einreihen
+chat-listening = Hört zu
+chat-transcribing = Wird transkribiert…
 chat-side-thread-hint = Nebengespräch; Nachrichten bleiben bis Esc hier
 chat-thinking = Denkt nach…
 chat-subagents = Subagenten
@@ -1541,11 +1570,6 @@ chat-model-new-row = { $model }, neu
 chat-model-popular = Beliebt
 # $model is the model's name. The model row's accessible name when it carries the Popular badge.
 chat-model-popular-row = { $model }, beliebt
-# $count is the number of integrations.
-chat-integration-count = { $count ->
-    [one] 1 Integration
-   *[other] { $count } Integrationen
-}
 # $count is the number of running agents.
 chat-agents-running = { $count } aktiv
 chat-folder-choose = Projektordner wählen
@@ -1747,12 +1771,28 @@ chat-send-failed-retained = Der fehlgeschlagene Entwurf wird aufbewahrt. Du kann
 chat-send-unknown = Das Sendeergebnis ist noch unbekannt. Deine Nachricht und Dateien werden aufbewahrt; Maple prüft nach dem Wiederverbinden erneut.
 # $message is the underlying error, which may be untranslated.
 chat-compaction-failed = Komprimierung fehlgeschlagen: { $message }
+chat-nothing-to-compact = Noch nichts zu komprimieren
+chat-already-compacting = Diese Aufgabe wird bereits komprimiert
 # $query is the text the user typed.
 chat-no-model-match = Kein Modell entspricht „{ $query }“
 # $message is the underlying error, which may be untranslated.
 chat-answer-failed = Antwort konnte nicht zugestellt werden: { $message }
 # $message is the underlying error, which may be untranslated.
 chat-mode-failed = Modus konnte nicht geändert werden: { $message }
+# $mode is the mode now active on the task, such as Auto.
+chat-mode-changed-elsewhere = Diese Aufgabe wurde auf einem anderen Computer geändert – jetzt gilt { $mode }. Wähle erneut, um den Modus zu ändern.
+# $mode is the mode still active on the task, such as Read only.
+chat-mode-change-not-saved = Die Modusänderung konnte nicht bestätigt werden; diese Aufgabe nutzt weiterhin { $mode }.
+chat-mode-wait-before-send = Warte, bis die Änderung der Berechtigungen abgeschlossen ist, bevor du sendest.
+# $mode is the mode now active on the task, such as Read only.
+chat-send-mode-changed-restored = Nachricht nicht gesendet: Die Berechtigungen wurden auf { $mode } geändert. Dein Entwurf wurde wiederhergestellt.
+# $mode is the mode now active on the task, such as Read only.
+chat-send-mode-changed-retained = Nachricht nicht gesendet: Die Berechtigungen wurden auf { $mode } geändert. Dein Entwurf bleibt erhalten.
+chat-compacting-wait = Diese Aufgabe wird gerade komprimiert; warte, bis der Vorgang abgeschlossen ist.
+chat-btw-no-attachments = Nebenfragen können keine Anhänge enthalten. Entferne sie oder sende sie im Hauptverlauf.
+chat-remote-update-action = Entfernten Computer aktualisieren…
+# $message is the underlying error, which may be untranslated.
+chat-mode-pick-dropped = Modus konnte nicht geändert werden: Die Verbindung ist abgebrochen, bevor die Änderung gesendet wurde. Wähle ihn erneut.
 chat-copy-link = Link kopieren
 chat-copy = Kopieren
 chat-select-all = Alles auswählen
@@ -1772,14 +1812,16 @@ chat-update-ready-detail = Zum Installieren neu starten
 chat-update-available-version = Maple { $version } ist verfügbar
 chat-update-available-detail = Lade es unter „Über Maple“ herunter.
 chat-store-updating = Lokale Daten werden aktualisiert…
-chat-host-unavailable = Der Maple-Host ist nicht verfügbar. Öffne Maple erneut, um deine Aufgaben neu zu laden. Es wurde keine Nachricht erneut gesendet.
+chat-host-unavailable = Der Maple-Host ist nicht verfügbar. Verbindung wird automatisch wiederhergestellt. Es wurde keine Nachricht erneut gesendet.
 # $message is the underlying error, which may be untranslated.
 chat-runtime-start-failed = Laufzeit konnte nicht gestartet werden: { $message }
 # $error is an untranslated diagnostic.
-chat-host-reload-failed = Hostzustand konnte nicht neu geladen werden: { $error }. Öffne Maple vor dem Senden erneut.
+chat-host-reload-failed = Hostzustand konnte nicht neu geladen werden: { $error }. Neuer Versuch läuft automatisch.
 # $error is an untranslated diagnostic.
 chat-thinking-save-failed = Denkstufe konnte nicht gespeichert werden: { $error }
 chat-composer-placeholder = Bitte Maple, in diesem Ordner zu arbeiten…
+chat-composer-placeholder-reply = Maple antworten…
+chat-composer-placeholder-queue = Folgenachricht einreihen…
 chat-side-thread-placeholder = Stelle eine Nebenfrage (Esc verlässt das Gespräch)…
 chat-queue-edit-placeholder = Bearbeite die eingereihte Nachricht und sende sie, um ihren Platz zu behalten. Escape verwirft sie.
 chat-status-failed = fehlgeschlagen
@@ -2019,6 +2061,9 @@ runtime-error-host-updated = Maple wurde aktualisiert. Beende Maple und öffne e
 runtime-error-local-desktop = Befehle zum Datenspeicher-Lebenszyklus benötigen den lokalen Desktop
 runtime-error-remote-permissions-unsupported = Aktualisiere zuerst Maple auf dem entfernten Computer.
 runtime-error-remote-permissions-unconfirmed = Der entfernte Computer konnte nicht geprüft werden. Versuche es erneut oder aktualisiere Maple dort.
+runtime-error-remote-update-required = Aktualisiere Maple auf dem gekoppelten Computer, um fortzufahren.
+runtime-error-remote-task-settings-unsupported = Aktualisiere Maple auf dem entfernten Computer, um Aufgabeneinstellungen zu ändern oder Nachrichten zu senden.
+runtime-error-remote-task-settings-unconfirmed = Die Version dieses entfernten Computers konnte nicht bestätigt werden. Versuche es erneut oder aktualisiere Maple dort.
 runtime-error-remote-tools-unsupported = Aktualisiere Maple auf dem entfernten Computer, um seine Werkzeuge von hier aus auszuwählen.
 runtime-error-remote-tools-unconfirmed = Die Werkzeuge des entfernten Computers konnten nicht geprüft werden. Versuche es erneut oder aktualisiere Maple dort.
 runtime-error-remote-task-files-unsupported = Aktualisiere Maple auf dem entfernten Computer, um Dateien von dort herunterzuladen.

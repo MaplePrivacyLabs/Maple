@@ -323,6 +323,10 @@ pub(crate) const RENAMED_SLOT_IDS: &[(&str, &str)] = &[
 pub(crate) const STANDARD_TEXT_CONTEXT: &str = "TextInput && editor_vim_mode != normal \
     && editor_vim_mode != visual && editor_vim_mode != waiting";
 
+/// Paste works both inside text fields and when the composer's attach popover
+/// has focus, so remapped and multi-stroke Paste chords dispatch natively.
+pub(crate) const PASTE_CONTEXT: &str = "TextInput || AttachMenu";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HostOs {
     Macos,
@@ -687,7 +691,7 @@ fn catalog_for(os: HostOs) -> Vec<ShortcutSlot> {
             "text_input.paste",
             "Paste",
             ShortcutCategory::TextEditing,
-            Some("TextInput"),
+            Some(PASTE_CONTEXT),
             "secondary-v",
             SlotAction::Paste,
         ),

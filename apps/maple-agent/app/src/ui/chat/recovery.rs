@@ -13,8 +13,6 @@
 //!   unresolved send receipt reconciliation (`resolve_send`), and prepared
 //!   upload dispatch.
 
-#![allow(dead_code)] // Wired into ChatScreen and computers.rs in Commit 8.
-
 use std::time::{Duration, Instant};
 
 const BASE_RETRY_MS: u64 = 1_000;
@@ -73,6 +71,7 @@ impl RecoverySupervisor {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn state(&self) -> &ConnectionState {
         &self.state
     }
@@ -98,6 +97,7 @@ impl RecoverySupervisor {
         matches!(self.state, ConnectionState::TerminalEnded(_))
     }
 
+    #[cfg(test)]
     pub(super) fn terminal_reason(&self) -> Option<&str> {
         match &self.state {
             ConnectionState::TerminalEnded(reason) => Some(reason.as_str()),
@@ -109,10 +109,6 @@ impl RecoverySupervisor {
         !matches!(self.state, ConnectionState::Connected)
             || self.recovery_in_flight
             || self.store_maintenance
-    }
-
-    pub(super) fn recovery_in_flight(&self) -> bool {
-        self.recovery_in_flight
     }
 
     /// True when the quiet header spinner should render. Matches the existing

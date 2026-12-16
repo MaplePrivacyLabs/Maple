@@ -40,6 +40,12 @@ pub const RUNNING_BREATH: Duration = Duration::from_millis(2400);
 /// One cycle of the band across a running task's title: a pass, then a
 /// rest, two breaths of [`RUNNING_BREATH`] so the dot and band keep step.
 pub const RUNNING_SHINE: Duration = Duration::from_millis(4800);
+/// One breath of the composer's round button while it listens: quicker
+/// than a running task's, since the microphone is live.
+pub const LISTENING_BREATH: Duration = Duration::from_millis(1400);
+/// One pass of the wave beside the composer's mic while it listens, out of
+/// step with [`LISTENING_BREATH`] so the two never pulse together.
+pub const LISTENING_WAVE: Duration = Duration::from_millis(1130);
 
 /// One kind of motion. Everything of that kind takes its timing from the
 /// token, so editing a token here retunes every animation that uses it.
@@ -1043,6 +1049,44 @@ impl Element for Unfold {
     ) {
         element.paint(window, cx);
     }
+}
+
+/// Several icons sharing one `size` slot, the one at `shown` drawn: it
+/// scales up and fades in while the one before it scales down and out,
+/// over [`TOGGLE`], as [`icon_swap`] does for two. For a control whose icon
+/// names one of several states, such as a permission mode.
+pub fn icon_cycle(
+    id: &'static str,
+    shown: usize,
+    icons: &[&'static str],
+    size: Pixels,
+    color: u32,
+) -> gpui::Div {
+    gpui::div()
+        .relative()
+        .flex_none()
+        .size(size)
+        .children(icons.iter().enumerate().map(|(index, &name)| {
+            animated(
+                (id, index),
+                if index == shown { 1. } else { 0. },
+                TOGGLE,
+                move |on| {
+                    let scale = 0.6 + 0.4 * on;
+                    gpui::div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .opacity(on)
+                        .child(super::icons::icon(name, size, color).with_transformation(
+                            gpui::Transformation::scale(gpui::size(scale, scale)),
+                        ))
+                        .into_any_element()
+                },
+            )
+        }))
 }
 
 /// A sine pulse in `[low, high]` offset by `shift` cycles, for dots that

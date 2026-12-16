@@ -1453,6 +1453,16 @@ chat-mode-full-access-note = 모든 작업을 묻지 않고 실행해요.
 chat-mode-read-only-chip = 권한: 읽기 전용
 chat-mode-auto-chip = 권한: 자동
 chat-mode-full-access-chip = 권한: 전체 접근
+# The mode chip's accessible name while a change to the mode is being saved.
+# $mode is the mode picked, such as Read only.
+chat-mode-changing-chip = 권한: { $mode } 모드로 바꾸는 중…
+# The mode chip's tooltip and accessible description while a change is being saved.
+# $mode is the mode the task keeps until then, such as Auto.
+chat-mode-changing-note = 변경이 저장될 때까지 { $mode } 모드가 계속 적용돼요.
+# The mode chip's tooltip and accessible description while an earlier change is
+# still being saved before the one picked: the task may run in that one meanwhile.
+# $mode is the mode of the earlier change, such as Full access.
+chat-mode-changing-between-note = 변경이 저장될 때까지 { $mode } 모드가 적용될 수 있어요.
 chat-attach = 파일 또는 이미지 첨부
 chat-stop-recording = 녹음 중지
 chat-dictate = 받아쓰기
@@ -1461,8 +1471,26 @@ chat-choose-folder-menu = 기존 폴더 사용…
 chat-recent-projects = 최근 프로젝트
 chat-scratch-switched-computers = 메시지를 보내지 못했어요. 컴퓨터가 전환됐어요. 계속하려면 다시 보내 주세요.
 chat-no-integrations = 이 작업에 사용할 수 있는 연동이 없어요.
+chat-integrations-loading = 연동을 불러오는 중…
+chat-integrations-unavailable = 연동 목록을 불러오지 못했어요. 연동을 다시 열어 재시도해 주세요.
 chat-setup-integrations = 설정 → 연동에서 설정
 chat-manage-integrations = 연동 관리…
+# $count is the number of integrations turned on for the task. Shown beside a
+# puzzle icon in the composer; as it changes only the number should change.
+chat-integrations-on = { $count ->
+    [0] 연동 없음
+   *[other] 연동 { $count }개
+}
+# $names is the comma-separated list of integrations turned on for the task.
+chat-integrations-on-tooltip = 이 작업에서 켜짐: { $names }
+chat-integrations-turn-on = 이 작업에 연동 켜기
+chat-integrations-for-task = 이 작업의 연동
+chat-attach-drop = 놓으면 첨부돼요
+chat-attach-or-drop = 또는 여기에 놓기
+chat-attach-paste = 이미지 붙여넣기
+chat-queue = 대기열
+chat-listening = 듣는 중
+chat-transcribing = 받아쓰는 중…
 chat-side-thread-hint = 곁가지 스레드예요. Esc를 누를 때까지 메시지가 여기에 머물러요
 chat-thinking = 생각하는 중…
 chat-subagents = 서브에이전트
@@ -1490,8 +1518,6 @@ chat-model-new-row = { $model }, 신규
 chat-model-popular = 인기
 # $model is the model's name. The model row's accessible name when it carries the Popular badge.
 chat-model-popular-row = { $model }, 인기
-# $count is the number of integrations.
-chat-integration-count = 연동 { $count }개
 # $count is the number of running agents.
 chat-agents-running = { $count }개 실행 중
 chat-folder-choose = 프로젝트 폴더 선택
@@ -1670,12 +1696,28 @@ chat-send-failed-retained = 실패한 초안은 보존했어요. 계속 진행�
 chat-send-unknown = 전송 결과를 아직 알 수 없어요. 메시지와 파일은 보존했으며, 다시 연결되면 Maple이 다시 확인해요.
 # $message is the underlying error, which may be untranslated.
 chat-compaction-failed = 압축하지 못했어요: { $message }
+chat-nothing-to-compact = 아직 압축할 내용이 없어요
+chat-already-compacting = 이 작업은 이미 압축하는 중이에요
 # $query is the text the user typed.
 chat-no-model-match = “{ $query }”과(와) 일치하는 모델이 없어요
 # $message is the underlying error, which may be untranslated.
 chat-answer-failed = 답변을 전달하지 못했어요: { $message }
 # $message is the underlying error, which may be untranslated.
 chat-mode-failed = 모드를 변경하지 못했어요: { $message }
+# $mode is the mode now active on the task, such as Auto.
+chat-mode-changed-elsewhere = 이 작업이 다른 컴퓨터에서 변경되어 지금은 { $mode } 모드예요. 변경하려면 다시 선택해 주세요.
+# $mode is the mode still active on the task, such as Read only.
+chat-mode-change-not-saved = 모드 변경을 확인하지 못했어요. 이 작업은 계속 { $mode } 모드를 사용해요.
+chat-mode-wait-before-send = 메시지를 보내기 전에 권한 모드 변경이 끝날 때까지 기다려 주세요.
+# $mode is the mode now active on the task, such as Read only.
+chat-send-mode-changed-restored = 메시지를 보내지 않았어요: 권한이 { $mode } 모드로 바뀌었어요. 초안을 복원했어요.
+# $mode is the mode now active on the task, such as Read only.
+chat-send-mode-changed-retained = 메시지를 보내지 않았어요: 권한이 { $mode } 모드로 바뀌었어요. 초안은 보존했어요.
+chat-compacting-wait = 이 작업을 압축하는 중이에요. 끝날 때까지 기다려 주세요.
+chat-btw-no-attachments = 곁가지 질문에는 첨부 파일을 포함할 수 없어요. 파일을 제거하거나 기본 대화에서 보내 주세요.
+chat-remote-update-action = 원격 컴퓨터 업데이트…
+# $message is the underlying error, which may be untranslated.
+chat-mode-pick-dropped = 모드를 변경하지 못했어요: 변경을 보내기 전에 연결이 끊겼어요. 다시 선택해 주세요.
 chat-copy-link = 링크 복사
 chat-copy = 복사
 chat-select-all = 모두 선택
@@ -1695,14 +1737,16 @@ chat-update-ready-detail = 다시 시작하여 설치
 chat-update-available-version = Maple { $version } 사용 가능
 chat-update-available-detail = '정보'에서 다운로드하세요.
 chat-store-updating = 로컬 데이터 업데이트하는 중…
-chat-host-unavailable = Maple 호스트를 사용할 수 없어요. 작업을 다시 불러오려면 Maple을 다시 여세요. 다시 전송된 메시지는 없어요.
+chat-host-unavailable = Maple 호스트를 사용할 수 없어요. 자동으로 다시 연결되기를 기다리고 있어요. 다시 전송된 메시지는 없어요.
 # $message is the underlying error, which may be untranslated.
 chat-runtime-start-failed = 런타임을 시작하지 못했어요: { $message }
 # $error is an untranslated diagnostic.
-chat-host-reload-failed = 호스트 상태를 다시 불러오지 못했어요: { $error }. 보내기 전에 Maple을 다시 여세요.
+chat-host-reload-failed = 호스트 상태를 다시 불러오지 못했어요: { $error }. 자동으로 다시 시도하고 있어요.
 # $error is an untranslated diagnostic.
 chat-thinking-save-failed = 사고 수준을 저장하지 못했어요: { $error }
 chat-composer-placeholder = 이 폴더에서 할 작업을 Maple에 요청하세요…
+chat-composer-placeholder-reply = Maple에 답하세요…
+chat-composer-placeholder-queue = 다음 메시지를 대기열에 추가하세요…
 chat-side-thread-placeholder = 곁가지 질문을 입력하세요(Esc로 스레드 나가기)…
 chat-queue-edit-placeholder = 대기 중인 메시지를 편집한 뒤 보내면 순서가 유지돼요. Escape를 누르면 취소돼요.
 chat-status-failed = 실패
@@ -1939,6 +1983,9 @@ runtime-error-host-updated = Maple이 업데이트됐어요. 계속하려면 Map
 runtime-error-local-desktop = 저장소 수명 주기 명령은 로컬 데스크톱에서만 사용할 수 있어요
 runtime-error-remote-permissions-unsupported = 먼저 원격 컴퓨터의 Maple을 업데이트하세요.
 runtime-error-remote-permissions-unconfirmed = 원격 컴퓨터를 확인하지 못했어요. 다시 시도하거나 해당 컴퓨터의 Maple을 업데이트하세요.
+runtime-error-remote-update-required = 계속하려면 연결된 컴퓨터의 Maple을 업데이트하세요.
+runtime-error-remote-task-settings-unsupported = 작업 설정을 바꾸거나 메시지를 보내려면 원격 컴퓨터의 Maple을 업데이트하세요.
+runtime-error-remote-task-settings-unconfirmed = 이 원격 컴퓨터의 버전을 확인하지 못했어요. 다시 시도하거나 해당 컴퓨터의 Maple을 업데이트하세요.
 runtime-error-remote-tools-unsupported = 여기에서 원격 컴퓨터의 도구를 선택하려면 해당 컴퓨터의 Maple을 업데이트하세요.
 runtime-error-remote-tools-unconfirmed = 원격 컴퓨터의 도구를 확인하지 못했어요. 다시 시도하거나 해당 컴퓨터의 Maple을 업데이트하세요.
 runtime-error-remote-task-files-unsupported = 원격 컴퓨터에서 파일을 다운로드하려면 해당 컴퓨터의 Maple을 업데이트하세요.

@@ -39,6 +39,7 @@ mod cache;
 mod changes;
 mod commands;
 mod composer;
+mod composer_frame;
 mod composer_policy;
 pub(crate) mod computers;
 use computers::{Computer, Destination, Navigate, NavigationChanged};
@@ -203,8 +204,6 @@ const PLAN_DONE_HOLD: std::time::Duration = std::time::Duration::from_millis(150
 const PLAN_RETURN_REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
 
 const COMPOSER_PLACEHOLDER: &str = "chat-composer-placeholder";
-const SIDE_THREAD_PLACEHOLDER: &str = "chat-side-thread-placeholder";
-const QUEUE_EDIT_PLACEHOLDER: &str = "chat-queue-edit-placeholder";
 /// Sent prompts kept for Up/Down recall.
 const PROMPT_HISTORY_LIMIT: usize = 50;
 /// Gap between two repaints of the subagent card, which shows a live
@@ -309,6 +308,8 @@ impl ProjectComputer {
 pub(super) enum ChatPopup {
     /// A new task's project menu, from the chip above the composer.
     Project,
+    /// `+`'s attach popover.
+    Attach,
     /// The model chip's panel: the models a task can use, and under them
     /// the selected model's effort slider. `/model` opens it too.
     Model,
@@ -493,6 +494,7 @@ struct UnresolvedSend {
     text: String,
     attachments: Vec<DraftAttachment>,
     from_composer: bool,
+    queue_edit_restore: Option<action_intents::QueueEditRestore>,
 }
 
 impl UnresolvedSend {
@@ -515,7 +517,6 @@ pub struct ChatScreen {
     /// tools and a conversation are loaded when that computer is first opened.
     navigation_only: bool,
     visible: bool,
-    next_navigation_refresh: std::time::Instant,
     pending_navigation: Option<(u64, Destination)>,
     sessions: Vec<AgentSessionSummary>,
     selected_session: Option<String>,
@@ -525,6 +526,16 @@ pub struct ChatScreen {
     pages: paging::TranscriptPages,
     /// Active run per session id, kept across selection changes.
     active_runs: HashMap<String, String>,
+    /// Sessions currently compacting (manual `/compact` or mid-run auto-compaction).
+    compacting_sessions: HashSet<String>,
+    /// Uniform client-side versioned settings reducer (Strict CAS + conditional retirement).
+    settings_store: settings_state::SettingsStore,
+    /// Application-level connection and bootstrap recovery supervisor.
+    recovery: recovery::RecoverySupervisor,
+    /// Plain composer view-local animation, sizing, and dictation state.
+    composer_view: composer::ComposerViewState,
+    /// Whether a paired remote host advertises `task_settings_v1` (always `Some(true)` locally).
+    remote_task_settings_supported: Option<bool>,
     /// Successfully completed tasks that have not been opened since their
     /// terminal event. This is intentionally independent of selection and
     /// project grouping; the sidebar derives presentation from it.
@@ -572,18 +583,6 @@ pub struct ChatScreen {
     pending_questions: Vec<PendingQuestion>,
     /// Lazily created answer input for the question card.
     pending_question_input: Option<Entity<TextInput>>,
-    /// Fraction of the context window in use for the selected session.
-    context_fraction: Option<f32>,
-    /// Session the usage poller follows, if one is running. A run on a
-    /// newly selected session replaces the poller of the previous one.
-    usage_poller_session: Option<String>,
-    /// Bumped when a poller is replaced; the old task exits at its next
-    /// tick instead of racing the new one.
-    usage_poller_generation: u64,
-    /// Last ledger-confirmed context tokens for the selected session.
-    ledger_context_tokens: i64,
-    /// Context limit used with the estimate above.
-    context_limit: i64,
     composer: Option<Entity<TextInput>>,
     /// Which draft target the text currently in `self.composer` belongs to.
     /// Updated only when the composer swaps or transfers, so intermediate
@@ -739,16 +738,6 @@ pub struct ChatScreen {
     /// On a paired computer, what the project chip says about it. `None` on
     /// this computer.
     project_computer: Option<ProjectComputer>,
-    /// Git branch of the project root, read off the UI thread. `None`
-    /// when the root is not a git checkout.
-    project_branch: Option<String>,
-    /// `project_branch` in parentheses, ready for the project chip's row.
-    branch_label: Option<SharedString>,
-    /// Watches the git dir of the current root so a checkout by the agent
-    /// or from a terminal updates the branch. Replaced when the git dir
-    /// changes, dropped with the root.
-    branch_watcher: Option<notify::RecommendedWatcher>,
-    watched_git_dir: Option<std::path::PathBuf>,
     /// Sidebar hidden; a toggle in the main pane brings it back.
     sidebar_collapsed: bool,
     /// Collapse (0) or expand (1) under way; `None` at rest.
@@ -786,6 +775,10 @@ pub struct ChatScreen {
     session_mcp: Vec<AgentSessionMcpServer>,
     /// Count of enabled servers in `session_mcp`, for the composer chip.
     mcp_enabled_count: usize,
+    /// Comma-separated enabled integration names for the strip tooltip.
+    integrations_on_names: SharedString,
+    /// True when the new-task draft's integrations list failed to load.
+    draft_mcp_failed: bool,
     /// Composer fills the pane (fullscreen editing).
     composer_expanded: bool,
     /// How far the composer is from the height of its text (0) toward
@@ -793,10 +786,6 @@ pub struct ChatScreen {
     composer_resize: Option<motion::Tween>,
     /// Heights that transition eases between, measured last frame.
     composer_frame: std::rc::Rc<std::cell::Cell<self::composer::ComposerFrame>>,
-    /// Send (0) or Stop (1) on the composer's main control.
-    send_stop: motion::Tween,
-    /// The send fill, disabled (0) or ready (1).
-    send_ready: motion::Tween,
     /// Latest todo list from the selected task, pinned above the composer
     /// while any entry is unfinished. A finished list stays in the
     /// transcript.
@@ -1096,9 +1085,12 @@ impl ChatScreen {
     /// updated) sets `runtime_error` instead, so the spinner never turns
     /// beside a banner that says to reopen Maple.
     fn host_reconnect_status(&self) -> Option<SharedString> {
-        if !self.host_recovery.unavailable
-            || self.host_recovery.ended
-            || self.runtime_error.is_some()
+        if !(self
+            .recovery
+            .shows_reconnect_spinner(self.runtime_error.is_some())
+            || (self.host_recovery.unavailable
+                && !self.host_recovery.ended
+                && self.runtime_error.is_none()))
         {
             return None;
         }
@@ -1620,6 +1612,7 @@ impl ChatScreen {
         // The palette just opened: re-read the skills, so one installed
         // since the last scan (a toggle in Settings) is in the list.
         let palette_opened = self.slash_entries.is_empty() && !entries.is_empty();
+        self.composer_view.draft_generation = self.composer_view.draft_generation.wrapping_add(1);
         if has_text != self.composer_has_text || entries_changed {
             self.composer_has_text = has_text;
             self.slash_entries = entries;
@@ -1649,6 +1642,14 @@ impl ChatScreen {
         let sidebar =
             cx.new(|cx| Sidebar::new(backend.clone(), user_id.clone(), weak, &settings, cx));
         cx.subscribe(&sidebar, Self::on_sidebar_event).detach();
+        let peer_seed = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            backend.remote_host().hash(&mut hasher);
+            user_id.hash(&mut hasher);
+            hasher.finish()
+        };
+        let remote_task_settings_supported = backend.remote_host().is_none().then_some(true);
         Self {
             backend,
             user_id,
@@ -1657,7 +1658,6 @@ impl ChatScreen {
             navigation_ready: false,
             navigation_only: false,
             visible: true,
-            next_navigation_refresh: std::time::Instant::now() + std::time::Duration::from_secs(30),
             pending_navigation: None,
             sessions: Vec::new(),
             selected_session: None,
@@ -1665,6 +1665,11 @@ impl ChatScreen {
             local_error_text: HashMap::new(),
             pages: paging::TranscriptPages::default(),
             active_runs: HashMap::new(),
+            compacting_sessions: HashSet::new(),
+            settings_store: settings_state::SettingsStore::new(),
+            recovery: recovery::RecoverySupervisor::new(std::time::Instant::now(), peer_seed),
+            composer_view: composer::ComposerViewState::default(),
+            remote_task_settings_supported,
             completed_unread_sessions: HashSet::new(),
             failed_unread_sessions: HashSet::new(),
             finished_runs: std::collections::VecDeque::new(),
@@ -1681,11 +1686,6 @@ impl ChatScreen {
             project_mcp_save_pending: false,
             pending_questions: Vec::new(),
             pending_question_input: None,
-            context_fraction: None,
-            usage_poller_session: None,
-            usage_poller_generation: 0,
-            ledger_context_tokens: 0,
-            context_limit: 0,
             composer: None,
             composer_draft_target: crate::settings::ComposerDraftTarget::NewTask,
             composer_drafts: HashMap::new(),
@@ -1774,11 +1774,11 @@ impl ChatScreen {
             controls_revealed: None,
             session_mcp: Vec::new(),
             mcp_enabled_count: 0,
+            integrations_on_names: SharedString::default(),
+            draft_mcp_failed: false,
             composer_expanded: false,
             composer_resize: None,
             composer_frame: std::rc::Rc::default(),
-            send_stop: motion::Tween::new(0.),
-            send_ready: motion::Tween::new(0.),
             permission_mode: settings.new_task_permission_mode.unwrap_or_default(),
             new_task_permission_mode: settings.new_task_permission_mode.unwrap_or_default(),
             markdown_cache: MarkdownCache::default(),
@@ -1791,10 +1791,6 @@ impl ChatScreen {
             root_selecting: false,
             project_label: tr("chat-choose-folder"),
             project_computer: None,
-            project_branch: None,
-            branch_label: None,
-            branch_watcher: None,
-            watched_git_dir: None,
             selection_generation: 0,
             reload_generation: 0,
             reload_pending: false,
@@ -1957,7 +1953,18 @@ impl ChatScreen {
                 match result {
                     Ok(boot) => {
                         this.persistence_status = boot.persistence_status.clone();
+                        this.observe_remote_capability_from_incarnation(
+                            boot.store_incarnation.as_deref(),
+                        );
+                        this.observe_incarnation_and_settings(
+                            boot.store_incarnation.as_deref(),
+                            None,
+                            cx,
+                        );
                         this.active_runs = boot.runtime_status.active_runs;
+                        this.reconcile_compacting_sessions(
+                            &boot.runtime_status.compacting_sessions,
+                        );
                         this.apply_bootstrap(
                             crate::backend::LocalBootstrap {
                                 project_root: boot.project_root,
@@ -2513,115 +2520,6 @@ impl ChatScreen {
     /// and watch its git dir.
     fn project_root_changed(&mut self, cx: &mut Context<Self>) {
         self.refresh_project_caption(cx);
-        self.refresh_branch(cx);
-    }
-
-    /// Read the branch for the current root, or clear it when there is
-    /// no root. The read also resolves the git dir, and the watcher is
-    /// replaced when that dir changed.
-    fn refresh_branch(&mut self, cx: &mut Context<Self>) {
-        if self.project_root.is_some() {
-            self.read_branch(cx);
-            return;
-        }
-        self.branch_watcher = None;
-        self.watched_git_dir = None;
-        self.set_branch(None, cx);
-    }
-
-    fn set_branch(&mut self, branch: Option<String>, cx: &mut Context<Self>) {
-        if self.project_branch == branch {
-            return;
-        }
-        self.branch_label = branch
-            .as_deref()
-            .map(|branch| SharedString::from(format!("({branch})")));
-        self.project_branch = branch;
-        cx.notify();
-    }
-
-    /// Watch `git_dir` and re-read the branch when `HEAD` changes. The
-    /// watch is on the directory, not the file: git replaces `HEAD` by
-    /// rename, so a watch on the file itself is lost after the first
-    /// checkout. Non-recursive, so a busy `objects/` tree costs nothing.
-    /// Events arrive on the watcher's own thread and cross to the UI
-    /// through a channel, like backend events. Dropping the watcher
-    /// closes the channel, which ends the receiver task.
-    fn watch_branch(&mut self, git_dir: &std::path::Path, cx: &mut Context<Self>) {
-        use notify::Watcher as _;
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut watcher =
-            match notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                let Ok(event) = event else { return };
-                if head_change_event(&event) {
-                    tx.send(()).ok();
-                }
-            }) {
-                Ok(watcher) => watcher,
-                Err(error) => {
-                    log::debug!("branch watcher unavailable: {error}");
-                    return;
-                }
-            };
-        if let Err(error) = watcher.watch(git_dir, notify::RecursiveMode::NonRecursive) {
-            log::debug!("cannot watch {}: {error}", git_dir.display());
-            return;
-        }
-        self.branch_watcher = Some(watcher);
-        cx.spawn(async move |this, cx| {
-            while rx.recv().await.is_some() {
-                // A rebase or a checkout touches HEAD several times in a
-                // row; one read per burst is enough.
-                while rx.try_recv().is_ok() {}
-                if this.update(cx, |this, cx| this.read_branch(cx)).is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
-    /// Read the branch for the current root off the UI thread. The git
-    /// dir comes back with it so the watcher follows a root change without
-    /// a file stat on the UI thread.
-    fn read_branch(&mut self, cx: &mut Context<Self>) {
-        if self.backend.remote_host().is_some() {
-            self.branch_watcher = None;
-            self.set_branch(None, cx);
-            return;
-        }
-        let Some(root) = self.project_root.clone() else {
-            return;
-        };
-        self.call(
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    let git_dir = git_dir(std::path::Path::new(&root));
-                    let branch = git_dir.as_deref().and_then(git_branch);
-                    Ok((root, git_dir, branch))
-                })
-                .await
-                .map_err(|error| format!("Branch lookup failed: {error}"))?
-            },
-            cx,
-            |this, result, cx| {
-                // Drop a late answer for a root that is no longer current.
-                let Ok((root, git_dir, branch)) = result else {
-                    return;
-                };
-                if this.project_root.as_deref() != Some(root.as_str()) {
-                    return;
-                }
-                if this.watched_git_dir != git_dir {
-                    this.branch_watcher = None;
-                    if let Some(dir) = &git_dir {
-                        this.watch_branch(dir, cx);
-                    }
-                    this.watched_git_dir = git_dir;
-                }
-                this.set_branch(branch, cx);
-            },
-        );
     }
 
     /// Open or close a new task's project menu from its chip.
@@ -3022,7 +2920,12 @@ impl ChatScreen {
             .composer_text(cx)
             .filter(|shown| !shown.trim().is_empty())
             .unwrap_or_else(|| action.text());
-        self.send_text_with(text, action.steer(), cx);
+        let trigger = if action.steer() {
+            composer_policy::SubmitTrigger::SteerShortcut
+        } else {
+            composer_policy::SubmitTrigger::Enter
+        };
+        self.send_text_with_trigger(text, trigger, cx);
     }
 
     /// Create a task from `request`. What the composer shows and the
@@ -3187,16 +3090,40 @@ impl ChatScreen {
         let backend = self.backend.clone();
         let user_id = self.user_id.clone();
         let fallback = session.clone();
+        let known_incarnation = self.settings_store.current_incarnation().map(str::to_owned);
         self.call_semantic(
             async move {
                 let mut session = session;
                 let mut task_mcp = task_mcp;
+                let mut observed_snapshot: Option<maple_agent::agent::TaskSettingsSnapshot> = None;
                 if let Some(mode) = changes.mode {
-                    session = backend
-                        .call_presented::<maple_agent::agent::AgentSessionSummary>(
-                            "set_session_permission_mode",
-                            (&user_id, &session.id, mode),
-                        )
+                    let incarnation = match known_incarnation {
+                        Some(incarnation) => incarnation,
+                        None => {
+                            let boot = backend
+                                .call_presented::<crate::backend::NavigationBootstrap>(
+                                    "navigation_bootstrap",
+                                    (&user_id,),
+                                )
+                                .await
+                                .map_err(UiFailure::from)?;
+                            boot.store_incarnation.ok_or_else(|| {
+                                UiFailure::from(crate::backend::HostFailure::new(
+                                    "remote-task-settings-unsupported",
+                                    "Update Maple on the remote computer to change task settings or send messages.",
+                                ))
+                            })?
+                        }
+                    };
+                    let request = maple_agent::agent::AgentUpdateTaskSettingsRequest {
+                        session_id: session.id.clone(),
+                        expected_incarnation: incarnation,
+                        base_revision: session.config_revision.unwrap_or(0),
+                        operation_id: Some(format!("new-task-{}", uuid::Uuid::new_v4())),
+                        patch: maple_agent::agent::TaskSettingsPatch::permission_mode(mode),
+                    };
+                    let outcome = backend
+                        .update_task_settings_presented(&user_id, request)
                         .await
                         .map_err(UiFailure::from)
                         .map_err(|failure| {
@@ -3205,6 +3132,33 @@ impl ChatScreen {
                                 .map(|raw| format!("Could not change the mode: {raw}"));
                             failure.with_context("chat-mode-change-error", vec![], fallback)
                         })?;
+                    match outcome {
+                        maple_agent::agent::AgentUpdateTaskSettingsResult::Applied {
+                            snapshot,
+                            session: updated,
+                        } => {
+                            session = updated;
+                            observed_snapshot = Some(snapshot);
+                        }
+                        maple_agent::agent::AgentUpdateTaskSettingsResult::Conflict {
+                            current,
+                            ..
+                        } => {
+                            return Err(UiFailure::Local(
+                                "chat-mode-changed-elsewhere",
+                                "This task changed on another computer before the first send.",
+                            )
+                            .with_context(
+                                "chat-mode-changed-elsewhere",
+                                vec![(
+                                    "mode",
+                                    tr(composer::mode_label(current.settings.permission_mode))
+                                        .to_string(),
+                                )],
+                                None,
+                            ));
+                        }
+                    }
                 }
                 for change in &changes.mcp {
                     task_mcp = backend
@@ -3231,14 +3185,26 @@ impl ChatScreen {
                             )
                         })?;
                 }
-                Ok::<_, UiFailure>((session, task_mcp))
+                Ok::<_, UiFailure>((session, task_mcp, observed_snapshot))
             },
             cx,
             move |this, result, cx| match result {
-                Ok((session, task_mcp)) => {
+                Ok((session, task_mcp, snapshot)) => {
+                    if let Some(snapshot) = snapshot {
+                        let effects = this.settings_store.observe_snapshot(&session.id, snapshot);
+                        this.execute_settings_effects(effects, cx);
+                    } else {
+                        this.observe_session_settings(&session, cx);
+                    }
                     this.settle_new_session(session, task_mcp, selection_generation, cx);
                 }
                 Err(message) => {
+                    if matches!(
+                        message.host_code(),
+                        Some("remote-update-required" | "remote-task-settings-unsupported")
+                    ) {
+                        this.remote_task_settings_supported = Some(false);
+                    }
                     this.fail_new_session_setup(fallback, message.into(), selection_generation, cx)
                 }
             },
@@ -3549,6 +3515,14 @@ impl ChatScreen {
                     }
                 }
                 this.finish_loading(&session_id);
+                this.observe_remote_capability_from_incarnation(
+                    detail.store_incarnation.as_deref(),
+                );
+                this.observe_incarnation_and_settings(
+                    detail.store_incarnation.as_deref(),
+                    Some(&detail.session),
+                    cx,
+                );
                 let timeline_revision = detail.timeline_revision;
                 this.snapshot_revision = timeline_revision;
                 this.loading_timeline.clear();
@@ -3734,28 +3708,6 @@ impl ChatScreen {
         cx.notify();
     }
 
-    fn refresh_context_usage(&self, cx: &mut Context<Self>) {
-        let Some(session_id) = self.selected_session.clone() else {
-            return;
-        };
-        let backend = self.backend.clone();
-        let user_id = self.user_id.clone();
-        let model = self.selected_model.clone();
-        self.call(
-            async move {
-                backend
-                    .context_usage(&user_id, &session_id, model.as_deref())
-                    .await
-            },
-            cx,
-            |this, result, cx| match result {
-                Ok(Some((tokens, limit))) => this.apply_context_usage(tokens, limit, cx),
-                Ok(None) => this.apply_context_usage(0, 0, cx),
-                Err(_) => {}
-            },
-        );
-    }
-
     /// Rebuild the subagent card for the task on screen. A background
     /// subagent outlives the turn that started it, so opening the task
     /// later must still show it.
@@ -3834,69 +3786,6 @@ impl ChatScreen {
         cx.notify();
     }
 
-    fn apply_context_usage(&mut self, tokens: i64, limit: i64, cx: &mut Context<Self>) {
-        self.ledger_context_tokens = tokens;
-        self.context_limit = limit;
-        let fraction = if limit > 0 {
-            tokens as f32 / limit as f32
-        } else {
-            0.0
-        };
-        if self.context_fraction != Some(fraction) {
-            self.context_fraction = Some(fraction);
-            cx.notify();
-        }
-    }
-
-    /// Fallback refresh of context usage while the selected session runs.
-    /// Turn boundaries refresh it directly (completed items, Finished);
-    /// this timer only covers a missed event, so it is slow and skips
-    /// ticks where the timeline did not move.
-    fn start_usage_poller(&mut self, session_id: String, cx: &mut Context<Self>) {
-        if !self.is_selected(&session_id) {
-            return;
-        }
-        if self.usage_poller_session.as_deref() == Some(session_id.as_str()) {
-            return;
-        }
-        // A poller for another session may still be alive; it exits at
-        // its next tick because the generation moved.
-        self.usage_poller_generation += 1;
-        let generation = self.usage_poller_generation;
-        self.usage_poller_session = Some(session_id.clone());
-        let target = session_id;
-        let mut last_revision = *self.timeline_revisions.get(&target).unwrap_or(&0);
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(5000))
-                    .await;
-                let keep_going = this
-                    .update(cx, |this: &mut ChatScreen, cx| {
-                        if this.usage_poller_generation != generation {
-                            return false;
-                        }
-                        let running =
-                            this.is_selected(&target) && this.active_runs.contains_key(&target);
-                        let revision = *this.timeline_revisions.get(&target).unwrap_or(&0);
-                        if running && revision != last_revision {
-                            last_revision = revision;
-                            this.refresh_context_usage(cx);
-                        }
-                        if !running {
-                            this.usage_poller_session = None;
-                        }
-                        running
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    return;
-                }
-            }
-        })
-        .detach();
-    }
-
     fn compact_now(&mut self, cx: &mut Context<Self>) {
         let Some(session_id) = self.selected_session.clone() else {
             return;
@@ -3904,6 +3793,7 @@ impl ChatScreen {
         let backend = self.backend.clone();
         let user_id = self.user_id.clone();
         let compacted = session_id.clone();
+        self.compacting_sessions.insert(session_id.clone());
         self.notice = Some(UiText::key("chat-compacting"));
         cx.notify();
         self.call_semantic(
@@ -3914,24 +3804,31 @@ impl ChatScreen {
                     .map_err(UiFailure::from)
             },
             cx,
-            move |this, result, cx| match result {
-                Ok(()) => {
-                    this.notice = Some(UiText::key("chat-compacted"));
-                    // Reload the task that was compacted, not whatever is
-                    // selected by the time the call returns.
-                    if this.is_selected(&compacted) {
-                        this.reload_timeline(&compacted, cx);
-                        this.refresh_context_usage(cx);
+            move |this, result, cx| {
+                this.compacting_sessions.remove(&compacted);
+                match result {
+                    Ok(()) => {
+                        this.notice = Some(UiText::key("chat-compacted"));
+                        // Reload the task that was compacted, not whatever is
+                        // selected by the time the call returns.
+                        if this.is_selected(&compacted) {
+                            this.reload_timeline(&compacted, cx);
+                        }
+                        cx.notify();
                     }
-                    cx.notify();
-                }
-                Err(message) => {
-                    this.notice = Some(UiText::context(
-                        "chat-compaction-failed",
-                        "message",
-                        message.into(),
-                    ));
-                    cx.notify();
+                    Err(message) => {
+                        this.notice = match message.host_code() {
+                            Some("nothing-to-compact" | "already-compacting") => {
+                                Some(message.into())
+                            }
+                            _ => Some(UiText::context(
+                                "chat-compaction-failed",
+                                "message",
+                                message.into(),
+                            )),
+                        };
+                        cx.notify();
+                    }
                 }
             },
         );
@@ -4039,8 +3936,9 @@ impl ChatScreen {
             // subagents and summaries arrive with the snapshot below.
             self.clear_selected_session_presentation(cx);
         } else {
-            // Same task, fresh snapshot: keep its caches, restart the view.
-            self.abandon_queue_edit(cx);
+            // Same task, fresh snapshot (for example after reconnect): keep
+            // any active queue edit intact for reconciliation against the
+            // refreshed queue items instead of discarding the user's edit.
             self.reset_transcript_view(cx);
         }
         self.merge_stored_summaries(stored_summaries);
@@ -4069,7 +3967,8 @@ impl ChatScreen {
             self.persist_project_root(project_root, true, cx);
         }
         self.set_queue(Vec::new());
-        self.permission_mode = session.permission_mode;
+        self.observe_session_settings(&session, cx);
+        self.sync_displayed_permission_mode();
         self.apply_session_model(&session, cx);
         self.replace_timeline(timeline);
         self.load_attachment_images(cx);
@@ -4079,15 +3978,6 @@ impl ChatScreen {
         // starts on its first step with nothing picked.
         self.reset_question_card(cx);
         self.refresh_session_mcp(cx);
-        // A run already going on this task got no poller while it was off
-        // screen (Started fired for an unselected task).
-        if let Some(session_id) = self
-            .selected_session
-            .clone()
-            .filter(|id| self.active_runs.contains_key(id))
-        {
-            self.start_usage_poller(session_id, cx);
-        }
         self.check_unresolved_sends(cx);
         cx.notify();
     }
@@ -4227,6 +4117,7 @@ impl ChatScreen {
         self.draft_mcp_generation += 1;
         let generation = self.draft_mcp_generation;
         let selection_generation = self.selection_generation;
+        self.draft_mcp_failed = false;
         self.call(
             async move {
                 let (servers, integrations) = tokio::join!(
@@ -4257,6 +4148,7 @@ impl ChatScreen {
                 }
                 match result {
                     Ok(rows) => {
+                        this.draft_mcp_failed = false;
                         this.set_draft_mcp_defaults(rows);
                         if this.first_send_waiting_for_mcp {
                             this.first_send_waiting_for_mcp = false;
@@ -4265,15 +4157,21 @@ impl ChatScreen {
                             }
                         }
                     }
-                    Err(message) if this.first_send_waiting_for_mcp => this.fail_new_session(
-                        UiText::context(
-                            "chat-project-integrations-load-failed",
-                            "error",
-                            message.into(),
-                        ),
-                        cx,
-                    ),
-                    Err(message) => log::debug!("mcp list failed: {message}"),
+                    Err(message) if this.first_send_waiting_for_mcp => {
+                        this.draft_mcp_failed = true;
+                        this.fail_new_session(
+                            UiText::context(
+                                "chat-project-integrations-load-failed",
+                                "error",
+                                message.into(),
+                            ),
+                            cx,
+                        );
+                    }
+                    Err(message) => {
+                        this.draft_mcp_failed = true;
+                        log::debug!("mcp list failed: {message}");
+                    }
                 }
                 cx.notify();
             },
@@ -4352,6 +4250,7 @@ impl ChatScreen {
                 .iter()
                 .filter(|server| server.enabled)
                 .count();
+            self.refresh_integrations_on_names();
             self.draft_mcp_changes
                 .retain(|change| !same_integration(&change.name, change.kind, &name, kind));
             self.draft_mcp_changes.push(DraftMcpChange {
@@ -4471,9 +4370,10 @@ impl ChatScreen {
         );
     }
 
-    /// Persist the mode for the selected task; it applies from the task's
-    /// next tool call. On the draft it is screen state, applied when the
-    /// task is created, and the next new task starts from it.
+    /// Persist the mode for the selected task through [`settings_state::SettingsStore`]
+    /// using uniform Strict CAS (`update_task_settings`) and conditional revision
+    /// retirement (`resolve_task_settings_change`). On the draft it updates
+    /// screen state and the new-task preference.
     pub(super) fn set_permission_mode(
         &mut self,
         mode: AgentPermissionMode,
@@ -4488,54 +4388,479 @@ impl ChatScreen {
             cx.notify();
             return;
         };
-        let previous = self.permission_mode;
-        self.permission_mode = mode;
-        cx.notify();
-        let backend = self.backend.clone();
-        let user_id = self.user_id.clone();
-        let target = session_id.clone();
-        self.call_semantic(
-            async move {
-                backend
-                    .call_presented::<maple_agent::agent::AgentSessionSummary>(
-                        "set_session_permission_mode",
-                        (&user_id, &target, mode),
-                    )
-                    .await
-                    .map_err(UiFailure::from)
-            },
-            cx,
-            move |this, result, cx| {
-                this.finish_permission_mode_change(&session_id, previous, result, cx);
-            },
+        let connected = !self.is_host_unavailable();
+        let supported = self.remote_supports_task_settings();
+        let effects = self.settings_store.pick_permission_mode(
+            &session_id,
+            mode,
+            motion::now(),
+            connected,
+            supported,
         );
+        self.sync_displayed_permission_mode();
+        self.execute_settings_effects(effects, cx);
+        self.schedule_mode_spinner_if_needed(&session_id, cx);
+        cx.notify();
     }
 
-    /// A refused change, such as one an older paired computer cannot make,
-    /// puts the chip back and says why.
-    fn finish_permission_mode_change(
+    pub(super) fn remote_supports_task_settings(&self) -> bool {
+        self.backend.remote_host().is_none() || self.remote_task_settings_supported != Some(false)
+    }
+
+    fn observe_remote_capability_from_incarnation(&mut self, incarnation: Option<&str>) {
+        if self.backend.remote_host().is_some() {
+            self.remote_task_settings_supported = Some(incarnation.is_some());
+        }
+    }
+
+    fn permission_chip_view(&self) -> settings_state::PermissionChipView {
+        self.settings_store.chip_view(
+            self.selected_session.as_deref(),
+            self.permission_mode,
+            motion::now(),
+            self.remote_supports_task_settings(),
+        )
+    }
+
+    pub(super) fn selected_mode_change_pending(&self) -> bool {
+        self.selected_session
+            .as_deref()
+            .is_some_and(|id| self.settings_store.is_pending(id))
+    }
+
+    pub(super) fn compacting(&self) -> bool {
+        self.selected_session
+            .as_deref()
+            .is_some_and(|id| self.compacting_sessions.contains(id))
+    }
+
+    fn reconcile_compacting_sessions(
         &mut self,
-        session_id: &str,
-        previous: AgentPermissionMode,
-        result: Result<AgentSessionSummary, UiFailure>,
+        sessions: &[maple_agent::agent::AgentCompactingActivity],
+    ) -> bool {
+        let next: HashSet<String> = sessions
+            .iter()
+            .map(|entry| entry.session_id.clone())
+            .collect();
+        if self.compacting_sessions == next {
+            return false;
+        }
+        self.compacting_sessions = next;
+        true
+    }
+
+    fn sync_displayed_permission_mode(&mut self) {
+        if self.selected_session.is_some() {
+            self.permission_mode = self.permission_chip_view().displayed_mode;
+        }
+    }
+
+    fn observe_incarnation_and_settings(
+        &mut self,
+        incarnation: Option<&str>,
+        session: Option<&AgentSessionSummary>,
         cx: &mut Context<Self>,
     ) {
-        match result {
-            Ok(session) => {
-                self.upsert_session(session, cx);
-            }
-            Err(message) => {
-                if self.selected_session.as_deref() == Some(session_id) {
-                    self.permission_mode = previous;
+        if let Some(incarnation) = incarnation {
+            let effects = self.settings_store.observe_incarnation(incarnation);
+            self.execute_settings_effects(effects, cx);
+        }
+        if let Some(session) = session {
+            self.observe_session_settings(session, cx);
+        }
+        self.sync_displayed_permission_mode();
+    }
+
+    fn observe_session_settings(&mut self, session: &AgentSessionSummary, cx: &mut Context<Self>) {
+        let effects = self.settings_store.observe_session_summary(session);
+        self.execute_settings_effects(effects, cx);
+        self.sync_displayed_permission_mode();
+    }
+
+    fn schedule_mode_spinner_if_needed(&self, task_id: &str, cx: &mut Context<Self>) {
+        let Some(due_at) = self.settings_store.spinner_due_at(task_id) else {
+            return;
+        };
+        let now = motion::now();
+        let Some(wait) = due_at.checked_duration_since(now) else {
+            return;
+        };
+        let task_id = task_id.to_owned();
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            this.update(cx, |this, cx| {
+                if this.settings_store.is_pending(&task_id) {
+                    cx.notify();
                 }
-                self.notice = Some(UiText::context(
-                    "chat-mode-failed",
-                    "message",
-                    message.into(),
-                ));
+            })
+            .ok();
+        });
+        crate::ui::task::retain(&self.bridged_tasks, task);
+    }
+
+    fn execute_settings_effects(
+        &mut self,
+        effects: Vec<settings_state::SettingsEffect>,
+        cx: &mut Context<Self>,
+    ) {
+        self.execute_settings_effects_with_error(effects, None, cx);
+    }
+
+    fn execute_settings_effects_with_error(
+        &mut self,
+        effects: Vec<settings_state::SettingsEffect>,
+        mut save_error: Option<UiText>,
+        cx: &mut Context<Self>,
+    ) {
+        use settings_state::SettingsEffect;
+        for effect in effects {
+            match effect {
+                SettingsEffect::SendUpdate(request) => {
+                    let backend = self.backend.clone();
+                    let user_id = self.user_id.clone();
+                    let task_id = request.session_id.clone();
+                    let op_id = request.operation_id.clone().unwrap_or_default();
+                    self.schedule_mode_spinner_if_needed(&task_id, cx);
+                    self.call_semantic(
+                        async move {
+                            backend
+                                .update_task_settings_presented(&user_id, request)
+                                .await
+                                .map_err(UiFailure::from)
+                        },
+                        cx,
+                        move |this, result, cx| {
+                            this.finish_task_settings_update(&task_id, &op_id, result, cx);
+                        },
+                    );
+                }
+                SettingsEffect::SendResolve(request) => {
+                    let backend = self.backend.clone();
+                    let user_id = self.user_id.clone();
+                    let task_id = request.session_id.clone();
+                    let op_id = request.operation_id.clone().unwrap_or_default();
+                    self.schedule_mode_spinner_if_needed(&task_id, cx);
+                    self.call_semantic(
+                        async move {
+                            backend
+                                .resolve_task_settings_change_presented(&user_id, request)
+                                .await
+                                .map_err(UiFailure::from)
+                        },
+                        cx,
+                        move |this, result, cx| {
+                            this.finish_task_settings_resolve(&task_id, &op_id, result, cx);
+                        },
+                    );
+                }
+                SettingsEffect::ShowConflictNotice {
+                    task_id,
+                    authoritative,
+                    ..
+                } => {
+                    if self.is_selected(&task_id) {
+                        self.notice = Some(UiText::context(
+                            "chat-mode-changed-elsewhere",
+                            "mode",
+                            UiText::key(composer::mode_label(authoritative)),
+                        ));
+                    }
+                }
+                SettingsEffect::ShowChangeNotSavedNotice {
+                    task_id,
+                    authoritative,
+                } => {
+                    if self.is_selected(&task_id) {
+                        self.notice = Some(UiText::context(
+                            "chat-mode-change-not-saved",
+                            "mode",
+                            UiText::key(composer::mode_label(authoritative)),
+                        ));
+                    }
+                }
+                SettingsEffect::ShowSaveError { task_id } => {
+                    if self.is_selected(&task_id)
+                        && let Some(inner) = save_error.take()
+                    {
+                        self.notice = Some(UiText::context("chat-mode-failed", "message", inner));
+                    }
+                }
+                SettingsEffect::ShowDisconnectedNotice => {
+                    self.notice = Some(UiText::key("chat-mode-pick-dropped"));
+                }
+                SettingsEffect::ShowUnsupportedRemoteHostNotice => {
+                    self.notice = Some(UiText::key(
+                        "runtime-error-remote-task-settings-unsupported",
+                    ));
+                }
+                SettingsEffect::NeedSnapshot { task_id } => {
+                    if self.is_selected(&task_id) && !self.is_host_unavailable() {
+                        self.reload_timeline(&task_id, cx);
+                    }
+                }
+            }
+        }
+        self.sync_displayed_permission_mode();
+    }
+
+    fn finish_task_settings_update(
+        &mut self,
+        task_id: &str,
+        operation_id: &str,
+        result: Result<maple_agent::agent::AgentUpdateTaskSettingsResult, UiFailure>,
+        cx: &mut Context<Self>,
+    ) {
+        let connected = !self.is_host_unavailable();
+        match result {
+            Ok(maple_agent::agent::AgentUpdateTaskSettingsResult::Applied {
+                snapshot,
+                session,
+            }) => {
+                let effects = self.settings_store.on_update_applied(
+                    task_id,
+                    operation_id,
+                    snapshot,
+                    motion::now(),
+                    connected,
+                );
+                self.upsert_session(session, cx);
+                self.execute_settings_effects(effects, cx);
+            }
+            Ok(maple_agent::agent::AgentUpdateTaskSettingsResult::Conflict {
+                reason,
+                current,
+                session,
+            }) => {
+                let effects =
+                    self.settings_store
+                        .on_update_conflict(task_id, operation_id, reason, current);
+                self.upsert_session(session, cx);
+                self.execute_settings_effects(effects, cx);
+            }
+            Err(failure) => {
+                let code = failure.host_code();
+                if matches!(
+                    code,
+                    Some("remote-update-required" | "remote-task-settings-unsupported")
+                ) {
+                    self.remote_task_settings_supported = Some(false);
+                }
+                let uncertain = matches!(
+                    code,
+                    Some(
+                        "settings-sync-timeout"
+                            | "host-disconnected"
+                            | "host-disconnected-current"
+                            | "host-disconnected-retry"
+                            | "host-disconnected-before-send"
+                            | "remote-task-settings-unconfirmed"
+                    )
+                ) || matches!(failure, UiFailure::Cancelled(_));
+                if uncertain {
+                    let effects =
+                        self.settings_store
+                            .on_update_uncertain(task_id, operation_id, connected);
+                    self.execute_settings_effects(effects, cx);
+                } else {
+                    let rendered: UiText = failure.into();
+                    let effects = self
+                        .settings_store
+                        .on_update_failed_definite(task_id, operation_id);
+                    self.execute_settings_effects_with_error(effects, Some(rendered), cx);
+                }
             }
         }
         cx.notify();
+    }
+
+    fn finish_task_settings_resolve(
+        &mut self,
+        task_id: &str,
+        operation_id: &str,
+        result: Result<maple_agent::agent::AgentResolveTaskSettingsResult, UiFailure>,
+        cx: &mut Context<Self>,
+    ) {
+        let connected = !self.is_host_unavailable();
+        match result {
+            Ok(resolved) => {
+                let session = resolved.session.clone();
+                let effects = self.settings_store.on_resolve_result(
+                    task_id,
+                    operation_id,
+                    resolved,
+                    motion::now(),
+                    connected,
+                );
+                self.upsert_session(session, cx);
+                self.execute_settings_effects(effects, cx);
+            }
+            Err(failure) => {
+                if matches!(
+                    failure.host_code(),
+                    Some("remote-update-required" | "remote-task-settings-unsupported")
+                ) {
+                    self.remote_task_settings_supported = Some(false);
+                }
+                self.settings_store.on_resolve_failed(task_id, operation_id);
+                // Schedule an automatic retry so conditional retirement never wedges.
+                let delay = recovery::RecoverySupervisor::retry_delay(0, 1);
+                let task = cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(delay).await;
+                    this.update(cx, |this, cx| {
+                        if !this.is_host_unavailable()
+                            && this.settings_store.has_waiting_resolutions()
+                        {
+                            let effects = this.settings_store.flush_pending_resolutions();
+                            this.execute_settings_effects(effects, cx);
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                });
+                crate::ui::task::retain(&self.bridged_tasks, task);
+            }
+        }
+        cx.notify();
+    }
+
+    fn composer_inputs_for_text(&self, text: &str) -> composer_policy::ComposerInputs {
+        let trimmed = text.trim();
+        let palette = self.slash_palette_command(trimmed);
+        let draft_kind = composer_policy::classify_draft_text(
+            text,
+            self.btw.is_some(),
+            palette.as_deref(),
+            |name| self.is_skill_command(name),
+        );
+        let active_run_id = self
+            .selected_session
+            .as_ref()
+            .and_then(|id| self.active_runs.get(id))
+            .cloned();
+        composer_policy::ComposerInputs {
+            selected_session: self.selected_session.clone(),
+            active_run_id,
+            draft_generation: self.composer_view.draft_generation,
+            draft_kind,
+            has_text: !trimmed.is_empty(),
+            has_attachments: !self.draft_attachments.is_empty(),
+            attachments_ready: self.draft_attachments.iter().all(DraftAttachment::ready),
+            side_thread_open: self.btw.is_some(),
+            editing_queue_id: self.queue_edit.as_ref().map(|edit| edit.queue_id.clone()),
+            steer_active_run_messages: self.steer_active_run_messages,
+            audio_transcription_available: self.audio_caps.transcription,
+            recording: self.recording,
+            recording_op_id: self
+                .composer_view
+                .dictation_session
+                .as_ref()
+                .map(|session| session.op_id),
+            recording_starting: self.recording_starting,
+            transcribing: self.transcribing,
+            loading_session: self.loading_session.is_some(),
+            host_unavailable: self.is_host_unavailable(),
+            booting: self.booting,
+            session_setup_pending: self.session_setup_pending,
+            send_pending: self.send_pending(),
+            is_compacting: self.compacting(),
+            thinking_saving: self.thinking_saving,
+            mode_change_pending: self.selected_mode_change_pending(),
+            remote_task_settings_unsupported: !self.remote_supports_task_settings(),
+            has_pending_question: self.current_question().is_some(),
+        }
+    }
+
+    fn derived_composer_controls(&self, cx: &gpui::App) -> composer_policy::ComposerControls {
+        let text = self
+            .composer
+            .as_ref()
+            .map(|input| input.read(cx).text())
+            .unwrap_or_default();
+        composer_policy::derive_controls(&self.composer_inputs_for_text(&text))
+    }
+
+    fn derived_composer_controls_without_app(&self) -> composer_policy::ComposerControls {
+        let text = if self.composer_has_text { "x" } else { "" };
+        composer_policy::derive_controls(&self.composer_inputs_for_text(text))
+    }
+
+    pub(super) fn sync_composer_placeholder(&mut self, cx: &mut Context<Self>) {
+        let key = self.derived_composer_controls(cx).placeholder_key;
+        self.sync_composer_placeholder_key(key, cx);
+    }
+
+    pub(super) fn sync_composer_placeholder_key(
+        &mut self,
+        key: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(composer) = self.composer.clone() {
+            composer.update(cx, |input, cx| input.set_placeholder_key(key, cx));
+        }
+    }
+
+    pub(super) fn is_host_unavailable(&self) -> bool {
+        self.host_recovery.unavailable || self.recovery.is_unavailable()
+    }
+
+    fn sync_host_recovery_from_supervisor(&mut self) {
+        self.host_recovery.epoch = self.recovery.epoch();
+        self.host_recovery.unavailable = self.recovery.is_unavailable();
+        self.host_recovery.ended = self.recovery.is_terminal_ended();
+        self.host_recovery.store_maintenance = self.recovery.store_maintenance();
+    }
+
+    fn execute_recovery_actions(
+        &mut self,
+        actions: Vec<recovery::RecoveryAction>,
+        cx: &mut Context<Self>,
+    ) {
+        use recovery::RecoveryAction;
+        for action in actions {
+            match action {
+                RecoveryAction::StartRecoverySnapshot => {
+                    self.recover_host(cx);
+                }
+                RecoveryAction::ScheduleRetryAfter(delay) => {
+                    let epoch = self.recovery.epoch();
+                    let task = cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(delay).await;
+                        this.update(cx, |this, cx| {
+                            if this.recovery.epoch() != epoch {
+                                return;
+                            }
+                            let now = std::time::Instant::now();
+                            let follow_ups = this.recovery.on_tick(
+                                now,
+                                this.navigation_only,
+                                this.navigation_ready,
+                                this.settings_store.has_waiting_resolutions(),
+                                this.unresolved_sends
+                                    .values()
+                                    .any(UnresolvedSend::awaiting_receipt),
+                            );
+                            this.execute_recovery_actions(follow_ups, cx);
+                            cx.notify();
+                        })
+                        .ok();
+                    });
+                    crate::ui::task::retain(&self.bridged_tasks, task);
+                }
+                RecoveryAction::ReconcileSettings => {
+                    let effects = self.settings_store.flush_pending_resolutions();
+                    self.execute_settings_effects(effects, cx);
+                }
+                RecoveryAction::CheckUnresolvedSends => {
+                    self.check_unresolved_sends(cx);
+                }
+                RecoveryAction::DispatchPreparedUploads => {
+                    self.dispatch_prepared_uploads(cx);
+                }
+                RecoveryAction::RefreshRoots => {
+                    self.refresh_roots(cx);
+                }
+            }
+        }
     }
 
     fn toggle_composer_expanded(&mut self, cx: &mut Context<Self>) {
@@ -5305,134 +5630,111 @@ impl ChatScreen {
             return;
         };
         let text = composer.read(cx).text();
-        self.send_text(text, cx);
+        self.send_text_with_trigger(text, composer_policy::SubmitTrigger::PrimaryButton, cx);
     }
 
     /// Send the given text; used by the composer Enter hook, which hands
     /// over the text and leaves the input to the send path.
     fn send_text(&mut self, text: String, cx: &mut Context<Self>) {
-        self.send_text_with(text, false, cx);
+        self.send_text_with_trigger(text, composer_policy::SubmitTrigger::Enter, cx);
     }
 
     /// Ctrl/Cmd+Enter: send into the active run instead of behind it.
     /// With no run active this is a plain send.
     fn steer_text(&mut self, text: String, cx: &mut Context<Self>) {
-        self.send_text_with(text, true, cx);
+        self.send_text_with_trigger(text, composer_policy::SubmitTrigger::SteerShortcut, cx);
     }
 
-    fn send_text_with(&mut self, text: String, steer: bool, cx: &mut Context<Self>) {
-        // The previous task stays visible until the requested snapshot lands.
-        // An inline indicator must not let Enter send into that previous task.
-        if self.loading_session.is_some() {
-            return;
+    fn send_text_with_trigger(
+        &mut self,
+        text: String,
+        trigger: composer_policy::SubmitTrigger,
+        cx: &mut Context<Self>,
+    ) {
+        use composer_policy::{SubmitDecision, resolve_submit};
+
+        // A catalog would drop the reply's transcript rows. Leave it first
+        // before deriving submit policy so startup/runtime gates apply cleanly.
+        if self.loading_session.is_none() && !self.is_host_unavailable() {
+            self.leave_catalog(cx);
         }
-        // The header's spinner or banner already says why, and the text
-        // stays in the composer for the user to send afterwards.
-        if self.host_recovery.unavailable {
-            return;
-        }
-        if self.thinking_saving {
-            self.notice = Some(UiText::key("chat-thinking-still-saving"));
-            cx.notify();
-            return;
-        }
-        // A catalog would drop the reply's transcript rows. Leave it first;
-        // the existing startup gate holds the send while its runtime warms.
-        self.leave_catalog(cx);
-        if self.booting {
-            self.notice = Some(UiText::key("chat-runtime-starting"));
-            cx.notify();
-            return;
-        }
-        // With no task the first send creates one and runs there. One
-        // create at a time: while it is in flight the composer shows it
-        // and keeps the text; Enter changes nothing.
+
+        let inputs = self.composer_inputs_for_text(&text);
+        let palette = self.slash_palette_command(text.trim());
+        let decision = resolve_submit(&inputs, trigger, &text, palette.as_deref(), |name| {
+            self.is_skill_command(name)
+        });
         let session_id = self.selected_session.clone();
-        if session_id.is_none() && self.session_setup_pending {
-            self.notice = Some(UiText::key("chat-task-creating"));
-            cx.notify();
-            return;
-        }
-        // A side question never touches the run, so it is allowed while the
-        // run waits on a question. While the side thread is open every plain
-        // message goes to it; `/btw` still works and other commands run.
-        let side_question = match text.trim().strip_prefix("/btw") {
-            Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => {
-                Some(rest.trim())
-            }
-            _ if self.btw.is_some() && !text.trim().starts_with('/') => Some(text.trim()),
-            _ => None,
-        };
-        if let Some(question) = side_question {
-            self.slash_selected = None;
-            if let Some(composer) = self.composer.clone() {
-                composer.update(cx, |input, cx| input.clear(cx));
-            }
-            match session_id {
-                Some(session_id) => self.ask_side_question(&session_id, question, cx),
-                None if question.is_empty() => {
-                    self.notice = Some(UiText::key("chat-btw-question"));
+
+        match decision {
+            SubmitDecision::Blocked(reason) => {
+                if let Some(key) = reason.notice_key() {
+                    self.notice = Some(UiText::key(key));
+                    if matches!(
+                        reason,
+                        composer_policy::SubmitBlockedReason::AttachmentsPreparing
+                    ) && let Some(composer) = self.composer.clone()
+                    {
+                        composer.update(cx, |input, cx| input.set_text(&text, cx));
+                    }
                     cx.notify();
                 }
-                None => {
-                    self.create_for_first_send(FirstSend::SideQuestion(question.to_string()), cx)
+            }
+            SubmitDecision::RedirectToQuestion => {
+                self.notice = Some(UiText::key("chat-answer-first"));
+                self.question_collapsed = false;
+                self.question_focus_pending = true;
+                cx.notify();
+            }
+            SubmitDecision::AskSideQuestion { question } => {
+                self.slash_selected = None;
+                if let Some(composer) = self.composer.clone() {
+                    composer.update(cx, |input, cx| input.clear(cx));
+                }
+                match session_id {
+                    Some(session_id) => self.ask_side_question(&session_id, &question, cx),
+                    None => self.create_for_first_send(FirstSend::SideQuestion(question), cx),
                 }
             }
-            return;
-        }
-        if self.current_question().is_some() {
-            // The run is blocked on the question; sending here would queue a
-            // message nobody reads and look like a stall.
-            self.notice = Some(UiText::key("chat-answer-first"));
-            self.question_collapsed = false;
-            self.question_focus_pending = true;
-            cx.notify();
-            return;
-        }
-        if text.trim().is_empty() && self.draft_attachments.is_empty() {
-            return;
-        }
-        if !self.draft_attachments.iter().all(DraftAttachment::ready) {
-            // The stable copy is still being prepared; keep the text for the retry.
-            self.notice = Some(UiText::key("chat-files-preparing"));
-            if let Some(composer) = self.composer.clone() {
-                composer.update(cx, |input, cx| input.set_text(&text, cx));
+            SubmitDecision::RunCommand {
+                command_text,
+                from_palette,
+            } => {
+                let first_send = session_id.is_none()
+                    && Self::parse_command(&command_text)
+                        .is_some_and(|(name, _)| self.command_needs_task(name));
+                self.slash_selected = None;
+                if (from_palette || !first_send)
+                    && let Some(composer) = self.composer.clone()
+                {
+                    composer.update(cx, |input, cx| input.clear(cx));
+                }
+                self.try_command(session_id.as_deref(), &command_text, cx);
             }
-            cx.notify();
-            return;
-        }
-        // Enter on an open palette runs the highlighted command instead of
-        // sending the partial token.
-        if let Some(command) = self.slash_palette_command(text.trim()) {
-            self.slash_selected = None;
-            if let Some(composer) = self.composer.clone() {
-                composer.update(cx, |input, cx| input.clear(cx));
+            SubmitDecision::EditQueued {
+                queue_id,
+                text,
+                steer,
+            } => {
+                if let Some(session_id) = session_id {
+                    let action = if steer {
+                        maple_agent::agent::MessageAction::SteerQueued {
+                            queue_id,
+                            run_id: self.active_runs.get(&session_id).cloned(),
+                        }
+                    } else {
+                        maple_agent::agent::MessageAction::EditQueued { queue_id }
+                    };
+                    self.send_to_session_with_action(&session_id, text, action, cx);
+                }
             }
-            self.try_command(session_id.as_deref(), &format!("/{command}"), cx);
-            return;
-        }
-        // A command that acts on a task becomes the draft's first send and,
-        // like a message, stays on show until it runs (or is refused).
-        // Clearing it would let whatever is typed during the create go out
-        // in its place.
-        let first_send = session_id.is_none()
-            && Self::parse_command(text.trim())
-                .is_some_and(|(name, _)| self.command_needs_task(name));
-        if self.try_command(session_id.as_deref(), text.trim(), cx) {
-            // Commands never echo into the transcript; drop the typed text
-            // so the palette cannot survive the execution.
-            self.slash_selected = None;
-            if !first_send && let Some(composer) = self.composer.clone() {
-                composer.update(cx, |input, cx| input.clear(cx));
-            }
-            return;
-        }
-        match session_id {
-            Some(session_id) => {
-                let queue_id = self.queue_edit.as_ref().map(|edit| edit.queue_id.clone());
-                self.send_to_session(&session_id, text, steer, queue_id, cx);
-            }
-            None => self.create_for_first_send(FirstSend::Message { text, steer }, cx),
+            SubmitDecision::SendMessage { text, steer } => match session_id {
+                Some(session_id) => {
+                    let action = self.message_action_for_session(&session_id, steer);
+                    self.send_to_session_with_action(&session_id, text, action, cx);
+                }
+                None => self.create_for_first_send(FirstSend::Message { text, steer }, cx),
+            },
         }
     }
 
@@ -5611,12 +5913,52 @@ impl ChatScreen {
                 let Some(session_id) = session_id else {
                     return true;
                 };
+                let expected_settings = match self
+                    .settings_store
+                    .send_gate(&session_id, self.remote_supports_task_settings())
+                {
+                    settings_state::SendSettingsGate::Ready(precondition) => Some(precondition),
+                    settings_state::SendSettingsGate::PendingChange => {
+                        self.notice = Some(UiText::key("chat-mode-wait-before-send"));
+                        cx.notify();
+                        return true;
+                    }
+                    settings_state::SendSettingsGate::UnsupportedRemoteHost => {
+                        self.notice = Some(UiText::key(
+                            "runtime-error-remote-task-settings-unsupported",
+                        ));
+                        cx.notify();
+                        return true;
+                    }
+                    settings_state::SendSettingsGate::UnconfirmedSnapshot => {
+                        if self.backend.remote_host().is_some() {
+                            self.notice = Some(UiText::key(
+                                "runtime-error-remote-task-settings-unconfirmed",
+                            ));
+                            cx.notify();
+                            return true;
+                        }
+                        None
+                    }
+                };
+                // Capture immutable originating task context at submit time so
+                // switching tasks while `resolve_slash_command` runs never steals
+                // the newly selected task's model, attachments, or composer.
+                let captured_attachments = std::mem::take(&mut self.draft_attachments);
+                let skill_intent = action_intents::SkillIntent {
+                    origin_session: session_id.clone(),
+                    invocation: text.to_string(),
+                    attachments: captured_attachments,
+                    model: self.selected_model.clone(),
+                    vision_capable: self.selected_model_supports_vision(),
+                    context_limit: self.selected_model_context_window(),
+                    expected_settings,
+                };
                 let backend = self.backend.clone();
                 let user_id = self.user_id.clone();
                 let working_dir = self.project_root.clone();
                 let command = name.to_string();
                 let arguments = args.to_string();
-                let invocation = text.to_string();
                 self.notice = Some(UiText::key("chat-skill-loading"));
                 cx.notify();
                 self.call_semantic(
@@ -5633,13 +5975,23 @@ impl ChatScreen {
                     move |this, result, cx| match result {
                         Ok(Some(prompt)) => {
                             this.notice = None;
-                            this.send_resolved_skill(&session_id, &invocation, prompt, cx);
+                            this.send_resolved_skill(skill_intent, prompt, cx);
                         }
                         Ok(None) => {
+                            if this.is_selected(&skill_intent.origin_session)
+                                && this.draft_attachments.is_empty()
+                            {
+                                this.draft_attachments = skill_intent.attachments;
+                            }
                             this.notice = Some(UiText::key("chat-skill-removed"));
                             cx.notify();
                         }
                         Err(message) => {
+                            if this.is_selected(&skill_intent.origin_session)
+                                && this.draft_attachments.is_empty()
+                            {
+                                this.draft_attachments = skill_intent.attachments;
+                            }
                             this.notice = Some(message.into());
                             cx.notify();
                         }
@@ -5650,21 +6002,37 @@ impl ChatScreen {
         }
     }
 
-    /// Skill expansion can finish after another message starts admission. Its
-    /// invocation has already left the composer, so retain it explicitly when
-    /// dispatch is refused, without replaying it or replacing a newer draft.
+    /// Skill expansion can finish after the user switches tasks or another
+    /// message starts admission. Uses the immutable [`SkillIntent`] captured
+    /// at submit time so it never reads or clears another task's composer.
     fn send_resolved_skill(
         &mut self,
-        session_id: &str,
-        invocation: &str,
+        skill: action_intents::SkillIntent<DraftAttachment>,
         prompt: String,
         cx: &mut Context<Self>,
     ) {
-        if self.send_to_session(session_id, prompt, false, None, cx) {
+        let origin_session = skill.origin_session.clone();
+        let invocation = skill.invocation.clone();
+        let attachments_backup = skill.attachments.clone();
+        let run_active = self.active_runs.contains_key(&origin_session);
+        let active_run_id = self.active_runs.get(&origin_session).cloned();
+        let send_id = uuid::Uuid::new_v4().to_string();
+        let intent = skill.into_action_intent(
+            send_id,
+            prompt,
+            run_active,
+            self.steer_active_run_messages,
+            active_run_id,
+        );
+        if self.dispatch_action_intent(intent, false, cx) {
             return;
         }
-        self.remember_prompt(invocation);
-        let restored = self.is_selected(session_id) && self.fill_empty_composer(invocation, cx);
+        self.remember_prompt(&invocation);
+        let restored =
+            self.is_selected(&origin_session) && self.fill_empty_composer(&invocation, cx);
+        if restored && self.draft_attachments.is_empty() {
+            self.draft_attachments = attachments_backup;
+        }
         self.notice = Some(if restored {
             UiText::key("chat-skill-send-restored")
         } else {
@@ -5673,24 +6041,122 @@ impl ChatScreen {
         cx.notify();
     }
 
-    /// Dispatch a message. While a run is active the runtime queues it
-    /// behind the run, or with `steer` injects it into the run. `queue_id`
-    /// names an already queued chip to send in place of new text.
-    fn send_to_session(
+    fn message_action_for_session(
+        &self,
+        session_id: &str,
+        explicit_steer: bool,
+    ) -> maple_agent::agent::MessageAction {
+        if let Some(run_id) = self.active_runs.get(session_id) {
+            if explicit_steer || self.steer_active_run_messages {
+                maple_agent::agent::MessageAction::Steer {
+                    run_id: Some(run_id.clone()),
+                }
+            } else {
+                maple_agent::agent::MessageAction::Enqueue
+            }
+        } else {
+            maple_agent::agent::MessageAction::Send
+        }
+    }
+
+    /// Dispatch a message using an explicit [`MessageAction`] and uniform
+    /// Strict CAS settings precondition.
+    pub(super) fn send_to_session_with_action(
         &mut self,
         session_id: &str,
         text: String,
-        steer: bool,
-        queue_id: Option<String>,
+        action: maple_agent::agent::MessageAction,
         cx: &mut Context<Self>,
     ) -> bool {
-        if queue_id.is_none()
-            && !self.draft_attachments.is_empty()
+        let expected_settings = match self
+            .settings_store
+            .send_gate(session_id, self.remote_supports_task_settings())
+        {
+            settings_state::SendSettingsGate::Ready(precondition) => Some(precondition),
+            settings_state::SendSettingsGate::PendingChange => {
+                self.notice = Some(UiText::key("chat-mode-wait-before-send"));
+                cx.notify();
+                return false;
+            }
+            settings_state::SendSettingsGate::UnsupportedRemoteHost => {
+                self.notice = Some(UiText::key(
+                    "runtime-error-remote-task-settings-unsupported",
+                ));
+                cx.notify();
+                return false;
+            }
+            settings_state::SendSettingsGate::UnconfirmedSnapshot => {
+                if self.backend.remote_host().is_some() {
+                    self.notice = Some(UiText::key(
+                        "runtime-error-remote-task-settings-unconfirmed",
+                    ));
+                    cx.notify();
+                    return false;
+                }
+                None
+            }
+        };
+
+        let is_queued_ref = matches!(
+            action,
+            maple_agent::agent::MessageAction::EditQueued { .. }
+                | maple_agent::agent::MessageAction::SteerQueued { .. }
+        );
+        let editing_queue = match &action {
+            maple_agent::agent::MessageAction::EditQueued { queue_id }
+            | maple_agent::agent::MessageAction::SteerQueued { queue_id, .. } => self
+                .queue_edit
+                .as_ref()
+                .filter(|edit| &edit.queue_id == queue_id)
+                .map(|edit| action_intents::QueueEditRestore {
+                    queue_id: edit.queue_id.clone(),
+                    stashed_draft: edit.draft.clone(),
+                }),
+            _ => None,
+        };
+        let from_composer = !is_queued_ref || editing_queue.is_some();
+        let drafts = if is_queued_ref {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.draft_attachments)
+        };
+        let intent = action_intents::ActionIntent {
+            send_id: uuid::Uuid::new_v4().to_string(),
+            origin_session: session_id.to_owned(),
+            text,
+            attachments: drafts,
+            model: self.selected_model.clone(),
+            vision_capable: self.selected_model_supports_vision(),
+            context_limit: self.selected_model_context_window(),
+            action,
+            expected_settings,
+            from_composer,
+            queue_edit_restore: editing_queue,
+        };
+        self.dispatch_action_intent(intent, true, cx)
+    }
+
+    /// Dispatch an immutable [`action_intents::ActionIntent`] strictly against
+    /// `intent.origin_session` without reading another task's composer state.
+    fn dispatch_action_intent(
+        &mut self,
+        mut intent: action_intents::ActionIntent<DraftAttachment>,
+        clear_active_composer: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let session_id = intent.origin_session.clone();
+        if !intent.attachments.is_empty()
             && self
                 .attachment_uploads
                 .values()
                 .any(|upload| upload.session == session_id && !upload.fence.handed_off())
         {
+            if clear_active_composer
+                && self.is_selected(&session_id)
+                && self.draft_attachments.is_empty()
+            {
+                self.draft_attachments = intent.attachments;
+            }
             self.notice = Some(UiText::key("chat-wait-upload"));
             cx.notify();
             return false;
@@ -5698,10 +6164,14 @@ impl ChatScreen {
         if self
             .sending_previews
             .values()
-            .any(|send| send.session.as_deref() == Some(session_id) && send.admitting())
+            .any(|send| send.session.as_deref() == Some(session_id.as_str()) && send.admitting())
         {
-            // One admission at a time. Text typed after the click stays in
-            // the composer rather than racing the first run's admission.
+            if clear_active_composer
+                && self.is_selected(&session_id)
+                && self.draft_attachments.is_empty()
+            {
+                self.draft_attachments = intent.attachments;
+            }
             cx.notify();
             return false;
         }
@@ -5710,72 +6180,50 @@ impl ChatScreen {
             .values()
             .any(|send| send.session == session_id && send.awaiting_receipt())
         {
+            if clear_active_composer
+                && self.is_selected(&session_id)
+                && self.draft_attachments.is_empty()
+            {
+                self.draft_attachments = intent.attachments;
+            }
             self.notice = Some(UiText::key("chat-checking-send"));
             self.check_unresolved_sends(cx);
             cx.notify();
             return false;
         }
-        let send_id = uuid::Uuid::new_v4().to_string();
-        let session_id = session_id.to_string();
+        let send_id = intent.send_id.clone();
         let backend = self.backend.clone();
         let user_id = self.user_id.clone();
-        let model = self.selected_model.clone();
-        let vision_capable = self.selected_model_supports_vision();
-        let context_limit = self.selected_model_context_window();
         let run_active = self.active_runs.contains_key(&session_id);
-        // A queued chip keeps its own attachments; new files stay staged.
-        let mut drafts = if queue_id.is_some() {
-            Vec::new()
-        } else {
-            std::mem::take(&mut self.draft_attachments)
-        };
-        for draft in &mut drafts {
+        for draft in &mut intent.attachments {
             draft.prepare_upload_for(&session_id);
         }
-        let editing = self
-            .queue_edit
-            .as_ref()
-            .is_some_and(|edit| Some(&edit.queue_id) == queue_id.as_ref());
-        let mut request = AgentSendMessageRequest {
-            session_id: session_id.clone(),
-            // A steer identifies the queued item atomically. A fetched preview
-            // must never overwrite another client's intervening queue edit.
-            text: if queue_id.is_some() && !editing {
-                String::new()
-            } else {
-                text.clone()
-            },
-            model,
-            context_limit,
-            vision_capable,
-            // Only new messages follow the viewing computer's default. A
-            // queue edit keeps its place unless steering was explicit. The
-            // selected local or remote backend forwards this same request.
-            steer: (steer || (run_active && queue_id.is_none() && self.steer_active_run_messages))
-                && (run_active || queue_id.is_some()),
-            queue_id,
-            attachments: Vec::new(),
-            expected_settings: None,
-            action: None,
-        };
+        let mut drafts = std::mem::take(&mut intent.attachments);
+        let editing = intent.queue_edit_restore.is_some();
+        let from_composer = intent.from_composer;
+        let text = intent.text.clone();
+        let queue_edit_restore = intent.queue_edit_restore.clone();
+        let mut request = intent.to_send_request(Vec::new());
         self.notice = None;
 
-        let from_composer = request.queue_id.is_none() || editing;
-        if from_composer {
+        if clear_active_composer && from_composer {
             self.remember_prompt(&text);
-            // Clear the composer at dispatch so no entry path can leave the
-            // sent text behind; a failed send restores it below.
             self.clear_composer_for_send(cx);
+            self.composer_view.send_launched = Some(motion::now());
+            self.composer_view.draft_generation =
+                self.composer_view.draft_generation.wrapping_add(1);
         }
-        if editing {
+        if clear_active_composer && editing {
             // The edit is on its way; give the stashed draft back.
             self.finish_queue_edit(cx);
         }
         // Sending closes any open menu.
         self.popup.close(cx);
-        self.list_state.scroll_to_end();
-        if !run_active {
-            self.awaiting_first_token = true;
+        if self.is_selected(&session_id) {
+            self.list_state.scroll_to_end();
+            if !run_active {
+                self.awaiting_first_token = true;
+            }
         }
         let preview = sending::SendPreview::new(Some(session_id.clone()), &text, &drafts)
             .capture_timeline(&self.timeline);
@@ -5800,6 +6248,7 @@ impl ChatScreen {
             text: text.clone(),
             attachments: drafts.clone(),
             from_composer,
+            queue_edit_restore: queue_edit_restore.clone(),
         };
         let (upload_fence, progress) = self.begin_uploads(&send_id, &session_id, &drafts, cx);
         if drafts.is_empty() {
@@ -5840,6 +6289,7 @@ impl ChatScreen {
                         text,
                         attachments: drafts,
                         from_composer,
+                        queue_edit_restore,
                     },
                     result,
                     request,
@@ -5893,8 +6343,7 @@ impl ChatScreen {
     }
 
     fn check_unresolved_sends(&mut self, cx: &mut Context<Self>) {
-        if self.checking_sends || self.unresolved_sends.is_empty() || self.host_recovery.unavailable
-        {
+        if self.checking_sends || self.unresolved_sends.is_empty() || self.is_host_unavailable() {
             return;
         }
         self.checking_sends = true;
@@ -5914,10 +6363,7 @@ impl ChatScreen {
                     }
                     let result = tokio::time::timeout(
                         std::time::Duration::from_secs(40),
-                        backend.call_presented::<crate::host::receipts::Outcome>(
-                            "send_outcome",
-                            id.clone(),
-                        ),
+                        backend.resolve_send_presented(id.clone()),
                     )
                     .await;
                     results.push((id, result.ok().and_then(Result::ok)));
@@ -5948,59 +6394,133 @@ impl ChatScreen {
         self.dispatch_prepared_uploads(cx);
     }
 
+    fn handle_rejected_send(
+        &mut self,
+        send_id: &str,
+        send: UnresolvedSend,
+        _reason: maple_agent::agent::SendRejectionReason,
+        current: maple_agent::agent::TaskSettingsSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        let mode = current.settings.permission_mode;
+        let effects = self.settings_store.observe_snapshot(&send.session, current);
+        self.execute_settings_effects(effects, cx);
+        self.sync_displayed_permission_mode();
+
+        let composer_empty = self
+            .composer
+            .as_ref()
+            .is_some_and(|c| c.read(cx).text_ref().trim().is_empty());
+        let plan = action_intents::plan_draft_restoration(
+            send.from_composer,
+            self.selected_session.as_deref(),
+            &send.session,
+            composer_empty,
+            self.draft_attachments.is_empty(),
+        );
+        let mode_text = tr(composer::mode_label(mode)).to_string();
+        match plan {
+            action_intents::DraftRestorationPlan::DiscardNotFromComposer => {
+                self.unresolved_sends.remove(send_id);
+                self.notice = Some(UiText::message(
+                    "chat-send-mode-changed-retained",
+                    [("mode", mode_text.into())],
+                ));
+            }
+            action_intents::DraftRestorationPlan::RestoreIntoComposer => {
+                self.unresolved_sends.remove(send_id);
+                if let Some(edit) = send.queue_edit_restore {
+                    self.restore_queue_edit(edit, &send.text, cx);
+                } else {
+                    if let Some(composer) = self.composer.clone() {
+                        composer.update(cx, |input, cx| input.set_text(&send.text, cx));
+                    }
+                    self.draft_attachments = send.attachments;
+                }
+                self.notice = Some(UiText::message(
+                    "chat-send-mode-changed-restored",
+                    [("mode", mode_text.into())],
+                ));
+            }
+            action_intents::DraftRestorationPlan::KeepRetained => {
+                self.unresolved_sends.insert(send_id.to_owned(), send);
+                self.notice = Some(UiText::message(
+                    "chat-send-mode-changed-retained",
+                    [("mode", mode_text.into())],
+                ));
+            }
+        }
+    }
+
     fn apply_send_receipt_result(
         &mut self,
         id: &str,
         outcome: Option<crate::host::receipts::Outcome>,
         cx: &mut Context<Self>,
     ) {
-        use crate::host::receipts::Outcome;
+        use action_intents::{DecodedSendOutcome, DraftRestorationPlan, decode_receipt_outcome};
+
         let Some(send) = self.unresolved_sends.get_mut(id) else {
             return;
         };
         if outcome.is_some() {
             send.outcome = outcome.clone();
         }
-        match outcome {
-            Some(Outcome::Finished(Ok(_))) => {
+        match decode_receipt_outcome(outcome) {
+            DecodedSendOutcome::Admitted { .. } => {
                 self.unresolved_sends.remove(id);
                 self.notice = Some(UiText::key("chat-host-received"));
             }
-            Some(Outcome::Missing | Outcome::Interrupted | Outcome::Finished(Err(_))) => {
+            DecodedSendOutcome::Rejected { reason, current } => {
+                let Some(send) = self.unresolved_sends.remove(id) else {
+                    return;
+                };
+                self.handle_rejected_send(id, send, reason, current, cx);
+            }
+            DecodedSendOutcome::DefiniteFailure { interrupted, .. } => {
                 let Some(send) = self.unresolved_sends.get(id) else {
                     return;
                 };
-                // Never overwrite text typed since the uncertain send,
-                // or restore a draft into another task/computer.
-                if !send.from_composer {
-                    self.unresolved_sends.remove(id);
-                    return;
-                }
-                let empty = self
+                let composer_empty = self
                     .composer
                     .as_ref()
-                    .is_some_and(|c| c.read(cx).text_ref().trim().is_empty())
-                    && self.draft_attachments.is_empty();
-                if self.selected_session.as_deref() == Some(&send.session) && empty {
-                    let send = self.unresolved_sends.remove(id).unwrap();
-                    if let Some(composer) = self.composer.clone() {
-                        composer.update(cx, |input, cx| input.set_text(&send.text, cx));
+                    .is_some_and(|c| c.read(cx).text_ref().trim().is_empty());
+                match action_intents::plan_draft_restoration(
+                    send.from_composer,
+                    self.selected_session.as_deref(),
+                    &send.session,
+                    composer_empty,
+                    self.draft_attachments.is_empty(),
+                ) {
+                    DraftRestorationPlan::DiscardNotFromComposer => {
+                        self.unresolved_sends.remove(id);
                     }
-                    self.draft_attachments = send.attachments;
-                    self.notice = Some(if matches!(outcome, Some(Outcome::Interrupted)) {
-                        UiText::key("chat-send-interrupted-restored")
-                    } else {
-                        UiText::key("chat-send-failed-restored")
-                    });
-                } else {
-                    self.notice = Some(if matches!(outcome, Some(Outcome::Interrupted)) {
-                        UiText::key("chat-send-interrupted-retained")
-                    } else {
-                        UiText::key("chat-send-failed-retained")
-                    });
+                    DraftRestorationPlan::RestoreIntoComposer => {
+                        let send = self.unresolved_sends.remove(id).unwrap();
+                        if let Some(edit) = send.queue_edit_restore {
+                            self.restore_queue_edit(edit, &send.text, cx);
+                        } else {
+                            if let Some(composer) = self.composer.clone() {
+                                composer.update(cx, |input, cx| input.set_text(&send.text, cx));
+                            }
+                            self.draft_attachments = send.attachments;
+                        }
+                        self.notice = Some(if interrupted {
+                            UiText::key("chat-send-interrupted-restored")
+                        } else {
+                            UiText::key("chat-send-failed-restored")
+                        });
+                    }
+                    DraftRestorationPlan::KeepRetained => {
+                        self.notice = Some(if interrupted {
+                            UiText::key("chat-send-interrupted-retained")
+                        } else {
+                            UiText::key("chat-send-failed-retained")
+                        });
+                    }
                 }
             }
-            _ => {
+            DecodedSendOutcome::StillPending => {
                 self.notice = Some(UiText::key("chat-send-unknown"));
             }
         }
@@ -6533,7 +7053,6 @@ impl ChatScreen {
         self.popup.close(cx);
         cx.notify();
         self.refresh_model_catalog(cx);
-        self.refresh_context_usage(cx);
     }
 
     /// Point the composer at `model` without changing the account default.
@@ -6543,7 +7062,6 @@ impl ChatScreen {
         }
         self.selected_model = model;
         self.refresh_model_catalog(cx);
-        self.refresh_context_usage(cx);
     }
 
     /// New Task and drafts use the account default, not the last opened
@@ -6794,6 +7312,10 @@ impl ChatScreen {
 
     /// Insert or replace a session row; returns whether anything changed.
     fn upsert_session(&mut self, session: AgentSessionSummary, cx: &mut Context<Self>) -> bool {
+        // Always feed the settings reducer first so revision-only advances
+        // (such as conditional revision retirement) settle even when visible
+        // summary fields did not change.
+        self.observe_session_settings(&session, cx);
         self.sidebar.update(cx, |sidebar, cx| {
             sidebar.apply_live_summary(session.clone(), cx)
         });
@@ -6809,16 +7331,18 @@ impl ChatScreen {
             if session_summary_eq(existing, &session) {
                 return false;
             }
-            let mut switched = None;
-            if self.selected_session.as_deref() == Some(session.id.as_str()) {
-                self.permission_mode = session.permission_mode;
-                // Follow a switch the task made, here or on another surface;
-                // a pick waiting for the next message stays.
-                if existing.model != session.model {
-                    switched = Some(session.clone());
-                }
-            }
+            let is_selected = self.selected_session.as_deref() == Some(session.id.as_str());
+            // Follow a switch the task made, here or on another surface;
+            // a pick waiting for the next message stays.
+            let switched = if is_selected && existing.model != session.model {
+                Some(session.clone())
+            } else {
+                None
+            };
             *existing = session;
+            if is_selected {
+                self.sync_displayed_permission_mode();
+            }
             if let Some(switched) = switched {
                 self.apply_session_model(&switched, cx);
             }
@@ -6928,11 +7452,7 @@ impl ChatScreen {
         if !self.unsaved_summaries.is_empty() {
             self.save_summary(index, cx);
         }
-        if completed {
-            // A finished item marks a turn boundary: the usage ledger has
-            // a new row.
-            self.refresh_context_usage(cx);
-        }
+        let _ = completed;
     }
 
     /// Pushes that crossed a reconnect rebuild the transcript; they do not
@@ -6972,9 +7492,8 @@ impl ChatScreen {
         if self.host_recovery.store_maintenance || self.host_recovery.ended {
             return;
         }
-        self.host_recovery.store_maintenance = true;
-        self.host_recovery.epoch += 1;
-        self.host_recovery.unavailable = true;
+        self.recovery.set_store_maintenance(true);
+        self.sync_host_recovery_from_supervisor();
         self.host_recovery.events = None;
         self.booting = true;
         if self.first_send_waiting_for_mcp {
@@ -7001,6 +7520,8 @@ impl ChatScreen {
         if !std::mem::take(&mut self.host_recovery.store_maintenance) || self.host_recovery.ended {
             return;
         }
+        self.recovery.set_store_maintenance(false);
+        self.sync_host_recovery_from_supervisor();
         self.recover_host(cx);
     }
 
@@ -7008,13 +7529,12 @@ impl ChatScreen {
     /// selection. Buffer a bounded stream while loading, then apply it after
     /// the snapshot. Overflow asks for another snapshot, never a bigger queue.
     fn recover_host(&mut self, cx: &mut Context<Self>) {
-        if self.host_recovery.store_maintenance {
+        if self.host_recovery.store_maintenance || self.recovery.is_terminal_ended() {
             return;
         }
         self.invalidate_turn_timing();
-        self.host_recovery.epoch += 1;
-        let epoch = self.host_recovery.epoch;
-        self.host_recovery.unavailable = true;
+        let epoch = self.recovery.begin_recovery_snapshot();
+        self.sync_host_recovery_from_supervisor();
         self.host_recovery.events = Some(Vec::new());
         self.host_recovery.overflow = false;
         self.begin_navigation();
@@ -7065,7 +7585,15 @@ impl ChatScreen {
                 match result {
                     Ok((boot, selected)) => {
                         this.persistence_status = boot.persistence_status.clone();
+                        let incarnation = selected
+                            .as_ref()
+                            .and_then(|detail| detail.store_incarnation.as_deref())
+                            .or(boot.store_incarnation.as_deref())
+                            .map(str::to_owned);
+                        this.observe_remote_capability_from_incarnation(incarnation.as_deref());
+                        this.observe_incarnation_and_settings(incarnation.as_deref(), None, cx);
                         let status = boot.runtime_status.clone();
+                        this.reconcile_compacting_sessions(&status.compacting_sessions);
                         let selected_page = selected.as_ref().map(|detail| {
                             (
                                 detail.before.is_some(),
@@ -7142,12 +7670,14 @@ impl ChatScreen {
                         }
                         this.refresh_sessions(cx);
                         this.replay_after_reconnect(events, cx);
-                        this.host_recovery.unavailable = false;
+                        let follow_ups = this
+                            .recovery
+                            .on_recovery_succeeded(epoch, std::time::Instant::now());
+                        this.sync_host_recovery_from_supervisor();
                         this.runtime_error_reason = None;
                         this.runtime_error = None;
                         this.booting = !running;
-                        this.check_unresolved_sends(cx);
-                        this.dispatch_prepared_uploads(cx);
+                        this.execute_recovery_actions(follow_ups, cx);
                         cx.emit(NavigationChanged);
                         // Warm connected computers before their first click.
                         // Catalog mode still suppresses transcript selection and
@@ -7169,12 +7699,19 @@ impl ChatScreen {
                     }
                     Err(error) => {
                         this.host_recovery.events = None;
+                        let follow_ups = this
+                            .recovery
+                            .on_recovery_failed(epoch, std::time::Instant::now());
+                        this.sync_host_recovery_from_supervisor();
                         this.runtime_error_reason = None;
                         this.runtime_error = Some(UiText::context(
                             "chat-host-reload-failed",
                             "error",
                             error.into(),
                         ));
+                        // Automatically retry with capped exponential backoff + jitter
+                        // for BOTH visible and background catalog screens.
+                        this.execute_recovery_actions(follow_ups, cx);
                     }
                 }
                 cx.notify();
@@ -7217,6 +7754,7 @@ impl ChatScreen {
         self.loading_timeline.clear();
         self.finished_runs.clear();
         self.active_runs = snapshot.status.active_runs;
+        self.reconcile_compacting_sessions(&snapshot.status.compacting_sessions);
         self.pending_questions.clear();
         self.question_selected.clear();
         self.sessions = snapshot.bootstrap.sessions;
@@ -7229,8 +7767,11 @@ impl ChatScreen {
         if self.selection_generation == selection {
             if let Some(detail) = snapshot.selected {
                 self.snapshot_revision = detail.timeline_revision;
+                let session_id = detail.session.id.clone();
+                let queue_items = detail.queue.items;
                 self.set_active_session(detail.session, detail.timeline, HashMap::new(), cx);
-                self.set_queue(detail.queue.items);
+                self.set_queue(queue_items.clone());
+                self.reconcile_queue_edit_after_snapshot(&session_id, &queue_items, cx);
             } else if let Some(deleted) = self.selected_session.clone() {
                 // The selected task was deleted while this client was away.
                 self.discard_session_draft(&deleted, cx);
@@ -7278,9 +7819,10 @@ impl ChatScreen {
         }
         match event {
             AgentServiceEvent::HostReconnecting => {
-                self.host_recovery.epoch += 1;
-                self.host_recovery.unavailable = true;
+                self.recovery.on_host_reconnecting();
+                self.sync_host_recovery_from_supervisor();
                 self.host_recovery.events = None;
+                self.settings_store.on_disconnected();
                 if self.first_send_waiting_for_mcp {
                     // Nothing was sent. Keep the text, but never resume this
                     // action automatically when a new connection arrives.
@@ -7300,27 +7842,30 @@ impl ChatScreen {
                 return true;
             }
             AgentServiceEvent::HostReconnected => {
-                self.recover_host(cx);
+                let actions = self.recovery.on_host_reconnected();
+                self.execute_recovery_actions(actions, cx);
                 return true;
             }
             AgentServiceEvent::RemoteAccessEnded(reason) => {
-                self.host_recovery.epoch += 1;
-                self.host_recovery.unavailable = true;
-                self.host_recovery.ended = true;
+                self.recovery.on_remote_access_ended(reason.clone());
+                self.sync_host_recovery_from_supervisor();
                 self.host_recovery.events = None;
+                self.settings_store.on_disconnected();
                 self.runtime_error_reason = Some(reason.clone());
                 self.runtime_error = Some(reason.into());
                 cx.emit(NavigationChanged);
                 return true;
             }
             AgentServiceEvent::HostDisconnected => {
-                if self.host_recovery.ended {
+                if self.recovery.is_terminal_ended() {
                     return true;
                 }
-                self.host_recovery.ended = true;
-                self.host_recovery.epoch += 1;
-                self.host_recovery.unavailable = true;
+                // Non-terminal outage notice: transport keeps retrying in the
+                // background and auto-recovers as soon as `HostReconnected` arrives.
+                self.recovery.on_host_disconnected();
+                self.sync_host_recovery_from_supervisor();
                 self.host_recovery.events = None;
+                self.settings_store.on_disconnected();
                 self.runtime_error_reason = None;
                 self.runtime_error = Some(UiText::key("chat-host-unavailable"));
                 cx.emit(NavigationChanged);
@@ -7414,6 +7959,10 @@ impl ChatScreen {
                     self.runtime_running_seen = true;
                     self.refresh_slash_commands(cx);
                 }
+                // Reconcile compaction activity BEFORE the active-runs early
+                // return so manual `/compact` state transitions are never dropped.
+                let compacting_changed =
+                    self.reconcile_compacting_sessions(&status.compacting_sessions);
                 // The status snapshot is authoritative for active runs; one
                 // that repeats the known state changes nothing. A snapshot
                 // raced with a terminal event must not resurrect that run.
@@ -7421,7 +7970,7 @@ impl ChatScreen {
                     .active_runs
                     .retain(|_, run_id| !self.finished_runs.contains(run_id));
                 if self.active_runs == status.active_runs {
-                    return false;
+                    return compacting_changed;
                 }
                 // A status-driven run end can leave a thought at the tail
                 // without a separate terminal event.
@@ -7607,8 +8156,6 @@ impl ChatScreen {
                 self.run_began(session_id, run_id, cx);
                 // The sections read `active_runs`; keep them in step.
                 self.sync_sidebar(cx);
-                self.start_usage_poller(session_id.to_string(), cx);
-                self.refresh_context_usage(cx);
             }
             AgentRunEvent::TimelineItem(item) => {
                 if self.is_selected(session_id) {
@@ -7659,8 +8206,12 @@ impl ChatScreen {
                     self.notice = Some(message.into());
                 }
             }
-            // The reload that follows shows the compaction's notice.
-            AgentRunEvent::Compacting | AgentRunEvent::Compacted => return false,
+            AgentRunEvent::Compacting => {
+                return self.compacting_sessions.insert(session_id.to_string());
+            }
+            AgentRunEvent::Compacted => {
+                return self.compacting_sessions.remove(session_id);
+            }
             AgentRunEvent::HistoryReplaced => {
                 if self.is_selected(session_id) {
                     // Replace history only; the run keeps flowing.
@@ -7722,9 +8273,6 @@ impl ChatScreen {
                             self.subagent_epoch += 1;
                         }
                     }
-                    // The watcher covers checkouts; this catches a
-                    // change that landed between two events.
-                    self.read_branch(cx);
                     // The run that asked is gone (stopped or failed): its
                     // questions would block the composer forever.
                     self.clear_session_questions(session_id, cx);
@@ -7733,7 +8281,6 @@ impl ChatScreen {
                     // Another task finishing must not hide the line for
                     // the send that is still waiting here.
                     self.awaiting_first_token = false;
-                    self.refresh_context_usage(cx);
                     // A run that ended mid-thought leaves the thinking
                     // block newest; the run's end finalizes it.
                     if let Some(last) = self.timeline.len().checked_sub(1) {
@@ -8014,7 +8561,6 @@ impl Render for ChatScreen {
                                 input,
                                 &self.question_selected,
                                 &key_labels,
-                                self.permission_mode,
                                 &self.messages,
                                 cx,
                             ),
@@ -9173,6 +9719,18 @@ impl ChatScreen {
     fn set_session_mcp(&mut self, servers: Vec<AgentSessionMcpServer>) {
         self.mcp_enabled_count = servers.iter().filter(|server| server.enabled).count();
         self.session_mcp = servers;
+        self.refresh_integrations_on_names();
+    }
+
+    fn refresh_integrations_on_names(&mut self) {
+        self.integrations_on_names = self
+            .session_mcp
+            .iter()
+            .filter(|server| server.enabled)
+            .map(|server| server.display_name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+            .into();
     }
 
     /// Raise a desktop notification when enabled and the window is not
@@ -9305,65 +9863,6 @@ impl ChatScreen {
                     .child(when),
             )
     }
-}
-
-/// The directory that holds `HEAD` for a checkout, or `None` when `root`
-/// is not one. Supports worktrees, whose `.git` is a file that points at
-/// the real git dir.
-fn git_dir(root: &std::path::Path) -> Option<std::path::PathBuf> {
-    let dot_git = root.join(".git");
-    if dot_git.is_dir() {
-        return Some(dot_git);
-    }
-    let pointer = std::fs::read_to_string(&dot_git).ok()?;
-    let target = pointer.trim().strip_prefix("gitdir:")?.trim();
-    let target = std::path::Path::new(target);
-    Some(if target.is_absolute() {
-        target.to_path_buf()
-    } else {
-        root.join(target)
-    })
-}
-
-/// Current git branch from a git dir, or the short commit id when HEAD
-/// is detached. `None` when there is no readable `HEAD`.
-fn git_branch(git_dir: &std::path::Path) -> Option<String> {
-    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
-    let head = head.trim();
-    match head.strip_prefix("ref: ") {
-        Some(reference) => Some(
-            reference
-                .strip_prefix("refs/heads/")
-                .unwrap_or(reference)
-                .to_string(),
-        ),
-        // Detached: a hex id. Anything else is a corrupt HEAD.
-        None => head
-            .get(..7)
-            .filter(|id| id.bytes().all(|byte| byte.is_ascii_hexdigit()))
-            .map(str::to_string),
-    }
-}
-
-/// True when a watcher event means the branch may have changed: a semantic
-/// change to a `HEAD` path (write, create, remove, or the rename pair of an
-/// atomic replacement), or a rescan the backend requires. Access-only events
-/// (open, read, close) are dropped: the branch read they would trigger emits
-/// those same events again under Linux inotify, looping the watcher at full
-/// CPU while idle (#945). Real writes still arrive as `Modify` on every
-/// backend, so no true change is lost; `Any`/`Other` stay forwarded for
-/// backends that cannot classify.
-fn head_change_event(event: &notify::Event) -> bool {
-    if event.need_rescan() {
-        return true;
-    }
-    if matches!(event.kind, notify::EventKind::Access(_)) {
-        return false;
-    }
-    event
-        .paths
-        .iter()
-        .any(|path| path.file_name().is_some_and(|name| name == "HEAD"))
 }
 
 /// Whether a pending question is an approval card raised by a Maple subagent

@@ -1507,6 +1507,16 @@ chat-mode-full-access-note = Everything runs without asking.
 chat-mode-read-only-chip = Permissions: Read only
 chat-mode-auto-chip = Permissions: Auto
 chat-mode-full-access-chip = Permissions: Full access
+# The mode chip's accessible name while a change to the mode is being saved.
+# $mode is the mode picked, such as Read only.
+chat-mode-changing-chip = Permissions: changing to { $mode }…
+# The mode chip's tooltip and accessible description while a change is being saved.
+# $mode is the mode the task keeps until then, such as Auto.
+chat-mode-changing-note = { $mode } still applies until the change is saved.
+# The mode chip's tooltip and accessible description while an earlier change is
+# still being saved before the one picked: the task may run in that one meanwhile.
+# $mode is the mode of the earlier change, such as Full access.
+chat-mode-changing-between-note = { $mode } may apply until the change is saved.
 chat-attach = Attach files or images
 chat-stop-recording = Stop recording
 chat-dictate = Dictate
@@ -1515,6 +1525,8 @@ chat-choose-folder-menu = Use existing folder…
 chat-recent-projects = Recent projects
 chat-scratch-switched-computers = Message not sent: you switched computers. Send again to continue.
 chat-no-integrations = No integrations available for this task.
+chat-integrations-loading = Loading integrations…
+chat-integrations-unavailable = Could not list integrations. Open Integrations again to retry.
 chat-setup-integrations = Set up in Settings → Integrations
 chat-manage-integrations = Manage integrations…
 chat-side-thread-hint = Side thread; messages stay here until Esc
@@ -1544,11 +1556,27 @@ chat-model-new-row = { $model }, New
 chat-model-popular = Popular
 # $model is the model's name. The model row's accessible name when it carries the Popular badge.
 chat-model-popular-row = { $model }, Popular
-# $count is the number of integrations.
-chat-integration-count = { $count ->
-    [one] 1 integration
+# $count is the number of integrations turned on for the task. Shown beside a
+# puzzle icon in the composer; as it changes only the number should change.
+chat-integrations-on = { $count ->
+    [0] No integrations
+    [one] { $count } integration
    *[other] { $count } integrations
 }
+# $names is the comma-separated list of integrations turned on for the task.
+chat-integrations-on-tooltip = On for this task: { $names }
+chat-integrations-turn-on = Turn on integrations for this task
+# Heading of the list of integrations a task can switch on.
+chat-integrations-for-task = Integrations for this task
+# The attach popover's drop zone, titled with chat-attach: its title while files are over it, and the line under it.
+chat-attach-drop = Drop to attach
+chat-attach-or-drop = or drop them here
+# Followed by the paste shortcut, such as ⌘V.
+chat-attach-paste = Paste an image with
+# The send button while a turn runs and a message is drafted: it waits for the next turn.
+chat-queue = Queue
+chat-listening = Listening
+chat-transcribing = Transcribing…
 # $count is the number of running agents.
 chat-agents-running = { $count } running
 chat-folder-choose = Choose a project folder
@@ -1757,12 +1785,28 @@ chat-send-failed-retained = The failed draft is retained. You can continue; open
 chat-send-unknown = Send outcome is still unknown. Your message and files are retained; Maple will check again after reconnecting.
 # $message is the underlying error, which may be untranslated.
 chat-compaction-failed = Compaction failed: { $message }
+chat-nothing-to-compact = Nothing to compact yet
+chat-already-compacting = This task is already compacting
 # $query is the text the user typed.
 chat-no-model-match = No model matches “{ $query }”
 # $message is the underlying error, which may be untranslated.
 chat-answer-failed = Could not deliver the answer: { $message }
 # $message is the underlying error, which may be untranslated.
 chat-mode-failed = Could not change the mode: { $message }
+# $mode is the mode now active on the task, such as Auto.
+chat-mode-changed-elsewhere = This task changed on another computer — now using { $mode }. Choose again to change it.
+# $mode is the mode still active on the task, such as Read only.
+chat-mode-change-not-saved = The mode change could not be confirmed; this task is still using { $mode }.
+chat-mode-wait-before-send = Wait for the permission mode change to finish before sending.
+# $mode is the mode now active on the task, such as Read only.
+chat-send-mode-changed-restored = Message not sent: permissions changed to { $mode }. Your draft is restored.
+# $mode is the mode now active on the task, such as Read only.
+chat-send-mode-changed-retained = Message not sent: permissions changed to { $mode }. Your draft is retained.
+chat-compacting-wait = This task is compacting; wait for it to finish.
+chat-btw-no-attachments = Side questions cannot include attachments. Remove them or send in the main thread.
+chat-remote-update-action = Update remote computer…
+# $message is the underlying error, which may be untranslated.
+chat-mode-pick-dropped = Could not change the mode: the connection dropped before the change was sent. Pick it again.
 chat-copy-link = Copy Link
 chat-copy = Copy
 chat-select-all = Select all
@@ -1782,14 +1826,18 @@ chat-update-ready-detail = Restart to install
 chat-update-available-version = Maple { $version } is available
 chat-update-available-detail = Download it from About.
 chat-store-updating = Updating local data…
-chat-host-unavailable = The Maple host is unavailable. Reopen Maple to reload your tasks. No message was resent.
+chat-host-unavailable = The Maple host is unavailable. Waiting to reconnect automatically. No message was resent.
 # $message is the underlying error, which may be untranslated.
 chat-runtime-start-failed = Runtime failed to start: { $message }
 # $error is an untranslated diagnostic.
-chat-host-reload-failed = Could not reload host state: { $error }. Reopen Maple before sending.
+chat-host-reload-failed = Could not reload host state: { $error }. Retrying automatically.
 # $error is an untranslated diagnostic.
 chat-thinking-save-failed = Could not save the thinking level: { $error }
 chat-composer-placeholder = Ask Maple to work in this folder…
+# The composer's placeholder in a task between turns.
+chat-composer-placeholder-reply = Reply to Maple…
+# The composer's placeholder while a turn runs: a message sent now waits for the next turn.
+chat-composer-placeholder-queue = Queue a follow-up…
 chat-side-thread-placeholder = Ask a side question (Esc to leave the thread)…
 chat-queue-edit-placeholder = Edit the queued message, then send to keep its place. Escape discards.
 chat-status-failed = failed
@@ -2030,6 +2078,9 @@ runtime-error-host-updated = Maple has been updated. Quit and reopen Maple to co
 runtime-error-local-desktop = Store lifecycle commands require the local desktop
 runtime-error-remote-permissions-unsupported = Update Maple on the remote computer first.
 runtime-error-remote-permissions-unconfirmed = Could not check the remote computer. Try again, or update Maple there.
+runtime-error-remote-update-required = Update Maple on the paired computer to continue.
+runtime-error-remote-task-settings-unsupported = Update Maple on the remote computer to change task settings or send messages.
+runtime-error-remote-task-settings-unconfirmed = Could not confirm this remote computer’s version. Try again, or update Maple there.
 runtime-error-remote-tools-unsupported = Update Maple on the remote computer to choose its tools from here.
 runtime-error-remote-tools-unconfirmed = Could not check the remote computer's tools. Try again, or update Maple there.
 runtime-error-remote-task-files-unsupported = Update Maple on the remote computer to download files from it.
