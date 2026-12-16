@@ -345,12 +345,12 @@ pub(crate) fn apply_effective_output_token_cap(
 
     if safe_remaining >= hard_cap {
         body.insert("max_tokens".to_string(), Value::from(hard_cap));
-    } else if safe_remaining > 0 && context_window.saturating_sub(prompt_tokens) > hard_cap {
-        body.insert("max_tokens".to_string(), Value::from(safe_remaining));
     }
-    // Otherwise the prompt is already within `hard_cap` tokens of
-    // `context_window`, so vLLM's own `max_model_len - exact_prompt_len`
-    // ceiling is naturally <= hard_cap without risking a false HTTP 400.
+    // Otherwise the prompt is close enough to `context_window` that injecting a
+    // conservative default could either falsely trigger HTTP 400 or collapse to
+    // a tiny limit (e.g. `max_tokens: 1`), so leave `max_tokens` omitted and let
+    // the provider enforce its own exact `max_model_len - exact_prompt_len`
+    // ceiling.
 }
 
 /// Defense-in-depth sanitizer applied across ALL providers right before upstream
@@ -1970,31 +1970,43 @@ mod tests {
         apply_effective_output_token_cap(&mut oversized_body, "deepseek-v4-1-flash-1214", 500);
         assert_eq!(oversized_body["max_tokens"], json!(131_072));
 
-        // Near-context prompt (950K on 1M model): do NOT inject 131,072 so vLLM
-        // never rejects with HTTP 400 (remaining context is already < 131,072).
-        let mut huge_prompt = json!({
+        // Exact upper threshold (733,184 on 1M model: conservative 917,504 ->
+        // safe_remaining = 131,072 == hard_cap) still injects full hard cap.
+        let mut threshold_prompt = json!({
             "model": "deepseek-v4-1-flash-1214",
             "messages": [{"role": "user", "content": "long"}]
         })
         .as_object()
         .unwrap()
         .clone();
-        apply_effective_output_token_cap(&mut huge_prompt, "deepseek-v4-1-flash-1214", 950_000);
-        assert!(huge_prompt.get("max_tokens").is_none());
-        assert!(huge_prompt.get("max_completion_tokens").is_none());
+        apply_effective_output_token_cap(
+            &mut threshold_prompt,
+            "deepseek-v4-1-flash-1214",
+            733_184,
+        );
+        assert_eq!(threshold_prompt["max_tokens"], json!(131_072));
 
-        // Mid-high prompt (800K on 1M model: conservative 1.25x + 1024 = 1,001,024 -> 47,552 remaining):
-        // safely injects bounded remaining tokens (< 131,072) without overflowing context.
-        let mut mid_high_prompt = json!({
-            "model": "deepseek-v4-1-flash-1214",
-            "messages": [{"role": "user", "content": "long"}]
-        })
-        .as_object()
-        .unwrap()
-        .clone();
-        apply_effective_output_token_cap(&mut mid_high_prompt, "deepseek-v4-1-flash-1214", 800_000);
-        let injected = mid_high_prompt["max_tokens"].as_u64().unwrap();
-        assert!(injected > 0 && injected < 131_072);
-        assert!(800_000 + 200_000 + 1024 + injected <= 1_048_576);
+        // Large-context prompts where safe_remaining < hard_cap (including the
+        // 838,041 / 838,042 boundary where conservative_prompt == 1,048,575 / 1,048,576)
+        // omit max_tokens rather than collapsing to a tiny limit like max_tokens: 1.
+        for large_prompt_tokens in [733_185, 800_000, 838_041, 838_042, 950_000] {
+            let mut large_prompt = json!({
+                "model": "deepseek-v4-1-flash-1214",
+                "messages": [{"role": "user", "content": "long"}]
+            })
+            .as_object()
+            .unwrap()
+            .clone();
+            apply_effective_output_token_cap(
+                &mut large_prompt,
+                "deepseek-v4-1-flash-1214",
+                large_prompt_tokens,
+            );
+            assert!(
+                large_prompt.get("max_tokens").is_none(),
+                "prompt {large_prompt_tokens} should omit max_tokens rather than truncating below hard_cap"
+            );
+            assert!(large_prompt.get("max_completion_tokens").is_none());
+        }
     }
 }
