@@ -8722,12 +8722,6 @@ mod tests {
             85,
         );
         open(
-            DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-            DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-            ProviderId::Maple(MapleInstanceId::I04),
-            95,
-        );
-        open(
             DEEPSEEK_V4_1_FLASH_MODEL_ID,
             DEEPSEEK_V4_1_FLASH_MODEL_ID,
             ProviderId::Tinfoil,
