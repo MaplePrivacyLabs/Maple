@@ -35,7 +35,7 @@ use super::super::{
     emit_agent_event,
 };
 use super::app_server::AgentClient;
-use super::catalog::{Approvals, CatalogEntry};
+use super::catalog::CatalogEntry;
 use super::driver::{DriverMessage, OpenedThread, TurnOutcome, TurnRequest};
 use super::machine::{
     self, AgentMachine, AgentView, CallId, Effect, Input, LAUNCH_CANCELLED, NOT_RUNNING, Opened,
@@ -474,29 +474,44 @@ impl ExternalAgent {
         if let Some(runtime) = self.host.runtime.upgrade() {
             runtime.host.cancel_integrity_check();
         }
-        let mode = call.permissions.mode.get();
-        let spec = StartSpec {
-            prompt: input.prompt,
-            background: input.background,
-            model: input.model,
-            effort: input.effort,
-            mode,
-            mode_args: self.entry.mode_args(mode).to_vec(),
-            row_id: call.row_id.clone(),
-            gated: self.entry.approvals == Approvals::Task,
+        let (id, started) = {
+            // Hold the TaskGate shared read lock through synchronous Start
+            // enqueue so a concurrent permission tightening + bypass
+            // invalidation cannot land between reading FullAccess and queuing
+            // Command::Start on the FIFO inbox.
+            let gate_guard = call.permissions.mode.read().await;
+            let mode = match gate_guard.as_ref() {
+                Some(state) => state.mode,
+                None => {
+                    debug_assert!(false, "TaskGate read before initialization");
+                    AgentPermissionMode::ReadOnly
+                }
+            };
+            let spec = StartSpec {
+                prompt: input.prompt,
+                background: input.background,
+                model: input.model,
+                effort: input.effort,
+                mode,
+                mode_args: self.entry.mode_args(mode).to_vec(),
+                row_id: call.row_id.clone(),
+                review: self.entry.provider_review(mode),
+            };
+            let id = self.next_call();
+            let (reply, started) = oneshot::channel();
+            self.inbox
+                .send(Command::Start(Box::new(StartCommand {
+                    call: id,
+                    spec,
+                    gate: call.permissions.clone(),
+                    login_path: call.login_path.clone(),
+                    working,
+                    reply,
+                })))
+                .map_err(|_| SHUT_DOWN.to_string())?;
+            drop(gate_guard);
+            (id, started)
         };
-        let id = self.next_call();
-        let (reply, started) = oneshot::channel();
-        self.inbox
-            .send(Command::Start(Box::new(StartCommand {
-                call: id,
-                spec,
-                gate: call.permissions.clone(),
-                login_path: call.login_path.clone(),
-                working,
-                reply,
-            })))
-            .map_err(|_| SHUT_DOWN.to_string())?;
         let started = tokio::select! {
             biased;
             _ = call.cancel_token.cancelled() => {
@@ -592,6 +607,12 @@ impl ExternalAgent {
     /// the next send resumes it in a fresh process.
     pub(super) async fn stop(&self) {
         self.stop_scoped(StopScope::Any).await;
+    }
+
+    /// Stop this agent only if it is currently launching or running a turn in
+    /// provider `Bypass` mode (such as Grok `--always-approve`).
+    pub(super) async fn stop_bypass(&self) {
+        self.stop_scoped(StopScope::Bypass).await;
     }
 
     /// Stop what `scope` names, if the agent is still on it.
@@ -1646,6 +1667,7 @@ impl Owner {
             Effect::Judge {
                 process,
                 turn,
+                review,
                 id,
                 item_id,
                 action,
@@ -1665,7 +1687,7 @@ impl Owner {
                         Some(gate) => tokio::select! {
                             biased;
                             () = ended.cancelled() => Err(Refusal::Stopped),
-                            verdict = gate.check_request(&tool_name, None, &input, &cwd, &stop) => verdict,
+                            verdict = gate.check_request(&tool_name, None, &input, &cwd, review, &stop) => verdict,
                         },
                         None => Err(Refusal::Stopped),
                     };

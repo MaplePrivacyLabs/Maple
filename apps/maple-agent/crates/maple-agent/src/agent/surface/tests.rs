@@ -34,6 +34,8 @@ fn prompt(session_id: &str, text: &str) -> AgentSendMessageRequest {
         steer: false,
         queue_id: None,
         attachments: Vec::new(),
+        expected_settings: None,
+        action: None,
     }
 }
 

@@ -83,6 +83,16 @@ impl Failure {
             fallback,
         }
     }
+    /// First-party host error code, if this failure originated from a typed
+    /// [`HostFailure`], including when wrapped in [`Self::Context`].
+    pub(crate) fn host_code(&self) -> Option<&str> {
+        match self {
+            Self::Host(failure) => Some(failure.code.as_str()),
+            Self::Context { inner, .. } => inner.host_code(),
+            Self::Cancelled(_) | Self::Backend(_) | Self::Local(_, _) => None,
+        }
+    }
+
     /// Diagnostics are never localized or used to infer a first-party code.
     pub(crate) fn raw_message(&self) -> Option<&str> {
         match self {

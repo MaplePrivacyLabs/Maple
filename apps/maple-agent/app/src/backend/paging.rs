@@ -106,6 +106,10 @@ pub struct NavigationBootstrap {
     pub pending_questions: Vec<AgentServiceEvent>,
     #[serde(default)]
     pub persistence_status: maple_agent::store::PersistenceStatus,
+    /// Authoritative incarnation of the host's open SQLite store. Omitted on
+    /// older wire v7 hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_incarnation: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -123,6 +127,10 @@ pub struct PagedTaskDetail {
     pub queue_previews: Vec<String>,
     pub mcp_errors: Vec<AgentMcpConnectionError>,
     pub live_has_more: bool,
+    /// Authoritative incarnation of the host's open SQLite store when this
+    /// task snapshot was read. Omitted on older wire v7 hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_incarnation: Option<String>,
 }
 
 fn default_limit() -> u16 {
@@ -163,6 +171,7 @@ pub fn summary_to_session(summary: TaskSummary) -> AgentSessionSummary {
             .thinking_level
             .as_deref()
             .and_then(maple_agent::agent::ThinkingLevel::parse),
+        config_revision: summary.config_revision,
     }
 }
 
@@ -680,6 +689,7 @@ async fn navigation_bootstrap_page(
     pending_questions: Vec<AgentServiceEvent>,
     transport: PageTransport,
 ) -> Result<NavigationBootstrap, HostFailure> {
+    let incarnation = store.incarnation();
     let mut response = NavigationBootstrap {
         runtime_status,
         project_root: root.clone(),
@@ -688,6 +698,7 @@ async fn navigation_bootstrap_page(
         default_project,
         pending_questions,
         persistence_status: store.persistence_status(),
+        store_incarnation: (!incarnation.is_empty()).then_some(incarnation),
     };
     let cap = reply_budget(transport);
     // Keep space for the continuation and enclosing field names. Project roots
@@ -847,6 +858,7 @@ async fn open_task(
         }
         let mut queue = live.queue;
         let queue_previews = fit_queue(&mut queue, cap / 8)?;
+        let incarnation = store.incarnation();
         let response = PagedTaskDetail {
             session: summary_to_session(page.summary),
             timeline,
@@ -859,6 +871,7 @@ async fn open_task(
             queue_previews,
             mcp_errors: Vec::new(),
             live_has_more,
+            store_incarnation: (!incarnation.is_empty()).then_some(incarnation),
         };
         let response_bytes = serialized_bytes(&response)?;
         if response_bytes > cap {
@@ -1043,6 +1056,7 @@ mod tests {
                 project_root: Some(roots[0].clone()),
                 model: None,
                 active_runs: HashMap::new(),
+                compacting_sessions: Vec::new(),
             },
             Some(roots[0].clone()),
             None,

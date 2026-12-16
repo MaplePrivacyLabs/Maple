@@ -1027,6 +1027,7 @@ mod tests {
                     permission_mode: Default::default(),
                     state: AgentTaskState::Active,
                     acp: false,
+                    config_revision: None,
                 },
                 selection,
                 cx,

@@ -76,7 +76,7 @@ async fn reservation_refusal_remains_a_definite_error_before_dispatch() {
     )
     .await
     .unwrap_err();
-    assert!(!error.starts_with("Send outcome unknown"));
+    assert!(!error.message.starts_with("Send outcome unknown"));
     assert_eq!(
         receipts.outcome(USER, invalid_identity).unwrap(),
         receipts::Outcome::Missing
@@ -222,7 +222,7 @@ async fn identified_receipt_recovery(presented: bool) {
         for settled in [false, true] {
             let lookup: Request = protocol::read(&mut recovery).await.unwrap();
             assert_eq!(
-                lookup.method, "send_outcome",
+                lookup.method, "resolve_send",
                 "an uncertain send must never be replayed"
             );
             assert!(lookup.send_id.is_none());

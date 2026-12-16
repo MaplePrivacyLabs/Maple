@@ -64,7 +64,7 @@ impl UploadHost {
                                 send_id: request.send_id,
                                 params: request.params,
                             });
-                            if matches!(request.method.as_str(), "import_attachment" | "attachment_upload_status" | "send_message" | "send_outcome" | "stop_runtime") {
+                            if matches!(request.method.as_str(), "import_attachment" | "attachment_upload_status" | "send_message" | "resolve_send" | "send_outcome" | "stop_runtime") {
                                 continue;
                             }
                             let result = match request.method.as_str() {
@@ -384,9 +384,9 @@ fn uploaded_prompt_waits_for_unknown_text_receipt_without_replaying_text(cx: &mu
         Err("Send outcome unknown. Synthetic lost acknowledgement.".into()),
     );
     wait_for(cx, "receipt query", |_| {
-        host.requests("send_outcome").len() == 1
+        host.requests("resolve_send").len() == 1
     });
-    let receipt = host.requests("send_outcome")[0].clone();
+    let receipt = host.requests("resolve_send")[0].clone();
     assert_eq!(receipt.params, json!(text.send_id.as_ref().unwrap()));
     assert_eq!(host.requests("send_message").len(), 1);
     host.reply(
@@ -409,9 +409,9 @@ fn uploaded_prompt_waits_for_unknown_text_receipt_without_replaying_text(cx: &mu
     );
     chat.update(cx, |chat, cx| chat.check_unresolved_sends(cx));
     wait_for(cx, "same receipt queried again", |_| {
-        host.requests("send_outcome").len() == 2
+        host.requests("resolve_send").len() == 2
     });
-    let resolved = host.requests("send_outcome")[1].clone();
+    let resolved = host.requests("resolve_send")[1].clone();
     assert_eq!(resolved.params, receipt.params);
     host.reply(
         &resolved,

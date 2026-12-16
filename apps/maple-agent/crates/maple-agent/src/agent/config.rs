@@ -54,6 +54,7 @@ pub(super) fn stopped_status() -> AgentRuntimeStatus {
         project_root: None,
         model: None,
         active_runs: HashMap::new(),
+        compacting_sessions: Vec::new(),
     }
 }
 

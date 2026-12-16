@@ -13,6 +13,7 @@ use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::mpsc;
 
 use super::super::AgentPermissionMode;
+use super::super::permissions::ProviderReview;
 use super::acp_client;
 use super::app_server::{AgentClient, RpcClient};
 use super::claude;
@@ -100,7 +101,7 @@ pub(crate) struct AcpModes {
 
 /// How one of an agent's modes is set: arguments before its ACP arguments,
 /// which only a new process takes, or a value of the session's `mode`
-/// option, set before each prompt.
+/// option, set before each prompt, plus how that provider mode reviews calls.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct AcpMode {
@@ -108,6 +109,7 @@ pub(crate) struct AcpMode {
     pub(crate) args: Vec<String>,
     #[serde(default)]
     pub(crate) option: Option<String>,
+    pub(crate) review: ProviderReview,
 }
 
 /// What Maple says about an agent, word for word.
@@ -192,6 +194,15 @@ impl CatalogEntry {
     /// The arguments that put a new process in the agent's mode for `mode`.
     pub(super) fn mode_args(&self, mode: AgentPermissionMode) -> &[String] {
         self.mode(mode).map_or(&[], |mode| mode.args.as_slice())
+    }
+
+    /// How this provider reviews actions when a turn starts in `mode`.
+    pub(super) fn provider_review(&self, mode: AgentPermissionMode) -> ProviderReview {
+        if self.approvals == Approvals::Agent {
+            return ProviderReview::AgentManaged;
+        }
+        self.mode(mode)
+            .map_or(ProviderReview::Default, |acp_mode| acp_mode.review)
     }
 
     /// The arguments to start a process for `existing_thread`, or for a new
@@ -542,5 +553,34 @@ mod tests {
         assert_eq!(option(FULL_ACCESS), Some("auto"));
         assert!(claude.mode(AUTO).is_none() && entry("codex").unwrap().mode(AUTO).is_none());
         assert_eq!(claude.startup_timeout(), None);
+
+        // Provider review provenance follows actual provider configuration, not
+        // Maple's task mode name (Antigravity uses `auto` even in FullAccess).
+        for mode in [READ_ONLY, AUTO, FULL_ACCESS] {
+            assert_eq!(
+                entry("codex").unwrap().provider_review(mode),
+                ProviderReview::AgentManaged
+            );
+            assert_eq!(claude.provider_review(mode), ProviderReview::AgentManaged);
+            assert_eq!(
+                entry("maple").unwrap().provider_review(mode),
+                ProviderReview::Default
+            );
+        }
+        assert_eq!(grok.provider_review(READ_ONLY), ProviderReview::Default);
+        assert_eq!(grok.provider_review(AUTO), ProviderReview::AutoReviewed);
+        assert_eq!(grok.provider_review(FULL_ACCESS), ProviderReview::Bypass);
+        assert_eq!(
+            antigravity.provider_review(READ_ONLY),
+            ProviderReview::Default
+        );
+        assert_eq!(
+            antigravity.provider_review(AUTO),
+            ProviderReview::AutoReviewed
+        );
+        assert_eq!(
+            antigravity.provider_review(FULL_ACCESS),
+            ProviderReview::AutoReviewed
+        );
     }
 }

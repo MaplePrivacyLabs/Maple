@@ -34,14 +34,36 @@ impl ChatScreen {
         self.stop_speech(cx);
         self.notice = None;
         self.recording_starting = true;
+        self.composer_view.dictation_op_seq = self.composer_view.dictation_op_seq.wrapping_add(1);
+        let session = super::action_intents::DictationSession {
+            op_id: self.composer_view.dictation_op_seq,
+            origin_session: self.selected_session.clone(),
+            origin_queue_edit: self.queue_edit.as_ref().map(|edit| edit.queue_id.clone()),
+        };
+        self.composer_view.dictation_session = Some(session.clone());
         let audio = Arc::clone(&self.audio);
         let bridge = cx.spawn(async move |this, cx| {
             let result = audio.start_recording().await;
             this.update(cx, |this, cx| {
                 this.recording_starting = false;
+                let still_current = this
+                    .composer_view
+                    .dictation_session
+                    .as_ref()
+                    .is_some_and(|active| active.op_id == session.op_id);
+                if !still_current {
+                    return;
+                }
                 match result {
-                    Ok(()) => this.recording = true,
-                    Err(message) => this.notice = Some(message.into()),
+                    Ok(()) => {
+                        this.recording = true;
+                        this.composer_view.recording_since = Some(crate::ui::motion::now());
+                    }
+                    Err(message) => {
+                        this.composer_view.dictation_session = None;
+                        this.composer_view.recording_since = None;
+                        this.notice = Some(message.into());
+                    }
                 }
                 cx.notify();
             })
@@ -52,7 +74,9 @@ impl ChatScreen {
 
     fn finish_recording(&mut self, cx: &mut Context<Self>) {
         self.recording = false;
+        self.composer_view.recording_since = None;
         self.transcribing = true;
+        let session = self.composer_view.dictation_session.clone();
         cx.notify();
         let audio = Arc::clone(&self.audio);
         let backend = self.backend.clone();
@@ -74,11 +98,20 @@ impl ChatScreen {
             };
             this.update(cx, |this, cx| {
                 this.transcribing = false;
+                if this
+                    .composer_view
+                    .dictation_session
+                    .as_ref()
+                    .map(|active| active.op_id)
+                    == session.as_ref().map(|active| active.op_id)
+                {
+                    this.composer_view.dictation_session = None;
+                }
                 match result {
                     Ok(text) if text.is_empty() => {
                         this.notice = Some(UiText::key("chat-no-speech"));
                     }
-                    Ok(text) => this.insert_transcript(&text, cx),
+                    Ok(text) => this.insert_transcript_for_session(session.as_ref(), &text, cx),
                     Err(message) => this.notice = Some(message.into()),
                 }
                 cx.notify();
@@ -88,21 +121,87 @@ impl ChatScreen {
         crate::ui::task::retain(&self.bridged_tasks, bridge);
     }
 
-    /// Append a transcript to the composer, after a space when text is
-    /// already there.
-    fn insert_transcript(&mut self, transcript: &str, cx: &mut Context<Self>) {
-        let Some(composer) = self.composer.clone() else {
+    /// Schedule one 1-second repaint while recording so the listening elapsed
+    /// counter stays live without polling when idle.
+    pub(super) fn schedule_recording_tick(&self, cx: &mut Context<Self>) {
+        if self.composer_view.recording_tick_pending.replace(true) {
             return;
-        };
-        composer.update(cx, |input, cx| {
-            let current = input.text_ref().trim_end().to_string();
-            let text = if current.is_empty() {
-                transcript.to_string()
-            } else {
-                format!("{current} {transcript}")
-            };
-            input.set_text(&text, cx);
+        }
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(1))
+                .await;
+            this.update(cx, |this, cx| {
+                this.composer_view.recording_tick_pending.set(false);
+                if this.recording {
+                    cx.notify();
+                }
+            })
+            .ok();
         });
+        crate::ui::task::retain(&self.bridged_tasks, task);
+    }
+
+    /// Append a transcript to the originating task/draft where dictation began
+    /// so switching tasks mid-recording never pollutes another task's composer.
+    pub(super) fn insert_transcript_for_session(
+        &mut self,
+        session: Option<&super::action_intents::DictationSession>,
+        transcript: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let same_target = match session {
+            Some(origin) => {
+                origin.origin_session == self.selected_session
+                    && origin.origin_queue_edit
+                        == self.queue_edit.as_ref().map(|edit| edit.queue_id.clone())
+            }
+            None => true,
+        };
+        if same_target {
+            let Some(composer) = self.composer.clone() else {
+                return;
+            };
+            composer.update(cx, |input, cx| {
+                let current = input.text_ref().trim_end().to_string();
+                let text = if current.is_empty() {
+                    transcript.to_string()
+                } else {
+                    format!("{current} {transcript}")
+                };
+                input.set_text(&text, cx);
+            });
+            return;
+        }
+        // If dictation began inside a queue edit that was since cancelled or
+        // submitted, do not overwrite an unrelated task draft.
+        if session
+            .and_then(|origin| origin.origin_queue_edit.as_ref())
+            .is_some()
+        {
+            return;
+        }
+        // User switched tasks while dictating: append directly to the
+        // originating task's stored draft instead of clobbering the currently
+        // visible composer.
+        let origin_target = match session.and_then(|origin| origin.origin_session.as_ref()) {
+            Some(session_id) => crate::settings::ComposerDraftTarget::Session {
+                id: session_id.clone(),
+            },
+            None => crate::settings::ComposerDraftTarget::NewTask,
+        };
+        let existing = self
+            .composer_drafts
+            .get(&origin_target)
+            .map(String::as_str)
+            .unwrap_or("");
+        let trimmed = existing.trim_end();
+        let updated = if trimmed.is_empty() {
+            transcript.to_string()
+        } else {
+            format!("{trimmed} {transcript}")
+        };
+        self.set_composer_draft(origin_target, &updated, false);
     }
 
     // ----- Voice: text-to-speech -----

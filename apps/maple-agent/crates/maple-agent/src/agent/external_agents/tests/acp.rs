@@ -251,7 +251,7 @@ async fn history_replayed_after_a_load_reply_is_not_news() {
     );
     // Grok takes its mode at launch: a new mode reopens the session, here
     // with `session/load`.
-    harness.gate.mode.set(READ_ONLY);
+    harness.gate.mode.set_mode(READ_ONLY).await;
     // Maple sets the agent's options before it prompts; that round trip is
     // what puts late history ahead of the prompt.
     let second = harness
@@ -382,7 +382,7 @@ async fn a_shutdown_that_runs_out_of_time_still_kills_the_agent() {
 async fn a_command_that_was_not_allowed_does_not_stay_running() {
     let harness = Harness::new("acp-approve-command");
     harness.install_fixture("grok", "acp-approve-command");
-    harness.gate.mode.set(READ_ONLY);
+    harness.gate.mode.set_mode(READ_ONLY).await;
     answer_cards(
         &harness,
         r#"{"answers":{"permission":{"answers":["Deny"]}}}"#,
@@ -473,7 +473,7 @@ async fn acp_approvals_allow_once_and_never_for_longer() {
 async fn in_read_only_the_user_decides_what_an_acp_agent_asks_to_do() {
     let harness = Harness::new("acp-approve-ask");
     harness.install_fixture("grok", "acp-approve");
-    harness.gate.mode.set(READ_ONLY);
+    harness.gate.mode.set_mode(READ_ONLY).await;
     let cards = answer_cards(
         &harness,
         r#"{"answers":{"permission":{"answers":["Allow once"]}}}"#,
@@ -521,7 +521,7 @@ async fn in_read_only_the_user_decides_what_an_acp_agent_asks_to_do() {
 async fn a_request_offering_several_ways_to_allow_still_goes_to_the_gate() {
     let harness = Harness::new("acp-approve-repeated");
     harness.install_fixture("grok", "acp-approve-repeated");
-    harness.gate.mode.set(READ_ONLY);
+    harness.gate.mode.set_mode(READ_ONLY).await;
     let cards = answer_cards(
         &harness,
         r#"{"answers":{"permission":{"answers":["Allow once"]}}}"#,
@@ -564,7 +564,7 @@ async fn an_agent_asking_to_change_its_own_mode_is_refused() {
 async fn a_declined_request_is_refused_once_and_the_caller_hears_why() {
     let harness = Harness::new("acp-approve-deny");
     harness.install_fixture("grok", "acp-approve");
-    harness.gate.mode.set(AUTO);
+    harness.gate.mode.set_mode(AUTO).await;
     answer_cards(
         &harness,
         r#"{"answers":{"permission":{"answers":["Deny","Additional note: not now"]}}}"#,
@@ -586,7 +586,7 @@ async fn a_declined_request_is_refused_once_and_the_caller_hears_why() {
 async fn with_nobody_to_ask_an_acp_agents_request_is_refused() {
     let harness = Harness::new("acp-approve-nobody");
     harness.install_fixture("grok", "acp-approve");
-    harness.gate.mode.set(READ_ONLY);
+    harness.gate.mode.set_mode(READ_ONLY).await;
     harness.gate.questions.manage_availability();
     let result = harness
         .registry
@@ -607,13 +607,13 @@ async fn with_nobody_to_ask_an_acp_agents_request_is_refused() {
 async fn grok_starts_in_the_tasks_mode_and_restarts_when_it_changes() {
     let harness = Harness::new("acp-grok-modes");
     harness.install_fixture("grok", "acp");
-    harness.gate.mode.set(READ_ONLY);
+    harness.gate.mode.set_mode(READ_ONLY).await;
     let first = harness
         .registry
         .start(harness.call("acp-9", "row-1"), acp_start("grok", "One"))
         .await;
     assert!(result_text(&first).contains("Done: One"));
-    harness.gate.mode.set(AUTO);
+    harness.gate.mode.set_mode(AUTO).await;
     for (row, prompt) in [("row-2", "Two"), ("row-3", "Three")] {
         let next = harness
             .registry
@@ -655,7 +655,7 @@ async fn antigravity_sets_its_mode_option_from_the_tasks() {
         ("row-2", FULL_ACCESS),
         ("row-3", READ_ONLY),
     ] {
-        harness.gate.mode.set(mode);
+        harness.gate.mode.set_mode(mode).await;
         let result = if row == "row-1" {
             harness
                 .registry
@@ -767,6 +767,54 @@ async fn a_cancelled_acp_turn_resumes_its_session_in_a_new_process() {
         "fixture-session"
     );
     harness.registry.shutdown_all(Duration::from_secs(5)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalidate_bypass_turns_stops_grok_full_access_but_keeps_antigravity_running() {
+    let grok = Harness::new("acp-slow");
+    grok.install_fixture("grok", "acp-slow");
+    grok.gate.mode.set_mode(FULL_ACCESS).await;
+    let grok_registry = Arc::clone(&grok.registry);
+    let grok_call = grok.call("acp-bypass", "row-1");
+    let grok_turn = tokio::spawn(async move {
+        grok_registry
+            .start(grok_call, acp_start("grok", "Run a long command"))
+            .await
+    });
+    wait_for(|| grok.log().contains("session/prompt").then_some(())).await;
+    grok.registry.invalidate_bypass_turns("acp-bypass").await;
+    let grok_result = tokio::time::timeout(WAIT, grok_turn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        result_text(&grok_result).starts_with("Status: cancelled"),
+        "Grok Bypass turn must be cancelled on tighten: {}",
+        result_text(&grok_result)
+    );
+    grok.registry.shutdown_all(Duration::from_secs(5)).await;
+
+    // Antigravity runs with `auto` review even under FullAccess, so
+    // `invalidate_bypass_turns` leaves it running while tightening takes effect
+    // on its next escalated approval request.
+    let agy = Harness::new("acp-slow");
+    agy.install_fixture("agy", "acp-slow");
+    agy.gate.mode.set_mode(FULL_ACCESS).await;
+    let agy_registry = Arc::clone(&agy.registry);
+    let agy_call = agy.call("acp-agy", "row-1");
+    let agy_turn = tokio::spawn(async move {
+        agy_registry
+            .start(agy_call, acp_start("antigravity", "Run a long command"))
+            .await
+    });
+    wait_for(|| agy.log().contains("session/prompt").then_some(())).await;
+    agy.registry.invalidate_bypass_turns("acp-agy").await;
+    assert!(
+        !agy_turn.is_finished(),
+        "Antigravity AutoReviewed turn must not be killed by bypass invalidation"
+    );
+    agy.registry.shutdown_all(Duration::from_secs(5)).await;
+    let _ = tokio::time::timeout(WAIT, agy_turn).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

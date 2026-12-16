@@ -16,12 +16,9 @@ use super::commands::ChatCommand;
 use super::computers::{Destination, Navigate};
 use super::thinking::thinking_label;
 use super::transcript::{render_plan_row, render_subagent_row};
-use super::{
-    COMPOSER_PLACEHOLDER, ChatPopup, ChatScreen, DraftAttachment, OpenSettingsSection,
-    ProjectComputer, SIDE_THREAD_PLACEHOLDER, Section,
-};
+use super::{ChatPopup, ChatScreen, OpenSettingsSection, ProjectComputer, Section};
 use crate::ui::i18n::{UiText, tr};
-use crate::ui::icons::{icon, spinner};
+use crate::ui::icons::{icon, spinner, spinner_with_id};
 use crate::ui::markdown;
 use crate::ui::motion;
 use crate::ui::popup::{Menu, MenuItem, Placement};
@@ -30,41 +27,94 @@ use crate::ui::theme;
 use crate::ui::titlebar;
 use crate::ui::widgets;
 
-/// The composer's button row, left to right. The row renders from this
-/// list and application Vim walks it, so a new control is reachable from
-/// the keyboard once it has an entry here, a rendering, and an action.
+/// The composer's controls application Vim walks. A control is reachable
+/// from the keyboard once it has an entry here, a rendering, and an action.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ComposerControl {
+    /// `+`: the attach popover.
+    Add,
     Model,
-    Integrations,
-    Mode,
-    Attachments,
     Dictate,
+    /// The integrations, in the frame's strip.
+    Integrations,
+    /// The permission mode, in the frame's strip.
+    Mode,
 }
 
 impl ComposerControl {
+    /// The box's row, then its frame's strip.
     const ALL: [Self; 5] = [
+        Self::Add,
         Self::Model,
+        Self::Dictate,
         Self::Integrations,
         Self::Mode,
-        Self::Attachments,
-        Self::Dictate,
     ];
 }
 
-fn mode_item_id(mode: AgentPermissionMode) -> SharedString {
-    SharedString::from(format!("mode-{}", mode.as_str()))
+pub(super) use super::composer_policy::PrimaryAction;
+use super::composer_policy::{ComposerControls, PrimaryTargetKey};
+
+/// Plain view-local animation, sizing, and voice-dictation state for the
+/// composer. Keeps visual/UI bookkeeping out of `ChatScreen`'s top-level
+/// field list without introducing a second GPUI entity.
+pub(super) struct ComposerViewState {
+    pub(super) hovered: bool,
+    pub(super) focus_ring: motion::Tween,
+    pub(super) expand_reveal: motion::Tween,
+    pub(super) primary_width: motion::Tween,
+    pub(super) mic_aside: motion::Tween,
+    pub(super) send_launched: Option<std::time::Instant>,
+    pub(super) draft_generation: u64,
+    pub(super) dictation_op_seq: u64,
+    pub(super) dictation_session: Option<super::action_intents::DictationSession>,
+    pub(super) recording_since: Option<std::time::Instant>,
+    pub(super) recording_tick_pending: std::cell::Cell<bool>,
+    pub(super) attach_paste_key: std::cell::RefCell<Option<Option<SharedString>>>,
+    pub(super) permissions_width: super::composer_frame::PermissionsWidth,
+    pub(super) strip_words: super::composer_frame::StripWords,
 }
 
-fn mode_icon(mode: AgentPermissionMode) -> &'static str {
-    match mode {
-        AgentPermissionMode::ReadOnly => "lock",
-        AgentPermissionMode::Auto => "shield-check",
-        AgentPermissionMode::FullAccess => "zap",
+impl Default for ComposerViewState {
+    fn default() -> Self {
+        Self {
+            hovered: false,
+            focus_ring: motion::Tween::new(0.),
+            expand_reveal: motion::Tween::new(0.),
+            primary_width: motion::Tween::new(0.),
+            mic_aside: motion::Tween::new(0.),
+            send_launched: None,
+            draft_generation: 0,
+            dictation_op_seq: 0,
+            dictation_session: None,
+            recording_since: None,
+            recording_tick_pending: std::cell::Cell::new(false),
+            attach_paste_key: std::cell::RefCell::new(None),
+            permissions_width: Default::default(),
+            strip_words: Default::default(),
+        }
     }
 }
 
-fn mode_label(mode: AgentPermissionMode) -> &'static str {
+fn target_key_hash(key: &PrimaryTargetKey) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Each mode's icon. None of them means anything else in Maple: `lock` is
+/// the encryption mark and an untrusted folder, `shield-check` a trusted
+/// folder, and `zap` a warning.
+pub(super) fn mode_icon(mode: AgentPermissionMode) -> &'static str {
+    match mode {
+        AgentPermissionMode::ReadOnly => "eye",
+        AgentPermissionMode::Auto => "wand-sparkles",
+        AgentPermissionMode::FullAccess => "key-round",
+    }
+}
+
+pub(super) fn mode_label(mode: AgentPermissionMode) -> &'static str {
     match mode {
         AgentPermissionMode::ReadOnly => "chat-mode-read-only",
         AgentPermissionMode::Auto => "chat-mode-auto",
@@ -73,7 +123,7 @@ fn mode_label(mode: AgentPermissionMode) -> &'static str {
 }
 
 /// The chip's accessible name: its mode alone does not say what it sets.
-fn mode_chip_label(mode: AgentPermissionMode) -> &'static str {
+pub(super) fn mode_chip_label(mode: AgentPermissionMode) -> &'static str {
     match mode {
         AgentPermissionMode::ReadOnly => "chat-mode-read-only-chip",
         AgentPermissionMode::Auto => "chat-mode-auto-chip",
@@ -81,7 +131,7 @@ fn mode_chip_label(mode: AgentPermissionMode) -> &'static str {
     }
 }
 
-fn mode_note(mode: AgentPermissionMode) -> &'static str {
+pub(super) fn mode_note(mode: AgentPermissionMode) -> &'static str {
     match mode {
         AgentPermissionMode::ReadOnly => "chat-mode-read-only-note",
         AgentPermissionMode::Auto => "chat-mode-auto-note",
@@ -107,6 +157,9 @@ pub(super) const EMPTY_PANE_PADDING_REMS: f32 = 1.5;
 pub(super) struct ComposerFrame {
     /// The composer region: cards, composer box, palette, padding.
     pub(super) region: Option<gpui::Pixels>,
+    /// The strip's outer available width; fit tier is computed in one frame
+    /// via weighted text shaping with zero feedback loops.
+    pub(super) strip_width: Option<gpui::Pixels>,
     /// The height the region takes when expanded.
     pub(super) room: Option<gpui::Pixels>,
     /// The empty state's title and privacy line at rest, which fold away
@@ -272,7 +325,7 @@ impl ChatScreen {
         })
     }
 
-    /// A new task's folder and branch, above the composer. A saved task's
+    /// A new task's folder, above the composer. A saved task's
     /// folder is in the sidebar, so the top bar carries neither.
     fn render_project_context(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         div()
@@ -301,39 +354,26 @@ impl ChatScreen {
                     Placement::AboveStart,
                     window,
                     cx,
-                    Self::project_menu,
+                    |this, _, cx| this.project_menu(cx),
                 )
                 .min_w_0()
                 .max_w_full(),
             )
-            .when_some(self.branch_label.clone(), |row, branch| {
-                row.child(
-                    div()
-                        .flex_none()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(gpui::rgb(theme::status_error()))
-                        .max_w(px(200.))
-                        .truncate()
-                        .debug_selector(|| "project-branch".to_string())
-                        .child(gpui::text!(branch)),
-                )
-            })
     }
 
     /// `button` as the opener of `popup`, with `menu` attached below or
     /// above it while the popup is open.
-    fn with_menu<E: gpui::StatefulInteractiveElement + IntoElement>(
+    pub(super) fn with_menu<E: gpui::StatefulInteractiveElement + IntoElement>(
         &self,
         popup: ChatPopup,
         button: E,
         placement: Placement,
         window: &mut Window,
         cx: &mut Context<Self>,
-        menu: impl FnOnce(&Self, &mut Context<Self>) -> Menu<Self>,
+        menu: impl FnOnce(&Self, &mut Window, &mut Context<Self>) -> Menu<Self>,
     ) -> Div {
         let menu = self.popup.is_open(&popup).then(|| {
-            let menu = menu(self, cx);
+            let menu = menu(self, window, cx);
             self.popup.render(menu, placement, window, cx)
         });
         div()
@@ -352,18 +392,37 @@ impl ChatScreen {
     fn press_chip(&mut self, popup: ChatPopup, window: &mut Window, cx: &mut Context<Self>) {
         match popup {
             ChatPopup::Project => self.execute_command(ChatCommand::ChooseProject, window, cx),
+            // From the keyboard, the permissions open on their control.
+            ChatPopup::Mode if !self.popup.is_open(&popup) && window.last_input_was_keyboard() => {
+                self.open_permissions(true, cx)
+            }
             popup => self.toggle_popup(popup, cx),
         }
     }
 
-    /// The controls the row shows now, in order.
+    /// The controls the composer shows now, in application Vim's order:
+    /// derived purely from [`composer_policy::derive_controls`] with zero
+    /// render-cached booleans.
     pub(super) fn composer_controls(&self) -> impl Iterator<Item = ComposerControl> + '_ {
+        let visible = self
+            .derived_composer_controls_without_app()
+            .visible_controls;
         ComposerControl::ALL
-            .into_iter()
-            .filter(|control| match control {
-                ComposerControl::Dictate => self.audio_caps.transcription,
-                _ => true,
+            .iter()
+            .copied()
+            .filter(move |control| match control {
+                ComposerControl::Add => visible.add,
+                ComposerControl::Model => visible.model,
+                ComposerControl::Dictate => visible.dictate,
+                ComposerControl::Integrations => visible.integrations,
+                ComposerControl::Mode => visible.mode,
             })
+    }
+
+    /// A new task's integrations have not been listed: their read is on its
+    /// way, or failed (`draft_mcp_failed`). None to switch is not known.
+    pub(super) fn integrations_unknown(&self) -> bool {
+        self.draft && self.selected_session.is_none() && self.draft_mcp_defaults.is_none()
     }
 
     /// Press `control` from the keyboard, as a click would. A menu opens on
@@ -374,197 +433,540 @@ impl ChatScreen {
         cx: &mut Context<Self>,
     ) {
         match control {
+            ComposerControl::Add => self.open_add(cx),
             ComposerControl::Model => self.open_model_panel(cx),
+            ComposerControl::Dictate => self.toggle_recording(cx),
             ComposerControl::Integrations => {
                 self.popup.open(ChatPopup::Integrations, cx);
                 self.refresh_session_mcp(cx);
             }
-            ComposerControl::Mode => {
-                self.popup
-                    .open_highlighted(ChatPopup::Mode, mode_item_id(self.permission_mode), cx)
-            }
-            ComposerControl::Attachments => self.pick_attachments(cx),
-            ComposerControl::Dictate => self.toggle_recording(cx),
+            ComposerControl::Mode => self.open_permissions(true, cx),
         }
     }
 
-    /// One control of the button row, underlined while application Vim has
-    /// it selected.
-    fn render_composer_control(
+    /// `+`: the attach popover. The task's integrations and permission
+    /// mode live in the frame's strip, not here.
+    pub(super) fn open_add(&mut self, cx: &mut Context<Self>) {
+        // Paste may have been rebound since the popover last opened.
+        *self.composer_view.attach_paste_key.get_mut() = None;
+        self.popup.open(ChatPopup::Attach, cx);
+    }
+
+    /// The `+` button, on a new task and in a conversation alike: it
+    /// attaches, and only attaches.
+    fn render_add_button(
         &self,
-        control: ComposerControl,
         selected: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        let element = match control {
-            ComposerControl::Model => {
-                let label = self
-                    .selected_model
-                    .as_deref()
-                    .map(|model| self.model_label(model))
-                    .map(str::to_string)
-                    .unwrap_or_else(|| tr("chat-model").to_string());
-                let chip_name = label.clone();
-                // The level rides on the chip once the model's levels are
-                // known, for a model that thinks: a pick waiting to save,
-                // else the saved level, as the panel shows it.
-                let chosen = self.effort_chosen();
-                let level = chosen.map(thinking_label);
-                // At a model's top level the effort word stays warm, as the
-                // panel's slider does.
-                let detail_color: gpui::Hsla = match (self.thinking.as_ref(), chosen) {
-                    (Some(state), Some(chosen))
-                        if state.levels.len() > 1 && state.levels.last() == Some(&chosen) =>
-                    {
-                        crate::ui::effort_slider::heat_color(super::effort::level_heat(chosen))
-                    }
-                    _ => gpui::rgb(theme::text_muted()).into(),
-                };
-                let mut button = chip(
-                    "model-picker",
-                    None,
-                    label,
-                    level
-                        .clone()
-                        .map(|level| (level, detail_color, self.thinking_epoch)),
-                    true,
-                    self.popup.is_open(&ChatPopup::Model),
-                );
-                if let Some(level) = level {
-                    button = button.aria_label(self.messages.get(
-                        "chat-model-effort-chip",
-                        [
-                            ("model", chip_name.into()),
-                            ("effort", level.to_string().into()),
-                        ],
-                    ));
-                }
-                self.with_menu(
-                    ChatPopup::Model,
-                    button,
-                    Placement::AboveStart,
-                    window,
-                    cx,
-                    |this, cx| this.model_menu(cx),
+    ) -> Div {
+        let popup = ChatPopup::Attach;
+        let open = self.popup.is_open(&popup);
+        let label = tr("chat-attach");
+        let button = div()
+            .id("composer-add")
+            .debug_selector(|| "composer-add".to_string())
+            .role(gpui::Role::Button)
+            .aria_label(label.clone())
+            .tab_index(0)
+            // It has no fill at rest; the ring's own would cover the glyph.
+            .focus_visible(widgets::focus_ring_on(gpui::rgb(theme::bg_sidebar_pill())))
+            .on_key_down(ChatScreen::sidebar_button_key_down)
+            .size_8()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(theme::RADIUS_LG)
+            .when(open, |el| el.bg(gpui::rgb(theme::bg_sidebar_pill())))
+            .hover_bg(gpui::rgb(theme::bg_sidebar_pill()))
+            .hover(|style| style.cursor_pointer())
+            .active(|style| style.bg(gpui::rgb(theme::bg_sidebar_row_selected())))
+            .when(self.attachment_picking, |el| el.opacity(0.5))
+            .when(!open, |el| el.tooltip(widgets::tooltip(label, None)))
+            .child(icon("plus", px(18.), chip_color(open)));
+        let menu = self.popup.is_open(&popup).then(|| {
+            let menu = self.attach_menu(window, cx);
+            // Native GPUI Paste action dispatch inside `AttachMenu` supports
+            // custom remappings and multi-stroke chords.
+            div()
+                .key_context("AttachMenu")
+                .on_action(
+                    cx.listener(|this, _: &crate::ui::text_input::Paste, _, cx| {
+                        this.paste_from_attach_menu(cx);
+                    }),
                 )
-                // The model's name truncates before the row squeezes Send.
-                .min_w_0()
-            }
-            ComposerControl::Integrations => self.with_menu(
-                ChatPopup::Integrations,
-                chip(
-                    "mcp-menu",
-                    Some("puzzle"),
-                    if self.mcp_enabled_count == 0 {
-                        tr("chat-integrations")
+                .child(self.popup.render(menu, Placement::AboveStart, window, cx))
+        });
+        vim_mark(
+            div()
+                .relative()
+                .child(self.popup.trigger(popup, button, cx, |this, _, cx| {
+                    if this.popup.is_open(&ChatPopup::Attach) {
+                        this.popup.close(cx);
                     } else {
-                        self.messages.get(
-                            "chat-integration-count",
-                            [("count", self.mcp_enabled_count.into())],
-                        )
-                    },
-                    None,
-                    false,
-                    self.popup.is_open(&ChatPopup::Integrations),
-                ),
-                Placement::AboveStart,
-                window,
-                cx,
-                |this, _| this.integrations_menu(),
-            ),
-            ComposerControl::Mode => self.with_menu(
-                ChatPopup::Mode,
-                chip(
-                    "permission-mode-menu",
-                    Some(mode_icon(self.permission_mode)),
-                    tr(mode_label(self.permission_mode)).to_string(),
-                    None,
-                    true,
-                    self.popup.is_open(&ChatPopup::Mode),
-                )
-                .aria_label(tr(mode_chip_label(self.permission_mode))),
-                Placement::AboveStart,
-                window,
-                cx,
-                |this, _| this.mode_menu(),
-            ),
-            ComposerControl::Attachments => div().child(
-                div()
-                    .id("add-attachments")
-                    .size_8()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(theme::RADIUS_LG)
-                    .hover_bg(gpui::rgb(theme::bg_sidebar_pill()))
-                    .hover(|style| style.cursor_pointer())
-                    .active(|style| style.bg(gpui::rgb(theme::bg_sidebar_pill())))
-                    .when(self.attachment_picking, |el| el.opacity(0.5))
-                    .tooltip(widgets::tooltip(tr("chat-attach"), None))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.activate_composer_control(ComposerControl::Attachments, cx);
-                    }))
-                    .child(icon("paperclip", px(16.), theme::text_secondary())),
-            ),
-            ComposerControl::Dictate => {
-                let recording = self.recording;
-                let transcribing = self.transcribing;
-                div().child(
-                    div()
-                        .id("record-voice")
-                        .size_8()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(theme::RADIUS_LG)
-                        .when(recording, |el| el.bg(gpui::rgb(theme::status_error())))
-                        .hover_bg(gpui::rgb(if recording {
-                            theme::status_error()
-                        } else {
-                            theme::bg_sidebar_pill()
-                        }))
-                        .hover(|style| style.cursor_pointer())
-                        .when(transcribing, |el| el.opacity(0.5))
-                        .tooltip(widgets::tooltip(
-                            if recording {
-                                tr("chat-stop-recording")
-                            } else {
-                                tr("chat-dictate")
-                            },
-                            None,
-                        ))
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.activate_composer_control(ComposerControl::Dictate, cx);
-                        }))
-                        .child(if transcribing {
-                            spinner("transcribing", px(16.), theme::text_secondary())
-                        } else if recording {
-                            icon("square", px(14.), theme::on_accent()).into_any_element()
-                        } else {
-                            icon("mic", px(16.), theme::text_secondary()).into_any_element()
-                        }),
-                )
-            }
-        };
-        // The accent bar is the application Vim selection mark, as on
-        // sidebar and transcript rows; under a chip it sits along the
-        // bottom without changing the row's layout.
-        element
-            .relative()
-            .when(selected, |element| {
-                element.child(
-                    div()
-                        .absolute()
-                        .bottom_0()
-                        .left_1()
-                        .right_1()
-                        .h(px(2.))
-                        .rounded_full()
-                        .bg(gpui::rgb(theme::accent())),
-                )
+                        this.open_add(cx);
+                    }
+                }))
+                .children(menu),
+            selected,
+        )
+    }
+
+    /// Paste an image from the clipboard while the attach popover has focus,
+    /// closing the popover just as a file drop does.
+    fn paste_from_attach_menu(&mut self, cx: &mut Context<Self>) {
+        if !self.popup.is_open(&ChatPopup::Attach) {
+            return;
+        }
+        let image = cx.read_from_clipboard().and_then(|item| {
+            item.entries().iter().find_map(|entry| match entry {
+                gpui::ClipboardEntry::Image(image) => Some(image.clone()),
+                _ => None,
             })
-            .into_any_element()
+        });
+        let Some(image) = image else {
+            return;
+        };
+        cx.stop_propagation();
+        self.popup.close(cx);
+        self.paste_image(image, cx);
+    }
+
+    /// The model chip, with the effort level riding on it.
+    fn render_model_chip(
+        &self,
+        selected: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let label = self
+            .selected_model
+            .as_deref()
+            .map(|model| self.model_label(model))
+            .map(str::to_string)
+            .unwrap_or_else(|| tr("chat-model").to_string());
+        let chip_name = label.clone();
+        // The level rides on the chip once the model's levels are
+        // known, for a model that thinks: a pick waiting to save,
+        // else the saved level, as the panel shows it.
+        let chosen = self.effort_chosen();
+        let level = chosen.map(thinking_label);
+        // At a model's top level the effort word stays warm, as the
+        // panel's slider does.
+        let detail_color: gpui::Hsla = match (self.thinking.as_ref(), chosen) {
+            (Some(state), Some(chosen))
+                if state.levels.len() > 1 && state.levels.last() == Some(&chosen) =>
+            {
+                crate::ui::effort_slider::heat_color(super::effort::level_heat(chosen))
+            }
+            _ => gpui::rgb(theme::text_muted()).into(),
+        };
+        let mut button = chip(
+            "model-picker",
+            label,
+            level
+                .clone()
+                .map(|level| (level, detail_color, self.thinking_epoch)),
+            self.popup.is_open(&ChatPopup::Model),
+        );
+        if let Some(level) = level {
+            button = button.aria_label(self.messages.get(
+                "chat-model-effort-chip",
+                [
+                    ("model", chip_name.into()),
+                    ("effort", level.to_string().into()),
+                ],
+            ));
+        }
+        vim_mark(
+            self.with_menu(
+                ChatPopup::Model,
+                button,
+                Placement::AboveStart,
+                window,
+                cx,
+                |this, _, cx| this.model_menu(cx),
+            ),
+            selected,
+        )
+        // The model's name truncates before the row squeezes Send.
+        .min_w_0()
+    }
+
+    /// The round button. Its outer shell `.id("composer-primary")` stays
+    /// stable so fills, glyphs, and pill width animate smoothly without
+    /// resetting; its interactive target overlay is keyed on
+    /// `controls.primary_target` and re-verified at dispatch time so neither
+    /// `Stop -> Dictate` nor `Stop(Run1) -> Stop(Run2)` can misfire mid-press.
+    fn render_primary(
+        &mut self,
+        controls: &ComposerControls,
+        selected: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let action = controls.primary;
+        let now = motion::now();
+        let reduced = cx.reduce_motion();
+        let (queue, moving) = self.composer_view.primary_width.step(
+            if action == PrimaryAction::Queue {
+                1.
+            } else {
+                0.
+            },
+            motion::TOGGLE,
+            now,
+            reduced,
+        );
+        if moving {
+            window.request_animation_frame();
+        }
+        let queue_label = tr("chat-queue");
+        let queue_text_width = crate::ui::typography::single_line_width_weighted(
+            window,
+            &queue_label,
+            crate::assets::FONT_BODY,
+            gpui::FontWeight::MEDIUM,
+            gpui::rems(0.75).to_pixels(window.rem_size()),
+        );
+        let queue_pill_width = (queue_text_width + px(24.)).ceil().max(px(72.));
+        let (selector, label): (&'static str, Option<SharedString>) = match action {
+            PrimaryAction::Dictate => ("record-voice", Some(tr("chat-dictate"))),
+            PrimaryAction::Recording => ("record-voice", Some(tr("chat-stop-recording"))),
+            PrimaryAction::Send => ("send-message", Some(tr("chat-send"))),
+            PrimaryAction::Steer => ("send-message", Some(tr("chat-steer-current-run"))),
+            PrimaryAction::Queue => ("send-message", Some(tr("chat-queue-next-turn"))),
+            PrimaryAction::Stop => ("stop-run", Some(tr("chat-stop-run"))),
+            PrimaryAction::Busy => ("send-message", Some(tr(controls.status_label_key))),
+            // A Send with nothing to send (or waiting on mode change): named, and disabled.
+            PrimaryAction::Idle => ("send-message", Some(tr("chat-send"))),
+        };
+        // One layer per look; each eases to on or off by itself, so a
+        // change of job never shows two glyphs at full strength.
+        let neutral = matches!(
+            action,
+            PrimaryAction::Dictate
+                | PrimaryAction::Busy
+                | PrimaryAction::Queue
+                | PrimaryAction::Idle
+        );
+        // The arrow lifts away as a message goes out.
+        let launched = self
+            .composer_view
+            .send_launched
+            .is_some_and(|at| now.saturating_duration_since(at) < motion::TOGGLE.settle);
+        let layers = [
+            primary_layer("composer-primary-neutral", neutral, |on| {
+                fill(on, theme::bg_sidebar_pill()).into_any_element()
+            }),
+            primary_layer(
+                "composer-primary-send",
+                matches!(action, PrimaryAction::Send | PrimaryAction::Steer),
+                |on| {
+                    fill(on, theme::send_top())
+                        .bg(gpui::linear_gradient(
+                            180.,
+                            gpui::linear_color_stop(gpui::rgb(theme::send_top()), 0.),
+                            gpui::linear_color_stop(gpui::rgb(theme::send_bottom()), 1.),
+                        ))
+                        .into_any_element()
+                },
+            ),
+            primary_layer(
+                "composer-primary-stop",
+                action == PrimaryAction::Stop,
+                |on| fill(on, theme::bg_default_button()).into_any_element(),
+            ),
+            primary_layer(
+                "composer-primary-recording",
+                action == PrimaryAction::Recording,
+                |on| {
+                    if on <= 0. {
+                        return fill(0., theme::status_error()).into_any_element();
+                    }
+                    // Listening breathes, so the button says it is live.
+                    motion::ticker(
+                        "composer-primary-breath",
+                        motion::LISTENING_BREATH,
+                        move |phase| {
+                            fill(
+                                on * motion::pulse(phase, 0., 0.78, 1.),
+                                theme::status_error(),
+                            )
+                            .into_any_element()
+                        },
+                    )
+                    .into_any_element()
+                },
+            ),
+            primary_layer(
+                "composer-primary-mic",
+                action == PrimaryAction::Dictate,
+                |on| glyph(on, scaled_icon("mic", theme::text_secondary(), on)),
+            ),
+            primary_layer(
+                "composer-primary-arrow",
+                matches!(action, PrimaryAction::Send | PrimaryAction::Steer) && !launched,
+                move |on| {
+                    let lift = if launched { 1. - on } else { 0. };
+                    motion::shifted(glyph(on, scaled_icon("arrow-up", theme::on_accent(), on)))
+                        .offset(gpui::point(px(0.), px(-7. * lift)))
+                        .into_any_element()
+                },
+            ),
+            // Nothing to send and no dictation: Send, waiting for a draft.
+            primary_layer(
+                "composer-primary-idle",
+                action == PrimaryAction::Idle,
+                |on| glyph(on, scaled_icon("arrow-up", theme::text_muted(), on)),
+            ),
+            primary_layer(
+                "composer-primary-stop-square",
+                action == PrimaryAction::Stop,
+                |on| glyph(on, square(theme::text_on_default_button())),
+            ),
+            primary_layer(
+                "composer-primary-recording-square",
+                action == PrimaryAction::Recording,
+                |on| glyph(on, square(theme::on_accent())),
+            ),
+            primary_layer(
+                "composer-primary-queue",
+                action == PrimaryAction::Queue,
+                move |on| {
+                    let queue_label = queue_label.clone();
+                    glyph(
+                        on,
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(gpui::rgb(theme::text_primary()))
+                            .whitespace_nowrap()
+                            .child(queue_label)
+                            .into_any_element(),
+                    )
+                },
+            ),
+        ];
+        let busy = (action == PrimaryAction::Busy).then(|| {
+            glyph(
+                1.,
+                spinner_with_id(
+                    SharedString::new_static("spinner-composer-primary-busy"),
+                    px(16.),
+                    theme::text_secondary(),
+                ),
+            )
+        });
+        let shortcut = matches!(
+            action,
+            PrimaryAction::Send | PrimaryAction::Steer | PrimaryAction::Queue
+        )
+        .then_some("↵");
+        let pressable = controls.primary_target != PrimaryTargetKey::None;
+        // Enter sends from the field and Escape stops; dictation has no key
+        // of its own, so the button is a tab stop while it dictates.
+        let dictation = matches!(action, PrimaryAction::Dictate | PrimaryAction::Recording);
+        let expected_target = controls.primary_target.clone();
+        let target_hash = target_key_hash(&expected_target);
+        let overlay = div()
+            .id(("composer-primary-target", target_hash as usize))
+            .debug_selector(move || selector.to_string())
+            .absolute()
+            .inset_0()
+            .rounded_full()
+            .when_some(label.clone(), |el, label| {
+                el.role(gpui::Role::Button).aria_label(label)
+            })
+            .when(dictation, |el| {
+                el.tab_index(0)
+                    .focus_visible(widgets::focus_ring)
+                    .on_key_down(ChatScreen::sidebar_button_key_down)
+            })
+            .when(!pressable, |el| {
+                el.a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
+            })
+            .when(pressable, |el| {
+                el.hover(|style| style.cursor_pointer())
+                    .when_some(label, |el, label| {
+                        el.tooltip(widgets::tooltip(label, shortcut))
+                    })
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        // Re-verify live target identity at click release so
+                        // a mid-press state transition cannot execute the wrong
+                        // action or stop a different task/run.
+                        let live = this.derived_composer_controls(cx);
+                        if live.primary_target != expected_target {
+                            return;
+                        }
+                        match live.primary {
+                            PrimaryAction::Dictate | PrimaryAction::Recording => {
+                                this.toggle_recording(cx)
+                            }
+                            PrimaryAction::Send | PrimaryAction::Steer | PrimaryAction::Queue => {
+                                this.send_inner(cx)
+                            }
+                            PrimaryAction::Stop => this.stop(cx),
+                            PrimaryAction::Busy | PrimaryAction::Idle => {}
+                        }
+                    }))
+            });
+        let button = div()
+            .id("composer-primary")
+            .relative()
+            .flex_none()
+            .h_8()
+            .w(px(32.) + (queue_pill_width - px(32.)) * queue)
+            .rounded_full()
+            .when(pressable, |el| {
+                el.hover(|style| style.opacity(0.9))
+                    .active(|style| style.opacity(0.75))
+            })
+            .children(layers)
+            .children(busy)
+            .child(overlay);
+        vim_mark(
+            div().child(button),
+            selected && matches!(action, PrimaryAction::Dictate | PrimaryAction::Recording),
+        )
+    }
+
+    /// The mic beside Send while a draft waits, and beside Stop during a
+    /// run: it slides in from under the round button, whose job it held
+    /// while the box was empty, and folds away the same way. Its slot eases
+    /// open, so nothing jumps.
+    fn render_mic_aside(
+        &mut self,
+        shown: bool,
+        selected: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let now = motion::now();
+        let (on, moving) = self.composer_view.mic_aside.step(
+            if shown { 1. } else { 0. },
+            motion::TOGGLE,
+            now,
+            cx.reduce_motion(),
+        );
+        if moving {
+            window.request_animation_frame();
+        }
+        let eased = motion::ease_out_cubic(on);
+        let frame = div()
+            .id("record-voice-aside")
+            .debug_selector(|| "record-voice-aside".to_string())
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(theme::RADIUS_LG)
+            .opacity(eased);
+        let glyph = icon("mic", px(16.), theme::text_muted());
+        let button = if shown {
+            frame
+                .role(gpui::Role::Button)
+                .aria_label(tr("chat-dictate"))
+                .tab_index(0)
+                // It has no fill at rest; the ring's own would cover the glyph.
+                .focus_visible(widgets::focus_ring_on(gpui::rgb(theme::bg_sidebar_pill())))
+                .on_key_down(ChatScreen::sidebar_button_key_down)
+                .hover_bg(gpui::rgb(theme::bg_sidebar_pill()))
+                .hover(|style| style.cursor_pointer())
+                .active(|style| style.bg(gpui::rgb(theme::bg_sidebar_row_selected())))
+                .tooltip(widgets::tooltip(tr("chat-dictate"), None))
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.toggle_recording(cx);
+                }))
+                .child(glyph)
+                .into_any_element()
+        } else {
+            // Folding away: drawn, but no longer a control.
+            frame.child(glyph).into_any_element()
+        };
+        vim_mark(
+            div()
+                .relative()
+                .flex_none()
+                .h_8()
+                .w(px(32. * eased))
+                .mr(px(2. * eased))
+                .child(
+                    motion::shifted(div().absolute().inset_0().child(button))
+                        .offset(gpui::point(px(10. * (1. - eased)), px(0.))),
+                ),
+            selected && shown,
+        )
+    }
+
+    /// Dictation's row, in place of `+` and the model while it listens: a
+    /// level wave, what it is doing, and for how long.
+    fn render_listening(&self, cx: &mut Context<Self>) -> Div {
+        let recording = self.recording;
+        let since = self.composer_view.recording_since;
+        let label = if recording {
+            tr("chat-listening")
+        } else {
+            tr("chat-transcribing")
+        };
+        let elapsed = since.filter(|_| recording).map(|since| {
+            let seconds = motion::now().saturating_duration_since(since).as_secs();
+            format!("{}:{:02}", seconds / 60, seconds % 60)
+        });
+        if recording {
+            self.schedule_recording_tick(cx);
+        }
+        div()
+            .debug_selector(|| "composer-listening".to_string())
+            .flex()
+            .items_center()
+            .gap_2()
+            .h_8()
+            .px_2()
+            .text_xs()
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(gpui::rgb(theme::text_secondary()))
+            .when(recording, |row| {
+                row.child(motion::ticker(
+                    "composer-listening-wave",
+                    motion::LISTENING_WAVE,
+                    |phase| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .h(px(18.))
+                            .children((0..14).map(|bar| {
+                                // A travelling wave: calm, never empty, never
+                                // touching the row's edges.
+                                let wave = ((phase * std::f32::consts::TAU) + bar as f32 * 0.9)
+                                    .sin()
+                                    .abs();
+                                div()
+                                    .w(px(2.))
+                                    .h(px(4. + 12. * wave))
+                                    .rounded_full()
+                                    .bg(gpui::rgb(theme::status_error()))
+                            }))
+                            .into_any_element()
+                    },
+                ))
+            })
+            .when(!recording, |row| {
+                row.child(spinner_with_id(
+                    SharedString::new_static("spinner-composer-transcribing"),
+                    px(12.),
+                    theme::text_muted(),
+                ))
+            })
+            .child(gpui::text!(label))
+            .children(elapsed.map(|elapsed| {
+                div()
+                    .font_family(crate::assets::FONT_MONO)
+                    .text_color(gpui::rgb(theme::text_muted()))
+                    .child(gpui::text!(elapsed))
+            }))
     }
 
     /// Explicit new-project choices, followed by at most three recent projects.
@@ -725,113 +1127,6 @@ impl ChatScreen {
         menu.footer(self.effort_footer(cx))
     }
 
-    /// What the task may do without asking.
-    fn mode_menu(&self) -> Menu<Self> {
-        Menu::new("mode-menu", px(320.))
-            .label(tr("chat-mode"))
-            .application_vim(self.application_vim_enabled)
-            .items(
-                [
-                    AgentPermissionMode::ReadOnly,
-                    AgentPermissionMode::Auto,
-                    AgentPermissionMode::FullAccess,
-                ]
-                .map(|mode| {
-                    MenuItem::new(
-                        mode_item_id(mode),
-                        tr(mode_label(mode)),
-                        move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
-                            this.set_permission_mode(mode, cx);
-                        },
-                    )
-                    .icon(mode_icon(mode))
-                    .note(tr(mode_note(mode)))
-                    .current(self.permission_mode == mode)
-                }),
-            )
-    }
-
-    /// The task's integrations, each with a switch. A server that still
-    /// needs setup opens Settings instead.
-    fn integrations_menu(&self) -> Menu<Self> {
-        let mut menu = Menu::new("integrations-menu", px(360.))
-            .label(tr("chat-integrations"))
-            .max_height(px(320.))
-            .application_vim(self.application_vim_enabled)
-            .header(tr("chat-integrations"));
-        if self.session_mcp.is_empty() {
-            menu = menu.child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .text_sm()
-                    .text_color(gpui::rgb(theme::text_muted()))
-                    .child(tr("chat-no-integrations")),
-            );
-        }
-        for server in &self.session_mcp {
-            let name = server.name.clone();
-            let kind = server.kind;
-            let enabled = server.enabled;
-            let available = server.available;
-            let usable = available || enabled;
-            let content = div()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .line_clamp(1)
-                        .text_ellipsis()
-                        .child(server.display_name.clone()),
-                )
-                .when(!server.description.is_empty(), |column| {
-                    column.child(
-                        div()
-                            .text_xs()
-                            .text_color(gpui::rgb(theme::text_muted()))
-                            .line_clamp(2)
-                            .child(composer_integration_description(server)),
-                    )
-                })
-                .when(!available, |column| {
-                    column.child(
-                        div()
-                            .text_xs()
-                            .text_color(gpui::rgb(theme::status_warning()))
-                            .child(tr("chat-setup-integrations")),
-                    )
-                });
-            let item = MenuItem::new(
-                SharedString::from(format!("mcp-{kind:?}-{name}")),
-                server.display_name.clone(),
-                move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
-                    if usable {
-                        this.toggle_session_mcp(name.clone(), kind, !enabled, cx);
-                    } else {
-                        cx.emit(OpenSettingsSection(Section::Integrations));
-                    }
-                },
-            )
-            .content(content);
-            menu = menu.item(if usable {
-                item.switch(enabled)
-            } else {
-                item.trailing(widgets::switch_track(enabled))
-            });
-        }
-        menu.separator().item(
-            MenuItem::new(
-                "mcp-manage",
-                tr("chat-manage-integrations"),
-                |_: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
-                    cx.emit(OpenSettingsSection(Section::Integrations));
-                },
-            )
-            .style(|row| row.text_color(gpui::rgb(theme::accent()))),
-        )
-    }
-
     /// Command palette shown while the composer text starts with "/".
     /// Lists built-ins plus the project's skill commands, filtered by the
     /// typed prefix; clicking completes the command in the composer.
@@ -970,13 +1265,7 @@ impl ChatScreen {
             pending: true,
             error: None,
         });
-        if self.queue_edit.is_none()
-            && let Some(composer) = self.composer.clone()
-        {
-            composer.update(cx, |input, cx| {
-                input.set_placeholder_key(SIDE_THREAD_PLACEHOLDER, cx)
-            });
-        }
+        self.sync_composer_placeholder(cx);
         let backend = self.backend.clone();
         let user_id = self.user_id.clone();
         let session_id = session_id.to_string();
@@ -1006,13 +1295,7 @@ impl ChatScreen {
     /// Close the side thread; later messages go to the task again.
     pub(super) fn close_side_thread(&mut self, cx: &mut Context<Self>) {
         self.btw = None;
-        if self.queue_edit.is_none()
-            && let Some(composer) = self.composer.clone()
-        {
-            composer.update(cx, |input, cx| {
-                input.set_placeholder_key(COMPOSER_PLACEHOLDER, cx)
-            });
-        }
+        self.sync_composer_placeholder(cx);
         cx.notify();
     }
 
@@ -1451,30 +1734,12 @@ impl ChatScreen {
     }
 
     pub(super) fn render_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let running = self.is_run_active();
-        // The first send's create keeps the composer's text on show and
-        // the composer waiting, like the runtime boot does.
-        let pending_create = self.selected_session.is_none() && self.session_setup_pending;
-        let disabled =
-            self.booting || self.loading_session.is_some() || pending_create || self.send_pending();
-        let status_label = if self.booting {
-            tr("chat-starting")
-        } else if self.loading_session.is_some() {
-            tr("chat-opening-task")
-        } else if pending_create {
-            tr("chat-creating-task")
-        } else {
-            tr("chat-sending")
-        };
-        let has_text = self.composer_has_text;
-        let has_attachments = !self.draft_attachments.is_empty();
-        let attachments_ready = self.draft_attachments.iter().all(DraftAttachment::ready);
-        let can_send = !disabled && attachments_ready && (has_text || has_attachments);
-        // One control. Stop only while a run is active and nothing is
-        // waiting to send. Text, or an file that is still being prepared,
-        // turns it back into Send, which follows the active-run default.
-        let drafting = has_text || has_attachments;
-        let show_stop = running && !self.booting && !pending_create && !drafting;
+        let derived = self.derived_composer_controls(cx);
+        self.sync_composer_placeholder_key(derived.placeholder_key, cx);
+        let disabled = derived.busy_status_shown;
+        let status_label = tr(derived.status_label_key);
+        let conversation = self.selected_session.is_some();
+        let listening = derived.listening_row_shown;
         let usage_tray = self
             .usage_limit_reached()
             .then(|| self.render_usage_tray(cx));
@@ -1483,20 +1748,38 @@ impl ChatScreen {
         // Layout follows the box while it eases; the icon and tooltip
         // name the state it is heading to.
         let fills = self.composer_fills();
-        // Send ↔ Stop and the send fill's enabled state ease over TOGGLE.
-        let (send_stop, send_ready) = {
-            let now = motion::now();
-            let reduced = cx.reduce_motion();
-            let step = |tween: &mut motion::Tween, on: bool| {
-                tween.step(if on { 1. } else { 0. }, motion::TOGGLE, now, reduced)
-            };
-            let (stop, stop_moving) = step(&mut self.send_stop, show_stop);
-            let (ready, ready_moving) = step(&mut self.send_ready, can_send);
-            if stop_moving || ready_moving {
-                window.request_animation_frame();
-            }
-            (stop, ready)
-        };
+        let now = motion::now();
+        let reduced = cx.reduce_motion();
+        // A hairline at rest; coral while the box has focus or one of its
+        // own menus is open.
+        let focused = !disabled && self.composer_focused(window, cx);
+        let (focus, focus_moving) = self.composer_view.focus_ring.step(
+            if focused { 1. } else { 0. },
+            motion::TOGGLE,
+            now,
+            reduced,
+        );
+        // The expand button shows while the pointer is over the box, for a
+        // draft of more than one line, and while expanded. It eases in
+        // over ENTER and out, quicker, over HOVER.
+        let multiline = self
+            .composer
+            .as_ref()
+            .is_some_and(|input| input.read(cx).height_beyond_one_row() > px(0.5));
+        let reveal_expand = self.composer_view.hovered || multiline || expanded || fills;
+        let (expand_shown, expand_moving) = self.composer_view.expand_reveal.step(
+            if reveal_expand { 1. } else { 0. },
+            if reveal_expand {
+                motion::ENTER
+            } else {
+                motion::HOVER
+            },
+            now,
+            reduced,
+        );
+        if focus_moving || expand_moving {
+            window.request_animation_frame();
+        }
         let composer = self.composer.clone();
         let vim_badge = composer
             .as_ref()
@@ -1541,18 +1824,44 @@ impl ChatScreen {
                     })
             });
         let selected_control = self.application_vim_selected_control(window);
-        let controls = self
-            .composer_controls()
-            .map(|control| {
-                self.render_composer_control(control, selected_control == Some(control), window, cx)
-            })
-            .collect::<Vec<_>>();
-        let (controls, controls_held) = self.reveal_composer_controls(controls);
+        // While dictation listens its row takes the place of `+` and the
+        // model; otherwise they reveal together once the model is known.
+        let (controls, controls_held) = if listening {
+            (self.render_listening(cx).into_any_element(), false)
+        } else {
+            let controls = vec![
+                self.render_add_button(selected_control == Some(ComposerControl::Add), window, cx)
+                    .into_any_element(),
+                self.render_model_chip(
+                    selected_control == Some(ComposerControl::Model),
+                    window,
+                    cx,
+                )
+                .into_any_element(),
+            ];
+            self.reveal_composer_controls(controls)
+        };
+        let aside = self.audio_caps.transcription.then(|| {
+            self.render_mic_aside(
+                derived.mic_aside_shown,
+                selected_control == Some(ComposerControl::Dictate),
+                window,
+                cx,
+            )
+        });
+        let primary_button = self.render_primary(
+            &derived,
+            selected_control == Some(ComposerControl::Dictate),
+            window,
+            cx,
+        );
         let drafts = &self.draft_attachments;
         let upload = self
             .selected_upload()
             .map(|(id, upload)| (id.to_string(), upload.label.clone()));
+        let border = gpui::rgb(theme::border()).into();
         let composer_box = div()
+            .id("composer-box")
             .w_full()
             .flex()
             .flex_col()
@@ -1560,12 +1869,19 @@ impl ChatScreen {
             .debug_selector(|| "composer-box".to_string())
             .when(fills, |container| container.flex_1().min_h_0())
             .rounded(theme::RADIUS_XL)
-            .bg(gpui::rgb(theme::bg_app()))
+            .bg(gpui::rgb(theme::bg_input()))
             .border_1()
-            .border_color(gpui::rgb(theme::accent()))
-            .when(disabled, |container| {
-                container.border_color(gpui::rgb(theme::border()))
+            .border_color(if disabled {
+                border
+            } else {
+                motion::mix(border, gpui::rgb(theme::composer_focus()).into(), focus)
             })
+            .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                if this.composer_view.hovered != *hovered {
+                    this.composer_view.hovered = *hovered;
+                    cx.notify();
+                }
+            }))
             // Native files are copied locally before any execution-side upload.
             .can_drop(|dragged, _window, _cx| {
                 dragged.downcast_ref::<gpui::ExternalPaths>().is_some()
@@ -1711,35 +2027,7 @@ impl ChatScreen {
                             // task creation settles; keep its real focus path.
                             .children(composer),
                     )
-                    .child({
-                        let label = if expanded {
-                            tr("chat-shrink-composer")
-                        } else {
-                            tr("chat-expand-composer")
-                        };
-                        div()
-                            .id("composer-expand")
-                            .role(gpui::Role::Button)
-                            .aria_label(label.clone())
-                            .size(gpui::rems(EXPAND_BUTTON_REMS))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(theme::RADIUS_SM)
-                            .hover_bg(gpui::rgb(theme::bg_sidebar_pill()))
-                            .hover(|style| style.cursor_pointer())
-                            .tooltip(widgets::tooltip(label, None))
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.toggle_composer_expanded(cx);
-                            }))
-                            .child(motion::icon_swap(
-                                "composer-expand-icon",
-                                expanded,
-                                ["maximize-2", "minimize-2"],
-                                px(14.),
-                                theme::text_muted(),
-                            ))
-                    }),
+                    .child(self.render_expand_button(expanded, expand_shown, cx)),
             )
             .child(
                 div()
@@ -1770,109 +2058,14 @@ impl ChatScreen {
                         )
                     })
                     .child(div().flex_1())
-                    .child(
-                        div()
-                            .id("context-indicator")
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .mr_1()
-                            .child(crate::ui::context_ring::ContextRing::new(
-                                self.context_fraction.unwrap_or(0.0),
-                            )),
-                    )
-                    .child({
-                        let button_id = if show_stop {
-                            "stop-run"
-                        } else {
-                            "send-message"
-                        };
-                        let button_label: SharedString = if show_stop {
-                            tr("chat-stop-run")
-                        } else if running && drafting {
-                            if self.steer_active_run_messages && self.queue_edit.is_none() {
-                                tr("chat-steer-current-run")
-                            } else {
-                                tr("chat-queue-next-turn")
-                            }
-                        } else {
-                            tr("chat-send")
-                        };
-                        // The fills cross-fade and the arrow scales while
-                        // the handler, role and label switch at once.
-                        let send_layer = (send_stop < 1.).then(|| {
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_full()
-                                .bg(gpui::linear_gradient(
-                                    180.,
-                                    gpui::linear_color_stop(gpui::rgb(theme::send_top()), 0.),
-                                    gpui::linear_color_stop(gpui::rgb(theme::send_bottom()), 1.),
-                                ))
-                                .opacity((0.4 + 0.6 * send_ready) * (1. - send_stop))
-                                .child(if disabled {
-                                    spinner("send-booting", px(16.), theme::on_accent())
-                                } else {
-                                    let scale = 1. - 0.4 * send_stop;
-                                    icon("arrow-up", px(16.), theme::on_accent())
-                                        .with_transformation(gpui::Transformation::scale(
-                                            gpui::size(scale, scale),
-                                        ))
-                                        .into_any_element()
-                                })
-                        });
-                        let stop_layer = (send_stop > 0.).then(|| {
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_full()
-                                .bg(gpui::rgb(theme::status_error()))
-                                .opacity(send_stop)
-                                .child(
-                                    div()
-                                        .size_3()
-                                        .rounded(theme::RADIUS_SM)
-                                        .bg(gpui::rgb(theme::bg_app())),
-                                )
-                        });
-                        div()
-                            .id(button_id)
-                            .debug_selector(move || button_id.to_string())
-                            .role(gpui::Role::Button)
-                            .aria_label(button_label.clone())
-                            .relative()
-                            .flex_none()
-                            .size_8()
-                            .rounded_full()
-                            .children(send_layer)
-                            .children(stop_layer)
-                            .when(show_stop, |el| {
-                                el.hover(|style| style.opacity(0.85).cursor_pointer())
-                                    .active(|style| style.opacity(0.7))
-                                    .tooltip(widgets::tooltip(tr("chat-stop-run"), None))
-                                    .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.stop(cx);
-                                    }))
-                            })
-                            .when(!show_stop && can_send, |el| {
-                                el.hover(|style| style.opacity(0.9).cursor_pointer())
-                                    .active(|style| style.opacity(0.75))
-                                    .tooltip(widgets::tooltip(button_label.clone(), Some("↵")))
-                                    .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.send_inner(cx);
-                                    }))
-                            })
-                    }),
+                    .children(aside)
+                    .child(primary_button),
             );
-        if self.selected_session.is_some() {
-            return composer_box;
+        // The box sits in its frame on a new task too, so the task's
+        // integrations and mode have one home, the strip.
+        let framed = self.render_composer_frame(composer_box, window, cx);
+        if conversation {
+            return framed;
         }
         div()
             .w_full()
@@ -1884,7 +2077,58 @@ impl ChatScreen {
             // there and back, not only once expanded.
             .when(fills, |container| container.flex_1().min_h_0())
             .child(self.render_project_context(window, cx).flex_none())
-            .child(composer_box)
+            .child(framed)
+    }
+
+    /// Whether the box draws its focus line: its field has focus, or a menu
+    /// opened from inside the box is open (focus is in the menu then). The
+    /// frame's strip sits outside the box, so its menus do not count.
+    fn composer_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        let field = self.composer.as_ref().is_some_and(|input| {
+            gpui::Focusable::focus_handle(input.read(cx), cx).contains_focused(window, cx)
+        });
+        let own_menu = [ChatPopup::Attach, ChatPopup::Model]
+            .iter()
+            .any(|popup| self.popup.is_open(popup));
+        field || own_menu
+    }
+
+    /// The expand button: shown on hover, for a long draft and while
+    /// expanded (`shown` eases between them), its glyph turning between
+    /// expand and shrink. It hides only while the pointer is away, so it
+    /// keeps its role, name and press for screen readers throughout.
+    fn render_expand_button(
+        &self,
+        expanded: bool,
+        shown: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let label = if expanded {
+            tr("chat-shrink-composer")
+        } else {
+            tr("chat-expand-composer")
+        };
+        let glyphs = expand_glyphs(expanded, shown);
+        let button = div()
+            .id("composer-expand")
+            .debug_selector(|| "composer-expand".to_string())
+            .size(gpui::rems(EXPAND_BUTTON_REMS))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(theme::RADIUS_SM);
+        button
+            .role(gpui::Role::Button)
+            .aria_label(label.clone())
+            .hover_bg(gpui::rgb(theme::bg_sidebar_pill()))
+            .hover(|style| style.cursor_pointer())
+            .tooltip(widgets::tooltip(label, None))
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.toggle_composer_expanded(cx);
+            }))
+            .child(glyphs)
+            .into_any_element()
     }
 }
 
@@ -1933,46 +2177,50 @@ pub(super) fn composer_integration_description(
     crate::ui::settings::saved_description(&server.display_name, &server.description)
 }
 
+/// The built-in commands and the palette's description of each. They act
+/// as soon as they are sent (`ChatScreen::try_command`); a skill, or any
+/// other draft that starts with "/", goes to the model as a message, so
+/// during a run it queues.
+pub(super) const BUILT_IN_COMMANDS: [(&str, &str); 6] = [
+    ("btw", "chat-slash-btw"),
+    ("compact", "chat-slash-compact"),
+    ("new", "chat-slash-new"),
+    ("pin", "chat-slash-pin"),
+    ("model", "chat-slash-model"),
+    ("help", "chat-slash-help"),
+];
+
 /// Built-in and skill commands matching a "/" token, capped for the popup.
 pub(super) fn slash_entries_for(token: &str, skills: &[AgentSlashCommand]) -> Vec<SlashEntry> {
     let query = token.to_lowercase();
-    [
-        ("btw", "chat-slash-btw"),
-        ("compact", "chat-slash-compact"),
-        ("new", "chat-slash-new"),
-        ("pin", "chat-slash-pin"),
-        ("model", "chat-slash-model"),
-        ("help", "chat-slash-help"),
-    ]
-    .into_iter()
-    .map(|(name, description)| SlashEntry {
-        name: name.to_string(),
-        description: tr(description).to_string(),
-    })
-    .chain(skills.iter().map(|command| SlashEntry {
-        name: command.name.clone(),
-        description: command.description.clone(),
-    }))
-    .filter(|entry| entry.name.to_lowercase().starts_with(&query))
-    .take(8)
-    .collect()
+    BUILT_IN_COMMANDS
+        .into_iter()
+        .map(|(name, description)| SlashEntry {
+            name: name.to_string(),
+            description: tr(description).to_string(),
+        })
+        .chain(skills.iter().map(|command| SlashEntry {
+            name: command.name.clone(),
+            description: command.description.clone(),
+        }))
+        .filter(|entry| entry.name.to_lowercase().starts_with(&query))
+        .take(8)
+        .collect()
 }
 
-/// One control in the composer chip row. `detail` is a second, quieter
-/// value after the label (the model's effort); with one, the label gives
-/// way first when the row runs out of room, so the detail stays readable.
-/// `active` means its menu is open.
+/// The model chip beside `+` in the composer, with its menu's chevron.
+/// `detail` is a second, quieter value after the label (the model's
+/// effort); with one, the label gives way first when the row runs out of
+/// room, so the detail stays readable. `active` means its menu is open.
 fn chip(
     id: &'static str,
-    leading: Option<&'static str>,
     label: impl Into<SharedString>,
     detail: Option<(SharedString, gpui::Hsla, usize)>,
-    chevron: bool,
     active: bool,
 ) -> crate::ui::motion::HoverBackground {
     let label = label.into();
     let shrinks = detail.is_some();
-    chip_frame(id, leading, label.clone(), active)
+    chip_frame(id, None, label.clone(), active)
         .when(shrinks, |el| el.min_w_0())
         .child(
             div()
@@ -1988,9 +2236,7 @@ fn chip(
                 .whitespace_nowrap()
                 .child(crate::ui::morph_text::morph_text((id, subject), detail).color(color))
         }))
-        .when(chevron, |el| {
-            el.child(icon("chevron-down", px(14.), chip_color(active)).flex_none())
-        })
+        .child(icon("chevron-down", px(14.), chip_color(active)).flex_none())
 }
 
 /// The least a long computer name shortens to in the project chip: about
@@ -2048,6 +2294,128 @@ fn chip_color(active: bool) -> u32 {
         theme::text_primary()
     } else {
         theme::text_secondary()
+    }
+}
+
+/// One look of the round button, easing on or off by itself.
+fn primary_layer(
+    id: &'static str,
+    on: bool,
+    build: impl Fn(f32) -> gpui::AnyElement + 'static,
+) -> motion::Animated {
+    motion::animated(id, if on { 1. } else { 0. }, motion::TOGGLE, build)
+}
+
+/// The round button's fill at `on` strength.
+fn fill(on: f32, color: u32) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .rounded_full()
+        .bg(gpui::rgb(color))
+        .opacity(on)
+}
+
+/// A glyph centered in the round button at `on` strength.
+fn glyph(on: f32, child: gpui::AnyElement) -> gpui::AnyElement {
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .opacity(on)
+        .child(child)
+        .into_any_element()
+}
+
+/// A 16 px glyph that grows in from 60% as it fades in.
+fn scaled_icon(name: &'static str, color: u32, on: f32) -> gpui::AnyElement {
+    let scale = 0.6 + 0.4 * on;
+    icon(name, px(16.), color)
+        .with_transformation(gpui::Transformation::scale(gpui::size(scale, scale)))
+        .into_any_element()
+}
+
+/// Stop's square.
+fn square(color: u32) -> gpui::AnyElement {
+    div()
+        .size(px(10.))
+        .rounded(px(2.5))
+        .bg(gpui::rgb(color))
+        .into_any_element()
+}
+
+/// The expand button's glyphs: expand and shrink cross-fade with a scale
+/// as it turns (TOGGLE), and the pair lifts in from 80% as the button
+/// reveals.
+fn expand_glyphs(expanded: bool, shown: f32) -> Div {
+    let lift = 0.8 + 0.2 * shown;
+    div().relative().flex_none().size(px(14.)).children(
+        [("maximize-2", !expanded), ("minimize-2", expanded)]
+            .into_iter()
+            .enumerate()
+            .map(move |(index, (name, current))| {
+                motion::animated(
+                    ("composer-expand-glyph", index),
+                    if current { 1. } else { 0. },
+                    motion::TOGGLE,
+                    move |on| {
+                        let scale = (0.5 + 0.5 * on) * lift;
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .opacity(on * shown)
+                            .child(
+                                icon(name, px(14.), theme::text_muted()).with_transformation(
+                                    gpui::Transformation::scale(gpui::size(scale, scale)),
+                                ),
+                            )
+                            .into_any_element()
+                    },
+                )
+            }),
+    )
+}
+
+/// The accent bar application Vim draws under the control it has
+/// selected, as on sidebar and transcript rows: along the bottom, without
+/// changing the row's layout.
+pub(super) fn vim_mark(element: Div, selected: bool) -> Div {
+    element.relative().when(selected, |element| {
+        element.child(
+            div()
+                .absolute()
+                .bottom_0()
+                .left_1()
+                .right_1()
+                .h(px(2.))
+                .rounded_full()
+                .bg(gpui::rgb(theme::accent())),
+        )
+    })
+}
+
+/// The lift under the composer's frame, which floats on the page.
+pub(super) fn composer_shadow() -> Vec<gpui::BoxShadow> {
+    let shadow = |alpha: f32, y: f32, blur: f32| gpui::BoxShadow {
+        color: if theme::is_light() {
+            gpui::hsla(0., 0., 0.09, alpha)
+        } else {
+            gpui::hsla(0., 0., 0., alpha)
+        },
+        offset: gpui::point(px(0.), px(y)),
+        blur_radius: px(blur),
+        spread_radius: px(0.),
+        inset: false,
+    };
+    if theme::is_light() {
+        vec![shadow(0.05, 1., 2.), shadow(0.05, 6., 18.)]
+    } else {
+        vec![shadow(0.22, 6., 18.)]
     }
 }
 

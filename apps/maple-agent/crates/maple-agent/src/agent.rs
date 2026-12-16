@@ -65,14 +65,14 @@ pub use permissions::permission_answer_allows;
 pub(crate) use projects::owner_project_display_name;
 pub use provider::{CatalogEntry, USAGE_LIMIT_MESSAGE, catalog_thinking_state};
 pub use questions::QuestionResponder;
-pub use runs::AgentRunHandle;
+pub use runs::{AgentRunHandle, AgentSendOutcome};
 use runtime::AgentRuntime;
 pub use side_models::thinking_summary_input;
 use store::TaskStore;
 pub use surface::{
     AGENT_SURFACE_INACTIVE_ERROR, AgentSurfaceAccess, AgentSurfaceLease, AgentSurfaceSession,
 };
-pub use tasks::NOTHING_TO_COMPACT_ERROR;
+pub use tasks::{ALREADY_COMPACTING_ERROR, NOTHING_TO_COMPACT_ERROR};
 
 /// Run one cell in this build's bundled CPython, unpacking it first where it
 /// travels inside the executable, and return the interpreter's version and

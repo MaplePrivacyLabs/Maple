@@ -3287,6 +3287,33 @@ impl LocalBackend {
         Ok(run_id)
     }
 
+    pub async fn send_message_decision(
+        &self,
+        user_id: &str,
+        request: AgentSendMessageRequest,
+    ) -> Result<maple_agent::agent::AgentSendDecision, String> {
+        let outcome = self
+            .service
+            .handle_for_user(user_id)
+            .await?
+            .send_message_guarded(request)
+            .await?;
+        Ok(match outcome {
+            maple_agent::agent::AgentSendOutcome::Admitted {
+                handle,
+                disposition,
+                queue_id,
+            } => maple_agent::agent::AgentSendDecision::Admitted {
+                run_id: handle.run_id,
+                disposition,
+                queue_id,
+            },
+            maple_agent::agent::AgentSendOutcome::Rejected { reason, current } => {
+                maple_agent::agent::AgentSendDecision::Rejected { reason, current }
+            }
+        })
+    }
+
     pub async fn cancel_run(&self, user_id: &str, run_id: &str) -> Result<(), String> {
         self.service
             .handle_for_user(user_id)
@@ -3658,13 +3685,46 @@ impl LocalBackend {
             .await
     }
 
+    /// Uniform Strict CAS task settings update.
+    pub async fn update_task_settings(
+        &self,
+        user_id: &str,
+        request: maple_agent::agent::AgentUpdateTaskSettingsRequest,
+    ) -> Result<maple_agent::agent::AgentUpdateTaskSettingsResult, HostFailure> {
+        self.service
+            .handle_for_user(user_id)
+            .await?
+            .update_task_settings(request)
+            .await
+            .map_err(HostFailure::from)
+    }
+
+    /// Uniform conditional revision retirement for an uncertain task settings write.
+    pub async fn resolve_task_settings_change(
+        &self,
+        user_id: &str,
+        request: maple_agent::agent::AgentResolveTaskSettingsRequest,
+    ) -> Result<maple_agent::agent::AgentResolveTaskSettingsResult, HostFailure> {
+        self.service
+            .handle_for_user(user_id)
+            .await?
+            .resolve_task_settings_change(request)
+            .await
+            .map_err(HostFailure::from)
+    }
+
     /// Compact a session's history now; reload the session afterwards.
-    pub async fn compact_session(&self, user_id: &str, session_id: &str) -> Result<(), String> {
+    pub async fn compact_session(
+        &self,
+        user_id: &str,
+        session_id: &str,
+    ) -> Result<(), HostFailure> {
         self.service
             .handle_for_user(user_id)
             .await?
             .compact_session(session_id.to_string())
             .await
+            .map_err(compaction_failure)
     }
 
     /// The subagents still working for a task. A task whose run ended can
@@ -4148,6 +4208,18 @@ fn credit_amount_failure(error: crate::billing::CreditAmountError) -> HostFailur
     failure
 }
 
+/// A refused compaction, coded so the app can tell a task with nothing old
+/// enough to summarize yet or already compacting from an unexpected failure.
+fn compaction_failure(error: String) -> HostFailure {
+    if error == maple_agent::agent::NOTHING_TO_COMPACT_ERROR {
+        HostFailure::new("nothing-to-compact", error)
+    } else if error == maple_agent::agent::ALREADY_COMPACTING_ERROR {
+        HostFailure::new("already-compacting", error)
+    } else {
+        HostFailure::from(error)
+    }
+}
+
 #[cfg(test)]
 #[path = "project_names_tests.rs"]
 mod project_names_tests;
@@ -4155,6 +4227,20 @@ mod project_names_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nothing_to_compact_and_already_compacting_keep_their_codes() {
+        let nothing = compaction_failure(maple_agent::agent::NOTHING_TO_COMPACT_ERROR.into());
+        assert_eq!(nothing.code, "nothing-to-compact");
+        assert_eq!(
+            nothing.message,
+            maple_agent::agent::NOTHING_TO_COMPACT_ERROR
+        );
+        let running = compaction_failure(maple_agent::agent::ALREADY_COMPACTING_ERROR.into());
+        assert_eq!(running.code, "already-compacting");
+        let failed = compaction_failure("Compaction failed: the model refused".into());
+        assert_eq!(failed.code, "unknown");
+    }
 
     #[test]
     fn a_start_that_names_no_folder_is_a_gui_start_with_or_without_a_request() {
@@ -4349,8 +4435,10 @@ mod tests {
             "fixture-token"
         )));
         const TASK: &str = "0195f3a0-0000-7000-8000-000000000001";
-        // The command a paired viewer sends, as it travels on the wire.
-        let command: crate::remote::wire::Command = serde_json::from_value(serde_json::json!({
+
+        // Legacy unguarded remote mode setter is strictly refused with
+        // remote-update-required so older controllers cannot bypass Strict CAS.
+        let legacy: crate::remote::wire::Command = serde_json::from_value(serde_json::json!({
             "id": 1,
             "method": "set_session_permission_mode",
             "send_id": null,
@@ -4358,35 +4446,104 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            command.method,
+            legacy.method,
             crate::remote::wire::Method::SetSessionPermissionMode
         );
-        let dispatch = |params| {
-            super::super::dispatch_remote_inner(
+        let failure = super::super::dispatch_remote_inner_presented(
+            &backend,
+            crate::host::protocol::Request {
+                id: legacy.id,
+                method: legacy.method.name(),
+                params: legacy.params,
+                send_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(failure.code, "remote-update-required");
+
+        // Guarded update_task_settings and resolve_task_settings_change decode
+        // from wire commands and reach the task store cleanly.
+        for mode in ["readOnly", "auto", "fullAccess"] {
+            let command: crate::remote::wire::Command = serde_json::from_value(serde_json::json!({
+                "id": 2,
+                "method": "update_task_settings",
+                "send_id": null,
+                "params": ["fixture-user", {
+                    "sessionId": TASK,
+                    "expectedIncarnation": "inc-1",
+                    "baseRevision": 0,
+                    "patch": { "permissionMode": mode }
+                }]
+            }))
+            .unwrap();
+            assert_eq!(
+                command.method,
+                crate::remote::wire::Method::UpdateTaskSettings
+            );
+            let error = super::super::dispatch_remote_inner(
                 &backend,
                 crate::host::protocol::Request {
                     id: command.id,
                     method: command.method.name(),
-                    params,
+                    params: command.params,
                     send_id: None,
                 },
             )
-        };
-        // Every mode decodes and reaches the task setter, which has no
-        // such task here; an unknown mode never reaches it.
-        for mode in ["readOnly", "auto", "fullAccess"] {
+            .await
+            .unwrap_err();
             assert_eq!(
-                dispatch(serde_json::json!(["fixture-user", TASK, mode]))
-                    .await
-                    .unwrap_err(),
+                error,
                 format!("Failed to load Agent task: {TASK} was not found"),
                 "{mode}"
             );
         }
+        let resolve: crate::remote::wire::Command = serde_json::from_value(serde_json::json!({
+            "id": 3,
+            "method": "resolve_task_settings_change",
+            "send_id": null,
+            "params": ["fixture-user", {
+                "sessionId": TASK,
+                "expectedIncarnation": "inc-1",
+                "lostBaseRevision": 0
+            }]
+        }))
+        .unwrap();
         assert_eq!(
-            dispatch(serde_json::json!(["fixture-user", TASK, "anything"]))
-                .await
-                .unwrap_err(),
+            resolve.method,
+            crate::remote::wire::Method::ResolveTaskSettingsChange
+        );
+        assert_eq!(
+            super::super::dispatch_remote_inner(
+                &backend,
+                crate::host::protocol::Request {
+                    id: resolve.id,
+                    method: resolve.method.name(),
+                    params: resolve.params,
+                    send_id: None,
+                },
+            )
+            .await
+            .unwrap_err(),
+            format!("Failed to load Agent task: {TASK} was not found")
+        );
+        assert_eq!(
+            super::super::dispatch_remote_inner(
+                &backend,
+                crate::host::protocol::Request {
+                    id: 4,
+                    method: "update_task_settings".into(),
+                    params: serde_json::json!(["fixture-user", {
+                        "sessionId": TASK,
+                        "expectedIncarnation": "inc-1",
+                        "baseRevision": 0,
+                        "patch": { "permissionMode": "anything" }
+                    }]),
+                    send_id: None,
+                },
+            )
+            .await
+            .unwrap_err(),
             "Invalid host request parameters"
         );
     }

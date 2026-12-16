@@ -17,12 +17,28 @@ use crate::store::{
 const MAX_ROWS: u16 = 200;
 const MAX_TEXT_BYTES: usize = 16 * 1024;
 // SQLite bounds even anomalously long model/title values before Rust allocates.
+// The saved mode and settings revision read identically to serde_json's object
+// decoding: if a hand-edited or restored row repeats a key, the last occurrence
+// wins, and any non-string / unknown mode or malformed revision normalizes
+// consistently between the task row and its navigation page.
 const TASK_COLUMNS: &str = "id,uuid,project_id,substr(title,1,4096),state,kind,pinned_ms,web_enabled,\
     substr(model,1,1024),message_count,created_ms,updated_ms,\
     (length(title)>4096 OR coalesce(length(model)>1024,0)),\
-    substr(json_extract(settings,'$.permissionMode'),1,32),substr(thinking_level,1,32)";
+    (SELECT CASE mode.type WHEN 'text' THEN CASE mode.value \
+    WHEN 'readOnly' THEN 'readOnly' WHEN 'auto' THEN 'auto' WHEN 'fullAccess' THEN 'fullAccess' \
+    ELSE '' END ELSE '' END FROM json_each(settings) AS mode \
+    WHERE mode.key='permissionMode' ORDER BY mode.id DESC LIMIT 1),\
+    substr(thinking_level,1,32),\
+    (SELECT CASE number.type WHEN 'integer' THEN number.value END \
+    FROM json_each(settings) AS number \
+    WHERE number.key='configRevision' ORDER BY number.id DESC LIMIT 1)";
 const PROJECT_COLUMNS: &str = "id,root,substr(display_name,1,4096),position,last_used_ms,\
     coalesce(length(display_name)>4096,0),name_revision";
+
+/// Highest configuration revision representable losslessly as a SQLite signed
+/// 64-bit integer and JSON integer. Saved values outside `0..=MAX_CONFIG_REVISION`
+/// normalize to `0` on both the task row and its summary page.
+pub const MAX_CONFIG_REVISION: u64 = i64::MAX as u64;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TaskSummary {
@@ -39,6 +55,10 @@ pub struct TaskSummary {
     /// The saved mode; none on a task from before modes existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
+    /// Authoritative task configuration revision (0 before the first config
+    /// update); none from an older host predating versioned task config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_revision: Option<u64>,
     pub model: Option<String>,
     /// The level the task last recorded, which goes with `model`; none
     /// before its first message.
@@ -918,6 +938,13 @@ fn read_summary(row: &Row<'_>) -> rusqlite::Result<SummaryRow> {
     let message_count: i64 = row.get(9)?;
     let message_count = u64::try_from(message_count)
         .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(9, message_count))?;
+    let config_revision = match row.get_ref(15)? {
+        rusqlite::types::ValueRef::Integer(number) => u64::try_from(number)
+            .ok()
+            .filter(|number| *number <= MAX_CONFIG_REVISION)
+            .unwrap_or(0),
+        _ => 0,
+    };
     Ok(SummaryRow {
         key: row.get(0)?,
         project: row.get(2)?,
@@ -931,6 +958,7 @@ fn read_summary(row: &Row<'_>) -> rusqlite::Result<SummaryRow> {
             pinned_ms: row.get(6)?,
             web_enabled: row.get(7)?,
             permission_mode: row.get(13)?,
+            config_revision: Some(config_revision),
             model: row.get(8)?,
             thinking_level: row.get(14)?,
             message_count,

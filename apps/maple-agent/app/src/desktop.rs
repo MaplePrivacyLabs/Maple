@@ -6410,6 +6410,7 @@ mod tests {
                     message_count: 1,
                     model: None,
                     thinking_level: None,
+                    config_revision: None,
                 }],
                 cx,
             )
@@ -6806,6 +6807,7 @@ mod tests {
             permission_mode: Default::default(),
             state: maple_agent::agent::AgentTaskState::Active,
             acp: false,
+            config_revision: None,
         }
     }
 

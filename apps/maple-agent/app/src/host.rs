@@ -17,6 +17,8 @@ mod recovery_tests;
 mod repair;
 #[cfg(test)]
 mod send_receipt_tests;
+#[cfg(test)]
+mod settings_concurrency_tests;
 pub(crate) mod subscription;
 #[cfg(test)]
 mod subscription_tests;
@@ -178,6 +180,15 @@ impl RemoteClient {
     }
 
     fn attach(endpoint: ipc::Endpoint, connection: ipc::Connection, welcome: Welcome) -> Self {
+        Self::attach_with_notice_delay(endpoint, connection, welcome, RECONNECT_TIMEOUT)
+    }
+
+    fn attach_with_notice_delay(
+        endpoint: ipc::Endpoint,
+        connection: ipc::Connection,
+        welcome: Welcome,
+        notice_after: Duration,
+    ) -> Self {
         let state = Arc::new(ClientState {
             pending: Mutex::new(Some(HashMap::new())),
             user_id: RwLock::new(welcome.user_id),
@@ -192,6 +203,7 @@ impl RemoteClient {
             state.clone(),
             request_rx,
             event_tx,
+            notice_after,
         ));
         Self {
             endpoint,
@@ -332,7 +344,33 @@ impl RemoteClient {
         if sent.is_err() {
             self.state.disconnect();
         }
-        let result = match (sent, reply.await) {
+        let bounded_deadline = matches!(
+            method,
+            "update_task_settings"
+                | "resolve_task_settings_change"
+                | "resolve_send"
+                | "send_outcome"
+        )
+        .then(|| {
+            if self.endpoint.remote_host.is_some() {
+                Duration::from_secs(45)
+            } else {
+                Duration::from_secs(20)
+            }
+        });
+        let received = match bounded_deadline {
+            Some(limit) => match tokio::time::timeout(limit, reply).await {
+                Ok(received) => received,
+                Err(_) => {
+                    return Err(HostFailure::new(
+                        "settings-sync-timeout",
+                        "The host did not respond in time. Try again.",
+                    ));
+                }
+            },
+            None => reply.await,
+        };
+        let result = match (sent, received) {
             (Ok(()), Ok(Err(error)))
                 if error.message.starts_with("Send outcome unknown") && send_id.is_some() =>
             {
@@ -365,12 +403,16 @@ pub fn is_host_disconnect(error: &str) -> bool {
 
 /// Own the socket independently of the UI. Reconnection never starts a host or
 /// replays a request: pending callers fail (sends query their admission receipt).
+/// Local IPC keeps retrying with bounded exponential backoff + jitter while the
+/// client remains attached (emitting one non-terminal `HostDisconnected` notice
+/// after `notice_after`) rather than giving up permanently after 15 seconds.
 async fn maintain_connection(
     endpoint: ipc::Endpoint,
     mut connection: ipc::Connection,
     state: Arc<ClientState>,
     mut requests: mpsc::Receiver<protocol::SensitiveRequest>,
     events: mpsc::Sender<AgentServiceEvent>,
+    notice_after: Duration,
 ) {
     loop {
         let graceful = client_connection(connection, &state, &mut requests, &events).await;
@@ -383,7 +425,10 @@ async fn maintain_connection(
                 .send(AgentServiceEvent::HostReconnecting)
                 .await
                 .map_err(|_| ())?;
+            let started = tokio::time::Instant::now();
+            let mut reported_unavailable = false;
             let mut delay = Duration::from_millis(250);
+            let mut attempt: u64 = 0;
             loop {
                 if requests.is_closed() || events.is_closed() {
                     return Err(());
@@ -427,22 +472,29 @@ async fn maintain_connection(
                         .map_err(|_| ())?;
                     return Ok::<_, ()>(next);
                 }
-                tokio::time::sleep(delay).await;
+                if endpoint.remote_host.is_none()
+                    && !reported_unavailable
+                    && started.elapsed() >= notice_after
+                {
+                    reported_unavailable = true;
+                    let _ = events.send(AgentServiceEvent::HostDisconnected).await;
+                }
+                attempt = attempt.wrapping_add(1);
+                let jitter_ms = (attempt.wrapping_mul(37)) % 120;
+                let mut wait = delay + Duration::from_millis(jitter_ms);
+                if endpoint.remote_host.is_none() && !reported_unavailable {
+                    wait = wait.min(notice_after.saturating_sub(started.elapsed()));
+                }
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
                 delay = (delay * 2).min(Duration::from_secs(5));
             }
         };
-        let recovered = if endpoint.remote_host.is_some() {
-            recovery.await
-        } else {
-            tokio::time::timeout(RECONNECT_TIMEOUT, recovery)
-                .await
-                .unwrap_or(Err(()))
-        };
-        match recovered {
+        match recovery.await {
             Ok(next) => connection = next,
-            _ => {
+            Err(()) => {
                 state.disconnect();
-                let _ = events.send(AgentServiceEvent::HostDisconnected).await;
                 return;
             }
         }
@@ -1676,12 +1728,10 @@ impl OwnerContext {
                 .dispatch(request.into_request())
                 .await
                 .map_err(HostFailure::from)
-        } else if !matches!(method, "send_message" | "send_outcome") {
+        } else if !matches!(method, "send_message" | "send_outcome" | "resolve_send") {
             backend::dispatch_presented(backend, request.into_request()).await
         } else {
-            dispatch_with_receipt(backend, request.into_request(), receipts)
-                .await
-                .map_err(HostFailure::from)
+            dispatch_with_receipt(backend, request.into_request(), receipts).await
         }
     }
     async fn exclusive_admission<'a>(
@@ -3403,7 +3453,7 @@ pub(crate) async fn dispatch_remote_with_receipt(
     {
         return Err("The remote account changed".into());
     }
-    if request.method == "send_outcome" {
+    if matches!(request.method.as_str(), "send_outcome" | "resolve_send") {
         let id = request.params.as_str().ok_or("Invalid send identity")?;
         receipts.authorize(id, account)?;
     } else if request
@@ -3414,19 +3464,20 @@ pub(crate) async fn dispatch_remote_with_receipt(
     {
         return Err("Remote request account mismatch".into());
     }
-    if !matches!(request.method.as_str(), "send_message" | "send_outcome") {
+    if !matches!(
+        request.method.as_str(),
+        "send_message" | "send_outcome" | "resolve_send"
+    ) {
         return backend::dispatch_remote_inner_presented(backend, request).await;
     }
-    dispatch_receipt(backend, request, receipts, true)
-        .await
-        .map_err(HostFailure::from)
+    dispatch_receipt(backend, request, receipts, true).await
 }
 
 async fn dispatch_with_receipt(
     backend: &LocalBackend,
     request: Request,
     receipts: Arc<receipts::Receipts>,
-) -> Result<serde_json::Value, String> {
+) -> Result<serde_json::Value, HostFailure> {
     dispatch_receipt(backend, request, receipts, false).await
 }
 
@@ -3435,27 +3486,50 @@ async fn dispatch_receipt(
     request: Request,
     receipts: Arc<receipts::Receipts>,
     remote_guarded: bool,
-) -> Result<serde_json::Value, String> {
-    if request.method == "send_outcome" {
+) -> Result<serde_json::Value, HostFailure> {
+    if matches!(request.method.as_str(), "send_outcome" | "resolve_send") {
+        let resolve = request.method == "resolve_send";
         let account = backend
             .saved_user_id()
             .ok_or("Sign in to inspect a send outcome")?;
         let id: String =
             serde_json::from_value(request.params).map_err(|_| "Invalid send identity")?;
-        return tokio::task::spawn_blocking(move || {
-            receipts
-                .outcome(&account, &id)
-                .and_then(|result| serde_json::to_value(result).map_err(|e| e.to_string()))
+        let value = tokio::task::spawn_blocking(move || {
+            let outcome = if resolve {
+                receipts.resolve(&account, &id)
+            } else {
+                receipts.outcome(&account, &id)
+            };
+            outcome.and_then(|result| serde_json::to_value(result).map_err(|e| e.to_string()))
         })
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| HostFailure::from(e.to_string()))?
+        .map_err(HostFailure::from)?;
+        return Ok(value);
+    }
+    if request.method == "set_session_permission_mode" {
+        return Err(HostFailure::new(
+            "remote-update-required",
+            "Legacy permission mode updates are retired; use update_task_settings instead.",
+        ));
     }
     if request.method != "send_message" {
         return if remote_guarded {
-            backend::dispatch_remote_inner(backend, request).await
+            backend::dispatch_remote_inner_presented(backend, request).await
         } else {
-            backend::dispatch(backend, request).await
+            backend::dispatch_presented(backend, request).await
         };
+    }
+    if remote_guarded
+        && request
+            .params
+            .pointer("/1/expectedSettings")
+            .is_none_or(serde_json::Value::is_null)
+    {
+        return Err(HostFailure::new(
+            "remote-update-required",
+            "Update Maple on the viewing computer before sending messages to this host.",
+        ));
     }
     let id = request
         .send_id
@@ -3472,13 +3546,14 @@ async fn dispatch_receipt(
     let store = receipts.clone();
     match tokio::task::spawn_blocking(move || store.reserve(&record_id, &params))
         .await
-        .map_err(|e| e.to_string())??
+        .map_err(|e| HostFailure::from(e.to_string()))?
+        .map_err(HostFailure::from)?
     {
-        Some(receipts::Outcome::Finished(result)) => return result,
+        Some(receipts::Outcome::Finished(result)) => return result.map_err(HostFailure::from),
         Some(_) => {
-            return Err(format!(
+            return Err(HostFailure::from(format!(
                 "Send outcome unknown ({id}). Reload this task before sending again."
-            ));
+            )));
         }
         None => {}
     }
@@ -3487,7 +3562,9 @@ async fn dispatch_receipt(
     } else {
         backend::dispatch(backend, request).await
     };
-    finish_admitted_send(receipts, account, id, result).await
+    finish_admitted_send(receipts, account, id, result)
+        .await
+        .map_err(HostFailure::from)
 }
 
 /// Dispatch has already run after a durable reservation. A missing completion
@@ -3521,7 +3598,7 @@ async fn recover_send(endpoint: &ipc::Endpoint, id: &str) -> Result<serde_json::
                 &Request {
                     id: 1,
                     send_id: None,
-                    method: "send_outcome".into(),
+                    method: "resolve_send".into(),
                     params: serde_json::json!(id),
                 },
             )

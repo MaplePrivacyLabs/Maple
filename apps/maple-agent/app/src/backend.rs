@@ -320,6 +320,8 @@ operations! {
     // Only controllers on older builds send it; the host refuses it.
     [dispatch_only] set_session_web_enabled(user_id: (&str), session_id: (&str), enabled: (bool)) -> AgentSessionSummary;
     [dispatch_only] set_session_permission_mode(user_id: (&str), session_id: (&str), mode: (maple_agent::agent::AgentPermissionMode)) -> AgentSessionSummary;
+    [dispatch_only] update_task_settings(user_id: (&str), request: (maple_agent::agent::AgentUpdateTaskSettingsRequest)) -> maple_agent::agent::AgentUpdateTaskSettingsResult;
+    [dispatch_only] resolve_task_settings_change(user_id: (&str), request: (maple_agent::agent::AgentResolveTaskSettingsRequest)) -> maple_agent::agent::AgentResolveTaskSettingsResult;
     [dispatch_only] compact_session(user_id: (&str), session_id: (&str)) -> ();
     session_subagents(user_id: (&str), session_id: (&str)) -> Vec<AgentSubagent>;
     [dispatch_only] cancel_external_agent(user_id: (&str), session_id: (&str), agent_id: (&str)) -> ();
@@ -329,7 +331,9 @@ operations! {
     summarize_tool_call_start(user_id: (&str), session_id: (&str), tool_name: (String), input: (Option<serde_json::Value>)) -> Option<String>;
     summarize_thinking(user_id: (&str), session_id: (&str), thinking_text: (String)) -> Option<String>;
     ask_side_question(user_id: (&str), session_id: (&str), request_id: (String), prior: (Vec<maple_agent::agent::SideQuestionTurn>), question: (String)) -> ();
-    context_usage(user_id: (&str), session_id: (&str), model: (Option<&str>)) -> Option<(i64, i64)>;
+    // Paired controllers from before the composer dropped its context bar
+    // still ask for it; the host answers them.
+    [dispatch_only] context_usage(user_id: (&str), session_id: (&str), model: (Option<&str>)) -> Option<(i64, i64)>;
     [dispatch_only] answer_question(user_id: (&str), request_id: (&str), answer: (String)) -> bool;
     thinking_state(user_id: (&str), session_id: (Option<&str>), model: (&str)) -> maple_agent::agent::AgentThinkingState;
     set_thinking_level(user_id: (&str), session_id: (Option<&str>), model: (&str), level: (maple_agent::agent::ThinkingLevel)) -> maple_agent::agent::AgentThinkingState;
@@ -614,6 +618,7 @@ impl AgentBackend {
             .await
             .map_err(|failure| failure.message)
     }
+    #[cfg(test)]
     pub async fn send_message_identified_presented(
         &self,
         user: &str,
@@ -634,6 +639,49 @@ impl AgentBackend {
                 .await
                 .map_err(HostFailure::from),
         }
+    }
+    pub async fn send_message_decision_identified_presented(
+        &self,
+        user: &str,
+        request: AgentSendMessageRequest,
+        id: String,
+    ) -> Result<maple_agent::agent::AgentSendDecision, HostFailure> {
+        self.ensure_active()
+            .map_err(|message| HostFailure::new("host-updated", message))?;
+        match &self.client {
+            BackendClient::Host(client) => {
+                client
+                    .call_identified_presented("send_message", (user, request), Some(id))
+                    .await
+            }
+            #[cfg(test)]
+            BackendClient::InProcess(backend) => backend
+                .send_message_decision(user, request)
+                .await
+                .map_err(HostFailure::from),
+        }
+    }
+    pub async fn resolve_send_presented(
+        &self,
+        id: String,
+    ) -> Result<crate::host::receipts::Outcome, HostFailure> {
+        self.call_presented("resolve_send", id).await
+    }
+    pub async fn update_task_settings_presented(
+        &self,
+        user: &str,
+        request: maple_agent::agent::AgentUpdateTaskSettingsRequest,
+    ) -> Result<maple_agent::agent::AgentUpdateTaskSettingsResult, HostFailure> {
+        self.call_presented("update_task_settings", (user, request))
+            .await
+    }
+    pub async fn resolve_task_settings_change_presented(
+        &self,
+        user: &str,
+        request: maple_agent::agent::AgentResolveTaskSettingsRequest,
+    ) -> Result<maple_agent::agent::AgentResolveTaskSettingsResult, HostFailure> {
+        self.call_presented("resolve_task_settings_change", (user, request))
+            .await
     }
     #[cfg(test)]
     pub async fn send_outcome(&self, id: String) -> Result<crate::host::receipts::Outcome, String> {
@@ -788,8 +836,13 @@ async fn dispatch_special(
                 serde_json::from_value(request.params)
                     .map_err(|_| "Invalid host request parameters")?;
             backend.authorize_account(&user)?;
-            serde_json::to_value(backend.send_message(&user, message).await?)
-                .map_err(|_| "Could not encode host response".into())
+            if message.expected_settings.is_some() || message.action.is_some() {
+                serde_json::to_value(backend.send_message_decision(&user, message).await?)
+                    .map_err(|_| "Could not encode host response".into())
+            } else {
+                serde_json::to_value(backend.send_message(&user, message).await?)
+                    .map_err(|_| "Could not encode host response".into())
+            }
         }
 
         "restore_auth" => {
@@ -1299,6 +1352,15 @@ pub(crate) async fn dispatch_remote_inner_presented(
     ) {
         return Err("Signing in to an MCP server requires the local desktop.".into());
     }
+    // Strict mixed-version enforcement: older v7 controllers that still send
+    // the unguarded legacy permission setter must update rather than silently
+    // bypassing Strict CAS on this host.
+    if request.method == "set_session_permission_mode" {
+        return Err(HostFailure::new(
+            "remote-update-required",
+            "Update Maple on the viewing computer to change task permissions on this host.",
+        ));
+    }
     if paging::is_paging(&request.method) {
         return paging::dispatch_presented(
             backend,
@@ -1422,6 +1484,8 @@ mod tests {
                             steer: false,
                             queue_id: None,
                             attachments: Vec::new(),
+                            expected_settings: None,
+                            action: None,
                         },
                         "fixture-send".into(),
                     )

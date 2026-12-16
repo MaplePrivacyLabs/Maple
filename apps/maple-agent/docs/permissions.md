@@ -1,7 +1,7 @@
 # Permission modes
 
-Each task has a mode, set on the composer's chip. It says what the task may do
-without asking.
+Each task has a mode, set from the strip above the composer, on a new task
+and in a conversation alike. It says what the task may do without asking.
 
 | Mode | Runs without asking | Asks about |
 | --- | --- | --- |
@@ -9,18 +9,66 @@ without asking.
 | Auto | Everything that doesn't look dangerous | What looks dangerous |
 | Full access | Everything | Nothing |
 
-A change applies from the task's next tool call, including during a run. A new
-task starts in the mode last picked for a new task, and in Auto if none ever
-was. Tasks saved before modes existed keep Full access, and so do tasks created
-over ACP, which has no session modes.
+A change applies from the task's next tool call, including during a run, once
+the host saves it under the task's synchronization lock (`TaskGate`). While a
+change is committing, tool-call permission checks wait briefly for the commit
+to finish and then read the authoritative mode, releasing the lock before any
+classifier call, tool execution or user prompt. An ACP external agent carries
+typed review provenance (`ProviderReview`) from the mode its turn actually
+launched with: tightening mid-turn preserves external auto-review escalations
+(such as Antigravity's auto reviewer) and actively cancels incompatible bypass
+turns (such as Grok Build launched in Full access). Codex and Claude Code keep
+their own sandbox and approval settings whatever the task's mode.
+
+A new task starts in the mode last picked for a new task, and in Auto if none
+ever was. Tasks saved before modes existed keep Full access, and so do tasks
+created over ACP, which has no session modes.
 
 Modes work the same on a [paired computer](remote-access.md). The computer that
 runs the task judges its calls with its own account, and the computer you are
-using shows the chip and the requests. Changing a remote task's mode needs that
-computer to run a version that offers it; an older one keeps the task's mode
-and asks to be updated. A new task started there opens in the mode that
-computer gave it, with your message kept in the composer, so nothing runs in a
-mode you did not see. Every window showing the task follows a change.
+using shows the mode and the requests. Changing a remote task's mode or sending
+guarded messages requires that computer to advertise `task_settings_v1`; an
+older one shows the permission control read-only with an Update action while
+keeping browsing, cancellation and remote updates working. A new task started
+there opens in the mode that computer gave it, with your message kept in the
+composer, so nothing runs in a mode you did not see. Every window showing the
+task follows a change.
+
+## Concurrency, pending state and guarded sends
+
+Every task carries an authoritative configuration snapshot `(incarnation,
+configRevision, settings)` owned by the host store. `incarnation` is an opaque
+store token that rotates only when authoritative storage is replaced; normal
+transport reconnects preserve revision continuity.
+
+- **Uniform Strict CAS (`update_task_settings`):** Every permission change
+  checks `(expectedIncarnation, baseRevision)` inside one transactional SQLite
+  update (`BEGIN IMMEDIATE`) under the task's `TaskGate` write lock. There are
+  no special-case downgrade bypasses: if another window or computer already
+  changed the task, the host returns a typed `Conflict` with the authoritative
+  snapshot. The client immediately installs that truth, shows a localized
+  notice, and leaves the picker immediately clickable.
+- **Pending chip & coalescing:** While a change is in flight, the strip shows
+  the chosen mode muted, and after 300 ms shows a spinner in place of the mode
+  icon so fast saves never flash one. Picking another mode (including bouncing
+  back to the previous mode) coalesces behind the in-flight write and runs
+  against the updated revision once it settles. While a change is pending,
+  task sends, steers, skills and queued send-now controls wait so no message
+  starts under stale settings.
+- **Conditional revision retirement (`resolve_task_settings_change`):** If a
+  write times out or drops before its reply returns, the client invokes
+  `resolve_task_settings_change(expectedIncarnation, lostBaseRevision)` once
+  connected. Under the same `TaskGate` write lock, if the task is still at
+  `lostBaseRevision`, the host advances `configRevision` by 1 without changing
+  any setting—permanently invalidating the delayed write via CAS—or leaves it
+  alone if it already moved, returning the authoritative snapshot.
+- **Guarded send admission & receipt recovery (`send_message`, `resolve_send`):**
+  Every task send, queue, steer, queue edit and skill carries its captured
+  `expectedSettings` version (`incarnation`, `revision`, `permissionMode`). The
+  host verifies it atomically before admitting work; a mismatch returns a typed
+  `Rejected` decision (preserved identically through durable send receipts and
+  atomic `resolve_send` sealing), installs the authoritative mode, and restores
+  the user's draft, attachments and queue edit cleanly.
 
 ## How a call is judged
 
@@ -74,18 +122,23 @@ so an identical call is judged again.
 
 A request names its call by the model's id for it, which the call's transcript
 row also carries, so the transcript marks the step that waits and keeps the
-answer on that step. A request from a host without the id marks no step.
+answer on that step. A request from a host without the id marks no step. It
+also names the mode its call was judged in, and its card says that mode
+asked, even after the task's mode has changed; from a host that does not
+send it, the card names no mode.
 
 Starting an external agent is an ordinary tool call and is judged like any
 other. Auto treats non-secret follow-up instructions and requests for findings in
 an existing agent's thread as ordinary work. A prompt containing a secret or
 another hazard still asks. Codex and Claude Code keep their own sandbox and
 approval settings. Maple accepts their approval requests automatically.
-An ACP agent such as Grok Build runs in its own mode matching the task's, and
-what it still asks to approve comes to this gate: full access allows it, Auto
-asks the user, since the agent's own auto review already passed it on, and
-Read only asks about what the classifier does not clear. See
-[external agents](external-agents.md#approvals).
+An ACP agent such as Grok Build or Antigravity runs each turn with typed
+`ProviderReview` provenance matching the mode it actually launched with:
+full access allows escalated requests, Auto or `AutoReviewed` provenance asks
+the user since the agent's own auto reviewer already escalated the call, and
+Read only asks about what the classifier does not clear. Tightening away from
+a `Bypass` turn actively cancels that incompatible turn rather than letting it
+continue unguarded. See [external agents](external-agents.md#approvals).
 
 This is judgment, not a sandbox. A classifier can be wrong, and a command that
 looks harmless can do anything its script does. Computer use is the weakest case:

@@ -32,9 +32,11 @@ use super::store::SessionFacts;
 use super::surface::{AGENT_SURFACE_INACTIVE_ERROR, AgentSurfaceAccess};
 use super::timeline::{LiveTimeline, MAPLE_NOTICE_ENTRY, STOPPED_NOTICE_TEXT, error_item};
 use super::{
-    AgentDesktopQueueSnapshot, AgentEventDispatcher, AgentQueueControlRequest, AgentQueuedMessage,
-    AgentRunEvent, AgentRunTerminal, AgentRunUsage, AgentRuntimeHandle, AgentSendMessageRequest,
-    AgentServiceEvent, AgentTaskState, AgentTimelineItem, emit_agent_event,
+    AgentCompactingActivity, AgentDesktopQueueSnapshot, AgentEventDispatcher, AgentPermissionMode,
+    AgentQueueControlRequest, AgentQueuedMessage, AgentRunEvent, AgentRunTerminal, AgentRunUsage,
+    AgentRuntimeHandle, AgentSendMessageRequest, AgentServiceEvent, AgentTaskState,
+    AgentTimelineItem, MessageAction, SendDisposition, SendRejectionReason, TaskSettingsSnapshot,
+    emit_agent_event,
 };
 
 mod live;
@@ -91,6 +93,9 @@ struct Outgoing {
     /// timeline does not show. It is never a chip the user sees, and goes
     /// to the model on its own.
     hidden: Option<&'static str>,
+    /// Permission mode active when this message was queued (preserved across
+    /// cancellation requeue so widening checks cannot be bypassed).
+    enqueued_mode: Option<AgentPermissionMode>,
 }
 
 impl Outgoing {
@@ -233,6 +238,68 @@ impl DeferredSteering {
         }
         self.messages.push(message);
     }
+}
+
+/// Result of a guarded desktop message send: either admitted (with its run
+/// handle and disposition) or rejected without starting/queueing because the
+/// task's authoritative configuration changed before admission.
+pub enum AgentSendOutcome {
+    Admitted {
+        handle: Box<AgentRunHandle>,
+        disposition: SendDisposition,
+        queue_id: Option<String>,
+    },
+    Rejected {
+        reason: SendRejectionReason,
+        current: TaskSettingsSnapshot,
+    },
+}
+
+/// Resolved desktop message action, normalizing explicit [`MessageAction`] and
+/// legacy `(steer, queue_id)` callers through one path.
+#[derive(Clone, Copy)]
+enum EffectiveAction<'a> {
+    Send,
+    Enqueue,
+    Steer,
+    EditQueued(&'a str),
+    SteerQueued(&'a str),
+}
+
+impl<'a> EffectiveAction<'a> {
+    fn from_request(request: &'a AgentSendMessageRequest) -> Self {
+        match request.action.as_ref() {
+            Some(MessageAction::Send) => Self::Send,
+            Some(MessageAction::Enqueue) => Self::Enqueue,
+            Some(MessageAction::Steer { .. }) => Self::Steer,
+            Some(MessageAction::EditQueued { queue_id }) => Self::EditQueued(queue_id.as_str()),
+            Some(MessageAction::SteerQueued { queue_id, .. }) => {
+                Self::SteerQueued(queue_id.as_str())
+            }
+            None => match (request.steer, request.queue_id.as_deref()) {
+                (true, Some(queue_id)) => Self::SteerQueued(queue_id),
+                (false, Some(queue_id)) => Self::EditQueued(queue_id),
+                (true, None) => Self::Steer,
+                (false, None) => Self::Send,
+            },
+        }
+    }
+
+    fn has_queue_id(self) -> bool {
+        matches!(self, Self::EditQueued(_) | Self::SteerQueued(_))
+    }
+}
+
+fn mode_rank(mode: AgentPermissionMode) -> u8 {
+    match mode {
+        AgentPermissionMode::ReadOnly => 0,
+        AgentPermissionMode::Auto => 1,
+        AgentPermissionMode::FullAccess => 2,
+    }
+}
+
+fn mode_widened(enqueued: AgentPermissionMode, live: AgentPermissionMode) -> bool {
+    mode_rank(live) > mode_rank(enqueued)
 }
 
 /// What a send started, staged or steered.
@@ -405,12 +472,63 @@ struct ActiveRun {
     /// Whether staged messages may still join the run. False once the run
     /// has sent its last queued messages, or was stopped.
     accepting: bool,
+    /// Whether Pi is currently running automatic compaction inside this run.
+    compacting: bool,
     events: RunEvents,
     /// The task's session, once the run has it.
     session: Option<AgentSession>,
     /// One ordered inbox, including messages sent before the session is ready.
     steers: mpsc::UnboundedSender<Outgoing>,
     task: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Active manual `/compact` work sharing the scheduler lock with [`ActiveRun`],
+/// guaranteeing atomic exclusion against sends, deletes, unloads, and second
+/// compactions without turning maintenance into a stageable chat run.
+struct ManualCompaction {
+    stopped: CancellationToken,
+    session: Option<AgentSession>,
+}
+
+/// RAII lease for one manual `/compact` operation. Dropping it on completion,
+/// error, or cancellation removes the scheduler slot, wakes waiters, and
+/// broadcasts updated runtime status.
+pub(super) struct CompactionGuard {
+    runtime: Arc<AgentRuntime>,
+    session_id: String,
+    stopped: CancellationToken,
+}
+
+impl CompactionGuard {
+    pub(super) fn stopped(&self) -> &CancellationToken {
+        &self.stopped
+    }
+
+    pub(super) fn attach_session(&self, session: AgentSession) {
+        let mut state = self.runtime.runs.state();
+        if let Some(activity) = state.compactions.get_mut(&self.session_id) {
+            activity.session = Some(session.clone());
+            if activity.stopped.is_cancelled() {
+                session.abort();
+            }
+        }
+    }
+}
+
+impl Drop for CompactionGuard {
+    fn drop(&mut self) {
+        let removed = self
+            .runtime
+            .runs
+            .state()
+            .compactions
+            .remove(&self.session_id)
+            .is_some();
+        if removed {
+            self.runtime.runs.finished.notify_waiters();
+            self.runtime.emit_desktop_status();
+        }
+    }
 }
 
 impl ActiveRun {
@@ -433,10 +551,17 @@ struct Chip {
     message: AgentQueuedMessage,
     images: Vec<ImageContent>,
     hidden: Option<&'static str>,
+    /// Permission mode active when the user queued or edited this chip. Used
+    /// to revalidate queued work before promoting it if permissions widened.
+    enqueued_mode: Option<AgentPermissionMode>,
 }
 
 impl Chip {
-    fn new(session_id: &str, message: Outgoing) -> Self {
+    fn new(
+        session_id: &str,
+        message: Outgoing,
+        enqueued_mode: Option<AgentPermissionMode>,
+    ) -> Self {
         let queue_id = next_queue_id();
         Self {
             message: AgentQueuedMessage {
@@ -449,6 +574,7 @@ impl Chip {
             },
             images: message.images,
             hidden: message.hidden,
+            enqueued_mode,
         }
     }
 
@@ -458,6 +584,7 @@ impl Chip {
             attachments: self.message.attachments,
             images: self.images,
             hidden: self.hidden,
+            enqueued_mode: self.enqueued_mode,
         }
     }
 }
@@ -507,6 +634,7 @@ pub(super) struct Runs {
 #[derive(Default)]
 struct RunsState {
     runs: HashMap<String, ActiveRun>,
+    compactions: HashMap<String, ManualCompaction>,
     queues: HashMap<String, DesktopQueue>,
 }
 
@@ -598,7 +726,7 @@ impl Runs {
         action: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
         let state = self.state();
-        if !state.runs.is_empty() {
+        if !state.runs.is_empty() || !state.compactions.is_empty() {
             return Err("Agent work is active".into());
         }
         action()
@@ -612,6 +740,9 @@ impl Runs {
         let state = self.state();
         if state.run_of(session_id).is_some() {
             return Err("The task is running; its model cannot change".into());
+        }
+        if state.compactions.contains_key(session_id) {
+            return Err(super::tasks::COMPACTING_BUSY_ERROR.into());
         }
         action()
     }
@@ -663,17 +794,79 @@ impl Runs {
             .collect()
     }
 
-    /// The tasks with a run.
+    /// Tasks currently compacting (either inside an active run or via manual
+    /// `/compact`), sorted deterministically by task id.
+    pub(super) fn compacting_sessions(&self) -> Vec<AgentCompactingActivity> {
+        let state = self.state();
+        let mut activities: Vec<AgentCompactingActivity> = state
+            .runs
+            .iter()
+            .filter(|(_, run)| run.compacting)
+            .map(|(run_id, run)| AgentCompactingActivity {
+                session_id: run.session_id.clone(),
+                run_id: Some(run_id.clone()),
+            })
+            .chain(
+                state
+                    .compactions
+                    .keys()
+                    .map(|session_id| AgentCompactingActivity {
+                        session_id: session_id.clone(),
+                        run_id: None,
+                    }),
+            )
+            .collect();
+        activities.sort_by(|left, right| {
+            left.session_id
+                .cmp(&right.session_id)
+                .then_with(|| left.run_id.cmp(&right.run_id))
+        });
+        activities
+    }
+
+    /// The tasks with any active chat run or manual compaction.
     pub(super) fn running_task_ids(&self) -> HashSet<String> {
-        self.state()
+        let state = self.state();
+        state
             .runs
             .values()
             .map(|run| run.session_id.clone())
+            .chain(state.compactions.keys().cloned())
             .collect()
     }
 
+    /// Whether a chat run is currently active on `session_id`.
     pub(super) fn is_running(&self, session_id: &str) -> bool {
         self.state().run_of(session_id).is_some()
+    }
+
+    /// Whether `session_id` has any active scheduler activity (chat run or
+    /// manual compaction). Use this for deletion, unloading, eviction, and
+    /// maintenance exclusion.
+    pub(super) fn is_busy(&self, session_id: &str) -> bool {
+        let state = self.state();
+        state.run_of(session_id).is_some() || state.compactions.contains_key(session_id)
+    }
+
+    /// Whether `session_id` is currently compacting (manual `/compact` or
+    /// mid-run auto-compaction).
+    #[cfg(test)]
+    pub(super) fn is_compacting(&self, session_id: &str) -> bool {
+        let state = self.state();
+        state.compactions.contains_key(session_id)
+            || state
+                .run_of(session_id)
+                .is_some_and(|(_, run)| run.compacting)
+    }
+
+    /// Whether desktop messages can currently stage behind an active chat run.
+    #[cfg(test)]
+    pub(super) fn can_stage_messages(&self, session_id: &str) -> bool {
+        let state = self.state();
+        !state.compactions.contains_key(session_id)
+            && state
+                .run_of(session_id)
+                .is_some_and(|(_, run)| run.stageable())
     }
 
     pub(super) fn queue_snapshot(&self, session_id: &str) -> AgentDesktopQueueSnapshot {
@@ -684,12 +877,18 @@ impl Runs {
         self.state().queues.remove(session_id);
     }
 
-    /// Stop every run and wait for them to end, aborting those that take
-    /// longer than [`RUN_SHUTDOWN_TIMEOUT`].
+    /// Stop every run and manual compaction and wait for them to end, aborting
+    /// runs that take longer than [`RUN_SHUTDOWN_TIMEOUT`].
     pub(super) async fn stop_all(&self) {
         let tasks: Vec<tokio::task::JoinHandle<()>> = {
             let mut state = self.state();
             state.queues.clear();
+            for compaction in state.compactions.values() {
+                compaction.stopped.cancel();
+                if let Some(session) = &compaction.session {
+                    session.abort();
+                }
+            }
             state
                 .runs
                 .values_mut()
@@ -704,7 +903,32 @@ impl Runs {
                 .collect()
         };
         join_tasks(tasks, RUN_SHUTDOWN_TIMEOUT).await;
-        self.state().runs.clear();
+        let deadline = tokio::time::Instant::now() + RUN_SHUTDOWN_TIMEOUT;
+        loop {
+            let finished = self.finished.notified();
+            tokio::pin!(finished);
+            finished.as_mut().enable();
+            {
+                let state = self.state();
+                if state.compactions.is_empty() {
+                    break;
+                }
+                for compaction in state.compactions.values() {
+                    compaction.stopped.cancel();
+                    if let Some(session) = &compaction.session {
+                        session.abort();
+                    }
+                }
+            }
+            if tokio::time::timeout_at(deadline, finished).await.is_err() {
+                break;
+            }
+        }
+        {
+            let mut state = self.state();
+            state.runs.clear();
+            state.compactions.clear();
+        }
         self.finished.notify_waiters();
     }
 }
@@ -725,8 +949,10 @@ async fn join_tasks(mut tasks: Vec<tokio::task::JoinHandle<()>>, timeout: Durati
 struct NewRun {
     run_id: String,
     prompts: Vec<Outgoing>,
-    /// Chips the run sends; they leave the queue once it starts.
-    consumed: Vec<String>,
+    /// Chips atomically reserved from the queue at registration; published as
+    /// removed when the run launches, or restored if startup fails.
+    consumed_chips: Vec<Chip>,
+    consumed_snapshot: Option<AgentDesktopQueueSnapshot>,
     stopped: CancellationToken,
     receiver: mpsc::Receiver<AgentRunEvent>,
     events: RunEvents,
@@ -735,12 +961,20 @@ struct NewRun {
 
 /// What a send asks for once the queue and the task's run are considered.
 enum Plan {
-    /// The message joined a run.
-    Joined(AgentRunHandle),
+    /// The message joined a run (queued, steered, or updated an existing chip).
+    Joined(AgentRunHandle, SendDisposition),
     /// A new run starts with these prompts, after taking these chips.
     Start(NewRun),
     /// The task's run is ending; try again once it has.
     Wait,
+    /// Admission was rejected because queued work would run under widened permissions.
+    Rejected(SendRejectionReason, TaskSettingsSnapshot),
+}
+
+enum TakeChips {
+    Ready(Vec<Chip>, AgentDesktopQueueSnapshot),
+    None,
+    HeldForPolicyWidening(AgentPermissionMode),
 }
 
 fn combined_marker(
@@ -907,30 +1141,47 @@ impl AgentRuntimeHandle {
     }
 
     /// Send a message to a task: start a run, or join the task's run as a
-    /// queued chip or, with `steer`, as steering.
+    /// queued chip, in-place queue edit, or steering.
     pub async fn send_message(
         &self,
         request: AgentSendMessageRequest,
     ) -> Result<AgentRunHandle, String> {
+        match self.send_message_guarded(request).await? {
+            AgentSendOutcome::Admitted { handle, .. } => Ok(*handle),
+            AgentSendOutcome::Rejected { .. } => {
+                Err("Task settings changed before this message could be sent".to_string())
+            }
+        }
+    }
+
+    /// Send a desktop message with optional Strict CAS settings precondition
+    /// enforcement, returning a typed [`AgentSendOutcome`] that preserves
+    /// authoritative settings on mismatch without starting or queueing work.
+    pub async fn send_message_guarded(
+        &self,
+        request: AgentSendMessageRequest,
+    ) -> Result<AgentSendOutcome, String> {
         self.verify_generation().await?;
         self.ensure_accepting_new_work()?;
         self.ensure_task_history_ready(&request.session_id).await?;
         let runtime = self.runtime().await?;
         let session_id = request.session_id.clone();
-        let run = runtime.send_desktop(request).await?;
-        let tasks = runtime.store.clone();
-        // Admission already succeeded. A metadata failure must not tell the
-        // caller to resend a message which is running, queued, or steering.
-        let recorded = tokio::task::spawn_blocking(move || {
-            tasks
-                .store()
-                .touch_task_project(tasks.account(), &session_id, pi_ai::now_ms())
-        })
-        .await;
-        if !matches!(recorded, Ok(Ok(()))) {
-            log::warn!("Could not update recent project use after accepting a message");
+        let outcome = runtime.send_desktop_guarded(request).await?;
+        if matches!(outcome, AgentSendOutcome::Admitted { .. }) {
+            let tasks = runtime.store.clone();
+            // Admission already succeeded. A metadata failure must not tell the
+            // caller to resend a message which is running, queued, or steering.
+            let recorded = tokio::task::spawn_blocking(move || {
+                tasks
+                    .store()
+                    .touch_task_project(tasks.account(), &session_id, pi_ai::now_ms())
+            })
+            .await;
+            if !matches!(recorded, Ok(Ok(()))) {
+                log::warn!("Could not update recent project use after accepting a message");
+            }
         }
-        Ok(run)
+        Ok(outcome)
     }
 
     /// Drop a message that waits behind the task's run.
@@ -1073,6 +1324,53 @@ impl AgentRuntimeHandle {
 }
 
 impl AgentRuntime {
+    /// Atomically claim the manual `/compact` activity slot for `session_id`
+    /// under the shared scheduler lock. Fails if a chat run or another manual
+    /// compaction is already active on the task.
+    pub(super) fn begin_manual_compaction(
+        self: &Arc<Self>,
+        session_id: &str,
+    ) -> Result<CompactionGuard, String> {
+        let stopped = {
+            let mut state = self.runs.state();
+            if state.compactions.contains_key(session_id) {
+                return Err(super::tasks::ALREADY_COMPACTING_ERROR.to_string());
+            }
+            if state.run_of(session_id).is_some() {
+                return Err("This Agent task is already running".to_string());
+            }
+            let stopped = self.lifetime.child_token();
+            state.compactions.insert(
+                session_id.to_string(),
+                ManualCompaction {
+                    stopped: stopped.clone(),
+                    session: None,
+                },
+            );
+            stopped
+        };
+        self.emit_desktop_status();
+        Ok(CompactionGuard {
+            runtime: Arc::clone(self),
+            session_id: session_id.to_string(),
+            stopped,
+        })
+    }
+
+    fn set_run_compacting(&self, run_id: &str, compacting: bool) {
+        let changed = {
+            let mut state = self.runs.state();
+            state.runs.get_mut(run_id).is_some_and(|run| {
+                let prev = run.compacting;
+                run.compacting = compacting;
+                prev != compacting
+            })
+        };
+        if changed {
+            self.emit_desktop_status();
+        }
+    }
+
     pub(super) fn publish_queue(&self, session_id: &str, snapshot: AgentDesktopQueueSnapshot) {
         let events = self
             .runs
@@ -1094,7 +1392,18 @@ impl AgentRuntime {
         if session_id != access.session_id() {
             return Err("Agent surface access does not match this task".to_string());
         }
-        if request.steer || request.queue_id.is_some() {
+        if request.steer
+            || request.queue_id.is_some()
+            || matches!(
+                request.action,
+                Some(
+                    MessageAction::Enqueue
+                        | MessageAction::Steer { .. }
+                        | MessageAction::EditQueued { .. }
+                        | MessageAction::SteerQueued { .. }
+                )
+            )
+        {
             return Err("A calling surface's message is never queued".to_string());
         }
         if !self.surface_holds(access) || self.store.get(&session_id)?.is_none() {
@@ -1108,6 +1417,9 @@ impl AgentRuntime {
             let mut state = self.runs.state();
             if cancellation.is_cancelled() {
                 return Err("The prompt was cancelled before admission".into());
+            }
+            if state.compactions.contains_key(&session_id) {
+                return Err(super::tasks::COMPACTING_BUSY_ERROR.into());
             }
             if state.run_of(&session_id).is_some() {
                 return Err("This task already has an active run".into());
@@ -1133,17 +1445,28 @@ impl AgentRuntime {
                 finished.as_mut().enable();
                 {
                     let mut state = self.runs.state();
-                    let Some(run) = state
+                    let mut active = false;
+                    if let Some(run) = state
                         .runs
                         .values_mut()
                         .find(|run| run.session_id == session_id)
-                    else {
+                    {
+                        active = true;
+                        run.accepting = false;
+                        run.stopped.cancel();
+                        if let Some(session) = &run.session {
+                            session.abort();
+                        }
+                    }
+                    if let Some(compaction) = state.compactions.get(session_id) {
+                        active = true;
+                        compaction.stopped.cancel();
+                        if let Some(session) = &compaction.session {
+                            session.abort();
+                        }
+                    }
+                    if !active {
                         return;
-                    };
-                    run.accepting = false;
-                    run.stopped.cancel();
-                    if let Some(session) = &run.session {
-                        session.abort();
                     }
                 }
                 if tokio::time::timeout_at(deadline, finished).await.is_err() {
@@ -1175,20 +1498,71 @@ impl AgentRuntime {
         Some(session_id)
     }
 
+    #[cfg(test)]
     async fn send_desktop(
         self: &Arc<Self>,
         request: AgentSendMessageRequest,
     ) -> Result<AgentRunHandle, String> {
-        if request.queue_id.is_some() && !request.attachments.is_empty() {
+        match self.send_desktop_guarded(request).await? {
+            AgentSendOutcome::Admitted { handle, .. } => Ok(*handle),
+            AgentSendOutcome::Rejected { .. } => {
+                Err("Task settings changed before this message could be sent".to_string())
+            }
+        }
+    }
+
+    async fn send_desktop_guarded(
+        self: &Arc<Self>,
+        request: AgentSendMessageRequest,
+    ) -> Result<AgentSendOutcome, String> {
+        let action = EffectiveAction::from_request(&request);
+        if action.has_queue_id() && !request.attachments.is_empty() {
             return Err(QUEUED_MESSAGE_ATTACHMENTS_ERROR.to_string());
         }
         let message = self.outgoing(&request).await?;
+        let gate = self.store.ensure_gate_seeded(&request.session_id).await?;
         loop {
             let finished = self.runs.finished.notified();
             tokio::pin!(finished);
             finished.as_mut().enable();
-            match self.plan_desktop_send(&request, &message)? {
-                Plan::Joined(handle) => return Ok(handle),
+            let plan = {
+                // Hold the task gate's shared read lock across both the
+                // precondition check and synchronous run/queue admission, then
+                // drop it BEFORE waiting or launching the run.
+                let gate_guard = gate.read().await;
+                let Some(live) = gate_guard.as_ref() else {
+                    return Err(format!("Failed to find Agent task {}", request.session_id));
+                };
+                if let Some(expected) = request.expected_settings.as_ref() {
+                    if live.incarnation != expected.incarnation {
+                        return Ok(AgentSendOutcome::Rejected {
+                            reason: SendRejectionReason::IncarnationMismatch,
+                            current: live.snapshot(),
+                        });
+                    }
+                    if live.revision != expected.revision || live.mode != expected.permission_mode {
+                        return Ok(AgentSendOutcome::Rejected {
+                            reason: SendRejectionReason::SettingsMismatch,
+                            current: live.snapshot(),
+                        });
+                    }
+                }
+                let live_snapshot = live.snapshot();
+                let live_mode = Some(live.mode);
+                self.plan_desktop_send(&request, &message, live_mode, Some(&live_snapshot))?
+            };
+            match plan {
+                Plan::Rejected(reason, current) => {
+                    return Ok(AgentSendOutcome::Rejected { reason, current });
+                }
+                Plan::Joined(handle, disposition) => {
+                    let queue_id = handle.queued.as_ref().map(|item| item.queue_id.clone());
+                    return Ok(AgentSendOutcome::Admitted {
+                        handle: Box::new(handle),
+                        disposition,
+                        queue_id,
+                    });
+                }
                 Plan::Wait => {
                     tokio::select! {
                         _ = &mut finished => {}
@@ -1197,7 +1571,14 @@ impl AgentRuntime {
                         }
                     }
                 }
-                Plan::Start(run) => return self.start_run(&request, run).await,
+                Plan::Start(run) => {
+                    let handle = self.start_run(&request, run).await?;
+                    return Ok(AgentSendOutcome::Admitted {
+                        handle: Box::new(handle),
+                        disposition: SendDisposition::Started,
+                        queue_id: None,
+                    });
+                }
             }
         }
     }
@@ -1237,6 +1618,7 @@ impl AgentRuntime {
             attachments,
             images,
             hidden: None,
+            enqueued_mode: None,
         })
     }
 
@@ -1246,10 +1628,16 @@ impl AgentRuntime {
         &self,
         request: &AgentSendMessageRequest,
         message: &Outgoing,
+        live_mode: Option<AgentPermissionMode>,
+        live_snapshot: Option<&TaskSettingsSnapshot>,
     ) -> Result<Plan, String> {
         let text = message.text.as_str();
         let session_id = request.session_id.as_str();
+        let action = EffectiveAction::from_request(request);
         let mut state = self.runs.state();
+        if state.compactions.contains_key(session_id) {
+            return Err(super::tasks::COMPACTING_BUSY_ERROR.to_string());
+        }
         let joinable = match state.run_of(session_id) {
             Some((run_id, run)) if run.stageable() => Some(run_id.clone()),
             Some(_) => return Ok(Plan::Wait),
@@ -1257,74 +1645,117 @@ impl AgentRuntime {
         };
 
         if let Some(run_id) = joinable {
-            if request.steer {
-                let mut steered = Vec::new();
-                let snapshot = if let Some(queue_id) = request.queue_id.as_deref() {
+            match action {
+                EffectiveAction::EditQueued(queue_id) => {
+                    let (updated, snapshot) =
+                        update_chip_text(&mut state, session_id, queue_id, text, live_mode)?;
+                    let events = state.runs[&run_id].events.clone();
+                    drop(state);
+                    events.publish(AgentRunEvent::QueueChanged(snapshot.clone()));
+                    return Ok(Plan::Joined(
+                        AgentRunHandle::joined(run_id, Some(updated), snapshot),
+                        SendDisposition::UpdatedQueued,
+                    ));
+                }
+                EffectiveAction::SteerQueued(queue_id) => {
                     if !text.is_empty() {
-                        update_chip_text(&mut state, session_id, queue_id, text)?;
+                        update_chip_text(&mut state, session_id, queue_id, text, live_mode)?;
                     }
                     let (removed, snapshot) = state.remove_chip(session_id, queue_id)?;
-                    steered.push(removed.outgoing());
-                    Some(snapshot)
-                } else if message.is_empty() {
-                    let Some((items, snapshot)) = state.take_visible_chips(session_id) else {
-                        return Err(if state.snapshot(session_id).items.is_empty() {
-                            EMPTY_PROMPT_ERROR.to_string()
-                        } else {
-                            "Queued messages cannot be steered while one is being edited"
-                                .to_string()
-                        });
-                    };
-                    steered.extend(items.into_iter().map(Chip::outgoing));
-                    Some(snapshot)
-                } else {
-                    steered.push(message.clone());
-                    None
-                };
-                let run = state.runs.get_mut(&run_id).expect("the run was just found");
-                for message in steered {
-                    run.steer(message);
-                }
-                let events = run.events.clone();
-                let queue = state.snapshot(session_id);
-                drop(state);
-                if let Some(snapshot) = snapshot {
+                    let run = state.runs.get_mut(&run_id).expect("the run was just found");
+                    run.steer(removed.outgoing());
+                    let events = run.events.clone();
+                    let queue = state.snapshot(session_id);
+                    drop(state);
                     events.publish(AgentRunEvent::QueueChanged(snapshot));
+                    return Ok(Plan::Joined(
+                        AgentRunHandle::joined(run_id, None, queue),
+                        SendDisposition::Steered,
+                    ));
                 }
-                return Ok(Plan::Joined(AgentRunHandle::joined(run_id, None, queue)));
+                EffectiveAction::Steer => {
+                    let mut steered = Vec::new();
+                    let snapshot = if message.is_empty() {
+                        let Some((items, snapshot)) = state.take_visible_chips(session_id) else {
+                            return Err(if state.snapshot(session_id).items.is_empty() {
+                                EMPTY_PROMPT_ERROR.to_string()
+                            } else {
+                                "Queued messages cannot be steered while one is being edited"
+                                    .to_string()
+                            });
+                        };
+                        steered.extend(items.into_iter().map(Chip::outgoing));
+                        Some(snapshot)
+                    } else {
+                        let mut steered_msg = message.clone();
+                        steered_msg.enqueued_mode = live_mode;
+                        steered.push(steered_msg);
+                        None
+                    };
+                    let run = state.runs.get_mut(&run_id).expect("the run was just found");
+                    for message in steered {
+                        run.steer(message);
+                    }
+                    let events = run.events.clone();
+                    let queue = state.snapshot(session_id);
+                    drop(state);
+                    if let Some(snapshot) = snapshot {
+                        events.publish(AgentRunEvent::QueueChanged(snapshot));
+                    }
+                    return Ok(Plan::Joined(
+                        AgentRunHandle::joined(run_id, None, queue),
+                        SendDisposition::Steered,
+                    ));
+                }
+                EffectiveAction::Send | EffectiveAction::Enqueue => {
+                    if message.is_empty() {
+                        return Err(EMPTY_PROMPT_ERROR.to_string());
+                    }
+                    if text.len() > MAX_DESKTOP_QUEUE_TEXT_BYTES {
+                        return Err("Queued Agent message is too large".to_string());
+                    }
+                    let queue = state.queue(session_id);
+                    if queue.items.len() >= MAX_DESKTOP_QUEUE_ITEMS {
+                        return Err("Agent task already has too many queued messages".to_string());
+                    }
+                    let chip = Chip::new(session_id, message.clone(), live_mode);
+                    let queued = chip.message.clone();
+                    queue.items.push_back(chip);
+                    let snapshot = queue.changed();
+                    let events = state.runs[&run_id].events.clone();
+                    drop(state);
+                    events.publish(AgentRunEvent::QueueChanged(snapshot.clone()));
+                    return Ok(Plan::Joined(
+                        AgentRunHandle::joined(run_id, Some(queued), snapshot),
+                        SendDisposition::Queued,
+                    ));
+                }
             }
-            if message.is_empty() {
-                return Err(EMPTY_PROMPT_ERROR.to_string());
-            }
-            if text.len() > MAX_DESKTOP_QUEUE_TEXT_BYTES {
-                return Err("Queued Agent message is too large".to_string());
-            }
-            let queue = state.queue(session_id);
-            if queue.items.len() >= MAX_DESKTOP_QUEUE_ITEMS {
-                return Err("Agent task already has too many queued messages".to_string());
-            }
-            let chip = Chip::new(session_id, message.clone());
-            let queued = chip.message.clone();
-            queue.items.push_back(chip);
-            let snapshot = queue.changed();
-            let events = state.runs[&run_id].events.clone();
-            drop(state);
-            events.publish(AgentRunEvent::QueueChanged(snapshot.clone()));
-            return Ok(Plan::Joined(AgentRunHandle::joined(
-                run_id,
-                Some(queued),
-                snapshot,
-            )));
         }
 
-        // No run: start one. A chip the user picks goes alone; otherwise
-        // the chips left from an earlier run go first, and the draft after
-        // them. Chips are taken only once the run has started, so a setup
-        // failure leaves them in place.
-        let (prompts, consumed) = match request.queue_id.as_deref() {
-            Some(queue_id) if request.steer => {
+        // No run: start one. A chip the user steers goes alone; a chip edited
+        // in place updates its existing queue entry (releasing any edit hold)
+        // and runs the queue in order without duplicating it; otherwise
+        // leftover chips go first and the draft after them. Chips are removed
+        // only once the run launches, so a setup failure leaves them in place.
+        let leftover_widened = |state: &RunsState, exclude_id: Option<&str>| {
+            let Some(live) = live_mode else {
+                return false;
+            };
+            state.queues.get(session_id).is_some_and(|queue| {
+                queue.items.iter().any(|chip| {
+                    chip.hidden.is_none()
+                        && exclude_id != Some(chip.message.queue_id.as_str())
+                        && chip
+                            .enqueued_mode
+                            .is_some_and(|enqueued| mode_widened(enqueued, live))
+                })
+            })
+        };
+        let (prompts, consumed) = match action {
+            EffectiveAction::SteerQueued(queue_id) => {
                 if !text.is_empty() {
-                    update_chip_text(&mut state, session_id, queue_id, text)?;
+                    update_chip_text(&mut state, session_id, queue_id, text, live_mode)?;
                 }
                 let chip = state
                     .queues
@@ -1338,7 +1769,40 @@ impl AgentRuntime {
                     .ok_or_else(|| "Queued Agent message has already been sent".to_string())?;
                 (vec![chip.clone().outgoing()], vec![queue_id.to_string()])
             }
-            _ => {
+            EffectiveAction::EditQueued(queue_id) => {
+                if leftover_widened(&state, Some(queue_id))
+                    && let Some(snapshot) = live_snapshot
+                {
+                    return Ok(Plan::Rejected(
+                        SendRejectionReason::SettingsMismatch,
+                        snapshot.clone(),
+                    ));
+                }
+                update_chip_text(&mut state, session_id, queue_id, text, live_mode)?;
+                let leftover: Vec<Chip> = state
+                    .queues
+                    .get(session_id)
+                    .map(|queue| queue.items.iter().cloned().collect())
+                    .unwrap_or_default();
+                let consumed = leftover
+                    .iter()
+                    .map(|chip| chip.message.queue_id.clone())
+                    .collect();
+                let prompts: Vec<Outgoing> = leftover.into_iter().map(Chip::outgoing).collect();
+                if prompts.is_empty() {
+                    return Err(EMPTY_PROMPT_ERROR.to_string());
+                }
+                (prompts, consumed)
+            }
+            EffectiveAction::Send | EffectiveAction::Enqueue | EffectiveAction::Steer => {
+                if leftover_widened(&state, None)
+                    && let Some(snapshot) = live_snapshot
+                {
+                    return Ok(Plan::Rejected(
+                        SendRejectionReason::SettingsMismatch,
+                        snapshot.clone(),
+                    ));
+                }
                 let leftover: Vec<Chip> = state
                     .queues
                     .get(session_id)
@@ -1379,12 +1843,24 @@ impl AgentRuntime {
         // Stopping the runtime stops the run, also before it has a task.
         let stopped = self.lifetime.child_token();
         let (steers, steering) = mpsc::unbounded_channel();
+        // Atomically reserve consumed queue chips at registration so no
+        // concurrent edit or steer can mutate a chip whose clone is already
+        // preparing to launch. Restored if startup fails.
+        let mut consumed_chips = Vec::with_capacity(consumed.len());
+        let mut consumed_snapshot = None;
+        for queue_id in &consumed {
+            if let Ok((chip, snapshot)) = state.remove_chip(session_id, queue_id) {
+                consumed_chips.push(chip);
+                consumed_snapshot = Some(snapshot);
+            }
+        }
         state.runs.insert(
             run_id.clone(),
             ActiveRun {
                 session_id: session_id.to_string(),
                 stopped: stopped.clone(),
                 accepting: true,
+                compacting: false,
                 events: events.clone(),
                 session: None,
                 steers,
@@ -1394,7 +1870,8 @@ impl AgentRuntime {
         NewRun {
             run_id,
             prompts,
-            consumed,
+            consumed_chips,
+            consumed_snapshot,
             stopped,
             receiver,
             events,
@@ -1414,10 +1891,42 @@ impl AgentRuntime {
         {
             Ok(session) => self.launch_run(&request.session_id, run, session),
             Err(error) => {
-                self.forget_run(&run.run_id);
+                self.restore_failed_run_start(&request.session_id, run);
                 Err(error)
             }
         }
+    }
+
+    /// Drop a registered run that could not start, restoring any reserved queue
+    /// chips and any steering messages accepted while session prep ran.
+    fn restore_failed_run_start(&self, session_id: &str, mut run: NewRun) {
+        let mut accepted_steers = Vec::new();
+        while let Ok(message) = run.steers.try_recv() {
+            if message.hidden.is_none() {
+                accepted_steers.push(message);
+            }
+        }
+        let snapshot = {
+            let mut state = self.runs.state();
+            state.runs.remove(&run.run_id);
+            if run.consumed_chips.is_empty() && accepted_steers.is_empty() {
+                None
+            } else {
+                let queue = state.queue(session_id);
+                for message in accepted_steers.into_iter().rev() {
+                    let mode = message.enqueued_mode;
+                    queue.items.push_front(Chip::new(session_id, message, mode));
+                }
+                for chip in run.consumed_chips.into_iter().rev() {
+                    queue.items.push_front(chip);
+                }
+                Some(queue.changed())
+            }
+        };
+        if let Some(snapshot) = snapshot {
+            run.events.publish(AgentRunEvent::QueueChanged(snapshot));
+        }
+        self.runs.finished.notify_waiters();
     }
 
     /// Drop a registered run that could not start.
@@ -1442,29 +1951,37 @@ impl AgentRuntime {
             finished.as_mut().enable();
             let plan = {
                 let mut state = self.runs.state();
-                match state.run_of(session_id) {
-                    Some((run_id, run)) if run.stageable() => {
-                        let run_id = run_id.clone();
-                        state
-                            .queue(session_id)
-                            .items
-                            .push_back(Chip::new(session_id, message.clone()));
-                        let queue = state.snapshot(session_id);
-                        Plan::Joined(AgentRunHandle::joined(run_id, None, queue))
+                if state.compactions.contains_key(session_id) {
+                    Plan::Wait
+                } else {
+                    match state.run_of(session_id) {
+                        Some((run_id, run)) if run.stageable() => {
+                            let run_id = run_id.clone();
+                            state.queue(session_id).items.push_back(Chip::new(
+                                session_id,
+                                message.clone(),
+                                None,
+                            ));
+                            let queue = state.snapshot(session_id);
+                            Plan::Joined(
+                                AgentRunHandle::joined(run_id, None, queue),
+                                SendDisposition::Queued,
+                            )
+                        }
+                        Some(_) => Plan::Wait,
+                        // Chips left from an earlier run wait for the user's
+                        // next send; the message goes alone.
+                        None => Plan::Start(self.register_run(
+                            &mut state,
+                            session_id,
+                            vec![message.clone()],
+                            Vec::new(),
+                        )),
                     }
-                    Some(_) => Plan::Wait,
-                    // Chips left from an earlier run wait for the user's
-                    // next send; the message goes alone.
-                    None => Plan::Start(self.register_run(
-                        &mut state,
-                        session_id,
-                        vec![message.clone()],
-                        Vec::new(),
-                    )),
                 }
             };
             match plan {
-                Plan::Joined(_) => return Ok(()),
+                Plan::Joined(_, _) | Plan::Rejected(_, _) => return Ok(()),
                 Plan::Wait => {
                     tokio::select! {
                         _ = &mut finished => {}
@@ -1525,11 +2042,12 @@ impl AgentRuntime {
         let NewRun {
             run_id,
             prompts,
-            consumed,
+            consumed_chips,
+            consumed_snapshot,
             stopped,
             receiver,
             events,
-            steers,
+            mut steers,
         } = run;
 
         // Desktop sends and background hidden deliveries share this path.
@@ -1543,15 +2061,31 @@ impl AgentRuntime {
         let mut state = self.runs.state();
         if self.lifetime.is_cancelled() || !state.runs.contains_key(&run_id) {
             state.runs.remove(&run_id);
+            let mut accepted_steers = Vec::new();
+            while let Ok(message) = steers.try_recv() {
+                if message.hidden.is_none() {
+                    accepted_steers.push(message);
+                }
+            }
+            let restored = if consumed_chips.is_empty() && accepted_steers.is_empty() {
+                None
+            } else {
+                let queue = state.queue(session_id);
+                for message in accepted_steers.into_iter().rev() {
+                    let mode = message.enqueued_mode;
+                    queue.items.push_front(Chip::new(session_id, message, mode));
+                }
+                for chip in consumed_chips.into_iter().rev() {
+                    queue.items.push_front(chip);
+                }
+                Some(queue.changed())
+            };
             drop(state);
+            if let Some(snapshot) = restored {
+                events.publish(AgentRunEvent::QueueChanged(snapshot));
+            }
             self.runs.finished.notify_waiters();
             return Err(super::RUNTIME_NOT_RUNNING_ERROR.to_string());
-        }
-        let mut changed = None;
-        for queue_id in &consumed {
-            if let Ok((_, snapshot)) = state.remove_chip(session_id, queue_id) {
-                changed = Some(snapshot);
-            }
         }
         let queue = state.snapshot(session_id);
         let run = state
@@ -1559,7 +2093,7 @@ impl AgentRuntime {
             .get_mut(&run_id)
             .expect("checked above, under the same lock");
         run.session = Some(session.clone());
-        if let Some(snapshot) = changed {
+        if let Some(snapshot) = consumed_snapshot {
             events.publish(AgentRunEvent::QueueChanged(snapshot));
         }
         events.publish(AgentRunEvent::Started);
@@ -1661,7 +2195,9 @@ impl AgentRuntime {
             let events = events.clone();
             let watch = watch.clone();
             let live = Mutex::new(LiveTimeline::default());
-            move |event| watch.observe(event, &live, &events)
+            let runtime = Arc::downgrade(&self);
+            let run_id = run_id.clone();
+            move |event| watch.observe(event, &live, &events, &runtime, &run_id)
         });
 
         // The task's MCP servers and built-in CUA start with its run, which
@@ -1800,14 +2336,25 @@ impl AgentRuntime {
             // waiting and the queued chips.
             // Close admission under the same lock used by send, then drain
             // everything accepted before that boundary before clearing Pi's queue.
-            let chips = self.take_chips_or_close(&run_id, &session_id);
+            // Revalidate queued user chips against the live TaskGate so a
+            // widening permission change never promotes previously queued work
+            // without explicit confirmation.
+            // Hold the task gate's shared read lock across synchronous
+            // `take_chips_or_close` so a concurrent widening commit cannot land
+            // between reading `live_mode` and promoting previously queued chips.
+            let chips = {
+                let gate = self.store.gate(&session_id);
+                let gate_guard = gate.read().await;
+                let live_mode = gate_guard.as_ref().map(|state| state.mode);
+                self.take_chips_or_close(&run_id, &session_id, live_mode)
+            };
             while let Ok(message) = steers.try_recv() {
                 deferred
                     .steer(message, &session, &attachments, &session_id, &events)
                     .await;
             }
             if deferred.failure.is_some() {
-                if let Some((chips, snapshot)) = chips {
+                if let TakeChips::Ready(chips, snapshot) = chips {
                     events.publish(AgentRunEvent::QueueChanged(snapshot));
                     prompts.extend(chips.into_iter().map(Chip::outgoing));
                 }
@@ -1821,12 +2368,25 @@ impl AgentRuntime {
                 .collect();
             prompts.extend(waiting);
             match chips {
-                Some((chips, snapshot)) => {
+                TakeChips::Ready(chips, snapshot) => {
                     events.publish(AgentRunEvent::QueueChanged(snapshot));
                     prompts.extend(chips.into_iter().map(Chip::outgoing));
                 }
-                None if prompts.is_empty() => break,
-                None => {}
+                TakeChips::HeldForPolicyWidening(mode) => {
+                    let label = match mode {
+                        AgentPermissionMode::ReadOnly => "Read only",
+                        AgentPermissionMode::Auto => "Auto",
+                        AgentPermissionMode::FullAccess => "Full access",
+                    };
+                    events.publish(AgentRunEvent::SetupWarning(format!(
+                        "Queued messages were held because permissions widened to {label}. Review and send them again."
+                    )));
+                    if prompts.is_empty() {
+                        break;
+                    }
+                }
+                TakeChips::None if prompts.is_empty() => break,
+                TakeChips::None => {}
             }
         }
         // No accepted message may be left in the inbox when its receiver drops.
@@ -1914,25 +2474,52 @@ impl AgentRuntime {
         let _ = usage.send(Some(watch.usage()));
         events.publish(AgentRunEvent::Finished(terminal_state));
         let _ = terminal.send(Some(terminal_state));
-        self.runs.state().runs.remove(&run_id);
+        let was_compacting = self
+            .runs
+            .state()
+            .runs
+            .remove(&run_id)
+            .is_some_and(|run| run.compacting);
+        if was_compacting {
+            self.emit_desktop_status();
+        }
         self.runs.finished.notify_waiters();
     }
 
-    /// The chips to send next, or, when there are none, stop the run from
-    /// taking more: a later send starts its own run.
+    /// The chips to send next, or, when there are none (or visible chips were
+    /// queued under a narrower permission mode than now applies), stop the run
+    /// from taking more: a later send starts its own run.
     fn take_chips_or_close(
         &self,
         run_id: &str,
         session_id: &str,
-    ) -> Option<(Vec<Chip>, AgentDesktopQueueSnapshot)> {
+        live_mode: Option<AgentPermissionMode>,
+    ) -> TakeChips {
         let mut state = self.runs.state();
-        let taken = state.take_chips(session_id);
-        if taken.is_none()
-            && let Some(run) = state.runs.get_mut(run_id)
+        if let Some(live) = live_mode
+            && let Some(queue) = state.queues.get(session_id)
+            && queue.editing.is_none()
+            && queue.items.iter().any(|chip| {
+                chip.hidden.is_none()
+                    && chip
+                        .enqueued_mode
+                        .is_some_and(|enqueued| mode_widened(enqueued, live))
+            })
         {
-            run.accepting = false;
+            if let Some(run) = state.runs.get_mut(run_id) {
+                run.accepting = false;
+            }
+            return TakeChips::HeldForPolicyWidening(live);
         }
-        taken
+        match state.take_chips(session_id) {
+            Some((chips, snapshot)) => TakeChips::Ready(chips, snapshot),
+            None => {
+                if let Some(run) = state.runs.get_mut(run_id) {
+                    run.accepting = false;
+                }
+                TakeChips::None
+            }
+        }
     }
 
     /// Put messages a stopped run never sent back at the head of the queue.
@@ -1959,7 +2546,8 @@ impl AgentRuntime {
             let mut state = self.runs.state();
             let queue = state.queue(session_id);
             for message in messages.into_iter().rev() {
-                queue.items.push_front(Chip::new(session_id, message));
+                let mode = message.enqueued_mode;
+                queue.items.push_front(Chip::new(session_id, message, mode));
             }
             queue.changed()
         };
@@ -1992,11 +2580,11 @@ async fn with_steering(
 /// Run one prompt. Stop aborts it, and keeps aborting until the prompt
 /// returns: an abort that lands while Pi is still setting the run up would
 /// otherwise be forgotten when the run starts.
-pub(super) async fn until_stopped(
+pub(super) async fn until_stopped<T>(
     session: &AgentSession,
     stopped: &CancellationToken,
-    prompt: impl std::future::Future<Output = Result<PromptOutcome, AgentSessionError>>,
-) -> Result<PromptOutcome, AgentSessionError> {
+    prompt: impl std::future::Future<Output = Result<T, AgentSessionError>>,
+) -> Result<T, AgentSessionError> {
     tokio::pin!(prompt);
     if let Some(result) = tokio::select! {
         biased;
@@ -2016,13 +2604,14 @@ pub(super) async fn until_stopped(
     }
 }
 
-/// Change a chip's text before it is sent.
+/// Change a chip's text in place, releasing any active edit hold on it.
 fn update_chip_text(
     state: &mut RunsState,
     session_id: &str,
     queue_id: &str,
     text: &str,
-) -> Result<(), String> {
+    live_mode: Option<AgentPermissionMode>,
+) -> Result<(AgentQueuedMessage, AgentDesktopQueueSnapshot), String> {
     if text.len() > MAX_DESKTOP_QUEUE_TEXT_BYTES {
         return Err("Queued Agent message is too large".to_string());
     }
@@ -2036,12 +2625,19 @@ fn update_chip_text(
     else {
         return Err("Queued Agent message has already been sent".to_string());
     };
+    if text.is_empty() && item.message.attachments.is_empty() {
+        return Err(EMPTY_PROMPT_ERROR.to_string());
+    }
     item.message.text = text.to_string();
+    if let Some(mode) = live_mode {
+        item.enqueued_mode = Some(mode);
+    }
+    let updated = item.message.clone();
     if queue.editing.as_deref() == Some(queue_id) {
         queue.editing = None;
     }
-    queue.changed();
-    Ok(())
+    let snapshot = queue.changed();
+    Ok((updated, snapshot))
 }
 
 /// Whether the session's last reply failed.
@@ -2084,7 +2680,14 @@ struct RunWatchState {
 }
 
 impl RunWatch {
-    fn observe(&self, event: &AgentSessionEvent, live: &Mutex<LiveTimeline>, events: &RunEvents) {
+    fn observe(
+        &self,
+        event: &AgentSessionEvent,
+        live: &Mutex<LiveTimeline>,
+        events: &RunEvents,
+        runtime: &std::sync::Weak<AgentRuntime>,
+        run_id: &str,
+    ) {
         // Pi has released its session lock before forwarding these callbacks.
         // Observed identities remain useful even when the preceding SQL write failed.
         events.drain_sources();
@@ -2132,16 +2735,23 @@ impl RunWatch {
             }
             AgentSessionEvent::EntryAppended { entry } => events.note_source(entry),
             AgentSessionEvent::RetryStart { .. } => lock(&self.state).retried = true,
-            AgentSessionEvent::CompactionStart { .. } => events.publish(AgentRunEvent::Compacting),
-            AgentSessionEvent::CompactionEnd {
-                result: Some(_), ..
-            } => {
-                events.publish(AgentRunEvent::Compacted);
-                events.publish(AgentRunEvent::HistoryReplaced);
+            AgentSessionEvent::CompactionStart { .. } => {
+                if let Some(runtime) = runtime.upgrade() {
+                    runtime.set_run_compacting(run_id, true);
+                }
+                events.publish(AgentRunEvent::Compacting);
             }
-            AgentSessionEvent::CompactionEnd {
-                error: Some(error), ..
-            } => log::warn!("Agent compaction failed: {error}"),
+            AgentSessionEvent::CompactionEnd { result, error, .. } => {
+                if let Some(runtime) = runtime.upgrade() {
+                    runtime.set_run_compacting(run_id, false);
+                }
+                if result.is_some() {
+                    events.publish(AgentRunEvent::Compacted);
+                    events.publish(AgentRunEvent::HistoryReplaced);
+                } else if let Some(error) = error {
+                    log::warn!("Agent compaction failed: {error}");
+                }
+            }
             AgentSessionEvent::PersistenceError(_) => {
                 // Store adapters latch the typed failure for visible retry.
                 // Pi's generic error string can contain paths or values.
@@ -2313,9 +2923,11 @@ mod tests {
                 steer: false,
                 queue_id: None,
                 attachments: Vec::new(),
+                expected_settings: None,
+                action: None,
             };
             let Plan::Start(run) = runtime
-                .plan_desktop_send(&request, &Outgoing::text("First"))
+                .plan_desktop_send(&request, &Outgoing::text("First"), None, None)
                 .unwrap()
             else {
                 panic!("the first message starts a run");
@@ -2328,9 +2940,9 @@ mod tests {
                 };
                 assert!(matches!(
                     runtime
-                        .plan_desktop_send(&steer, &Outgoing::text(text))
+                        .plan_desktop_send(&steer, &Outgoing::text(text), None, None)
                         .unwrap(),
-                    Plan::Joined(_)
+                    Plan::Joined(_, _)
                 ));
             }
             if stop {
@@ -2392,6 +3004,8 @@ mod tests {
                 steer: false,
                 queue_id: None,
                 attachments: Vec::new(),
+                expected_settings: None,
+                action: None,
             };
             let texts = ["First", "Second", "Third"];
             let mut prompts: Vec<_> = texts.iter().map(|text| Outgoing::text(*text)).collect();
@@ -2468,6 +3082,8 @@ mod tests {
             steer: false,
             queue_id: None,
             attachments: Vec::new(),
+            expected_settings: None,
+            action: None,
         };
         let run = runtime.register_run(
             &mut runtime.runs.state(),
@@ -2512,5 +3128,584 @@ mod tests {
                 .iter()
                 .all(|message| !matches!(message, SessionMessage::Llm(Message::User(_))))
         );
+    }
+
+    #[tokio::test]
+    async fn guarded_send_rejects_stale_settings_and_incarnation_mismatch_without_starting_run() {
+        use crate::agent::{
+            AgentSendDecision, AgentUpdateTaskSettingsRequest, SettingsPrecondition,
+            TaskSettingsPatch,
+        };
+
+        // AgentSendDecision decodes both legacy bare run IDs and tagged objects.
+        let legacy: AgentSendDecision =
+            serde_json::from_value(serde_json::json!("run_legacy")).expect("legacy string decodes");
+        assert_eq!(
+            legacy,
+            AgentSendDecision::Admitted {
+                run_id: "run_legacy".into(),
+                disposition: SendDisposition::Started,
+                queue_id: None,
+            }
+        );
+
+        let harness = Harness::new().await;
+        let task = harness.create_task().await;
+        let incarnation = harness.handle.store_incarnation().unwrap();
+
+        // Advance revision from 0 -> 1 (Auto -> ReadOnly).
+        harness
+            .handle
+            .update_task_settings(AgentUpdateTaskSettingsRequest {
+                session_id: task.clone(),
+                expected_incarnation: incarnation.clone(),
+                base_revision: 0,
+                operation_id: None,
+                patch: TaskSettingsPatch::permission_mode(AgentPermissionMode::ReadOnly),
+            })
+            .await
+            .unwrap();
+
+        // Stale revision 0 is rejected without calling the model.
+        let stale = harness
+            .handle
+            .send_message_guarded(AgentSendMessageRequest {
+                session_id: task.clone(),
+                text: "Stale send".into(),
+                model: Some("glm-5-3".into()),
+                context_limit: Some(200_000),
+                vision_capable: false,
+                steer: false,
+                queue_id: None,
+                attachments: Vec::new(),
+                expected_settings: Some(SettingsPrecondition {
+                    incarnation: incarnation.clone(),
+                    revision: 0,
+                    permission_mode: AgentPermissionMode::Auto,
+                }),
+                action: Some(MessageAction::Send),
+            })
+            .await
+            .unwrap();
+        match stale {
+            AgentSendOutcome::Rejected { reason, current } => {
+                assert_eq!(reason, SendRejectionReason::SettingsMismatch);
+                assert_eq!(current.revision, 1);
+                assert_eq!(
+                    current.settings.permission_mode,
+                    AgentPermissionMode::ReadOnly
+                );
+            }
+            AgentSendOutcome::Admitted { .. } => panic!("stale revision must be rejected"),
+        }
+        assert!(harness.faux.requests().is_empty());
+
+        // Wrong incarnation is rejected with IncarnationMismatch.
+        let wrong_incarnation = harness
+            .handle
+            .send_message_guarded(AgentSendMessageRequest {
+                session_id: task.clone(),
+                text: "Wrong incarnation".into(),
+                model: Some("glm-5-3".into()),
+                context_limit: Some(200_000),
+                vision_capable: false,
+                steer: false,
+                queue_id: None,
+                attachments: Vec::new(),
+                expected_settings: Some(SettingsPrecondition {
+                    incarnation: "other-incarnation".into(),
+                    revision: 1,
+                    permission_mode: AgentPermissionMode::ReadOnly,
+                }),
+                action: Some(MessageAction::Send),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            wrong_incarnation,
+            AgentSendOutcome::Rejected {
+                reason: SendRejectionReason::IncarnationMismatch,
+                ..
+            }
+        ));
+        assert!(harness.faux.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn guarded_send_rechecks_settings_after_plan_wait_when_previous_run_ends() {
+        use crate::agent::{
+            AgentUpdateTaskSettingsRequest, SettingsPrecondition, TaskSettingsPatch,
+        };
+
+        let harness = Harness::new().await;
+        let runtime = harness.runtime().await;
+        let task = harness.create_task().await;
+        let incarnation = harness.handle.store_incarnation().unwrap();
+
+        // Register a closing run (`accepting = false`) so the next send hits Plan::Wait.
+        let closing = {
+            let mut state = runtime.runs.state();
+            let run = runtime.register_run(&mut state, &task, Vec::new(), Vec::new());
+            state.runs.get_mut(&run.run_id).unwrap().accepting = false;
+            run.run_id
+        };
+
+        let handle = harness.handle.clone();
+        let wait_task = task.clone();
+        let wait_incarnation = incarnation.clone();
+        let waiter = tokio::spawn(async move {
+            handle
+                .send_message_guarded(AgentSendMessageRequest {
+                    session_id: wait_task,
+                    text: "Waiting send".into(),
+                    model: Some("glm-5-3".into()),
+                    context_limit: Some(200_000),
+                    vision_capable: false,
+                    steer: false,
+                    queue_id: None,
+                    attachments: Vec::new(),
+                    expected_settings: Some(SettingsPrecondition {
+                        incarnation: wait_incarnation,
+                        revision: 0,
+                        permission_mode: AgentPermissionMode::Auto,
+                    }),
+                    action: Some(MessageAction::Send),
+                })
+                .await
+                .unwrap()
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished());
+
+        // Change permissions while the send is parked in Plan::Wait.
+        harness
+            .handle
+            .update_task_settings(AgentUpdateTaskSettingsRequest {
+                session_id: task.clone(),
+                expected_incarnation: incarnation,
+                base_revision: 0,
+                operation_id: None,
+                patch: TaskSettingsPatch::permission_mode(AgentPermissionMode::ReadOnly),
+            })
+            .await
+            .unwrap();
+
+        // End the closing run; waiter must recheck TaskGate and reject.
+        runtime.forget_run(&closing);
+        let outcome = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            AgentSendOutcome::Rejected {
+                reason: SendRejectionReason::SettingsMismatch,
+                current,
+            } if current.revision == 1
+                && current.settings.permission_mode == AgentPermissionMode::ReadOnly
+        ));
+        assert!(harness.faux.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn edit_queued_updates_chip_in_place_without_duplicating_or_wedging_hold() {
+        let harness = Harness::new().await;
+        let runtime = harness.runtime().await;
+        let task = harness.create_task().await;
+
+        // Register an active run and enqueue two chips.
+        let run = runtime.register_run(
+            &mut runtime.runs.state(),
+            &task,
+            vec![Outgoing::text("Turn 1")],
+            Vec::new(),
+        );
+        let first_outcome = runtime
+            .send_desktop_guarded(AgentSendMessageRequest {
+                session_id: task.clone(),
+                text: "Original chip 1".into(),
+                model: Some("glm-5-3".into()),
+                context_limit: Some(200_000),
+                vision_capable: false,
+                steer: false,
+                queue_id: None,
+                attachments: Vec::new(),
+                expected_settings: None,
+                action: Some(MessageAction::Enqueue),
+            })
+            .await
+            .unwrap();
+        let AgentSendOutcome::Admitted {
+            disposition: SendDisposition::Queued,
+            queue_id: Some(chip1_id),
+            ..
+        } = first_outcome
+        else {
+            panic!("expected queued chip 1");
+        };
+        let second_outcome = runtime
+            .send_desktop_guarded(AgentSendMessageRequest {
+                session_id: task.clone(),
+                text: "Original chip 2".into(),
+                model: Some("glm-5-3".into()),
+                context_limit: Some(200_000),
+                vision_capable: false,
+                steer: false,
+                queue_id: None,
+                attachments: Vec::new(),
+                expected_settings: None,
+                action: Some(MessageAction::Enqueue),
+            })
+            .await
+            .unwrap();
+        let AgentSendOutcome::Admitted {
+            queue_id: Some(chip2_id),
+            ..
+        } = second_outcome
+        else {
+            panic!("expected queued chip 2");
+        };
+
+        // Hold chip 1 for edit, then submit EditQueued while the run is active.
+        harness
+            .handle
+            .begin_queued_message_edit(AgentQueueControlRequest {
+                session_id: task.clone(),
+                queue_id: chip1_id.clone(),
+            })
+            .await
+            .unwrap();
+        let edited = runtime
+            .send_desktop_guarded(AgentSendMessageRequest {
+                session_id: task.clone(),
+                text: "Edited chip 1".into(),
+                model: Some("glm-5-3".into()),
+                context_limit: Some(200_000),
+                vision_capable: false,
+                steer: false,
+                queue_id: Some(chip1_id.clone()),
+                attachments: Vec::new(),
+                expected_settings: None,
+                action: Some(MessageAction::EditQueued {
+                    queue_id: chip1_id.clone(),
+                }),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            edited,
+            AgentSendOutcome::Admitted {
+                disposition: SendDisposition::UpdatedQueued,
+                queue_id: Some(ref id),
+                ..
+            } if id == &chip1_id
+        ));
+
+        // Exactly two chips remain in their original order, with edit hold released.
+        let snapshot = runtime.runs.queue_snapshot(&task);
+        let texts: Vec<_> = snapshot.items.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(texts, ["Edited chip 1", "Original chip 2"]);
+        assert_eq!(runtime.runs.state().queues[&task].editing, None);
+
+        // Now end the active run while editing chip 2; submitting EditQueued
+        // when idle updates chip 2 in place and sends both chips ONCE without
+        // duplicating chip 2.
+        harness
+            .handle
+            .begin_queued_message_edit(AgentQueueControlRequest {
+                session_id: task.clone(),
+                queue_id: chip2_id.clone(),
+            })
+            .await
+            .unwrap();
+        runtime.forget_run(&run.run_id);
+        harness.faux.push_text("Handled edited queue.");
+        let idle_edit = runtime
+            .send_desktop_guarded(AgentSendMessageRequest {
+                session_id: task.clone(),
+                text: "Edited chip 2".into(),
+                model: Some("glm-5-3".into()),
+                context_limit: Some(200_000),
+                vision_capable: false,
+                steer: false,
+                queue_id: Some(chip2_id.clone()),
+                attachments: Vec::new(),
+                expected_settings: None,
+                action: Some(MessageAction::EditQueued {
+                    queue_id: chip2_id.clone(),
+                }),
+            })
+            .await
+            .unwrap();
+        let AgentSendOutcome::Admitted {
+            mut handle,
+            disposition: SendDisposition::Started,
+            ..
+        } = idle_edit
+        else {
+            panic!("expected idle edit to start a run");
+        };
+        assert_eq!(finished(&mut handle).await, AgentRunTerminal::Completed);
+        assert!(runtime.runs.queue_snapshot(&task).items.is_empty());
+        let requests = harness.faux.requests();
+        assert_eq!(requests.len(), 1);
+        let sent_texts: Vec<_> = requests[0]
+            .context
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::User(user) => Some(pi_ai::content_text(&user.content)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent_texts, ["Edited chip 1", "Edited chip 2"]);
+    }
+
+    #[tokio::test]
+    async fn queued_chips_are_held_when_permissions_widen_before_promotion() {
+        use crate::agent::{AgentUpdateTaskSettingsRequest, TaskSettingsPatch};
+
+        let harness = Harness::new().await;
+        let runtime = harness.runtime().await;
+        let task = harness.create_task().await;
+        let incarnation = harness.handle.store_incarnation().unwrap();
+
+        // Start in ReadOnly.
+        harness
+            .handle
+            .update_task_settings(AgentUpdateTaskSettingsRequest {
+                session_id: task.clone(),
+                expected_incarnation: incarnation.clone(),
+                base_revision: 0,
+                operation_id: None,
+                patch: TaskSettingsPatch::permission_mode(AgentPermissionMode::ReadOnly),
+            })
+            .await
+            .unwrap();
+
+        // Register Turn 1 so the run is joinable, enqueue a chip while the
+        // task is ReadOnly, widen permissions to FullAccess, then launch Turn 1.
+        let first_request = AgentSendMessageRequest {
+            session_id: task.clone(),
+            text: "First turn under ReadOnly".into(),
+            model: Some("glm-5-3".into()),
+            context_limit: Some(200_000),
+            vision_capable: false,
+            steer: false,
+            queue_id: None,
+            attachments: Vec::new(),
+            expected_settings: None,
+            action: Some(MessageAction::Send),
+        };
+        let Plan::Start(run) = runtime
+            .plan_desktop_send(
+                &first_request,
+                &Outgoing::text("First turn under ReadOnly"),
+                Some(AgentPermissionMode::ReadOnly),
+                None,
+            )
+            .unwrap()
+        else {
+            panic!("first turn must register a run");
+        };
+
+        // Enqueue a follow-up while the task is still ReadOnly.
+        let queued = harness
+            .handle
+            .send_message_guarded(AgentSendMessageRequest {
+                session_id: task.clone(),
+                text: "Queued under ReadOnly".into(),
+                model: Some("glm-5-3".into()),
+                context_limit: Some(200_000),
+                vision_capable: false,
+                steer: false,
+                queue_id: None,
+                attachments: Vec::new(),
+                expected_settings: None,
+                action: Some(MessageAction::Enqueue),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            queued,
+            AgentSendOutcome::Admitted {
+                disposition: SendDisposition::Queued,
+                ..
+            }
+        ));
+
+        // Widen permissions from ReadOnly -> FullAccess before Turn 1 settles.
+        harness
+            .handle
+            .update_task_settings(AgentUpdateTaskSettingsRequest {
+                session_id: task.clone(),
+                expected_incarnation: incarnation,
+                base_revision: 1,
+                operation_id: None,
+                patch: TaskSettingsPatch::permission_mode(AgentPermissionMode::FullAccess),
+            })
+            .await
+            .unwrap();
+
+        harness.faux.push_text("Turn 1 complete.");
+        let mut handle = runtime.start_run(&first_request, run).await.unwrap();
+        assert_eq!(finished(&mut handle).await, AgentRunTerminal::Completed);
+
+        // Only Turn 1 ran; the queued chip stayed in the queue and warned.
+        assert_eq!(harness.faux.requests().len(), 1);
+        let remaining = runtime.runs.queue_snapshot(&task);
+        assert_eq!(remaining.items.len(), 1);
+        assert_eq!(remaining.items[0].text, "Queued under ReadOnly");
+        let mut saw_warning = false;
+        while let Ok(event) = handle.events.try_recv() {
+            if let AgentRunEvent::SetupWarning(message) = event
+                && message.contains("Queued messages were held")
+            {
+                saw_warning = true;
+            }
+        }
+        assert!(saw_warning, "expected SetupWarning for held queued chips");
+    }
+
+    #[tokio::test]
+    async fn manual_compaction_excludes_send_delete_unload_second_compact_and_reports_status() {
+        let harness = Harness::new().await;
+        let runtime = harness.runtime().await;
+        let task = harness.create_task().await;
+        let mut events = harness.handle.subscribe();
+
+        // Acquire the manual compaction slot directly and verify every
+        // exclusion predicate + runtime status broadcast.
+        let guard = runtime.begin_manual_compaction(&task).unwrap();
+        assert!(runtime.runs.is_busy(&task));
+        assert!(runtime.runs.is_compacting(&task));
+        assert!(
+            !runtime.runs.is_running(&task),
+            "manual compaction must not masquerade as an active chat run"
+        );
+        assert!(
+            !runtime.runs.can_stage_messages(&task),
+            "messages cannot stage behind manual compaction"
+        );
+        let status = runtime.desktop_status();
+        assert!(status.active_runs.is_empty());
+        assert_eq!(
+            status.compacting_sessions,
+            vec![AgentCompactingActivity {
+                session_id: task.clone(),
+                run_id: None,
+            }]
+        );
+        let start_event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            start_event,
+            AgentServiceEvent::RuntimeStatus(ref s)
+                if s.compacting_sessions == status.compacting_sessions
+        ));
+
+        // Second compaction, desktop send, delete, unload, and while_idle all fail cleanly.
+        assert_eq!(
+            harness.handle.compact_session(task.clone()).await,
+            Err(super::super::ALREADY_COMPACTING_ERROR.to_string())
+        );
+        let send_err = harness
+            .handle
+            .send_message_guarded(AgentSendMessageRequest {
+                session_id: task.clone(),
+                text: "Send while compacting".into(),
+                model: Some("glm-5-3".into()),
+                context_limit: Some(200_000),
+                vision_capable: false,
+                steer: false,
+                queue_id: None,
+                attachments: Vec::new(),
+                expected_settings: None,
+                action: Some(MessageAction::Send),
+            })
+            .await
+            .err()
+            .expect("send during manual compaction must be refused");
+        assert_eq!(send_err, super::super::tasks::COMPACTING_BUSY_ERROR);
+        assert!(
+            harness
+                .handle
+                .delete_session(task.clone())
+                .await
+                .unwrap_err()
+                .contains("compaction")
+        );
+        assert!(
+            runtime
+                .unload_task(&task)
+                .await
+                .unwrap_err()
+                .contains("compaction")
+        );
+        assert!(runtime.runs.while_idle(&task, || Ok(())).is_err());
+        assert!(runtime.runs.while_all_idle(|| Ok(())).is_err());
+        assert!(harness.faux.requests().is_empty());
+
+        // Dropping the RAII guard releases exclusion and broadcasts cleared status.
+        drop(guard);
+        assert!(!runtime.runs.is_busy(&task));
+        assert!(!runtime.runs.is_compacting(&task));
+        assert!(runtime.desktop_status().compacting_sessions.is_empty());
+        let end_event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            end_event,
+            AgentServiceEvent::RuntimeStatus(ref s) if s.compacting_sessions.is_empty()
+        ));
+    }
+
+    #[tokio::test]
+    async fn stop_task_run_cancels_active_manual_compaction_and_auto_compaction_updates_status() {
+        let harness = Harness::new().await;
+        let runtime = harness.runtime().await;
+        let task = harness.create_task().await;
+
+        let guard = runtime.begin_manual_compaction(&task).unwrap();
+        let stopped = guard.stopped().clone();
+        let stop_runtime = Arc::clone(&runtime);
+        let stop_task = task.clone();
+        let stopper = tokio::spawn(async move {
+            stop_runtime
+                .stop_task_run(&stop_task, Duration::from_secs(2))
+                .await;
+        });
+        eventually(|| stopped.is_cancelled()).await;
+        drop(guard);
+        stopper.await.unwrap();
+        assert!(!runtime.runs.is_busy(&task));
+
+        // Mid-run auto-compaction updates RuntimeStatus.compacting_sessions on
+        // CompactionStart and clears it on failed CompactionEnd without
+        // requiring a new AgentRunEvent variant.
+        let run = runtime.register_run(
+            &mut runtime.runs.state(),
+            &task,
+            vec![Outgoing::text("Auto compact test")],
+            Vec::new(),
+        );
+        let run_id = run.run_id.clone();
+        runtime.set_run_compacting(&run_id, true);
+        assert!(runtime.runs.is_compacting(&task));
+        assert_eq!(
+            runtime.desktop_status().compacting_sessions,
+            vec![AgentCompactingActivity {
+                session_id: task.clone(),
+                run_id: Some(run_id.clone()),
+            }]
+        );
+        runtime.set_run_compacting(&run_id, false);
+        assert!(!runtime.runs.is_compacting(&task));
+        assert!(runtime.desktop_status().compacting_sessions.is_empty());
+        runtime.forget_run(&run_id);
     }
 }

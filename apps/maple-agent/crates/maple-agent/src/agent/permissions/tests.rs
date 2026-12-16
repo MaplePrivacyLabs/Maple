@@ -250,9 +250,33 @@ fn a_prompt_without_a_call_id_reads_and_writes_as_before() {
     assert_eq!(serde_json::to_value(&prompt).unwrap(), earlier);
     let named = AgentPermissionPrompt {
         call_id: Some("call".into()),
+        mode: Some(AgentPermissionMode::ReadOnly),
         ..prompt
     };
-    assert_eq!(serde_json::to_value(&named).unwrap()["callId"], "call");
+    let encoded = serde_json::to_value(&named).unwrap();
+    assert_eq!(encoded["callId"], "call");
+    assert_eq!(encoded["mode"], "readOnly");
+    let decoded: AgentPermissionPrompt = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded.mode, Some(AgentPermissionMode::ReadOnly));
+
+    // A future mode name or wrong JSON type must decode as None without
+    // losing the prompt.
+    let future = json!({
+        "reason": "sendsOut",
+        "tool": "bash",
+        "action": "git push",
+        "mode": "strictFutureMode"
+    });
+    let decoded: AgentPermissionPrompt = serde_json::from_value(future).unwrap();
+    assert_eq!(decoded.mode, None);
+    let malformed = json!({
+        "reason": "sendsOut",
+        "tool": "bash",
+        "action": "git push",
+        "mode": 42
+    });
+    let decoded: AgentPermissionPrompt = serde_json::from_value(malformed).unwrap();
+    assert_eq!(decoded.mode, None);
 }
 
 #[test]
@@ -362,7 +386,7 @@ fn gate(
     (
         PermissionGate {
             session_id: "task".to_string(),
-            mode: TaskPermissions::new(mode),
+            mode: TaskGate::for_test(mode),
             models,
             questions,
         },
@@ -426,6 +450,7 @@ async fn the_user_decides_what_the_classifier_does_not_clear() {
         assert_eq!(prompt.reason, AgentPermissionReason::RewritesHistory);
         assert_eq!(prompt.action, "git push -f");
         assert_eq!(prompt.tool, "bash");
+        assert_eq!(prompt.mode, Some(AUTO));
         // The interface marks the call by this id, which its row carries.
         assert_eq!(prompt.call_id.as_deref(), Some("call"));
     }
@@ -525,7 +550,7 @@ async fn stopping_the_run_blocks_a_call_waiting_on_the_card() {
     let questions = QuestionBroker::new(AgentEventDispatcher::new(Arc::new(Silent)));
     let gate = PermissionGate {
         session_id: "task".to_string(),
-        mode: TaskPermissions::new(AUTO),
+        mode: TaskGate::for_test(AUTO),
         models,
         questions: questions.clone(),
     };
@@ -549,9 +574,9 @@ async fn stopping_the_run_blocks_a_call_waiting_on_the_card() {
 async fn a_new_mode_applies_to_the_next_call() {
     let (gate, classifier, _) = gate(AgentPermissionMode::FullAccess, Vec::new(), CARD_DENY);
     assert_eq!(check(&gate, &bash("ls")).await, None);
-    gate.mode.set(AUTO);
+    gate.mode.set_mode(AUTO).await;
     assert!(check(&gate, &bash("ls")).await.unwrap().block);
-    assert_eq!(gate.mode.get(), AUTO);
+    assert_eq!(gate.mode.mode().await, AUTO);
     assert!(!classifier.asked.lock().unwrap().is_empty());
 }
 
@@ -573,12 +598,13 @@ fn the_maple_provider_serves_both_classifiers() {
     assert_eq!(FALLBACK_CLASSIFIER_MODEL, system_one_model().id);
 }
 
-async fn agent_request(gate: &PermissionGate) -> Result<(), Refusal> {
+async fn agent_request(gate: &PermissionGate, review: ProviderReview) -> Result<(), Refusal> {
     gate.check_request(
         "grok edit",
         Some("Edit `src/lib.rs`"),
         &json!({ "path": "src/lib.rs" }),
         "/work",
+        review,
         &CancellationToken::new(),
     )
     .await
@@ -596,7 +622,10 @@ fn shown_reason(sink: &Answering) -> AgentPermissionReason {
 #[tokio::test]
 async fn full_access_lets_an_agents_request_run_unasked() {
     let (gate, classifier, sink) = gate(AgentPermissionMode::FullAccess, Vec::new(), CARD_DENY);
-    assert_eq!(agent_request(&gate).await, Ok(()));
+    assert_eq!(
+        agent_request(&gate, ProviderReview::AutoReviewed).await,
+        Ok(())
+    );
     assert!(classifier.asked.lock().unwrap().is_empty());
     assert!(sink.shown.lock().unwrap().is_empty());
 }
@@ -608,7 +637,10 @@ async fn read_only_clears_a_harmless_agent_request_and_asks_about_the_rest() {
         vec![reply(answers(NO_HAZARD, OBSERVE))],
         CARD_DENY,
     );
-    assert_eq!(agent_request(&cleared).await, Ok(()));
+    assert_eq!(
+        agent_request(&cleared, ProviderReview::Default).await,
+        Ok(())
+    );
     assert!(sink.shown.lock().unwrap().is_empty());
 
     let (asked, _, sink) = gate(
@@ -616,8 +648,19 @@ async fn read_only_clears_a_harmless_agent_request_and_asks_about_the_rest() {
         vec![reply(answers(NO_HAZARD, "project_change"))],
         CARD_DENY,
     );
-    assert_eq!(agent_request(&asked).await, Err(Refusal::Declined(None)));
+    assert_eq!(
+        agent_request(&asked, ProviderReview::Default).await,
+        Err(Refusal::Declined(None))
+    );
     assert_eq!(shown_reason(&sink), AgentPermissionReason::ChangesProject);
+    assert_eq!(
+        sink.shown.lock().unwrap()[0]
+            .permission
+            .as_ref()
+            .unwrap()
+            .mode,
+        Some(READ_ONLY)
+    );
 }
 
 #[tokio::test]
@@ -625,7 +668,10 @@ async fn in_auto_what_the_agents_own_review_asks_about_goes_to_the_user() {
     // The classifier would clear it, but the agent's auto mode already
     // passed it on: the user decides, with no reason found.
     let (cleared, _, sink) = gate(AUTO, vec![reply(answers(NO_HAZARD, OBSERVE))], CARD_ALLOW);
-    assert_eq!(agent_request(&cleared).await, Ok(()));
+    assert_eq!(
+        agent_request(&cleared, ProviderReview::AutoReviewed).await,
+        Ok(())
+    );
     assert_eq!(shown_reason(&sink), AgentPermissionReason::Uncertain);
 
     let (hazard, _, sink) = gate(
@@ -633,15 +679,61 @@ async fn in_auto_what_the_agents_own_review_asks_about_goes_to_the_user() {
         vec![reply(answers("push_or_publish", "sends_out"))],
         CARD_DENY,
     );
-    assert_eq!(agent_request(&hazard).await, Err(Refusal::Declined(None)));
+    assert_eq!(
+        agent_request(&hazard, ProviderReview::AutoReviewed).await,
+        Err(Refusal::Declined(None))
+    );
     assert_eq!(shown_reason(&sink), AgentPermissionReason::SendsOut);
 
     // The card shows either way, so it waits on one short try for its reason,
     // with no fallback model; without one it says Maple is not sure.
     let (failing, classifier, sink) = gate(AUTO, vec![Reply::Fails], CARD_ALLOW);
-    assert_eq!(agent_request(&failing).await, Ok(()));
+    assert_eq!(
+        agent_request(&failing, ProviderReview::AutoReviewed).await,
+        Ok(())
+    );
     assert_eq!(classifier.asked.lock().unwrap().len(), 1);
     assert_eq!(shown_reason(&sink), AgentPermissionReason::Uncertain);
+}
+
+#[tokio::test]
+async fn provider_review_provenance_survives_mid_turn_mode_changes() {
+    // Antigravity launches in `auto` review even under FullAccess. If the task
+    // tightens FullAccess -> ReadOnly mid-turn, an escalated request MUST still
+    // go to the user instead of being auto-allowed as harmless.
+    let (tightened, _, sink) = gate(
+        AgentPermissionMode::FullAccess,
+        vec![reply(answers(NO_HAZARD, OBSERVE))],
+        CARD_DENY,
+    );
+    tightened.mode.set_mode(READ_ONLY).await;
+    assert_eq!(
+        agent_request(&tightened, ProviderReview::AutoReviewed).await,
+        Err(Refusal::Declined(None))
+    );
+    assert_eq!(shown_reason(&sink), AgentPermissionReason::Uncertain);
+    assert_eq!(
+        sink.shown.lock().unwrap()[0]
+            .permission
+            .as_ref()
+            .unwrap()
+            .mode,
+        Some(READ_ONLY)
+    );
+
+    // Conversely, a provider started in `default` (unreviewed) that widens
+    // ReadOnly -> Auto mid-turn lets Maple's classifier clear safe work.
+    let (widened, _, sink) = gate(
+        READ_ONLY,
+        vec![reply(answers(NO_HAZARD, "project_change"))],
+        CARD_DENY,
+    );
+    widened.mode.set_mode(AUTO).await;
+    assert_eq!(
+        agent_request(&widened, ProviderReview::Default).await,
+        Ok(())
+    );
+    assert!(sink.shown.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

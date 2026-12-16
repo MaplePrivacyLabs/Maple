@@ -37,6 +37,7 @@ mod tests {
             permission_mode: Default::default(),
             state,
             acp: false,
+            config_revision: None,
         }
     }
 
@@ -52,6 +53,7 @@ mod tests {
             pinned_ms: None,
             web_enabled: summary.web_enabled,
             permission_mode: None,
+            config_revision: None,
             model: summary.model,
             thinking_level: None,
             message_count: summary.message_count as u64,
@@ -1705,6 +1707,7 @@ mod merged_prefix_tests {
             pinned_ms: None,
             web_enabled: false,
             permission_mode: None,
+            config_revision: None,
             model: None,
             thinking_level: None,
             message_count: 1,

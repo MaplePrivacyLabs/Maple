@@ -154,6 +154,8 @@ pub enum Method {
     EndQueuedMessageEdit,
     SendMessage,
     SendOutcome,
+    /// Only sent to a host advertising `task_settings_v1`.
+    ResolveSend,
     CancelRun,
     AvailableModelIds,
     ModelCatalogEntry,
@@ -172,6 +174,10 @@ pub enum Method {
     SetSessionWebEnabled,
     /// Only sent to a host advertising `permission_modes_v1`.
     SetSessionPermissionMode,
+    /// Only sent to a host advertising `task_settings_v1`.
+    UpdateTaskSettings,
+    /// Only sent to a host advertising `task_settings_v1`.
+    ResolveTaskSettingsChange,
     CompactSession,
     SessionSubagents,
     CancelExternalAgent,
@@ -220,6 +226,9 @@ impl Method {
                 | Self::CreateProjectFolder
                 | Self::CreateScratchProject
                 | Self::RecentProjectRoots
+                | Self::UpdateTaskSettings
+                | Self::ResolveTaskSettingsChange
+                | Self::ResolveSend
         ) {
             256 * 1024
         } else if matches!(
@@ -521,9 +530,12 @@ mod tests {
         for name in [
             "send_message",
             "send_outcome",
+            "resolve_send",
             "cancel_run",
             "answer_question",
             "set_session_permission_mode",
+            "update_task_settings",
+            "resolve_task_settings_change",
             "set_thinking_level",
             "rename_project_root",
             "browse_project_folders",
