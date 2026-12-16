@@ -214,7 +214,9 @@ enum DpRoutingKey<'a> {
 ///   `max_tokens` or `max_completion_tokens <= 256`).
 ///
 /// Sticky affinity hierarchy (ALWAYS salted with `account_uuid` via
-/// HMAC-SHA256 so two tenants never correlate onto the same DP rank):
+/// HMAC-SHA256 keyed with the enclave-derived DP rank key so clients cannot
+/// predict or correlate another tenant's rank; separate provider cache salts
+/// remain the cross-tenant KV isolation boundary when accounts share a rank):
 /// 1. Responses API `conversation_id`
 /// 2. Non-empty request `prompt_cache_key`
 /// 3. SHA-256 of the leading conversation prefix (first system/developer

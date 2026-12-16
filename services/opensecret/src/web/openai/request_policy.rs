@@ -14,7 +14,7 @@
 //!   schemas/regexes, `chat_template_kwargs`, `repetition_detection`, `bad_words`,
 //!   `prompt_logprobs`, remote/non-image media parts, and caller routing/cache IDs.
 
-use crate::model_config::model_config;
+use crate::model_config::{model_config, MAX_COMPLETION_TOKENS_CEILING};
 use crate::ApiError;
 use serde_json::{Map, Value};
 use std::fmt;
@@ -30,8 +30,8 @@ pub(crate) const MIN_CHAT_COMPLETION_CHOICES: u64 = 1;
 pub(crate) const MAX_CHAT_COMPLETION_CHOICES: u64 = 8;
 
 /// Hard upper cap on `max_tokens` / `max_completion_tokens` across all models,
-/// further bounded by each catalog model's `max_completion_tokens`.
-pub(crate) const MAX_CHAT_COMPLETION_OUTPUT_TOKENS: usize = 131_072;
+/// sourced from the same ceiling published in the public model catalog.
+pub(crate) const MAX_CHAT_COMPLETION_OUTPUT_TOKENS: usize = MAX_COMPLETION_TOKENS_CEILING;
 
 /// Bounds on OpenAI `top_logprobs`.
 pub(crate) const MAX_TOP_LOGPROBS: u64 = 20;
@@ -158,7 +158,7 @@ pub struct ChatRequestPolicyError {
 }
 
 impl ChatRequestPolicyError {
-    const fn new(param: Option<&'static str>, message: &'static str) -> Self {
+    pub(crate) const fn new(param: Option<&'static str>, message: &'static str) -> Self {
         Self { param, message }
     }
 
@@ -273,6 +273,15 @@ pub(crate) fn validate_and_sanitize_chat_completion_request(
     Ok(())
 }
 
+/// Effective maximum completion/output tokens allowed for `resolved_model`,
+/// aligned with the public catalog's `max_completion_tokens` and hard-capped
+/// at [`MAX_CHAT_COMPLETION_OUTPUT_TOKENS`].
+pub(crate) fn model_output_token_limit(resolved_model: &str) -> u64 {
+    model_config(resolved_model)
+        .max_completion_tokens
+        .min(MAX_CHAT_COMPLETION_OUTPUT_TOKENS) as u64
+}
+
 /// Enforces the resolved model's catalog `max_completion_tokens` ceiling (capped
 /// at [`MAX_CHAT_COMPLETION_OUTPUT_TOKENS`]) on `max_tokens` and
 /// `max_completion_tokens`.
@@ -283,12 +292,65 @@ pub(crate) fn validate_model_output_token_limits(
     let Some(obj) = body.as_object() else {
         return Ok(());
     };
-    let max_allowed = model_config(resolved_model)
-        .max_completion_tokens
-        .min(MAX_CHAT_COMPLETION_OUTPUT_TOKENS);
+    let max_allowed = model_output_token_limit(resolved_model) as usize;
     validate_output_token_field(obj, "max_tokens", max_allowed)?;
     validate_output_token_field(obj, "max_completion_tokens", max_allowed)?;
     Ok(())
+}
+
+/// Applies the shared effective output-token ceiling before provider
+/// serialization across all surfaces (Chat Completions, Responses, and internal
+/// helpers):
+/// - Strips explicit `null` `max_tokens` / `max_completion_tokens` fields.
+/// - Clamps any explicit positive limit to [`model_output_token_limit`].
+/// - When neither limit is present (e.g. Maple Work or SDK callers omitting
+///   `max_tokens`), injects a safe default `max_tokens <= model_output_token_limit`
+///   clamped against remaining context (`context_window - conservative_prompt`)
+///   so long prompts near `max_model_len` never fail vLLM with HTTP 400 while
+///   shorter prompts cannot exceed the 131,072 output ceiling.
+pub(crate) fn apply_effective_output_token_cap(
+    body: &mut Map<String, Value>,
+    resolved_model: &str,
+    estimated_prompt_tokens: i32,
+) {
+    let hard_cap = model_output_token_limit(resolved_model);
+    if hard_cap == 0 {
+        return;
+    }
+
+    for field in ["max_tokens", "max_completion_tokens"] {
+        if body.get(field).is_some_and(Value::is_null) {
+            body.remove(field);
+        } else if let Some(val) = body.get_mut(field) {
+            if let Some(n) = val.as_u64() {
+                if n > hard_cap {
+                    *val = Value::from(hard_cap);
+                }
+            }
+        }
+    }
+
+    if body.contains_key("max_tokens") || body.contains_key("max_completion_tokens") {
+        return;
+    }
+
+    let context_window = model_config(resolved_model).context_window as u64;
+    let prompt_tokens = u64::try_from(estimated_prompt_tokens.max(0)).unwrap_or(0);
+    // Add a 25% + 1024-token margin for tokenizer differences between
+    // cl100k_base and model-specific BPE vocabularies / chat templates.
+    let conservative_prompt = prompt_tokens
+        .saturating_add(prompt_tokens / 4)
+        .saturating_add(1024);
+    let safe_remaining = context_window.saturating_sub(conservative_prompt);
+
+    if safe_remaining >= hard_cap {
+        body.insert("max_tokens".to_string(), Value::from(hard_cap));
+    } else if safe_remaining > 0 && context_window.saturating_sub(prompt_tokens) > hard_cap {
+        body.insert("max_tokens".to_string(), Value::from(safe_remaining));
+    }
+    // Otherwise the prompt is already within `hard_cap` tokens of
+    // `context_window`, so vLLM's own `max_model_len - exact_prompt_len`
+    // ceiling is naturally <= hard_cap without risking a false HTTP 400.
 }
 
 /// Defense-in-depth sanitizer applied across ALL providers right before upstream
@@ -596,7 +658,10 @@ fn validate_repetition_detection(value: &Value) -> Result<(), ApiError> {
 
 fn parse_optional_u64(value: Option<&Value>) -> Result<Option<u64>, ()> {
     match value {
-        None | Some(Value::Null) => Ok(None),
+        None => Ok(None),
+        // Explicit `null` on individual repetition_detection subfields is
+        // rejected because vLLM's RepetitionDetectionParams declares
+        // non-optional `int = 0` fields.
         Some(v) => v.as_u64().map(Some).ok_or(()),
     }
 }
@@ -1445,6 +1510,9 @@ mod tests {
             json!({"max_pattern_size": 16}),
             json!({"max_pattern_size": 16, "min_count": 0}),
             json!({"max_pattern_size": 16, "min_count": null}),
+            json!({"max_pattern_size": null, "min_count": 2}),
+            json!({"max_pattern_size": 16, "min_pattern_size": null, "min_count": 2}),
+            json!({"max_pattern_size": 0, "min_pattern_size": null}),
             json!({"max_pattern_size": 16, "min_count": 1}),
             json!({"max_pattern_size": 16, "min_count": 65}),
             json!({"max_pattern_size": -1, "min_count": 2}),
@@ -1786,5 +1854,147 @@ mod tests {
             deepseek_body["chat_template_kwargs"],
             json!({"enable_thinking": false})
         );
+    }
+
+    #[test]
+    fn catalog_published_max_completion_tokens_matches_admission_for_every_model_and_alias() {
+        use crate::model_config::{
+            model_catalog_response, openai_models_response, ModelAliasTargets, ModelPlan,
+        };
+
+        for catalog in [
+            model_catalog_response(ModelPlan::Free),
+            model_catalog_response(ModelPlan::Paid),
+            openai_models_response(),
+        ] {
+            for entry in catalog["data"].as_array().expect("catalog data") {
+                let model = entry["id"].as_str().expect("model id");
+                let Some(advertised) = entry.get("max_completion_tokens").and_then(Value::as_u64)
+                else {
+                    // Non-chat audio/embedding entries in `/v1/models` have no completion cap.
+                    continue;
+                };
+                assert!(advertised > 0 && advertised <= MAX_CHAT_COMPLETION_OUTPUT_TOKENS as u64);
+
+                let mut ok_body = json!({
+                    "model": model,
+                    "max_completion_tokens": advertised,
+                    "messages": [{"role": "user", "content": "hi"}]
+                });
+                validate_and_sanitize_chat_completion_request(&mut ok_body).unwrap();
+                validate_model_output_token_limits(&ok_body, model).unwrap();
+
+                let mut over_body = json!({
+                    "model": model,
+                    "max_completion_tokens": advertised + 1,
+                    "messages": [{"role": "user", "content": "hi"}]
+                });
+                let over_result = validate_and_sanitize_chat_completion_request(&mut over_body)
+                    .and_then(|()| validate_model_output_token_limits(&over_body, model));
+                assert!(
+                    over_result.is_err(),
+                    "{model} must reject advertised + 1 ({})",
+                    advertised + 1
+                );
+            }
+
+            if let Some(aliases) = catalog.get("aliases").and_then(Value::as_array) {
+                let targets = ModelAliasTargets::for_plan(ModelPlan::Paid);
+                for alias in aliases {
+                    let alias_id = alias["id"].as_str().expect("alias id");
+                    let resolved = targets.resolve(alias_id);
+                    let advertised = alias["max_completion_tokens"]
+                        .as_u64()
+                        .expect("alias max_completion_tokens");
+                    assert_eq!(advertised, model_output_token_limit(resolved), "{alias_id}");
+                    let mut ok_body = json!({
+                        "model": alias_id,
+                        "max_tokens": advertised,
+                        "messages": [{"role": "user", "content": "hi"}]
+                    });
+                    validate_and_sanitize_chat_completion_request(&mut ok_body).unwrap();
+                    validate_model_output_token_limits(&ok_body, resolved).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn effective_output_token_cap_bounds_omitted_null_and_oversized_limits_safely() {
+        // Omitted limit on 1M model with normal prompt injects hard cap (131,072).
+        let mut work_body = json!({
+            "model": "deepseek-v4-1-flash-1214",
+            "messages": [{"role": "user", "content": "hello"}]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        apply_effective_output_token_cap(&mut work_body, "deepseek-v4-1-flash-1214", 500);
+        assert_eq!(work_body["max_tokens"], json!(131_072));
+
+        // Explicit `null` max_tokens / max_completion_tokens are stripped and replaced with cap.
+        let mut null_body = json!({
+            "model": "deepseek-v4-1-flash-1214",
+            "max_tokens": null,
+            "max_completion_tokens": null,
+            "messages": [{"role": "user", "content": "hello"}]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        apply_effective_output_token_cap(&mut null_body, "deepseek-v4-1-flash-1214", 500);
+        assert_eq!(null_body["max_tokens"], json!(131_072));
+        assert!(null_body.get("max_completion_tokens").is_none());
+
+        // Explicit valid limit is preserved untouched.
+        let mut explicit_body = json!({
+            "model": "deepseek-v4-1-flash-1214",
+            "max_tokens": 4096,
+            "messages": [{"role": "user", "content": "hello"}]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        apply_effective_output_token_cap(&mut explicit_body, "deepseek-v4-1-flash-1214", 500);
+        assert_eq!(explicit_body["max_tokens"], json!(4096));
+
+        // Explicit oversized limit (e.g. internal/Responses path) is clamped to hard cap.
+        let mut oversized_body = json!({
+            "model": "deepseek-v4-1-flash-1214",
+            "max_tokens": 500_000,
+            "messages": [{"role": "user", "content": "hello"}]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        apply_effective_output_token_cap(&mut oversized_body, "deepseek-v4-1-flash-1214", 500);
+        assert_eq!(oversized_body["max_tokens"], json!(131_072));
+
+        // Near-context prompt (950K on 1M model): do NOT inject 131,072 so vLLM
+        // never rejects with HTTP 400 (remaining context is already < 131,072).
+        let mut huge_prompt = json!({
+            "model": "deepseek-v4-1-flash-1214",
+            "messages": [{"role": "user", "content": "long"}]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        apply_effective_output_token_cap(&mut huge_prompt, "deepseek-v4-1-flash-1214", 950_000);
+        assert!(huge_prompt.get("max_tokens").is_none());
+        assert!(huge_prompt.get("max_completion_tokens").is_none());
+
+        // Mid-high prompt (800K on 1M model: conservative 1.25x + 1024 = 1,001,024 -> 47,552 remaining):
+        // safely injects bounded remaining tokens (< 131,072) without overflowing context.
+        let mut mid_high_prompt = json!({
+            "model": "deepseek-v4-1-flash-1214",
+            "messages": [{"role": "user", "content": "long"}]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        apply_effective_output_token_cap(&mut mid_high_prompt, "deepseek-v4-1-flash-1214", 800_000);
+        let injected = mid_high_prompt["max_tokens"].as_u64().unwrap();
+        assert!(injected > 0 && injected < 131_072);
+        assert!(800_000 + 200_000 + 1024 + injected <= 1_048_576);
     }
 }

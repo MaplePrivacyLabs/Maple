@@ -8133,6 +8133,17 @@ async fn create_response_stream_inner(
     };
     let mut resolved_model = resolve_model(None)?;
     apply_resolved_model(&mut body, &resolved_model);
+    if let Some(max_output_tokens) = body.max_output_tokens {
+        let max_allowed = crate::web::openai::request_policy::model_output_token_limit(&body.model);
+        if max_output_tokens <= 0 || (max_output_tokens as u64) > max_allowed {
+            return Err(ApiError::InvalidCompletionRequest(
+                crate::web::openai::ChatRequestPolicyError::new(
+                    Some("max_output_tokens"),
+                    "Requested max_output_tokens exceeds the model limit or is non-positive.",
+                ),
+            ));
+        }
+    }
 
     // Reserve the caller-visible message UUID before any descriptor or main-model
     // provider work. The database check catches completed prior requests, while
@@ -8947,8 +8958,8 @@ fn response_client_sse(
                     client_state.mark_reasoning_completed(item_id);
                 }
                 StorageMessage::Usage { prompt_tokens, completion_tokens } => {
-                    total_prompt_tokens_used += prompt_tokens;
-                    total_completion_tokens += completion_tokens;
+                    total_prompt_tokens_used = total_prompt_tokens_used.saturating_add(prompt_tokens);
+                    total_completion_tokens = total_completion_tokens.saturating_add(completion_tokens);
                 }
                 StorageMessage::Terminal(terminal) => {
                     // The supervisor only forwards a storage-authoritative terminal.
@@ -9369,14 +9380,14 @@ async fn get_response(
         for msg in &messages {
             if let Some(token_count) = msg.token_count {
                 match msg.message_type.as_str() {
-                    "user" => input_tokens += token_count,
-                    "assistant" => output_tokens += token_count,
+                    "user" => input_tokens = input_tokens.saturating_add(token_count),
+                    "assistant" => output_tokens = output_tokens.saturating_add(token_count),
                     "reasoning" => {
-                        output_tokens += token_count;
-                        reasoning_tokens += token_count;
+                        output_tokens = output_tokens.saturating_add(token_count);
+                        reasoning_tokens = reasoning_tokens.saturating_add(token_count);
                     }
-                    "tool_call" => input_tokens += token_count,
-                    "tool_output" => input_tokens += token_count,
+                    "tool_call" => input_tokens = input_tokens.saturating_add(token_count),
+                    "tool_output" => input_tokens = input_tokens.saturating_add(token_count),
                     _ => {}
                 }
             }
@@ -9387,7 +9398,7 @@ async fn get_response(
             input_tokens_details: InputTokenDetails { cached_tokens: 0 },
             output_tokens,
             output_tokens_details: OutputTokenDetails { reasoning_tokens },
-            total_tokens: input_tokens + output_tokens,
+            total_tokens: input_tokens.saturating_add(output_tokens),
         })
     } else {
         None

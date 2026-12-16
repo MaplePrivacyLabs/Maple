@@ -59,7 +59,7 @@ use chrono::Utc;
 use futures_util::StreamExt;
 use reqwest::Method;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -71,7 +71,7 @@ use uuid::Uuid;
 
 #[cfg(test)]
 mod maple_tests;
-mod request_policy;
+pub(crate) mod request_policy;
 
 pub use request_policy::ChatRequestPolicyError;
 
@@ -789,6 +789,10 @@ impl CompletionUsageObservation {
     }
 }
 
+/// Maximum distinct choice indices tracked per streaming request (matches
+/// `MAX_CHAT_COMPLETION_CHOICES = 8` with headroom for upstream index quirks).
+const MAX_TRACKED_STREAM_CHOICES: usize = 16;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StreamUsageFinalization {
     ProviderDone,
@@ -797,6 +801,7 @@ enum StreamUsageFinalization {
     TransportError,
     Timeout,
     ConsumerDropped,
+    ExplicitCancellation,
     InvalidData,
 }
 
@@ -804,16 +809,167 @@ impl StreamUsageFinalization {
     fn is_provider_done(self) -> bool {
         self == Self::ProviderDone
     }
+
+    fn is_consumer_termination(self) -> bool {
+        matches!(self, Self::ConsumerDropped | Self::ExplicitCancellation)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PublicStreamUsageMode {
+    /// Caller omitted `stream_options.include_usage` (or set it to `false`)
+    /// and did not request `continuous_usage_stats`: strip usage from every
+    /// choice chunk and suppress synthetic `choices: []` usage-only frames.
+    SuppressAll,
+    /// Caller opted into `include_usage: true` (standard OpenAI contract):
+    /// strip usage from all non-empty choice chunks (including `finish_reason`)
+    /// and forward the single `choices: []` aggregate usage frame.
+    FinalAggregateOnly,
+    /// Caller explicitly opted into `continuous_usage_stats: true`: preserve
+    /// upstream intermediate and final usage fields untouched.
+    Continuous,
+}
+
+impl PublicStreamUsageMode {
+    fn from_request_body(body: &serde_json::Map<String, Value>) -> Self {
+        let Some(opts) = body.get("stream_options").and_then(Value::as_object) else {
+            return Self::SuppressAll;
+        };
+        if opts
+            .get("continuous_usage_stats")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return Self::Continuous;
+        }
+        if opts
+            .get("include_usage")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return Self::FinalAggregateOnly;
+        }
+        Self::SuppressAll
+    }
+}
+
+#[derive(Debug, Default)]
+struct PendingChoiceText {
+    content: String,
+    reasoning: String,
+    refusal: String,
+    tool_names: String,
+    tool_arguments: String,
+    flushed_tokens: i32,
+}
+
+impl PendingChoiceText {
+    fn push_field(buf: &mut String, flushed: &mut i32, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        if buf.len().saturating_add(text.len()) <= FALLBACK_EXACT_DELTA_BYTE_BUDGET {
+            buf.push_str(text);
+        } else {
+            if !buf.is_empty() {
+                *flushed = flushed.saturating_add(estimate_bounded_text_tokens(buf));
+                buf.clear();
+            }
+            if text.len() <= FALLBACK_EXACT_DELTA_BYTE_BUDGET {
+                buf.push_str(text);
+            } else {
+                *flushed = flushed.saturating_add(estimate_bounded_text_tokens(text));
+            }
+        }
+        true
+    }
+
+    fn observe_choice_delta(&mut self, choice: &Value) -> bool {
+        let Some(delta) = choice.get("delta").and_then(Value::as_object) else {
+            return false;
+        };
+        let mut saw_text = false;
+        if let Some(content) = delta.get("content").and_then(Value::as_str) {
+            saw_text |= Self::push_field(&mut self.content, &mut self.flushed_tokens, content);
+        }
+        // Prefer `reasoning` over legacy `reasoning_content` so providers that
+        // emit both fields in the same frame are never double-counted.
+        if let Some(reasoning) = delta
+            .get("reasoning")
+            .and_then(Value::as_str)
+            .or_else(|| delta.get("reasoning_content").and_then(Value::as_str))
+        {
+            saw_text |= Self::push_field(&mut self.reasoning, &mut self.flushed_tokens, reasoning);
+        }
+        if let Some(refusal) = delta.get("refusal").and_then(Value::as_str) {
+            saw_text |= Self::push_field(&mut self.refusal, &mut self.flushed_tokens, refusal);
+        }
+        if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
+            for call in tool_calls {
+                if let Some(function) = call.get("function").and_then(Value::as_object) {
+                    if let Some(name) = function.get("name").and_then(Value::as_str) {
+                        if !self.tool_names.is_empty() && !name.is_empty() {
+                            Self::push_field(&mut self.tool_names, &mut self.flushed_tokens, " ");
+                        }
+                        saw_text |=
+                            Self::push_field(&mut self.tool_names, &mut self.flushed_tokens, name);
+                    }
+                    if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
+                        saw_text |= Self::push_field(
+                            &mut self.tool_arguments,
+                            &mut self.flushed_tokens,
+                            arguments,
+                        );
+                    }
+                }
+            }
+        }
+        saw_text
+    }
+
+    fn clear(&mut self) {
+        self.content.clear();
+        self.reasoning.clear();
+        self.refusal.clear();
+        self.tool_names.clear();
+        self.tool_arguments.clear();
+        self.flushed_tokens = 0;
+    }
+
+    fn estimate_tokens(&self) -> i32 {
+        self.flushed_tokens
+            .saturating_add(estimate_bounded_text_tokens(&self.content))
+            .saturating_add(estimate_bounded_text_tokens(&self.reasoning))
+            .saturating_add(estimate_bounded_text_tokens(&self.refusal))
+            .saturating_add(estimate_bounded_text_tokens(&self.tool_names))
+            .saturating_add(estimate_bounded_text_tokens(&self.tool_arguments))
+    }
+}
+
+#[derive(Debug, Default)]
+struct ChoiceStreamState {
+    reported_completion_tokens: i32,
+    pending: PendingChoiceText,
 }
 
 #[derive(Debug, Default)]
 struct StreamUsageAccumulator {
-    latest_usage: Option<CompletionUsage>,
+    prompt_tokens: i32,
+    cached_prompt_tokens: Option<i32>,
+    /// Authoritative aggregate completion count from a `choices: []` (or
+    /// multi-choice aggregate) usage frame.
+    aggregate_completion_tokens: Option<i32>,
+    /// True only when a non-zero authoritative aggregate frame arrived after
+    /// all observed content deltas (cleared whenever a later delta arrives).
+    aggregate_covers_all_deltas: bool,
+    /// Per-choice completion accounting so vLLM's per-choice continuous usage
+    /// frames (`choices: [{index: i, ...}]`) sum cleanly across `n > 1` choices
+    /// on early disconnect instead of taking a single scalar max.
+    choices: BTreeMap<usize, ChoiceStreamState>,
+    saw_any_usage_frame: bool,
     saw_terminal_signal: bool,
     finalized: bool,
     fallback_prompt_tokens: i32,
-    estimated_completion_tokens: i32,
-    estimated_completion_tokens_since_last_usage: i32,
     observed_stream_chunks: usize,
 }
 
@@ -827,21 +983,29 @@ impl StreamUsageAccumulator {
 
     fn observe(&mut self, json: &Value) {
         self.saw_terminal_signal |= has_terminal_stream_signal(json);
-        let chunk_delta_tokens = estimate_stream_chunk_completion_tokens(json);
-        if chunk_delta_tokens > 0 {
-            self.observed_stream_chunks = self.observed_stream_chunks.saturating_add(1);
-            self.estimated_completion_tokens = self
-                .estimated_completion_tokens
-                .saturating_add(chunk_delta_tokens);
-            self.estimated_completion_tokens_since_last_usage = self
-                .estimated_completion_tokens_since_last_usage
-                .saturating_add(chunk_delta_tokens);
-        } else if json
+        let non_empty_choices = json
             .get("choices")
             .and_then(Value::as_array)
-            .is_some_and(|choices| !choices.is_empty())
-        {
+            .filter(|choices| !choices.is_empty());
+
+        if let Some(choice_arr) = non_empty_choices {
             self.observed_stream_chunks = self.observed_stream_chunks.saturating_add(1);
+            for (pos, choice) in choice_arr.iter().enumerate() {
+                let choice_index = choice
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .and_then(|idx| usize::try_from(idx).ok())
+                    .unwrap_or(pos);
+                let bucket = if choice_index < MAX_TRACKED_STREAM_CHOICES {
+                    choice_index
+                } else {
+                    MAX_TRACKED_STREAM_CHOICES - 1
+                };
+                let state = self.choices.entry(bucket).or_default();
+                if state.pending.observe_choice_delta(choice) {
+                    self.aggregate_covers_all_deltas = false;
+                }
+            }
         }
 
         let Some(observed) = extract_usage_observation(json) else {
@@ -850,111 +1014,140 @@ impl StreamUsageAccumulator {
         if observed.is_empty() {
             return;
         }
-        if observed.completion_tokens.is_some() {
-            self.estimated_completion_tokens_since_last_usage = 0;
-        }
+        self.saw_any_usage_frame = true;
 
-        if let Some(previous) = &self.latest_usage {
-            if observed
-                .prompt_tokens
-                .is_some_and(|tokens| tokens < previous.prompt_tokens)
-                || observed
-                    .completion_tokens
-                    .is_some_and(|tokens| tokens < previous.completion_tokens)
-            {
+        if let Some(pt) = observed.prompt_tokens {
+            if pt < self.prompt_tokens {
                 warn!(
-                    "Streaming usage totals regressed: previous_prompt_tokens={}, previous_completion_tokens={}, observed_prompt_tokens={:?}, observed_completion_tokens={:?}; preserving the highest cumulative totals",
-                    previous.prompt_tokens,
-                    previous.completion_tokens,
-                    observed.prompt_tokens,
-                    observed.completion_tokens
+                    "Streaming usage prompt_tokens regressed: previous_prompt_tokens={}, observed_prompt_tokens={}; preserving the highest cumulative total",
+                    self.prompt_tokens, pt
                 );
+            } else {
+                self.prompt_tokens = pt;
             }
         }
+        if let Some(cached) = observed.cached_prompt_tokens {
+            // A later explicit cached_prompt_tokens report (including explicit 0)
+            // is authoritative over earlier provisional values.
+            self.cached_prompt_tokens = Some(cached);
+        }
 
-        let prompt_tokens = observed
-            .prompt_tokens
-            .map(|tokens| {
-                self.latest_usage
-                    .as_ref()
-                    .map_or(tokens, |usage| tokens.max(usage.prompt_tokens))
-            })
-            .or_else(|| self.latest_usage.as_ref().map(|usage| usage.prompt_tokens))
-            .unwrap_or(0);
-        let completion_tokens = observed
-            .completion_tokens
-            .map(|tokens| {
-                self.latest_usage
-                    .as_ref()
-                    .map_or(tokens, |usage| tokens.max(usage.completion_tokens))
-            })
-            .or_else(|| {
-                self.latest_usage
-                    .as_ref()
-                    .map(|usage| usage.completion_tokens)
-            })
-            .unwrap_or(0);
-        self.latest_usage = Some(CompletionUsage {
-            prompt_tokens,
-            completion_tokens,
-            cached_prompt_tokens: observed.cached_prompt_tokens.or_else(|| {
-                self.latest_usage
-                    .as_ref()
-                    .and_then(|usage| usage.cached_prompt_tokens)
-            }),
-        });
+        let Some(ct) = observed.completion_tokens else {
+            return;
+        };
+
+        if let Some([single_choice]) = non_empty_choices.map(Vec::as_slice) {
+            // Single-choice frame: vLLM v0.35 continuous usage reports
+            // `previous_num_tokens[i]` for this choice only.
+            let choice_index = single_choice
+                .get("index")
+                .and_then(Value::as_u64)
+                .and_then(|idx| usize::try_from(idx).ok())
+                .unwrap_or(0);
+            let bucket = if choice_index < MAX_TRACKED_STREAM_CHOICES {
+                choice_index
+            } else {
+                MAX_TRACKED_STREAM_CHOICES - 1
+            };
+            let state = self.choices.entry(bucket).or_default();
+            if ct < state.reported_completion_tokens {
+                warn!(
+                    "Streaming usage completion_tokens regressed for choice {}: previous={}, observed={}; preserving highest cumulative total and unreported delta",
+                    bucket, state.reported_completion_tokens, ct
+                );
+            } else if ct > state.reported_completion_tokens {
+                state.reported_completion_tokens = ct;
+                state.pending.clear();
+            }
+            // Note: when `ct == state.reported_completion_tokens` (including
+            // `ct == 0` with non-empty delta text or stale repeated totals),
+            // preserve `state.pending` so unreported deltas are not erased.
+        } else {
+            // Authoritative aggregate usage frame (`choices: []`, missing
+            // `choices`, or multi-choice aggregate chunk).
+            if self
+                .aggregate_completion_tokens
+                .is_some_and(|prev| ct < prev)
+            {
+                warn!(
+                    "Streaming aggregate completion_tokens regressed: previous={:?}, observed={}; preserving highest cumulative total",
+                    self.aggregate_completion_tokens, ct
+                );
+                return;
+            }
+            let reported_sum: i32 = self.choices.values().fold(0i32, |acc, c| {
+                acc.saturating_add(c.reported_completion_tokens)
+            });
+            self.aggregate_completion_tokens = Some(
+                self.aggregate_completion_tokens
+                    .map_or(ct, |prev| prev.max(ct)),
+            );
+            if ct > 0 && ct >= reported_sum {
+                for state in self.choices.values_mut() {
+                    state.pending.clear();
+                }
+                self.aggregate_covers_all_deltas = true;
+            }
+        }
     }
 
     fn take_final_usage(
         &mut self,
         finalization: StreamUsageFinalization,
     ) -> Option<CompletionUsage> {
-        let is_consumer_dropped = finalization == StreamUsageFinalization::ConsumerDropped;
-        let can_finalize =
-            finalization.is_provider_done() || self.saw_terminal_signal || is_consumer_dropped;
+        let can_finalize = match finalization {
+            StreamUsageFinalization::ProviderDone | StreamUsageFinalization::ConsumerDropped => {
+                true
+            }
+            // Explicit Responses cancellation before any provider frame or usage
+            // arrives yields no charge (consistent both at worker entry and
+            // in-loop before the first chunk); once streaming begins, bill
+            // consumed prompt + generated output.
+            StreamUsageFinalization::ExplicitCancellation => {
+                self.observed_stream_chunks > 0 || self.saw_any_usage_frame
+            }
+            _ => self.saw_terminal_signal,
+        };
         if self.finalized || !can_finalize {
             return None;
         }
 
         self.finalized = true;
-        if let Some(mut usage) = self.latest_usage.take() {
-            if is_consumer_dropped {
-                if usage.prompt_tokens == 0 && self.fallback_prompt_tokens > 0 {
-                    usage.prompt_tokens = self.fallback_prompt_tokens;
-                }
-                if usage.completion_tokens == 0 && self.estimated_completion_tokens > 0 {
-                    usage.completion_tokens = self.estimated_completion_tokens;
-                } else if self.estimated_completion_tokens_since_last_usage > 0 {
-                    usage.completion_tokens = usage
-                        .completion_tokens
-                        .saturating_add(self.estimated_completion_tokens_since_last_usage);
-                }
-            }
-            usage.cached_prompt_tokens = usage
-                .cached_prompt_tokens
-                .map(|cached| cached.min(usage.prompt_tokens));
-            return (usage.prompt_tokens > 0 || usage.completion_tokens > 0).then_some(usage);
-        }
-
-        // Deterministic fallback estimation when an upstream omitted intermediate
-        // (or final) usage before disconnect or `[DONE]`.
-        if is_consumer_dropped || finalization.is_provider_done() {
-            let prompt_tokens = self.fallback_prompt_tokens;
-            let completion_tokens = self.estimated_completion_tokens;
-            if (is_consumer_dropped && (prompt_tokens > 0 || completion_tokens > 0))
-                || (finalization.is_provider_done()
-                    && self.observed_stream_chunks > 0
-                    && (prompt_tokens > 0 || completion_tokens > 0))
-            {
-                return Some(CompletionUsage {
-                    prompt_tokens,
-                    completion_tokens,
-                    cached_prompt_tokens: None,
-                });
-            }
-        }
-
-        None
+        let provisional_completion: i32 = self.choices.values().fold(0i32, |acc, choice| {
+            acc.saturating_add(
+                choice
+                    .reported_completion_tokens
+                    .saturating_add(choice.pending.estimate_tokens()),
+            )
+        });
+        let completion_tokens = if self.aggregate_covers_all_deltas {
+            self.aggregate_completion_tokens.unwrap_or(0)
+        } else {
+            self.aggregate_completion_tokens
+                .unwrap_or(0)
+                .max(provisional_completion)
+        };
+        let allow_prompt_fallback = matches!(
+            finalization,
+            StreamUsageFinalization::ConsumerDropped
+                | StreamUsageFinalization::ExplicitCancellation
+        ) || (finalization.is_provider_done()
+            && (self.observed_stream_chunks > 0 || self.saw_any_usage_frame));
+        let prompt_tokens = if self.prompt_tokens > 0 {
+            self.prompt_tokens
+        } else if allow_prompt_fallback {
+            self.fallback_prompt_tokens
+        } else {
+            0
+        };
+        let cached_prompt_tokens = self
+            .cached_prompt_tokens
+            .map(|cached| cached.min(prompt_tokens));
+        (prompt_tokens > 0 || completion_tokens > 0).then_some(CompletionUsage {
+            prompt_tokens,
+            completion_tokens,
+            cached_prompt_tokens,
+        })
     }
 }
 
@@ -970,53 +1163,46 @@ fn estimate_bounded_text_tokens(text: &str) -> i32 {
     tokens.min(i32::MAX as usize) as i32
 }
 
-fn estimate_stream_chunk_completion_tokens(json: &Value) -> i32 {
-    let Some(choices) = json.get("choices").and_then(Value::as_array) else {
-        return 0;
+fn is_usage_only_stream_frame(json: &Value) -> bool {
+    let has_empty_or_missing_choices = match json.get("choices") {
+        None => true,
+        Some(Value::Array(choices)) => choices.is_empty(),
+        Some(_) => false,
     };
-    let mut total: i32 = 0;
-    for choice in choices {
-        let Some(delta) = choice.get("delta").and_then(Value::as_object) else {
-            continue;
-        };
-        if let Some(content) = delta.get("content").and_then(Value::as_str) {
-            total = total.saturating_add(estimate_bounded_text_tokens(content));
-        }
-        // Prefer `reasoning` over legacy `reasoning_content` so providers that
-        // emit both fields in the same frame are never double-counted.
-        if let Some(reasoning) = delta
-            .get("reasoning")
-            .and_then(Value::as_str)
-            .or_else(|| delta.get("reasoning_content").and_then(Value::as_str))
-        {
-            total = total.saturating_add(estimate_bounded_text_tokens(reasoning));
-        }
-        if let Some(refusal) = delta.get("refusal").and_then(Value::as_str) {
-            total = total.saturating_add(estimate_bounded_text_tokens(refusal));
-        }
-        if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
-            for call in tool_calls {
-                if let Some(function) = call.get("function").and_then(Value::as_object) {
-                    if let Some(name) = function.get("name").and_then(Value::as_str) {
-                        total = total.saturating_add(estimate_bounded_text_tokens(name));
-                    }
-                    if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
-                        total = total.saturating_add(estimate_bounded_text_tokens(arguments));
-                    }
-                }
-            }
-        }
-    }
-    total
+    has_empty_or_missing_choices && json.get("usage").is_some_and(|usage| !usage.is_null())
 }
 
-fn strip_intermediate_stream_usage(json: &mut Value) {
-    if has_terminal_stream_signal(json) {
-        return;
-    }
-    if let Some(obj) = json.as_object_mut() {
-        if obj.get("usage").is_some_and(|usage| !usage.is_null()) {
-            obj.remove("usage");
+/// Filters upstream SSE usage framing to preserve the caller's original
+/// `stream_options` contract after internal billing has observed `json`.
+/// Returns `false` if this synthetic usage-only frame should be dropped from
+/// the public SSE stream.
+fn filter_public_stream_chunk(json: &mut Value, mode: PublicStreamUsageMode) -> bool {
+    match mode {
+        PublicStreamUsageMode::Continuous => true,
+        PublicStreamUsageMode::FinalAggregateOnly => {
+            if is_usage_only_stream_frame(json) {
+                return true;
+            }
+            // Strip usage from every non-empty choice chunk (including
+            // `finish_reason` chunks) so clients like LangChain never receive
+            // duplicate cumulative totals across finish + usage-only frames.
+            if let Some(obj) = json.as_object_mut() {
+                if obj.get("usage").is_some_and(|usage| !usage.is_null()) {
+                    obj.remove("usage");
+                }
+            }
+            true
+        }
+        PublicStreamUsageMode::SuppressAll => {
+            if is_usage_only_stream_frame(json) {
+                return false;
+            }
+            if let Some(obj) = json.as_object_mut() {
+                if obj.get("usage").is_some_and(|usage| !usage.is_null()) {
+                    obj.remove("usage");
+                }
+            }
+            true
         }
     }
 }
@@ -1502,18 +1688,34 @@ async fn read_non_streaming_completion_response(
     Ok(response_json)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConsumerStopReason {
+    ExplicitCancellation,
+    ConsumerDropped,
+}
+
+impl ConsumerStopReason {
+    fn finalization(self) -> StreamUsageFinalization {
+        match self {
+            Self::ExplicitCancellation => StreamUsageFinalization::ExplicitCancellation,
+            Self::ConsumerDropped => StreamUsageFinalization::ConsumerDropped,
+        }
+    }
+}
+
 async fn completion_consumer_cancelled(
     tx_consumer: &mpsc::Sender<CompletionChunk>,
     response_execution: Option<&ResponseExecution>,
-) {
+) -> ConsumerStopReason {
     if let Some(execution) = response_execution {
         tokio::select! {
             biased;
-            _ = execution.cancelled() => {}
-            _ = tx_consumer.closed() => {}
+            _ = execution.cancelled() => ConsumerStopReason::ExplicitCancellation,
+            _ = tx_consumer.closed() => ConsumerStopReason::ConsumerDropped,
         }
     } else {
         tx_consumer.closed().await;
+        ConsumerStopReason::ConsumerDropped
     }
 }
 
@@ -1535,7 +1737,7 @@ async fn process_completion_stream(
         response_execution,
         None,
         0,
-        false,
+        PublicStreamUsageMode::FinalAggregateOnly,
     )
     .await
 }
@@ -1559,7 +1761,7 @@ async fn process_completion_stream_with_frame_limit(
         response_execution,
         frame_limit,
         0,
-        false,
+        PublicStreamUsageMode::FinalAggregateOnly,
     )
     .await
 }
@@ -1577,13 +1779,19 @@ async fn process_completion_stream_with_options(
     response_execution: Option<&ResponseExecution>,
     frame_limit: Option<usize>,
     fallback_prompt_tokens: i32,
-    caller_requested_continuous_usage: bool,
+    public_stream_usage_mode: PublicStreamUsageMode,
 ) -> StreamProcessResult {
+    let mut usage_accumulator =
+        StreamUsageAccumulator::with_fallback_prompt_tokens(fallback_prompt_tokens);
+
     // Explicit cancellation that already fired before any provider data is read
-    // terminates immediately without charging fallback tokens.
+    // uses the exact same ExplicitCancellation finalization as an in-loop
+    // explicit cancellation before the first chunk (timing-independent).
     if response_execution.is_some_and(ResponseExecution::is_cancelled) {
-        return StreamProcessResult {
-            terminal: AttemptTerminal::Failed {
+        return finish_stream_processing(
+            &mut usage_accumulator,
+            StreamUsageFinalization::ExplicitCancellation,
+            AttemptTerminal::Failed {
                 attempt,
                 failure: AttemptFailure::new(
                     AttemptFailureKind::ConsumerDropped,
@@ -1591,23 +1799,19 @@ async fn process_completion_stream_with_options(
                     ReplaySafety::NotProvenPreAcceptance,
                 ),
             },
-            finalization: StreamUsageFinalization::ConsumerDropped,
-            usage: None,
-        };
+        );
     }
 
     let mut body_stream = response.bytes_stream();
     let mut buffer = Vec::new();
-    let mut usage_accumulator =
-        StreamUsageAccumulator::with_fallback_prompt_tokens(fallback_prompt_tokens);
 
     loop {
         let next_chunk = tokio::select! {
             biased;
-            _ = completion_consumer_cancelled(tx_consumer, response_execution) => {
+            stop_reason = completion_consumer_cancelled(tx_consumer, response_execution) => {
                 return finish_stream_processing(
                     &mut usage_accumulator,
-                    StreamUsageFinalization::ConsumerDropped,
+                    stop_reason.finalization(),
                     AttemptTerminal::Failed {
                         attempt,
                         failure: AttemptFailure::new(
@@ -1698,19 +1902,21 @@ async fn process_completion_stream_with_options(
 
                         usage_accumulator.observe(&json);
                         canonicalize_completion_response(&mut json, response_model_id);
-                        if !caller_requested_continuous_usage {
-                            strip_intermediate_stream_usage(&mut json);
+                        if !filter_public_stream_chunk(&mut json, public_stream_usage_mode) {
+                            continue;
                         }
 
-                        let sent = tokio::select! {
+                        let stop_reason = tokio::select! {
                             biased;
-                            _ = completion_consumer_cancelled(tx_consumer, response_execution) => false,
-                            result = tx_consumer.send(CompletionChunk::StreamChunk(json)) => result.is_ok(),
+                            reason = completion_consumer_cancelled(tx_consumer, response_execution) => Some(reason),
+                            result = tx_consumer.send(CompletionChunk::StreamChunk(json)) => {
+                                result.is_err().then_some(ConsumerStopReason::ConsumerDropped)
+                            }
                         };
-                        if !sent {
+                        if let Some(reason) = stop_reason {
                             return finish_stream_processing(
                                 &mut usage_accumulator,
-                                StreamUsageFinalization::ConsumerDropped,
+                                reason.finalization(),
                                 AttemptTerminal::Failed {
                                     attempt,
                                     failure: AttemptFailure::new(
@@ -1804,7 +2010,7 @@ async fn publish_stream_usage(
     // terminal provider signal or mid-stream disconnect, the usage event has
     // already been published above; avoid blocking on a cancelled consumer's
     // potentially full channel.
-    if finalization == StreamUsageFinalization::ConsumerDropped {
+    if finalization.is_consumer_termination() {
         let _ = tx_consumer.try_send(CompletionChunk::Usage(usage));
     } else {
         let _ = tx_consumer.send(CompletionChunk::Usage(usage)).await;
@@ -2238,18 +2444,32 @@ fn measure_chat_prompt_text(
     };
     for message in messages {
         match message.get("content") {
-            Some(Value::String(text)) => total += measure(text),
+            Some(Value::String(text)) => total = total.saturating_add(measure(text)),
             Some(Value::Array(parts)) => {
-                total += parts
-                    .iter()
-                    .filter_map(|part| part.get("text").and_then(Value::as_str))
-                    .map(measure)
-                    .sum::<usize>();
+                for part in parts {
+                    match part {
+                        Value::String(text) => total = total.saturating_add(measure(text)),
+                        Value::Object(obj) => {
+                            for field in ["text", "thinking", "refusal"] {
+                                if let Some(text) = obj.get(field).and_then(Value::as_str) {
+                                    total = total.saturating_add(measure(text));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
             _ => {}
         }
-        if let Some(reasoning) = message.get("reasoning").and_then(Value::as_str) {
-            total += measure(reasoning);
+        // Match vLLM v0.35.0 precedence: prefer `reasoning`, fall back to
+        // legacy `reasoning_content`.
+        if let Some(reasoning) = message
+            .get("reasoning")
+            .and_then(Value::as_str)
+            .or_else(|| message.get("reasoning_content").and_then(Value::as_str))
+        {
+            total = total.saturating_add(measure(reasoning));
         }
         if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
             for call in calls {
@@ -2258,11 +2478,13 @@ fn measure_chat_prompt_text(
                     .and_then(|function| function.get("name"))
                     .and_then(Value::as_str)
                 {
-                    total += measure(name);
+                    total = total.saturating_add(measure(name));
                 }
                 match function.and_then(|function| function.get("arguments")) {
-                    Some(Value::String(arguments)) => total += measure(arguments),
-                    Some(other) => total += measure(&other.to_string()),
+                    Some(Value::String(arguments)) => {
+                        total = total.saturating_add(measure(arguments));
+                    }
+                    Some(other) => total = total.saturating_add(measure(&other.to_string())),
                     None => {}
                 }
             }
@@ -3004,7 +3226,7 @@ pub(crate) struct StartedCompletion {
     terminal_guard: Option<AttemptObservationGuard>,
     response_model_id: String,
     is_streaming: bool,
-    caller_requested_continuous_usage: bool,
+    public_stream_usage_mode: PublicStreamUsageMode,
     fallback_prompt_tokens: i32,
     billing_context: BillingContext,
     non_streaming_body_limit: Option<usize>,
@@ -3208,13 +3430,10 @@ async fn get_chat_completion_response_with_options(
     // parser confusion against vLLM Pydantic coercion.
     let is_streaming = request_policy::parse_strict_stream_flag(&modified_body)
         .map_err(CompletionExecutionError::from)?;
-    let caller_requested_continuous_usage = modified_body
-        .get("stream_options")
-        .and_then(|opts| opts.get("continuous_usage_stats"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let public_stream_usage_mode = PublicStreamUsageMode::from_request_body(&modified_body);
+    let estimated_prompt_tokens = estimate_fallback_prompt_tokens(&modified_body);
     let fallback_prompt_tokens = if is_streaming {
-        estimate_fallback_prompt_tokens(&modified_body)
+        estimated_prompt_tokens
     } else {
         0
     };
@@ -3288,6 +3507,11 @@ async fn get_chat_completion_response_with_options(
         let proxy_config = selected_route.proxy.clone();
 
         ensure_stream_usage(&mut request_body);
+        request_policy::apply_effective_output_token_cap(
+            &mut request_body,
+            &selected_route.public_model_id,
+            estimated_prompt_tokens,
+        );
 
         let mut request_body_value = Value::Object(request_body);
         request_policy::strip_caller_identifiers_across_providers(&mut request_body_value);
@@ -3420,7 +3644,7 @@ async fn get_chat_completion_response_with_options(
         terminal_guard: Some(terminal_guard),
         response_model_id: selected_route.response_model_id,
         is_streaming,
-        caller_requested_continuous_usage,
+        public_stream_usage_mode,
         fallback_prompt_tokens,
         billing_context: billing,
         non_streaming_body_limit: options.non_streaming_body_limit,
@@ -3449,7 +3673,7 @@ pub(crate) async fn finish_started_completion(
     let attempt = started.attempt.clone();
     let response_model_id = started.response_model_id.clone();
     let is_streaming = started.is_streaming;
-    let caller_requested_continuous_usage = started.caller_requested_continuous_usage;
+    let public_stream_usage_mode = started.public_stream_usage_mode;
     let fallback_prompt_tokens = started.fallback_prompt_tokens;
     let billing_context = started.billing_context.clone();
     let non_streaming_body_limit = started.non_streaming_body_limit;
@@ -3550,7 +3774,7 @@ pub(crate) async fn finish_started_completion(
             response_execution.as_ref(),
             stream_frame_limit,
             fallback_prompt_tokens,
-            caller_requested_continuous_usage,
+            public_stream_usage_mode,
         )
         .await;
         let terminal = result.terminal.clone();
@@ -3565,7 +3789,7 @@ pub(crate) async fn finish_started_completion(
             &tx_consumer,
         )
         .await;
-        if result.finalization == StreamUsageFinalization::ConsumerDropped {
+        if result.finalization.is_consumer_termination() {
             let _ = tx_consumer.try_send(CompletionChunk::Terminal(terminal));
         } else {
             let _ = tx_consumer.send(CompletionChunk::Terminal(terminal)).await;
@@ -5303,7 +5527,7 @@ mod tests {
             terminal_guard: Some(terminal_guard),
             response_model_id: "kimi-k3-1-pro".to_string(),
             is_streaming: false,
-            caller_requested_continuous_usage: false,
+            public_stream_usage_mode: PublicStreamUsageMode::SuppressAll,
             fallback_prompt_tokens: 0,
             billing_context: BillingContext::new(
                 AuthMethod::Jwt,
@@ -8586,7 +8810,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn continuous_usage_is_stripped_from_intermediate_chunks_unless_caller_requested_it() {
+    async fn public_stream_usage_modes_enforce_openai_framing_contract() {
         let sse = concat!(
             "data: {\"id\":\"1\",\"model\":\"upstream\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":1}}\n\n",
             "data: {\"id\":\"1\",\"model\":\"upstream\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"!\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":2}}\n\n",
@@ -8594,11 +8818,15 @@ mod tests {
             "data: [DONE]\n\n"
         );
 
-        // Default caller (did not request continuous_usage_stats): intermediate usage stripped,
-        // terminal usage & final billing preserved exactly once.
+        let pinned = pinned_test_completion();
+
+        // 1. SuppressAll (caller omitted stream_options.include_usage or set false):
+        //    - Usage stripped from ALL choice chunks (including finish_reason).
+        //    - Synthetic `choices: []` usage-only chunk suppressed so OpenAI Python
+        //      clients indexing `chunk.choices[0]` never raise IndexError.
+        //    - Internal billing still captures exact authoritative usage (100, 2, Some(80)).
         let (trace, server) = call_mock_provider(static_sse_app(sse)).await;
         let response = trace.result.expect("mock stream start");
-        let pinned = pinned_test_completion();
         let attempt = pinned
             .begin_execution()
             .begin_attempt(pinned.route.identity());
@@ -8612,7 +8840,54 @@ mod tests {
             None,
             None,
             50,
-            false,
+            PublicStreamUsageMode::SuppressAll,
+        )
+        .await;
+        drop(tx);
+        server.abort();
+
+        let mut chunks = Vec::new();
+        while let Some(CompletionChunk::StreamChunk(c)) = rx.recv().await {
+            chunks.push(c);
+        }
+        assert_eq!(
+            chunks.len(),
+            2,
+            "usage-only choices:[] chunk must be suppressed"
+        );
+        assert!(chunks[0].get("usage").is_none());
+        assert!(
+            chunks[1].get("usage").is_none(),
+            "finish_reason chunk must not carry usage"
+        );
+        assert_eq!(chunks[1]["choices"][0]["finish_reason"], "stop");
+        assert_usage(
+            result.usage.expect("internal billing usage"),
+            100,
+            2,
+            Some(80),
+        );
+
+        // 2. FinalAggregateOnly (caller set `stream_options.include_usage: true`):
+        //    - Usage stripped from ALL non-empty choice chunks (including finish_reason)
+        //      so LangChain/OpenAI clients never double-count cumulative totals.
+        //    - Exactly ONE final `choices: []` aggregate usage frame emitted.
+        let (trace, server) = call_mock_provider(static_sse_app(sse)).await;
+        let response = trace.result.expect("mock stream start");
+        let attempt = pinned
+            .begin_execution()
+            .begin_attempt(pinned.route.identity());
+        let (tx, mut rx) = mpsc::channel(16);
+        let result = process_completion_stream_with_options(
+            response,
+            "deepseek-v4-1-flash-1214",
+            attempt,
+            &tx,
+            Duration::from_secs(1),
+            None,
+            None,
+            50,
+            PublicStreamUsageMode::FinalAggregateOnly,
         )
         .await;
         drop(tx);
@@ -8623,19 +8898,25 @@ mod tests {
             chunks.push(c);
         }
         assert_eq!(chunks.len(), 3);
+        assert!(chunks[0].get("usage").is_none());
         assert!(
-            chunks[0].get("usage").is_none(),
-            "intermediate chunk must not leak internally-injected continuous usage"
+            chunks[1].get("usage").is_none(),
+            "finish_reason chunk must not duplicate usage when include_usage=true"
         );
-        assert_eq!(chunks[1]["usage"]["completion_tokens"], 2);
+        assert_eq!(chunks[2]["choices"], json!([]));
         assert_eq!(
             chunks[2]["usage"]["prompt_tokens_details"]["cached_tokens"],
             80
         );
-        let usage = result.usage.expect("final usage must be present");
-        assert_usage(usage, 100, 2, Some(80));
+        assert_usage(
+            result.usage.expect("internal billing usage"),
+            100,
+            2,
+            Some(80),
+        );
 
-        // Caller who explicitly requested continuous_usage_stats=true receives intermediate usage.
+        // 3. Continuous (caller explicitly set `continuous_usage_stats: true`):
+        //    - All intermediate, finish_reason, and final usage frames preserved.
         let (trace, server) = call_mock_provider(static_sse_app(sse)).await;
         let response = trace.result.expect("mock stream start");
         let attempt = pinned
@@ -8651,17 +8932,20 @@ mod tests {
             None,
             None,
             50,
-            true,
+            PublicStreamUsageMode::Continuous,
         )
         .await;
         drop(tx);
         server.abort();
 
-        let first = match rx.recv().await.unwrap() {
-            CompletionChunk::StreamChunk(c) => c,
-            other => panic!("unexpected chunk: {other:?}"),
-        };
-        assert_eq!(first["usage"]["completion_tokens"], 1);
+        let mut chunks = Vec::new();
+        while let Some(CompletionChunk::StreamChunk(c)) = rx.recv().await {
+            chunks.push(c);
+        }
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0]["usage"]["completion_tokens"], 1);
+        assert_eq!(chunks[1]["usage"]["completion_tokens"], 2);
+        assert_eq!(chunks[2]["usage"]["completion_tokens"], 2);
         assert_usage(result.usage.unwrap(), 100, 2, Some(80));
     }
 
@@ -8708,7 +8992,7 @@ mod tests {
                 None,
                 None,
                 1000,
-                false,
+                PublicStreamUsageMode::SuppressAll,
             )
             .await
         });
@@ -8734,6 +9018,362 @@ mod tests {
             .usage
             .expect("mid-stream disconnect must still bill consumed tokens");
         assert_usage(usage, 4096, 2, None);
+    }
+
+    #[test]
+    fn multi_choice_interleaved_continuous_usage_sums_per_choice_on_disconnect_and_reconciles_aggregate(
+    ) {
+        // Interleaved n=2 per-choice vLLM continuous usage (4 tokens on choice 0,
+        // 3 tokens on choice 1): disconnecting before final `choices: []` frame
+        // must bill 7 completion tokens (prompt counted once), NOT max(4, 3) = 4.
+        let mut disconnect_acc = StreamUsageAccumulator::with_fallback_prompt_tokens(200);
+        disconnect_acc.observe(&json!({
+            "choices": [{"index": 0, "delta": {"content": "a b c d"}, "finish_reason": null}],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 4}
+        }));
+        disconnect_acc.observe(&json!({
+            "choices": [{"index": 1, "delta": {"content": "x y z"}, "finish_reason": null}],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 3}
+        }));
+        // Additional unreported chunk on choice 1 before disconnect.
+        disconnect_acc.observe(&json!({
+            "choices": [{"index": 1, "delta": {"content": " extra"}, "finish_reason": null}]
+        }));
+        let extra = count_tokens(" extra") as i32;
+        let usage = disconnect_acc
+            .take_final_usage(StreamUsageFinalization::ConsumerDropped)
+            .expect("multi-choice disconnect usage");
+        assert_usage(usage, 500, 4 + 3 + extra, None);
+
+        // Interleaved n=8 disconnect must sum all 8 choices (no 8x under-billing).
+        let mut n8_acc = StreamUsageAccumulator::with_fallback_prompt_tokens(100);
+        for idx in 0..8usize {
+            n8_acc.observe(&json!({
+                "choices": [{"index": idx, "delta": {"content": "tok"}, "finish_reason": null}],
+                "usage": {"prompt_tokens": 1000, "completion_tokens": 10}
+            }));
+        }
+        let n8_usage = n8_acc
+            .take_final_usage(StreamUsageFinalization::ConsumerDropped)
+            .expect("n=8 disconnect must sum all choices");
+        assert_usage(n8_usage, 1000, 80, None);
+
+        // Normal completion with final authoritative `choices: []` aggregate frame
+        // supersedes provisional per-choice sums cleanly.
+        let mut complete_acc = StreamUsageAccumulator::with_fallback_prompt_tokens(100);
+        complete_acc.observe(&json!({
+            "choices": [{"index": 0, "delta": {"content": "a"}, "finish_reason": null}],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 4}
+        }));
+        complete_acc.observe(&json!({
+            "choices": [{"index": 1, "delta": {"content": "b"}, "finish_reason": null}],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 3}
+        }));
+        complete_acc.observe(&json!({
+            "choices": [],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 9, "prompt_tokens_details": {"cached_tokens": 400}}
+        }));
+        let final_usage = complete_acc
+            .take_final_usage(StreamUsageFinalization::ProviderDone)
+            .expect("final aggregate usage");
+        assert_usage(final_usage, 500, 9, Some(400));
+    }
+
+    #[test]
+    fn partial_usage_reconciles_consistently_across_done_and_disconnect_and_ignores_regressed_resets(
+    ) {
+        let extra = count_tokens(" world from maple") as i32;
+        for finalization in [
+            StreamUsageFinalization::ConsumerDropped,
+            StreamUsageFinalization::ProviderDone,
+        ] {
+            let mut acc = StreamUsageAccumulator::with_fallback_prompt_tokens(250);
+            acc.observe(&json!({
+                "choices": [{"index": 0, "delta": {"content": "hello"}, "finish_reason": null}],
+                "usage": {"prompt_tokens": 1000, "completion_tokens": 1}
+            }));
+            acc.observe(&json!({
+                "choices": [{"index": 0, "delta": {"content": " world"}, "finish_reason": null}]
+            }));
+            acc.observe(&json!({
+                "choices": [{"index": 0, "delta": {"content": " from maple"}, "finish_reason": null}]
+            }));
+            let usage = acc
+                .take_final_usage(finalization)
+                .expect("partial usage must reconcile identically on [DONE] and disconnect");
+            assert_usage(usage, 1000, 1 + extra, None);
+        }
+
+        // Regressed or repeated completion_tokens must NEVER clear pending unreported text.
+        let mut regressed = StreamUsageAccumulator::with_fallback_prompt_tokens(100);
+        regressed.observe(&json!({
+            "choices": [{"index": 0, "delta": {"content": "first"}, "finish_reason": null}],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 5}
+        }));
+        regressed.observe(&json!({
+            "choices": [{"index": 0, "delta": {"content": " second"}, "finish_reason": null}]
+        }));
+        // Regressed completion_tokens = 3 (< 5) and repeated = 5 (== 5) must preserve " second".
+        regressed.observe(&json!({
+            "choices": [{"index": 0, "delta": {}, "finish_reason": null}],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 3}
+        }));
+        regressed.observe(&json!({
+            "choices": [{"index": 0, "delta": {}, "finish_reason": null}],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 5}
+        }));
+        let usage = regressed
+            .take_final_usage(StreamUsageFinalization::ProviderDone)
+            .expect("regressed report must keep pending delta");
+        assert_usage(usage, 500, 5 + count_tokens(" second") as i32, None);
+
+        // Early prompt-only / zero-completion frame followed by deltas and [DONE].
+        let mut early_zero = StreamUsageAccumulator::with_fallback_prompt_tokens(100);
+        early_zero.observe(&json!({
+            "choices": [{"index": 0, "delta": {"content": "Hello"}, "finish_reason": null}],
+            "usage": {"prompt_tokens": 400, "completion_tokens": 0}
+        }));
+        let zero_usage = early_zero
+            .take_final_usage(StreamUsageFinalization::ProviderDone)
+            .expect("zero-completion frame must not suppress delta estimation");
+        assert_usage(zero_usage, 400, count_tokens("Hello") as i32, None);
+    }
+
+    #[test]
+    fn fragmented_sse_deltas_produce_same_estimated_tokens_as_unfragmented_output() {
+        // Single-chunk "Hello" vs fragmented "He" + "llo" (both must estimate 1 token).
+        let mut single = StreamUsageAccumulator::with_fallback_prompt_tokens(50);
+        single.observe(&json!({
+            "choices": [{"index": 0, "delta": {"content": "Hello"}, "finish_reason": null}]
+        }));
+        let mut fragmented = StreamUsageAccumulator::with_fallback_prompt_tokens(50);
+        for piece in ["H", "e", "l", "l", "o"] {
+            fragmented.observe(&json!({
+                "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": null}]
+            }));
+        }
+        let u_single = single
+            .take_final_usage(StreamUsageFinalization::ConsumerDropped)
+            .unwrap();
+        let u_frag = fragmented
+            .take_final_usage(StreamUsageFinalization::ConsumerDropped)
+            .unwrap();
+        assert_eq!(u_single.completion_tokens, count_tokens("Hello") as i32);
+        assert_eq!(u_frag.completion_tokens, u_single.completion_tokens);
+
+        // Split tool arguments and multibyte Unicode produce identical estimates.
+        let args = r#"{"city":"München","units":"metric"}"#;
+        let mut single_tool = StreamUsageAccumulator::with_fallback_prompt_tokens(50);
+        single_tool.observe(&json!({
+            "choices": [{"index": 0, "delta": {"tool_calls": [{"function": {"name": "get_weather", "arguments": args}}]}}]
+        }));
+        let mut split_tool = StreamUsageAccumulator::with_fallback_prompt_tokens(50);
+        split_tool.observe(&json!({
+            "choices": [{"index": 0, "delta": {"tool_calls": [{"function": {"name": "get_weather", "arguments": "{\"city\":\"Mün"}}]}}]
+        }));
+        split_tool.observe(&json!({
+            "choices": [{"index": 0, "delta": {"tool_calls": [{"function": {"arguments": "chen\",\"units\":\"metric\"}"}}]}}]
+        }));
+        assert_eq!(
+            single_tool
+                .take_final_usage(StreamUsageFinalization::ConsumerDropped)
+                .unwrap()
+                .completion_tokens,
+            split_tool
+                .take_final_usage(StreamUsageFinalization::ConsumerDropped)
+                .unwrap()
+                .completion_tokens
+        );
+    }
+
+    #[test]
+    fn fallback_prompt_estimation_counts_all_accepted_representations_equivalently() {
+        let phrase = "Confidential enclave prompt equivalence test payload.";
+        let expected = count_tokens(phrase) as i32;
+        assert!(expected > 0);
+
+        let bodies = [
+            json!({"messages": [{"role": "user", "content": phrase}]}),
+            json!({"messages": [{"role": "user", "content": [phrase]}]}),
+            json!({"messages": [{"role": "user", "content": [{"type": "text", "text": phrase}]}]}),
+            json!({"messages": [{"role": "assistant", "content": [{"type": "thinking", "thinking": phrase}]}]}),
+            json!({"messages": [{"role": "assistant", "content": [{"type": "refusal", "refusal": phrase}]}]}),
+            json!({"messages": [{"role": "assistant", "content": null, "reasoning": phrase}]}),
+            json!({"messages": [{"role": "assistant", "content": null, "reasoning_content": phrase}]}),
+            // When both `reasoning` and `reasoning_content` appear, vLLM precedence
+            // uses `reasoning` without double-counting.
+            json!({"messages": [{"role": "assistant", "content": null, "reasoning": phrase, "reasoning_content": phrase}]}),
+        ];
+
+        for body in bodies {
+            let map = body.as_object().unwrap();
+            assert_eq!(
+                estimate_fallback_prompt_tokens(map),
+                expected,
+                "representation must match expected prompt tokens: {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_responses_cancellation_is_timing_independent_with_nonzero_fallback_prompt() {
+        let pinned = pinned_test_completion();
+        let registry = crate::web::responses::ResponseExecutionRegistry::default();
+
+        // 1. Cancelled BEFORE worker entry (nonzero fallback_prompt_tokens = 1234) -> None.
+        let (trace, server) = call_mock_provider(static_sse_app(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ignored\"}}]}\n\ndata: [DONE]\n\n",
+        ))
+        .await;
+        let reg1 = registry
+            .register(Uuid::new_v4(), pinned.intent.account_uuid)
+            .unwrap();
+        let exec1 = reg1.execution();
+        exec1.cancel();
+        let (tx1, _rx1) = mpsc::channel(4);
+        let res1 = process_completion_stream_with_options(
+            trace.result.unwrap(),
+            "deepseek-v4-1-flash-1214",
+            pinned
+                .begin_execution()
+                .begin_attempt(pinned.route.identity()),
+            &tx1,
+            Duration::from_secs(10),
+            Some(&exec1),
+            None,
+            1234,
+            PublicStreamUsageMode::FinalAggregateOnly,
+        )
+        .await;
+        server.abort();
+        assert_eq!(
+            res1.finalization,
+            StreamUsageFinalization::ExplicitCancellation
+        );
+        assert!(res1.usage.is_none());
+
+        // 2. Cancelled IN-LOOP before first provider chunk arrives (same nonzero fallback = 1234) -> None.
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let gate_provider = Arc::clone(&gate);
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let gate = Arc::clone(&gate_provider);
+                async move {
+                    let body = async_stream::stream! {
+                        gate.notified().await;
+                        yield Ok::<_, std::io::Error>(bytes::Bytes::from_static(
+                            b"data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\n"
+                        ));
+                    };
+                    axum::http::Response::builder()
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(axum::body::Body::from_stream(body))
+                        .unwrap()
+                }
+            }),
+        );
+        let (trace2, server2) = call_mock_provider(app).await;
+        let reg2 = registry
+            .register(Uuid::new_v4(), pinned.intent.account_uuid)
+            .unwrap();
+        let exec2 = reg2.execution();
+        let exec2_cancel = exec2.clone();
+        let (tx2, _rx2) = mpsc::channel(4);
+        let attempt2 = pinned
+            .begin_execution()
+            .begin_attempt(pinned.route.identity());
+        let worker2 = tokio::spawn(async move {
+            process_completion_stream_with_options(
+                trace2.result.unwrap(),
+                "deepseek-v4-1-flash-1214",
+                attempt2,
+                &tx2,
+                Duration::from_secs(10),
+                Some(&exec2),
+                None,
+                1234,
+                PublicStreamUsageMode::FinalAggregateOnly,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        exec2_cancel.cancel();
+        let res2 = timeout(Duration::from_secs(2), worker2)
+            .await
+            .unwrap()
+            .unwrap();
+        server2.abort();
+        assert_eq!(
+            res2.finalization,
+            StreamUsageFinalization::ExplicitCancellation
+        );
+        assert!(
+            res2.usage.is_none(),
+            "in-loop cancel before first chunk must match pre-entry cancel"
+        );
+
+        // 3. Cancelled MID-STREAM after chunks arrived -> bills prompt + generated tokens.
+        let gate3 = Arc::new(tokio::sync::Notify::new());
+        let gate3_provider = Arc::clone(&gate3);
+        let app3 = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let gate = Arc::clone(&gate3_provider);
+                async move {
+                    let body = async_stream::stream! {
+                        yield Ok::<_, std::io::Error>(bytes::Bytes::from_static(
+                            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"streamed output\"}}]}\n\n"
+                        ));
+                        gate.notified().await;
+                        yield Ok(bytes::Bytes::from_static(b"data: [DONE]\n\n"));
+                    };
+                    axum::http::Response::builder()
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(axum::body::Body::from_stream(body))
+                        .unwrap()
+                }
+            }),
+        );
+        let (trace3, server3) = call_mock_provider(app3).await;
+        let reg3 = registry
+            .register(Uuid::new_v4(), pinned.intent.account_uuid)
+            .unwrap();
+        let exec3 = reg3.execution();
+        let exec3_cancel = exec3.clone();
+        let (tx3, mut rx3) = mpsc::channel(4);
+        let attempt3 = pinned
+            .begin_execution()
+            .begin_attempt(pinned.route.identity());
+        let worker3 = tokio::spawn(async move {
+            process_completion_stream_with_options(
+                trace3.result.unwrap(),
+                "deepseek-v4-1-flash-1214",
+                attempt3,
+                &tx3,
+                Duration::from_secs(10),
+                Some(&exec3),
+                None,
+                1234,
+                PublicStreamUsageMode::FinalAggregateOnly,
+            )
+            .await
+        });
+        let _chunk = rx3.recv().await.expect("first streamed chunk");
+        exec3_cancel.cancel();
+        let res3 = timeout(Duration::from_secs(2), worker3)
+            .await
+            .unwrap()
+            .unwrap();
+        server3.abort();
+        assert_eq!(
+            res3.finalization,
+            StreamUsageFinalization::ExplicitCancellation
+        );
+        let usage3 = res3
+            .usage
+            .expect("mid-stream cancel after chunks must bill consumed tokens");
+        assert_usage(usage3, 1234, count_tokens("streamed output") as i32, None);
     }
 
     #[test]
