@@ -912,11 +912,13 @@ fn parse_last_json_line<T: for<'de> Deserialize<'de>>(stdout: &str) -> Result<T,
     serde_json::from_str(line).map_err(|error| error.to_string())
 }
 
+#[cfg(feature = "desktop")]
 const STABLE_UPDATE_PUBLIC_KEYS: &[&str] = &[
     "RWSEawHGDqhs8hlPvW08LCDXexMVkxqCtKhorNHTVpgMmYlls07md+mc",
     "RWR3nhVL8nlVmwQBTSKl/dl6a0V3eseG260Be3/aYVb4+K8MgBfyOyN4",
 ];
 
+#[cfg(feature = "desktop")]
 async fn fetch_and_verify_linux_release() -> Result<(String, String), String> {
     let feed_url_str = maple_agent::sandbox::bootstrap::DEFAULT_LINUX_MANIFEST_URL;
     let feed_url = reqwest::Url::parse(feed_url_str)
@@ -969,6 +971,11 @@ async fn fetch_and_verify_linux_release() -> Result<(String, String), String> {
         return Err("Verified Linux guest artifact URL must use https://.".into());
     }
     Ok((artifact_url.to_string(), artifact.sha256.clone()))
+}
+
+#[cfg(not(feature = "desktop"))]
+async fn fetch_and_verify_linux_release() -> Result<(String, String), String> {
+    Err("Automatic cloud sandbox provisioning requires the Maple Work desktop build.".into())
 }
 
 fn summarize_stderr(stderr: &str, stdout: &str) -> String {
