@@ -906,13 +906,21 @@ impl SandboxProvider for ExeDevProvider {
             let resp = self.exec_raw("ls --json", Duration::from_secs(20)).await?;
             resp.require_ok("ls")?;
             let all = parse_ls_json(&resp.stdout, None)?;
-            if let Some(found) = all.iter().find(|snap| snap.vm_name == vm_name) {
-                let is_maple = found.tags.iter().any(|t| t == MAPLE_WORK_TAG);
-                let pool_ok = expected_pool.is_none_or(|p| found.pool_id.as_deref() == Some(p));
-                if !is_maple || !pool_ok {
-                    return Err(format!(
-                        "Refusing to delete `{vm_name}`: VM is not a Maple-managed (`{MAPLE_WORK_TAG}`) VM in the expected pool."
-                    ));
+            match all.iter().find(|snap| snap.vm_name == vm_name) {
+                Some(found) => {
+                    let is_maple = found.tags.iter().any(|t| t == MAPLE_WORK_TAG);
+                    let pool_ok = expected_pool.is_none_or(|p| found.pool_id.as_deref() == Some(p));
+                    if !is_maple || !pool_ok {
+                        return Err(format!(
+                            "Refusing to delete `{vm_name}`: VM is not a Maple-managed (`{MAPLE_WORK_TAG}`) VM in the expected pool."
+                        ));
+                    }
+                }
+                None => {
+                    // Do not issue an unverified `rm` under an `exe1.` token when
+                    // `ls --json` does not confirm the VM; returning `Ok(())` lets
+                    // callers clean up stale local rows for VMs deleted out of band.
+                    return Ok(());
                 }
             }
         }
@@ -1173,5 +1181,42 @@ mod tests {
             ExeDevCredential::from_secret_payload(&cred.to_secret_payload().unwrap()).unwrap();
         assert!(roundtrip.is_verified());
         assert_eq!(roundtrip.account_label(), Some("dev@maple.ai"));
+    }
+
+    #[tokio::test]
+    async fn exe1_delete_does_not_issue_rm_when_vm_missing_from_ls() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_cmds: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_cmds);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if let Some((_, body)) = req.split_once("\r\n\r\n") {
+                    seen_clone.lock().unwrap().push(body.trim().to_owned());
+                }
+                let body = r#"{"vms":[]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cred = ExeDevCredential::from_exe1_token("exe1.abcdef0123456789xyz").unwrap();
+        let provider = ExeDevProvider::with_url(cred, format!("http://{addr}/exec")).unwrap();
+        provider.delete_resource("pool-1:missing-vm").await.unwrap();
+
+        server.abort();
+        let cmds = seen_cmds.lock().unwrap().clone();
+        assert_eq!(cmds, vec!["ls --json".to_owned()]);
     }
 }
