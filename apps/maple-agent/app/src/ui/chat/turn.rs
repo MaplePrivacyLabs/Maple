@@ -702,20 +702,37 @@ pub(super) fn render_line(line: Line, key: &str, messages: &MessageCache) -> Div
         .child(button.role(gpui::Role::Status))
 }
 
+/// How far a folded chunk with nothing to report recedes at rest.
+const QUIET_CHUNK_OPACITY: f32 = 0.5;
+
+/// A folded chunk of a finished turn with nothing to report (no step
+/// running, waiting, failed, stopped or refused) recedes behind the words
+/// around it until the pointer or the keyboard reaches it. One that reports
+/// a state, is open, or belongs to the turn still running stays at full
+/// strength.
+fn chunk_rest_opacity(open: bool, state: Option<step::StepState>, live: bool) -> f32 {
+    if open || live || state.is_some() {
+        1.
+    } else {
+        QUIET_CHUNK_OPACITY
+    }
+}
+
 pub(super) fn render_chunk(
     lead: &str,
     chunk: &Chunk,
     open: bool,
+    // The run on screen is working on this chunk's turn.
     live: bool,
-    // A folded header shows a waiting or locally settled call's effective
-    // state, rather than the raw status of an apparently failed refusal.
-    outcome: Option<step::StepState>,
+    // What the folded header reports: a waiting or locally settled call's
+    // effective state, rather than the raw status of an apparently failed
+    // refusal.
+    state: Option<step::StepState>,
     chat: &gpui::WeakEntity<ChatScreen>,
     messages: &MessageCache,
 ) -> Div {
     let label = messages.get("chat-activity-steps", [("count", chunk.count().into())]);
     let summary = (!open).then(|| chunk.latest_summary()).flatten();
-    let state = outcome.or_else(|| chunk.state(live));
     // A real outcome stays visible; only generic running gives way to the
     // model's more useful description of the latest available activity.
     let status = state
@@ -739,6 +756,7 @@ pub(super) fn render_chunk(
                 .text_color(gpui::rgb(ink))
                 .child(gpui::text!(tr(key)))
         });
+    let quiet = chunk_rest_opacity(open, state, live);
     let debug = format!("activity-chunk-{lead}");
     let target = chat.clone();
     let key = lead.to_owned();
@@ -757,7 +775,7 @@ pub(super) fn render_chunk(
                 .aria_expanded(open)
                 .tab_index(0)
                 .on_key_down(ChatScreen::sidebar_button_key_down)
-                .focus_visible(widgets::focus_ring)
+                .focus_visible(|style| widgets::focus_ring(style).opacity(1.))
                 .min_h(px(32.))
                 .min_w_0()
                 .max_w_full()
@@ -771,6 +789,7 @@ pub(super) fn render_chunk(
                 .text_sm()
                 .text_color(gpui::rgb(theme::text_secondary()))
                 .hover_bg(theme::overlay_hover())
+                .quiet(quiet)
                 .hover(|style| {
                     style
                         .cursor_pointer()
@@ -844,32 +863,29 @@ impl ChatScreen {
     /// Whether the run on screen is working on the turn led by the row at
     /// `lead`. Until a new run's first row lands the last turn is an
     /// earlier one, and the line waits in the slot instead. A window that
-    /// is paged back in history, or still lacks the run's newest rows,
-    /// does not hold the turn the run works on at all.
-    pub(super) fn turn_runs(&self, lead: usize) -> bool {
+    /// is paged back in history does not hold the turn the run works on.
+    pub(super) fn turn_active(&self, lead: usize) -> bool {
         self.turns.tail().is_some_and(|turn| lead >= turn)
             && self.is_run_active()
             && !self.awaiting_first_token
             && !self.pages.after
-            && !self.pages.has_live_gap()
+    }
+
+    /// Whether the run is working on the turn led by the row at `lead` and
+    /// the window holds all of that turn's rows. One that still lacks some
+    /// of the run's rows cannot tell what is still running.
+    pub(super) fn turn_runs(&self, lead: usize) -> bool {
+        self.turn_active(lead) && !self.pages.has_live_gap()
     }
 
     /// The line of the turn led by the row at `lead`.
     pub(super) fn turn_line(&self, lead: usize, still: bool) -> Line {
-        if self.turn_runs(lead) {
-            return self.live_line(still);
-        }
-        if self.turns.tail().is_some_and(|turn| lead >= turn)
-            && self.is_run_active()
-            && !self.awaiting_first_token
-            && !self.pages.after
-            && self.pages.has_live_gap()
-        {
+        if self.turn_active(lead) {
             // The host can omit older live rows while retaining the newest.
-            // Show undetermined active work, not a completed turn with an
-            // unknown duration. A newly Started run still waiting for its
+            // Then show undetermined active work, not a completed turn with
+            // an unknown duration. A newly Started run still waiting for its
             // user row, or a paged-back historical tail, must not borrow it.
-            return self.live_line(true);
+            return self.live_line(still || self.pages.has_live_gap());
         }
         Line::Done {
             worked: self
@@ -1203,6 +1219,35 @@ mod tests {
         turns.rebuild(&[item("message", Some("user")), item("tool", None), reply]);
         assert!(turns.complete_turn(1));
         assert_eq!(turns.reply_of(2), Some(1));
+    }
+
+    #[test]
+    fn only_a_folded_chunk_with_nothing_to_report_recedes() {
+        use step::StepState;
+        assert_eq!(chunk_rest_opacity(false, None, false), QUIET_CHUNK_OPACITY);
+        assert_eq!(
+            chunk_rest_opacity(true, None, false),
+            1.,
+            "open steps stay full"
+        );
+        assert_eq!(
+            chunk_rest_opacity(false, None, true),
+            1.,
+            "a turn still running keeps its finished chunks full"
+        );
+        for state in [
+            StepState::Running,
+            StepState::Waiting,
+            StepState::Failed,
+            StepState::Stopped,
+            StepState::Denied,
+        ] {
+            assert_eq!(
+                chunk_rest_opacity(false, Some(state), false),
+                1.,
+                "{state:?}"
+            );
+        }
     }
 
     #[test]

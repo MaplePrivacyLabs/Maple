@@ -205,7 +205,11 @@ impl ChatScreen {
             });
             let body = if let Some(chunk) = chat.turns.chunk(ix) {
                 let range = ix..chat.turns.end(ix);
-                let outcome = if waiting_step.is_some_and(|index| {
+                // A folded header shows a waiting or locally settled call's
+                // effective state, rather than the raw status of an
+                // apparently failed refusal. A window that lacks some of
+                // the run's rows does not report a step still running.
+                let state = if waiting_step.is_some_and(|index| {
                     range.contains(&index)
                         && chat.step_asked(index, waiting_step) == Some(step::Asked::Waiting)
                 }) {
@@ -218,7 +222,7 @@ impl ChatScreen {
                 }) {
                     Some(step::StepState::Denied)
                 } else {
-                    None
+                    chunk.state(chat.turn_runs(ix))
                 };
                 Some(
                     div()
@@ -226,8 +230,8 @@ impl ChatScreen {
                             &item.id,
                             chunk,
                             open,
-                            chat.turn_runs(ix),
-                            outcome,
+                            chat.turn_active(ix),
+                            state,
                             &entity,
                             &chat.messages,
                         ))
@@ -4350,6 +4354,58 @@ mod motion_tests {
             chat.pages.after = false;
             assert!(chat.changes_under(2).is_some());
         });
+    }
+
+    /// A finished turn's folded steps recede until the pointer reaches
+    /// them. The turn the run still works on keeps them at full strength,
+    /// also while the window lacks some of its rows and its line still says
+    /// it is working.
+    #[gpui::test]
+    fn folded_steps_recede_only_once_their_turn_finishes(cx: &mut TestAppContext) {
+        use maple_agent::agent::{AgentRunEvent, AgentRunTerminal};
+
+        let clock = Clock::start();
+        let (chat, cx) = pane(cx, 0);
+        chat.update(cx, |chat, cx| {
+            chat.handle_service_event(run_event(AgentRunEvent::Started), cx);
+            for row in [
+                user_item("ask", "Run the tests"),
+                tool_call("call"),
+                item("reply", "message", Some("All tests pass.")),
+            ] {
+                chat.handle_service_event(run_event(AgentRunEvent::TimelineItem(row)), cx);
+            }
+        });
+        let header = |at, cx: &mut gpui::VisualTestContext| {
+            clock.at(at);
+            redraw(&chat, cx);
+            motion::painted_opacity("activity-toggle-call").expect("the folded header painted")
+        };
+        let settled = motion::HOVER.settle * 2;
+        assert_eq!(header(Duration::ZERO, cx), 1., "the running turn's steps");
+
+        // The host's page left out some of the run's live rows.
+        chat.update(cx, |chat, _| chat.pages.snapshot_partial = true);
+        header(settled, cx);
+        assert_eq!(header(settled * 2, cx), 1., "a partial window of the run");
+        assert!(matches!(
+            chat.update(cx, |chat, _| chat.turn_line(1, false)),
+            turn::Line::Live { .. }
+        ));
+
+        chat.update(cx, |chat, cx| {
+            chat.pages.snapshot_partial = false;
+            chat.handle_service_event(
+                run_event(AgentRunEvent::Finished(AgentRunTerminal::Completed)),
+                cx,
+            );
+        });
+        assert_eq!(header(settled * 2, cx), 1., "it recedes, not a snap");
+        let rest = header(settled * 3, cx);
+        assert!(rest < 1., "a finished turn's folded steps recede: {rest}");
+        let toggle = bounds(cx, "activity-chunk-call");
+        cx.simulate_mouse_move(toggle.center(), None, gpui::Modifiers::default());
+        assert_eq!(header(settled * 4, cx), 1., "and come up under the pointer");
     }
 
     #[gpui::test]
