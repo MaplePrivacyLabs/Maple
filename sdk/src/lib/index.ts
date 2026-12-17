@@ -165,6 +165,7 @@ export {
 
 // Export AI customization options
 export type { ClientApp } from "./clientApp";
+export type { ClientPlatform } from "./clientPlatform";
 
 export {
   createCustomFetch,
