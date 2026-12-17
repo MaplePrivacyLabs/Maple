@@ -206,6 +206,11 @@ const PLAN_DONE_HOLD: std::time::Duration = std::time::Duration::from_millis(150
 /// back to the chat (from Settings, or from the browser after buying
 /// credits), unless the last reading is newer than this.
 const PLAN_RETURN_REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
+/// Refresh the model list on window return unless it was refreshed recently.
+const MODEL_RETURN_REFRESH: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// Refresh the model list when opening the model picker unless it was
+/// refreshed within this cooldown.
+const MODEL_OPEN_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
 
 const COMPOSER_PLACEHOLDER: &str = "chat-composer-placeholder";
 /// Sent prompts kept for Up/Down recall.
@@ -769,6 +774,8 @@ pub struct ChatScreen {
     /// chosen, the composer controls are laid out but not shown, so the
     /// row appears once in its final shape instead of shifting.
     models_loading: bool,
+    models_generation: u64,
+    models_refreshed_at: Option<std::time::Instant>,
     /// The controls were held back on the last frame; the next frame that
     /// shows them fades them in.
     controls_held: bool,
@@ -1774,6 +1781,8 @@ impl ChatScreen {
             model_labels: HashMap::new(),
             model_sections: composer::ModelSections::default(),
             models_loading: false,
+            models_generation: 0,
+            models_refreshed_at: None,
             controls_held: false,
             controls_revealed: None,
             session_mcp: Vec::new(),
@@ -2548,7 +2557,10 @@ impl ChatScreen {
         if self.popup.toggle(popup, cx) {
             match popup {
                 ChatPopup::Integrations => self.refresh_session_mcp(cx),
-                ChatPopup::Model => self.reset_effort_input(),
+                ChatPopup::Model => {
+                    self.reset_effort_input();
+                    self.refresh_models_if_stale(MODEL_OPEN_REFRESH, cx);
+                }
                 _ => {}
             }
         }
@@ -2567,6 +2579,9 @@ impl ChatScreen {
 
     fn refresh_models(&mut self, cx: &mut Context<Self>) {
         self.models_loading = true;
+        self.models_refreshed_at = Some(std::time::Instant::now());
+        self.models_generation += 1;
+        let generation = self.models_generation;
         let backend = self.backend.clone();
         let user_id = self.user_id.clone();
         let env_model = backend.configured_model();
@@ -2581,6 +2596,9 @@ impl ChatScreen {
             },
             cx,
             move |this, result, cx| {
+                if this.models_generation != generation {
+                    return;
+                }
                 this.models_loading = false;
                 if let Ok((mut models, saved, catalog)) = result {
                     if let Some(catalog) = &catalog {
@@ -2598,16 +2616,25 @@ impl ChatScreen {
                             models.retain(described);
                         }
                     }
-                    if this.default_model.is_none() {
+                    let offered = |model: &String| models.is_empty() || models.contains(model);
+                    if this
+                        .default_model
+                        .as_ref()
+                        .is_none_or(|model| !offered(model))
+                    {
                         // Env override wins, then the user's last pick while
                         // it is still offered, then the host's default, which
                         // it lists first.
-                        let offered = |model: &String| models.is_empty() || models.contains(model);
                         this.default_model = env_model
                             .or(saved.filter(offered))
                             .or_else(|| models.first().cloned());
                     }
-                    if this.selected_model.is_none() {
+                    if this.selected_model.is_none()
+                        || (this.selected_session.is_none()
+                            && this.selected_model.as_ref().is_some_and(|model| {
+                                !offered(model) && this.default_model.as_ref() != Some(model)
+                            }))
+                    {
                         this.selected_model = this.default_model.clone();
                     }
                     this.models = models;
@@ -2617,10 +2644,40 @@ impl ChatScreen {
                     this.refresh_model_catalog(cx);
                     this.refresh_thinking(cx);
                     this.read_new_task_thinking(cx);
+                } else {
+                    this.models_refreshed_at = None;
                 }
                 cx.notify();
             },
         );
+    }
+
+    /// Refresh the model list if it has not been refreshed within `max_age`
+    /// (or has not loaded yet).
+    pub(super) fn refresh_models_if_stale(
+        &mut self,
+        max_age: std::time::Duration,
+        cx: &mut Context<Self>,
+    ) {
+        if self.booting {
+            return;
+        }
+        if self.models.is_empty() {
+            if !self.models_loading {
+                self.refresh_models(cx);
+            }
+            return;
+        }
+        if self
+            .models_refreshed_at
+            .is_none_or(|at| at.elapsed() >= max_age)
+        {
+            self.refresh_models(cx);
+        }
+    }
+
+    pub(crate) fn refresh_models_on_return(&mut self, cx: &mut Context<Self>) {
+        self.refresh_models_if_stale(MODEL_RETURN_REFRESH, cx);
     }
 
     fn refresh_sessions(&self, cx: &mut Context<Self>) {

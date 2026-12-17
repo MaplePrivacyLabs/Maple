@@ -4656,3 +4656,46 @@ async fn update_task_settings_does_not_wait_on_loaded_sessions_and_completes_if_
         "host-owned commit must still broadcast SessionUpdated after caller cancellation"
     );
 }
+
+/// `model_catalog()` fetches live and refreshes the disk cache on the first
+/// call (including right after a restart), falling back to the cached catalog
+/// when offline.
+#[tokio::test]
+async fn model_catalog_refreshes_immediately_and_falls_back_to_cache_offline() {
+    let mut harness = Harness::new().await;
+    harness
+        .serve_catalog(json!({
+            "object": "list",
+            "data": [{"id": "glm-5-3"}],
+            "aliases": [],
+        }))
+        .await;
+    assert_eq!(
+        harness.handle.available_model_ids().await.unwrap(),
+        ["glm-5-3"]
+    );
+
+    // Server adds a new model; model_catalog() picks it up on the first call
+    // and updates the disk cache so available_model_ids() sees it immediately.
+    harness.restart().await;
+    harness.start().await;
+    harness
+        .serve_catalog(json!({
+            "object": "list",
+            "data": [{"id": "glm-5-3"}, {"id": "new-model"}],
+            "aliases": [],
+        }))
+        .await;
+    let catalog = harness.handle.model_catalog().await.unwrap();
+    assert_eq!(catalog.data.len(), 2);
+    assert_eq!(
+        harness.handle.available_model_ids().await.unwrap(),
+        ["glm-5-3", "new-model"]
+    );
+
+    // Offline restart: model_catalog() falls back to the cached copy.
+    harness.restart().await;
+    harness.start().await;
+    let cached = harness.handle.model_catalog().await.unwrap();
+    assert_eq!(cached.data.len(), 2);
+}

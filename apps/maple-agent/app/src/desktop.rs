@@ -1504,10 +1504,13 @@ impl MapleApp {
             chats.push(chat.clone());
         }
         chats.dedup_by_key(|chat| chat.entity_id());
-        // This runs from render; read the plans after it.
+        // This runs from render; read the plans and check models after it.
         cx.defer(move |cx| {
             for chat in chats {
-                chat.update(cx, |chat, cx| chat.refresh_plan_on_return(cx));
+                chat.update(cx, |chat, cx| {
+                    chat.refresh_plan_on_return(cx);
+                    chat.refresh_models_on_return(cx);
+                });
             }
         });
     }

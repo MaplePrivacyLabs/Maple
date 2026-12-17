@@ -802,12 +802,12 @@ impl AgentRuntime {
     }
 
     /// The catalog a thinking control is read from: the account's cached
-    /// one, which the composer's model list also shows and which refreshes
-    /// itself in the background. A model's levels rarely change, and every
-    /// selected task and model asks for them, so none of those reads waits
-    /// on the network. `None` when there is no cache and the fetch fails.
+    /// one, which the composer's model list refreshes on launch, return, and
+    /// picker open. A model's levels rarely change, and every selected task
+    /// and model asks for them, so none of those reads waits on the network
+    /// once a cache exists. `None` when there is no cache and the fetch fails.
     async fn thinking_catalog(&self) -> Option<maple_sdk::ModelCatalogResponse> {
-        super::catalog::cached_catalog(&self.host.paths, &self.user_id, &self.api).await
+        super::catalog::cached_catalog_no_wait(&self.host.paths, &self.user_id, &self.api).await
     }
 
     /// `model_id`'s levels as [`Self::pi_model`] resolves them, and the
