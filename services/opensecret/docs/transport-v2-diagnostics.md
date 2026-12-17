@@ -159,15 +159,16 @@ proof the request never reached the host.
 
 ## Operator query
 
-The `fmt` layer writes `field=value` text. In CloudWatch Logs Insights, filter
+The `fmt` layer quotes string values (`kind="request"`) and leaves numeric
+values unquoted (`inner_status=502`). In CloudWatch Logs Insights, filter
 on the target and parse the fields you need in a narrow time window. This
 query needs only `info`, never broad `DEBUG`:
 
 ```text
 fields @timestamp, @message
-| filter @message like /opensecret.transport_v2.diagnostics/
-| filter @message like /kind=request/
-| parse @message /stage=(?<stage>\S+) route=(?<route>\S+) method=(?<method>\S+) outcome=(?<outcome>\S+)/
+| filter @message like /opensecret\.transport_v2\.diagnostics/
+| filter @message like /kind="request"/
+| parse @message /stage="(?<stage>[^"]+)" route="(?<route>[^"]+)" method="(?<method>[^"]+)" outcome="(?<outcome>[^"]+)"/
 | filter stage = "admission" or stage = "envelope_decode"
 | stats count() as events by route, outcome
 | sort events desc
@@ -177,23 +178,26 @@ To separate an outer failure from a logical one in the same window:
 
 ```text
 fields @timestamp, @message
-| filter @message like /opensecret.transport_v2.diagnostics/
-| filter @message like /outcome=server_error/ or @message like /outer_status=5/
-| parse @message /stage=(?<stage>\S+) route=(?<route>\S+) method=(?<method>\S+) outcome=(?<outcome>\S+)/
+| filter @message like /opensecret\.transport_v2\.diagnostics/
+| filter @message like /kind="request"/
+| filter @message like /outcome="server_error"/ or @message like /outer_status=5[0-9]{2}\b/
+| parse @message /stage="(?<stage>[^"]+)" route="(?<route>[^"]+)" method="(?<method>[^"]+)" outcome="(?<outcome>[^"]+)"/
 | stats count() as events by stage, route, outcome
 ```
 
 For encrypted 500 fallbacks caused by response-head validation,
-filter this target for `stage=encrypted_response outcome=fallback`; the preceding
-`logical_response` event may show a different application status. Use aggregate
-counts to include fallback events suppressed by the per-key token bucket.
+filter this target for `stage="encrypted_response"` and `outcome="fallback"`.
+The preceding `logical_response` event may show a different application status.
+Use aggregate counts to include fallback events suppressed by the per-key token
+bucket.
 
-Then inspect `kind=aggregate` lines for the outcomes that sampling or the
+Then inspect `kind="aggregate"` lines for the outcomes that sampling or the
 token bucket suppressed:
 
 ```text
 fields @timestamp, @message
-| filter @message like /kind=aggregate/
+| filter @message like /opensecret\.transport_v2\.diagnostics/
+| filter @message like /kind="aggregate"/
 | filter @message like /suppressed=/
 ```
 
@@ -201,7 +205,7 @@ To summarize Sigstore release-verification reports across clients:
 
 ```text
 fields @timestamp, @message
-| filter @message like /opensecret.transport_v2.diagnostics/
+| filter @message like /opensecret\.transport_v2\.diagnostics/
 | filter @message like /kind="release_verification_aggregate"/
 | parse @message /outcome="(?<outcome>[^"]+)" source="(?<source>[^"]+)" reason="(?<reason>[^"]+)" sdk="(?<sdk>[^"]+)" app="(?<app>[^"]+)" window=(?<window>\d+) total=(?<total>\d+)/
 | stats sum(window) as reports by outcome, source, reason, sdk, app
