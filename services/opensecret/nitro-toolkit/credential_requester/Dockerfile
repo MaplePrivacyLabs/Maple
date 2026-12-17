@@ -4,10 +4,11 @@ FROM docker.io/library/python:3.13.16-slim-bookworm@sha256:5024f48ba9441d4b13a95
 # CVE-2026-13221 et al. (perl-base), CVE-2026-84782 (libssl3),
 # CVE-2026-109518 (apt), CVE-2025-6020 (pam, DLA-4941-1),
 # CVE-2026-124851 (libzstd, DLA-4946-1), CVE-2026-85091 (zlib,
-# DLA-4951-1), CVE-2026-136270 (glibc, DLA-4975-1) and CVE-2026-53613
-# (util-linux, DLA-4976-1) fixes. Keep the digest stable while requiring
-# the fixed packages from bookworm-security. The base's vulnerable apt runs this
-# install, so disable the download retries CVE-2026-109518 depends on.
+# DLA-4951-1), CVE-2026-136270 (glibc, DLA-4975-1), CVE-2026-53613
+# (util-linux, DLA-4976-1) and CVE-2026-150246 (shadow, DLA-4990-1)
+# fixes. Keep the digest stable while requiring the fixed packages from
+# bookworm-security. The base's vulnerable apt runs this install, so disable
+# the download retries CVE-2026-109518 depends on.
 RUN apt-get update \
     && apt-get install -y -o Acquire::Retries=0 --no-install-recommends --only-upgrade \
         libpcre2-8-0=10.42-1+deb12u2 \
@@ -31,6 +32,8 @@ RUN apt-get update \
         libmount1=2.38.1-5+deb12u4 \
         libsmartcols1=2.38.1-5+deb12u4 \
         libuuid1=2.38.1-5+deb12u4 \
+        login=1:4.13.1+dfsg1-0+deb12u1 \
+        passwd=1:4.13.1+dfsg1-0+deb12u1 \
     && test "$(dpkg-query -W -f='${Version}' libpcre2-8-0)" = '10.42-1+deb12u2' \
     && test "$(dpkg-query -W -f='${Version}' perl-base)" = '5.36.0-7+deb12u4' \
     && test "$(dpkg-query -W -f='${Version}' libssl3)" = '3.0.22-1~deb12u2' \
@@ -52,6 +55,8 @@ RUN apt-get update \
     && test "$(dpkg-query -W -f='${Version}' libmount1)" = '2.38.1-5+deb12u4' \
     && test "$(dpkg-query -W -f='${Version}' libsmartcols1)" = '2.38.1-5+deb12u4' \
     && test "$(dpkg-query -W -f='${Version}' libuuid1)" = '2.38.1-5+deb12u4' \
+    && test "$(dpkg-query -W -f='${Version}' login)" = '1:4.13.1+dfsg1-0+deb12u1' \
+    && test "$(dpkg-query -W -f='${Version}' passwd)" = '1:4.13.1+dfsg1-0+deb12u1' \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
