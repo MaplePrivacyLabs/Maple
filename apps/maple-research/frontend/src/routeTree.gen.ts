@@ -32,6 +32,7 @@ import { Route as SettingsApiRouteImport } from './routes/settings.api'
 import { Route as SettingsBillingRouteImport } from './routes/settings.billing'
 import { Route as SettingsDeleteAccountRouteImport } from './routes/settings.delete-account'
 import { Route as SettingsHistoryRouteImport } from './routes/settings.history'
+import { Route as SettingsInviteRouteImport } from './routes/settings.invite'
 import { Route as SettingsPreferencesRouteImport } from './routes/settings.preferences'
 import { Route as SettingsSecurityRouteImport } from './routes/settings.security'
 import { Route as SettingsTeamRouteImport } from './routes/settings.team'
@@ -162,6 +163,11 @@ const SettingsHistoryRoute = SettingsHistoryRouteImport.update({
   path: '/history',
   getParentRoute: () => SettingsRoute,
 } as any)
+const SettingsInviteRoute = SettingsInviteRouteImport.update({
+  id: '/invite',
+  path: '/invite',
+  getParentRoute: () => SettingsRoute,
+} as any)
 const SettingsPreferencesRoute = SettingsPreferencesRouteImport.update({
   id: '/preferences',
   path: '/preferences',
@@ -256,6 +262,7 @@ export interface FileRoutesByFullPath {
   '/settings/billing': typeof SettingsBillingRoute
   '/settings/delete-account': typeof SettingsDeleteAccountRoute
   '/settings/history': typeof SettingsHistoryRoute
+  '/settings/invite': typeof SettingsInviteRoute
   '/settings/preferences': typeof SettingsPreferencesRoute
   '/settings/security': typeof SettingsSecurityRoute
   '/settings/team': typeof SettingsTeamRouteWithChildren
@@ -293,6 +300,7 @@ export interface FileRoutesByTo {
   '/settings/billing': typeof SettingsBillingRoute
   '/settings/delete-account': typeof SettingsDeleteAccountRoute
   '/settings/history': typeof SettingsHistoryRoute
+  '/settings/invite': typeof SettingsInviteRoute
   '/settings/preferences': typeof SettingsPreferencesRoute
   '/settings/security': typeof SettingsSecurityRoute
   '/settings/usage': typeof SettingsUsageRoute
@@ -331,6 +339,7 @@ export interface FileRoutesById {
   '/settings/billing': typeof SettingsBillingRoute
   '/settings/delete-account': typeof SettingsDeleteAccountRoute
   '/settings/history': typeof SettingsHistoryRoute
+  '/settings/invite': typeof SettingsInviteRoute
   '/settings/preferences': typeof SettingsPreferencesRoute
   '/settings/security': typeof SettingsSecurityRoute
   '/settings/team': typeof SettingsTeamRouteWithChildren
@@ -372,6 +381,7 @@ export interface FileRouteTypes {
     | '/settings/billing'
     | '/settings/delete-account'
     | '/settings/history'
+    | '/settings/invite'
     | '/settings/preferences'
     | '/settings/security'
     | '/settings/team'
@@ -409,6 +419,7 @@ export interface FileRouteTypes {
     | '/settings/billing'
     | '/settings/delete-account'
     | '/settings/history'
+    | '/settings/invite'
     | '/settings/preferences'
     | '/settings/security'
     | '/settings/usage'
@@ -446,6 +457,7 @@ export interface FileRouteTypes {
     | '/settings/billing'
     | '/settings/delete-account'
     | '/settings/history'
+    | '/settings/invite'
     | '/settings/preferences'
     | '/settings/security'
     | '/settings/team'
@@ -647,6 +659,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsHistoryRouteImport
       parentRoute: typeof SettingsRoute
     }
+    '/settings/invite': {
+      id: '/settings/invite'
+      path: '/invite'
+      fullPath: '/settings/invite'
+      preLoaderRoute: typeof SettingsInviteRouteImport
+      parentRoute: typeof SettingsRoute
+    }
     '/settings/preferences': {
       id: '/settings/preferences'
       path: '/preferences'
@@ -811,6 +830,7 @@ interface SettingsRouteChildren {
   SettingsBillingRoute: typeof SettingsBillingRoute
   SettingsDeleteAccountRoute: typeof SettingsDeleteAccountRoute
   SettingsHistoryRoute: typeof SettingsHistoryRoute
+  SettingsInviteRoute: typeof SettingsInviteRoute
   SettingsPreferencesRoute: typeof SettingsPreferencesRoute
   SettingsSecurityRoute: typeof SettingsSecurityRoute
   SettingsTeamRoute: typeof SettingsTeamRouteWithChildren
@@ -825,6 +845,7 @@ const SettingsRouteChildren: SettingsRouteChildren = {
   SettingsBillingRoute: SettingsBillingRoute,
   SettingsDeleteAccountRoute: SettingsDeleteAccountRoute,
   SettingsHistoryRoute: SettingsHistoryRoute,
+  SettingsInviteRoute: SettingsInviteRoute,
   SettingsPreferencesRoute: SettingsPreferencesRoute,
   SettingsSecurityRoute: SettingsSecurityRoute,
   SettingsTeamRoute: SettingsTeamRouteWithChildren,

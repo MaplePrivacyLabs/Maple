@@ -302,3 +302,10 @@ export function isTauriMobile(): boolean {
   }
   return platformInfo.isTauriMobile;
 }
+
+/**
+ * True only in web browsers (excludes native iOS/Android and Desktop Tauri).
+ */
+export function isWebReferralsSurface(): boolean {
+  return platformInfo?.isWeb ?? false;
+}

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { OpenSecretContextType } from "@mapleai/sdk";
 import {
   fetchReferral,
+  formatDiscountPercent,
   postCheckoutVoucher,
   postReferralClaim,
   postReferralCode,
@@ -40,6 +41,16 @@ describe("resolveReferralsApiOrigin", () => {
         VITE_MAPLE_BILLING_API_URL: "https://billing-dev.opensecret.cloud/"
       })
     ).toBe("https://referrals-dev.maple.ai");
+  });
+});
+
+describe("formatDiscountPercent", () => {
+  test("formats integers and decimals, and returns null without a discount", () => {
+    expect(formatDiscountPercent(20)).toBe("20%");
+    expect(formatDiscountPercent(15.5)).toBe("15.5%");
+    expect(formatDiscountPercent(0)).toBeNull();
+    expect(formatDiscountPercent(null)).toBeNull();
+    expect(formatDiscountPercent(undefined)).toBeNull();
   });
 });
 
