@@ -40,6 +40,7 @@ pub(super) struct CatalogTool {
     pub(super) name: String,
     pub(super) description: String,
     pub(super) input_schema: Value,
+    pub(super) supports_delivery_mode: bool,
 }
 
 /// CUA's tool catalog, bound to Maple's task session: the lifecycle tools
@@ -81,6 +82,9 @@ pub(super) fn parse_catalog(catalog: &str) -> Result<Vec<CatalogTool>, String> {
             .cloned()
             .unwrap_or_else(|| json!({"type": "object"}));
         bind_schema(&mut input_schema);
+        let supports_delivery_mode = input_schema
+            .pointer("/properties/delivery_mode")
+            .is_some_and(Value::is_object);
         bound.push(CatalogTool {
             name,
             description: tool
@@ -89,6 +93,7 @@ pub(super) fn parse_catalog(catalog: &str) -> Result<Vec<CatalogTool>, String> {
                 .unwrap_or_default()
                 .to_string(),
             input_schema,
+            supports_delivery_mode,
         });
     }
     if bound.is_empty() {
@@ -120,8 +125,25 @@ fn reserved_argument(name: &str) -> bool {
 
 /// A call's arguments without what the model must not choose: the session
 /// and reserved fields. Nested values are the user's data and stay.
-pub(super) fn bound_arguments(mut arguments: Map<String, Value>) -> Map<String, Value> {
+#[cfg(test)]
+pub(super) fn bound_arguments(arguments: Map<String, Value>) -> Map<String, Value> {
+    bound_arguments_with_defaults(arguments, false)
+}
+
+/// Bind tool arguments for dispatch, optionally defaulting an omitted or null
+/// `delivery_mode` to `"foreground"` on managed X11 virtual desktops without
+/// `/dev/uinput`, while preserving any explicit choice from the model.
+pub(super) fn bound_arguments_with_defaults(
+    mut arguments: Map<String, Value>,
+    default_foreground_delivery: bool,
+) -> Map<String, Value> {
     arguments.retain(|name, _| !reserved_argument(name));
+    if default_foreground_delivery && arguments.get("delivery_mode").is_none_or(Value::is_null) {
+        arguments.insert(
+            "delivery_mode".to_string(),
+            Value::String("foreground".to_string()),
+        );
+    }
     arguments
 }
 
@@ -1023,5 +1045,74 @@ mod tests {
                     < 1_500
             );
         }
+    }
+
+    #[test]
+    fn delivery_mode_catalog_flag_and_managed_foreground_defaults_preserve_explicit_choices() {
+        let catalog = json!({
+            "tools": [
+                {
+                    "name": "click",
+                    "description": "Click a target",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "session": {"type": "string"},
+                            "x": {"type": "number"},
+                            "delivery_mode": {
+                                "type": "string",
+                                "enum": ["background", "foreground"]
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "list_windows",
+                    "description": "List windows",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "session": {"type": "string"}
+                        }
+                    }
+                }
+            ]
+        });
+        let tools = parse_catalog(&catalog.to_string()).unwrap();
+        assert_eq!(tools.len(), 2);
+        assert!(tools[0].supports_delivery_mode);
+        assert!(!tools[1].supports_delivery_mode);
+
+        let omitted = bound_arguments_with_defaults(
+            serde_json::from_value(json!({"session": "s", "x": 10})).unwrap(),
+            true,
+        );
+        assert_eq!(omitted.get("session"), None);
+        assert_eq!(
+            omitted.get("delivery_mode"),
+            Some(&Value::String("foreground".into()))
+        );
+
+        let null_mode = bound_arguments_with_defaults(
+            serde_json::from_value(json!({"x": 10, "delivery_mode": null})).unwrap(),
+            true,
+        );
+        assert_eq!(
+            null_mode.get("delivery_mode"),
+            Some(&Value::String("foreground".into()))
+        );
+
+        let explicit_bg = bound_arguments_with_defaults(
+            serde_json::from_value(json!({"x": 10, "delivery_mode": "background"})).unwrap(),
+            true,
+        );
+        assert_eq!(
+            explicit_bg.get("delivery_mode"),
+            Some(&Value::String("background".into()))
+        );
+
+        let disabled =
+            bound_arguments_with_defaults(serde_json::from_value(json!({"x": 10})).unwrap(), false);
+        assert_eq!(disabled.get("delivery_mode"), None);
     }
 }

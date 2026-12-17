@@ -14,7 +14,8 @@ use crate::remote::manager::Manager as RemoteManager;
 use maple_agent::sandbox::bootstrap::{
     BootstrapConfig, GuestLayout, build_deliver_grant_script_with_layout,
     build_ensure_unit_and_start_script, build_graceful_drain_script, build_install_script,
-    build_prepare_managed_auth_script_with_layout, build_restart_host_service_script,
+    build_prepare_managed_auth_script_with_layout, build_reconcile_units_script,
+    build_restart_host_service_script_with_layout,
 };
 use maple_agent::sandbox::exe_dev::{
     ExeDevCredential, ExeDevProvider, SECURITY_SETTINGS_URL, exe_dev_capabilities,
@@ -1379,14 +1380,31 @@ impl Manager {
                         layout,
                         self.sandbox_api_url().as_deref(),
                     )?;
-                    let _ = active_provider
+                    match active_provider
                         .exec_guest_pinned(
                             &req.resource_key,
                             Some(expected_instance),
                             &ensure,
                             DRAIN_TIMEOUT,
                         )
-                        .await;
+                        .await
+                    {
+                        Ok(out) if out.exit_code != 0 => {
+                            log::warn!(
+                                "Tinfoil Start unit reconciliation exited {} for {}: {}",
+                                out.exit_code,
+                                req.resource_key,
+                                summarize_stderr(&out.stderr, &out.stdout)
+                            );
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "Tinfoil Start unit reconciliation failed for {}: {err}",
+                                req.resource_key
+                            );
+                        }
+                        Ok(_) => {}
+                    }
                 }
                 Ok(SandboxActionResult {
                     action: req.action,
@@ -1443,14 +1461,31 @@ impl Manager {
                 res?;
                 let ensure =
                     build_ensure_unit_and_start_script(layout, self.sandbox_api_url().as_deref())?;
-                let _ = active_provider
+                match active_provider
                     .exec_guest_pinned(
                         &req.resource_key,
                         Some(expected_instance),
                         &ensure,
                         DRAIN_TIMEOUT,
                     )
-                    .await;
+                    .await
+                {
+                    Ok(out) if out.exit_code != 0 => {
+                        log::warn!(
+                            "Tinfoil Unlock unit reconciliation exited {} for {}: {}",
+                            out.exit_code,
+                            req.resource_key,
+                            summarize_stderr(&out.stderr, &out.stdout)
+                        );
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "Tinfoil Unlock unit reconciliation failed for {}: {err}",
+                            req.resource_key
+                        );
+                    }
+                    Ok(_) => {}
+                }
                 Ok(SandboxActionResult {
                     action: req.action,
                     resource_key: req.resource_key,
@@ -1520,14 +1555,31 @@ impl Manager {
                         layout,
                         self.sandbox_api_url().as_deref(),
                     )?;
-                    let _ = active_provider
+                    match active_provider
                         .exec_guest_pinned(
                             &req.resource_key,
                             Some(expected_instance),
                             &ensure,
                             DRAIN_TIMEOUT,
                         )
-                        .await;
+                        .await
+                    {
+                        Ok(out) if out.exit_code != 0 => {
+                            log::warn!(
+                                "Tinfoil Restart unit reconciliation exited {} for {}: {}",
+                                out.exit_code,
+                                req.resource_key,
+                                summarize_stderr(&out.stderr, &out.stdout)
+                            );
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "Tinfoil Restart unit reconciliation failed for {}: {err}",
+                                req.resource_key
+                            );
+                        }
+                        Ok(_) => {}
+                    }
                 }
                 Ok(SandboxActionResult {
                     action: req.action,
@@ -1572,7 +1624,7 @@ impl Manager {
                         summarize_stderr(&out.stderr, &out.stdout)
                     ));
                 }
-                let restart_unit = build_restart_host_service_script();
+                let restart_unit = build_restart_host_service_script_with_layout(layout);
                 let start_out = active_provider
                     .exec_guest_pinned(
                         &req.resource_key,
@@ -1647,6 +1699,24 @@ impl Manager {
                             "Could not install Maple Work inside the cloud computer (exit {}): {}",
                             install_out.exit_code,
                             summarize_stderr(&install_out.stderr, &install_out.stdout)
+                        ));
+                    }
+                } else {
+                    let reconcile_script =
+                        build_reconcile_units_script(layout, api_url.as_deref())?;
+                    let reconcile_out = active_provider
+                        .exec_guest_pinned(
+                            &req.resource_key,
+                            saved_instance_id.as_deref(),
+                            &reconcile_script,
+                            DRAIN_TIMEOUT,
+                        )
+                        .await?;
+                    if reconcile_out.exit_code != 0 {
+                        return Err(format!(
+                            "Could not update Maple Work service units inside the cloud computer (exit {}): {}",
+                            reconcile_out.exit_code,
+                            summarize_stderr(&reconcile_out.stderr, &reconcile_out.stdout)
                         ));
                     }
                 }
@@ -3019,7 +3089,58 @@ sudo systemctl daemon-reload
         );
 
         let body_result: Result<(), String> = async {
-            // Step 4: Live encrypted Iroh RPC to the Bunker.
+            let saved_instance_id = store
+                .sandbox_provider_resource(
+                    account,
+                    SandboxProviderKind::TinfoilBunker,
+                    &container_id,
+                )
+                .map_err(|e| format!("store read failed: {e}"))?
+                .and_then(|row| {
+                    serde_json::from_value::<TinfoilBunkerMetadata>(row.metadata).ok()
+                })
+                .map(|m| m.instance_id)
+                .ok_or("Missing pinned SANDBOX_INSTANCE_ID after Tinfoil create")?;
+
+            let desktop_probe_script = r#"set -euo pipefail
+systemctl is-active --quiet maple-sandbox-desktop.service
+systemctl is-active --quiet maple-work-host.service
+MAIN_PID="$(systemctl show -p MainPID --value maple-work-host.service)"
+test "$MAIN_PID" -gt 1
+python3 - "$MAIN_PID" <<'PY'
+import os, subprocess, sys
+
+pid = int(sys.argv[1])
+with open(f"/proc/{pid}/environ", "rb") as f:
+    env = dict(
+        item.split(b"=", 1)
+        for item in f.read().split(b"\0")
+        if b"=" in item
+    )
+def get(k):
+    return env.get(k.encode(), b"").decode("utf-8", "replace")
+
+assert get("MAPLE_MANAGED_X11_DESKTOP") == "1", f"missing MAPLE_MANAGED_X11_DESKTOP: {get('MAPLE_MANAGED_X11_DESKTOP')!r}"
+assert get("DISPLAY").startswith(":"), f"bad DISPLAY: {get('DISPLAY')!r}"
+assert os.path.isfile(get("XAUTHORITY")), f"missing XAUTHORITY file: {get('XAUTHORITY')!r}"
+assert get("DBUS_SESSION_BUS_ADDRESS").startswith("unix:"), f"bad DBUS: {get('DBUS_SESSION_BUS_ADDRESS')!r}"
+assert "/run/user/" not in get("DBUS_SESSION_BUS_ADDRESS"), f"unexpected systemd user bus: {get('DBUS_SESSION_BUS_ADDRESS')!r}"
+assert get("XDG_RUNTIME_DIR") == "/run/maple-work-host", f"bad XDG_RUNTIME_DIR: {get('XDG_RUNTIME_DIR')!r}"
+assert get("FONTCONFIG_FILE"), "missing FONTCONFIG_FILE"
+assert b"LD_LIBRARY_PATH" not in env, f"LD_LIBRARY_PATH leaked: {get('LD_LIBRARY_PATH')!r}"
+assert b"WAYLAND_DISPLAY" not in env, f"WAYLAND_DISPLAY leaked: {get('WAYLAND_DISPLAY')!r}"
+
+probe_env = {
+    "DISPLAY": get("DISPLAY"),
+    "XAUTHORITY": get("XAUTHORITY"),
+    "PATH": get("PATH"),
+}
+subprocess.run(["xdpyinfo"], env=probe_env, check=True, stdout=subprocess.DEVNULL)
+print(f"desktop-ok pid={pid} display={get('DISPLAY')} dbus={get('DBUS_SESSION_BUS_ADDRESS')}")
+PY
+"#;
+
+            // Step 4: Live encrypted Iroh RPC to the Bunker + verify supervised desktop env.
             let peer_info = remote
                 .dispatch(Request {
                     id: 1,
@@ -3030,6 +3151,27 @@ sudo systemctl daemon-reload
                 .await
                 .map_err(|e| format!("remote_peer_info failed: {e}"))?;
             eprintln!("[tf-qual 4/7] Live Iroh RPC remote_peer_info OK: {peer_info}");
+
+            let probe_out = provider
+                .exec_guest_pinned(
+                    &container_id,
+                    &saved_instance_id,
+                    desktop_probe_script,
+                    DRAIN_TIMEOUT,
+                )
+                .await
+                .map_err(|e| format!("desktop env probe SSH failed: {e}"))?;
+            if probe_out.exit_code != 0 {
+                return Err(format!(
+                    "desktop env probe failed (exit {}): {}",
+                    probe_out.exit_code,
+                    summarize_stderr(&probe_out.stderr, &probe_out.stdout)
+                ));
+            }
+            eprintln!(
+                "[tf-qual 4b/7] Supervised desktop + host env verified: {}",
+                probe_out.stdout.trim()
+            );
 
             // Step 5: Stop -> list() while stopped (verify B-02 key retention!) -> Start + auto-re-attest + auto-unlock -> verify Iroh reconnects.
             manager
@@ -3093,6 +3235,26 @@ sudo systemctl daemon-reload
                 );
             }
             eprintln!("[tf-qual 5/7] Stop -> Start + re-attest + re-unlock + Iroh reconnect OK");
+            let post_start_probe = provider
+                .exec_guest_pinned(
+                    &container_id,
+                    &saved_instance_id,
+                    desktop_probe_script,
+                    DRAIN_TIMEOUT,
+                )
+                .await
+                .map_err(|e| format!("post-Start desktop env probe SSH failed: {e}"))?;
+            if post_start_probe.exit_code != 0 {
+                return Err(format!(
+                    "post-Start desktop env probe failed (exit {}): {}",
+                    post_start_probe.exit_code,
+                    summarize_stderr(&post_start_probe.stderr, &post_start_probe.stdout)
+                ));
+            }
+            eprintln!(
+                "[tf-qual 5b/7] Post-Start desktop + host env verified: {}",
+                post_start_probe.stdout.trim()
+            );
 
             // Step 6: 4-item encrypted recovery export check + Revoke/Reauthorize check.
             let exported = manager.tinfoil_export_recovery("qual-recovery-pass-42")?;
@@ -3150,6 +3312,26 @@ sudo systemctl daemon-reload
             eprintln!(
                 "[tf-qual 6/7] 4-item recovery export ({} bunker) + Revoke -> Reauthorize (same endpoint) OK",
                 exported.bunker_count
+            );
+            let post_reauth_probe = provider
+                .exec_guest_pinned(
+                    &container_id,
+                    &saved_instance_id,
+                    desktop_probe_script,
+                    DRAIN_TIMEOUT,
+                )
+                .await
+                .map_err(|e| format!("post-Reauthorize desktop env probe SSH failed: {e}"))?;
+            if post_reauth_probe.exit_code != 0 {
+                return Err(format!(
+                    "post-Reauthorize desktop env probe failed (exit {}): {}",
+                    post_reauth_probe.exit_code,
+                    summarize_stderr(&post_reauth_probe.stderr, &post_reauth_probe.stdout)
+                ));
+            }
+            eprintln!(
+                "[tf-qual 6b/7] Post-Reauthorize desktop + host env verified: {}",
+                post_reauth_probe.stdout.trim()
             );
 
             Ok(())

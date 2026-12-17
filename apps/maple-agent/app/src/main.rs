@@ -193,7 +193,14 @@ enum RemoteCommand {
 }
 
 fn run_remote(command: RemoteCommand) -> Result<(), String> {
-    let backend = AgentBackend::new(configured_api_url(), String::new())?;
+    let no_autostart = std::env::var("MAPLE_HOST_NO_AUTOSTART")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+    let backend = if no_autostart {
+        AgentBackend::connect_existing(configured_api_url())?
+    } else {
+        AgentBackend::new(configured_api_url(), String::new())?
+    };
     require_open_cli(&backend)?;
     let (method, params) = match command {
         RemoteCommand::Status => ("remote_status", serde_json::json!([])),
