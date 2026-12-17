@@ -11,6 +11,7 @@ import { Loader2, Check, AlertTriangle, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { VerificationModal } from "@/components/VerificationModal";
+import { RedeemInvitePointer } from "@/components/billing/RedeemInvitePointer";
 import { isIOS } from "@/utils/platform";
 
 type RedeemSearchParams = {
@@ -453,6 +454,7 @@ function RedeemPage() {
                   </button>
                 </p>
               )}
+              <RedeemInvitePointer />
             </div>
           </div>
 
