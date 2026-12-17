@@ -28,6 +28,11 @@ const MODEL_CATALOG_TTL_MS: u128 = 5 * 60 * 1000;
 /// networks fall back promptly instead of stalling model discovery.
 const MODEL_CATALOG_FETCH_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// After a failed/timed-out live refresh, serve any cached catalog without
+/// immediately retrying on back-to-back calls (e.g. startup `model_catalog`
+/// followed by `available_model_ids`).
+const MODEL_CATALOG_FAILURE_BACKOFF: Duration = Duration::from_secs(30);
+
 const MODEL_CATALOG_CACHE_KEY: &str = "cache.model_catalog";
 
 /// The model the user last picked in the composer. Kept apart from
@@ -84,30 +89,26 @@ async fn fetch_and_cache_catalog(
     api: &Arc<MapleApiSession>,
     fallback: Option<maple_sdk::ModelCatalogResponse>,
 ) -> Option<maple_sdk::ModelCatalogResponse> {
-    let fetched = if fallback.is_some() {
-        match tokio::time::timeout(MODEL_CATALOG_FETCH_TIMEOUT, api.model_catalog()).await {
-            Ok(result) => result,
-            Err(_) => Err("request timed out".to_string()),
-        }
-    } else {
-        api.model_catalog().await
-    };
-    match fetched {
+    let timeout = fallback.is_some().then_some(MODEL_CATALOG_FETCH_TIMEOUT);
+    match api.model_catalog_with_timeout(timeout).await {
         Ok(catalog) => {
+            api.clear_catalog_fetch_failed();
             if let Some(cache) = cache {
                 write_model_catalog(cache, catalog.clone()).await;
             }
             Some(catalog)
         }
         Err(error) => {
+            api.note_catalog_fetch_failed();
             log::warn!("Failed to fetch the Maple Work model catalog: {error}");
             fallback
         }
     }
 }
 
-/// The account's catalog: from a fresh cache, or fetched live when missing or
-/// stale (falling back to any stale cached copy on error/timeout).
+/// The account's catalog: from a fresh cache (or any cached copy right after a
+/// failed refresh), or fetched live when missing or stale (falling back to any
+/// stale cached copy on error/timeout).
 pub(super) async fn cached_catalog(
     paths: &AgentPathLayout,
     user_id: &str,
@@ -116,11 +117,26 @@ pub(super) async fn cached_catalog(
     let cache = cache_handle(paths, user_id);
     let cached = read_cached_catalog(&cache).await;
     if let Some(record) = &cached
-        && is_fresh(record.fetched_at_ms)
+        && (is_fresh(record.fetched_at_ms)
+            || api.catalog_fetch_recently_failed(MODEL_CATALOG_FAILURE_BACKOFF))
     {
         return Some(record.catalog.clone());
     }
     fetch_and_cache_catalog(cache, api, cached.map(|record| record.catalog)).await
+}
+
+/// Read the account's persisted catalog without waiting on the network when
+/// any cached copy exists; fetches only when no cache exists yet.
+pub(super) async fn cached_catalog_no_wait(
+    paths: &AgentPathLayout,
+    user_id: &str,
+    api: &Arc<MapleApiSession>,
+) -> Option<maple_sdk::ModelCatalogResponse> {
+    let cache = cache_handle(paths, user_id);
+    if let Some(record) = read_cached_catalog(&cache).await {
+        return Some(record.catalog);
+    }
+    fetch_and_cache_catalog(cache, api, None).await
 }
 
 async fn write_model_catalog(

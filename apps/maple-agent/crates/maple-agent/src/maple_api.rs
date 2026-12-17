@@ -295,6 +295,9 @@ pub struct MapleApiSession {
     session_id: String,
     event_sink: Arc<dyn MapleApiAuthEventSink>,
     inner: RwLock<MapleApiSessionInner>,
+    /// Timestamp of the last failed/timed-out model catalog fetch, used to
+    /// avoid back-to-back stalls when offline.
+    catalog_fetch_failed_at: std::sync::Mutex<Option<std::time::Instant>>,
     /// A model catalog a test serves in place of the backend's.
     #[cfg(test)]
     test_catalog: std::sync::Mutex<Option<maple_sdk::ModelCatalogResponse>>,
@@ -352,6 +355,7 @@ impl MapleApiSession {
                     client,
                 },
             }),
+            catalog_fetch_failed_at: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_catalog: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -764,7 +768,35 @@ impl MapleApiSession {
         snapshot.client.logout().await.map_err(map_account_error)
     }
 
+    pub(crate) fn note_catalog_fetch_failed(&self) {
+        *self
+            .catalog_fetch_failed_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::time::Instant::now());
+    }
+
+    pub(crate) fn clear_catalog_fetch_failed(&self) {
+        *self
+            .catalog_fetch_failed_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    pub(crate) fn catalog_fetch_recently_failed(&self, backoff: std::time::Duration) -> bool {
+        self.catalog_fetch_failed_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some_and(|at| at.elapsed() < backoff)
+    }
+
     pub(crate) async fn model_catalog(&self) -> Result<maple_sdk::ModelCatalogResponse, String> {
+        self.model_catalog_with_timeout(None).await
+    }
+
+    pub(crate) async fn model_catalog_with_timeout(
+        &self,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<maple_sdk::ModelCatalogResponse, String> {
         #[cfg(test)]
         {
             let gate = self
@@ -773,7 +805,13 @@ impl MapleApiSession {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
             if let Some(gate) = gate {
-                let _ = gate.acquire().await;
+                if let Some(limit) = timeout {
+                    if tokio::time::timeout(limit, gate.acquire()).await.is_err() {
+                        return Err("request timed out".to_string());
+                    }
+                } else {
+                    let _ = gate.acquire().await;
+                }
             }
         }
         #[cfg(test)]
@@ -786,7 +824,18 @@ impl MapleApiSession {
             return Ok(catalog);
         }
         let snapshot = self.client_snapshot().await?;
-        let response = snapshot.client.get_model_catalog().await;
+        let response = match timeout {
+            Some(limit) => {
+                match tokio::time::timeout(limit, snapshot.client.get_model_catalog()).await {
+                    Ok(response) => response,
+                    Err(_) => {
+                        let _ = self.record_refresh(&snapshot).await;
+                        return Err("request timed out".to_string());
+                    }
+                }
+            }
+            None => snapshot.client.get_model_catalog().await,
+        };
         self.finish_sdk_response(&snapshot, response, map_sdk_error)
             .await
     }
