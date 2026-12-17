@@ -25,7 +25,7 @@ AGENT_PR = {"agent-lint", "agent-test", "agent-macos", "agent-windows"}
 AGENT_PUSH = AGENT_PR | {"agent-full-linux", "agent-full-macos"}
 AGENT_PACKAGE = {"agent-package-linux", "agent-package-macos"}
 # What opensecret_change_detection.py's "all checks" selects in ci.yml (deps-opensecret follows its manifests).
-OPENSECRET_ALL = {"os-rust", "os-sdk-e2e", "os-flake-check", "os-helpers", "os-eif"}
+OPENSECRET_ALL = {"os-rust", "os-recovery-smoke", "os-sdk-e2e", "os-flake-check", "os-helpers", "os-eif"}
 DEPS = {"deps-research", "deps-sdk", "deps-proxy", "deps-opensecret"}
 SHA_A, SHA_B = "a" * 40, "b" * 40
 HOOK = list(dict.fromkeys(lane.hook for lane in lanes.LANES if lane.hook))
@@ -615,9 +615,10 @@ class OpenSecretLaneTests(unittest.TestCase):
     def test_the_opensecret_selector_routes_each_lane(self):
         backend = "services/opensecret/"
         for path, pr, push in (
-            (backend + "src/main.rs", {"os-rust", "os-sdk-e2e", "os-flake-check", "os-eif"},
-             {"os-rust", "os-sdk-e2e", "os-flake-check"}),
-            (backend + "migrations/2026/up.sql", {"os-rust", "os-sdk-e2e"}, {"os-rust", "os-sdk-e2e"}),
+            (backend + "src/main.rs", {"os-rust", "os-recovery-smoke", "os-sdk-e2e", "os-flake-check", "os-eif"},
+             {"os-rust", "os-recovery-smoke", "os-sdk-e2e", "os-flake-check"}),
+            (backend + "migrations/2026/up.sql", {"os-rust", "os-recovery-smoke", "os-sdk-e2e"},
+             {"os-rust", "os-recovery-smoke", "os-sdk-e2e"}),
             (backend + "deny.toml", {"deps-opensecret"}, {"deps-opensecret"}),
             (backend + "nitro-toolkit/logging/Dockerfile", {"os-helpers"}, {"os-helpers"}),
             (backend + "nix/kernel-upstream.nix", {"os-flake-check", "os-eif"}, {"os-flake-check"}),
@@ -641,6 +642,10 @@ class OpenSecretLaneTests(unittest.TestCase):
                 self.assertEqual(selected([path]), pr)
                 self.assertEqual(selected([path], PUSH), push)
 
+    def test_recovery_smoke_does_not_run_for_agent_only_changes(self):
+        path = "apps/maple-agent/crates/maple-agent/src/agent/tools/python.rs"
+        self.assertNotIn("os-recovery-smoke", selected([path]))
+
     def test_an_approval_edit_anywhere_in_the_diff_drops_the_candidate(self):
         runtime, approval = "services/opensecret/src/main.rs", "services/opensecret/pcrProdHistory.json"
         self.assertIn("os-eif", selected([runtime]))
@@ -656,7 +661,8 @@ class OpenSecretLaneTests(unittest.TestCase):
     def test_eif_builder_and_checkout(self):
         entries = {e["id"]: e for e in json.loads(plan.outputs(dict.fromkeys(ACTIVE, ["x"]))["nix"])}
         checkout = {lane: (entry["submodules"], entry["fetch_depth"], entry["filter"]) for lane, entry in entries.items()}
-        for lane in ("os-rust", "os-flake-check", "deps-opensecret"):  # Nix needs revCount: blobless full history
+        # Nix needs revCount: blobless full history.
+        for lane in ("os-rust", "os-recovery-smoke", "os-flake-check", "deps-opensecret"):
             self.assertEqual(checkout[lane], ("recursive", 0, "blob:none"))
         self.assertEqual(checkout["os-pcr"], ("false", 1, ""))
         self.assertEqual(checkout["repo"], ("false", 1, ""))

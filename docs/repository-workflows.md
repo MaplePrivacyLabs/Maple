@@ -203,7 +203,8 @@ installed upgrade, visible GUI or paired remote upgrade.
 
 ## OpenSecret checks
 
-`ci.yml` runs `os-rust`, `os-flake-check` (the component flake's checks),
+`ci.yml` runs `os-rust`, `os-recovery-smoke` (encrypted account recovery
+against a disposable PostgreSQL cluster), `os-flake-check` (the component flake's checks),
 `os-helpers` (the parent helper images; their vulnerability scan is the
 `os-helpers-scan` lane, which runs nightly, with the `ci:scan` label, and
 again when an image is built for deployment), `deps-opensecret` (when its

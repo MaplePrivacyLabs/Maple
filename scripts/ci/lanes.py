@@ -236,6 +236,8 @@ OPENSECRET = (OPENSECRET_HOME, "sdk/test/**", ".gitmodules",
 OPENSECRET_SHELL = "./services/opensecret?submodules=1#ci"
 OPENSECRET_ENV = (("OPENSECRET_DEV_POSTGRES", "0"), ("OPENSECRET_DEV_ENV", "0"), ("OPENSECRET_DEV_CONTAINERS", "0"),
                   ("RUSTFLAGS", "-D warnings"))
+OPENSECRET_CACHE_FILES = tuple(
+    "services/opensecret/" + name for name in ("rust-toolchain.toml", "flake.lock"))
 # Every FlakeHub EIF builder runs on opensecret-eif-release.yml's runner class (test_contracts C5).
 EIF_BUILDER = Runner("blacksmith-16vcpu-ubuntu-2404-arm")
 
@@ -451,9 +453,12 @@ LANES: Tuple[Lane, ...] = (
     Lane("os-rust", (), opensecret="rust", flake=OPENSECRET_SHELL, workdir="services/opensecret",
          run="cargo fmt --all -- --check && cargo clippy --locked --all-targets --all-features -- -D warnings"
              " && cargo test --locked --all-features",
-         cache="os-rust", workspaces="services/opensecret -> target", cache_files=tuple(
-             "services/opensecret/" + name for name in ("rust-toolchain.toml", "flake.lock")),
+         cache="os-rust", workspaces="services/opensecret -> target", cache_files=OPENSECRET_CACHE_FILES,
          submodules=True, timeout=30, env=OPENSECRET_ENV, hook="opensecret"),
+    Lane("os-recovery-smoke", (), opensecret="rust", flake=OPENSECRET_SHELL, workdir="services/opensecret",
+         run="bash scripts/test-recovery-flow.sh --in-shell",
+         cache="os-recovery-smoke", workspaces="services/opensecret -> target", cache_files=OPENSECRET_CACHE_FILES,
+         submodules=True, timeout=30, env=OPENSECRET_ENV),
     Lane("os-sdk-e2e", ("scripts/ci/opensecret-sdk-e2e.sh",), opensecret="integration", job="os-sdk-e2e",
          run="./scripts/ci/opensecret-sdk-e2e.sh", timeout=45),
     # The component flake's checks.

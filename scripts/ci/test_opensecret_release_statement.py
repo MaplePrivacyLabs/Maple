@@ -56,9 +56,11 @@ def sha256_hex(data):
 
 
 def git(*arguments, cwd):
+    env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    # Git also reads the default per-user ignore file without global config.
     return subprocess.run(["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
-                           "-c", "commit.gpgsign=false", *arguments],
-                          cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+                           "-c", "commit.gpgsign=false", "-c", f"core.excludesFile={os.devnull}", *arguments],
+                          cwd=cwd, env=env, check=True, capture_output=True, text=True).stdout.strip()
 
 
 # --- Bundles ----------------------------------------------------------------

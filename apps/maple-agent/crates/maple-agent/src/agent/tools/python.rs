@@ -23,7 +23,7 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use maple_code_mode::{
-    EmbeddedPython, Error, Holder, LaunchSpec, MAX_SOURCE_BYTES, MAX_WORKERS, Outcome,
+    Config, EmbeddedPython, Error, Holder, LaunchSpec, MAX_SOURCE_BYTES, MAX_WORKERS, Outcome,
     OutcomeStatus, PYTHON_VERSION, PackagedPython, ResetOutcome, Runtime, TaskHandle, WorkerPhase,
 };
 use pi_agent_core::{AgentTool, AgentToolResult, ToolError, ToolExecutionMode, ToolInvocation};
@@ -51,6 +51,12 @@ pub(crate) const SWITCHED_OFF_REASON: &str =
 pub(crate) const PROJECT_REMOVED_REASON: &str =
     "Python state was discarded when this task's project was archived or removed";
 const UNLOADED_REASON: &str = "This task was unloaded";
+
+/// How long the tests wait for a worker's ready handshake. Test machines run
+/// many builds at once, so a worker can take far longer than the app's
+/// default to start without anything being wrong.
+#[cfg(test)]
+const TEST_STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 type Cleanup = Pin<Box<dyn Future<Output = Result<ResetOutcome, Error>> + Send + 'static>>;
 
@@ -164,7 +170,7 @@ impl PythonWorkers {
                 }
             },
         };
-        Some(Self::with_bundle(python))
+        Some(Self::with_bundle(python, Config::default()))
     }
 
     /// Whether this executable has the bundled CPython the `python` tool
@@ -175,12 +181,16 @@ impl PythonWorkers {
 
     #[cfg(test)]
     pub(crate) fn new(python: PackagedPython) -> Arc<Self> {
-        Self::with_bundle(Bundle::Installed(python))
+        let config = Config {
+            startup_timeout: TEST_STARTUP_TIMEOUT,
+            ..Config::default()
+        };
+        Self::with_bundle(Bundle::Installed(python), config)
     }
 
-    fn with_bundle(python: Bundle) -> Arc<Self> {
+    fn with_bundle(python: Bundle, config: Config) -> Arc<Self> {
         Arc::new(Self {
-            runtime: Runtime::new(Default::default()),
+            runtime: Runtime::new(config),
             python,
             tasks: Mutex::default(),
         })
@@ -805,7 +815,8 @@ mod tests {
     }
 
     /// Starts a call that waits for the file `gate` and returns `marker`,
-    /// once the runtime has admitted its cell.
+    /// once the runtime has admitted its cell. Admission includes starting a
+    /// worker, so this waits as long as a worker may take to start.
     async fn waiting_call(
         workers: &PythonWorkers,
         task: &Arc<TaskPython>,
@@ -823,7 +834,7 @@ mod tests {
         };
         let running =
             |holder: &Holder| holder.key == task.key && holder.phase == WorkerPhase::Executing;
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(TEST_STARTUP_TIMEOUT, async {
             while !workers.runtime.snapshot().holders.iter().any(running) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
