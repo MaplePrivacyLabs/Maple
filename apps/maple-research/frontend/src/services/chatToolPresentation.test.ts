@@ -1,9 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import {
   chatToolCallStatus,
+  chatToolIconKind,
   chatToolOutputStatus,
+  chatToolParts,
   chatToolTitle,
   chatWebSearchStatus,
+  estimateThinkingSeconds,
   formatChatToolArguments
 } from "./chatToolPresentation";
 
@@ -80,4 +83,47 @@ describe("standalone Chat tool statuses", () => {
 test("formatChatToolArguments prettifies JSON without changing non-JSON input", () => {
   expect(formatChatToolArguments('{"query":"maple"}')).toBe('{\n  "query": "maple"\n}');
   expect(formatChatToolArguments("raw arguments")).toBe("raw arguments");
+});
+
+describe("chatToolParts and icons", () => {
+  test("splits web search and open_url into compact action labels and chips", () => {
+    expect(chatToolParts("web_search", '{"query":"maple privacy"}')).toEqual({
+      actionLabel: "Web search",
+      targetChip: "maple privacy",
+      targetTooltip: "maple privacy",
+      summaryText: 'Web search: "maple privacy"'
+    });
+
+    expect(
+      chatToolParts("open_url", '{"url":"https://github.com/MaplePrivacyLabs/Maple/"}')
+    ).toEqual({
+      actionLabel: "Open URL",
+      targetChip: "github.com/MaplePrivacyLabs/Maple",
+      targetTooltip: "https://github.com/MaplePrivacyLabs/Maple/",
+      summaryText: "Open URL: github.com/MaplePrivacyLabs/Maple"
+    });
+
+    expect(
+      chatToolParts("open_urls", '{"urls":["https://example.com","https://example.org"]}')
+    ).toEqual({
+      actionLabel: "Open URLs",
+      targetChip: "2 pages",
+      targetTooltip: "https://example.com\nhttps://example.org",
+      summaryText: "Open URLs: 2 pages"
+    });
+  });
+
+  test("maps search, web, image, and generic tool icons cleanly", () => {
+    expect(chatToolIconKind("web_search")).toBe("search");
+    expect(chatToolIconKind("open_url")).toBe("web");
+    expect(chatToolIconKind("open_urls")).toBe("web");
+    expect(chatToolIconKind("read_image")).toBe("image");
+    expect(chatToolIconKind("lookup_record")).toBe("generic");
+  });
+
+  test("estimates at least 1 second for short thoughts", () => {
+    expect(estimateThinkingSeconds("")).toBe(1);
+    expect(estimateThinkingSeconds("short thought")).toBe(1);
+    expect(estimateThinkingSeconds(Array.from({ length: 52 }, () => "word").join(" "))).toBe(2);
+  });
 });
