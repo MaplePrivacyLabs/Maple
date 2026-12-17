@@ -980,6 +980,7 @@ mod tests {
     include!("oauth_callback_tests.rs");
     include!("client_app_tests.rs");
     include!("release_verification_tests.rs");
+    include!("release_verification_wire_tests.rs");
     include!("recovery_transport_tests.rs");
     include!("managed_host_transport_tests.rs");
 
