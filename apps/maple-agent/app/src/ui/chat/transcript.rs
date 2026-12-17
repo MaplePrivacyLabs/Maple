@@ -67,6 +67,23 @@ impl ChatScreen {
             self.pages.top_load = Some(count);
             self.load_history_page(true, cx);
         }
+        // Newer history the window dropped while the reader was further
+        // up loads the same way at the bottom, so no bar sits under the
+        // transcript for it. A page that holds its first row stops the
+        // follow, so rows that all fit also count as the bottom.
+        let near_bottom =
+            laid_out && (following || self.list_state.max_offset_for_scrollbar().y <= px(0.));
+        if !near_bottom {
+            self.pages.bottom_load = None;
+        } else if self.pages.after
+            && !self.pages.loading
+            && !self.list_state.is_scrollbar_dragging()
+            && count > 0
+            && self.pages.bottom_load != Some(count)
+        {
+            self.pages.bottom_load = Some(count);
+            self.load_history_page(false, cx);
+        }
         // Entrances read one clock for the whole frame and ask for the next
         // frame only while one is still running.
         let now = motion::now();
@@ -77,7 +94,10 @@ impl ChatScreen {
             window.request_animation_frame();
         }
         let switch_reveal = self.row_motion.switch_progress(now, reduced);
-        let show_jump = self.pages.has_missed_live()
+        // A window missing its newest rows always offers them, also at its
+        // bottom after a forward page failed to load.
+        let show_jump = self.pages.after
+            || self.pages.has_missed_live()
             || (self.pages.snapshot_partial && !self.is_run_active())
             || (count > 0 && !following);
         let tool_details = self.tool_details;
@@ -353,27 +373,18 @@ impl ChatScreen {
                         // not scroll it a second time.
                         div()
                             .size_full()
+                            .relative()
                             .on_scroll(|_, _, cx| cx.stop_propagation())
-                            .child(list),
+                            .child(list)
+                            // Over the rows, so a banner or notice under
+                            // the list never covers it.
+                            .when(show_jump, |rows| rows.child(self.render_jump_to_latest(cx))),
                     ),
             )
             .child(crate::ui::scrollbar::scrollbar(
                 "transcript-scrollbar",
                 self.list_state.clone(),
             ))
-            .when(self.pages.after, |container| {
-                container.child(
-                    widgets::secondary_button("history-newer")
-                        .mx_6()
-                        .my_1()
-                        .text_xs()
-                        .child(gpui::text!(tr("chat-history-newer")))
-                        .on_click(cx.listener(|chat, _, _, cx| chat.load_history_page(false, cx))),
-                )
-            })
-            .when(show_jump, |container| {
-                container.child(self.render_jump_to_latest(cx))
-            })
             .when_some(self.runtime_error.clone(), |container, error| {
                 container.child(widgets::banner(widgets::Tone::Error, error).mx_6().mb_2())
             })
@@ -418,8 +429,9 @@ impl ChatScreen {
         }
     }
 
-    /// Pill over the bottom edge while the view is scrolled up, so a
-    /// reader can return to the newest message with one click.
+    /// Pill over the bottom edge of the rows while the view is scrolled up
+    /// or the newest rows are not loaded, so a reader can return to the
+    /// newest message with one click or key.
     fn render_jump_to_latest(&self, cx: &mut Context<Self>) -> Div {
         div()
             .absolute()
@@ -430,6 +442,11 @@ impl ChatScreen {
             .justify_center()
             .child(motion::rise_in(
                 widgets::secondary_button("jump-to-latest")
+                    .debug_selector(|| "jump-to-latest".to_string())
+                    // Enter and Space press the pill, not Application Vim.
+                    .key_context("Button")
+                    .tab_index(0)
+                    .on_key_down(ChatScreen::sidebar_button_key_down)
                     .py_1p5()
                     .gap_1()
                     .shadow_md()
@@ -918,7 +935,8 @@ pub(super) type PaintedRows = Rc<Cell<Option<(usize, usize, Pixels)>>>;
 
 /// A list row that notes when it paints in view: a wheel elsewhere in the
 /// pane reports the rows on screen like the list's own wheel, and a turn
-/// opening its steps holds the first of them where it is.
+/// opening its steps or a newer page landing at the end holds the first of
+/// them where it is.
 fn track_row(row: Div, ix: usize, painted_rows: &PaintedRows) -> Div {
     // Only rows the list places in view are prepainted here; rows
     // measured for overdraw are not, and a focused row kept alive

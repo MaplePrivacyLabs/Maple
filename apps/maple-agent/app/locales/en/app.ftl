@@ -1611,7 +1611,6 @@ chat-folder-shown = Folders shown: { $path }
 chat-full-output = Show full output
 chat-conversation = Conversation
 chat-history-loading = Loading history…
-chat-history-newer = Load newer messages
 chat-jump-latest = Jump to latest
 chat-image-unavailable = Image unavailable
 chat-background = background

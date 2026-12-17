@@ -14311,6 +14311,254 @@ mod state_tests {
         assert!(cx.debug_bounds("history-older").is_none());
     }
 
+    /// A window that dropped its newest rows (older pages pushed them out)
+    /// loads them back when the reader reaches its bottom, with no bar
+    /// under the transcript. Scrolled up, the jump pill is the only
+    /// control there, so nothing sits behind it.
+    #[gpui::test]
+    fn test_trimmed_window_loads_newer_history_without_a_bar(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            let rows = long_timeline()
+                .into_iter()
+                .enumerate()
+                .map(|(seq, mut item)| {
+                    item.persisted = Some(maple_agent::agent::AgentPersistedRowIdentity {
+                        task_id: "s1".to_string(),
+                        rows_epoch: 1,
+                        row_seq: seq as i64 + 100,
+                        update_seq: 0,
+                    });
+                    item
+                })
+                .collect();
+            chat.replace_timeline(rows);
+            chat.pages.after = true;
+        });
+        redraw_chat(&chat, cx);
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| {
+            assert!(
+                chat.pages.loading || chat.notice.is_some(),
+                "the bottom of a trimmed window asks for newer history"
+            );
+        });
+        // Also at its bottom the window offers its newest rows, so a page
+        // that fails to load is not a dead end, and the failure's notice
+        // under the list never covers the pill.
+        chat.update(cx, |chat, _| {
+            chat.notice = Some(UiText::Raw("Could not load newer messages".into()));
+        });
+        redraw_chat(&chat, cx);
+        let pill = cx.debug_bounds("jump-to-latest").expect("the pill shows");
+        let rows = cx.update(|_window, app| chat.read(app).list_state.viewport_bounds());
+        assert!(
+            pill.bottom() <= rows.bottom(),
+            "the pill sits over the rows, above anything under them"
+        );
+
+        // Scrolled up, the list keeps the height it has with nothing to
+        // page: no bar takes the space under it, and the jump pill is
+        // the one control offering the newest rows.
+        let viewport = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_window, app| chat.read(app).list_state.viewport_bounds())
+        };
+        chat.update(cx, |chat, _| {
+            chat.pages.after = false;
+            // Drop the first request, so a late failure sets no notice.
+            chat.pages.generation += 1;
+            chat.pages.loading = false;
+            chat.notice = None;
+            chat.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+        });
+        redraw_chat(&chat, cx);
+        let unpaged = viewport(cx);
+        chat.update(cx, |chat, _| chat.pages.after = true);
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| {
+            assert!(chat.pages.after && !chat.list_state.is_following_tail());
+            assert!(!chat.pages.loading, "away from the bottom nothing loads");
+        });
+        assert_eq!(viewport(cx), unpaged, "nothing sits under the transcript");
+        assert!(cx.debug_bounds("jump-to-latest").is_some());
+    }
+
+    /// A page that lands in a window whose rows all fit holds the first
+    /// row, which stops the list following. The next frame still asks
+    /// for the page after it.
+    #[gpui::test]
+    fn test_short_trimmed_window_keeps_loading_newer_pages(cx: &mut TestAppContext) {
+        let persisted = |row_seq| maple_agent::agent::AgentPersistedRowIdentity {
+            task_id: "s1".to_string(),
+            rows_epoch: 1,
+            row_seq,
+            update_seq: 0,
+        };
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            let mut row = item("m0", "message", Some("Oldest loaded message"));
+            row.persisted = Some(persisted(100));
+            chat.replace_timeline(vec![row]);
+            chat.pages.after = true;
+        });
+        redraw_chat(&chat, cx);
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| {
+            assert_eq!(
+                chat.pages.bottom_load,
+                Some(1),
+                "the first page was asked for"
+            );
+            // The page lands: one more row, the first row held at the top.
+            chat.pages.generation += 1;
+            chat.pages.loading = false;
+            chat.notice = None;
+            let mut row = item("m1", "message", Some("Next loaded message"));
+            row.persisted = Some(persisted(101));
+            chat.timeline.push(row);
+            let first = chat.timeline[0].id.clone();
+            chat.rebuild_window(Some((
+                first,
+                gpui::ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.),
+                },
+            )));
+            assert!(!chat.list_state.is_following_tail());
+        });
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| {
+            assert!(
+                chat.pages.loading || chat.notice.is_some(),
+                "the window still fits, so the next page is asked for"
+            );
+        });
+    }
+
+    /// Reaching the bottom of a trimmed window during a scrollbar drag
+    /// waits for mouse-up, then loads the newer page.
+    #[gpui::test]
+    fn test_scrollbar_drag_defers_newer_history_until_release(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            let rows = long_timeline()
+                .into_iter()
+                .enumerate()
+                .map(|(seq, mut item)| {
+                    item.persisted = Some(maple_agent::agent::AgentPersistedRowIdentity {
+                        task_id: "s1".to_string(),
+                        rows_epoch: 1,
+                        row_seq: seq as i64 + 100,
+                        update_seq: 0,
+                    });
+                    item
+                })
+                .collect();
+            chat.replace_timeline(rows);
+        });
+        redraw_chat(&chat, cx);
+        // Scrolled up when older pages pushed the newest rows out.
+        chat.update(cx, |chat, _| {
+            chat.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+            chat.pages.after = true;
+        });
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| {
+            assert!(!chat.list_state.is_following_tail());
+            assert!(!chat.pages.loading && chat.notice.is_none());
+        });
+
+        // The thumb dragged to the bottom.
+        chat.update(cx, |chat, _| {
+            chat.list_state.scrollbar_drag_started();
+            chat.list_state.scroll_to_end();
+        });
+        redraw_chat(&chat, cx);
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| {
+            assert!(chat.list_state.is_following_tail());
+            assert!(!chat.pages.loading && chat.notice.is_none());
+        });
+
+        // The scrollbar's mouse-up releases the drag and notifies the view.
+        chat.update(cx, |chat, _| chat.list_state.scrollbar_drag_ended());
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| {
+            assert!(
+                chat.pages.loading || chat.notice.is_some(),
+                "releasing the drag asks for the newer page"
+            );
+        });
+    }
+
+    /// Tab reaches the jump pill, and Enter or Space presses it on release,
+    /// in Application Vim too, without typing into the composer.
+    #[gpui::test]
+    fn jump_to_latest_takes_the_keyboard(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        for application_vim in [false, true] {
+            let (chat, cx) = chat_window(cx, |this, cx| {
+                this.sidebar_collapsed = true;
+                this.set_application_vim_enabled(application_vim, cx);
+                this.replace_timeline(long_timeline());
+            });
+            let composer = cx.update(|_, app| chat.read(app).composer.clone().unwrap());
+            let composer_focus = cx.update(|_, app| composer.read(app).focus_handle(app));
+            for key in ["enter", "space"] {
+                chat.update(cx, |this, _| {
+                    this.list_state.scroll_to(gpui::ListOffset {
+                        item_ix: 0,
+                        offset_in_item: px(0.),
+                    })
+                });
+                redraw_chat(&chat, cx);
+                redraw_chat(&chat, cx);
+                assert!(
+                    cx.debug_bounds("jump-to-latest").is_some(),
+                    "scrolled up, the pill shows before {key} (Application Vim: {application_vim})"
+                );
+                composer.update(cx, |input, cx| input.set_text("Unsent draft", cx));
+                cx.update(|window, app| window.focus(&composer_focus, app));
+                // The pill is the one tab stop over these rows.
+                let reached = (0..12).any(|_| {
+                    cx.simulate_keystrokes("tab");
+                    cx.update(|window, app| window.focused(app))
+                        .is_some_and(|focus| focus.tab_index == 0 && focus != composer_focus)
+                });
+                assert!(
+                    reached,
+                    "Tab reaches the pill (Application Vim: {application_vim})"
+                );
+
+                cx.simulate_keystrokes(key);
+                assert_eq!(composer.update(cx, |input, _| input.text()), "Unsent draft");
+                cx.update(|window, app| {
+                    window.dispatch_event(
+                        gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
+                            keystroke: gpui::Keystroke::parse(key).unwrap(),
+                        }),
+                        app,
+                    );
+                });
+                cx.run_until_parked();
+                chat.update(cx, |this, _| {
+                    assert_eq!(
+                        this.list_state.logical_scroll_top().item_ix,
+                        this.timeline.len(),
+                        "{key} presses the pill (Application Vim: {application_vim})"
+                    );
+                });
+                assert_eq!(composer.update(cx, |input, _| input.text()), "Unsent draft");
+            }
+        }
+    }
+
     /// At the bottom the list's scroll top names no row. A wheel beside
     /// the composer still reports the rows on screen, the same rows the
     /// list's own wheel reports, so images in view keep loading.
