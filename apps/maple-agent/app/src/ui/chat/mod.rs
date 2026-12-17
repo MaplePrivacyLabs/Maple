@@ -838,6 +838,9 @@ pub struct ChatScreen {
     markdown_cache: MarkdownCache,
     /// Whether a notice auto-dismiss timer is in flight.
     notice_dismiss_pending: std::cell::Cell<bool>,
+    /// The notice the user opened to read in full. Keyed by the notice,
+    /// so a different one arrives folded; an open one is not dismissed.
+    notice_expanded: Option<UiText>,
     /// Per-item display strings, rebuilt when the item's revision moves.
     derived: DerivedCache,
     /// Background parses of the newest rows after a timeline load, so
@@ -1796,6 +1799,7 @@ impl ChatScreen {
             new_task_permission_mode: settings.new_task_permission_mode.unwrap_or_default(),
             markdown_cache: MarkdownCache::default(),
             notice_dismiss_pending: std::cell::Cell::new(false),
+            notice_expanded: None,
             derived: DerivedCache::default(),
             markdown_warmup: None,
             timeline_index: HashMap::new(),
@@ -5263,12 +5267,26 @@ impl ChatScreen {
             text.hash(&mut hasher);
             hasher.finish()
         };
+        // A server's error output can run far past the notice's two
+        // lines; pressing the message shows all of it.
+        let expanded = self.notice_expanded.as_ref() == Some(&notice);
         Some(div().child(motion::slide_in(
-            widgets::notice(
+            widgets::expandable_notice(
                 "notice-close",
+                "notice-message",
                 text,
+                expanded,
+                cx.listener(|this, _event, _window, cx| {
+                    this.notice_expanded = if this.notice_expanded == this.notice {
+                        None
+                    } else {
+                        this.notice.clone()
+                    };
+                    cx.notify();
+                }),
                 cx.listener(|this, _event, _window, cx| {
                     this.notice = None;
+                    this.notice_expanded = None;
                     cx.notify();
                 }),
             ),
@@ -5287,7 +5305,10 @@ impl ChatScreen {
             entity
                 .update(cx, |this, cx| {
                     this.notice_dismiss_pending.set(false);
-                    if this.notice.as_ref() == Some(&shown) {
+                    if this.notice_expanded.as_ref() == Some(&shown) {
+                        // Still being read. Folding it renders the notice
+                        // again, which gives it a fresh timer.
+                    } else if this.notice.as_ref() == Some(&shown) {
                         this.notice = None;
                         cx.notify();
                     } else if this.notice.is_some() {
