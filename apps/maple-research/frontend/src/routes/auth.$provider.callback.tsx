@@ -7,6 +7,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { getBillingService } from "@/billing/billingService";
+import { getReferralsService } from "@/services/referralsService";
 import { getSafeInternalRedirect, navigateToSafeInternalRedirect } from "@/utils/internalRedirect";
 import {
   clearDesktopOAuthTarget,
@@ -170,6 +171,11 @@ function OAuthCallback() {
             getBillingService().clearToken();
           } catch (billingError) {
             console.warn("Failed to clear billing token:", billingError);
+          }
+          try {
+            getReferralsService().clearToken();
+          } catch (referralsError) {
+            console.warn("Failed to clear referrals token:", referralsError);
           }
 
           // Handle the successful authentication (redirect)

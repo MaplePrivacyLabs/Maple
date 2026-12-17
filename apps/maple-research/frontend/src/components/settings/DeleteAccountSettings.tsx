@@ -9,6 +9,8 @@ import {
   shouldWarnBeforeAccountDeletion
 } from "@/billing/billingAccess";
 import { getBillingService } from "@/billing/billingService";
+import { clearReferralSessionState } from "@/services/referralCode";
+import { getReferralsService } from "@/services/referralsService";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
   AlertDialog,
@@ -130,8 +132,14 @@ export function DeleteAccountSettings() {
         console.error("Error clearing billing token:", clearError);
         sessionStorage.removeItem("maple_billing_token");
       }
+      try {
+        getReferralsService().clearToken();
+      } catch (clearError) {
+        console.error("Error clearing referrals token:", clearError);
+      }
 
       await os.signOut();
+      clearReferralSessionState(userId);
       queryClient.clear();
       allowProgrammaticUnloadRef.current = true;
       window.location.href = "/";

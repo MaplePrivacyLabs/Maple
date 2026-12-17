@@ -36,6 +36,8 @@ import {
 import { SettingsSignOutContext } from "@/contexts/SettingsSignOutContext";
 import { beginAllChatRuntimeDeletionFence } from "@/services/chatRuntimeDeletionFence";
 import { assertChatAccountCredential } from "@/services/chatAccountCredential";
+import { clearReferralSessionState } from "@/services/referralCode";
+import { getReferralsService } from "@/services/referralsService";
 import { useBillingState } from "@/state/useLocalState";
 import type { TeamStatus } from "@/types/team";
 import { getTeamSeatMismatch } from "@/utils/teamSeats";
@@ -309,10 +311,16 @@ function SettingsLayoutContent() {
         console.error("Error clearing billing token:", error);
         sessionStorage.removeItem("maple_billing_token");
       }
+      try {
+        getReferralsService().clearToken();
+      } catch (error) {
+        console.error("Error clearing referrals token:", error);
+      }
 
       assertChatAccountCredential(userId);
       await os.signOut();
       signedOut = true;
+      clearReferralSessionState(userId);
       queryClient.clear();
       await router.invalidate();
       await router.navigate({ to: "/" });

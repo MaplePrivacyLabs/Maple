@@ -232,7 +232,8 @@ export async function createCheckoutSession(
   successUrl: string,
   cancelUrl: string,
   quantity?: number,
-  assertCurrent?: () => void
+  assertCurrent?: () => void,
+  discountToken?: string
 ): Promise<void> {
   assertPurchasingAvailable();
   const requestBody = {
@@ -240,7 +241,8 @@ export async function createCheckoutSession(
     product_id: productId,
     success_url: successUrl,
     cancel_url: cancelUrl,
-    ...(quantity !== undefined && { quantity })
+    ...(quantity !== undefined && { quantity }),
+    ...(discountToken ? { discount_token: discountToken } : {})
   };
   const response = await fetch(
     `${import.meta.env.VITE_MAPLE_BILLING_API_URL}/v1/maple/subscription/checkout`,

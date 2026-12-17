@@ -11,6 +11,7 @@ interface ImportMetaEnv {
   readonly VITE_FORCE_FEATURE_FLAGS?: string;
   readonly VITE_CLIENT_ID?: string;
   readonly VITE_MAPLE_BILLING_API_URL?: string;
+  readonly VITE_REFERRALS_API_URL?: string;
   readonly VITE_DEV_MODEL_OVERRIDE?: string;
   readonly VITE_APP_ORIGIN?: string;
   readonly VITE_MARKETING_ORIGIN?: string;

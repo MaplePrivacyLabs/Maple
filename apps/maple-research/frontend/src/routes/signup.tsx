@@ -16,6 +16,7 @@ import type { AppleCredential } from "@/types/apple-sign-in";
 import { sha256Hex } from "@/utils/sha256";
 import { AppleAuthProvider } from "@/components/AppleAuthProvider";
 import { getBillingService } from "@/billing/billingService";
+import { getReferralsService } from "@/services/referralsService";
 import { isIOS, isTauri } from "@/utils/platform";
 import { GuestSignupWarningDialog } from "@/components/GuestSignupWarningDialog";
 import { GuestCredentialsDialog } from "@/components/GuestCredentialsDialog";
@@ -123,6 +124,11 @@ function SignupPage() {
         getBillingService().clearToken();
       } catch (billingError) {
         console.warn("Failed to clear billing token:", billingError);
+      }
+      try {
+        getReferralsService().clearToken();
+      } catch (referralsError) {
+        console.warn("Failed to clear referrals token:", referralsError);
       }
       setTimeout(() => {
         if (selected_plan) {
@@ -261,6 +267,11 @@ function SignupPage() {
       } catch (billingError) {
         console.warn("Failed to clear billing token:", billingError);
       }
+      try {
+        getReferralsService().clearToken();
+      } catch (referralsError) {
+        console.warn("Failed to clear referrals token:", referralsError);
+      }
       // Show credentials dialog
       setShowGuestCredentials(true);
     } catch (error) {
@@ -333,6 +344,11 @@ function SignupPage() {
               getBillingService().clearToken();
             } catch (billingError) {
               console.warn("Failed to clear billing token:", billingError);
+            }
+            try {
+              getReferralsService().clearToken();
+            } catch (referralsError) {
+              console.warn("Failed to clear referrals token:", referralsError);
             }
             // Redirect after successful signup
             if (selected_plan) {

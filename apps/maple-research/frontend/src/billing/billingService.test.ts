@@ -366,4 +366,39 @@ describe("BillingService credential ownership", () => {
     expect(f.mints()).toBe(0);
     expect(f.sent).toEqual([]);
   });
+
+  test("passes optional discount_token to Stripe checkout and omits it when absent", async () => {
+    const f = fixture();
+    const bodies: Array<Record<string, unknown>> = [];
+    const location = { href: "https://app.example.test/pricing" };
+    Object.defineProperty(globalThis, "window", { value: { location }, configurable: true });
+    const previousFetch = globalThis.fetch;
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      return json({ checkout_url: "https://checkout.example.test/session" });
+    }) as typeof fetch;
+
+    try {
+      await f.service.createCheckoutSession(
+        "fixture@example.test",
+        "prod_pro",
+        "https://app.example.test/success",
+        "https://app.example.test/cancel",
+        undefined,
+        "eyJhbGciOiJFZERTQSJ9.payload.sig"
+      );
+      await f.service.createCheckoutSession(
+        "fixture@example.test",
+        "prod_pro",
+        "https://app.example.test/success",
+        "https://app.example.test/cancel"
+      );
+    } finally {
+      globalThis.fetch = previousFetch;
+    }
+
+    expect(bodies).toHaveLength(2);
+    expect(bodies[0]?.discount_token).toBe("eyJhbGciOiJFZERTQSJ9.payload.sig");
+    expect("discount_token" in (bodies[1] ?? {})).toBe(false);
+  });
 });

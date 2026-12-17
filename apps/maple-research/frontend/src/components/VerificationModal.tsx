@@ -16,6 +16,8 @@ import { Input } from "./ui/input";
 import { Label } from "./ui/label";
 import { AlertDestructive } from "./AlertDestructive";
 import { getBillingService } from "@/billing/billingService";
+import { clearReferralSessionState } from "@/services/referralCode";
+import { getReferralsService } from "@/services/referralsService";
 import { useChatRuntimeStore } from "@/contexts/ChatRuntimeContext";
 import { beginAllChatRuntimeDeletionFence } from "@/services/chatRuntimeDeletionFence";
 import { assertChatAccountCredential } from "@/services/chatAccountCredential";
@@ -146,10 +148,16 @@ export function VerificationModal() {
       } catch {
         sessionStorage.removeItem("maple_billing_token");
       }
+      try {
+        getReferralsService().clearToken();
+      } catch {
+        // Best-effort clear; referrals service may not be initialized.
+      }
 
       assertChatAccountCredential(userId);
       await os.signOut();
       signedOut = true;
+      clearReferralSessionState(userId);
       queryClient.clear();
     } catch (error) {
       console.error("Error during sign out:", error);
