@@ -2255,32 +2255,11 @@ async fn wrong_environment_bundles_do_not_refresh_or_share_verified_cache() {
 }
 
 #[test]
-fn report_header_formats_verified_results_for_each_source_and_app() {
-    let expected_sdk = format_sdk_label(env!("CARGO_PKG_VERSION"));
-    assert_eq!(expected_sdk, "rust/5.1");
+fn release_verification_headers_match_wire_fixture() {
+    use ReleaseBundleSource::{Cache, Embedded, Remote, Unavailable};
 
-    let cases = [
-        (
-            ReleaseBundleSource::Embedded,
-            Some(ClientApp::Chat),
-            "embedded",
-            "chat",
-        ),
-        (
-            ReleaseBundleSource::Cache,
-            Some(ClientApp::Work),
-            "cache",
-            "work",
-        ),
-        (
-            ReleaseBundleSource::Remote,
-            Some(ClientApp::Proxy),
-            "fetched",
-            "proxy",
-        ),
-        (ReleaseBundleSource::Unavailable, None, "none", "other"),
-    ];
-    for (source, app, expected_source, expected_app) in cases {
+    let mut headers = Vec::new();
+    for source in [Embedded, Cache, Remote] {
         let result = ReleaseVerificationResult {
             outcome: ReleaseVerificationOutcome::Verified,
             category: "verified",
@@ -2289,68 +2268,62 @@ fn report_header_formats_verified_results_for_each_source_and_app() {
             refresh_error: None,
             identity: None,
         };
-        let header = format_release_verification_header(&result, app);
-        assert_eq!(
-            header,
-            format!(
-                "outcome=pass; source={expected_source}; reason=none; sdk={expected_sdk}; app={expected_app}"
-            )
-        );
-        assert!(!header.contains("refresh="));
+        for app in [
+            Some(ClientApp::Chat),
+            Some(ClientApp::Work),
+            Some(ClientApp::Proxy),
+            None,
+        ] {
+            headers.push(format_release_verification_header(&result, app));
+        }
     }
-}
 
-#[test]
-fn report_header_formats_failures_and_folds_trust_refresh_error_into_reason() {
-    let expected_sdk = format_sdk_label(env!("CARGO_PKG_VERSION"));
+    let failures = [
+        ("bundle-fetch-failed", Remote),
+        ("bundle-timeout", Remote),
+        ("bundle-not-found", Remote),
+        ("bundle-too-large", Remote),
+        ("observation-timeout", Unavailable),
+        ("json-syntax-error", Remote),
+        ("tlog-index-mismatch", Remote),
+        ("tlog-unknown-log", Remote),
+        ("timestamp-untrusted-authority", Remote),
+        ("dsse-signature-invalid", Remote),
+        ("checkpoint-origin-mismatch", Remote),
+        ("statement-malformed", Remote),
+        ("statement-unsupported", Remote),
+        ("statement-environment-mismatch", Remote),
+        ("statement-measurement-mismatch", Unavailable),
+        (super::VERIFIER_FAILED_REASON, Remote),
+    ];
+    for (category, source) in failures {
+        let result = ReleaseVerificationResult::rejected(category, source);
+        headers.push(format_release_verification_header(
+            &result,
+            Some(ClientApp::Work),
+        ));
+    }
 
-    let fetch_failure = ReleaseVerificationResult {
-        outcome: ReleaseVerificationOutcome::Rejected,
-        category: "bundle-fetch-failed",
-        source: ReleaseBundleSource::Remote,
-        tlog_verified: false,
-        refresh_error: None,
-        identity: None,
-    };
-    assert_eq!(
-        format_release_verification_header(&fetch_failure, Some(ClientApp::Work)),
-        format!(
-            "outcome=fail; source=fetched; reason=bundle-fetch-failed; sdk={expected_sdk}; app=work"
-        )
-    );
+    let mut refresh_failure = ReleaseVerificationResult::rejected("tlog-unknown-log", Embedded);
+    refresh_failure.refresh_error = Some(super::TRUST_REFRESH_FAILED_REASON);
+    headers.push(format_release_verification_header(
+        &refresh_failure,
+        Some(ClientApp::Work),
+    ));
 
-    let refresh_failure = ReleaseVerificationResult {
-        outcome: ReleaseVerificationOutcome::Rejected,
-        category: "tlog-unknown-log",
-        source: ReleaseBundleSource::Embedded,
-        tlog_verified: false,
-        refresh_error: Some("trust-refresh-failed"),
-        identity: None,
-    };
-    let folded = format_release_verification_header(&refresh_failure, None);
-    assert_eq!(
-        folded,
-        format!(
-            "outcome=fail; source=embedded; reason=trust-refresh-failed; sdk={expected_sdk}; app=other"
-        )
-    );
-    assert!(!folded.contains("refresh="));
-    assert!(!folded.contains("tlog-unknown-log"));
-
-    let unavailable_timeout = ReleaseVerificationResult {
-        outcome: ReleaseVerificationOutcome::Rejected,
-        category: "observation-timeout",
-        source: ReleaseBundleSource::Unavailable,
-        tlog_verified: false,
-        refresh_error: None,
-        identity: None,
-    };
-    assert_eq!(
-        format_release_verification_header(&unavailable_timeout, Some(ClientApp::Chat)),
-        format!(
-            "outcome=fail; source=none; reason=observation-timeout; sdk={expected_sdk}; app=chat"
-        )
-    );
+    // Regenerate after an intentional format change with
+    // UPDATE_RELEASE_VERIFICATION_HEADERS=1 (see sdk/README.md).
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/release-verification-headers.json");
+    let actual =
+        serde_json::json!({ "name": super::RELEASE_VERIFICATION_HEADER, "headers": headers });
+    if std::env::var("UPDATE_RELEASE_VERIFICATION_HEADERS").as_deref() == Ok("1") {
+        let json = serde_json::to_string_pretty(&actual).unwrap();
+        std::fs::write(&fixture, format!("{json}\n")).unwrap();
+    }
+    let expected = std::fs::read_to_string(&fixture)
+        .unwrap_or_else(|error| panic!("failed to read {}: {error}", fixture.display()));
+    assert_eq!(actual, serde_json::from_str::<Value>(&expected).unwrap());
 }
 
 #[test]

@@ -429,6 +429,22 @@ not build or publish packages locally. Each SDK has its own workflow and
 version, independent of Maple application releases. Follow the
 [SDK publishing guide](https://github.com/MaplePrivacyLabs/Maple/blob/master/docs/sdk-publishing.md) to publish.
 
+## Release verification header fixtures
+
+OpenSecret's encrypted gateway tests exercise the headers produced by both SDK
+formatters. When a wire field, major/minor version, or reported category changes,
+update the SDK test cases as needed and regenerate the fixtures from `sdk/`
+inside its pinned Nix shell:
+
+```sh
+VITE_OPEN_SECRET_API_URL=http://127.0.0.1:3000 VITE_OPEN_SECRET_PCR_ENVIRONMENT=development \
+  UPDATE_RELEASE_VERIFICATION_HEADERS=1 bun test src/lib/test/releaseVerificationHeaders.test.ts
+(cd rust && UPDATE_RELEASE_VERIFICATION_HEADERS=1 cargo test --locked --lib release_verification_headers_match_wire_fixture)
+```
+
+Review the generated JSON and commit it with the change. The SDK suites check
+these files on ordinary test runs.
+
 ## Change discipline
 
 - Keep the TypeScript and Rust attestation policies aligned intentionally;
