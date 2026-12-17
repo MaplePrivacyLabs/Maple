@@ -274,6 +274,7 @@ operations! {
     plan_usage(user_id: (&str)) -> Option<crate::billing::PlanUsage>;
     billing_status(user_id: (&str)) -> crate::billing::BillingStatus;
     [dispatch_only] billing_products() -> Vec<crate::billing::Product>;
+    [dispatch_only] referrals_enabled(user_id: (&str)) -> bool;
     [dispatch_only] open_billing_portal(user_id: (&str)) -> ();
     [dispatch_only] start_checkout(user_id: (&str), product_id: (String)) -> ();
     [dispatch_only] api_credit_balance(user_id: (&str)) -> i64;
@@ -1405,6 +1406,17 @@ mod tests {
         let mut backend = LocalBackend::new(controller.api_url.clone(), String::new()).unwrap();
         backend.ui_fixture = true;
         BackendClient::InProcess(Box::new(backend))
+    }
+
+    #[test]
+    fn referrals_flag_is_asked_of_the_backends_own_flag_service_and_fails_closed() {
+        // The fixture backend's flag service is its unroutable API URL, so
+        // this never reaches the hosted one.
+        let backend = fixture();
+        let enabled = backend
+            .runtime_handle()
+            .block_on(backend.call_presented::<bool>("referrals_enabled", ("account",)));
+        assert!(enabled.is_err());
     }
 
     #[test]

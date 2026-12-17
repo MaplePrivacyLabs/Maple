@@ -6,7 +6,7 @@ use gpui::{Context, Div, div, prelude::*};
 
 use super::{
     Section, SettingsScreen, SettingsTarget, info_row_content, page_header, plan_card,
-    subsection_title,
+    setting_copy, subsection_title,
 };
 use crate::billing::{BillingStatus, BillingStatusExt, PlanTier, Product};
 use crate::ui::theme;
@@ -19,6 +19,8 @@ pub(super) enum BillingTarget {
     ManageSubscription,
     /// The web pricing page, for subscriptions this app cannot change.
     ViewPlans,
+    /// Open the web invite settings page.
+    InviteFriends,
     /// Usage → Plan & Billing.
     ManagePlan,
     /// Checkout, or the web pricing page for plans this app cannot start.
@@ -192,6 +194,9 @@ impl SettingsScreen {
         if self.api_access() == Some(true) {
             targets.extend(self.credits_targets());
         }
+        if self.billing.status.is_some() && self.referrals_enabled {
+            targets.push(SettingsTarget::Billing(BillingTarget::InviteFriends));
+        }
         targets
     }
 
@@ -204,6 +209,7 @@ impl SettingsScreen {
         match target {
             BillingTarget::ManageSubscription => self.open_billing_portal(cx),
             BillingTarget::ViewPlans => self.open_pricing_page(cx),
+            BillingTarget::InviteFriends => self.open_invite_page(cx),
             BillingTarget::ManagePlan => self.navigate_to(Section::Billing, cx),
             BillingTarget::Product(id) => self.choose_product(&id, cx),
             BillingTarget::Credits(target) => self.activate_credits_target(target, window, cx),
@@ -301,6 +307,7 @@ impl SettingsScreen {
         self.billing.notice = None;
         self.load_billing(cx);
         self.load_plan(cx);
+        self.load_referrals_flag(cx);
         cx.notify();
     }
 
@@ -348,6 +355,41 @@ impl SettingsScreen {
                 cx.notify();
             },
         );
+    }
+
+    /// Asks the host whether this account has the referral invite link-out.
+    /// It stays hidden until the host says yes.
+    pub(super) fn load_referrals_flag(&mut self, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        let user_id = self.user_id.clone();
+        self.call_presented(
+            async move {
+                backend
+                    .call_presented::<bool>("referrals_enabled", (&user_id,))
+                    .await
+            },
+            cx,
+            |this, result, cx| {
+                if let Ok(enabled) = result
+                    && this.referrals_enabled != enabled
+                {
+                    this.referrals_enabled = enabled;
+                    if this.settings.application_vim_enabled {
+                        this.reconcile_application_vim_target();
+                    }
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    pub(super) fn open_invite_page(&mut self, cx: &mut Context<Self>) {
+        let opened = crate::backend::open_invite_page_presented();
+        self.billing.notice = Some(match opened {
+            Ok(()) => UiText::key("settings-billing-opened-the-invite-page-in-your-browser"),
+            Err(message) => crate::ui::host_errors::failure_text(&message),
+        });
+        cx.notify();
     }
 
     pub(super) fn open_pricing_page(&mut self, cx: &mut Context<Self>) {
@@ -577,10 +619,36 @@ impl SettingsScreen {
                 }
             }
         }
-        if self.api_access() == Some(false) {
-            return pane;
+        if self.api_access() != Some(false) {
+            pane = pane.child(self.render_credits(cx));
         }
-        pane.child(self.render_credits(cx))
+        if self.referrals_enabled {
+            pane = pane.child(
+                widgets::card_row()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(setting_copy(
+                        tr("settings-billing-invite-friends"),
+                        tr("settings-billing-invite-friends-description"),
+                    ))
+                    .child(
+                        self.application_target(
+                            || SettingsTarget::Billing(BillingTarget::InviteFriends),
+                            widgets::secondary_button("billing-invite-friends")
+                                .flex_none()
+                                .py_1p5()
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.open_invite_page(cx);
+                                }))
+                                .child(tr("settings-billing-invite-friends"))
+                                .child(widgets::external_mark(theme::text_primary())),
+                        ),
+                    ),
+            );
+        }
+        pane
     }
 
     fn render_product(

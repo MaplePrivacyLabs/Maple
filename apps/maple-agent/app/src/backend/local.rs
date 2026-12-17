@@ -246,6 +246,8 @@ pub struct LocalBackend {
     client_id: Uuid,
     event_rx: tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<AgentServiceEvent>>>,
     billing: crate::billing::BillingClient,
+    /// Feature flag service this backend asks.
+    flags_url: String,
     /// Cached billing JWT per user id. Replaced after a 401.
     billing_tokens: tokio::sync::Mutex<HashMap<String, String>>,
 }
@@ -1220,7 +1222,10 @@ impl LocalBackend {
             maple_agent::store::Store::open(maple_agent::store::StorePaths::new(root))
                 .map_err(|error| error.to_string())?,
         );
-        Self::build(api_url, harness_instructions, Some(store))
+        let mut backend = Self::build(api_url, harness_instructions, Some(store))?;
+        // Nor do they reach the hosted flag service.
+        backend.flags_url = backend.api_url.clone();
+        Ok(backend)
     }
 
     pub fn new_with_store(
@@ -1427,6 +1432,7 @@ impl LocalBackend {
             client_id: configured_client_id(),
             event_rx: tokio::sync::Mutex::new(Some(event_rx)),
             billing,
+            flags_url: crate::flags::configured_flags_url(),
             billing_tokens: tokio::sync::Mutex::new(HashMap::new()),
         })
     }
@@ -2607,6 +2613,13 @@ impl LocalBackend {
             billing.subscription_status(&token).await
         })
         .await
+    }
+
+    /// Whether the referral invite link-out is on for this account. Callers
+    /// keep it hidden on any failure.
+    pub async fn referrals_enabled(&self, user_id: &str) -> Result<bool, String> {
+        self.authorize_account(user_id)?;
+        crate::flags::is_enabled_at(&self.flags_url, user_id, crate::flags::REFERRALS).await
     }
 
     /// The plans on sale. Public on the billing API, no token needed.
@@ -4039,6 +4052,11 @@ fn usage_failure(error: HostFailure, fallback: &str) -> HostFailure {
 /// Open the fixed pricing page while retaining typed browser failures.
 pub(crate) fn open_pricing_page_presented() -> Result<(), HostFailure> {
     open_in_browser_presented(crate::billing::PRICING_URL, "pricing", "browser-pricing")
+}
+
+/// Open the web invite settings page while retaining typed browser failures.
+pub(crate) fn open_invite_page_presented() -> Result<(), HostFailure> {
+    open_in_browser_presented(&crate::billing::invite_url(), "invite", "browser-invite")
 }
 
 /// Open a server's sign-in page, which the runtime has checked. This runs in

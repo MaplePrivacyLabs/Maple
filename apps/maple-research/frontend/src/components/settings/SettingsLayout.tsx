@@ -8,6 +8,7 @@ import {
   BookOpen,
   CreditCard,
   Database,
+  ExternalLink,
   Gift,
   KeyRound,
   LogOut,
@@ -21,6 +22,7 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState, type ComponentType } from "react";
 import { getBillingService } from "@/billing/billingService";
+import { billingPortalReturnOrigin } from "@/billing/returnOrigin";
 import { isTeamPlan as isTeamBillingPlan, planDisplayName } from "@/billing/plan";
 import { MapleWordmark } from "@/components/MapleWordmark";
 import { SettingsNavigationLockProvider } from "@/components/settings/SettingsNavigationLockProvider";
@@ -43,7 +45,8 @@ import { FEATURE_FLAGS } from "@/services/flags";
 import { useFeatureFlag } from "@/services/useFeatureFlag";
 import { useBillingState } from "@/state/useLocalState";
 import type { TeamStatus } from "@/types/team";
-import { isWebReferralsSurface } from "@/utils/platform";
+import { isTauriDesktop, isWebReferralsSurface } from "@/utils/platform";
+import { openExternalUrl } from "@/utils/openUrl";
 import { getTeamSeatMismatch } from "@/utils/teamSeats";
 import { cn } from "@/utils/utils";
 
@@ -226,6 +229,7 @@ function SettingsLayoutContent() {
   const isTeamPlan = isTeamBillingPlan(resolvedBillingStatus);
   const referralsEnabled = useFeatureFlag(os.auth.user?.user.id, FEATURE_FLAGS.REFERRALS);
   const showWebInvite = referralsEnabled === true && isWebReferralsSurface();
+  const showDesktopInviteLink = referralsEnabled === true && isTauriDesktop();
 
   const { data: teamStatus } = useQuery<TeamStatus>({
     queryKey: ["teamStatus"],
@@ -438,6 +442,27 @@ function SettingsLayoutContent() {
                         replace={isCompactViewport && isSettingsRoot}
                       />
                     ))}
+                    {section.label === "Plan" && showDesktopInviteLink && (
+                      <button
+                        type="button"
+                        disabled={isNavigationLocked}
+                        onClick={() => {
+                          if (isNavigationLocked) return;
+                          void openExternalUrl(`${billingPortalReturnOrigin()}/settings/invite`);
+                        }}
+                        title="Invite friends"
+                        className={cn(
+                          "group flex min-h-11 w-full items-center justify-start gap-3 rounded-lg px-3 py-2 text-left text-sm font-medium text-muted-foreground transition-colors hover:bg-background/70 hover:text-foreground",
+                          isNavigationLocked && "cursor-not-allowed opacity-50"
+                        )}
+                      >
+                        <span className="shrink-0">
+                          <Gift className="h-4 w-4" />
+                        </span>
+                        <span className="min-w-0 flex-1 truncate">Invite friends</span>
+                        <ExternalLink className="h-3.5 w-3.5 shrink-0 opacity-70" aria-hidden />
+                      </button>
+                    )}
                   </div>
                 </div>
               ))}

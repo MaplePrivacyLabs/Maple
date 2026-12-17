@@ -1227,11 +1227,14 @@ settings-billing-choose-a-plan 3b873b210a5cbff6
 settings-billing-day 9298c973d062c73a
 settings-billing-expires 8790d153e7f82cd4
 settings-billing-free d00fbe54a2f66b9c
+settings-billing-invite-friends 5261f6f357c92f05
+settings-billing-invite-friends-description 3acaac621b2994dd
 settings-billing-loading-plan 576cde67b03a5b8b
 settings-billing-loading-plans 8756f998bf968c13
 settings-billing-month 357a68e3fbfedb7e
 settings-billing-no-plans-are-on-sale-right-now 17f7937f16f5ca2a
 settings-billing-opened-checkout-in-your-browser-refresh-after-paying-to-see-the-n 1565dd2ee822aa06
+settings-billing-opened-the-invite-page-in-your-browser 8dff85246e0db65a
 settings-billing-opened-the-pricing-page-in-your-browser e41fe4b61fe06f24
 settings-billing-opened-the-subscription-portal-in-your-browser-refresh-after-maki 97b5b6c044e12b9f
 settings-billing-paid-with-bitcoin-to-change-plans-contact-support-trymaple-ai 94d80589aa20884d
