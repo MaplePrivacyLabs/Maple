@@ -319,6 +319,21 @@ describe("Transport V2 protocol engine", () => {
     session.dispose();
   });
 
+  test("rejects a session stored before release verification could be required", async () => {
+    const session = new TransportV2Session(
+      await vectorKeys(),
+      ROUTING_KEY,
+      SESSION_LIFETIME_SECONDS
+    );
+    const stored = { ...session.serialize(), version: 2 };
+
+    expect(stored.version).toBe(2);
+    expect(() =>
+      TransportV2Session.restore(stored as unknown as SerializedTransportV2Session)
+    ).toThrow(/stored session is invalid/i);
+    session.dispose();
+  });
+
   test("preserves ordered duplicate logical response headers", () => {
     const record = decodeResponseRecord(
       concatBytes(
@@ -540,7 +555,7 @@ describe("Transport V2 protocol engine", () => {
       client = fixture
         ? await TransportV2Client.establish(options, fixture.dependencies)
         : TransportV2Client.restore(options, {
-            version: 2,
+            version: 3,
             session_id: keys.sessionId,
             routing_key: ROUTING_KEY,
             request_key: encodeCanonicalBase64(keys.requestKey),
@@ -834,7 +849,7 @@ describe("Transport V2 protocol engine", () => {
     const client = TransportV2Client.restore(
       { apiUrl: "https://enclave.example.test", fetch: fetchMock as typeof fetch },
       {
-        version: 2,
+        version: 3,
         session_id: keys.sessionId,
         routing_key: ROUTING_KEY,
         request_key: encodeCanonicalBase64(keys.requestKey),
@@ -866,7 +881,7 @@ describe("Transport V2 protocol engine", () => {
     const client = TransportV2Client.restore(
       { apiUrl: "https://enclave.example.test", fetch: fetchMock as typeof fetch },
       {
-        version: 2,
+        version: 3,
         session_id: keys.sessionId,
         routing_key: ROUTING_KEY,
         request_key: encodeCanonicalBase64(keys.requestKey),
@@ -916,7 +931,7 @@ describe("Transport V2 protocol engine", () => {
     const client = TransportV2Client.restore(
       { apiUrl: "https://enclave.example.test", fetch: fetchMock as typeof fetch },
       {
-        version: 2,
+        version: 3,
         session_id: keys.sessionId,
         routing_key: ROUTING_KEY,
         request_key: encodeCanonicalBase64(keys.requestKey),

@@ -145,9 +145,20 @@ export type PcrConfig = {
    * 96-character hex string other than the all-zero value. When set, remote
    * PCR history is never fetched and Maple release verification is skipped.
    * Cannot be combined with `environment`, `pcr0Values`, `pcr0DevValues`,
-   * `remoteAttestationUrls`, or `remoteAttestation: true`.
+   * `remoteAttestationUrls`, `remoteAttestation: true`, or
+   * `requireReleaseVerification: true`.
    */
   staticAllowlist?: string[];
+  /**
+   * Whether Maple release verification must pass before a session is
+   * accepted (defaults to false, which only reports the result). When true,
+   * the enclave's measurements must be covered by a signed Maple release
+   * statement, and the signed PCR0 roots and history above no longer decide
+   * acceptance. Nitro attestation is verified either way. Loopback
+   * development servers keep their mock attestation. Cannot be combined
+   * with `staticAllowlist`.
+   */
+  requireReleaseVerification?: boolean;
 };
 
 async function readBoundedUtf8Body(response: Response, maxBytes: number): Promise<string> {
@@ -200,6 +211,7 @@ type CanonicalPcrConfig = {
   pcr0Values: string[];
   remoteAttestation: boolean;
   remoteAttestationUrl: string;
+  requireReleaseVerification?: true;
 };
 
 type CanonicalStaticAllowlistPcrConfig = {
@@ -234,6 +246,12 @@ function snapshotStaticAllowlistConfig(config: PcrConfig, rawAllowlist: unknown)
   if (config.remoteAttestation !== undefined && config.remoteAttestation !== false) {
     throw new TypeError(
       'PCR0 static allowlist requires "remoteAttestation" to be omitted or false.'
+    );
+  }
+  // A custom enclave has no Maple release statement to verify.
+  if (config.requireReleaseVerification === true) {
+    throw new TypeError(
+      'PCR0 static allowlist cannot be combined with "requireReleaseVerification".'
     );
   }
 
@@ -276,6 +294,13 @@ function snapshotStaticAllowlistConfig(config: PcrConfig, rawAllowlist: unknown)
  * This prevents caller mutations from changing which policy is validated or cached.
  */
 export function snapshotPcrConfig(config?: PcrConfig): PcrConfig {
+  const requireReleaseVerification: unknown = config?.requireReleaseVerification;
+  const isBooleanOrOmitted =
+    requireReleaseVerification === undefined || typeof requireReleaseVerification === "boolean";
+  if (!isBooleanOrOmitted) {
+    throw new TypeError('PCR config "requireReleaseVerification" must be a boolean.');
+  }
+
   const staticAllowlist = config?.staticAllowlist;
   if (staticAllowlist !== undefined) {
     return snapshotStaticAllowlistConfig(config as PcrConfig, staticAllowlist);
@@ -288,7 +313,8 @@ export function snapshotPcrConfig(config?: PcrConfig): PcrConfig {
     remoteAttestationUrls: {
       prod: config?.remoteAttestationUrls?.prod || PCR_HISTORY_URLS.prod,
       dev: config?.remoteAttestationUrls?.dev || PCR_HISTORY_URLS.dev
-    }
+    },
+    requireReleaseVerification: requireReleaseVerification === true
   };
 }
 
@@ -323,6 +349,11 @@ export function serializePcrConfig(config?: PcrConfig): string {
       ? snapshot.remoteAttestationUrls?.dev || PCR_HISTORY_URLS.dev
       : snapshot.remoteAttestationUrls?.prod || PCR_HISTORY_URLS.prod
   };
+  // Added only when set, so the report-only policy serializes exactly as it
+  // did before enforcement existed and an enforcing policy never matches it.
+  if (snapshot.requireReleaseVerification) {
+    canonical.requireReleaseVerification = true;
+  }
   return JSON.stringify(canonical);
 }
 
