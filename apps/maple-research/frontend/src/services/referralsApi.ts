@@ -52,6 +52,15 @@ export interface CheckoutVoucherResponse {
   referral_id: string;
 }
 
+/** Formats `discount_percent` for display, e.g. `20%`. `null` when there is no discount. */
+export function formatDiscountPercent(percent: number | null | undefined): string | null {
+  if (typeof percent !== "number" || !Number.isFinite(percent) || percent <= 0) {
+    return null;
+  }
+  const rounded = Math.round(percent * 100) / 100;
+  return `${Number.isInteger(rounded) ? rounded.toFixed(0) : String(rounded)}%`;
+}
+
 export type ReferralsFetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
 export class ReferralsApiError extends Error {

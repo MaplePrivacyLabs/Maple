@@ -8,6 +8,7 @@ import {
   BookOpen,
   CreditCard,
   Database,
+  Gift,
   KeyRound,
   LogOut,
   Menu,
@@ -38,8 +39,11 @@ import { beginAllChatRuntimeDeletionFence } from "@/services/chatRuntimeDeletion
 import { assertChatAccountCredential } from "@/services/chatAccountCredential";
 import { clearReferralSessionState } from "@/services/referralCode";
 import { getReferralsService } from "@/services/referralsService";
+import { FEATURE_FLAGS } from "@/services/flags";
+import { useFeatureFlag } from "@/services/useFeatureFlag";
 import { useBillingState } from "@/state/useLocalState";
 import type { TeamStatus } from "@/types/team";
+import { isWebReferralsSurface } from "@/utils/platform";
 import { getTeamSeatMismatch } from "@/utils/teamSeats";
 import { cn } from "@/utils/utils";
 
@@ -50,6 +54,7 @@ type SettingsNavItem = {
     | "/settings/preferences"
     | "/settings/security"
     | "/settings/billing"
+    | "/settings/invite"
     | "/settings/usage"
     | "/settings/team"
     | "/settings/api"
@@ -219,6 +224,8 @@ function SettingsLayoutContent() {
 
   const resolvedBillingStatus = currentBillingStatus ?? billingStatus;
   const isTeamPlan = isTeamBillingPlan(resolvedBillingStatus);
+  const referralsEnabled = useFeatureFlag(os.auth.user?.user.id, FEATURE_FLAGS.REFERRALS);
+  const showWebInvite = referralsEnabled === true && isWebReferralsSurface();
 
   const { data: teamStatus } = useQuery<TeamStatus>({
     queryKey: ["teamStatus"],
@@ -246,6 +253,9 @@ function SettingsLayoutContent() {
       label: "Plan",
       items: [
         { label: "Billing", to: "/settings/billing", icon: CreditCard },
+        ...(showWebInvite
+          ? [{ label: "Invite", to: "/settings/invite" as const, icon: Gift }]
+          : []),
         { label: "Usage", to: "/settings/usage" as const, icon: BarChart3 },
         ...(isTeamPlan
           ? [
