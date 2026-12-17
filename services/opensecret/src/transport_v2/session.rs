@@ -3,7 +3,7 @@ use std::{
     fmt,
     num::NonZeroUsize,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -166,6 +166,7 @@ pub(crate) struct Session {
     routing_key: [u8; HANDSHAKE_CHALLENGE_BYTES],
     expires_at: Instant,
     replay: ReplayRegistry,
+    release_verification_recorded: AtomicBool,
 }
 
 /// Proof that one request ID was atomically claimed under one exact session.
@@ -215,6 +216,10 @@ impl AdmittedRequest {
 
     pub(crate) const fn request_id(&self) -> RequestId {
         self.request_id
+    }
+
+    pub(crate) fn claim_release_verification_report(&self) -> bool {
+        self.session.claim_release_verification_report()
     }
 
     pub(crate) fn begin_response(self) -> Result<ResponseWriter, CryptoError> {
@@ -276,6 +281,7 @@ impl Session {
             routing_key,
             expires_at,
             replay: ReplayRegistry::new(replay_capacity, replay_budget),
+            release_verification_recorded: AtomicBool::new(false),
         })
     }
 
@@ -299,6 +305,14 @@ impl Session {
 
     pub(crate) fn is_expired(&self, now: Instant) -> bool {
         self.expires_at <= now
+    }
+
+    /// Claims the one-shot release-verification diagnostic slot for this
+    /// session. Transitions `false -> true` at most once and cannot be reset.
+    pub(crate) fn claim_release_verification_report(&self) -> bool {
+        !self
+            .release_verification_recorded
+            .swap(true, Ordering::AcqRel)
     }
 
     /// Authenticates the request record before claiming replay state. A caller
@@ -747,6 +761,70 @@ mod tests {
             .unwrap_err(),
             SessionError::InvalidLifetime
         );
+    }
+
+    #[test]
+    fn release_verification_report_claim_is_one_way_per_session() {
+        let start = Instant::now();
+        let client_secret = EphemeralSecret::random();
+        let client_public = PublicKey::from(&client_secret).to_bytes();
+        let server_secret = EphemeralSecret::random();
+        let server_public = PublicKey::from(&server_secret).to_bytes();
+        let transcript = HandshakeTranscript::new([8; 32], client_public, server_public);
+        let client = derive_client_session(client_secret, &transcript).unwrap();
+        let session = Arc::new(
+            Session::new_at(
+                derive_server_session(server_secret, &transcript).unwrap(),
+                [8; HANDSHAKE_CHALLENGE_BYTES],
+                start,
+                Duration::from_secs(60),
+                REPLAY_CAPACITY,
+                replay_budget(16),
+            )
+            .unwrap(),
+        );
+
+        let first_id = RequestId::from_bytes([1; 16]);
+        let second_id = RequestId::from_bytes([2; 16]);
+        let (first_admitted, _) = session
+            .open_and_admit(&client.encrypt_request(first_id, b"one").unwrap())
+            .unwrap();
+        let (second_admitted, _) = session
+            .open_and_admit(&client.encrypt_request(second_id, b"two").unwrap())
+            .unwrap();
+
+        assert!(first_admitted.claim_release_verification_report());
+        assert!(!first_admitted.claim_release_verification_report());
+        assert!(!second_admitted.claim_release_verification_report());
+        assert!(!session.claim_release_verification_report());
+    }
+
+    #[test]
+    fn concurrent_release_verification_report_claims_have_one_winner() {
+        let session = session_at(Instant::now(), 9, Duration::from_secs(60));
+        let thread_count = 8;
+        let barrier = Arc::new(Barrier::new(thread_count + 1));
+        let mut threads = Vec::new();
+        for _ in 0..thread_count {
+            let session = Arc::clone(&session);
+            let barrier = Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                session.claim_release_verification_report()
+            }));
+        }
+        barrier.wait();
+
+        let results: Vec<_> = threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect();
+        assert_eq!(results.iter().filter(|claimed| **claimed).count(), 1);
+        assert_eq!(
+            results.iter().filter(|claimed| !**claimed).count(),
+            thread_count - 1
+        );
+        assert!(!session.claim_release_verification_report());
     }
 
     #[test]
