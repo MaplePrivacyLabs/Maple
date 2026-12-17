@@ -192,6 +192,7 @@ impl ChatScreen {
             None => self.popup.open(ChatPopup::Model, cx),
         }
         self.reset_effort_input();
+        self.refresh_models_if_stale(MODEL_OPEN_REFRESH, cx);
     }
 
     /// The panel's footer, under the models: the selected model's level,

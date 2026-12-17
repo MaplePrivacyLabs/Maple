@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -22,7 +22,11 @@ use crate::maple_api::MapleApiSession;
 /// A cached catalog answers for this long without a network round trip.
 /// The ACP process is short-lived, so the cache lives on disk next to the
 /// account config and survives restarts.
-const MODEL_CATALOG_TTL_MS: u128 = 10 * 60 * 1000;
+const MODEL_CATALOG_TTL_MS: u128 = 5 * 60 * 1000;
+
+/// Cap live refreshes when a cached copy is available so slow/offline
+/// networks fall back promptly instead of stalling model discovery.
+const MODEL_CATALOG_FETCH_TIMEOUT: Duration = Duration::from_secs(3);
 
 const MODEL_CATALOG_CACHE_KEY: &str = "cache.model_catalog";
 
@@ -30,9 +34,6 @@ const MODEL_CATALOG_CACHE_KEY: &str = "cache.model_catalog";
 /// `agent.defaults`, whose saved model is also written on every runtime
 /// start, so a pick is never confused with a fallback.
 const MODEL_CHOICE_KEY: &str = "agent.model_choice";
-
-/// One background refresh at a time per process.
-static MODEL_CATALOG_REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 #[derive(Serialize, Deserialize)]
 struct CachedModelCatalog {
@@ -52,55 +53,46 @@ fn is_fresh(fetched_at_ms: u64) -> bool {
     unix_ms().saturating_sub(u128::from(fetched_at_ms)) < MODEL_CATALOG_TTL_MS
 }
 
-/// The account's catalog: from a fresh cache, from a stale one while a
-/// refresh runs in the background, or fetched when there is no cache.
-/// `None` only when there is no cache and the fetch fails.
-pub(super) async fn cached_catalog(
+fn cache_handle(
     paths: &AgentPathLayout,
     user_id: &str,
+) -> Option<(Arc<crate::store::Store>, crate::store::AccountId)> {
+    account_store(paths, user_id)
+        .ok()
+        .and_then(|(_, account)| paths.store().ok().map(|store| (Arc::clone(store), account)))
+}
+
+async fn read_cached_catalog(
+    cache: &Option<(Arc<crate::store::Store>, crate::store::AccountId)>,
+) -> Option<CachedModelCatalog> {
+    let (store, account) = cache.clone()?;
+    tokio::task::spawn_blocking(move || {
+        store
+            .account_setting(account, MODEL_CATALOG_CACHE_KEY)
+            .ok()
+            .flatten()
+            // An entry from an older build holds bare ids; refetch.
+            .and_then(|value| serde_json::from_value::<CachedModelCatalog>(value).ok())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn fetch_and_cache_catalog(
+    cache: Option<(Arc<crate::store::Store>, crate::store::AccountId)>,
     api: &Arc<MapleApiSession>,
+    fallback: Option<maple_sdk::ModelCatalogResponse>,
 ) -> Option<maple_sdk::ModelCatalogResponse> {
-    let cache = account_store(paths, user_id)
-        .ok()
-        .and_then(|(_, account)| paths.store().ok().map(|store| (Arc::clone(store), account)));
-    let cached = if let Some((store, account)) = cache.clone() {
-        tokio::task::spawn_blocking(move || {
-            store
-                .account_setting(account, MODEL_CATALOG_CACHE_KEY)
-                .ok()
-                .flatten()
-                // An entry from an older build holds bare ids; refetch.
-                .and_then(|value| serde_json::from_value::<CachedModelCatalog>(value).ok())
-        })
-        .await
-        .ok()
-        .flatten()
+    let fetched = if fallback.is_some() {
+        match tokio::time::timeout(MODEL_CATALOG_FETCH_TIMEOUT, api.model_catalog()).await {
+            Ok(result) => result,
+            Err(_) => Err("request timed out".to_string()),
+        }
     } else {
-        None
+        api.model_catalog().await
     };
-    if let Some(record) = cached {
-        if is_fresh(record.fetched_at_ms) {
-            return Some(record.catalog);
-        }
-        // Answer from the stale cache and refresh it for the next caller,
-        // so no request waits on the catalog after the first fetch.
-        if let Some(cache) = cache
-            && MODEL_CATALOG_REFRESH_IN_FLIGHT
-                .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-        {
-            let api = Arc::clone(api);
-            tokio::spawn(async move {
-                match api.model_catalog().await {
-                    Ok(catalog) => write_model_catalog(cache, catalog).await,
-                    Err(error) => log::warn!("Background model catalog refresh failed: {error}"),
-                }
-                MODEL_CATALOG_REFRESH_IN_FLIGHT.store(false, Ordering::Relaxed);
-            });
-        }
-        return Some(record.catalog);
-    }
-    match api.model_catalog().await {
+    match fetched {
         Ok(catalog) => {
             if let Some(cache) = cache {
                 write_model_catalog(cache, catalog.clone()).await;
@@ -109,9 +101,26 @@ pub(super) async fn cached_catalog(
         }
         Err(error) => {
             log::warn!("Failed to fetch the Maple Work model catalog: {error}");
-            None
+            fallback
         }
     }
+}
+
+/// The account's catalog: from a fresh cache, or fetched live when missing or
+/// stale (falling back to any stale cached copy on error/timeout).
+pub(super) async fn cached_catalog(
+    paths: &AgentPathLayout,
+    user_id: &str,
+    api: &Arc<MapleApiSession>,
+) -> Option<maple_sdk::ModelCatalogResponse> {
+    let cache = cache_handle(paths, user_id);
+    let cached = read_cached_catalog(&cache).await;
+    if let Some(record) = &cached
+        && is_fresh(record.fetched_at_ms)
+    {
+        return Some(record.catalog.clone());
+    }
+    fetch_and_cache_catalog(cache, api, cached.map(|record| record.catalog)).await
 }
 
 async fn write_model_catalog(
@@ -322,11 +331,15 @@ impl AgentRuntimeHandle {
     }
 
     /// Full presentation metadata from the advanced catalog, including labels
-    /// for concrete models and aliases, served from the disk cache when it
-    /// has one. Does not select or add any models.
+    /// for concrete models and aliases. Fetches live and refreshes the disk
+    /// cache, falling back to the cached copy on network error or timeout.
     pub async fn model_catalog(&self) -> Result<maple_sdk::ModelCatalogResponse, String> {
         let api = self.api().await?;
-        let catalog = cached_catalog(self.paths(), &self.user_id, &api)
+        let cache = cache_handle(self.paths(), &self.user_id);
+        let fallback = read_cached_catalog(&cache)
+            .await
+            .map(|record| record.catalog);
+        let catalog = fetch_and_cache_catalog(cache, &api, fallback)
             .await
             .ok_or_else(|| "The model catalog is unavailable".to_string())?;
         self.verify_generation().await?;
@@ -385,7 +398,12 @@ impl AgentRuntimeHandle {
 
     /// Which voice endpoints the account's catalog offers.
     pub async fn audio_capabilities(&self) -> Result<AudioCapabilities, String> {
-        let audio = self.model_catalog().await?.audio.unwrap_or_default();
+        let api = self.api().await?;
+        let catalog = cached_catalog(self.paths(), &self.user_id, &api)
+            .await
+            .ok_or_else(|| "The model catalog is unavailable".to_string())?;
+        self.verify_generation().await?;
+        let audio = catalog.audio.unwrap_or_default();
         let available = |endpoint: Option<&maple_sdk::CatalogAudioEndpoint>| {
             endpoint.is_some_and(|endpoint| endpoint.available)
         };

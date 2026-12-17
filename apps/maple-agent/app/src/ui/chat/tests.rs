@@ -4693,6 +4693,36 @@ mod state_tests {
         });
     }
 
+    #[gpui::test]
+    fn test_model_refresh_triggers_respect_return_and_open_cooldowns(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let screen = screen(cx);
+        screen.update(cx, |this, cx| {
+            this.booting = false;
+            this.models = vec!["glm-5-3".into()];
+            this.selected_model = Some("glm-5-3".into());
+
+            // Two minutes old: return check (5m) does not refresh and does not
+            // bump models_refreshed_at, so opening the picker (60s) still refreshes.
+            let two_min_ago = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(120))
+                .unwrap();
+            this.models_refreshed_at = Some(two_min_ago);
+            let gen_before = this.models_generation;
+
+            this.refresh_models_on_return(cx);
+            assert_eq!(this.models_generation, gen_before);
+            assert_eq!(this.models_refreshed_at, Some(two_min_ago));
+
+            this.open_model_panel(cx);
+            assert_eq!(this.models_generation, gen_before + 1);
+
+            // Immediately reopening within 60s does not refresh again.
+            this.open_model_panel(cx);
+            assert_eq!(this.models_generation, gen_before + 1);
+        });
+    }
+
     /// A pick waits for the task's next message: updates of the task on its
     /// old model leave it alone, and a switch the task makes, here or on
     /// another surface, moves the selector to the new model.
