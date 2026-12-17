@@ -1462,3 +1462,61 @@ fn stop_scope_bypass_stops_bypass_launches_and_turns_only() {
         })
     ));
 }
+
+#[test]
+fn other_tools_and_todos_emit_working_activity_label() {
+    let mut machine = machine();
+    running(&mut machine, false);
+
+    let effects = step(
+        &mut machine,
+        Input::Event(AgentEvent::ItemCompleted(AgentItem::Other {
+            id: "f1".into(),
+            kind: "fetch".into(),
+        })),
+    );
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::SubagentActivity(label) if label == "Working")),
+        "{effects:?}"
+    );
+    assert_eq!(
+        latest_activity_label(&machine.view().activity).as_deref(),
+        Some("Working")
+    );
+
+    let started = step(
+        &mut machine,
+        Input::Event(AgentEvent::ItemStarted(AgentItem::TodoList {
+            id: "t1".into(),
+            items: vec![TodoEntry {
+                text: "Research".into(),
+                completed: false,
+            }],
+        })),
+    );
+    assert!(
+        started
+            .iter()
+            .any(|effect| matches!(effect, Effect::SubagentActivity(label) if label == "Working")),
+        "{started:?}"
+    );
+
+    let completed = step(
+        &mut machine,
+        Input::Event(AgentEvent::ItemCompleted(AgentItem::TodoList {
+            id: "t1".into(),
+            items: vec![TodoEntry {
+                text: "Research".into(),
+                completed: true,
+            }],
+        })),
+    );
+    assert!(
+        completed
+            .iter()
+            .any(|effect| matches!(effect, Effect::SubagentActivity(label) if label == "Working")),
+        "{completed:?}"
+    );
+}

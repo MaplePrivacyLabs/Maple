@@ -675,7 +675,7 @@ impl NativeAgent {
             let background = view.running?;
             (
                 background,
-                latest_activity_label(&view.activity),
+                view.activity_label(),
                 view.activity.model.clone(),
             )
         };
@@ -931,6 +931,7 @@ impl SubagentApprovalTarget {
             view.activity
                 .commands
                 .retain(|command| command.id != call.tool_call_id);
+            view.tool_args.remove(&call.tool_call_id);
         }
         shared.publish(None, false);
     }
@@ -996,6 +997,8 @@ struct NativeView {
     row_id: String,
     /// Whether a turn runs, and whether in the background.
     running: Option<bool>,
+    /// True once the current turn has received model or tool activity.
+    turn_active: bool,
     revision: u64,
     last_update: Option<Instant>,
     last_emitted_activity: Option<String>,
@@ -1026,6 +1029,7 @@ impl Shared {
                 activity_text_dirty: false,
                 row_id: String::new(),
                 running: None,
+                turn_active: false,
                 revision: 0,
                 last_update: None,
                 last_emitted_activity: None,
@@ -1119,6 +1123,7 @@ impl Shared {
         view.row_id =
             row_id.unwrap_or_else(|| format!("external-{}-turn-{number}", self.info.agent_id));
         view.running = Some(background);
+        view.turn_active = false;
         view.last_emitted_activity = None;
         view.streaming_text = false;
         view.reply_error = None;
@@ -1134,6 +1139,7 @@ impl Shared {
         let mut view = lock(&self.view);
         view.sync_activity_text();
         view.running = None;
+        view.turn_active = false;
         view.pending_permissions.clear();
         view.activity.pending_permission = None;
         let reply_error = view.reply_error.take();
@@ -1174,8 +1180,16 @@ impl Shared {
         let change = lock(&self.view).apply(event);
         match change {
             RowChange::Unchanged => {}
+            RowChange::ActivityOnly => self.publish_activity(),
             RowChange::Changed => self.publish(None, false),
             RowChange::Streamed => self.publish(None, true),
+        }
+    }
+
+    fn publish_activity(&self) {
+        let label = lock(&self.view).take_activity_update();
+        if let Some(label) = label {
+            self.info.emit_subagent_activity(label);
         }
     }
 
@@ -1217,23 +1231,9 @@ impl Shared {
             view.revision = next_timeline_revision();
             view.sync_activity_text();
             view.activity.elapsed_ms = self.elapsed_ms();
-            let next_activity = if streamed {
-                None
-            } else {
-                match latest_activity_label(&view.activity) {
-                    Some(text) if view.last_emitted_activity.as_deref() != Some(text.as_str()) => {
-                        view.last_emitted_activity = Some(text.clone());
-                        Some(text)
-                    }
-                    None if view.last_emitted_activity.is_some() => {
-                        let fallback = "Working".to_string();
-                        view.last_emitted_activity = Some(fallback.clone());
-                        Some(fallback)
-                    }
-                    _ => None,
-                }
-            };
-            (self.row(&view, result_text), next_activity)
+            let item = self.row(&view, result_text);
+            let label = (!streamed).then(|| view.take_activity_update()).flatten();
+            (item, label)
         };
         self.info.emit_item(item);
         if let Some(label) = label {
@@ -1963,6 +1963,8 @@ async fn report_inner(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RowChange {
     Unchanged,
+    /// Only the subagent card's activity label changed, not the transcript row.
+    ActivityOnly,
     /// Repaint the row now.
     Changed,
     /// Streamed text: repaint at most every [`LIVE_ROW_INTERVAL`].
@@ -1977,6 +1979,34 @@ impl NativeView {
         }
     }
 
+    fn activity_label(&self) -> Option<String> {
+        latest_activity_label(&self.activity)
+            .or_else(|| self.turn_active.then(|| "Working".to_string()))
+    }
+
+    fn take_activity_update(&mut self) -> Option<String> {
+        self.running?;
+        let label = self.activity_label().or_else(|| {
+            self.last_emitted_activity
+                .as_ref()
+                .map(|_| "Working".to_string())
+        })?;
+        if self.last_emitted_activity.as_deref() == Some(label.as_str()) {
+            return None;
+        }
+        self.last_emitted_activity = Some(label.clone());
+        Some(label)
+    }
+
+    fn mark_turn_active(&mut self) -> RowChange {
+        if self.turn_active {
+            RowChange::Unchanged
+        } else {
+            self.turn_active = true;
+            RowChange::ActivityOnly
+        }
+    }
+
     fn apply(&mut self, event: &AgentEvent<SessionMessage>) -> RowChange {
         if self.running.is_none() {
             return RowChange::Unchanged;
@@ -1986,11 +2016,17 @@ impl NativeView {
                 message: SessionMessage::Llm(Message::Assistant(_)),
             } => {
                 self.streaming_text = false;
-                RowChange::Unchanged
+                self.mark_turn_active()
             }
+            AgentEvent::MessageUpdate {
+                event:
+                    AssistantMessageEvent::ThinkingStart { .. }
+                    | AssistantMessageEvent::ToolCallStart { .. },
+            } => self.mark_turn_active(),
             AgentEvent::MessageUpdate {
                 event: AssistantMessageEvent::TextDelta { delta, .. },
             } => {
+                self.turn_active = true;
                 let first_delta = !self.streaming_text;
                 if first_delta {
                     self.full_text.clear();
@@ -2013,6 +2049,7 @@ impl NativeView {
             AgentEvent::MessageEnd {
                 message: SessionMessage::Llm(Message::Assistant(reply)),
             } => {
+                let became_active = self.mark_turn_active();
                 self.reply_error = reply.is_failure().then(|| {
                     reply
                         .error_message
@@ -2023,7 +2060,7 @@ impl NativeView {
                 // A reply that only calls tools keeps what the subagent last
                 // said on the row.
                 if text.is_empty() {
-                    return RowChange::Unchanged;
+                    return became_active;
                 }
                 self.activity.text = bounded_activity_text(&text);
                 self.activity_text_dirty = false;
@@ -2046,10 +2083,11 @@ impl NativeView {
     }
 
     fn tool_started(&mut self, id: &str, name: &str, args: &Value) -> RowChange {
+        let became_active = self.mark_turn_active();
         match name {
             "bash" | "powershell" => {
                 let Some(command) = args["command"].as_str() else {
-                    return RowChange::Unchanged;
+                    return became_active;
                 };
                 self.activity
                     .record_command_started(id.into(), command.into());
@@ -2057,9 +2095,9 @@ impl NativeView {
             }
             "edit" | "write" | "todo_write" => {
                 self.tool_args.insert(id.into(), args.clone());
-                RowChange::Unchanged
+                became_active
             }
-            _ => RowChange::Unchanged,
+            _ => became_active,
         }
     }
 
@@ -2070,6 +2108,7 @@ impl NativeView {
         result: &AgentToolResult,
         is_error: bool,
     ) -> RowChange {
+        let became_active = self.mark_turn_active();
         if matches!(name, "bash" | "powershell") {
             let Some(command) = self
                 .activity
@@ -2077,7 +2116,7 @@ impl NativeView {
                 .iter_mut()
                 .find(|command| command.id == id)
             else {
-                return RowChange::Unchanged;
+                return became_active;
             };
             command.status = if is_error { "failed" } else { "completed" }.into();
             command.exit_code = if is_error {
@@ -2105,12 +2144,12 @@ impl NativeView {
             }
         }
         let Some(args) = self.tool_args.remove(id).filter(|_| !is_error) else {
-            return RowChange::Unchanged;
+            return became_active;
         };
         match name {
             "edit" | "write" => {
                 let Some(path) = args["path"].as_str() else {
-                    return RowChange::Unchanged;
+                    return became_active;
                 };
                 self.activity.record_file_changes(vec![FileChangeEntry {
                     path: tail_bounded(path, MAX_ACTIVITY_METADATA_CHARS),
@@ -2119,7 +2158,7 @@ impl NativeView {
             }
             "todo_write" => {
                 let Some(todos) = args["todos"].as_array() else {
-                    return RowChange::Unchanged;
+                    return became_active;
                 };
                 self.activity.record_todos(
                     todos
@@ -2137,7 +2176,7 @@ impl NativeView {
                         .collect(),
                 );
             }
-            _ => return RowChange::Unchanged,
+            _ => return became_active,
         }
         RowChange::Changed
     }
@@ -2174,14 +2213,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn native_view_preserves_full_text_above_512k_while_bounding_activity_preview() {
-        let mut view = NativeView {
+    fn test_native_view() -> NativeView {
+        NativeView {
             activity: ExternalAgentActivity::default(),
             full_text: String::new(),
             activity_text_dirty: false,
             row_id: "row-1".into(),
             running: Some(false),
+            turn_active: false,
             revision: 0,
             last_update: None,
             last_emitted_activity: None,
@@ -2190,7 +2229,12 @@ mod tests {
             tool_args: HashMap::new(),
             pending_permissions: Vec::new(),
             next_permission_id: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn native_view_preserves_full_text_above_512k_while_bounding_activity_preview() {
+        let mut view = test_native_view();
         let pad = "n".repeat(300 * 1024);
         for chunk in [
             "START_NATIVE_MARKER\n",
@@ -2215,5 +2259,101 @@ mod tests {
         assert!(view.activity.text.contains("START_NATIVE_MARKER"));
         assert!(view.activity.text.contains("END_NATIVE_MARKER"));
         assert!(!view.activity.text.contains("MIDDLE_NATIVE_MARKER_42"));
+    }
+
+    #[test]
+    fn native_view_switches_to_working_on_activity_and_keeps_explicit_prompts() {
+        let mut view = test_native_view();
+        let ok_result = AgentToolResult::text("ok");
+
+        assert_eq!(view.activity_label(), None);
+
+        let change = view.apply(&AgentEvent::MessageUpdate {
+            event: AssistantMessageEvent::ThinkingStart { index: 0 },
+        });
+        assert_eq!(change, RowChange::ActivityOnly);
+        assert_eq!(view.take_activity_update().as_deref(), Some("Working"));
+        assert_eq!(view.take_activity_update(), None);
+
+        // Non-shell and shell tools keep the simple Working label without per-tool details.
+        let change = view.apply(&AgentEvent::ToolExecutionStart {
+            tool_call_id: "ws-1".into(),
+            tool_name: "web_search".into(),
+            args: json!({"query": "nuclear capacity factor"}),
+        });
+        assert_eq!(change, RowChange::Unchanged);
+        assert_eq!(view.activity_label().as_deref(), Some("Working"));
+
+        let change = view.apply(&AgentEvent::ToolExecutionEnd {
+            tool_call_id: "ws-1".into(),
+            tool_name: "web_search".into(),
+            result: ok_result.clone(),
+            is_error: false,
+        });
+        assert_eq!(change, RowChange::Changed);
+        assert_eq!(view.activity.tool_counts.get("fetch"), Some(&1));
+        assert_eq!(view.activity_label().as_deref(), Some("Working"));
+        assert_eq!(view.take_activity_update(), None);
+
+        let change = view.apply(&AgentEvent::ToolExecutionStart {
+            tool_call_id: "cmd-1".into(),
+            tool_name: "bash".into(),
+            args: json!({"command": "cargo test"}),
+        });
+        assert_eq!(change, RowChange::Changed);
+        assert_eq!(view.activity_label().as_deref(), Some("Working"));
+
+        let change = view.apply(&AgentEvent::ToolExecutionEnd {
+            tool_call_id: "cmd-1".into(),
+            tool_name: "bash".into(),
+            result: ok_result.clone(),
+            is_error: false,
+        });
+        assert_eq!(change, RowChange::Changed);
+        assert_eq!(view.activity_label().as_deref(), Some("Working"));
+
+        view.apply(&AgentEvent::ToolExecutionStart {
+            tool_call_id: "edit-1".into(),
+            tool_name: "edit".into(),
+            args: json!({"path": "src/lib.rs"}),
+        });
+        view.apply(&AgentEvent::ToolExecutionEnd {
+            tool_call_id: "edit-1".into(),
+            tool_name: "edit".into(),
+            result: ok_result,
+            is_error: false,
+        });
+        assert_eq!(view.activity_label().as_deref(), Some("Working"));
+
+        // Explicit approval and question labels take priority, then revert to Working.
+        view.activity.pending_permission = Some("approve https://example.com".into());
+        assert_eq!(
+            view.take_activity_update().as_deref(),
+            Some("Waiting for you to approve https://example.com")
+        );
+        view.activity.pending_permission = None;
+        assert_eq!(view.take_activity_update().as_deref(), Some("Working"));
+
+        view.activity.status = "waiting".into();
+        assert_eq!(
+            view.take_activity_update().as_deref(),
+            Some("Asked a question")
+        );
+        view.activity.status = "running".into();
+        assert_eq!(view.take_activity_update().as_deref(), Some("Working"));
+    }
+
+    #[test]
+    fn native_view_switches_to_working_on_first_non_shell_tool_start() {
+        let mut view = test_native_view();
+        assert_eq!(view.activity_label(), None);
+
+        let change = view.apply(&AgentEvent::ToolExecutionStart {
+            tool_call_id: "url-1".into(),
+            tool_name: "open_url".into(),
+            args: json!({"url": "https://example.com/nuclear"}),
+        });
+        assert_eq!(change, RowChange::ActivityOnly);
+        assert_eq!(view.take_activity_update().as_deref(), Some("Working"));
     }
 }
