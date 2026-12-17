@@ -7,6 +7,7 @@ import {
   type AttestationDocument
 } from "../attestation";
 import { CLIENT_APP_HEADER } from "../clientApp";
+import { getReportedPlatform } from "../clientPlatform";
 import {
   isStaticAllowlistPcrConfig,
   pcr0BytesToHex,
@@ -520,7 +521,7 @@ export class TransportV2Client {
     if (result !== undefined) {
       this.#unreportedReleaseEvidence = undefined;
       const clientApp = headers.find(({ name }) => name.toLowerCase() === CLIENT_APP_HEADER)?.value;
-      const report = formatReleaseVerificationReport(result, clientApp);
+      const report = formatReleaseVerificationReport(result, clientApp, getReportedPlatform());
       headers.push({ name: RELEASE_VERIFICATION_HEADER, value: report });
     }
     return { ...request, headers };

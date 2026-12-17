@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import * as platform from "@/utils/platform";
 import { openSecretClientConfig } from "./openSecretClientConfig";
 
 const PCR_ENV_VAR = "VITE_OPEN_SECRET_PCR_ENVIRONMENT";
@@ -12,8 +13,19 @@ function setPcrEnv(value: string | undefined) {
   }
 }
 
+function runIn(runtime: "web" | "ios" | "android" | "desktop") {
+  spyOn(platform, "isIOS").mockReturnValue(runtime === "ios");
+  spyOn(platform, "isAndroid").mockReturnValue(runtime === "android");
+  spyOn(platform, "isTauriDesktop").mockReturnValue(runtime === "desktop");
+}
+
+beforeEach(() => {
+  runIn("web");
+});
+
 afterEach(() => {
   setPcrEnv(originalPcrEnv);
+  mock.restore();
 });
 
 describe("openSecretClientConfig", () => {
@@ -43,5 +55,16 @@ describe("openSecretClientConfig", () => {
 
     expect(config.pcrConfig.environment).toBe("development");
     expect(config.pcrConfig.requireReleaseVerification).toBe(true);
+  });
+
+  test.each([
+    ["Tauri iOS", "ios"],
+    ["Tauri Android", "android"],
+    ["Tauri desktop", "desktop"],
+    ["a browser", "web"]
+  ] as const)("reports %s as clientPlatform %s", (_runtime, expected) => {
+    runIn(expected);
+
+    expect(openSecretClientConfig().clientPlatform).toBe(expected);
   });
 });
