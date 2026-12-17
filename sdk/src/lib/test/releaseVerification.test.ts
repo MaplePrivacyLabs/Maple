@@ -8,7 +8,9 @@ import { resolve } from "node:path";
 import type { TrustedRoot } from "@freedomofpress/sigstore-browser";
 
 import { mockV3AttestationDocument, mockV3Session } from "../../../test/fixtures/mockV3Session";
+import { setApiUrl } from "../api";
 import { isLocalDevelopmentApiUrl, type AttestationDocument } from "../attestation";
+import { getReportedPlatform, setReportedPlatform } from "../clientPlatform";
 import {
   Pcr0ValidationError,
   requireTrustedPcr0,
@@ -42,6 +44,7 @@ import {
   type TransportV2Request
 } from "../transportV2/protocol";
 import { TransportV2Session } from "../transportV2/session";
+import { SAMPLE_USER_AGENTS } from "./fixtures/userAgents";
 
 const SDK_ROOT = resolve(import.meta.dir, "../../..");
 const SDK_PACKAGE = JSON.parse(readFileSync(resolve(SDK_ROOT, "package.json"), "utf8")) as {
@@ -91,8 +94,15 @@ const networkForbidden = async () => {
 };
 const notFound: FetchBundle = async () => new Response("not found", { status: 404 });
 
+// Sessions report the platform configured for the SDK; pin it so their
+// expected headers do not depend on the test runner's own User-Agent.
+const configuredPlatform = getReportedPlatform();
 beforeEach(() => {
   resetReleaseEvidenceState();
+  setReportedPlatform("desktop");
+});
+afterEach(() => {
+  setReportedPlatform(configuredPlatform);
 });
 
 function pcrMap(observation: ReleaseEvidenceObservation): Map<number, Uint8Array> {
@@ -244,30 +254,30 @@ function deferred<T>() {
 describe("the release verification report", () => {
   test("reports a pass from an embedded bundle", async () => {
     const result = await offlineObserver()(DEV_RELEASE);
-    expect(formatReleaseVerificationReport(result, "chat")).toBe(
-      `outcome=pass; source=embedded; reason=none; sdk=${SDK_LABEL}; app=chat`
+    expect(formatReleaseVerificationReport(result, "chat", "desktop")).toBe(
+      `outcome=pass; source=embedded; reason=none; sdk=${SDK_LABEL}; app=chat; platform=desktop`
     );
   });
 
   test("reports a pass from the verification cache as source=cache", async () => {
     await offlineObserver()(DEV_RELEASE);
     const cached = await offlineObserver()(DEV_RELEASE);
-    expect(formatReleaseVerificationReport(cached, "work")).toBe(
-      `outcome=pass; source=cache; reason=none; sdk=${SDK_LABEL}; app=work`
+    expect(formatReleaseVerificationReport(cached, "work", "desktop")).toBe(
+      `outcome=pass; source=cache; reason=none; sdk=${SDK_LABEL}; app=work; platform=desktop`
     );
   });
 
   test("reports a failed bundle fetch as source=fetched with its category", async () => {
     const result = await offlineObserver({ fetchImpl: notFound })(UNKNOWN_RELEASE);
-    expect(formatReleaseVerificationReport(result, "proxy")).toBe(
-      `outcome=fail; source=fetched; reason=bundle-not-found; sdk=${SDK_LABEL}; app=proxy`
+    expect(formatReleaseVerificationReport(result, "proxy", "desktop")).toBe(
+      `outcome=fail; source=fetched; reason=bundle-not-found; sdk=${SDK_LABEL}; app=proxy; platform=desktop`
     );
   });
 
   test("reports source=none when no bundle was looked up", async () => {
     const result = await offlineObserver()({ ...DEV_RELEASE, pcr1: "" });
-    expect(formatReleaseVerificationReport(result, "chat")).toBe(
-      `outcome=fail; source=none; reason=statement-measurement-mismatch; sdk=${SDK_LABEL}; app=chat`
+    expect(formatReleaseVerificationReport(result, "chat", "desktop")).toBe(
+      `outcome=fail; source=none; reason=statement-measurement-mismatch; sdk=${SDK_LABEL}; app=chat; platform=desktop`
     );
   });
 
@@ -275,15 +285,25 @@ describe("the release verification report", () => {
     resetReleaseEvidenceState({ initialTrustedRoot: ROOT_WITHOUT_REKOR_LOG });
     const result = await offlineObserver()(DEV_RELEASE);
     expect(result).toMatchObject({ category: "tlog-unknown-log" });
-    expect(formatReleaseVerificationReport(result, "chat")).toBe(
-      `outcome=fail; source=embedded; reason=trust-refresh-failed; sdk=${SDK_LABEL}; app=chat`
+    expect(formatReleaseVerificationReport(result, "chat", "desktop")).toBe(
+      `outcome=fail; source=embedded; reason=trust-refresh-failed; sdk=${SDK_LABEL}; app=chat; platform=desktop`
     );
   });
 
   test.each([undefined, "auth", "CHAT"])("reports app %p as app=other", async (app) => {
     const result = await offlineObserver()(DEV_RELEASE);
-    expect(formatReleaseVerificationReport(result, app)).toEndWith("; app=other");
+    expect(formatReleaseVerificationReport(result, app, "desktop")).toContain("; app=other;");
   });
+
+  test.each(["web-firefox", "ios", "other"] as const)(
+    "ends with the configured platform %s",
+    async (platform) => {
+      const result = await offlineObserver()(DEV_RELEASE);
+      expect(formatReleaseVerificationReport(result, "chat", platform)).toEndWith(
+        `; app=chat; platform=${platform}`
+      );
+    }
+  );
 
   test("labels the SDK with the package's major and minor version", () => {
     expect(SDK_LABEL).toMatch(/^ts\/\d+\.\d+$/);
@@ -321,10 +341,50 @@ describe("a report-only session", () => {
 
     expect(headers.sealed.map(reportsIn)).toEqual([
       [],
-      [`outcome=pass; source=embedded; reason=none; sdk=${SDK_LABEL}; app=chat`],
+      [`outcome=pass; source=embedded; reason=none; sdk=${SDK_LABEL}; app=chat; platform=desktop`],
       []
     ]);
     client.dispose();
+  });
+
+  test("reports the User-Agent's bucket and never the User-Agent itself", async () => {
+    const userAgent = SAMPLE_USER_AGENTS.desktopFirefox;
+    const navigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    Object.defineProperty(globalThis, "navigator", {
+      value: { userAgent },
+      configurable: true
+    });
+    const info = spyOn(console, "info");
+    const warn = spyOn(console, "warn");
+    try {
+      setApiUrl(LOOPBACK_API_URL, REPORT_ONLY_DEV_POLICY, "chat");
+      const verification = deferred<ReleaseEvidenceResult>();
+      const enclave = mockEnclave({
+        pcrConfig: { ...REPORT_ONLY_DEV_POLICY, pcr0DevValues: [DEV_RELEASE.pcr0] },
+        observer: () => verification.promise
+      });
+      const client = await enclave.establish();
+      verification.resolve(await offlineObserver()(DEV_RELEASE));
+      await nextTurn();
+      await send(client, [{ name: "x-maple-client-app", value: "chat" }]);
+      client.dispose();
+    } finally {
+      if (navigator) Object.defineProperty(globalThis, "navigator", navigator);
+      info.mockRestore();
+      warn.mockRestore();
+    }
+
+    expect(headers.sealed.map(reportsIn)).toEqual([
+      [
+        `outcome=pass; source=embedded; reason=none; sdk=${SDK_LABEL}; app=chat; platform=web-firefox`
+      ]
+    ]);
+    const sealedValues = headers.sealed.flat().map((header) => header.value);
+    const logged = [...info.mock.calls, ...warn.mock.calls].flat().map(String);
+    for (const written of [...sealedValues, ...logged]) {
+      expect(written).not.toContain(userAgent);
+      expect(written).not.toContain("Firefox/");
+    }
   });
 
   test("strips a caller-supplied report whatever its case", async () => {
@@ -346,7 +406,9 @@ describe("a report-only session", () => {
 
     expect(headers.sealed.map(reportsIn)).toEqual([
       [],
-      [`outcome=fail; source=fetched; reason=bundle-not-found; sdk=${SDK_LABEL}; app=other`]
+      [
+        `outcome=fail; source=fetched; reason=bundle-not-found; sdk=${SDK_LABEL}; app=other; platform=desktop`
+      ]
     ]);
     client.dispose();
   });
@@ -376,7 +438,9 @@ describe("an enforcing session", () => {
       await send(client);
 
       expect(headers.sealed.map(reportsIn)).toEqual([
-        [`outcome=pass; source=embedded; reason=none; sdk=${SDK_LABEL}; app=other`]
+        [
+          `outcome=pass; source=embedded; reason=none; sdk=${SDK_LABEL}; app=other; platform=desktop`
+        ]
       ]);
       client.dispose();
     }

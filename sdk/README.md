@@ -67,6 +67,21 @@ forward it to inference providers. No Transport V2 metadata-version change is
 required, and changing SDK source does not publish a package or update an
 installed application.
 
+The TypeScript provider also accepts `clientPlatform` (`web`, `desktop`, `ios`,
+or `android`) for release verification counts:
+
+```tsx
+<OpenSecretProvider apiUrl={apiUrl} clientId={clientId} clientApp="chat" clientPlatform="ios">
+  {children}
+</OpenSecretProvider>
+```
+
+`desktop`, `ios`, and `android` are reported as given. With `web` or no hint,
+the SDK reports the browser engine from `navigator.userAgent` as `web-chromium`,
+`web-safari`, or `web-firefox`, and anything else as `other`. Only that bucket
+leaves the SDK, never the `User-Agent` itself. Native shells should pass the
+hint, because their web views look like ordinary browsers.
+
 ## Package identity migration
 
 The package names are `@mapleai/sdk` and `maple-sdk`, first published at
