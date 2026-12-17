@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::{Result, TransportV2Error, ROUTING_KEY_HEADER};
+use crate::release_verification::RELEASE_VERIFICATION_HEADER;
 
 const VERSION: u8 = 2;
 const REQUEST_ID_BYTES: usize = 16;
@@ -185,15 +186,41 @@ impl LogicalRequest {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
+        self.encode_with_release_verification(|| None)
+    }
+
+    pub(crate) fn encode_with_release_verification(
+        &self,
+        take_release_verification: impl FnOnce() -> Option<String>,
+    ) -> Result<Zeroizing<Vec<u8>>> {
         self.validate()?;
+        let mut headers: Vec<LogicalHeader> = self
+            .headers
+            .iter()
+            .filter(|header| {
+                !header
+                    .name()
+                    .eq_ignore_ascii_case(RELEASE_VERIFICATION_HEADER)
+            })
+            .cloned()
+            .collect();
+        if headers.len() < MAX_HEADER_COUNT {
+            if let Some(value) = take_release_verification() {
+                headers.push(LogicalHeader::new(
+                    RELEASE_VERIFICATION_HEADER.to_string(),
+                    value,
+                )?);
+            }
+        }
         let metadata = RequestMetadata {
             version: VERSION,
             credential: self.credential.clone(),
             cache_namespace_root: self.cache_namespace_root.clone(),
             method: self.method.as_str().to_string(),
             target: self.target.clone(),
-            headers: self.headers.clone(),
+            headers,
             body_present: self.body.is_some(),
         };
         let encoded_metadata = Zeroizing::new(
@@ -387,5 +414,63 @@ mod tests {
         let second = RequestId::random().unwrap();
         assert_eq!(first.as_bytes().len(), 16);
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn release_verification_header_strips_caller_copies_and_attaches_latched_value() {
+        let request = LogicalRequest::new(
+            None,
+            None,
+            Method::GET,
+            "/v1/models".into(),
+            vec![
+                LogicalHeader::new(RELEASE_VERIFICATION_HEADER.into(), "spoofed".into()).unwrap(),
+                LogicalHeader::new("x-client-metadata".into(), "kept".into()).unwrap(),
+                LogicalHeader::new(RELEASE_VERIFICATION_HEADER.into(), "spoofed-2".into()).unwrap(),
+            ],
+            None,
+        )
+        .unwrap();
+
+        let encoded = request
+            .encode_with_release_verification(|| {
+                Some("outcome=pass; source=embedded; reason=none; sdk=rust/5.1; app=other".into())
+            })
+            .unwrap();
+        let length = u32::from_be_bytes(encoded[..4].try_into().unwrap()) as usize;
+        let metadata: serde_json::Value = serde_json::from_slice(&encoded[4..4 + length]).unwrap();
+        let headers = metadata["headers"].as_array().unwrap();
+        assert_eq!(headers.len(), 2);
+        assert_eq!(headers[0]["name"], "x-client-metadata");
+        assert_eq!(headers[0]["value"], "kept");
+        assert_eq!(headers[1]["name"], RELEASE_VERIFICATION_HEADER);
+        assert_eq!(
+            headers[1]["value"],
+            "outcome=pass; source=embedded; reason=none; sdk=rust/5.1; app=other"
+        );
+    }
+
+    #[test]
+    fn full_header_list_preserves_release_verification_latch_without_failing() {
+        let headers: Vec<LogicalHeader> = (0..MAX_HEADER_COUNT)
+            .map(|index| LogicalHeader::new(format!("x-header-{index}"), "v".into()).unwrap())
+            .collect();
+        let request =
+            LogicalRequest::new(None, None, Method::GET, "/v1/models".into(), headers, None)
+                .unwrap();
+        let mut latch_called = false;
+        let encoded = request
+            .encode_with_release_verification(|| {
+                latch_called = true;
+                Some("outcome=pass; source=embedded; reason=none; sdk=rust/5.1; app=other".into())
+            })
+            .unwrap();
+        assert!(!latch_called);
+        let length = u32::from_be_bytes(encoded[..4].try_into().unwrap()) as usize;
+        let metadata: serde_json::Value = serde_json::from_slice(&encoded[4..4 + length]).unwrap();
+        assert_eq!(
+            metadata["headers"].as_array().unwrap().len(),
+            MAX_HEADER_COUNT
+        );
     }
 }

@@ -10,10 +10,12 @@ use super::bundle::{
 };
 use super::trust::{approval_key, embedded_trusted_root, tuf_http_client, RootRefresher};
 use super::{
-    ObservationTimeouts, ReleaseBundleSource, ReleaseVerificationOutcome,
-    ReleaseVerificationResult, ReleaseVerifier, DEFAULT_ROOT_REFRESH_COOLDOWN, MAX_BUNDLE_BYTES,
+    format_release_verification_header, format_sdk_label, ObservationTimeouts, ReleaseBundleSource,
+    ReleaseVerificationOutcome, ReleaseVerificationResult, ReleaseVerifier,
+    DEFAULT_ROOT_REFRESH_COOLDOWN, MAX_BUNDLE_BYTES,
 };
 use crate::attestation::AttestationDocument;
+use crate::client_app::ClientApp;
 use crate::pcr::Pcr0Environment;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use futures_util::future::BoxFuture;
@@ -2250,4 +2252,133 @@ async fn wrong_environment_bundles_do_not_refresh_or_share_verified_cache() {
         }
         assert_eq!(refresh_calls.load(Ordering::SeqCst), 0);
     }
+}
+
+#[test]
+fn report_header_formats_verified_results_for_each_source_and_app() {
+    let expected_sdk = format_sdk_label(env!("CARGO_PKG_VERSION"));
+    assert_eq!(expected_sdk, "rust/5.1");
+
+    let cases = [
+        (
+            ReleaseBundleSource::Embedded,
+            Some(ClientApp::Chat),
+            "embedded",
+            "chat",
+        ),
+        (
+            ReleaseBundleSource::Cache,
+            Some(ClientApp::Work),
+            "cache",
+            "work",
+        ),
+        (
+            ReleaseBundleSource::Remote,
+            Some(ClientApp::Proxy),
+            "fetched",
+            "proxy",
+        ),
+        (ReleaseBundleSource::Unavailable, None, "none", "other"),
+    ];
+    for (source, app, expected_source, expected_app) in cases {
+        let result = ReleaseVerificationResult {
+            outcome: ReleaseVerificationOutcome::Verified,
+            category: "verified",
+            source,
+            tlog_verified: true,
+            refresh_error: None,
+            identity: None,
+        };
+        let header = format_release_verification_header(&result, app);
+        assert_eq!(
+            header,
+            format!(
+                "outcome=pass; source={expected_source}; reason=none; sdk={expected_sdk}; app={expected_app}"
+            )
+        );
+        assert!(!header.contains("refresh="));
+    }
+}
+
+#[test]
+fn report_header_formats_failures_and_folds_trust_refresh_error_into_reason() {
+    let expected_sdk = format_sdk_label(env!("CARGO_PKG_VERSION"));
+
+    let fetch_failure = ReleaseVerificationResult {
+        outcome: ReleaseVerificationOutcome::Rejected,
+        category: "bundle-fetch-failed",
+        source: ReleaseBundleSource::Remote,
+        tlog_verified: false,
+        refresh_error: None,
+        identity: None,
+    };
+    assert_eq!(
+        format_release_verification_header(&fetch_failure, Some(ClientApp::Work)),
+        format!(
+            "outcome=fail; source=fetched; reason=bundle-fetch-failed; sdk={expected_sdk}; app=work"
+        )
+    );
+
+    let refresh_failure = ReleaseVerificationResult {
+        outcome: ReleaseVerificationOutcome::Rejected,
+        category: "tlog-unknown-log",
+        source: ReleaseBundleSource::Embedded,
+        tlog_verified: false,
+        refresh_error: Some("trust-refresh-failed"),
+        identity: None,
+    };
+    let folded = format_release_verification_header(&refresh_failure, None);
+    assert_eq!(
+        folded,
+        format!(
+            "outcome=fail; source=embedded; reason=trust-refresh-failed; sdk={expected_sdk}; app=other"
+        )
+    );
+    assert!(!folded.contains("refresh="));
+    assert!(!folded.contains("tlog-unknown-log"));
+
+    let unavailable_timeout = ReleaseVerificationResult {
+        outcome: ReleaseVerificationOutcome::Rejected,
+        category: "observation-timeout",
+        source: ReleaseBundleSource::Unavailable,
+        tlog_verified: false,
+        refresh_error: None,
+        identity: None,
+    };
+    assert_eq!(
+        format_release_verification_header(&unavailable_timeout, Some(ClientApp::Chat)),
+        format!(
+            "outcome=fail; source=none; reason=observation-timeout; sdk={expected_sdk}; app=chat"
+        )
+    );
+}
+
+#[test]
+fn report_header_fails_closed_when_tlog_is_not_verified() {
+    let expected_sdk = format_sdk_label(env!("CARGO_PKG_VERSION"));
+    let unverified_tlog = ReleaseVerificationResult {
+        outcome: ReleaseVerificationOutcome::Verified,
+        category: "verified",
+        source: ReleaseBundleSource::Embedded,
+        tlog_verified: false,
+        refresh_error: None,
+        identity: None,
+    };
+    assert_eq!(
+        format_release_verification_header(&unverified_tlog, Some(ClientApp::Work)),
+        format!(
+            "outcome=fail; source=embedded; reason=verifier-failed; sdk={expected_sdk}; app=work"
+        )
+    );
+}
+
+#[test]
+fn sdk_version_label_buckets_major_and_minor_only() {
+    assert_eq!(format_sdk_label("5.1.0"), "rust/5.1");
+    assert_eq!(format_sdk_label("5.1.0-rc.1"), "rust/5.1");
+    assert_eq!(format_sdk_label("5.12-beta+build.9"), "rust/5.12");
+    assert_eq!(format_sdk_label("123.456.789"), "rust/123.456");
+    assert_eq!(format_sdk_label("1000.1.0"), "rust/other");
+    assert_eq!(format_sdk_label("invalid"), "rust/other");
+    assert_eq!(format_sdk_label(""), "rust/other");
 }
