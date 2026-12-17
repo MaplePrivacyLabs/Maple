@@ -1482,6 +1482,129 @@ mod state_tests {
         assert!(notice.is_none(), "unexpected notice: {notice:?}");
     }
 
+    /// A notice or error under a transcript keeps to the column the rows
+    /// and the composer share. A long MCP diagnostic spanned the whole pane.
+    #[gpui::test]
+    fn notice_and_error_under_transcript_keep_to_the_content_column(cx: &mut TestAppContext) {
+        let diagnostic = format!(
+            "Could not change notion: MCP server failed at https://mcp.example.test/{}",
+            "segment/".repeat(40)
+        );
+        let (chat, cx) = chat_window(cx, |this, _| {
+            this.replace_timeline(vec![user_item("prompt", "Search the planning docs")]);
+        });
+        cx.simulate_resize(gpui::size(px(1800.), px(900.)));
+        cx.run_until_parked();
+        for kind in ["notice", "banner"] {
+            chat.update(cx, |this, cx| {
+                this.notice = None;
+                this.runtime_error = None;
+                if kind == "notice" {
+                    this.notice = Some(UiText::Raw(diagnostic.clone()));
+                } else {
+                    this.runtime_error = Some(UiText::Raw(diagnostic.clone()));
+                }
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let composer = cx.debug_bounds("composer-box").expect("composer");
+            let shown = cx.debug_bounds(kind).expect(kind);
+            assert!(
+                shown.left() >= composer.left() - px(1.)
+                    && shown.right() <= composer.right() + px(1.),
+                "{kind} {shown:?} must stay within the composer's column {composer:?}"
+            );
+        }
+    }
+
+    /// A stdio MCP server's error output follows its failure on later
+    /// lines. Folded, the notice shows the failure alone, two lines at
+    /// most, and a chevron for the rest; pressing it shows everything and
+    /// keeps it on screen while it is read. A one-line notice has nothing
+    /// to open.
+    #[gpui::test]
+    fn long_notice_opens_in_full_and_stays_while_open(cx: &mut TestAppContext) {
+        let stderr = (1..=30)
+            .map(|line| format!("server.js:{line} Error: could not read config value {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let diagnostic = format!("Could not change notion: MCP server exited\n{stderr}");
+        let (chat, cx) = chat_window(cx, |this, _| {
+            this.replace_timeline(vec![user_item("prompt", "Search the planning docs")]);
+            this.notice = Some(UiText::Raw("Could not change notion.".into()));
+        });
+        let one_line = cx
+            .debug_bounds("notice-message")
+            .expect("message")
+            .size
+            .height;
+        assert!(
+            cx.debug_bounds("notice-more").is_none(),
+            "nothing more to show"
+        );
+
+        chat.update(cx, |this, cx| {
+            this.notice = Some(UiText::Raw(diagnostic.clone()));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let folded = cx
+            .debug_bounds("notice-message")
+            .expect("message")
+            .size
+            .height;
+        assert_eq!(folded, one_line, "folded, only the failure line shows");
+        assert!(
+            cx.debug_bounds("notice-more").is_some(),
+            "a chevron offers the rest"
+        );
+
+        press(cx, "notice-message");
+        cx.run_until_parked();
+        let open = cx
+            .debug_bounds("notice-message")
+            .expect("message")
+            .size
+            .height;
+        assert!(
+            open > folded * 3.,
+            "opened {open:?} should show far more than {folded:?}"
+        );
+        assert!(
+            open <= px(241.),
+            "an opened message scrolls past its cap: {open:?}"
+        );
+
+        cx.executor().advance_clock(crate::ui::chat::NOTICE_TTL * 2);
+        cx.run_until_parked();
+        assert!(
+            chat.read_with(cx, |this, _| this.notice.is_some()),
+            "an open notice is not dismissed while it is read"
+        );
+
+        press(cx, "notice-message");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("notice-message").unwrap().size.height,
+            folded
+        );
+        cx.executor().advance_clock(crate::ui::chat::NOTICE_TTL * 2);
+        cx.run_until_parked();
+        assert!(chat.read_with(cx, |this, _| this.notice.is_none()));
+
+        // A later notice arrives folded, whatever the last one did.
+        chat.update(cx, |this, cx| {
+            this.notice_expanded = this.notice.clone();
+            this.notice = Some(UiText::Raw(format!("Another failure\n{stderr}")));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("notice-message").unwrap().size.height,
+            folded
+        );
+    }
+
     fn todo_item(id: &str, todos: serde_json::Value) -> AgentTimelineItem {
         AgentTimelineItem {
             status: Some("completed".to_string()),

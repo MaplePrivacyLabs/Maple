@@ -498,6 +498,7 @@ impl Tone {
 /// the message keeps the body contrast of the surface it sits on.
 pub fn banner(tone: Tone, message: impl IntoElement) -> Div {
     div()
+        .debug_selector(|| "banner".into())
         .flex()
         .items_center()
         .gap_2p5()
@@ -556,7 +557,102 @@ pub fn notice(
     text: SharedString,
     on_close: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
+    notice_frame(
+        id,
+        div().flex_1().min_w_0().line_clamp(2).child(text),
+        on_close,
+    )
+}
+
+/// Tallest an opened [`expandable_notice`] grows before its message scrolls.
+const NOTICE_OPEN_HEIGHT: Pixels = px(240.);
+
+/// A [`notice`] whose message may run long, such as a failure followed by
+/// a server's error output. Folded, it shows the message's first line, at
+/// most two lines tall, with a chevron when more follows; pressing the
+/// message opens all of it, scrolling past [`NOTICE_OPEN_HEIGHT`], and
+/// folds it again. A one-line message folded looks like any other notice.
+///
+/// gpui clamps each line of a text separately, so the folded state keeps
+/// to the first line itself: a server's output would otherwise show every
+/// line and grow the notice without bound.
+pub fn expandable_notice(
+    id: impl Into<ElementId>,
+    message_id: impl Into<ElementId>,
+    text: SharedString,
+    expanded: bool,
+    on_toggle: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    on_close: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    let full = text.trim_end();
+    let first_line = full.split('\n').next().unwrap_or_default();
+    let has_more = first_line.len() < full.len();
+    let shown = if expanded || !has_more {
+        text.clone()
+    } else {
+        SharedString::from(first_line.to_owned())
+    };
+    let message = div()
+        .id(message_id)
+        .debug_selector(|| "notice-message".into())
+        .role(Role::Button)
+        .aria_label(text)
+        .aria_expanded(expanded)
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_start()
+        .gap_1p5()
+        .rounded(theme::RADIUS_SM)
+        .focus_visible(focus_ring)
+        .hover(|style| style.cursor_pointer())
+        .on_click(on_toggle)
+        .child(
+            div()
+                .id("notice-text")
+                .flex_1()
+                .min_w_0()
+                .map(|body| {
+                    if expanded {
+                        body.max_h(NOTICE_OPEN_HEIGHT).overflow_y_scroll()
+                    } else {
+                        body.line_clamp(2)
+                    }
+                })
+                .child(shown),
+        )
+        .when(has_more, |message| {
+            message.child(
+                div()
+                    .debug_selector(|| "notice-more".into())
+                    .flex_none()
+                    .mt(px(3.))
+                    .child(motion::chevron(
+                        "notice-more-chevron",
+                        expanded,
+                        px(12.),
+                        theme::text_muted(),
+                    )),
+            )
+        });
+    notice_frame(id, message, on_close)
+        // Opened, the icon and close button stay at the top, and the
+        // message keeps its own wheel: the transcript behind it must not
+        // scroll as well.
+        .when(expanded, |notice| {
+            notice
+                .items_start()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+        })
+}
+
+fn notice_frame(
+    id: impl Into<ElementId>,
+    message: impl IntoElement,
+    on_close: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
     div()
+        .debug_selector(|| "notice".into())
         .flex()
         .items_center()
         .gap_2()
@@ -571,7 +667,7 @@ pub fn notice(
         .text_sm()
         .text_color(gpui::rgb(theme::text_primary()))
         .child(icon("zap", ROW_ICON, theme::status_warning()))
-        .child(div().flex_1().min_w_0().line_clamp(2).child(text))
+        .child(message)
         .child(
             icon_button(
                 id,
