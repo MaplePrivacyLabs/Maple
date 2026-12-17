@@ -434,7 +434,10 @@ mod tests {
 
         let encoded = request
             .encode_with_release_verification(|| {
-                Some("outcome=pass; source=embedded; reason=none; sdk=rust/5.1; app=other".into())
+                Some(
+                    "outcome=pass; source=embedded; reason=none; sdk=rust/5.1; app=other; platform=rust"
+                        .into(),
+                )
             })
             .unwrap();
         let length = u32::from_be_bytes(encoded[..4].try_into().unwrap()) as usize;
@@ -446,7 +449,7 @@ mod tests {
         assert_eq!(headers[1]["name"], RELEASE_VERIFICATION_HEADER);
         assert_eq!(
             headers[1]["value"],
-            "outcome=pass; source=embedded; reason=none; sdk=rust/5.1; app=other"
+            "outcome=pass; source=embedded; reason=none; sdk=rust/5.1; app=other; platform=rust"
         );
     }
 
@@ -462,7 +465,10 @@ mod tests {
         let encoded = request
             .encode_with_release_verification(|| {
                 latch_called = true;
-                Some("outcome=pass; source=embedded; reason=none; sdk=rust/5.1; app=other".into())
+                Some(
+                    "outcome=pass; source=embedded; reason=none; sdk=rust/5.1; app=other; platform=rust"
+                        .into(),
+                )
             })
             .unwrap();
         assert!(!latch_called);

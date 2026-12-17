@@ -2340,7 +2340,7 @@ fn report_header_fails_closed_when_tlog_is_not_verified() {
     assert_eq!(
         format_release_verification_header(&unverified_tlog, Some(ClientApp::Work)),
         format!(
-            "outcome=fail; source=embedded; reason=verifier-failed; sdk={expected_sdk}; app=work"
+            "outcome=fail; source=embedded; reason=verifier-failed; sdk={expected_sdk}; app=work; platform=rust"
         )
     );
 }

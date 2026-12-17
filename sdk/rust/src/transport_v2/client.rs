@@ -2878,7 +2878,9 @@ mod tests {
         assert!(release_verification_headers(&captured[0]).is_empty());
         assert_eq!(
             release_verification_headers(&captured[1]),
-            vec!["outcome=pass; source=embedded; reason=none; sdk=rust/5.1; app=work"]
+            vec![
+                "outcome=pass; source=embedded; reason=none; sdk=rust/5.1; app=work; platform=rust"
+            ]
         );
         assert!(release_verification_headers(&captured[2]).is_empty());
 
@@ -2914,7 +2916,7 @@ mod tests {
         assert_eq!(captured.len(), 2);
         assert_eq!(
             release_verification_headers(&captured[0]),
-            vec!["outcome=fail; source=fetched; reason=trust-refresh-failed; sdk=rust/5.1; app=other"]
+            vec!["outcome=fail; source=fetched; reason=trust-refresh-failed; sdk=rust/5.1; app=other; platform=rust"]
         );
         assert!(release_verification_headers(&captured[1]).is_empty());
     }
@@ -2960,7 +2962,9 @@ mod tests {
         assert_eq!(captured.len(), 2);
         assert_eq!(
             release_verification_headers(&captured[0]),
-            vec!["outcome=pass; source=embedded; reason=none; sdk=rust/5.1; app=work"]
+            vec![
+                "outcome=pass; source=embedded; reason=none; sdk=rust/5.1; app=work; platform=rust"
+            ]
         );
         assert!(release_verification_headers(&captured[1]).is_empty());
         for outer in server.received_requests().await.unwrap() {
