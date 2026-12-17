@@ -5,6 +5,7 @@ mod trust;
 pub(crate) use trust::tuf_http_client;
 
 use crate::attestation::AttestationDocument;
+use crate::client_app::ClientApp;
 use crate::error::Error;
 use crate::pcr::Pcr0Environment;
 use bundle::{
@@ -32,6 +33,9 @@ const DEFAULT_OBSERVATION_TIMEOUT: Duration = Duration::from_secs(8);
 /// A client meets one release per environment between updates, plus the
 /// occasional rollback. This matches the TypeScript SDK's cache size.
 const MAX_VERIFIED_CACHE_ENTRIES: usize = 32;
+pub(crate) const RELEASE_VERIFICATION_HEADER: &str = "x-maple-release-verification";
+const TRUST_REFRESH_FAILED_REASON: &str = "trust-refresh-failed";
+const VERIFIER_FAILED_REASON: &str = "verifier-failed";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReleaseVerificationOutcome {
@@ -111,9 +115,69 @@ impl ReleaseVerificationResult {
         }
     }
 
+    pub(crate) fn is_verified_pass(&self) -> bool {
+        self.outcome == ReleaseVerificationOutcome::Verified && self.tlog_verified
+    }
+
+    pub(crate) fn failure_reason(&self) -> &'static str {
+        if self.refresh_error == Some(TRUST_REFRESH_FAILED_REASON) {
+            return TRUST_REFRESH_FAILED_REASON;
+        }
+        if self.outcome == ReleaseVerificationOutcome::Verified {
+            return VERIFIER_FAILED_REASON;
+        }
+        self.category
+    }
+
     #[cfg(test)]
     pub(crate) fn tlog_verified(&self) -> bool {
         self.tlog_verified
+    }
+}
+
+/// Format the inner `x-maple-release-verification` diagnostic header value.
+///
+/// The wire shape matches the TypeScript SDK so OpenSecret's gateway parses
+/// both SDKs identically: five semicolon-separated fields (`outcome`,
+/// `source`, `reason`, `sdk`, `app`), with `trust-refresh-failed` folded into
+/// `reason` and no separate `refresh` key.
+pub(crate) fn format_release_verification_header(
+    result: &ReleaseVerificationResult,
+    client_app: Option<ClientApp>,
+) -> String {
+    let is_pass = result.is_verified_pass();
+    let outcome = if is_pass { "pass" } else { "fail" };
+    let source = match result.source {
+        ReleaseBundleSource::Embedded => "embedded",
+        ReleaseBundleSource::Cache => "cache",
+        ReleaseBundleSource::Remote => "fetched",
+        ReleaseBundleSource::Unavailable => "none",
+    };
+    let reason = if is_pass {
+        "none"
+    } else {
+        result.failure_reason()
+    };
+    let sdk = format_sdk_label(env!("CARGO_PKG_VERSION"));
+    let app = client_app.map_or("other", ClientApp::as_str);
+    format!("outcome={outcome}; source={source}; reason={reason}; sdk={sdk}; app={app}")
+}
+
+fn format_sdk_label(version: &str) -> String {
+    let mut parts = version.split('.');
+    let major = parts.next().unwrap_or_default();
+    let minor = parts
+        .next()
+        .and_then(|part| part.split(['-', '+']).next())
+        .unwrap_or_default();
+    let valid_major =
+        !major.is_empty() && major.len() <= 3 && major.bytes().all(|byte| byte.is_ascii_digit());
+    let valid_minor =
+        !minor.is_empty() && minor.len() <= 3 && minor.bytes().all(|byte| byte.is_ascii_digit());
+    if valid_major && valid_minor {
+        format!("rust/{major}.{minor}")
+    } else {
+        "rust/other".to_owned()
     }
 }
 
@@ -763,7 +827,7 @@ impl VerificationFailure {
     }
 
     fn refresh() -> Self {
-        Self::policy("trust-refresh-failed")
+        Self::policy(TRUST_REFRESH_FAILED_REASON)
     }
 }
 
