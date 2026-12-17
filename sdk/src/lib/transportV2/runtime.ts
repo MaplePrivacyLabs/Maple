@@ -13,6 +13,7 @@ import {
   type TransportV2Request
 } from "./protocol";
 import {
+  SERIALIZED_SESSION_VERSION,
   TransportV2UntrustedRecoveryHint,
   type SerializedTransportV2Session,
   type TransportV2LogicalResponse
@@ -131,8 +132,12 @@ export function transportV2LogicalTarget(apiUrl: string, requestUrl: string): st
   return `${pathname}${requested.search}`;
 }
 
+// Bumped with SERIALIZED_SESSION_VERSION so continuations saved before
+// `requireReleaseVerification` existed are rejected rather than restored.
+const OAUTH_CONTINUATION_VERSION = 3;
+
 interface OAuthContinuation {
-  version: 2;
+  version: typeof OAUTH_CONTINUATION_VERSION;
   api_url: string;
   pcr_policy: string;
   provider: TransportV2OAuthProvider;
@@ -179,7 +184,7 @@ function parseSerializedSession(value: unknown): SerializedTransportV2Session {
     "expires_at_ms"
   ]);
   if (
-    object.version !== 2 ||
+    object.version !== SERIALIZED_SESSION_VERSION ||
     typeof object.session_id !== "string" ||
     typeof object.routing_key !== "string" ||
     typeof object.request_key !== "string" ||
@@ -207,7 +212,7 @@ function parseContinuation(raw: string): OAuthContinuation {
     "session"
   ]);
   if (
-    object.version !== 2 ||
+    object.version !== OAUTH_CONTINUATION_VERSION ||
     typeof object.api_url !== "string" ||
     typeof object.pcr_policy !== "string" ||
     (object.provider !== "github" && object.provider !== "google" && object.provider !== "apple") ||
@@ -217,7 +222,7 @@ function parseContinuation(raw: string): OAuthContinuation {
     throw new TransportV2ProtocolError("Transport v2 OAuth continuation is invalid.");
   }
   return {
-    version: 2,
+    version: OAUTH_CONTINUATION_VERSION,
     api_url: object.api_url,
     pcr_policy: object.pcr_policy,
     provider: object.provider,
@@ -407,7 +412,7 @@ export class TransportV2Runtime {
       throw new TransportV2ProtocolError("Transport v2 OAuth requires same-tab session storage.");
     }
     const continuation: OAuthContinuation = {
-      version: 2,
+      version: OAUTH_CONTINUATION_VERSION,
       api_url: apiUrl,
       pcr_policy: serializedPolicy,
       provider,

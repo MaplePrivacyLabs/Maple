@@ -49,8 +49,15 @@ function untrustedRecoveryHint(response: Response): TransportV2UntrustedRecovery
   return undefined;
 }
 
+/**
+ * Version 3 marks sessions established after PCR policies gained
+ * `requireReleaseVerification`; earlier stored sessions are rejected so none
+ * can stand in for a session that verification would have refused.
+ */
+export const SERIALIZED_SESSION_VERSION = 3;
+
 export interface SerializedTransportV2Session {
-  version: 2;
+  version: typeof SERIALIZED_SESSION_VERSION;
   session_id: string;
   routing_key: string;
   request_key: string;
@@ -82,7 +89,7 @@ function requireSerializedSessionShape(value: unknown): SerializedTransportV2Ses
   if (
     actualKeys.length !== SERIALIZED_SESSION_KEYS.length ||
     actualKeys.some((key, index) => key !== SERIALIZED_SESSION_KEYS[index]) ||
-    object.version !== 2 ||
+    object.version !== SERIALIZED_SESSION_VERSION ||
     typeof object.session_id !== "string" ||
     typeof object.routing_key !== "string" ||
     typeof object.request_key !== "string" ||
@@ -284,7 +291,7 @@ export class TransportV2Session {
   serialize(): SerializedTransportV2Session {
     this.#requireActive();
     return {
-      version: 2,
+      version: SERIALIZED_SESSION_VERSION,
       session_id: this.#keys.sessionId,
       routing_key: this.#routingKey,
       request_key: encodeCanonicalBase64(this.#keys.requestKey),
@@ -300,7 +307,7 @@ export class TransportV2Session {
     const value = requireSerializedSessionShape(serialized);
     const restoredAtMs = nowMs();
     if (
-      value.version !== 2 ||
+      value.version !== SERIALIZED_SESSION_VERSION ||
       !Number.isSafeInteger(value.expires_at_ms) ||
       value.expires_at_ms <= restoredAtMs
     ) {

@@ -211,6 +211,7 @@ export {
 export type { ParsedAttestationView } from "./attestationForView";
 export type { PcrConfig, PcrEnvironment, Pcr0ValidationResult } from "./pcr";
 export { Pcr0ValidationError } from "./pcr";
+export { ReleaseVerificationError } from "./releaseEvidence/errors";
 
 // Export crypto utilities
 // TODO: these can actually just be used internally by the password reset function
