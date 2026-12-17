@@ -138,9 +138,11 @@ impl ReleaseVerificationResult {
 /// Format the inner `x-maple-release-verification` diagnostic header value.
 ///
 /// The wire shape matches the TypeScript SDK so OpenSecret's gateway parses
-/// both SDKs identically: five semicolon-separated fields (`outcome`,
-/// `source`, `reason`, `sdk`, `app`), with `trust-refresh-failed` folded into
-/// `reason` and no separate `refresh` key.
+/// both SDKs identically: six semicolon-separated fields (`outcome`,
+/// `source`, `reason`, `sdk`, `app`, `platform`), with `trust-refresh-failed`
+/// folded into `reason` and no separate `refresh` key. Every Rust SDK client
+/// reports `platform=rust`; `app` already separates Work, the proxy and
+/// Research native.
 pub(crate) fn format_release_verification_header(
     result: &ReleaseVerificationResult,
     client_app: Option<ClientApp>,
@@ -160,7 +162,9 @@ pub(crate) fn format_release_verification_header(
     };
     let sdk = format_sdk_label(env!("CARGO_PKG_VERSION"));
     let app = client_app.map_or("other", ClientApp::as_str);
-    format!("outcome={outcome}; source={source}; reason={reason}; sdk={sdk}; app={app}")
+    format!(
+        "outcome={outcome}; source={source}; reason={reason}; sdk={sdk}; app={app}; platform=rust"
+    )
 }
 
 fn format_sdk_label(version: &str) -> String {

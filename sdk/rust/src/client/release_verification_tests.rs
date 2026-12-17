@@ -239,11 +239,11 @@ async fn enforcing_client_uses_configured_app_and_recovery_gets_fresh_session_la
     assert_eq!(logical.len(), 3);
     assert_eq!(
         release_verification_headers(&logical[0]),
-        vec!["outcome=pass; source=embedded; reason=none; sdk=rust/5.1; app=work"]
+        vec!["outcome=pass; source=embedded; reason=none; sdk=rust/5.1; app=work; platform=rust"]
     );
     assert_eq!(
         release_verification_headers(&logical[1]),
-        vec!["outcome=pass; source=cache; reason=none; sdk=rust/5.1; app=work"]
+        vec!["outcome=pass; source=cache; reason=none; sdk=rust/5.1; app=work; platform=rust"]
     );
     assert!(release_verification_headers(&logical[2]).is_empty());
 
