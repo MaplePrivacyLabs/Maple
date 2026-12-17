@@ -1582,7 +1582,12 @@ impl ChatScreen {
             .flex_auto()
             .min_w_0()
             .children(controls);
-        if self.selected_model.is_none() && (self.booting || self.models_loading) {
+        if self.selected_model.is_none()
+            && (self.booting
+                || (self.models_loading
+                    && self.models.is_empty()
+                    && !self.popup.is_open(&ChatPopup::Model)))
+        {
             self.controls_held = true;
             return (row.invisible().into_any_element(), true);
         }
