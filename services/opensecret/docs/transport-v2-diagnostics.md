@@ -109,6 +109,19 @@ Non-zero counts are flushed on the same 60-second maintenance loop as
 | `window` | reports recorded in the 60-second window |
 | `total` | process-lifetime total for this tuple |
 
+These counts are client-reported telemetry, so read them with a few limits in
+mind:
+
+- A session reports at most once, on its first request after the SDK's
+  background verification settles. Sessions that end before then never report,
+  so slow `fetched` results and failures are undercounted.
+- Clients that enforce release verification only ever open sessions that
+  passed, so their rows are all `pass`. Their failures show up as missing
+  sessions, not as `fail` rows.
+- Verifier reason codes outside the table collapse to `reason=other`.
+- Once 32 `sdk` labels have been seen, later versions report `sdk=other` until
+  the process restarts.
+
 ## Volume control
 
 The production default is `info,opensecret=debug`. The gateway controls
