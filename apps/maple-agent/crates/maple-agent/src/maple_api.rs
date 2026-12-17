@@ -1,6 +1,6 @@
 use maple_sdk::{
-    ClientApp, InferenceRequest, InferenceResponse, OpenSecretClient, ReleaseVerifier,
-    WebExtractRequest, WebExtractResponse, WebSearchRequest, WebSearchResponse,
+    ClientApp, InferenceRequest, InferenceResponse, OpenSecretClient, Pcr0Environment,
+    ReleaseVerifier, WebExtractRequest, WebExtractResponse, WebSearchRequest, WebSearchResponse,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -1223,7 +1223,10 @@ pub fn build_anonymous_client(
     release_verifier: &ReleaseVerifier,
 ) -> Result<OpenSecretClient, String> {
     let api_url = normalize_api_url(api_url)?;
+    let require_release_verification =
+        release_verifier.environment() == Pcr0Environment::Development;
     OpenSecretClient::new_with_release_verifier(&api_url, release_verifier.clone())
+        .and_then(|client| client.with_require_release_verification(require_release_verification))
         .map_err(map_sdk_error)
         .map(|client| client.with_client_app(ClientApp::Work))
 }
@@ -1239,7 +1242,10 @@ fn build_client(
         return Err("Maple API access token is missing".to_string());
     }
     let refresh_token = refresh_token.filter(|token| !token.trim().is_empty());
+    let require_release_verification =
+        release_verifier.environment() == Pcr0Environment::Development;
     let client = OpenSecretClient::new_with_release_verifier(api_url, release_verifier.clone())
+        .and_then(|client| client.with_require_release_verification(require_release_verification))
         .map_err(map_sdk_error)?
         .with_client_app(ClientApp::Work);
     match managed_host_signer {
@@ -1566,6 +1572,70 @@ impl MapleApiAuthState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anonymous_client_enforces_release_verification_only_in_development() {
+        let dev_verifier = ReleaseVerifier::new(Pcr0Environment::Development).unwrap();
+        let dev_client = build_anonymous_client("http://127.0.0.1:3000", &dev_verifier).unwrap();
+        assert!(dev_client.requires_release_verification());
+        assert_eq!(dev_client.client_app(), Some(ClientApp::Work));
+        assert!(
+            dev_client
+                .release_verifier()
+                .unwrap()
+                .shares_state_with(&dev_verifier)
+        );
+
+        let prod_verifier = ReleaseVerifier::new(Pcr0Environment::Production).unwrap();
+        let prod_client = build_anonymous_client("http://127.0.0.1:3000", &prod_verifier).unwrap();
+        assert!(!prod_client.requires_release_verification());
+        assert_eq!(prod_client.client_app(), Some(ClientApp::Work));
+        assert!(
+            prod_client
+                .release_verifier()
+                .unwrap()
+                .shares_state_with(&prod_verifier)
+        );
+    }
+
+    #[test]
+    fn authenticated_client_enforces_release_verification_only_in_development() {
+        let dev_verifier = ReleaseVerifier::new(Pcr0Environment::Development).unwrap();
+        let dev_client = build_client(
+            "http://127.0.0.1:3000",
+            &dev_verifier,
+            "fixture-access".into(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(dev_client.requires_release_verification());
+        assert_eq!(dev_client.client_app(), Some(ClientApp::Work));
+        assert!(
+            dev_client
+                .release_verifier()
+                .unwrap()
+                .shares_state_with(&dev_verifier)
+        );
+
+        let prod_verifier = ReleaseVerifier::new(Pcr0Environment::Production).unwrap();
+        let prod_client = build_client(
+            "http://127.0.0.1:3000",
+            &prod_verifier,
+            "fixture-access".into(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!prod_client.requires_release_verification());
+        assert_eq!(prod_client.client_app(), Some(ClientApp::Work));
+        assert!(
+            prod_client
+                .release_verifier()
+                .unwrap()
+                .shares_state_with(&prod_verifier)
+        );
+    }
 
     #[test]
     fn authenticated_clients_report_work_without_replacing_account_credentials() {
@@ -2114,10 +2184,10 @@ mod tests {
         )
     }
 
-    /// Records the release verifier of the client it was asked to validate.
+    /// Records the release verifier and enforcement policy of the client it was asked to validate.
     #[derive(Default)]
     struct VerifierRecordingValidator {
-        seen: std::sync::Mutex<Option<ReleaseVerifier>>,
+        seen: std::sync::Mutex<Option<(ReleaseVerifier, bool)>>,
     }
 
     impl MapleApiCredentialValidator for VerifierRecordingValidator {
@@ -2128,7 +2198,10 @@ mod tests {
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>
         {
             Box::pin(async move {
-                *self.seen.lock().unwrap() = client.release_verifier().cloned();
+                *self.seen.lock().unwrap() = client
+                    .release_verifier()
+                    .cloned()
+                    .map(|verifier| (verifier, client.requires_release_verification()));
                 TokenPrefixCredentialValidator
                     .validate(client, expected_user_id)
                     .await
@@ -2148,9 +2221,41 @@ mod tests {
             .await
             .unwrap();
 
-        let seen = validator.seen.lock().unwrap().take();
-        let session_verifier = seen.expect("the session client has a release verifier");
+        let (session_verifier, _) = validator
+            .seen
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the session client has a release verifier");
         assert!(session_verifier.shares_state_with(state.release_verifier()));
+    }
+
+    #[tokio::test]
+    async fn session_client_enforces_release_verification_only_in_development() {
+        for (environment, expected_enforced) in [
+            (Pcr0Environment::Development, true),
+            (Pcr0Environment::Production, false),
+        ] {
+            let validator = Arc::new(VerifierRecordingValidator::default());
+            let verifier = ReleaseVerifier::new(environment).unwrap();
+            let state = MapleApiAuthState::with_validator(validator.clone(), verifier);
+            state
+                .set_auth_with_sink(
+                    Arc::new(RecordingEventSink::default()),
+                    auth_request("user-a", "access-one"),
+                )
+                .await
+                .unwrap();
+
+            let (session_verifier, enforced) = validator
+                .seen
+                .lock()
+                .unwrap()
+                .take()
+                .expect("the session client has a release verifier");
+            assert!(session_verifier.shares_state_with(state.release_verifier()));
+            assert_eq!(enforced, expected_enforced);
+        }
     }
 
     fn auth_request(user_id: &str, access_token: &str) -> MapleApiAuthRequest {

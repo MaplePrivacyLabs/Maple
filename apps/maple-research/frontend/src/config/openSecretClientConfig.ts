@@ -17,12 +17,16 @@ const PCR0_DEV_VALUES = [
 ];
 
 export function openSecretClientConfig() {
+  const environment = openSecretPcrEnvironment();
+  const requireReleaseVerification = environment === "development";
+
   return {
     apiUrl: import.meta.env.VITE_OPEN_SECRET_API_URL,
     clientId: import.meta.env.VITE_CLIENT_ID || DEFAULT_OPEN_SECRET_CLIENT_ID,
     clientApp: "chat" as const,
     pcrConfig: {
-      environment: openSecretPcrEnvironment(),
+      environment,
+      requireReleaseVerification,
       pcr0Values: [...PCR0_VALUES],
       pcr0DevValues: [...PCR0_DEV_VALUES]
     }
