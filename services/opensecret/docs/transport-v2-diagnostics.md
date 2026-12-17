@@ -18,15 +18,18 @@ Every per-request and aggregate event uses the dedicated target
 
 | Field | Meaning |
 | --- | --- |
-| `kind` | `request` or `aggregate` |
-| `stage` | `admission`, `envelope_decode`, `inner_dispatch`, `logical_response`, `encrypted_response`, `stream_terminal` |
-| `route` | allowlisted route class, `unknown` before decryption, or `other` when no class matches |
-| `method` | allowlisted HTTP method, or `other` |
-| `outcome` | `admitted`, `rejected`, `decoded`, `dispatched`, `success`, `client_error`, `server_error`, `fallback`, `started`, `start_failed`, `ended`, `failed`, `disconnected` |
+| `kind` | `request`, `aggregate`, or `release_verification_aggregate` |
+| `stage` | `admission`, `envelope_decode`, `inner_dispatch`, `logical_response`, `encrypted_response`, `stream_terminal` (`request` and `aggregate` only) |
+| `route` | allowlisted route class, `unknown` before decryption, or `other` when no class matches (`request` and `aggregate` only) |
+| `method` | allowlisted HTTP method, or `other` (`request` only) |
+| `outcome` | request/aggregate stage outcome, or `pass`, `fail`, `other` for `release_verification_aggregate` |
+| `source` | `embedded`, `fetched`, `cache`, `none`, or `other` (`release_verification_aggregate` only) |
 | `reason` | bounded failure reason, when one applies |
+| `sdk` | `ts/<major>.<minor>`, `rust/<major>.<minor>`, or `other` (`release_verification_aggregate` only) |
+| `app` | `chat`, `work`, `proxy`, or `other` (`release_verification_aggregate` only) |
 | `inner_status` | application HTTP status at `logical_response`; selected response-head status at later stages when known, including fallback 500 (not proof of delivery) |
 | `outer_status` | outer transport status, present only when the gateway answers with an outer error: a rejection, or a response head that could not be sealed (`start_failed`, 503) |
-| `window`, `total`, `suppressed` | aggregate counts (aggregate events only) |
+| `window`, `total`, `suppressed` | aggregate counts (`suppressed` is present on `kind=aggregate` only) |
 
 `inner_status` and `outer_status` are deliberately separate fields. A logical
 502 is `stage=logical_response outcome=server_error inner_status=502` inside an
@@ -76,6 +79,35 @@ Route classification matches only a fixed prefix table (`v1_chat_completions`,
 [`ROUTE_CLASSES`](../src/transport_v2/diagnostics.rs)). Dynamic path segments
 and the whole query string are discarded, so a client cannot inject text into
 `route`. Unmatched targets collapse to `other`, unknown methods to `other`.
+
+## Release verification aggregates
+
+Clients can include an optional inner encrypted `x-maple-release-verification`
+logical header on a `/v2/request` carrying semicolon-separated `key=value`
+pairs (`outcome`, `source`, `reason`, `sdk`, `app`). Outer HTTP headers of the
+same name are ignored.
+
+Before inner dispatch, the gateway extracts and strips every
+`x-maple-release-verification` logical header so application handlers never
+observe it. Each Transport V2 `Session` holds a monotonic one-way latch
+(`false -> true`, never reset) so at most one report is recorded per
+`SessionId`, on the first request that carries the header. Malformed,
+oversized, duplicate, or unrecognized values never reject an otherwise valid
+request; they collapse to `other`.
+
+Non-zero counts are flushed on the same 60-second maintenance loop as
+`kind=aggregate` under target `opensecret.transport_v2.diagnostics` with
+`kind=release_verification_aggregate` and these bounded fields:
+
+| Field | Allowlisted values |
+| --- | --- |
+| `outcome` | `pass`, `fail`, `other` |
+| `source` | `embedded`, `fetched`, `cache`, `none`, `other` |
+| `reason` | `none`, `trust-refresh-failed`, `bundle-fetch-failed`, `bundle-timeout`, `bundle-not-found`, `bundle-too-large`, `observation-timeout`, `json-syntax-error`, `tlog-index-mismatch`, `tlog-unknown-log`, `timestamp-untrusted-authority`, `dsse-signature-invalid`, `checkpoint-origin-mismatch`, `statement-malformed`, `statement-unsupported`, `statement-environment-mismatch`, `statement-measurement-mismatch`, `verifier-failed`, `other` |
+| `sdk` | `ts/<major>.<minor>` or `rust/<major>.<minor>` (1–3 ASCII digits per component), capped at 32 distinct tracked labels per process with overflow or invalid values collapsing to `other` |
+| `app` | `chat`, `work`, `proxy`, `other` |
+| `window` | reports recorded in the 60-second window |
+| `total` | process-lifetime total for this tuple |
 
 ## Volume control
 
@@ -156,13 +188,24 @@ filter this target for `stage=encrypted_response outcome=fallback`; the precedin
 `logical_response` event may show a different application status. Use aggregate
 counts to include fallback events suppressed by the per-key token bucket.
 
-Then inspect `stage=aggregate` lines for the outcomes that sampling or the
+Then inspect `kind=aggregate` lines for the outcomes that sampling or the
 token bucket suppressed:
 
 ```text
 fields @timestamp, @message
 | filter @message like /kind=aggregate/
 | filter @message like /suppressed=/
+```
+
+To summarize Sigstore release-verification reports across clients:
+
+```text
+fields @timestamp, @message
+| filter @message like /opensecret.transport_v2.diagnostics/
+| filter @message like /kind="release_verification_aggregate"/
+| parse @message /outcome="(?<outcome>[^"]+)" source="(?<source>[^"]+)" reason="(?<reason>[^"]+)" sdk="(?<sdk>[^"]+)" app="(?<app>[^"]+)" window=(?<window>\d+) total=(?<total>\d+)/
+| stats sum(window) as reports by outcome, source, reason, sdk, app
+| sort reports desc
 ```
 
 ## Privacy and retention
@@ -173,11 +216,13 @@ fields @timestamp, @message
   class and result. This exception is part of the
   [V2 security boundary](transport-v2-protocol.md#security-boundary).
 - Only the bounded vocabulary above is recorded. The raw target, query string,
-  path parameters, headers, body, prompt, response, credentials, provider
-  payload, user identifier, session identifier and transport request ID are
-  never logged.
-- `route`, `method`, `reason` and `outcome` are compile-time constants; no
-  request byte reaches a field.
+  path parameters, raw headers (including raw `x-maple-release-verification`
+  text), body, prompt, response, credentials, provider payload, user
+  identifier, session identifier and transport request ID are never logged.
+- `route`, `method`, `reason`, `outcome`, `source`, and `app` are compile-time
+  constants; `sdk` accepts only validated `ts`/`rust` `<major>.<minor>` labels
+  capped at 32 distinct entries per process. Arbitrary client bytes never reach
+  a log field.
 - Retention follows the host log group policy, not this code. Diagnostics add no
   separate store. Treat the aggregate counters as process-lifetime totals and
   the per-request lines as sampled evidence.
