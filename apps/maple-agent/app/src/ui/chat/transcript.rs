@@ -363,21 +363,30 @@ impl ChatScreen {
             ))
             .when(self.pages.after, |container| {
                 container.child(
-                    widgets::secondary_button("history-newer")
-                        .mx_6()
-                        .my_1()
-                        .text_xs()
-                        .child(gpui::text!(tr("chat-history-newer")))
-                        .on_click(cx.listener(|chat, _, _, cx| chat.load_history_page(false, cx))),
+                    under_transcript_column().child(
+                        widgets::secondary_button("history-newer")
+                            .my_1()
+                            .text_xs()
+                            .child(gpui::text!(tr("chat-history-newer")))
+                            .on_click(
+                                cx.listener(|chat, _, _, cx| chat.load_history_page(false, cx)),
+                            ),
+                    ),
                 )
             })
             .when(show_jump, |container| {
                 container.child(self.render_jump_to_latest(cx))
             })
             .when_some(self.runtime_error.clone(), |container, error| {
-                container.child(widgets::banner(widgets::Tone::Error, error).mx_6().mb_2())
+                container.child(
+                    under_transcript_column()
+                        .child(widgets::banner(widgets::Tone::Error, error).mb_2()),
+                )
             })
-            .children(self.render_notice(cx).map(|notice| notice.mx_6().mb_2()))
+            .children(
+                self.render_notice(cx)
+                    .map(|notice| under_transcript_column().child(notice.mb_2())),
+            )
     }
 
     /// A wheel anywhere in the chat pane that nothing under the pointer
@@ -604,6 +613,18 @@ impl ChatScreen {
                 .into_any_element(),
         )
     }
+}
+
+/// The column for banners and notices under the transcript: the rows' and
+/// the composer's width and gutter, so a long message (an MCP server's
+/// diagnostic, say) wraps inside it instead of spanning the pane.
+fn under_transcript_column() -> Div {
+    div()
+        .flex_none()
+        .w_full()
+        .max_w(CONTENT_WIDTH)
+        .mx_auto()
+        .px_6()
 }
 
 /// Height of the row under the transcript that shows a turn's line or,

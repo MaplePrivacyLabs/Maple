@@ -1482,6 +1482,41 @@ mod state_tests {
         assert!(notice.is_none(), "unexpected notice: {notice:?}");
     }
 
+    /// A notice or error under a transcript keeps to the column the rows
+    /// and the composer share. A long MCP diagnostic spanned the whole pane.
+    #[gpui::test]
+    fn notice_and_error_under_transcript_keep_to_the_content_column(cx: &mut TestAppContext) {
+        let diagnostic = format!(
+            "Could not change notion: MCP server failed at https://mcp.example.test/{}",
+            "segment/".repeat(40)
+        );
+        let (chat, cx) = chat_window(cx, |this, _| {
+            this.replace_timeline(vec![user_item("prompt", "Search the planning docs")]);
+        });
+        cx.simulate_resize(gpui::size(px(1800.), px(900.)));
+        cx.run_until_parked();
+        for kind in ["notice", "banner"] {
+            chat.update(cx, |this, cx| {
+                this.notice = None;
+                this.runtime_error = None;
+                if kind == "notice" {
+                    this.notice = Some(UiText::Raw(diagnostic.clone()));
+                } else {
+                    this.runtime_error = Some(UiText::Raw(diagnostic.clone()));
+                }
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let composer = cx.debug_bounds("composer-box").expect("composer");
+            let shown = cx.debug_bounds(kind).expect(kind);
+            assert!(
+                shown.left() >= composer.left() - px(1.)
+                    && shown.right() <= composer.right() + px(1.),
+                "{kind} {shown:?} must stay within the composer's column {composer:?}"
+            );
+        }
+    }
+
     fn todo_item(id: &str, todos: serde_json::Value) -> AgentTimelineItem {
         AgentTimelineItem {
             status: Some("completed".to_string()),

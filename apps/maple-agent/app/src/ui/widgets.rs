@@ -498,6 +498,7 @@ impl Tone {
 /// the message keeps the body contrast of the surface it sits on.
 pub fn banner(tone: Tone, message: impl IntoElement) -> Div {
     div()
+        .debug_selector(|| "banner".into())
         .flex()
         .items_center()
         .gap_2p5()
@@ -557,6 +558,7 @@ pub fn notice(
     on_close: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
     div()
+        .debug_selector(|| "notice".into())
         .flex()
         .items_center()
         .gap_2()
