@@ -241,6 +241,9 @@ async function settleReleaseVerificationWithFallback(
     return result;
   }
   await legacyPcr0Gate();
+  // A legacy check that finishes after the deadline must not open a session;
+  // fail with the same timeout error the other deadline checks raise.
+  deadline.throwIfAborted();
   console.warn(
     `release evidence: fallback environment=${result.environment} pcr0=${result.pcr0} ` +
       `category=${result.category} accepted by the signed PCR0 gate`

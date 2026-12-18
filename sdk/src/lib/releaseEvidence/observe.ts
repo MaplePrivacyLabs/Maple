@@ -1,12 +1,13 @@
 /*
- * Report-only observation of release-approval evidence for a session.
+ * Release verification of release-approval evidence for a session.
  *
- * Runs after the Nitro document and PCR policy have accepted a remote enclave.
+ * Runs after the Nitro document is authenticated and key exchange completes.
  * It finds the bundle for the authenticated measurements (verified cache,
- * embedded bundles, then a bounded fetch from the environment's fixed host),
- * verifies it with the environment's approval key, logs the result and keeps
- * it for tests and a later enforcement gate. Nothing here can change whether
- * the session is accepted.
+ * embedded bundles, then a bounded fetch from the environment's fixed host)
+ * and verifies it with the environment's approval key. In fallback mode the
+ * Sigstore check runs first: a pass skips the legacy PCR0 check, and a
+ * failure falls back to it. The result is logged and kept for tests and
+ * the release-verification report.
  */
 import type { TrustedRoot } from "@freedomofpress/sigstore-browser";
 
