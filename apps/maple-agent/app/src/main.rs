@@ -12,6 +12,8 @@ mod billing;
 mod cli_launcher;
 #[cfg(feature = "desktop")]
 mod desktop;
+#[cfg(feature = "desktop")]
+mod diagnostics;
 mod env;
 #[cfg(feature = "desktop")]
 mod feedback;
@@ -987,6 +989,22 @@ enum LogOutput {
     FileOnly,
 }
 
+#[cfg(feature = "desktop")]
+static LOG_FILE: std::sync::OnceLock<
+    std::sync::Arc<std::sync::Mutex<std::io::BufWriter<std::fs::File>>>,
+> = std::sync::OnceLock::new();
+
+/// Flush buffered diagnostic log lines to disk before revealing the log file.
+#[cfg(feature = "desktop")]
+pub(crate) fn flush_logs() {
+    use std::io::Write as _;
+    if let Some(file) = LOG_FILE.get()
+        && let Ok(mut guard) = file.lock()
+    {
+        let _ = guard.flush();
+    }
+}
+
 fn init_logging(output: LogOutput) {
     let paths = backend::store_paths();
     let log_file = paths.log_file();
@@ -1008,8 +1026,14 @@ fn init_logging(output: LogOutput) {
     };
     let stderr = output == LogOutput::FileAndStderr;
     if let Some(file) = file {
+        let writer = std::sync::Arc::new(std::sync::Mutex::new(std::io::BufWriter::with_capacity(
+            16 * 1024,
+            file,
+        )));
+        #[cfg(feature = "desktop")]
+        let _ = LOG_FILE.set(writer.clone());
         builder.target(env_logger::Target::Pipe(Box::new(TeeWriter {
-            file: std::io::BufWriter::with_capacity(16 * 1024, file),
+            file: writer,
             stderr: stderr.then(std::io::stderr),
         })));
     }
@@ -1030,16 +1054,18 @@ fn init_logging(output: LogOutput) {
 /// Buffered file sink plus stderr. Warnings and errors flush the file at
 /// once so a crash still leaves them on disk; info lines are batched.
 struct TeeWriter {
-    file: std::io::BufWriter<std::fs::File>,
+    file: std::sync::Arc<std::sync::Mutex<std::io::BufWriter<std::fs::File>>>,
     stderr: Option<std::io::Stderr>,
 }
 
 impl std::io::Write for TeeWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let _ = self.file.write_all(buf);
-        let urgent = buf.windows(4).any(|w| w == b"WARN" || w == b"ERRO");
-        if urgent || buf.windows(5).any(|w| w == b"panic") {
-            let _ = self.file.flush();
+        if let Ok(mut file) = self.file.lock() {
+            let _ = file.write_all(buf);
+            let urgent = buf.windows(4).any(|w| w == b"WARN" || w == b"ERRO");
+            if urgent || buf.windows(5).any(|w| w == b"panic") {
+                let _ = file.flush();
+            }
         }
         if let Some(stderr) = &mut self.stderr {
             stderr.write_all(buf)?;
@@ -1048,7 +1074,9 @@ impl std::io::Write for TeeWriter {
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        let _ = self.file.flush();
+        if let Ok(mut file) = self.file.lock() {
+            let _ = file.flush();
+        }
         match &mut self.stderr {
             Some(stderr) => stderr.flush(),
             None => Ok(()),

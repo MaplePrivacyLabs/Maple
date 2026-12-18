@@ -40,6 +40,7 @@ mod api_credits;
 mod api_keys;
 mod billing;
 mod command_line;
+mod diagnostics;
 mod general;
 use general::{font_label, voice_label};
 mod catalog;
@@ -59,6 +60,7 @@ use self::acp::AcpUiState;
 use self::api_keys::ApiKeysState;
 use self::billing::BillingState;
 use self::command_line::CommandLineState;
+use self::diagnostics::DiagnosticsState;
 #[cfg(feature = "proxy")]
 use self::local_api::LocalApiUiState;
 use self::mcp::{McpSecretAction, McpSecretField, definition_edit, name_collides};
@@ -367,6 +369,7 @@ pub struct SettingsScreen {
     advanced: advanced::AdvancedState,
     advanced_subscriptions: Vec<Subscription>,
     command_line: CommandLineState,
+    diagnostics: DiagnosticsState,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -734,6 +737,7 @@ impl SettingsScreen {
             advanced: advanced_state,
             advanced_subscriptions: Vec::new(),
             command_line: CommandLineState::default(),
+            diagnostics: DiagnosticsState::default(),
         };
         this.load_account(cx);
         this.load_account_sessions(cx);
@@ -2336,7 +2340,9 @@ impl SettingsScreen {
                         &tr("settings-settings-about"),
                         &tr("settings-about-subtitle"),
                     ))
-                    .child(widgets::card_stack(about_rows));
+                    .child(widgets::card_stack(about_rows))
+                    .child(subsection_title(&tr("settings-diagnostics")))
+                    .child(self.render_diagnostics_card(cx));
             }
         }
         pane

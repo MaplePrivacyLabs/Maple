@@ -1153,18 +1153,25 @@ impl MapleApp {
                         ),
                     ],
                 );
-                // The answer is deliberately dropped: an informational
-                // dialog needs no response.
-                drop(show_native_dialog(
+                let prompt = show_native_dialog(
                     crate::profile::DISPLAY_NAME.into(),
                     details,
-                    vec![NativeDialogButton::accent(
-                        "native-about-ok",
-                        tr("native-ok"),
-                    )],
+                    vec![
+                        NativeDialogButton::calm(
+                            "native-about-show-log",
+                            tr("native-startup-show-log"),
+                        ),
+                        NativeDialogButton::accent("native-about-ok", tr("native-ok")),
+                    ],
                     300.,
                     cx,
-                ));
+                );
+                cx.spawn(async move |_, cx| {
+                    if prompt.await == Ok(0) {
+                        cx.update(show_diagnostic_log);
+                    }
+                })
+                .detach();
             }
         }
     }
@@ -3927,41 +3934,12 @@ struct StartupError {
     requires_completed_stop: bool,
     /// Whether the one-shot growth for a status has already fired.
     grown_for_status: bool,
-    diagnostics: StartupDiagnostics,
+    diagnostics: crate::diagnostics::DiagnosticInfo,
     details_copied: bool,
 }
 
-/// What support needs beside the error, gathered once when the window opens.
-struct StartupDiagnostics {
-    os: String,
-    log_file: PathBuf,
-    /// The log path with the home folder written as `~` (or `%USERPROFILE%`
-    /// on Windows), so copied details do not carry the account name and the
-    /// path still pastes into Finder's or Explorer's Go to Folder.
-    log_display: String,
-    log_exists: bool,
-}
-
-impl StartupDiagnostics {
-    fn collect() -> Self {
-        let log_file = crate::backend::store_paths().log_file();
-        let log_exists = log_file.is_file();
-        Self {
-            os: crate::system_info::os_description(),
-            log_display: home_relative_path(&log_file, dirs::home_dir().as_deref()),
-            log_file,
-            log_exists,
-        }
-    }
-}
-
-fn home_relative_path(path: &std::path::Path, home: Option<&std::path::Path>) -> String {
-    let Some(relative) = home.and_then(|home| path.strip_prefix(home).ok()) else {
-        return path.display().to_string();
-    };
-    let home = if cfg!(windows) { "%USERPROFILE%" } else { "~" };
-    format!("{home}{}{}", std::path::MAIN_SEPARATOR, relative.display())
-}
+#[cfg(test)]
+use crate::diagnostics::home_relative_path;
 
 /// A native-hook startup failure must keep its newly owned host's stop proof
 /// as the authority for Close and application Quit, independent of residency.
@@ -4002,7 +3980,7 @@ impl StartupError {
             retry_backend: None,
             requires_completed_stop: false,
             grown_for_status: false,
-            diagnostics: StartupDiagnostics::collect(),
+            diagnostics: crate::diagnostics::DiagnosticInfo::collect(),
             details_copied: false,
         }
     }
@@ -4019,20 +3997,11 @@ impl StartupError {
     /// Plain text for a support reply. Labels stay English for support;
     /// the status is whatever the window currently shows.
     fn details_report(&self) -> String {
-        let source = env!("MAPLE_GIT_SOURCE_SHA");
-        let mut report = format!(
-            "{} {} ({})\n{}\nStartup error: {}\n",
-            crate::profile::DISPLAY_NAME,
-            env!("CARGO_PKG_VERSION"),
-            source.get(..12).unwrap_or(source),
-            self.diagnostics.os,
-            self.message,
-        );
-        if let Some(status) = &self.localized_message {
-            report.push_str(&format!("Status: {}\n", status.resolve()));
-        }
-        report.push_str(&format!("Log file: {}\n", self.diagnostics.log_display));
-        report
+        let status = self.localized_message.as_ref().map(UiText::resolve);
+        crate::diagnostics::support_details_report(
+            &self.diagnostics,
+            Some((&self.message, status.as_deref())),
+        )
     }
 
     fn copy_details(&mut self, cx: &mut Context<Self>) {
@@ -4042,7 +4011,17 @@ impl StartupError {
     }
 
     fn show_log(&mut self, cx: &mut Context<Self>) {
-        cx.reveal_path(&self.diagnostics.log_file);
+        let log_file = self.diagnostics.log_file.clone();
+        cx.spawn(async move |_, cx| {
+            let target = cx
+                .background_executor()
+                .spawn(async move { crate::diagnostics::reveal_log_target(&log_file) })
+                .await;
+            if let Some(path) = target {
+                cx.update(|cx| cx.reveal_path(&path));
+            }
+        })
+        .detach();
     }
 
     fn request_close(&mut self, cx: &mut Context<Self>) {
@@ -4532,6 +4511,38 @@ fn show_update_about(cx: &mut App) {
     }
 }
 
+fn show_diagnostic_log(cx: &mut App) {
+    let info = crate::diagnostics::DiagnosticInfo::for_current_profile();
+    let log_file = info.log_file.clone();
+    let log_display = info.log_display;
+    cx.spawn(async move |cx| {
+        let target = cx
+            .background_executor()
+            .spawn(async move { crate::diagnostics::reveal_log_target(&log_file) })
+            .await;
+        cx.update(|cx| {
+            if let Some(path) = target {
+                cx.reveal_path(&path);
+            } else {
+                drop(show_native_dialog(
+                    tr("native-diagnostic-log-missing-title"),
+                    tr_args(
+                        "native-diagnostic-log-missing-body",
+                        [("path", log_display.into())],
+                    ),
+                    vec![NativeDialogButton::accent(
+                        "native-diagnostic-log-missing-ok",
+                        tr("native-ok"),
+                    )],
+                    300.,
+                    cx,
+                ));
+            }
+        });
+    })
+    .detach();
+}
+
 pub fn run() {
     crate::init_logging(crate::LogOutput::FileAndStderr);
     log::debug!("startup: logging ready at {} ms", crate::startup_elapsed());
@@ -4575,6 +4586,9 @@ pub fn run() {
             // Menu actions dispatch while the active window is borrowed.
             // Re-enter its view only after the dispatch has unwound.
             cx.on_action(|_: &crate::update::AboutAgent, cx| cx.defer(show_update_about));
+            cx.on_action(|_: &crate::diagnostics::ShowDiagnosticLog, cx| {
+                cx.defer(show_diagnostic_log)
+            });
             cx.on_action(|_: &crate::update::CheckForUpdates, cx| {
                 cx.defer(|cx| {
                     show_update_about(cx);

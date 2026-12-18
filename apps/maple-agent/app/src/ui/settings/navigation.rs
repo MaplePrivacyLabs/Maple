@@ -53,10 +53,17 @@ pub(super) enum AppearanceTarget {
     ToolSummaries,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum AboutTarget {
+    CopyDetails,
+    ShowLog,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum SettingsTarget {
     General(GeneralTarget),
     Appearance(AppearanceTarget),
+    About(AboutTarget),
     #[cfg(feature = "acp")]
     DeveloperTab(DeveloperTab),
     Account(AccountTarget),
@@ -324,7 +331,11 @@ impl SettingsScreen {
                 targets
             }
             Section::Tools => self.tool_targets(),
-            Section::Remote | Section::About => Vec::new(),
+            Section::About => vec![
+                SettingsTarget::About(AboutTarget::CopyDetails),
+                SettingsTarget::About(AboutTarget::ShowLog),
+            ],
+            Section::Remote => Vec::new(),
         }
     }
 
@@ -519,6 +530,7 @@ impl SettingsScreen {
         match target {
             Some(SettingsTarget::General(target)) => self.activate_general_target(target, cx),
             Some(SettingsTarget::Appearance(target)) => self.activate_appearance_target(target, cx),
+            Some(SettingsTarget::About(target)) => self.activate_about_target(target, cx),
             #[cfg(feature = "acp")]
             Some(SettingsTarget::DeveloperTab(tab)) => self.select_developer_tab(tab, cx),
             Some(SettingsTarget::Account(target)) => {
@@ -584,6 +596,13 @@ impl SettingsScreen {
             AppearanceTarget::ChatSize => self.toggle_setting_menu(SettingMenu::ChatSize, cx),
             AppearanceTarget::ToolDetails => self.toggle_tool_details(cx),
             AppearanceTarget::ToolSummaries => self.toggle_tool_summaries(cx),
+        }
+    }
+
+    fn activate_about_target(&mut self, target: AboutTarget, cx: &mut Context<Self>) {
+        match target {
+            AboutTarget::CopyDetails => self.copy_diagnostic_details(cx),
+            AboutTarget::ShowLog => self.show_diagnostic_log(cx),
         }
     }
 

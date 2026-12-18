@@ -463,6 +463,7 @@ fn converted_modules_do_not_reintroduce_inline_labels() {
     visitor.visit_file(&syn::parse_file(include_str!("../settings/api_keys.rs")).unwrap());
     visitor.visit_file(&syn::parse_file(include_str!("../settings/billing.rs")).unwrap());
     visitor.visit_file(&syn::parse_file(include_str!("../settings/command_line.rs")).unwrap());
+    visitor.visit_file(&syn::parse_file(include_str!("../settings/diagnostics.rs")).unwrap());
     visitor.visit_file(&syn::parse_file(include_str!("../settings/local_api.rs")).unwrap());
     visitor.visit_file(&syn::parse_file(include_str!("../settings/mcp.rs")).unwrap());
     visitor.visit_file(&syn::parse_file(include_str!("../settings/catalog.rs")).unwrap());
