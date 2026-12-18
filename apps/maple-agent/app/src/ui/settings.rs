@@ -663,7 +663,7 @@ impl SettingsScreen {
         let pane_scroll = ScrollHandle::new();
         let application_anchor = ScrollAnchor::for_handle(pane_scroll.clone());
         let application_vim = SettingsApplicationVimState::new(section);
-        let application_focus_pending = settings.application_vim_enabled;
+        let application_focus_pending = true;
         let advanced_state =
             advanced::AdvancedState::new(application_vim_enabled, application_focus.clone(), cx);
         let mut this = Self {
@@ -1919,9 +1919,7 @@ impl Render for SettingsScreen {
         self.popup.sync_focus(window, cx);
         if self.application_focus_pending {
             self.application_focus_pending = false;
-            if self.settings.application_vim_enabled {
-                window.focus(&self.application_focus, cx);
-            }
+            window.focus(&self.application_focus, cx);
         }
         if self.application_reveal_pending {
             self.application_reveal_pending = false;

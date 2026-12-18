@@ -137,7 +137,7 @@ impl StorePaths {
     /// directory only when `maple-agent.log` is genuinely absent. Rejects
     /// symlinks, reparse points, hard links, and unsafe ownership or modes.
     pub fn verified_log_reveal_target(&self) -> StoreResult<Option<PathBuf>> {
-        match verify_private_path(&self.root, true) {
+        match verify_private_path_readonly(&self.root, true) {
             Ok(()) => {}
             Err(StoreError::Io {
                 kind: std::io::ErrorKind::NotFound,
@@ -147,7 +147,7 @@ impl StorePaths {
             Err(error) => return Err(error),
         }
         let directory = self.logs();
-        match verify_private_path(&directory, true) {
+        match verify_private_path_readonly(&directory, true) {
             Ok(()) => {}
             Err(StoreError::Io {
                 kind: std::io::ErrorKind::NotFound,
@@ -164,7 +164,7 @@ impl StorePaths {
             }
             Err(error) => return Err(error.into()),
         };
-        verify_private_path(&path, false)?;
+        verify_private_path_readonly(&path, false)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -393,6 +393,29 @@ fn verify_open_log(file: &File) -> StoreResult<()> {
     #[cfg(windows)]
     windows_private::verify_open_log(file)?;
     Ok(())
+}
+
+fn verify_private_path_readonly(path: &Path, directory: bool) -> StoreResult<()> {
+    #[cfg(unix)]
+    {
+        verify_private_path(path, directory)
+    }
+    #[cfg(windows)]
+    {
+        let metadata = fs::symlink_metadata(path)?;
+        if metadata.file_type().is_symlink()
+            || (directory && !metadata.is_dir())
+            || (!directory && !metadata.is_file())
+        {
+            return Err(StoreError::UnsafePath);
+        }
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(StoreError::UnsafePath);
+        }
+        windows_private::verify_private_readonly(path, directory)
+    }
 }
 
 pub(super) fn verify_private_path(path: &Path, directory: bool) -> StoreResult<()> {
@@ -692,6 +715,34 @@ mod windows_private {
         } else {
             Ok(unsafe { File::from_raw_handle(handle) })
         }
+    }
+
+    /// Strictly read-only validation used when revealing the diagnostic log:
+    /// never mutates ACLs, and checks the file's hard-link count via a
+    /// read-only handle.
+    pub(super) fn verify_private_readonly(path: &Path, directory: bool) -> StoreResult<()> {
+        if directory {
+            return match named_verdict(path, true)? {
+                Verdict::Private => Ok(()),
+                Verdict::Repairable(_) | Verdict::Unsafe(_) => Err(StoreError::UnsafePath),
+            };
+        }
+        let handle = unsafe {
+            CreateFileW(
+                wide(path).as_ptr(),
+                FILE_READ_ATTRIBUTES | READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null_mut(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error().into());
+        }
+        let file = unsafe { File::from_raw_handle(handle) };
+        verify_open_log(&file)
     }
 
     pub(super) fn verify_open_log(file: &File) -> StoreResult<()> {

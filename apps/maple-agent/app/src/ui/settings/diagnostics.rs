@@ -370,10 +370,6 @@ mod tests {
                 screen
             });
             cx.run_until_parked();
-            settings.update_in(cx, |this, window, cx| {
-                window.focus(&this.application_focus, cx);
-            });
-            cx.run_until_parked();
 
             // Tab until Copy details button has keyboard focus.
             for _ in 0..40 {
