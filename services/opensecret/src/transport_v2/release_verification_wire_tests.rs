@@ -1,7 +1,7 @@
 // Included in gateway::tests. Both SDK suites generate and check these fixtures
 // with their real formatters; the gateway checks what survives on the wire.
 
-use crate::transport_v2::diagnostics::ReleaseVerificationSdk;
+use crate::transport_v2::diagnostics::{ReleaseVerificationOutcome, ReleaseVerificationSdk};
 
 #[derive(serde::Deserialize)]
 struct SdkWireFixture {
@@ -20,7 +20,7 @@ async fn release_verification_sdk_wire_contract_holds_against_gateway() {
     }
     // Each SDK keeps its fixture where its own suite reads it: the TS tests
     // under sdk/test/fixtures/, the Rust crate under rust/tests/fixtures/.
-    let fixtures = [
+    let fixture_specs = [
         ("ts/", "test/fixtures/release-verification-headers/ts.json"),
         (
             "rust/",
@@ -28,8 +28,24 @@ async fn release_verification_sdk_wire_contract_holds_against_gateway() {
         ),
     ];
 
+    let mut loaded_fixtures = Vec::with_capacity(fixture_specs.len());
+    for (family, fixture_path) in fixture_specs {
+        let path = sdk.join(fixture_path);
+        let bytes = std::fs::read(&path)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
+        let fixture: SdkWireFixture = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|error| panic!("invalid fixture {}: {error}", path.display()));
+        assert_eq!(fixture.name, RELEASE_VERIFICATION_HEADER);
+        assert!(!fixture.headers.is_empty(), "empty fixture: {fixture_path}");
+        loaded_fixtures.push((family, fixture));
+    }
+
+    let total_headers: usize = loaded_fixtures
+        .iter()
+        .map(|(_, fixture)| fixture.headers.len())
+        .sum();
     // One session per header, so the store must hold both fixtures' worth.
-    let sessions = Arc::new(SessionStore::new(NonZeroUsize::new(64).unwrap()));
+    let sessions = Arc::new(SessionStore::new(NonZeroUsize::new(total_headers).unwrap()));
     let dispatches = Arc::new(AtomicUsize::new(0));
     let diagnostics = Arc::new(Diagnostics::for_test());
     let router = request_router_with_diagnostics(
@@ -38,17 +54,9 @@ async fn release_verification_sdk_wire_contract_holds_against_gateway() {
         Arc::clone(&diagnostics),
     );
 
-    let mut expected_lines = Vec::new();
+    let mut expected_lines = Vec::with_capacity(total_headers);
     let mut sent = 0usize;
-    for (family, fixture_path) in fixtures {
-        let path = sdk.join(fixture_path);
-        let bytes = std::fs::read(&path)
-            .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
-        let fixture: SdkWireFixture = serde_json::from_slice(&bytes)
-            .unwrap_or_else(|error| panic!("invalid fixture {}: {error}", path.display()));
-        assert_eq!(fixture.name, RELEASE_VERIFICATION_HEADER);
-        assert!(!fixture.headers.is_empty(), "empty fixture: {fixture_path}");
-
+    for (family, fixture) in loaded_fixtures {
         for header in fixture.headers {
             // Each report needs its own session (the latch is once per
             // session) and a marker unique across both fixtures.
@@ -72,14 +80,20 @@ async fn release_verification_sdk_wire_contract_holds_against_gateway() {
                 panic!("SDK label collapsed to other: {header}");
             };
             assert!(label.starts_with(family), "{header}");
+            assert_ne!(
+                report.outcome,
+                ReleaseVerificationOutcome::Other,
+                "outcome collapsed to other: {header}"
+            );
             let outcome = report.outcome.as_str();
             let source = report.source.as_str();
             let reason = report.reason.as_str();
             let app = report.app.as_str();
+            let platform = report.platform.as_str();
             assert_eq!(
                 header,
                 format!(
-                    "outcome={outcome}; source={source}; reason={reason}; sdk={label}; app={app}"
+                    "outcome={outcome}; source={source}; reason={reason}; sdk={label}; app={app}; platform={platform}"
                 ),
                 "parsed fields differ from the SDK header"
             );
@@ -89,7 +103,7 @@ async fn release_verification_sdk_wire_contract_holds_against_gateway() {
                 "{header}"
             );
             expected_lines.push(format!(
-                r#"kind="release_verification_aggregate" outcome="{outcome}" source="{source}" reason="{reason}" sdk="{label}" app="{app}" window=1 total=1"#
+                r#"kind="release_verification_aggregate" outcome="{outcome}" source="{source}" reason="{reason}" sdk="{label}" app="{app}" platform="{platform}" window=1 total=1"#
             ));
         }
     }

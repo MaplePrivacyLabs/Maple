@@ -22,11 +22,12 @@ Every per-request and aggregate event uses the dedicated target
 | `stage` | `admission`, `envelope_decode`, `inner_dispatch`, `logical_response`, `encrypted_response`, `stream_terminal` (`request` and `aggregate` only) |
 | `route` | allowlisted route class, `unknown` before decryption, or `other` when no class matches (`request` and `aggregate` only) |
 | `method` | allowlisted HTTP method, or `other` (`request` only) |
-| `outcome` | request/aggregate stage outcome, or `pass`, `fail`, `other` for `release_verification_aggregate` |
+| `outcome` | request/aggregate stage outcome, or `pass`, `fallback`, `other` for `release_verification_aggregate` |
 | `source` | `embedded`, `fetched`, `cache`, `none`, or `other` (`release_verification_aggregate` only) |
 | `reason` | bounded failure reason, when one applies |
 | `sdk` | `ts/<major>.<minor>`, `rust/<major>.<minor>`, or `other` (`release_verification_aggregate` only) |
 | `app` | `chat`, `work`, `proxy`, or `other` (`release_verification_aggregate` only) |
+| `platform` | `web-chromium`, `web-safari`, `web-firefox`, `desktop`, `ios`, `android`, `rust`, or `other` (`release_verification_aggregate` only) |
 | `inner_status` | application HTTP status at `logical_response`; selected response-head status at later stages when known, including fallback 500 (not proof of delivery) |
 | `outer_status` | outer transport status, present only when the gateway answers with an outer error: a rejection, or a response head that could not be sealed (`start_failed`, 503) |
 | `window`, `total`, `suppressed` | aggregate counts (`suppressed` is present on `kind=aggregate` only) |
@@ -84,8 +85,12 @@ and the whole query string are discarded, so a client cannot inject text into
 
 Clients can include an optional inner encrypted `x-maple-release-verification`
 logical header on a `/v2/request` carrying semicolon-separated `key=value`
-pairs (`outcome`, `source`, `reason`, `sdk`, `app`). Outer HTTP headers of the
-same name are ignored.
+pairs (`outcome`, `source`, `reason`, `sdk`, `app`, `platform`). Outer HTTP
+headers of the same name are ignored.
+
+`outcome=fallback` means the Sigstore check failed and the legacy PCR0 check
+let the session through; `reason` names the Sigstore failure. A session that
+fails both checks never opens and never reports.
 
 Before inner dispatch, the gateway extracts and strips every
 `x-maple-release-verification` logical header so application handlers never
@@ -101,23 +106,25 @@ Non-zero counts are flushed on the same 60-second maintenance loop as
 
 | Field | Allowlisted values |
 | --- | --- |
-| `outcome` | `pass`, `fail`, `other` |
+| `outcome` | `pass`, `fallback`, `other` |
 | `source` | `embedded`, `fetched`, `cache`, `none`, `other` |
 | `reason` | `none`, `trust-refresh-failed`, `bundle-fetch-failed`, `bundle-timeout`, `bundle-not-found`, `bundle-too-large`, `observation-timeout`, `json-syntax-error`, `tlog-index-mismatch`, `tlog-unknown-log`, `timestamp-untrusted-authority`, `dsse-signature-invalid`, `checkpoint-origin-mismatch`, `statement-malformed`, `statement-unsupported`, `statement-environment-mismatch`, `statement-measurement-mismatch`, `verifier-failed`, `other` |
 | `sdk` | `ts/<major>.<minor>` or `rust/<major>.<minor>` (1–3 ASCII digits per component), capped at 32 distinct tracked labels per process with overflow or invalid values collapsing to `other` |
 | `app` | `chat`, `work`, `proxy`, `other` |
+| `platform` | `web-chromium`, `web-safari`, `web-firefox`, `desktop`, `ios`, `android`, `rust`, `other` |
 | `window` | reports recorded in the 60-second window |
 | `total` | process-lifetime total for this tuple |
 
 These counts are client-reported telemetry, so read them with a few limits in
 mind:
 
-- A session reports at most once, on its first request after the SDK's
-  background verification settles. Sessions that end before then never report,
-  so slow `fetched` results and failures are undercounted.
-- Clients that enforce release verification only ever open sessions that
-  passed, so their rows are all `pass`. Their failures show up as missing
-  sessions, not as `fail` rows.
+- Release verification settles before session establishment returns (there is
+  no report-only mode), so the report always rides the session's first request.
+  A session that fails both checks never opens and never reports, and a session
+  that opens without sending a request also never reports.
+- Clients that enforce release verification only open sessions that passed, so
+  they report `pass` only. Their verification failures never open a session and
+  never emit a row.
 - Verifier reason codes outside the table collapse to `reason=other`.
 - Once 32 `sdk` labels have been seen, later versions report `sdk=other` until
   the process restarts.
@@ -214,16 +221,19 @@ fields @timestamp, @message
 | filter @message like /suppressed=/
 ```
 
-To summarize Sigstore release-verification reports across clients:
+To summarize Sigstore release-verification reports by app and platform:
 
 ```text
 fields @timestamp, @message
 | filter @message like /opensecret\.transport_v2\.diagnostics/
 | filter @message like /kind="release_verification_aggregate"/
-| parse @message /outcome="(?<outcome>[^"]+)" source="(?<source>[^"]+)" reason="(?<reason>[^"]+)" sdk="(?<sdk>[^"]+)" app="(?<app>[^"]+)" window=(?<window>\d+) total=(?<total>\d+)/
-| stats sum(window) as reports by outcome, source, reason, sdk, app
+| parse @message /outcome="(?<outcome>[^"]+)" source="(?<source>[^"]+)" reason="(?<reason>[^"]+)" sdk="(?<sdk>[^"]+)" app="(?<app>[^"]+)" platform="(?<platform>[^"]+)" window=(?<window>\d+) total=(?<total>\d+)/
+| stats sum(window) as reports by app, platform, outcome, source, reason, sdk
 | sort reports desc
 ```
+
+A target is ready to turn its legacy fallback off when its rows show no
+unexplained `fallback`.
 
 ## Privacy and retention
 
@@ -236,10 +246,10 @@ fields @timestamp, @message
   path parameters, raw headers (including raw `x-maple-release-verification`
   text), body, prompt, response, credentials, provider payload, user
   identifier, session identifier and transport request ID are never logged.
-- `route`, `method`, `reason`, `outcome`, `source`, and `app` are compile-time
-  constants; `sdk` accepts only validated `ts`/`rust` `<major>.<minor>` labels
-  capped at 32 distinct entries per process. Arbitrary client bytes never reach
-  a log field.
+- `route`, `method`, `reason`, `outcome`, `source`, `app`, and `platform` are
+  compile-time constants; `sdk` accepts only validated `ts`/`rust`
+  `<major>.<minor>` labels capped at 32 distinct entries per process. Arbitrary
+  client bytes never reach a log field.
 - Retention follows the host log group policy, not this code. Diagnostics add no
   separate store. Treat the aggregate counters as process-lifetime totals and
   the per-request lines as sampled evidence.
