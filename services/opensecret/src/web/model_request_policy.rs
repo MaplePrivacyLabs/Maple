@@ -36,10 +36,12 @@ pub(crate) enum ModelSelection {
 
 impl ModelSelection {
     pub(crate) fn for_request(requested_model: &str, alias_target: &str) -> Self {
-        if requested_model == alias_target {
-            Self::Explicit
-        } else {
+        if requested_model != alias_target
+            && crate::inference::ModelSelectionMode::from_requested_model(requested_model).is_auto()
+        {
             Self::Alias
+        } else {
+            Self::Explicit
         }
     }
 }
@@ -243,7 +245,7 @@ mod tests {
         GLM_5_3_FLASH_MODEL_ID, GLM_5_3_MODEL_ID, GPT_OSS_120B_MODEL_ID, KIMI_K3_1_PRO_MODEL_ID,
     };
 
-    const REASONING_MODELS: [&str; 10] = [
+    const REASONING_MODELS: [&str; 9] = [
         GPT_OSS_120B_MODEL_ID,
         "gpt-oss-safeguard-120b",
         "gemma4-31b",
@@ -252,7 +254,6 @@ mod tests {
         GLM_5_3_FLASH_MODEL_ID,
         DEEPSEEK_V4_1_FLASH_MODEL_ID,
         DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-        DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
         DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
     ];
 
@@ -545,6 +546,7 @@ mod tests {
             DEEPSEEK_V4_1_FLASH_MODEL_ID,
             DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
             DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
+            DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
             "gemma4-31b",
         ] {
             let mut request = body(json!({
@@ -585,5 +587,27 @@ mod tests {
             EffectiveReasoningEffort::Unchanged,
         );
         assert_eq!(gpt_oss["messages"][0]["role"], "developer");
+    }
+
+    #[test]
+    fn deprecated_model_aliases_remain_explicit_for_reasoning_validation() {
+        assert_eq!(
+            ModelSelection::for_request("auto:quick", DEEPSEEK_V4_1_FLASH_1214_MODEL_ID),
+            ModelSelection::Alias
+        );
+        assert_eq!(
+            ModelSelection::for_request(
+                DEEPSEEK_V4_1_FLASH_MODEL_ID,
+                DEEPSEEK_V4_1_FLASH_1214_MODEL_ID
+            ),
+            ModelSelection::Explicit
+        );
+        assert_eq!(
+            ModelSelection::for_request(
+                DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
+                DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID
+            ),
+            ModelSelection::Explicit
+        );
     }
 }
