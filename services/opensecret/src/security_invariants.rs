@@ -809,8 +809,9 @@ fn destructive_password_reset_wipes_user_key_encrypted_storage_roots() {
     );
 
     assert!(
-        !reset_body.contains("user_api_keys::table"),
-        "destructive password reset must preserve user_api_keys in this release"
+        reset_body.contains("user_api_keys::table")
+            && reset_body.contains("user_api_keys::user_id.eq(user_id)"),
+        "destructive password reset must atomically revoke user_api_keys for the user"
     );
 }
 
@@ -2695,6 +2696,116 @@ fn managed_host_route_denials_and_password_revocation_invariants() {
         assert!(
             body.contains("AuthSessionRow::revoke_all_for_user_in_tx("),
             "`{fn_sig}` must atomically revoke durable auth_sessions inside its transaction"
+        );
+    }
+}
+
+#[test]
+fn auth_email_and_stepup_hardening_invariants() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let main_source =
+        fs::read_to_string(manifest_dir.join("src/main.rs")).expect("main.rs should be readable");
+    let login_source = fs::read_to_string(manifest_dir.join("src/web/login_routes.rs"))
+        .expect("login_routes.rs should be readable");
+    let protected_source = fs::read_to_string(manifest_dir.join("src/web/protected_routes.rs"))
+        .expect("protected_routes.rs should be readable");
+
+    // Password hashing must run via spawn_blocking, not synchronously on Tokio workers.
+    for fn_sig in [
+        "async fn register_user(",
+        "async fn encrypt_user_password_verifier(",
+        "pub async fn update_platform_user_password(",
+    ] {
+        let body = extract_function_body(&main_source, fn_sig);
+        assert!(
+            body.contains("spawn_blocking") && body.contains("generate_hash("),
+            "`{fn_sig}` must offload password hashing to spawn_blocking"
+        );
+    }
+
+    // Registration normalizes emails and enforces per-session and per-email limits.
+    let register_body = extract_function_body(&login_source, "pub async fn register(");
+    assert_patterns_in_order(
+        register_body,
+        &[
+            "validate_password(&creds.password)?;",
+            "normalize_signup_email(",
+            "register_session",
+            "register_email",
+            "data.register_user(creds.clone()).await",
+        ],
+    );
+
+    // Login runs dummy password verification for missing/OAuth accounts and
+    // enforces login_attempt check_available before authenticate_user.
+    let login_body = extract_function_body(&login_source, "async fn login_internal(");
+    assert!(
+        login_body.contains("verify_dummy_password("),
+        "login_internal must run dummy password verification for missing/OAuth accounts"
+    );
+    assert_patterns_in_order(
+        login_body,
+        &[
+            "login_attempt.check_available(user.uuid)?;",
+            ".authenticate_user(",
+            "login_attempt.check(user.uuid)",
+        ],
+    );
+
+    // Protected email, step-up, recovery, and API-key creation routes enforce limits.
+    assert!(extract_function_body(
+        &protected_source,
+        "pub async fn request_new_verification_code("
+    )
+    .contains("verification_email.check(user.uuid)?;"));
+    assert!(
+        extract_function_body(&protected_source, "pub async fn initiate_account_deletion(")
+            .contains("account_deletion_request.check(user.uuid)?;")
+    );
+    assert!(
+        extract_function_body(&protected_source, "pub async fn confirm_account_deletion(")
+            .contains("account_deletion_confirm.check(user.uuid)?;")
+    );
+    let create_api_key_body =
+        extract_function_body(&protected_source, "pub async fn create_api_key(");
+    assert_patterns_in_order(
+        create_api_key_body,
+        &[
+            "require_verified_user(&data, &user)?;",
+            "api_key_create.check(user.uuid)?;",
+            "generate_random_enclave",
+            "LimitExceeded",
+        ],
+    );
+    for fn_sig in [
+        "pub async fn change_password(",
+        "async fn require_current_password(",
+    ] {
+        let body = extract_function_body(&protected_source, fn_sig);
+        assert_patterns_in_order(
+            body,
+            &[
+                "password_stepup",
+                "check_available(user.uuid)?;",
+                ".authenticate_user(",
+                "password_stepup.check(user.uuid)",
+            ],
+        );
+    }
+    for fn_sig in [
+        "pub async fn enroll_recovery(",
+        "pub async fn rotate_recovery(",
+        "pub async fn disable_recovery(",
+    ] {
+        let body = extract_function_body(&protected_source, fn_sig);
+        assert_patterns_in_order(
+            body,
+            &[
+                "recovery_management",
+                "check_available(user.uuid)?;",
+                "require_current_password(",
+                "recovery_management.check(user.uuid)?;",
+            ],
         );
     }
 }

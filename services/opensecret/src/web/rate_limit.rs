@@ -75,6 +75,30 @@ const PASSWORD_RESET_ATTEMPT_POLICY: Policy = Policy {
     evict_unblocked_on_full: false,
 };
 
+const LOGIN_ATTEMPT_POLICY: Policy = Policy {
+    limit: 15,
+    window: Duration::from_secs(15 * 60),
+    cooldown: None,
+    max_keys: PASSWORD_RESET_MAX_KEYS,
+    evict_unblocked_on_full: false,
+};
+
+const PASSWORD_STEPUP_POLICY: Policy = Policy {
+    limit: 10,
+    window: Duration::from_secs(15 * 60),
+    cooldown: None,
+    max_keys: DEFAULT_MAX_KEYS,
+    evict_unblocked_on_full: false,
+};
+
+const ACCOUNT_DELETION_CONFIRM_POLICY: Policy = Policy {
+    limit: 10,
+    window: Duration::from_secs(60 * 60),
+    cooldown: None,
+    max_keys: DEFAULT_MAX_KEYS,
+    evict_unblocked_on_full: false,
+};
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Policy {
     /// Admissions allowed inside one rolling window.
@@ -122,6 +146,28 @@ impl Key {
             hasher.update((part.len() as u64).to_be_bytes());
             hasher.update(part);
         }
+        Self(KeyKind::Scoped(hasher.finalize().into()))
+    }
+
+    /// A Transport V2/V3 session established by the server, used to bound
+    /// unauthenticated registration loops on a single session.
+    pub(crate) fn transport_session(session_id: crate::transport_v2::crypto::SessionId) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(b"opensecret/rate-limit/session-key/v1\0");
+        hasher.update(session_id.as_bytes());
+        Self(KeyKind::Scoped(hasher.finalize().into()))
+    }
+
+    /// A project-scoped normalized target email address, used to bound
+    /// signup email delivery to one recipient under an evicting policy so
+    /// caller-chosen strings cannot exhaust the table while actively blocked
+    /// recipients stay protected.
+    pub(crate) fn project_email(project_id: i32, normalized_email: &str) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(b"opensecret/rate-limit/project-email-key/v1\0");
+        hasher.update(project_id.to_be_bytes());
+        hasher.update((normalized_email.len() as u64).to_be_bytes());
+        hasher.update(normalized_email.as_bytes());
         Self(KeyKind::Scoped(hasher.finalize().into()))
     }
 }
@@ -341,6 +387,24 @@ pub(crate) struct RateLimits {
     /// The same two limits for platform (developer) accounts.
     pub(crate) platform_password_reset_request: Arc<Limiter>,
     pub(crate) platform_password_reset_attempt: Arc<Limiter>,
+    /// Per-TransportSession cap on `/register` to prevent single-session signup loops.
+    pub(crate) register_session: Arc<Limiter>,
+    /// Per-(project, normalized email) cap on `/register` to bound signup email delivery.
+    pub(crate) register_email: Arc<Limiter>,
+    /// Failed password login attempts per resolved password account.
+    pub(crate) login_attempt: Arc<Limiter>,
+    /// Failed current-password step-up attempts (`change_password`, recovery management).
+    pub(crate) password_stepup: Arc<Limiter>,
+    /// Authenticated verification-email resend budget per account.
+    pub(crate) verification_email: Arc<Limiter>,
+    /// Authenticated account-deletion email request budget per account.
+    pub(crate) account_deletion_request: Arc<Limiter>,
+    /// Authenticated account-deletion confirmation budget per account.
+    pub(crate) account_deletion_confirm: Arc<Limiter>,
+    /// Authenticated recovery enroll/rotate/disable budget per account.
+    pub(crate) recovery_management: Arc<Limiter>,
+    /// Authenticated API-key creation budget per account.
+    pub(crate) api_key_create: Arc<Limiter>,
 }
 
 impl RateLimits {
@@ -364,6 +428,18 @@ impl RateLimits {
                 Policy {
                     limit,
                     window: Duration::from_secs(60),
+                    cooldown: None,
+                    max_keys,
+                    evict_unblocked_on_full: true,
+                },
+            ))
+        };
+        let per_hour = |name, limit, max_keys| {
+            Arc::new(Limiter::new(
+                name,
+                Policy {
+                    limit,
+                    window: Duration::from_secs(60 * 60),
                     cooldown: None,
                     max_keys,
                     evict_unblocked_on_full: true,
@@ -413,6 +489,27 @@ impl RateLimits {
                 "platform_password_reset_attempt",
                 PASSWORD_RESET_ATTEMPT_POLICY,
             )),
+            register_session: Arc::new(Limiter::new(
+                "register_session",
+                Policy {
+                    limit: 20,
+                    window: Duration::from_secs(10 * 60),
+                    cooldown: None,
+                    max_keys: DEFAULT_MAX_KEYS,
+                    evict_unblocked_on_full: true,
+                },
+            )),
+            register_email: per_hour("register_email", 10, 50_000),
+            login_attempt: Arc::new(Limiter::new("login_attempt", LOGIN_ATTEMPT_POLICY)),
+            password_stepup: Arc::new(Limiter::new("password_stepup", PASSWORD_STEPUP_POLICY)),
+            verification_email: per_hour("verification_email", 5, DEFAULT_MAX_KEYS),
+            account_deletion_request: per_hour("account_deletion_request", 5, DEFAULT_MAX_KEYS),
+            account_deletion_confirm: Arc::new(Limiter::new(
+                "account_deletion_confirm",
+                ACCOUNT_DELETION_CONFIRM_POLICY,
+            )),
+            recovery_management: per_hour("recovery_management", 10, DEFAULT_MAX_KEYS),
+            api_key_create: per_hour("api_key_create", 20, DEFAULT_MAX_KEYS),
         }
     }
 }
@@ -911,5 +1008,86 @@ mod tests {
                 Err(ApiError::RateLimited { .. })
             ));
         }
+    }
+
+    #[test]
+    fn auth_and_email_limiters_enforce_expected_policies_and_key_separation() {
+        let limits = RateLimits::default();
+
+        // Password-guessing and deletion-confirm security budgets must never
+        // evict partially spent buckets under capacity pressure.
+        assert!(!limits.login_attempt.policy.evict_unblocked_on_full);
+        assert!(!limits.password_stepup.policy.evict_unblocked_on_full);
+        assert!(
+            !limits
+                .account_deletion_confirm
+                .policy
+                .evict_unblocked_on_full
+        );
+
+        // Operational email & signup limiters evict lowest-pressure unblocked
+        // buckets so floods cannot cause global 503 lockouts while keeping
+        // actively blocked victims protected.
+        assert!(limits.register_session.policy.evict_unblocked_on_full);
+        assert!(limits.register_email.policy.evict_unblocked_on_full);
+        assert!(limits.verification_email.policy.evict_unblocked_on_full);
+        assert!(
+            limits
+                .account_deletion_request
+                .policy
+                .evict_unblocked_on_full
+        );
+        assert!(limits.recovery_management.policy.evict_unblocked_on_full);
+        assert!(limits.api_key_create.policy.evict_unblocked_on_full);
+
+        // Domain separation between project emails and transport sessions.
+        let email_p1 = Key::project_email(1, "alice@example.com");
+        let email_p2 = Key::project_email(2, "alice@example.com");
+        let email_other = Key::project_email(1, "bob@example.com");
+        assert!(email_p1 != email_p2);
+        assert!(email_p1 != email_other);
+
+        let sid_a = crate::transport_v2::crypto::SessionId::from_bytes([1u8; 16]);
+        let sid_b = crate::transport_v2::crypto::SessionId::from_bytes([2u8; 16]);
+        assert!(Key::transport_session(sid_a) != Key::transport_session(sid_b));
+
+        // check_available must never allocate a bucket on success, and must
+        // block once the failed-login attempt budget is exhausted.
+        let account = Uuid::new_v4();
+        let now = Instant::now();
+        limits
+            .login_attempt
+            .admit(
+                &mut limits.login_attempt.state.lock().unwrap(),
+                account.into(),
+                now,
+                false,
+            )
+            .unwrap();
+        assert!(limits
+            .login_attempt
+            .state
+            .lock()
+            .unwrap()
+            .buckets
+            .is_empty());
+
+        for i in 0..LOGIN_ATTEMPT_POLICY.limit {
+            check_at(
+                &limits.login_attempt,
+                account,
+                now + Duration::from_secs(i as u64),
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            limits.login_attempt.admit(
+                &mut limits.login_attempt.state.lock().unwrap(),
+                account.into(),
+                now + Duration::from_secs(60),
+                false,
+            ),
+            Err(ApiError::RateLimited { .. })
+        ));
     }
 }

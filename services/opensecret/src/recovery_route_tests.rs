@@ -2242,7 +2242,7 @@ async fn password_reset_v2_destructive_completion_reuses_destructive_behavior_wi
         .db
         .get_user_api_key_by_id(api_key_id)
         .unwrap()
-        .is_some());
+        .is_none());
 
     // Destructive cleanup ran: no recovery wrap (was enrolled), user-private
     // data deleted, and no recovery wrap created.

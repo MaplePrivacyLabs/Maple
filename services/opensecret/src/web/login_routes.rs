@@ -285,13 +285,17 @@ pub async fn login(
 
 async fn login_internal(
     data: Arc<AppState>,
-    creds: Credentials,
+    mut creds: Credentials,
     client_app: Option<String>,
 ) -> Result<AuthResponse, ApiError> {
     // First get the project by client_id and verify it's active
     let project = data
         .get_org_project_by_client_id(creds.client_id)
         .map_err(|_| ApiError::BadRequest)?;
+
+    if let Some(email) = creds.email {
+        creds.email = Some(email.trim().to_string());
+    }
 
     // Get user based on provided credentials, scoped to project
     let user = match (&creds.email, &creds.id) {
@@ -301,6 +305,7 @@ async fn login_internal(
                 Ok(user) => user,
                 Err(DBError::UserNotFound) => {
                     error!("User not found by provided login identifier");
+                    let _ = crate::verify_dummy_password(creds.password).await;
                     return Err(ApiError::InvalidUsernameOrPassword);
                 }
                 Err(e) => {
@@ -315,17 +320,20 @@ async fn login_internal(
                 Ok(user) => {
                     if !user.is_guest() {
                         error!("ID-based login not allowed for users with email addresses");
+                        let _ = crate::verify_dummy_password(creds.password).await;
                         return Err(ApiError::InvalidUsernameOrPassword);
                     }
                     // Verify user belongs to the specified project
                     if user.project_id != project.id {
                         error!("User does not belong to specified project");
+                        let _ = crate::verify_dummy_password(creds.password).await;
                         return Err(ApiError::InvalidUsernameOrPassword);
                     }
                     user
                 }
                 Err(DBError::UserNotFound) => {
                     error!("Guest account not found");
+                    let _ = crate::verify_dummy_password(creds.password).await;
                     return Err(ApiError::InvalidUsernameOrPassword);
                 }
                 Err(e) => {
@@ -343,8 +351,13 @@ async fn login_internal(
     // Check if the user is an OAuth-only user
     if user.password_enc.is_none() {
         error!("Attempted password login for OAuth-only user");
+        let _ = crate::verify_dummy_password(creds.password).await;
         return Err(ApiError::InvalidUsernameOrPassword);
     }
+
+    // Reject already-throttled password accounts before spending hashing CPU.
+    // Successful logins never spend the failed-attempt budget.
+    data.rate_limits.login_attempt.check_available(user.uuid)?;
 
     // Proceed with password authentication
     match data
@@ -369,7 +382,14 @@ async fn login_internal(
         }
         Ok(None) => {
             error!("Invalid password attempt");
-            Err(ApiError::InvalidUsernameOrPassword)
+            match data.rate_limits.login_attempt.check(user.uuid) {
+                Ok(()) => Err(ApiError::InvalidUsernameOrPassword),
+                Err(err @ ApiError::RateLimited { .. }) => Err(err),
+                Err(err) => {
+                    tracing::warn!(?err, "login_attempt rate limiter unavailable");
+                    Err(ApiError::InvalidUsernameOrPassword)
+                }
+            }
         }
         Err(e) => {
             error!("Error authenticating user: {:?}", e);
@@ -466,15 +486,37 @@ pub async fn logout(
 pub async fn register(
     State(data): State<Arc<AppState>>,
     headers: HeaderMap,
-    Decrypted(creds): Decrypted<RegisterCredentials>,
+    Decrypted(mut creds): Decrypted<RegisterCredentials>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
-    // Reject policy-violating passwords before any database or seed-wrap
-    // effect; registration is otherwise one-shot per email.
+    // Reject policy-violating passwords and malformed emails before any
+    // rate-limit bucket allocation, database work, or seed-wrap effect.
     validate_password(&creds.password)?;
+    if let Some(raw_email) = creds.email {
+        let normalized =
+            crate::normalize_signup_email(&raw_email).map_err(|_| ApiError::BadRequest)?;
+        creds.email = Some(normalized);
+    }
+    let project = data
+        .get_org_project_by_client_id(creds.client_id)
+        .map_err(|_| ApiError::BadRequest)?;
+
+    data.rate_limits
+        .register_session
+        .check(crate::web::rate_limit::Key::transport_session(
+            session_id.session_id(),
+        ))?;
+    if let Some(ref email) = creds.email {
+        data.rate_limits
+            .register_email
+            .check(crate::web::rate_limit::Key::project_email(
+                project.id, email,
+            ))?;
+    }
 
     let user = match data.register_user(creds.clone()).await {
         Ok(user) => user,
+        Err(Error::InvalidEmail) => return Err(ApiError::BadRequest),
         Err(Error::UserAlreadyExists) => {
             tracing::warn!("Cannot register user that already exists");
             return Err(ApiError::EmailAlreadyExists);

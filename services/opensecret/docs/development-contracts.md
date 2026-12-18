@@ -88,8 +88,8 @@ transport; protected routes are not ordinary plaintext `fetch`, `curl`, or
   revoked with `RevocationReason::PasswordChanged` (preserving 90-day audit
   history), clear only managed-host relay leases/admissions, and advance
   `users.legacy_tokens_revoked_before` so pre-rollout stateless tokens fail
-  closed; destructive password resets wipe `auth_sessions` and all
-  `remote_enrollment_records` in the same transaction.
+  closed; destructive password resets wipe `auth_sessions`, `user_api_keys`, and
+  all `remote_enrollment_records` in the same transaction.
 - `POST /v1/sessions/revoke-others` and legacy stateless `POST /logout` also
   advance `users.legacy_tokens_revoked_before`. `ALLOW_LEGACY_STATELESS_USER_TOKENS`
   controls whether pre-rollout stateless tokens without `sid` are accepted at all
