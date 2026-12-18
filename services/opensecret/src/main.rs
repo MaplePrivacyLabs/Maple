@@ -80,7 +80,7 @@ use std::env;
 use std::fmt;
 use std::io::Write;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tokio::spawn;
@@ -229,6 +229,9 @@ pub enum Error {
     #[error("Authentication error")]
     AuthenticationError,
 
+    #[error("Invalid email format")]
+    InvalidEmail,
+
     #[error("Failed to parse secret")]
     SecretParsingError,
 
@@ -270,6 +273,9 @@ pub enum Error {
 
     #[error("Password verification error: {0}")]
     PasswordVerificationError(#[from] VerifyError),
+
+    #[error("Password hashing capacity temporarily exhausted")]
+    PasswordHashBusy,
 
     #[error("Password is required for registration")]
     PasswordRequired,
@@ -1547,6 +1553,60 @@ impl AppStateBuilder {
     }
 }
 
+const MAX_CONCURRENT_PASSWORD_HASHES: usize = 16;
+const PASSWORD_HASH_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+static PASSWORD_HASH_SEMAPHORE: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PASSWORD_HASHES)));
+
+static DUMMY_PASSWORD_HASH: LazyLock<String> =
+    LazyLock::new(|| generate_hash("opensecret-dummy-timing-parity-verifier"));
+
+async fn acquire_password_hash_permit_from(
+    semaphore: &Arc<tokio::sync::Semaphore>,
+    timeout: std::time::Duration,
+) -> Result<tokio::sync::OwnedSemaphorePermit, Error> {
+    tokio::time::timeout(timeout, semaphore.clone().acquire_owned())
+        .await
+        .map_err(|_| Error::PasswordHashBusy)?
+        .map_err(|_| Error::PasswordHashBusy)
+}
+
+pub(crate) async fn acquire_password_hash_permit(
+) -> Result<tokio::sync::OwnedSemaphorePermit, Error> {
+    acquire_password_hash_permit_from(&PASSWORD_HASH_SEMAPHORE, PASSWORD_HASH_ACQUIRE_TIMEOUT).await
+}
+
+/// Runs a password verification against a fixed precomputed hash on the
+/// blocking threadpool so missing-account and OAuth-only login attempts match
+/// the latency profile of a real password check without starving Tokio workers.
+pub(crate) async fn verify_dummy_password(password: String) -> Result<(), Error> {
+    let permit = acquire_password_hash_permit().await?;
+    task::spawn_blocking(move || {
+        let _permit = permit;
+        let _ = verify_password(password, &DUMMY_PASSWORD_HASH);
+    })
+    .await?;
+    Ok(())
+}
+
+/// Normalizes and validates an email address for password registration.
+/// Trims surrounding whitespace, lowercases ASCII, and rejects empty,
+/// overly long, whitespace/control-bearing, or syntactically invalid addresses.
+pub(crate) fn normalize_signup_email(raw: &str) -> Result<String, Error> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized.len() > 254
+        || normalized
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+        || !validator::ValidateEmail::validate_email(&normalized)
+    {
+        return Err(Error::InvalidEmail);
+    }
+    Ok(normalized)
+}
+
 impl AppState {
     pub(crate) fn maple_dp_rank_hmac_key(&self) -> &[u8; 32] {
         &self.maple_dp_rank_hmac_key
@@ -1975,8 +2035,14 @@ impl AppState {
         Ok(())
     }
 
-    async fn register_user(&self, creds: RegisterCredentials) -> Result<User, Error> {
+    async fn register_user(&self, mut creds: RegisterCredentials) -> Result<User, Error> {
         let project = self.get_org_project_by_client_id(creds.client_id)?;
+
+        // Normalize and validate email before existence checks and storage.
+        if let Some(raw_email) = creds.email {
+            let normalized = normalize_signup_email(&raw_email)?;
+            creds.email = Some(normalized);
+        }
 
         // First check if user exists - only if email is provided
         if let Some(email) = &creds.email {
@@ -1997,8 +2063,13 @@ impl AppState {
 
         let password = creds.password;
 
-        // hash then encrypt with enclave key
-        let password_hash = generate_hash(password);
+        // hash off the async worker threads, then encrypt with enclave key
+        let permit = acquire_password_hash_permit().await?;
+        let password_hash = task::spawn_blocking(move || {
+            let _permit = permit;
+            generate_hash(password)
+        })
+        .await?;
 
         let secret_key = SecretKey::from_slice(&self.enclave_key.clone())
             .map_err(|e| Error::EncryptionError(e.to_string()))?;
@@ -2070,10 +2141,13 @@ impl AppState {
         let verifier_for_binding = decrypted_password_hash.clone();
 
         // Verifying the password is blocking and potentially slow, so we'll do so via
-        // `spawn_blocking`.
-        let res =
-            task::spawn_blocking(move || verify_password(user_password, &decrypted_password_hash))
-                .await?;
+        // `spawn_blocking` under the shared password-hash concurrency cap.
+        let permit = acquire_password_hash_permit().await?;
+        let res = task::spawn_blocking(move || {
+            let _permit = permit;
+            verify_password(user_password, &decrypted_password_hash)
+        })
+        .await?;
 
         match res {
             Ok(_) => {
@@ -2190,9 +2264,10 @@ impl AppState {
 
                     self.db.create_password_reset_request(new_request)?;
 
-                    // Send the actual email in the background
+                    // Send the actual email in the background to the stored
+                    // account address rather than raw caller input.
                     let app_state = self.clone();
-                    let user_email = email.clone();
+                    let user_email = user.email.clone().unwrap_or_else(|| email.clone());
                     let code = alphanumeric_code.clone();
                     tokio::spawn(async move {
                         if let Err(e) =
@@ -2589,8 +2664,12 @@ impl AppState {
         ) {
             return Err(Error::InvalidPasswordResetSecret);
         }
-        let password_hash =
-            task::spawn_blocking(move || password_auth::generate_hash(new_password)).await?;
+        let permit = acquire_password_hash_permit().await?;
+        let password_hash = task::spawn_blocking(move || {
+            let _permit = permit;
+            password_auth::generate_hash(new_password)
+        })
+        .await?;
         let encrypted_password = encrypt_with_key(&secret_key, password_hash.as_bytes()).await;
         if !self.db.complete_platform_password_reset(
             &platform_user,
@@ -2657,7 +2736,12 @@ impl AppState {
         &self,
         new_password: String,
     ) -> Result<(String, Vec<u8>), Error> {
-        let password_hash = password_auth::generate_hash(new_password);
+        let permit = acquire_password_hash_permit().await?;
+        let password_hash = task::spawn_blocking(move || {
+            let _permit = permit;
+            password_auth::generate_hash(new_password)
+        })
+        .await?;
         let secret_key = SecretKey::from_slice(&self.enclave_key)
             .map_err(|e| Error::EncryptionError(e.to_string()))?;
         let encrypted_password = encrypt_with_key(&secret_key, password_hash.as_bytes()).await;
@@ -2669,8 +2753,13 @@ impl AppState {
         user: &PlatformUser,
         new_password: String,
     ) -> Result<(), Error> {
-        // Hash the new password
-        let password_hash = password_auth::generate_hash(new_password);
+        // Hash the new password off Tokio worker threads
+        let permit = acquire_password_hash_permit().await?;
+        let password_hash = task::spawn_blocking(move || {
+            let _permit = permit;
+            password_auth::generate_hash(new_password)
+        })
+        .await?;
 
         // Encrypt the hashed password
         let secret_key = SecretKey::from_slice(&self.enclave_key)
@@ -2700,6 +2789,13 @@ impl AppState {
                     return Err(Error::UserNotFound);
                 }
 
+                // Guest accounts have no email address to deliver a confirmation
+                // code to, so avoid inserting unusable orphan deletion requests.
+                let Some(user_email) = user.email.clone() else {
+                    debug!("Skipping account deletion email request for guest account");
+                    return Ok(());
+                };
+
                 // User exists, proceed with the actual deletion request
                 let secret_key = SecretKey::from_slice(&self.enclave_key)
                     .map_err(|e| Error::EncryptionError(e.to_string()))?;
@@ -2718,15 +2814,12 @@ impl AppState {
 
                 // Send the account deletion email in the background
                 let app_state = self.clone();
-                let user_email = user.email.clone();
                 let code = confirmation_code.to_string();
                 tokio::spawn(async move {
-                    if let Some(email) = user_email {
-                        if let Err(e) =
-                            send_account_deletion_email(&app_state, project_id, email, code).await
-                        {
-                            error!("Failed to send account deletion email: {:?}", e);
-                        }
+                    if let Err(e) =
+                        send_account_deletion_email(&app_state, project_id, user_email, code).await
+                    {
+                        error!("Failed to send account deletion email: {:?}", e);
                     }
                 });
             }
@@ -2839,7 +2932,9 @@ impl AppState {
             // Hosted login has a single bounded admission budget. Make a
             // missing verifier cost the same hash work as a bad password.
             if self.app_mode != AppMode::Local {
+                let permit = acquire_password_hash_permit().await?;
                 task::spawn_blocking(move || {
+                    let _permit = permit;
                     let _ = password_auth::generate_hash(password);
                 })
                 .await?;
@@ -2858,9 +2953,13 @@ impl AppState {
             .map_err(|e| Error::EncryptionError(format!("Failed to decode UTF-8: {}", e)))?;
 
         // Verifying the password is blocking and potentially slow, so we'll do so via
-        // `spawn_blocking`.
-        let res = task::spawn_blocking(move || verify_password(password, &decrypted_password_hash))
-            .await?;
+        // `spawn_blocking` under the shared password-hash concurrency cap.
+        let permit = acquire_password_hash_permit().await?;
+        let res = task::spawn_blocking(move || {
+            let _permit = permit;
+            verify_password(password, &decrypted_password_hash)
+        })
+        .await?;
 
         match res {
             Ok(_) => Ok(Some(platform_user)),
@@ -4278,5 +4377,69 @@ async fn main() -> Result<(), Error> {
         _ = transport_v2_gateway.run_maintenance() => {
             unreachable!("transport-v2 session maintenance runs until the server stops")
         }
+    }
+}
+
+#[cfg(test)]
+mod auth_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_signup_email_trims_lowercases_and_rejects_malformed_inputs() {
+        assert_eq!(
+            normalize_signup_email("  Alice@Example.COM \t").unwrap(),
+            "alice@example.com"
+        );
+        assert_eq!(
+            normalize_signup_email("recovery-123@local.test").unwrap(),
+            "recovery-123@local.test"
+        );
+        assert_eq!(
+            normalize_signup_email("user+tag@sub.example.org").unwrap(),
+            "user+tag@sub.example.org"
+        );
+
+        let too_long = format!("{}@example.com", "a".repeat(245));
+        for invalid in [
+            "",
+            "   ",
+            "not-an-email",
+            "@example.com",
+            "alice@",
+            "a b@example.com",
+            "alice@example.com\r\nBcc:evil@example.com",
+            "alice\0@example.com",
+            too_long.as_str(),
+        ] {
+            assert!(
+                matches!(normalize_signup_email(invalid), Err(Error::InvalidEmail)),
+                "expected InvalidEmail for {invalid:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_dummy_password_runs_on_blocking_pool_without_error() {
+        verify_dummy_password("wrong-password-123".to_string())
+            .await
+            .expect("dummy password verification should complete cleanly");
+    }
+
+    #[tokio::test]
+    async fn password_hash_permit_returns_busy_when_saturated_and_recovers_on_drop() {
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = acquire_password_hash_permit_from(&sem, std::time::Duration::from_millis(50))
+            .await
+            .expect("first permit should be acquired");
+        assert!(matches!(
+            acquire_password_hash_permit_from(&sem, std::time::Duration::from_millis(20)).await,
+            Err(Error::PasswordHashBusy)
+        ));
+        drop(held);
+        let recovered =
+            acquire_password_hash_permit_from(&sem, std::time::Duration::from_millis(50))
+                .await
+                .expect("permit should become available after previous holder drops");
+        drop(recovered);
     }
 }

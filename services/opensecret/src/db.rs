@@ -1547,8 +1547,9 @@ impl DBConnection for PostgresConnection {
         use crate::models::schema::{
             agent_schedule_runs, agent_schedules, agents, conversation_projects,
             conversation_summaries, conversations, memory_blocks, notification_events,
-            password_reset_requests, push_devices, user_embeddings, user_instructions,
-            user_oauth_connections, user_preferences, user_seed_wrappings, users,
+            password_reset_requests, push_devices, user_api_keys, user_embeddings,
+            user_instructions, user_oauth_connections, user_preferences, user_seed_wrappings,
+            users,
         };
 
         debug!("Completing destructive password reset");
@@ -1602,6 +1603,8 @@ impl DBConnection for PostgresConnection {
                 user_oauth_connections::table.filter(user_oauth_connections::user_id.eq(user_id)),
             )
             .execute(conn)?;
+            diesel::delete(user_api_keys::table.filter(user_api_keys::user_id.eq(user_id)))
+                .execute(conn)?;
             diesel::delete(user_embeddings::table.filter(user_embeddings::user_id.eq(user_id)))
                 .execute(conn)?;
             diesel::delete(
@@ -2838,7 +2841,9 @@ impl DBConnection for PostgresConnection {
     // User API key implementations
     fn create_user_api_key(&self, new_key: NewUserApiKey) -> Result<UserApiKey, DBError> {
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
-        new_key.insert(conn).map_err(DBError::from)
+        new_key
+            .insert_capped(conn, crate::models::user_api_keys::MAX_API_KEYS_PER_USER)
+            .map_err(DBError::from)
     }
 
     fn get_user_api_key_by_id(&self, id: i32) -> Result<Option<UserApiKey>, DBError> {

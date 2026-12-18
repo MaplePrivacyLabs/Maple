@@ -636,6 +636,7 @@ pub async fn request_new_verification_code(
                 let response = json!({ "error": "User is already verified" });
                 return encrypt_response(&data, &session_id, &response).await;
             }
+            data.rate_limits.verification_email.check(user.uuid)?;
             // Delete the old verification
             if let Err(e) = data.db.delete_email_verification(&verification) {
                 tracing::error!("Error deleting old verification: {:?}", e);
@@ -643,6 +644,7 @@ pub async fn request_new_verification_code(
             }
         }
         Err(DBError::EmailVerificationNotFound) => {
+            data.rate_limits.verification_email.check(user.uuid)?;
             // This is fine, we'll create a new verification
         }
         Err(e) => {
@@ -696,6 +698,11 @@ pub async fn change_password(
         return Err(ApiError::InvalidUsernameOrPassword);
     }
 
+    // Atomically reserve a step-up attempt before spending hashing CPU so
+    // concurrent guesses cannot bypass the budget and saturated tables fail
+    // closed instead of running unmetered.
+    let reservation = data.rate_limits.password_stepup.reserve(user.uuid)?;
+
     // Get email if it exists
     let email = user.get_email().map(|e| e.to_string());
 
@@ -709,6 +716,7 @@ pub async fn change_password(
         .await
     {
         Ok(Some(authenticated_user)) if authenticated_user.user.uuid == user.uuid => {
+            reservation.release();
             // Current password is correct, proceed with password change
             match data
                 .update_user_password_and_seed_wrap(
@@ -739,14 +747,24 @@ pub async fn change_password(
                     error!("Error changing password: {:?}", e);
                     match e {
                         Error::AuthenticationError => Err(ApiError::InvalidUsernameOrPassword),
+                        Error::PasswordHashBusy => Err(ApiError::ServiceUnavailable),
                         _ => Err(ApiError::InternalServerError),
                     }
                 }
             }
         }
-        _ => {
-            // Current password is incorrect
+        Ok(_) | Err(Error::AuthenticationError) => {
+            // Current password is incorrect; retain the reserved attempt.
             Err(ApiError::InvalidUsernameOrPassword)
+        }
+        Err(Error::PasswordHashBusy) => {
+            reservation.release();
+            Err(ApiError::ServiceUnavailable)
+        }
+        Err(e) => {
+            reservation.release();
+            error!("Error verifying current password: {:?}", e);
+            Err(ApiError::InternalServerError)
         }
     }
 }
@@ -1109,6 +1127,7 @@ pub async fn initiate_account_deletion(
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
     info!("Account deletion requested");
+    data.rate_limits.account_deletion_request.check(user.uuid)?;
 
     // Create the account deletion request
     match data
@@ -1143,6 +1162,10 @@ pub async fn confirm_account_deletion(
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
     info!("Account deletion confirmation requested");
+    if user.is_guest() {
+        return Err(ApiError::BadRequest);
+    }
+    data.rate_limits.account_deletion_confirm.check(user.uuid)?;
 
     // Confirm the account deletion
     match data
@@ -1201,6 +1224,8 @@ pub async fn create_api_key(
         return Err(ApiError::BadRequest);
     }
 
+    data.rate_limits.api_key_create.check(user.uuid)?;
+
     // Use the name directly (validation ensures no leading/trailing whitespace)
     let name = request.name.clone();
 
@@ -1226,6 +1251,12 @@ pub async fn create_api_key(
             ) => {
                 error!("API key with name '{}' already exists for user", name);
                 ApiError::Conflict // 409 - name already in use
+            }
+            DBError::UserApiKeyError(
+                crate::models::user_api_keys::UserApiKeyError::LimitExceeded,
+            ) => {
+                warn!("API key limit reached for user");
+                ApiError::TooManyRequests
             }
             _ => {
                 error!("Failed to create API key: {:?}", e);
@@ -1352,22 +1383,31 @@ async fn require_current_password(
     user: &User,
     current_password: String,
 ) -> Result<(), ApiError> {
+    let reservation = data.rate_limits.password_stepup.reserve(user.uuid)?;
+
     let email = user.get_email().map(|e| e.to_string());
     let reauthenticated = match data
         .authenticate_user(email, Some(user.uuid), current_password, user.project_id)
         .await
-        .map_err(|e| match e {
-            // A credential change can retire the password wrap while the
-            // blocking password check is in flight. This is a stale credential,
-            // just like a password that no longer verifies.
-            Error::AuthenticationError => ApiError::InvalidUsernameOrPassword,
-            other => {
-                error!("Recovery password step-up failed: {:?}", other);
-                ApiError::InternalServerError
-            }
-        })? {
-        Some(reauthenticated) if reauthenticated.user.uuid == user.uuid => reauthenticated,
-        _ => return Err(ApiError::InvalidUsernameOrPassword),
+    {
+        Ok(Some(reauthenticated)) if reauthenticated.user.uuid == user.uuid => {
+            reservation.release();
+            reauthenticated
+        }
+        Ok(_) | Err(Error::AuthenticationError) => {
+            // Wrong password or stale credential while check was in flight;
+            // retain the reserved step-up attempt.
+            return Err(ApiError::InvalidUsernameOrPassword);
+        }
+        Err(Error::PasswordHashBusy) => {
+            reservation.release();
+            return Err(ApiError::ServiceUnavailable);
+        }
+        Err(other) => {
+            reservation.release();
+            error!("Recovery password step-up failed: {:?}", other);
+            return Err(ApiError::InternalServerError);
+        }
     };
     debug_assert_eq!(reauthenticated.user.uuid, user.uuid);
     Ok(())
@@ -1417,7 +1457,11 @@ pub async fn enroll_recovery(
     Decrypted(request): Decrypted<EnrollRecoveryRequest>,
 ) -> Result<Response, ApiError> {
     require_email_password_user(&user)?;
+    data.rate_limits
+        .recovery_management
+        .check_available(user.uuid)?;
     require_current_password(&data, &user, request.current_password).await?;
+    data.rate_limits.recovery_management.check(user.uuid)?;
 
     let plaintext_seed = seed_for_recovery_management(&data, &user, &auth_context).await?;
 
@@ -1476,7 +1520,11 @@ pub async fn rotate_recovery(
     Decrypted(request): Decrypted<RotateRecoveryRequest>,
 ) -> Result<Response, ApiError> {
     require_email_password_user(&user)?;
+    data.rate_limits
+        .recovery_management
+        .check_available(user.uuid)?;
     require_current_password(&data, &user, request.current_password).await?;
+    data.rate_limits.recovery_management.check(user.uuid)?;
 
     let plaintext_seed = seed_for_recovery_management(&data, &user, &auth_context).await?;
 
@@ -1531,7 +1579,11 @@ pub async fn disable_recovery(
     Decrypted(request): Decrypted<DisableRecoveryRequest>,
 ) -> Result<Response, ApiError> {
     require_email_password_user(&user)?;
+    data.rate_limits
+        .recovery_management
+        .check_available(user.uuid)?;
     require_current_password(&data, &user, request.current_password).await?;
+    data.rate_limits.recovery_management.check(user.uuid)?;
 
     // Confirm the password credential still opens an active seed wrap before
     // deleting recovery state. Disablement does not require the recovery code.

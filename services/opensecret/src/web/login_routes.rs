@@ -293,65 +293,124 @@ async fn login_internal(
         .get_org_project_by_client_id(creds.client_id)
         .map_err(|_| ApiError::BadRequest)?;
 
-    // Get user based on provided credentials, scoped to project
-    let user = match (&creds.email, &creds.id) {
-        (Some(email), _) => {
-            // Try email first if provided
-            match data.db.get_user_by_email(email.clone(), project.id) {
-                Ok(user) => user,
-                Err(DBError::UserNotFound) => {
-                    error!("User not found by provided login identifier");
-                    return Err(ApiError::InvalidUsernameOrPassword);
-                }
-                Err(e) => {
-                    error!("Error fetching user by email: {:?}", e);
-                    return Err(ApiError::InternalServerError);
-                }
-            }
+    // Atomically reserve a failed-login slot BEFORE inspecting the DB so
+    // missing, OAuth-only, and password accounts produce identical 401/429
+    // responses and concurrent guesses cannot race past the attempt budget.
+    // Successful logins and non-auth infrastructure errors refund the slot;
+    // wrong credentials, missing/OAuth accounts, and cancelled requests keep it.
+    let login_key = match (&creds.email, &creds.id) {
+        (Some(raw_email), _) => {
+            let normalized = raw_email.trim().to_ascii_lowercase();
+            crate::web::rate_limit::Key::project_email(project.id, &normalized)
         }
         (None, Some(id)) => {
-            // Only allow ID-based login for guest users
-            match data.db.get_user_by_uuid(*id) {
-                Ok(user) => {
-                    if !user.is_guest() {
-                        error!("ID-based login not allowed for users with email addresses");
-                        return Err(ApiError::InvalidUsernameOrPassword);
-                    }
-                    // Verify user belongs to the specified project
-                    if user.project_id != project.id {
-                        error!("User does not belong to specified project");
-                        return Err(ApiError::InvalidUsernameOrPassword);
-                    }
-                    user
-                }
-                Err(DBError::UserNotFound) => {
-                    error!("Guest account not found");
-                    return Err(ApiError::InvalidUsernameOrPassword);
-                }
-                Err(e) => {
-                    error!("Error fetching user by ID: {:?}", e);
-                    return Err(ApiError::InternalServerError);
-                }
-            }
+            crate::web::rate_limit::Key::scoped(*id, &[b"guest-login", &project.id.to_be_bytes()])
         }
         (None, None) => {
             error!("Neither email nor ID provided for login");
             return Err(ApiError::InvalidUsernameOrPassword);
         }
     };
+    let reservation = data.rate_limits.login_attempt.reserve(login_key)?;
+
+    async fn dummy_reject(
+        password: String,
+        reservation: crate::web::rate_limit::AdmissionReservation<'_>,
+    ) -> Result<AuthResponse, ApiError> {
+        match crate::verify_dummy_password(password).await {
+            Ok(()) => Err(ApiError::InvalidUsernameOrPassword),
+            Err(Error::PasswordHashBusy) => {
+                reservation.release();
+                Err(ApiError::ServiceUnavailable)
+            }
+            Err(e) => {
+                error!("Error running dummy password verification: {:?}", e);
+                reservation.release();
+                Err(ApiError::InternalServerError)
+            }
+        }
+    }
+
+    // Get user based on provided credentials, scoped to project.
+    // Try the exact caller email first so any legacy account stored with
+    // surrounding whitespace stays reachable, falling back to a trimmed lookup
+    // only on UserNotFound.
+    let user = match (&creds.email, &creds.id) {
+        (Some(raw_email), _) => match data.db.get_user_by_email(raw_email.clone(), project.id) {
+            Ok(user) => user,
+            Err(DBError::UserNotFound) => {
+                let trimmed = raw_email.trim();
+                if trimmed != raw_email.as_str() {
+                    match data.db.get_user_by_email(trimmed.to_string(), project.id) {
+                        Ok(user) => user,
+                        Err(DBError::UserNotFound) => {
+                            error!("User not found by provided login identifier");
+                            return dummy_reject(creds.password, reservation).await;
+                        }
+                        Err(e) => {
+                            reservation.release();
+                            error!("Error fetching user by email: {:?}", e);
+                            return Err(ApiError::InternalServerError);
+                        }
+                    }
+                } else {
+                    error!("User not found by provided login identifier");
+                    return dummy_reject(creds.password, reservation).await;
+                }
+            }
+            Err(e) => {
+                reservation.release();
+                error!("Error fetching user by email: {:?}", e);
+                return Err(ApiError::InternalServerError);
+            }
+        },
+        (None, Some(id)) => {
+            // Only allow ID-based login for guest users
+            match data.db.get_user_by_uuid(*id) {
+                Ok(user) => {
+                    if !user.is_guest() {
+                        error!("ID-based login not allowed for users with email addresses");
+                        return dummy_reject(creds.password, reservation).await;
+                    }
+                    // Verify user belongs to the specified project
+                    if user.project_id != project.id {
+                        error!("User does not belong to specified project");
+                        return dummy_reject(creds.password, reservation).await;
+                    }
+                    user
+                }
+                Err(DBError::UserNotFound) => {
+                    error!("Guest account not found");
+                    return dummy_reject(creds.password, reservation).await;
+                }
+                Err(e) => {
+                    reservation.release();
+                    error!("Error fetching user by ID: {:?}", e);
+                    return Err(ApiError::InternalServerError);
+                }
+            }
+        }
+        (None, None) => unreachable!("checked before reserving login_attempt"),
+    };
 
     // Check if the user is an OAuth-only user
     if user.password_enc.is_none() {
         error!("Attempted password login for OAuth-only user");
-        return Err(ApiError::InvalidUsernameOrPassword);
+        return dummy_reject(creds.password, reservation).await;
     }
 
-    // Proceed with password authentication
+    // Proceed with password authentication against the matched stored account.
     match data
-        .authenticate_user(creds.email, creds.id, creds.password, project.id)
+        .authenticate_user(
+            user.email.clone(),
+            Some(user.uuid),
+            creds.password,
+            project.id,
+        )
         .await
     {
         Ok(Some(authenticated_user)) => {
+            reservation.release();
             let (_session_id, access_token, refresh_token) = issue_durable_user_tokens(
                 &authenticated_user.user,
                 &authenticated_user.auth_context,
@@ -371,7 +430,12 @@ async fn login_internal(
             error!("Invalid password attempt");
             Err(ApiError::InvalidUsernameOrPassword)
         }
+        Err(Error::PasswordHashBusy) => {
+            reservation.release();
+            Err(ApiError::ServiceUnavailable)
+        }
         Err(e) => {
+            reservation.release();
             error!("Error authenticating user: {:?}", e);
             Err(ApiError::InternalServerError)
         }
@@ -466,20 +530,43 @@ pub async fn logout(
 pub async fn register(
     State(data): State<Arc<AppState>>,
     headers: HeaderMap,
-    Decrypted(creds): Decrypted<RegisterCredentials>,
+    Decrypted(mut creds): Decrypted<RegisterCredentials>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
-    // Reject policy-violating passwords before any database or seed-wrap
-    // effect; registration is otherwise one-shot per email.
+    // Reject policy-violating passwords and malformed emails before any
+    // rate-limit bucket allocation, database work, or seed-wrap effect.
     validate_password(&creds.password)?;
+    if let Some(raw_email) = creds.email {
+        let normalized =
+            crate::normalize_signup_email(&raw_email).map_err(|_| ApiError::BadRequest)?;
+        creds.email = Some(normalized);
+    }
+    let project = data
+        .get_org_project_by_client_id(creds.client_id)
+        .map_err(|_| ApiError::BadRequest)?;
+
+    data.rate_limits
+        .register_session
+        .check(crate::web::rate_limit::Key::transport_session(
+            session_id.session_id(),
+        ))?;
+    if let Some(ref email) = creds.email {
+        data.rate_limits
+            .register_email
+            .check(crate::web::rate_limit::Key::project_email(
+                project.id, email,
+            ))?;
+    }
 
     let user = match data.register_user(creds.clone()).await {
         Ok(user) => user,
+        Err(Error::InvalidEmail) => return Err(ApiError::BadRequest),
         Err(Error::UserAlreadyExists) => {
             tracing::warn!("Cannot register user that already exists");
             return Err(ApiError::EmailAlreadyExists);
         }
         Err(Error::DatabaseError(DBError::OrgProjectNotFound)) => return Err(ApiError::BadRequest),
+        Err(Error::PasswordHashBusy) => return Err(ApiError::ServiceUnavailable),
         Err(_) => {
             tracing::error!("Error registering user");
             return Err(ApiError::InternalServerError);
@@ -829,6 +916,7 @@ pub async fn password_reset_confirm(
         crate::Error::InvalidPasswordResetSecret => ApiError::BadRequest,
         crate::Error::InvalidPasswordResetRequest => ApiError::BadRequest,
         crate::Error::RateLimited(error) => error,
+        crate::Error::PasswordHashBusy => ApiError::ServiceUnavailable,
         // A concurrent reset consumed the request or changed the credential
         // first; this is the same rejection as an already-used request.
         crate::Error::DatabaseError(DBError::PasswordResetRequestNotFound)
@@ -850,6 +938,7 @@ pub async fn password_reset_confirm(
 fn map_reset_proof_error(e: Error) -> ApiError {
     match e {
         Error::RateLimited(error) => error,
+        Error::PasswordHashBusy => ApiError::ServiceUnavailable,
         Error::UserNotFound
         | Error::PasswordResetExpired
         | Error::InvalidPasswordResetSecret
@@ -908,6 +997,7 @@ pub async fn password_reset_v2_options(
 /// failures stay internal-server errors and never leak into a response.
 fn map_preserving_completion_error(e: Error) -> ApiError {
     match e {
+        Error::PasswordHashBusy => ApiError::ServiceUnavailable,
         Error::InvalidRecoveryCode
         | Error::AuthenticationError
         | Error::RecoveryNotEnrolled
@@ -987,7 +1077,7 @@ pub async fn password_reset_v2_complete(
             acknowledge_data_loss: true,
         } => {
             // Reuse the legacy destructive reset path unchanged: it
-            // reverifies the proof, reseeds, disconnects OAuth, preserves
+            // reverifies the proof, reseeds, disconnects OAuth, revokes
             // API keys, and installs the new password wrap without creating
             // recovery state.
             data.confirm_password_reset(

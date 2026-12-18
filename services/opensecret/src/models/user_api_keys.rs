@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
+pub const MAX_API_KEYS_PER_USER: i64 = 50;
+
 #[derive(Error, Debug)]
 pub enum UserApiKeyError {
     #[error("Database error: {0}")]
@@ -13,6 +15,8 @@ pub enum UserApiKeyError {
     DuplicateName,
     #[error("API key not found")]
     NotFound,
+    #[error("API key limit reached for this account")]
+    LimitExceeded,
 }
 
 #[derive(Queryable, Serialize, Deserialize, Clone)]
@@ -66,6 +70,38 @@ impl NewUserApiKey {
             key_hash,
             name,
         }
+    }
+
+    pub fn insert_capped(
+        self,
+        conn: &mut PgConnection,
+        max_keys: i64,
+    ) -> Result<UserApiKey, UserApiKeyError> {
+        use crate::models::schema::users;
+
+        conn.transaction(|conn| {
+            // Serialize concurrent API-key creations for the same user so the
+            // per-account cap cannot be raced.
+            let exists = users::table
+                .filter(users::uuid.eq(self.user_id))
+                .select(users::uuid)
+                .for_update()
+                .first::<Uuid>(conn)
+                .optional()?;
+            if exists.is_none() {
+                return Err(UserApiKeyError::DatabaseError(
+                    diesel::result::Error::NotFound,
+                ));
+            }
+            let existing_count: i64 = user_api_keys::table
+                .filter(user_api_keys::user_id.eq(self.user_id))
+                .count()
+                .get_result(conn)?;
+            if existing_count >= max_keys {
+                return Err(UserApiKeyError::LimitExceeded);
+            }
+            self.insert(conn)
+        })
     }
 
     pub fn insert(self, conn: &mut PgConnection) -> Result<UserApiKey, UserApiKeyError> {
