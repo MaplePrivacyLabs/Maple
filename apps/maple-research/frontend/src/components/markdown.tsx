@@ -13,6 +13,8 @@ import { Button } from "./ui/button";
 import { Check, Copy, ChevronDown, ChevronRight, Brain, FileText } from "lucide-react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "./ui/dialog";
 import { openExternalUrlWithConfirmation } from "@/utils/openUrl";
+import { estimateThinkingSeconds } from "@/services/chatToolPresentation";
+import type { ToolActivityStatus } from "@/services/toolPresentation";
 import { cn } from "@/utils/utils";
 
 async function copyToClipboard(text: string) {
@@ -23,12 +25,12 @@ async function copyToClipboard(text: string) {
   }
 }
 
-function ThinkingShimmer() {
+export function ThinkingShimmer({ label = "Thinking" }: { label?: string }) {
   return (
     <span className="thinking-shimmer">
-      Thinking
+      {label}
       <span className="thinking-shimmer-highlight" aria-hidden="true">
-        Thinking
+        {label}
       </span>
     </span>
   );
@@ -38,49 +40,84 @@ export interface ThinkingBlockProps {
   content: string;
   isThinking: boolean;
   duration?: number;
+  status?: ToolActivityStatus;
+  expanded?: boolean;
+  onExpandedChange?: (expanded: boolean) => void;
 }
 
-export function ThinkingBlock({ content, isThinking, duration }: ThinkingBlockProps) {
-  const [isExpanded, setIsExpanded] = useState(false);
+export function ThinkingBlock({
+  content,
+  isThinking,
+  duration,
+  status,
+  expanded,
+  onExpandedChange
+}: ThinkingBlockProps) {
+  const [uncontrolledExpanded, setUncontrolledExpanded] = useState(false);
+  const isExpanded = expanded ?? uncontrolledExpanded;
+
+  const handleToggle = () => {
+    const next = !isExpanded;
+    if (expanded === undefined) {
+      setUncontrolledExpanded(next);
+    }
+    onExpandedChange?.(next);
+  };
 
   // Use the reported duration when available, otherwise estimate completed thoughts by word count.
   const displayDuration = useMemo(() => {
     if (duration) return duration;
-
-    // Fallback: estimate based on word count
-    const wordCount = content.trim().split(/\s+/).length;
-    // Slower estimation to better match observed times (26 actual vs 23 estimated)
-    const estimatedSeconds = Math.max(1, Math.round(wordCount / 26)); // ~26 words per second
-    return estimatedSeconds;
+    return estimateThinkingSeconds(content);
   }, [content, duration]);
 
-  const durationText = `${displayDuration}`;
+  const durationUnit = displayDuration === 1 ? "second" : "seconds";
+  const failed = !isThinking && status === "error";
+  const incomplete = !isThinking && status === "incomplete";
 
   return (
-    <div className="my-3">
+    <div className="my-2">
       <button
         type="button"
-        onClick={() => setIsExpanded(!isExpanded)}
-        className="flex w-full items-center gap-2 rounded-md py-2 text-left"
+        onClick={handleToggle}
+        className="flex max-w-full items-center gap-2 rounded-lg py-1.5 pl-0.5 pr-2 text-left transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         aria-expanded={isExpanded}
       >
-        <Brain className="h-4 w-4 shrink-0 text-muted-foreground" />
-        <span className="flex min-w-0 flex-1 items-center gap-2">
+        <span className="flex w-[22px] shrink-0 items-center justify-center">
+          <Brain
+            className={cn(
+              "h-4 w-4 text-muted-foreground",
+              failed && "text-[hsl(var(--maple-error-foreground))]",
+              incomplete && "text-[hsl(var(--maple-warning-foreground))]"
+            )}
+          />
+        </span>
+        <span className="flex min-w-0 items-center gap-1.5">
           <span className="min-w-0 text-sm font-medium text-muted-foreground">
-            {isThinking ? <ThinkingShimmer /> : `Thought for ${durationText} seconds`}
+            {isThinking ? <ThinkingShimmer /> : `Thought for ${displayDuration} ${durationUnit}`}
           </span>
-          <span className="shrink-0 text-muted-foreground" aria-hidden>
+          {failed ? (
+            <span className="shrink-0 text-xs font-normal text-[hsl(var(--maple-error-foreground))]">
+              Failed
+            </span>
+          ) : incomplete ? (
+            <span className="shrink-0 text-xs font-normal text-[hsl(var(--maple-warning-foreground))]">
+              Incomplete
+            </span>
+          ) : null}
+          <span className="shrink-0 text-muted-foreground" aria-hidden="true">
             {isExpanded ? (
-              <ChevronDown className="h-4 w-4" />
+              <ChevronDown className="h-3.5 w-3.5" />
             ) : (
-              <ChevronRight className="h-4 w-4" />
+              <ChevronRight className="h-3.5 w-3.5" />
             )}
           </span>
         </span>
       </button>
       {isExpanded && (
-        <div className="pb-1 pt-2">
-          <div className="whitespace-pre-wrap text-sm text-muted-foreground">{content}</div>
+        <div className="pb-1 pl-8 pt-1.5">
+          <div className="whitespace-pre-wrap text-sm leading-relaxed text-muted-foreground">
+            {content}
+          </div>
         </div>
       )}
     </div>

@@ -40,7 +40,6 @@ import {
   getImageFilesFromClipboardItems,
   maybeReadLinuxTauriClipboardImages
 } from "@/utils/imagePaste";
-import { truncateMarkdownPreservingLinks } from "@/utils/markdown";
 import { useLazyRef } from "@/utils/useLazyRef";
 import { useVisibleExternalStore } from "@/utils/useVisibleExternalStore";
 import {
@@ -52,7 +51,7 @@ import {
 } from "@/utils/documentUpload";
 import { useOpenAI } from "@/ai/useOpenAi";
 import { DEFAULT_MODEL_ID, getInitialWebSearchEnabled } from "@/state/LocalStateContext";
-import { Markdown, ThinkingBlock } from "@/components/markdown";
+import { Markdown } from "@/components/markdown";
 import {
   CHAT_COMPOSER_TEXTAREA_CLASS,
   ChatAssistantPendingTurn,
@@ -75,7 +74,8 @@ import {
   type ChatCompactionMarker
 } from "@/services/chatCompaction";
 import { readChatCompactions } from "@/services/chatCompactionApi";
-import { ToolActivityCard } from "@/components/ToolActivityCard";
+import { ChatActivityGroup } from "@/components/chat/ChatActivityGroup";
+import { isVisibleAssistantMessage, segmentAssistantItems } from "@/services/chatActivityChunks";
 import {
   continueChatComposerList,
   continueChatComposerListBeforeInput
@@ -132,13 +132,7 @@ import {
 } from "@/components/chatProjectionScroll";
 import type {
   InputTextContent,
-  OutputTextContent,
-  TextContent,
-  SummaryTextContent,
-  RefusalContent,
-  InputImageContent,
-  ComputerScreenshotContent,
-  InputFileContent
+  InputImageContent
 } from "openai/resources/conversations/conversations.js";
 import type {
   ResponseFunctionWebSearch,
@@ -254,19 +248,11 @@ import {
   planChatComposerSubmission
 } from "@/services/chatComposerSend";
 import {
-  chatToolCallStatus,
-  chatToolOutputStatus,
-  chatToolTitle,
-  chatWebSearchStatus,
-  formatChatToolArguments
-} from "@/services/chatToolPresentation";
-import {
   getRegisteredChatOptimisticMessage,
   markOptimisticMessageIncomplete,
   registerChatOptimisticMessage,
   unregisterChatOptimisticMessage
 } from "@/services/chatOptimisticMessageOwnership";
-import { toolKindFromName } from "@/services/toolPresentation";
 import { withInferenceCapacityRetry } from "@/services/inferenceCapacityRetry";
 
 const CHAT_ALERT_CLASS = "absolute top-16 left-1/2 z-50 w-full max-w-2xl -translate-x-1/2 px-4";
@@ -302,19 +288,6 @@ function canonicalizeConversationHistoryEntry(
   if (href === currentHref) return;
   window.history.replaceState(state, "", href);
 }
-
-type ConversationContent =
-  | InputTextContent
-  | OutputTextContent
-  | TextContent
-  | SummaryTextContent
-  | RefusalContent
-  | InputImageContent
-  | ComputerScreenshotContent
-  | InputFileContent
-  | ResponseFunctionWebSearch
-  | ToolCallItem
-  | ToolOutputItem;
 
 type MessageStatus = "completed" | "in_progress" | "incomplete" | "streaming" | "error";
 type ExtendedMessage = Omit<OpenAIMessage, "status"> & {
@@ -1079,136 +1052,6 @@ interface Conversation {
   };
 }
 
-function ChatToolDetails({
-  input,
-  output,
-  isExpanded,
-  onToggleExpanded
-}: {
-  input?: string;
-  output?: string;
-  isExpanded: boolean;
-  onToggleExpanded: () => void;
-}) {
-  const preview = output ? truncateMarkdownPreservingLinks(output, 150) : "";
-  const hasMore = Boolean(output && output.length > 150);
-
-  return (
-    <>
-      {input?.trim() ? (
-        <div>
-          <p className="mb-1 text-[11px] font-medium uppercase text-muted-foreground">Input</p>
-          <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-words rounded-md bg-background/70 px-2 py-1.5 text-xs text-muted-foreground">
-            {input}
-          </pre>
-        </div>
-      ) : null}
-      {output !== undefined && output.length > 0 ? (
-        <div>
-          <p className="mb-1 text-[11px] font-medium uppercase text-muted-foreground">Output</p>
-          <div className="text-foreground/80">
-            <Markdown content={isExpanded ? output : preview} />
-            {hasMore ? (
-              <button
-                type="button"
-                onClick={onToggleExpanded}
-                aria-expanded={isExpanded}
-                className="ml-2 text-xs font-medium text-primary hover:text-primary/80"
-              >
-                {isExpanded ? "Show less" : "Show more"}
-              </button>
-            ) : null}
-          </div>
-        </div>
-      ) : null}
-    </>
-  );
-}
-
-// Component to render tool calls
-function ToolCallRenderer({
-  tool,
-  toolOutputs,
-  statusOutputs,
-  relatedCall
-}: {
-  tool: ConversationContent;
-  toolOutputs?: ToolOutputItem[];
-  statusOutputs?: ToolOutputItem[];
-  relatedCall?: ToolCallItem;
-}) {
-  const [isExpanded, setIsExpanded] = useState(false);
-
-  if (tool.type === "web_search_call") {
-    const webSearch = tool as ResponseFunctionWebSearch;
-
-    return (
-      <ToolActivityCard
-        kind="web"
-        title="Web Search"
-        status={chatWebSearchStatus(webSearch.status)}
-      />
-    );
-  }
-
-  if (tool.type === "tool_call") {
-    const functionCall = tool as ToolCallItem;
-    const availableToolOutputs = toolOutputs ?? [];
-    const relatedToolOutputs = statusOutputs ?? availableToolOutputs;
-    const combinedOutput = availableToolOutputs
-      .map((toolOutput) => toolOutput.output || "")
-      .filter(Boolean)
-      .join("\n\n");
-    const formattedInput = formatChatToolArguments(functionCall.arguments);
-    const hasDetails = Boolean(formattedInput.trim() || combinedOutput.length > 0);
-    const cardProps = {
-      kind: toolKindFromName(functionCall.name),
-      title: chatToolTitle(functionCall.name, functionCall.arguments),
-      status: chatToolCallStatus(functionCall.status, relatedToolOutputs)
-    };
-
-    if (!hasDetails) return <ToolActivityCard {...cardProps} />;
-
-    return (
-      <ToolActivityCard {...cardProps}>
-        <ChatToolDetails
-          input={formattedInput}
-          output={combinedOutput}
-          isExpanded={isExpanded}
-          onToggleExpanded={() => setIsExpanded(!isExpanded)}
-        />
-      </ToolActivityCard>
-    );
-  }
-
-  if (tool.type === "tool_output") {
-    const toolOutput = tool as ToolOutputItem;
-    const output = toolOutput.output || "";
-    const cardProps = relatedCall
-      ? {
-          kind: toolKindFromName(relatedCall.name),
-          title: chatToolTitle(relatedCall.name, relatedCall.arguments)
-        }
-      : ({ kind: "generic", title: "Tool result" } as const);
-
-    if (!output.length) {
-      return <ToolActivityCard {...cardProps} status={chatToolOutputStatus(toolOutput.status)} />;
-    }
-
-    return (
-      <ToolActivityCard {...cardProps} status={chatToolOutputStatus(toolOutput.status)}>
-        <ChatToolDetails
-          output={output}
-          isExpanded={isExpanded}
-          onToggleExpanded={() => setIsExpanded(!isExpanded)}
-        />
-      </ToolActivityCard>
-    );
-  }
-
-  return null;
-}
-
 // Types for grouping messages into turns
 type MessageGroup =
   | { type: "user"; message: ExtendedMessage; id: string }
@@ -1332,149 +1175,70 @@ const MessageList = memo(
     }, [messages, compactions]);
 
     const renderAssistantItems = (items: Message[]) => {
+      const segments = segmentAssistantItems(items, toolCallsByCallId, toolOutputsByCallId);
       const renderedItems: JSX.Element[] = [];
 
-      for (let index = 0; index < items.length; index++) {
-        const item = items[index];
-        const itemType = item.type;
-
-        if (itemType === "tool_call") {
-          const toolCall = item as ToolCallItem;
-          const matchedOutputs: ToolOutputItem[] = [];
-          let nextIndex = index + 1;
-
-          while (nextIndex < items.length) {
-            const nextItem = items[nextIndex];
-            if (isToolOutputItem(nextItem) && nextItem.call_id === toolCall.call_id) {
-              matchedOutputs.push(nextItem);
-              nextIndex++;
-            } else {
-              break;
-            }
-          }
-
-          renderedItems.push(
-            <div
-              key={item.id}
-              data-history-anchor-ids={[item.id, ...matchedOutputs.map((output) => output.id)].join(
-                " "
-              )}
-            >
-              <ToolCallRenderer
-                tool={toolCall}
-                toolOutputs={matchedOutputs}
-                statusOutputs={toolOutputsByCallId.get(toolCall.call_id)}
-              />
-            </div>
-          );
-
-          if (matchedOutputs.length > 0) {
-            index = nextIndex - 1;
-          }
-
+      for (const segment of segments) {
+        if (segment.kind === "activity") {
+          renderedItems.push(<ChatActivityGroup key={segment.id} chunk={segment} />);
           continue;
         }
 
-        if (itemType === "tool_output") {
-          const output = item as ToolOutputItem;
-          renderedItems.push(
-            <div key={item.id} data-history-anchor-ids={item.id}>
-              <ToolCallRenderer tool={output} relatedCall={toolCallsByCallId.get(output.call_id)} />
-            </div>
-          );
-          continue;
-        }
-
-        if (itemType === "web_search_call") {
-          const webSearch = item as unknown as ResponseFunctionWebSearch;
-          renderedItems.push(
-            <div key={item.id} data-history-anchor-ids={item.id}>
-              <ToolCallRenderer tool={webSearch} />
-            </div>
-          );
-          continue;
-        }
-
-        if (itemType === "reasoning") {
-          const reasoning = item as ReasoningItem;
-          const text = (reasoning.content ?? [])
-            .filter((c) => c.type === "reasoning_text")
-            .map((c) => c.text)
-            .join("");
-          const isThinking = reasoning.status === "in_progress" || reasoning.status === "streaming";
-
-          renderedItems.push(
-            <div key={item.id} data-history-anchor-ids={item.id} className="mb-2">
-              <ThinkingBlock content={text} isThinking={isThinking} />
-            </div>
-          );
-          continue;
-        }
-
-        if (itemType === "message") {
-          const message = item as unknown as ExtendedMessage;
-          if (message.role !== "assistant") continue;
-
-          const isAssistantLoading = message.status === "in_progress";
-          if ((!message.content || message.content.length === 0) && !isAssistantLoading) {
-            continue;
-          }
-
-          renderedItems.push(
-            <div key={item.id} data-history-anchor-ids={item.id}>
-              <div className="prose prose-sm dark:prose-invert max-w-none">
-                <div className="space-y-3">
-                  {message.content?.map((part, partIdx) => {
-                    if (
-                      (part.type === "input_text" ||
-                        part.type === "output_text" ||
-                        part.type === "text") &&
-                      "text" in part &&
-                      part.text
-                    ) {
-                      return (
-                        <div key={partIdx}>
-                          <Markdown
-                            content={part.text}
-                            loading={(message as { status?: string }).status === "streaming"}
-                            chatId={chatId || ""}
-                          />
-                        </div>
-                      );
-                    }
-                    if (part.type === "input_image" && "image_url" in part && part.image_url) {
-                      return (
-                        <div key={partIdx}>
-                          <img
-                            src={part.image_url}
-                            alt={`Attachment ${partIdx + 1}`}
-                            className="max-w-full rounded-2xl"
-                            style={{ maxHeight: "400px", objectFit: "contain" }}
-                          />
-                        </div>
-                      );
-                    }
-                    return null;
-                  })}
-                </div>
+        const message = segment.message as unknown as ExtendedMessage;
+        renderedItems.push(
+          <div key={segment.id} data-history-anchor-ids={segment.id}>
+            <div className="prose prose-sm dark:prose-invert max-w-none">
+              <div className="space-y-3">
+                {message.content?.map((part, partIdx) => {
+                  if (
+                    (part.type === "input_text" ||
+                      part.type === "output_text" ||
+                      part.type === "text") &&
+                    "text" in part &&
+                    part.text
+                  ) {
+                    return (
+                      <div key={partIdx}>
+                        <Markdown
+                          content={part.text}
+                          loading={(message as { status?: string }).status === "streaming"}
+                          chatId={chatId || ""}
+                        />
+                      </div>
+                    );
+                  }
+                  if (part.type === "input_image" && "image_url" in part && part.image_url) {
+                    return (
+                      <div key={partIdx}>
+                        <img
+                          src={part.image_url}
+                          alt={`Attachment ${partIdx + 1}`}
+                          className="max-w-full rounded-2xl"
+                          style={{ maxHeight: "400px", objectFit: "contain" }}
+                        />
+                      </div>
+                    );
+                  }
+                  return null;
+                })}
               </div>
-
-              {message.status === "in_progress" && (
-                <div className="mt-2 flex items-center gap-1 text-muted-foreground">
-                  <div className="h-2 w-2 animate-pulse rounded-full bg-foreground/60" />
-                  <div className="h-2 w-2 animate-pulse rounded-full bg-foreground/60 delay-75" />
-                  <div className="h-2 w-2 animate-pulse rounded-full bg-foreground/60 delay-150" />
-                </div>
-              )}
-              {message.status === "incomplete" && (
-                <div className="mt-2 inline-flex items-center gap-2 rounded-2xl bg-muted/50 px-3 py-1.5 text-sm text-muted-foreground">
-                  <div className="h-1.5 w-1.5 rounded-full bg-maple-warning" />
-                  <span>Chat Canceled</span>
-                </div>
-              )}
             </div>
-          );
-        }
+
+            {message.status === "in_progress" && (
+              <div className="mt-2 flex items-center gap-1 text-muted-foreground">
+                <div className="h-2 w-2 animate-pulse rounded-full bg-foreground/60" />
+                <div className="h-2 w-2 animate-pulse rounded-full bg-foreground/60 delay-75" />
+                <div className="h-2 w-2 animate-pulse rounded-full bg-foreground/60 delay-150" />
+              </div>
+            )}
+            {message.status === "incomplete" && (
+              <div className="mt-2 inline-flex items-center gap-2 rounded-2xl bg-muted/50 px-3 py-1.5 text-sm text-muted-foreground">
+                <div className="h-1.5 w-1.5 rounded-full bg-maple-warning" />
+                <span>Chat Canceled</span>
+              </div>
+            )}
+          </div>
+        );
       }
 
       return renderedItems;
@@ -1545,11 +1309,7 @@ const MessageList = memo(
           if (group.type === "assistant") {
             const hasContent = group.items.some((item) => {
               if (item.type === "message") {
-                const msg = item as unknown as ExtendedMessage;
-                return (
-                  msg.role === "assistant" &&
-                  (msg.content?.length > 0 || msg.status === "in_progress")
-                );
+                return isVisibleAssistantMessage(item as unknown as ExtendedMessage);
               }
               return true; // reasoning, tool calls always count
             });

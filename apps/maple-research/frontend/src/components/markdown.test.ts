@@ -81,6 +81,19 @@ describe("ThinkingBlock", () => {
     expect(completed).not.toContain("thinking-shimmer");
   });
 
+  it("uses singular grammar for a 1-second completed thought", () => {
+    const completed = renderToStaticMarkup(
+      React.createElement(ThinkingBlock, {
+        content: "Quick thought.",
+        isThinking: false,
+        duration: 1
+      })
+    );
+
+    expect(completed).toContain("Thought for 1 second");
+    expect(completed).not.toContain("1 seconds");
+  });
+
   it("keeps estimating a completed main-chat thought when no duration is reported", () => {
     const completed = renderToStaticMarkup(
       React.createElement(ThinkingBlock, {
