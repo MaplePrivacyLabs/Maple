@@ -664,10 +664,13 @@ native-close-save-failed b964d5116587a286
 native-close-state-failed 65d4aa2b910f09e1
 native-copy 35f49d1bdc1a0b9e
 native-cut 500e3e359d3cdef2
+native-diagnostic-log-missing-body 058a3f436ef78d54
+native-diagnostic-log-missing-title ac927b34d2de3a8e
 native-disk-full-open e673bd784516a9d5
 native-disk-full-unopened 77d3dab8dab2d9d7
 native-dismiss e2ebe1169b41eb5e
 native-edit 0cb907eef0a3a4e8
+native-help 0d45c68539a29c06
 native-hide ff3de79c0290376d
 native-hide-others f30805be24ed1f37
 native-installed ffb9f14ac1f0d111
@@ -723,6 +726,7 @@ native-services 048b53e7b5468eec
 native-settings 332a31de2373e9b2
 native-show-all f08151ffd94cf925
 native-show-archived 1ae72f8cd2fbc159
+native-show-diagnostic-log 46e7463eed4aefc8
 native-signing-in ce7730ad9f301afd
 native-startup-copy-details 02a4d281b24b823b
 native-startup-details 05c2b1cdf71b260e
@@ -1075,7 +1079,7 @@ runtime-timeline-thinking cff0888879c57f39
 runtime-timeline-tool-detail 084413c44ed5ffaf
 runtime-timeline-web-search 578466a59627bf42
 runtime-timeline-write-file 775c6564170a3144
-settings-about-subtitle c69ddb569d9b10eb
+settings-about-subtitle ea5b85f41080dc1b
 settings-account-anonymous c938118bd74bae56
 settings-account-anonymous-account 09a63bf695cfacd5
 settings-account-cancel e15671cc11c9577c
@@ -1347,6 +1351,12 @@ settings-defaults 02d3ea434336f38e
 settings-delete-confirmation f98d0674a01d326e
 settings-developer-subtitle a4030951b32328c9
 settings-developer-tabs a855a15023614fe1
+settings-diagnostics 0b48d3c6b198e9e0
+settings-diagnostics-copy-details 26ac212e022d1f76
+settings-diagnostics-log 0d0ebcbfa3f59c80
+settings-diagnostics-log-description f454d7e11afdf5cc
+settings-diagnostics-log-missing 15d78ee3ec602e3b
+settings-diagnostics-show-log 3f71961c5f2e8960
 settings-editing 6ad2627778d26148
 settings-execution-computer 4250222636729e74
 settings-filter-empty 1fc8d4598b784b50
@@ -1372,7 +1382,7 @@ settings-integration-install-claude cfa67599615e0568
 settings-integration-install-codex f2505116f461e834
 settings-integration-maple-description 6df220f8f6df34ba
 settings-integration-version d94dbeea131c72f3
-settings-keywords-about 14eb017c25602e9d
+settings-keywords-about 274f84d0aa5023f9
 settings-keywords-account 291c31da702e369d
 settings-keywords-appearance 2810172f7551c986
 settings-keywords-apps cf504915b2ac1282

@@ -62,6 +62,14 @@ fn app_menus(macos: bool) -> Vec<Menu> {
             ],
             disabled: false,
         },
+        Menu {
+            name: tr("native-help"),
+            items: vec![MenuItem::action(
+                tr("native-show-diagnostic-log"),
+                crate::diagnostics::ShowDiagnosticLog,
+            )],
+            disabled: false,
+        },
     ]
 }
 
@@ -148,6 +156,25 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn help_menu_exposes_show_diagnostic_log_action() {
+        let _locale = super::super::i18n::TestLocalizationGuard::enable();
+        let menus = app_menus(true);
+        let help = menus.last().expect("help menu");
+        assert_eq!(help.name.as_ref(), "Help");
+        match &help.items[0] {
+            MenuItem::Action { name, action, .. } => {
+                assert_eq!(name.as_ref(), "Show Diagnostic Log");
+                assert!(
+                    action
+                        .as_any()
+                        .is::<crate::diagnostics::ShowDiagnosticLog>()
+                );
+            }
+            _ => panic!("Show Diagnostic Log remains an action"),
         }
     }
 

@@ -833,7 +833,7 @@ unpackaged builds. Packaged Dev and Prod use `maple-agent-dev` and
 | `<local data>/store-v1/owner.lock` | Authoritative lifetime ownership lock. |
 | `<local data>/store-v1/attachments/` | Plaintext copies of session-owned files and images. |
 | `<local data>/draft-attachments/` | Temporary plaintext copies for desktop drafts. |
-| `<local data>/store-v1/logs/maple-agent.log` | Plaintext diagnostics, including panic logging. |
+| `<local data>/store-v1/logs/maple-agent.log` | Plaintext diagnostics, including panic logging. Accessible in the desktop app from **Settings > About > Diagnostics** (and **Help > Show Diagnostic Log** on macOS). |
 | `<local data>/store-v1/resources/accounts/<scope>/skills/` | [Generated delegation skills](docs/external-agents.md#skills). |
 | `<config>/agent/accounts/<scope>/AGENTS.md`, `skills/`, `prompts/`, `SYSTEM.md` | General account instruction resources; project/workspace instructions retain their existing lookup behavior. |
 

@@ -131,6 +131,52 @@ impl StorePaths {
         Ok(file)
     }
 
+    /// Validate the existing store root, `logs/` directory, and optional
+    /// `maple-agent.log` without creating files or changing permissions.
+    /// Returns the validated log file when present, or the validated `logs/`
+    /// directory only when `maple-agent.log` is genuinely absent. Rejects
+    /// symlinks, reparse points, hard links, and unsafe ownership or modes.
+    pub fn verified_log_reveal_target(&self) -> StoreResult<Option<PathBuf>> {
+        match verify_private_path_readonly(&self.root, true) {
+            Ok(()) => {}
+            Err(StoreError::Io {
+                kind: std::io::ErrorKind::NotFound,
+            }) => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        }
+        let directory = self.logs();
+        match verify_private_path_readonly(&directory, true) {
+            Ok(()) => {}
+            Err(StoreError::Io {
+                kind: std::io::ErrorKind::NotFound,
+            }) => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        }
+        let path = self.log_file();
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Some(directory));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        verify_private_path_readonly(&path, false)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.mode() & 0o7777 != 0o600 {
+                return Err(StoreError::UnsafePath);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = metadata;
+        Ok(Some(path))
+    }
+
     pub fn generation(&self) -> PathBuf {
         self.db().join("generation.json")
     }
@@ -347,6 +393,29 @@ fn verify_open_log(file: &File) -> StoreResult<()> {
     #[cfg(windows)]
     windows_private::verify_open_log(file)?;
     Ok(())
+}
+
+fn verify_private_path_readonly(path: &Path, directory: bool) -> StoreResult<()> {
+    #[cfg(unix)]
+    {
+        verify_private_path(path, directory)
+    }
+    #[cfg(windows)]
+    {
+        let metadata = fs::symlink_metadata(path)?;
+        if metadata.file_type().is_symlink()
+            || (directory && !metadata.is_dir())
+            || (!directory && !metadata.is_file())
+        {
+            return Err(StoreError::UnsafePath);
+        }
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(StoreError::UnsafePath);
+        }
+        windows_private::verify_private_readonly(path, directory)
+    }
 }
 
 pub(super) fn verify_private_path(path: &Path, directory: bool) -> StoreResult<()> {
@@ -646,6 +715,34 @@ mod windows_private {
         } else {
             Ok(unsafe { File::from_raw_handle(handle) })
         }
+    }
+
+    /// Strictly read-only validation used when revealing the diagnostic log:
+    /// never mutates ACLs, and checks the file's hard-link count via a
+    /// read-only handle.
+    pub(super) fn verify_private_readonly(path: &Path, directory: bool) -> StoreResult<()> {
+        if directory {
+            return match named_verdict(path, true)? {
+                Verdict::Private => Ok(()),
+                Verdict::Repairable(_) | Verdict::Unsafe(_) => Err(StoreError::UnsafePath),
+            };
+        }
+        let handle = unsafe {
+            CreateFileW(
+                wide(path).as_ptr(),
+                FILE_READ_ATTRIBUTES | READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null_mut(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error().into());
+        }
+        let file = unsafe { File::from_raw_handle(handle) };
+        verify_open_log(&file)
     }
 
     pub(super) fn verify_open_log(file: &File) -> StoreResult<()> {
@@ -1123,6 +1220,83 @@ mod tests {
             0o644
         );
         assert!(fs::read(&log).unwrap().is_empty());
+    }
+
+    #[test]
+    fn verified_log_reveal_target_checks_existence_and_rejects_hardlinks_without_mutation() {
+        let temporary = tempfile::tempdir().unwrap();
+        let paths = StorePaths::new(temporary.path());
+        assert_eq!(paths.verified_log_reveal_target().unwrap(), None);
+        assert!(!paths.root().exists());
+
+        let paths = paths.prepare().unwrap();
+        assert_eq!(
+            paths.verified_log_reveal_target().unwrap(),
+            Some(paths.logs())
+        );
+        assert!(!paths.log_file().exists());
+
+        paths.open_log().unwrap();
+        assert_eq!(
+            paths.verified_log_reveal_target().unwrap(),
+            Some(paths.log_file())
+        );
+
+        let alias = temporary.path().join("log-hardlink");
+        fs::hard_link(paths.log_file(), &alias).unwrap();
+        assert!(matches!(
+            paths.verified_log_reveal_target(),
+            Err(StoreError::UnsafePath)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_log_reveal_target_rejects_symlinks_and_unsafe_modes_without_mutation() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let temporary = tempfile::tempdir().unwrap();
+        let paths = StorePaths::new(temporary.path()).prepare().unwrap();
+        let sentinel = temporary.path().join("private-sentinel");
+        fs::write(&sentinel, b"secret").unwrap();
+
+        // Symlinked log file must be rejected rather than revealed or falling back to logs/.
+        symlink(&sentinel, paths.log_file()).unwrap();
+        assert!(matches!(
+            paths.verified_log_reveal_target(),
+            Err(StoreError::UnsafePath)
+        ));
+        fs::remove_file(paths.log_file()).unwrap();
+
+        // Dangling symlink at log file must also be rejected without falling back to logs/.
+        symlink(temporary.path().join("missing-target"), paths.log_file()).unwrap();
+        assert!(matches!(
+            paths.verified_log_reveal_target(),
+            Err(StoreError::UnsafePath)
+        ));
+        fs::remove_file(paths.log_file()).unwrap();
+
+        // Broad file permissions must be rejected without modifying the file mode.
+        paths.open_log().unwrap();
+        fs::set_permissions(paths.log_file(), fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            paths.verified_log_reveal_target(),
+            Err(StoreError::UnsafePath)
+        ));
+        assert_eq!(
+            fs::metadata(paths.log_file()).unwrap().permissions().mode() & 0o7777,
+            0o644
+        );
+        fs::remove_file(paths.log_file()).unwrap();
+
+        // Symlinked logs directory must be rejected.
+        let outside = temporary.path().join("outside-logs");
+        fs::create_dir(&outside).unwrap();
+        fs::remove_dir(paths.logs()).unwrap();
+        symlink(&outside, paths.logs()).unwrap();
+        assert!(matches!(
+            paths.verified_log_reveal_target(),
+            Err(StoreError::UnsafePath)
+        ));
     }
 
     #[cfg(unix)]

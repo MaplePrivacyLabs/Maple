@@ -12,6 +12,8 @@ mod billing;
 mod cli_launcher;
 #[cfg(feature = "desktop")]
 mod desktop;
+#[cfg(feature = "desktop")]
+mod diagnostics;
 mod env;
 #[cfg(feature = "desktop")]
 mod feedback;
