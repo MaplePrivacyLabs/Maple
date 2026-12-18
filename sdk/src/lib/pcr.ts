@@ -95,7 +95,8 @@ export type PcrEnvironment = "production" | "development";
  *   `remoteAttestation` is `false`. Configured with `environment`,
  *   `pcr0Values`, `pcr0DevValues`, `remoteAttestation` and
  *   `remoteAttestationUrls`. Official policies always run Maple release
- *   verification after the PCR gate passes.
+ *   verification first; the signed PCR0 gate runs only as a fallback when
+ *   release verification fails.
  * - Static PCR0 allowlist: set `staticAllowlist` to trust exactly those
  *   hashes. Remote PCR history is never consulted, Maple release
  *   verification is skipped, and none of the official-policy fields may be
