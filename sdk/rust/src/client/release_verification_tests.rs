@@ -43,7 +43,7 @@ fn release_verification_headers(request: &Value) -> Vec<&str> {
 }
 
 #[test]
-fn all_constructors_default_to_report_only_mode() {
+fn all_constructors_default_to_fallback_mode() {
     let url = "https://enclave.example.test";
     let static_policy = Pcr0TrustPolicy::from_static_allowlist([DEVELOPMENT_PCR0]).unwrap();
     let verifier = ReleaseVerifier::new(Pcr0Environment::Development).unwrap();

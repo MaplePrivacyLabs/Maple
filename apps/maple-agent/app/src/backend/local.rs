@@ -24,7 +24,7 @@ use maple_agent::maple_api::{
     MapleApiAuthEventSink, MapleApiAuthRequest, MapleApiAuthSnapshot, MapleApiAuthState,
 };
 use maple_agent::open_secret_config::configured_pcr0_environment;
-use maple_sdk::{OpenSecretClient, Pcr0Environment, ReleaseVerifier};
+use maple_sdk::{OpenSecretClient, ReleaseVerifier};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -2118,8 +2118,8 @@ impl LocalBackend {
     /// release again right after sign-in.
     fn sign_in_client(&self) -> Result<OpenSecretClient, HostFailure> {
         let release_verifier = self.auth.release_verifier().clone();
-        let require_release_verification =
-            release_verifier.environment() == Pcr0Environment::Development;
+        // Fallback comes first for every target; each target enforces separately later.
+        let require_release_verification = false;
         OpenSecretClient::new_with_release_verifier(self.api_url.clone(), release_verifier)
             .and_then(|client| {
                 client.with_require_release_verification(require_release_verification)
@@ -4363,6 +4363,7 @@ mod project_names_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maple_sdk::Pcr0Environment;
 
     #[test]
     fn nothing_to_compact_and_already_compacting_keep_their_codes() {
@@ -6074,14 +6075,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sign_in_client_enforces_release_verification_only_in_development() {
+    async fn sign_in_client_uses_release_verification_fallback_in_both_environments() {
         let root = tempfile::tempdir().unwrap();
         let mut backend = LocalBackend::isolated_for_test(root.path());
 
         let dev_verifier = ReleaseVerifier::new(Pcr0Environment::Development).unwrap();
         backend.auth = MapleApiAuthState::new(dev_verifier);
         let dev_client = backend.sign_in_client().unwrap();
-        assert!(dev_client.requires_release_verification());
+        assert!(!dev_client.requires_release_verification());
         assert!(
             dev_client
                 .release_verifier()

@@ -1,6 +1,6 @@
 use maple_sdk::{
-    ClientApp, InferenceRequest, InferenceResponse, OpenSecretClient, Pcr0Environment,
-    ReleaseVerifier, WebExtractRequest, WebExtractResponse, WebSearchRequest, WebSearchResponse,
+    ClientApp, InferenceRequest, InferenceResponse, OpenSecretClient, ReleaseVerifier,
+    WebExtractRequest, WebExtractResponse, WebSearchRequest, WebSearchResponse,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -1251,8 +1251,8 @@ pub fn build_anonymous_client(
     release_verifier: &ReleaseVerifier,
 ) -> Result<OpenSecretClient, String> {
     let api_url = normalize_api_url(api_url)?;
-    let require_release_verification =
-        release_verifier.environment() == Pcr0Environment::Development;
+    // Fallback comes first for every target; each target enforces separately later.
+    let require_release_verification = false;
     OpenSecretClient::new_with_release_verifier(&api_url, release_verifier.clone())
         .and_then(|client| client.with_require_release_verification(require_release_verification))
         .map_err(map_sdk_error)
@@ -1270,8 +1270,8 @@ fn build_client(
         return Err("Maple API access token is missing".to_string());
     }
     let refresh_token = refresh_token.filter(|token| !token.trim().is_empty());
-    let require_release_verification =
-        release_verifier.environment() == Pcr0Environment::Development;
+    // Fallback comes first for every target; each target enforces separately later.
+    let require_release_verification = false;
     let client = OpenSecretClient::new_with_release_verifier(api_url, release_verifier.clone())
         .and_then(|client| client.with_require_release_verification(require_release_verification))
         .map_err(map_sdk_error)?
@@ -1600,12 +1600,13 @@ impl MapleApiAuthState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maple_sdk::Pcr0Environment;
 
     #[test]
-    fn anonymous_client_enforces_release_verification_only_in_development() {
+    fn anonymous_client_uses_release_verification_fallback_in_both_environments() {
         let dev_verifier = ReleaseVerifier::new(Pcr0Environment::Development).unwrap();
         let dev_client = build_anonymous_client("http://127.0.0.1:3000", &dev_verifier).unwrap();
-        assert!(dev_client.requires_release_verification());
+        assert!(!dev_client.requires_release_verification());
         assert_eq!(dev_client.client_app(), Some(ClientApp::Work));
         assert!(
             dev_client
@@ -1627,7 +1628,7 @@ mod tests {
     }
 
     #[test]
-    fn authenticated_client_enforces_release_verification_only_in_development() {
+    fn authenticated_client_uses_release_verification_fallback_in_both_environments() {
         let dev_verifier = ReleaseVerifier::new(Pcr0Environment::Development).unwrap();
         let dev_client = build_client(
             "http://127.0.0.1:3000",
@@ -1637,7 +1638,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(dev_client.requires_release_verification());
+        assert!(!dev_client.requires_release_verification());
         assert_eq!(dev_client.client_app(), Some(ClientApp::Work));
         assert!(
             dev_client
@@ -2259,9 +2260,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_client_enforces_release_verification_only_in_development() {
+    async fn session_client_uses_release_verification_fallback_in_both_environments() {
         for (environment, expected_enforced) in [
-            (Pcr0Environment::Development, true),
+            (Pcr0Environment::Development, false),
             (Pcr0Environment::Production, false),
         ] {
             let validator = Arc::new(VerifierRecordingValidator::default());
