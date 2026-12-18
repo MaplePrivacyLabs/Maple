@@ -698,10 +698,10 @@ pub async fn change_password(
         return Err(ApiError::InvalidUsernameOrPassword);
     }
 
-    // Reject already-throttled step-up accounts before spending hashing CPU.
-    data.rate_limits
-        .password_stepup
-        .check_available(user.uuid)?;
+    // Atomically reserve a step-up attempt before spending hashing CPU so
+    // concurrent guesses cannot bypass the budget and saturated tables fail
+    // closed instead of running unmetered.
+    let reservation = data.rate_limits.password_stepup.reserve(user.uuid)?;
 
     // Get email if it exists
     let email = user.get_email().map(|e| e.to_string());
@@ -716,6 +716,7 @@ pub async fn change_password(
         .await
     {
         Ok(Some(authenticated_user)) if authenticated_user.user.uuid == user.uuid => {
+            reservation.release();
             // Current password is correct, proceed with password change
             match data
                 .update_user_password_and_seed_wrap(
@@ -746,21 +747,24 @@ pub async fn change_password(
                     error!("Error changing password: {:?}", e);
                     match e {
                         Error::AuthenticationError => Err(ApiError::InvalidUsernameOrPassword),
+                        Error::PasswordHashBusy => Err(ApiError::ServiceUnavailable),
                         _ => Err(ApiError::InternalServerError),
                     }
                 }
             }
         }
-        _ => {
-            // Current password is incorrect
-            match data.rate_limits.password_stepup.check(user.uuid) {
-                Ok(()) => Err(ApiError::InvalidUsernameOrPassword),
-                Err(err @ ApiError::RateLimited { .. }) => Err(err),
-                Err(err) => {
-                    warn!(?err, "password_stepup rate limiter unavailable");
-                    Err(ApiError::InvalidUsernameOrPassword)
-                }
-            }
+        Ok(_) | Err(Error::AuthenticationError) => {
+            // Current password is incorrect; retain the reserved attempt.
+            Err(ApiError::InvalidUsernameOrPassword)
+        }
+        Err(Error::PasswordHashBusy) => {
+            reservation.release();
+            Err(ApiError::ServiceUnavailable)
+        }
+        Err(e) => {
+            reservation.release();
+            error!("Error verifying current password: {:?}", e);
+            Err(ApiError::InternalServerError)
         }
     }
 }
@@ -1158,6 +1162,9 @@ pub async fn confirm_account_deletion(
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
     info!("Account deletion confirmation requested");
+    if user.is_guest() {
+        return Err(ApiError::BadRequest);
+    }
     data.rate_limits.account_deletion_confirm.check(user.uuid)?;
 
     // Confirm the account deletion
@@ -1376,28 +1383,28 @@ async fn require_current_password(
     user: &User,
     current_password: String,
 ) -> Result<(), ApiError> {
-    data.rate_limits
-        .password_stepup
-        .check_available(user.uuid)?;
+    let reservation = data.rate_limits.password_stepup.reserve(user.uuid)?;
 
     let email = user.get_email().map(|e| e.to_string());
     let reauthenticated = match data
         .authenticate_user(email, Some(user.uuid), current_password, user.project_id)
         .await
     {
-        Ok(Some(reauthenticated)) if reauthenticated.user.uuid == user.uuid => reauthenticated,
+        Ok(Some(reauthenticated)) if reauthenticated.user.uuid == user.uuid => {
+            reservation.release();
+            reauthenticated
+        }
         Ok(_) | Err(Error::AuthenticationError) => {
-            // Wrong password or stale credential while check was in flight.
-            return match data.rate_limits.password_stepup.check(user.uuid) {
-                Ok(()) => Err(ApiError::InvalidUsernameOrPassword),
-                Err(err @ ApiError::RateLimited { .. }) => Err(err),
-                Err(err) => {
-                    warn!(?err, "password_stepup rate limiter unavailable");
-                    Err(ApiError::InvalidUsernameOrPassword)
-                }
-            };
+            // Wrong password or stale credential while check was in flight;
+            // retain the reserved step-up attempt.
+            return Err(ApiError::InvalidUsernameOrPassword);
+        }
+        Err(Error::PasswordHashBusy) => {
+            reservation.release();
+            return Err(ApiError::ServiceUnavailable);
         }
         Err(other) => {
+            reservation.release();
             error!("Recovery password step-up failed: {:?}", other);
             return Err(ApiError::InternalServerError);
         }

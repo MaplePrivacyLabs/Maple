@@ -118,15 +118,23 @@ The key is the account a request acts on:
   route layer inside authentication and transport/body decoding, so a request
   counts only once it is well formed and attributed, and before the handler can
   persist anything or contact a provider.
-- An unauthenticated route has no caller identity. Its handler resolves the
-  account the request targets and charges that with `Limiter::check`. Decide per
-  route whether a refusal is a 429 or the route's ordinary answer; a route that
-  hides whether an account exists must stay indistinguishable when throttled.
+- An unauthenticated route has no caller identity. Its handler either resolves
+  the target account and charges it with `Limiter::check`, or reserves an
+  evicting pre-lookup bucket (`TransportSession` or `(project, normalized
+  email)` / `(project, guest id)`) with `Limiter::reserve` so missing,
+  OAuth-only, and password accounts stay indistinguishable when throttled.
+  Decide per route whether a refusal is a 429 or the route's ordinary answer; a
+  route that hides whether an account exists must stay indistinguishable when
+  throttled.
 
-Key only on identities the server resolved: an account row, or a value matched
-to one with `Key::scoped`. Never create a bucket per caller-chosen string, such
-as an unverified email or secret, because one caller could then fill the table.
-Where a caller can spend a target's allowance, say what that costs the target.
+Non-evicting security budgets (password reset, step-up verification, and
+account-deletion confirmation) key only on identities the server resolved: an
+account row, or a value matched to one with `Key::scoped`. Pre-lookup unauth
+limiters (`register_session`, `register_email`, `login_attempt`) must use
+evicting policies (`evict_unblocked_on_full: true`) so random caller-chosen
+strings cannot fill the table and lock out newcomers with 503 while actively
+blocked targets stay protected. Where a caller can spend a target's allowance,
+say what that costs the target.
 
 A generic rejection is logical HTTP 429 with the flat body
 `{"status":429,"message":"Too many requests. Try again later."}`, integer
@@ -136,14 +144,19 @@ session nor token refresh. Rejected requests never move a key's deadline.
 
 At most the policy's key capacity is retained, each key with at most its limit
 of timestamps. Expired keys are reclaimed via a rate-limited sweep on capacity
-pressure. Best-effort operational limiters (inference, catalog, media, web,
-remote, and platform traffic) then evict a sampled lowest-pressure unblocked
-bucket—never an actively blocked or at-limit key—so throwaway-key floods cannot
-lock out new callers with 503; if every sampled key is protected, new keys
-receive 503. Security-sensitive password-reset budgets never evict unexpired
-buckets (even partially spent ones) and fail closed with 503 if full. State is
-local to the process and resets on restart; routing across replicas multiplies
-the allowance. These are best-effort guardrails, not global quotas.
+pressure. Evicting limiters (inference, catalog, media, web, remote, platform,
+signup, login, and operational email/key routes) then evict a sampled
+lowest-pressure unblocked bucket—never an actively blocked or at-limit key—so
+throwaway-key floods cannot lock out new callers with 503; if every sampled key
+is protected, new keys receive 503. Non-evicting security budgets (password
+reset, step-up verification, and account-deletion confirmation) never evict
+unexpired buckets (even partially spent ones) and fail closed with 503 if full.
+Failed-password login and step-up verification reserve slots atomically via
+`Limiter::reserve` before hashing and refund them on verified success (or
+non-auth infrastructure failure), retaining slots on wrong passwords or
+cancelled requests. State is local to the process and resets on restart;
+routing across replicas multiplies the allowance. These are best-effort
+guardrails, not global quotas.
 
 #### Inference request admission
 

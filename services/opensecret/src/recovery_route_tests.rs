@@ -124,7 +124,7 @@ async fn authenticated_password_fixture(label: &str) -> AuthenticatedFixture {
     let project = first_active_project(&app_state);
     let app_state = Arc::new(app_state);
     let marker = Uuid::new_v4();
-    let email = format!("recovery-route-{label}-{marker}@example.com");
+    let email = format!("rr-{label}-{}@example.com", marker.simple());
     let password = test_credential(label);
 
     app_state
@@ -138,7 +138,7 @@ async fn authenticated_password_fixture(label: &str) -> AuthenticatedFixture {
         .expect("test password user should register");
 
     let authenticated = app_state
-        .authenticate_user(Some(email), None, password.to_string(), project.id)
+        .authenticate_user(Some(email.clone()), None, password.to_string(), project.id)
         .await
         .expect("password should verify")
         .expect("password credential should open the active seed wrap");
@@ -147,7 +147,7 @@ async fn authenticated_password_fixture(label: &str) -> AuthenticatedFixture {
         app_state,
         user: authenticated.user,
         auth_context: authenticated.auth_context,
-        email: format!("recovery-route-{label}-{marker}@example.com"),
+        email,
         password,
     }
 }

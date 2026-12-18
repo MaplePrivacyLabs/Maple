@@ -274,6 +274,9 @@ pub enum Error {
     #[error("Password verification error: {0}")]
     PasswordVerificationError(#[from] VerifyError),
 
+    #[error("Password hashing capacity temporarily exhausted")]
+    PasswordHashBusy,
+
     #[error("Password is required for registration")]
     PasswordRequired,
 
@@ -1550,14 +1553,37 @@ impl AppStateBuilder {
     }
 }
 
+const MAX_CONCURRENT_PASSWORD_HASHES: usize = 16;
+const PASSWORD_HASH_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+static PASSWORD_HASH_SEMAPHORE: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PASSWORD_HASHES)));
+
 static DUMMY_PASSWORD_HASH: LazyLock<String> =
     LazyLock::new(|| generate_hash("opensecret-dummy-timing-parity-verifier"));
+
+async fn acquire_password_hash_permit_from(
+    semaphore: &Arc<tokio::sync::Semaphore>,
+    timeout: std::time::Duration,
+) -> Result<tokio::sync::OwnedSemaphorePermit, Error> {
+    tokio::time::timeout(timeout, semaphore.clone().acquire_owned())
+        .await
+        .map_err(|_| Error::PasswordHashBusy)?
+        .map_err(|_| Error::PasswordHashBusy)
+}
+
+pub(crate) async fn acquire_password_hash_permit(
+) -> Result<tokio::sync::OwnedSemaphorePermit, Error> {
+    acquire_password_hash_permit_from(&PASSWORD_HASH_SEMAPHORE, PASSWORD_HASH_ACQUIRE_TIMEOUT).await
+}
 
 /// Runs a password verification against a fixed precomputed hash on the
 /// blocking threadpool so missing-account and OAuth-only login attempts match
 /// the latency profile of a real password check without starving Tokio workers.
 pub(crate) async fn verify_dummy_password(password: String) -> Result<(), Error> {
+    let permit = acquire_password_hash_permit().await?;
     task::spawn_blocking(move || {
+        let _permit = permit;
         let _ = verify_password(password, &DUMMY_PASSWORD_HASH);
     })
     .await?;
@@ -2038,7 +2064,12 @@ impl AppState {
         let password = creds.password;
 
         // hash off the async worker threads, then encrypt with enclave key
-        let password_hash = task::spawn_blocking(move || generate_hash(password)).await?;
+        let permit = acquire_password_hash_permit().await?;
+        let password_hash = task::spawn_blocking(move || {
+            let _permit = permit;
+            generate_hash(password)
+        })
+        .await?;
 
         let secret_key = SecretKey::from_slice(&self.enclave_key.clone())
             .map_err(|e| Error::EncryptionError(e.to_string()))?;
@@ -2110,10 +2141,13 @@ impl AppState {
         let verifier_for_binding = decrypted_password_hash.clone();
 
         // Verifying the password is blocking and potentially slow, so we'll do so via
-        // `spawn_blocking`.
-        let res =
-            task::spawn_blocking(move || verify_password(user_password, &decrypted_password_hash))
-                .await?;
+        // `spawn_blocking` under the shared password-hash concurrency cap.
+        let permit = acquire_password_hash_permit().await?;
+        let res = task::spawn_blocking(move || {
+            let _permit = permit;
+            verify_password(user_password, &decrypted_password_hash)
+        })
+        .await?;
 
         match res {
             Ok(_) => {
@@ -2230,9 +2264,10 @@ impl AppState {
 
                     self.db.create_password_reset_request(new_request)?;
 
-                    // Send the actual email in the background
+                    // Send the actual email in the background to the stored
+                    // account address rather than raw caller input.
                     let app_state = self.clone();
-                    let user_email = email.clone();
+                    let user_email = user.email.clone().unwrap_or_else(|| email.clone());
                     let code = alphanumeric_code.clone();
                     tokio::spawn(async move {
                         if let Err(e) =
@@ -2629,8 +2664,12 @@ impl AppState {
         ) {
             return Err(Error::InvalidPasswordResetSecret);
         }
-        let password_hash =
-            task::spawn_blocking(move || password_auth::generate_hash(new_password)).await?;
+        let permit = acquire_password_hash_permit().await?;
+        let password_hash = task::spawn_blocking(move || {
+            let _permit = permit;
+            password_auth::generate_hash(new_password)
+        })
+        .await?;
         let encrypted_password = encrypt_with_key(&secret_key, password_hash.as_bytes()).await;
         if !self.db.complete_platform_password_reset(
             &platform_user,
@@ -2697,8 +2736,12 @@ impl AppState {
         &self,
         new_password: String,
     ) -> Result<(String, Vec<u8>), Error> {
-        let password_hash =
-            task::spawn_blocking(move || password_auth::generate_hash(new_password)).await?;
+        let permit = acquire_password_hash_permit().await?;
+        let password_hash = task::spawn_blocking(move || {
+            let _permit = permit;
+            password_auth::generate_hash(new_password)
+        })
+        .await?;
         let secret_key = SecretKey::from_slice(&self.enclave_key)
             .map_err(|e| Error::EncryptionError(e.to_string()))?;
         let encrypted_password = encrypt_with_key(&secret_key, password_hash.as_bytes()).await;
@@ -2711,8 +2754,12 @@ impl AppState {
         new_password: String,
     ) -> Result<(), Error> {
         // Hash the new password off Tokio worker threads
-        let password_hash =
-            task::spawn_blocking(move || password_auth::generate_hash(new_password)).await?;
+        let permit = acquire_password_hash_permit().await?;
+        let password_hash = task::spawn_blocking(move || {
+            let _permit = permit;
+            password_auth::generate_hash(new_password)
+        })
+        .await?;
 
         // Encrypt the hashed password
         let secret_key = SecretKey::from_slice(&self.enclave_key)
@@ -2885,7 +2932,9 @@ impl AppState {
             // Hosted login has a single bounded admission budget. Make a
             // missing verifier cost the same hash work as a bad password.
             if self.app_mode != AppMode::Local {
+                let permit = acquire_password_hash_permit().await?;
                 task::spawn_blocking(move || {
+                    let _permit = permit;
                     let _ = password_auth::generate_hash(password);
                 })
                 .await?;
@@ -2904,9 +2953,13 @@ impl AppState {
             .map_err(|e| Error::EncryptionError(format!("Failed to decode UTF-8: {}", e)))?;
 
         // Verifying the password is blocking and potentially slow, so we'll do so via
-        // `spawn_blocking`.
-        let res = task::spawn_blocking(move || verify_password(password, &decrypted_password_hash))
-            .await?;
+        // `spawn_blocking` under the shared password-hash concurrency cap.
+        let permit = acquire_password_hash_permit().await?;
+        let res = task::spawn_blocking(move || {
+            let _permit = permit;
+            verify_password(password, &decrypted_password_hash)
+        })
+        .await?;
 
         match res {
             Ok(_) => Ok(Some(platform_user)),
@@ -4370,5 +4423,23 @@ mod auth_hardening_tests {
         verify_dummy_password("wrong-password-123".to_string())
             .await
             .expect("dummy password verification should complete cleanly");
+    }
+
+    #[tokio::test]
+    async fn password_hash_permit_returns_busy_when_saturated_and_recovers_on_drop() {
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = acquire_password_hash_permit_from(&sem, std::time::Duration::from_millis(50))
+            .await
+            .expect("first permit should be acquired");
+        assert!(matches!(
+            acquire_password_hash_permit_from(&sem, std::time::Duration::from_millis(20)).await,
+            Err(Error::PasswordHashBusy)
+        ));
+        drop(held);
+        let recovered =
+            acquire_password_hash_permit_from(&sem, std::time::Duration::from_millis(50))
+                .await
+                .expect("permit should become available after previous holder drops");
+        drop(recovered);
     }
 }

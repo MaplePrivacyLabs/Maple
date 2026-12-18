@@ -80,7 +80,11 @@ const LOGIN_ATTEMPT_POLICY: Policy = Policy {
     window: Duration::from_secs(15 * 60),
     cooldown: None,
     max_keys: PASSWORD_RESET_MAX_KEYS,
-    evict_unblocked_on_full: false,
+    // Keyed before DB lookup on normalized login identifiers so missing,
+    // OAuth-only, and password accounts produce identical 401/429 responses;
+    // evicting sampled low-pressure unblocked buckets keeps random-email
+    // floods from causing global 503s while protecting blocked targets.
+    evict_unblocked_on_full: true,
 };
 
 const PASSWORD_STEPUP_POLICY: Policy = Policy {
@@ -211,6 +215,30 @@ pub(crate) struct Limiter {
     state: Mutex<TableState>,
 }
 
+/// Holds an atomically reserved admission slot in a [`Limiter`].
+///
+/// Call [`AdmissionReservation::release`] when the gated operation succeeds or
+/// fails for a non-auth infrastructure reason so the attempt does not consume
+/// the caller's failure budget. Dropping without calling `release` retains the
+/// consumed slot — including on wrong credentials or async task cancellation.
+#[must_use = "dropping keeps the failure slot consumed; call release() on success"]
+pub(crate) struct AdmissionReservation<'a> {
+    limiter: &'a Limiter,
+    key: Key,
+    timestamp: Instant,
+    released: bool,
+}
+
+impl AdmissionReservation<'_> {
+    /// Refunds the reserved admission slot back to the limiter.
+    pub(crate) fn release(mut self) {
+        if !self.released {
+            self.released = true;
+            self.limiter.refund(self.key, self.timestamp);
+        }
+    }
+}
+
 impl Limiter {
     pub(crate) fn new(name: &'static str, policy: Policy) -> Self {
         assert!(
@@ -234,6 +262,66 @@ impl Limiter {
     /// Charges one admission to `key`, or says how long the key is blocked.
     pub(crate) fn check(&self, key: impl Into<Key>) -> Result<(), ApiError> {
         self.check_inner(key.into(), true)
+    }
+
+    /// Atomically reserves one admission slot before executing expensive work
+    /// (such as password verification). Call [`AdmissionReservation::release`]
+    /// on verified success; dropping the reservation retains the consumed slot.
+    pub(crate) fn reserve(
+        &self,
+        key: impl Into<Key>,
+    ) -> Result<AdmissionReservation<'_>, ApiError> {
+        let key = key.into();
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| ApiError::InternalServerError)?;
+        // Sample time under the lock so concurrent admissions stay ordered.
+        let now = Instant::now();
+        self.admit(&mut state, key, now, true)?;
+        Ok(AdmissionReservation {
+            limiter: self,
+            key,
+            timestamp: now,
+            released: false,
+        })
+    }
+
+    fn refund(&self, key: Key, timestamp: Instant) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        self.refund_in_state(&mut state, key, timestamp);
+    }
+
+    fn refund_in_state(&self, state: &mut TableState, key: Key, timestamp: Instant) {
+        let Some(bucket) = state.buckets.get_mut(&key) else {
+            return;
+        };
+        if let Some(pos) = bucket.admitted.iter().rposition(|&t| t == timestamp) {
+            bucket.admitted.remove(pos);
+        }
+        // Without a fixed cooldown, a block exists only because live admissions
+        // reached the limit. If refunding an in-flight valid reservation drops
+        // the bucket back below the limit, clear any momentary block triggered
+        // while that reservation was in flight.
+        if self.policy.cooldown.is_none() && bucket.admitted.len() < self.policy.limit {
+            bucket.blocked_until = None;
+        }
+        if bucket.admitted.is_empty() && bucket.blocked_until.is_none() {
+            state.buckets.remove(&key);
+            return;
+        }
+        let latest_admission_retention = bucket
+            .admitted
+            .back()
+            .map(|&last| last + self.policy.window);
+        bucket.retain_until = match (latest_admission_retention, bucket.blocked_until) {
+            (Some(a), Some(b)) => a.max(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => timestamp,
+        };
     }
 
     /// Checks an existing budget without spending it or allocating a new key.
@@ -391,7 +479,9 @@ pub(crate) struct RateLimits {
     pub(crate) register_session: Arc<Limiter>,
     /// Per-(project, normalized email) cap on `/register` to bound signup email delivery.
     pub(crate) register_email: Arc<Limiter>,
-    /// Failed password login attempts per resolved password account.
+    /// Failed password login attempts per `(project, normalized email)` or
+    /// `(project, guest id)`, reserved atomically before DB lookup so missing,
+    /// OAuth-only, and password accounts behave identically.
     pub(crate) login_attempt: Arc<Limiter>,
     /// Failed current-password step-up attempts (`change_password`, recovery management).
     pub(crate) password_stepup: Arc<Limiter>,
@@ -508,7 +598,7 @@ impl RateLimits {
                 "account_deletion_confirm",
                 ACCOUNT_DELETION_CONFIRM_POLICY,
             )),
-            recovery_management: per_hour("recovery_management", 10, DEFAULT_MAX_KEYS),
+            recovery_management: per_hour("recovery_management", 20, DEFAULT_MAX_KEYS),
             api_key_create: per_hour("api_key_create", 20, DEFAULT_MAX_KEYS),
         }
     }
@@ -1014,9 +1104,8 @@ mod tests {
     fn auth_and_email_limiters_enforce_expected_policies_and_key_separation() {
         let limits = RateLimits::default();
 
-        // Password-guessing and deletion-confirm security budgets must never
+        // Authenticated step-up and deletion-confirm security budgets never
         // evict partially spent buckets under capacity pressure.
-        assert!(!limits.login_attempt.policy.evict_unblocked_on_full);
         assert!(!limits.password_stepup.policy.evict_unblocked_on_full);
         assert!(
             !limits
@@ -1025,9 +1114,11 @@ mod tests {
                 .evict_unblocked_on_full
         );
 
-        // Operational email & signup limiters evict lowest-pressure unblocked
-        // buckets so floods cannot cause global 503 lockouts while keeping
-        // actively blocked victims protected.
+        // Pre-lookup login throttling and operational email/signup limiters
+        // evict lowest-pressure unblocked buckets so random-identifier floods
+        // cannot cause global 503 lockouts while actively blocked targets stay
+        // protected.
+        assert!(limits.login_attempt.policy.evict_unblocked_on_full);
         assert!(limits.register_session.policy.evict_unblocked_on_full);
         assert!(limits.register_email.policy.evict_unblocked_on_full);
         assert!(limits.verification_email.policy.evict_unblocked_on_full);
@@ -1038,6 +1129,7 @@ mod tests {
                 .evict_unblocked_on_full
         );
         assert!(limits.recovery_management.policy.evict_unblocked_on_full);
+        assert_eq!(limits.recovery_management.policy.limit, 20);
         assert!(limits.api_key_create.policy.evict_unblocked_on_full);
 
         // Domain separation between project emails and transport sessions.
@@ -1050,44 +1142,57 @@ mod tests {
         let sid_a = crate::transport_v2::crypto::SessionId::from_bytes([1u8; 16]);
         let sid_b = crate::transport_v2::crypto::SessionId::from_bytes([2u8; 16]);
         assert!(Key::transport_session(sid_a) != Key::transport_session(sid_b));
+    }
 
-        // check_available must never allocate a bucket on success, and must
-        // block once the failed-login attempt budget is exhausted.
+    #[test]
+    fn reserve_is_atomic_refunds_on_release_and_retains_on_drop() {
+        let limiter = Limiter::new(
+            "reserve_test",
+            Policy {
+                limit: 3,
+                window: Duration::from_secs(60),
+                cooldown: None,
+                max_keys: 2,
+                evict_unblocked_on_full: false,
+            },
+        );
         let account = Uuid::new_v4();
-        let now = Instant::now();
-        limits
-            .login_attempt
-            .admit(
-                &mut limits.login_attempt.state.lock().unwrap(),
-                account.into(),
-                now,
-                false,
-            )
-            .unwrap();
-        assert!(limits
-            .login_attempt
-            .state
-            .lock()
-            .unwrap()
-            .buckets
-            .is_empty());
 
-        for i in 0..LOGIN_ATTEMPT_POLICY.limit {
-            check_at(
-                &limits.login_attempt,
-                account,
-                now + Duration::from_secs(i as u64),
-            )
-            .unwrap();
-        }
+        // Successful release removes the bucket completely (zero footprint).
+        let ok_res = limiter.reserve(account).unwrap();
+        ok_res.release();
+        assert!(limiter.state.lock().unwrap().buckets.is_empty());
+
+        // Dropped reservations (wrong password or cancelled future) retain
+        // their consumed slots; concurrent reservations cannot exceed `limit`.
+        let r1 = limiter.reserve(account).unwrap();
+        let r2 = limiter.reserve(account).unwrap();
+        let r3 = limiter.reserve(account).unwrap();
         assert!(matches!(
-            limits.login_attempt.admit(
-                &mut limits.login_attempt.state.lock().unwrap(),
-                account.into(),
-                now + Duration::from_secs(60),
-                false,
-            ),
+            limiter.reserve(account),
             Err(ApiError::RateLimited { .. })
+        ));
+
+        // Releasing an in-flight valid reservation drops live count back below
+        // `limit` and clears the momentary rolling-window block.
+        r3.release();
+        let r3_retry = limiter.reserve(account).unwrap();
+        drop(r1);
+        drop(r2);
+        drop(r3_retry);
+        assert!(matches!(
+            limiter.reserve(account),
+            Err(ApiError::RateLimited { .. })
+        ));
+
+        // Non-evicting limiter fails closed with 503 when saturated rather
+        // than running unmetered.
+        let second = Uuid::new_v4();
+        let third = Uuid::new_v4();
+        let _r_second = limiter.reserve(second).unwrap();
+        assert!(matches!(
+            limiter.reserve(third),
+            Err(ApiError::ServiceUnavailable)
         ));
     }
 }

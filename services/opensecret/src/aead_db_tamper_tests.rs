@@ -1001,12 +1001,11 @@ async fn db_destructive_password_reset_invalidates_old_auth_context_and_rotates_
         .db
         .get_all_user_api_keys_for_user(user.uuid)
         .expect("API keys should load after destructive reset");
-    assert_eq!(
-        api_keys_after_reset.len(),
-        1,
-        "destructive reset should preserve existing user API keys in this release"
+    assert!(
+        api_keys_after_reset.is_empty(),
+        "destructive reset must atomically revoke existing user API keys (found {} for {api_key_name})",
+        api_keys_after_reset.len()
     );
-    assert_eq!(api_keys_after_reset[0].name, api_key_name);
 
     let remaining_wraps = app_state
         .db

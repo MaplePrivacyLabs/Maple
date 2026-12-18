@@ -2736,8 +2736,10 @@ fn auth_email_and_stepup_hardening_invariants() {
         ],
     );
 
-    // Login runs dummy password verification for missing/OAuth accounts and
-    // enforces login_attempt check_available before authenticate_user.
+    // Login atomically reserves a login_attempt slot before DB lookup, runs
+    // dummy password verification for missing/OAuth accounts, preserves exact
+    // legacy whitespace lookup before trimmed fallback, and releases only on
+    // success or non-auth errors.
     let login_body = extract_function_body(&login_source, "async fn login_internal(");
     assert!(
         login_body.contains("verify_dummy_password("),
@@ -2746,9 +2748,11 @@ fn auth_email_and_stepup_hardening_invariants() {
     assert_patterns_in_order(
         login_body,
         &[
-            "login_attempt.check_available(user.uuid)?;",
+            "login_attempt.reserve(login_key)?;",
+            "get_user_by_email(raw_email.clone(), project.id)",
+            "get_user_by_email(trimmed.to_string(), project.id)",
             ".authenticate_user(",
-            "login_attempt.check(user.uuid)",
+            "reservation.release();",
         ],
     );
 
@@ -2762,9 +2766,12 @@ fn auth_email_and_stepup_hardening_invariants() {
         extract_function_body(&protected_source, "pub async fn initiate_account_deletion(")
             .contains("account_deletion_request.check(user.uuid)?;")
     );
-    assert!(
-        extract_function_body(&protected_source, "pub async fn confirm_account_deletion(")
-            .contains("account_deletion_confirm.check(user.uuid)?;")
+    assert_patterns_in_order(
+        extract_function_body(&protected_source, "pub async fn confirm_account_deletion("),
+        &[
+            "if user.is_guest()",
+            "account_deletion_confirm.check(user.uuid)?;",
+        ],
     );
     let create_api_key_body =
         extract_function_body(&protected_source, "pub async fn create_api_key(");
@@ -2785,10 +2792,9 @@ fn auth_email_and_stepup_hardening_invariants() {
         assert_patterns_in_order(
             body,
             &[
-                "password_stepup",
-                "check_available(user.uuid)?;",
+                "password_stepup.reserve(user.uuid)?;",
                 ".authenticate_user(",
-                "password_stepup.check(user.uuid)",
+                "reservation.release();",
             ],
         );
     }
