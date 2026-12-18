@@ -3,8 +3,13 @@
 //! host name, user name or hardware serial.
 
 /// For example `macOS 26.1 (25B78), aarch64`.
+/// Cached after the first call (warmed during startup logging) so UI paths
+/// never perform synchronous `/etc/os-release` reads on Linux.
 pub fn os_description() -> String {
-    format!("{}, {}", os_release(), std::env::consts::ARCH)
+    static OS_DESCRIPTION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    OS_DESCRIPTION
+        .get_or_init(|| format!("{}, {}", os_release(), std::env::consts::ARCH))
+        .clone()
 }
 
 #[cfg(target_os = "macos")]

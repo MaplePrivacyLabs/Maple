@@ -1153,7 +1153,7 @@ impl MapleApp {
                         ),
                     ],
                 );
-                let prompt = show_native_dialog(
+                let prompt = show_native_dialog_with_default(
                     crate::profile::DISPLAY_NAME.into(),
                     details,
                     vec![
@@ -1163,6 +1163,7 @@ impl MapleApp {
                         ),
                         NativeDialogButton::accent("native-about-ok", tr("native-ok")),
                     ],
+                    1,
                     300.,
                     cx,
                 );
@@ -3224,11 +3225,13 @@ struct NativeDialog {
     body: gpui::SharedString,
     buttons: Vec<NativeDialogButton>,
     focus: Vec<gpui::FocusHandle>,
+    default_index: usize,
     answer: Option<tokio::sync::oneshot::Sender<usize>>,
     closing: bool,
 }
 
 impl NativeDialog {
+    #[cfg(test)]
     fn view(
         headline: gpui::SharedString,
         body: gpui::SharedString,
@@ -3237,19 +3240,33 @@ impl NativeDialog {
         window: &mut Window,
         cx: &mut App,
     ) -> gpui::Entity<Self> {
+        Self::view_with_default(headline, body, buttons, 0, answer, window, cx)
+    }
+
+    fn view_with_default(
+        headline: gpui::SharedString,
+        body: gpui::SharedString,
+        buttons: Vec<NativeDialogButton>,
+        default_index: usize,
+        answer: Option<tokio::sync::oneshot::Sender<usize>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> gpui::Entity<Self> {
+        let default_index = default_index.min(buttons.len().saturating_sub(1));
         let focus = buttons.iter().map(|_| cx.focus_handle()).collect();
         let dialog = cx.new(|_| Self {
             headline,
             body,
             buttons,
             focus,
+            default_index,
             answer,
             closing: false,
         });
-        // Keyboard users land on the calm action, as the OS alert's default
-        // button was the safe one.
-        if let Some(first) = dialog.read(cx).focus.first().cloned() {
-            window.focus(&first, cx);
+        // Keyboard users land on the default dismissal action, as the OS
+        // alert's default button was the safe one.
+        if let Some(initial) = dialog.read(cx).focus.get(default_index).cloned() {
+            window.focus(&initial, cx);
         }
         dialog
     }
@@ -3323,7 +3340,7 @@ impl Render for NativeDialog {
                         .iter()
                         .position(|handle| handle.is_focused(window));
                     match (event.keystroke.key.as_str(), focused) {
-                        ("escape", _) => dialog.respond(0, cx),
+                        ("escape", _) => dialog.respond(dialog.default_index, cx),
                         ("tab", Some(current)) => {
                             let next = (current + 1) % dialog.focus.len();
                             window.focus(&dialog.focus[next], cx);
@@ -3374,6 +3391,17 @@ fn show_native_dialog(
     height: f32,
     cx: &mut App,
 ) -> tokio::sync::oneshot::Receiver<usize> {
+    show_native_dialog_with_default(headline, body, buttons, 0, height, cx)
+}
+
+fn show_native_dialog_with_default(
+    headline: gpui::SharedString,
+    body: gpui::SharedString,
+    buttons: Vec<NativeDialogButton>,
+    default_index: usize,
+    height: f32,
+    cx: &mut App,
+) -> tokio::sync::oneshot::Receiver<usize> {
     let (sender, receiver) = tokio::sync::oneshot::channel();
     let bounds = Bounds::centered(None, size(px(520.), px(height)), cx);
     let opened = cx.open_window(
@@ -3389,7 +3417,15 @@ fn show_native_dialog(
             ..Default::default()
         },
         |window, cx| {
-            let dialog = NativeDialog::view(headline, body, buttons, Some(sender), window, cx);
+            let dialog = NativeDialog::view_with_default(
+                headline,
+                body,
+                buttons,
+                default_index,
+                Some(sender),
+                window,
+                cx,
+            );
             let closing = dialog.downgrade();
             window.on_window_should_close(cx, move |_, cx| {
                 // Closing answers nothing, as dismissing the OS alert did.
@@ -3980,7 +4016,7 @@ impl StartupError {
             retry_backend: None,
             requires_completed_stop: false,
             grown_for_status: false,
-            diagnostics: crate::diagnostics::DiagnosticInfo::collect(),
+            diagnostics: crate::diagnostics::DiagnosticInfo::for_current_profile(),
             details_copied: false,
         }
     }
@@ -4011,17 +4047,11 @@ impl StartupError {
     }
 
     fn show_log(&mut self, cx: &mut Context<Self>) {
-        let log_file = self.diagnostics.log_file.clone();
-        cx.spawn(async move |_, cx| {
-            let target = cx
-                .background_executor()
-                .spawn(async move { crate::diagnostics::reveal_log_target(&log_file) })
-                .await;
-            if let Some(path) = target {
-                cx.update(|cx| cx.reveal_path(&path));
-            }
-        })
-        .detach();
+        reveal_diagnostic_log_for(
+            self.diagnostics.store_paths.clone(),
+            self.diagnostics.log_display.clone(),
+            cx,
+        );
     }
 
     fn request_close(&mut self, cx: &mut Context<Self>) {
@@ -4289,13 +4319,11 @@ impl Render for StartupError {
                             }))
                             .on_click(cx.listener(|this, _, _, cx| this.copy_details(cx))),
                     )
-                    .when(self.diagnostics.log_exists, |row| {
-                        row.child(
-                            ui::widgets::ghost_button("show-startup-log")
-                                .child(gpui::text!(tr("native-startup-show-log")))
-                                .on_click(cx.listener(|this, _, _, cx| this.show_log(cx))),
-                        )
-                    }),
+                    .child(
+                        ui::widgets::ghost_button("show-startup-log")
+                            .child(gpui::text!(tr("native-startup-show-log")))
+                            .on_click(cx.listener(|this, _, _, cx| this.show_log(cx))),
+                    ),
             )
             .child(div().flex_1())
             .child(
@@ -4452,6 +4480,7 @@ fn show_startup_error(error: String) {
             cx.set_restart_path(path);
         }
         cx.on_action(|_: &QuitApp, cx| quit_app(cx));
+        cx.on_action(|_: &crate::diagnostics::ShowDiagnosticLog, cx| cx.defer(show_diagnostic_log));
         ui::menus::install(cx);
         let bounds = if fixture_state == "guarded" {
             Bounds::centered(None, size(px(640.), px(520.)), cx)
@@ -4512,13 +4541,19 @@ fn show_update_about(cx: &mut App) {
 }
 
 fn show_diagnostic_log(cx: &mut App) {
-    let info = crate::diagnostics::DiagnosticInfo::for_current_profile();
-    let log_file = info.log_file.clone();
-    let log_display = info.log_display;
+    let (store_paths, log_display) = crate::diagnostics::log_display_for_current_profile();
+    reveal_diagnostic_log_for(store_paths, log_display, cx);
+}
+
+fn reveal_diagnostic_log_for(
+    store_paths: maple_agent::store::StorePaths,
+    log_display: String,
+    cx: &mut App,
+) {
     cx.spawn(async move |cx| {
         let target = cx
             .background_executor()
-            .spawn(async move { crate::diagnostics::reveal_log_target(&log_file) })
+            .spawn(async move { crate::diagnostics::reveal_log_target(&store_paths) })
             .await;
         cx.update(|cx| {
             if let Some(path) = target {
@@ -6014,6 +6049,77 @@ mod tests {
         let center = quit.center() - gpui::point(px(0.), px(0.));
         cx.simulate_click(center, gpui::Modifiers::default());
         assert_eq!(answer.try_recv().unwrap(), 1);
+    }
+
+    fn about_dialog_in_window(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        Entity<NativeDialogHost>,
+        tokio::sync::oneshot::Receiver<usize>,
+        &mut gpui::VisualTestContext,
+    ) {
+        let answer = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let result = answer.clone();
+        let (host, cx) = cx.add_window_view(move |window, cx| {
+            let (sender, receiver) = tokio::sync::oneshot::channel();
+            let dialog = NativeDialog::view_with_default(
+                crate::profile::DISPLAY_NAME.into(),
+                "Version 0.0.0".into(),
+                vec![
+                    NativeDialogButton::calm(
+                        "native-about-show-log",
+                        tr("native-startup-show-log"),
+                    ),
+                    NativeDialogButton::accent("native-about-ok", tr("native-ok")),
+                ],
+                1,
+                Some(sender),
+                window,
+                cx,
+            );
+            *result.borrow_mut() = Some(receiver);
+            NativeDialogHost {
+                dialog: Some(dialog),
+            }
+        });
+        let receiver = answer.borrow_mut().take().unwrap();
+        (host, receiver, cx)
+    }
+
+    #[gpui::test]
+    fn about_native_dialog_dismisses_on_escape_enter_space_and_reveals_only_when_selected(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _localization = ui::i18n::TestLocalizationGuard::enable();
+
+        // Escape, Enter, and Space all dismiss with OK (index 1), never Show log file (index 0).
+        for keystrokes in ["escape", "enter", "space"] {
+            let (_host, mut answer, cx) = about_dialog_in_window(cx);
+            cx.simulate_keystrokes(keystrokes);
+            assert_eq!(answer.try_recv().unwrap(), 1, "{keystrokes}");
+        }
+
+        // Tab moves from OK to Show log file; Enter then activates Show log file (index 0).
+        let (_host, mut answer, cx) = about_dialog_in_window(cx);
+        cx.simulate_keystrokes("tab enter");
+        assert_eq!(answer.try_recv().unwrap(), 0);
+
+        // Explicit click on Show log file answers index 0.
+        let (_host, mut answer, cx) = about_dialog_in_window(cx);
+        let show_log = cx.debug_bounds("native-about-show-log").unwrap();
+        cx.simulate_click(show_log.center(), gpui::Modifiers::default());
+        assert_eq!(answer.try_recv().unwrap(), 0);
+
+        // Closing the window answers nothing.
+        let (host, mut answer, cx) = about_dialog_in_window(cx);
+        host.update(cx, |host, cx| {
+            let dialog = host.dialog.take().unwrap();
+            dialog.update(cx, |dialog, cx| dialog.close(cx));
+        });
+        assert!(matches!(
+            answer.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
     }
 
     #[gpui::test]

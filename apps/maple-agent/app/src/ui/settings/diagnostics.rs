@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use gpui::{Context, Div, div, prelude::*};
+use gpui::{Context, Div, Window, div, prelude::*};
 
 use super::navigation::{AboutTarget, SettingsTarget};
 use super::{SettingsScreen, theme, widgets};
@@ -34,6 +34,19 @@ impl Default for DiagnosticsState {
     }
 }
 
+/// Keep Space on a focused button from starting an Application Vim leader
+/// sequence while letting GPUI's built-in clickable keyboard activation fire
+/// `on_click` once on key release.
+fn diagnostic_button_key_down(
+    event: &gpui::KeyDownEvent,
+    _window: &mut Window,
+    cx: &mut gpui::App,
+) {
+    if event.keystroke.key == "space" {
+        cx.stop_propagation();
+    }
+}
+
 impl SettingsScreen {
     pub(super) fn copy_diagnostic_details(&mut self, cx: &mut Context<Self>) {
         let report = support_details_report(&self.diagnostics.info, None);
@@ -58,14 +71,14 @@ impl SettingsScreen {
         if self.diagnostics.revealing {
             return;
         }
-        let log_file = self.diagnostics.info.log_file.clone();
+        let store_paths = self.diagnostics.info.store_paths.clone();
         self.diagnostics.revealing = true;
         self.diagnostics.notice = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let target = cx
                 .background_executor()
-                .spawn(async move { reveal_log_target(&log_file) })
+                .spawn(async move { reveal_log_target(&store_paths) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.diagnostics.revealing = false;
@@ -133,17 +146,15 @@ impl SettingsScreen {
                             self.application_target(
                                 || SettingsTarget::About(AboutTarget::CopyDetails),
                                 widgets::ghost_button("settings-diagnostics-copy-details")
+                                    .key_context("Button")
                                     .py_1p5()
                                     .flex_shrink_0()
                                     .tab_index(COPY_DETAILS_TAB_INDEX)
                                     .aria_label(copy_label.clone())
+                                    .on_key_down(diagnostic_button_key_down)
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.copy_diagnostic_details(cx);
                                     }))
-                                    .on_key_down(Self::on_press_key(
-                                        Self::copy_diagnostic_details,
-                                        cx,
-                                    ))
                                     .child(gpui::text!(copy_label)),
                             ),
                         )
@@ -151,6 +162,7 @@ impl SettingsScreen {
                             self.application_target(
                                 || SettingsTarget::About(AboutTarget::ShowLog),
                                 widgets::secondary_button("settings-diagnostics-show-log")
+                                    .key_context("Button")
                                     .py_1p5()
                                     .flex_shrink_0()
                                     .aria_label(show_label.clone())
@@ -158,13 +170,10 @@ impl SettingsScreen {
                                     .when(!state.revealing, |button| {
                                         button
                                             .tab_index(SHOW_LOG_TAB_INDEX)
+                                            .on_key_down(diagnostic_button_key_down)
                                             .on_click(cx.listener(|this, _event, _window, cx| {
                                                 this.show_diagnostic_log(cx);
                                             }))
-                                            .on_key_down(Self::on_press_key(
-                                                Self::show_diagnostic_log,
-                                                cx,
-                                            ))
                                     })
                                     .child(gpui::text!(show_label)),
                             ),
@@ -187,6 +196,7 @@ mod tests {
     use super::*;
     use crate::ui::settings::Section;
     use gpui::{AppContext, TestAppContext};
+    use maple_agent::store::StorePaths;
     use std::path::PathBuf;
 
     fn about_settings(cx: &mut TestAppContext) -> gpui::Entity<SettingsScreen> {
@@ -213,6 +223,18 @@ mod tests {
         })
     }
 
+    fn press_and_release(key: &'static str, cx: &mut gpui::VisualTestContext) {
+        let keystroke = gpui::Keystroke::parse(key).unwrap();
+        cx.simulate_keystrokes(key);
+        cx.update(move |window, app| {
+            window.dispatch_event(
+                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+                app,
+            );
+        });
+        cx.run_until_parked();
+    }
+
     #[gpui::test]
     fn about_search_keywords_match_log_and_diagnostics(cx: &mut TestAppContext) {
         let _locale = crate::ui::i18n::TestLocalizationGuard::enable();
@@ -232,12 +254,11 @@ mod tests {
     #[test]
     fn diagnostics_state_formats_home_relative_log_path() {
         let state = DiagnosticsState {
-            info: DiagnosticInfo::with_path(
-                PathBuf::from(
-                    "/Users/alice/Library/Application Support/maple-agent-prod/store-v1/logs/maple-agent.log",
-                ),
+            info: DiagnosticInfo::with_store_paths(
+                StorePaths::new(PathBuf::from(
+                    "/Users/alice/Library/Application Support/maple-agent-prod",
+                )),
                 Some(std::path::Path::new("/Users/alice")),
-                true,
             ),
             ..DiagnosticsState::default()
         };
@@ -274,10 +295,9 @@ mod tests {
     fn about_diagnostics_missing_log_shows_inline_notice(cx: &mut TestAppContext) {
         let _locale = crate::ui::i18n::TestLocalizationGuard::enable();
         let dir = tempfile::tempdir().unwrap();
-        let missing = dir.path().join("missing/logs/maple-agent.log");
         let settings = about_settings(cx);
         settings.update(cx, |this, cx| {
-            this.diagnostics.info.log_file = missing;
+            this.diagnostics.info.store_paths = StorePaths::new(dir.path());
             this.show_diagnostic_log(cx);
             assert!(this.diagnostics.revealing);
         });
@@ -303,5 +323,102 @@ mod tests {
                 ]
             );
         });
+    }
+
+    #[gpui::test]
+    fn focused_diagnostic_buttons_activate_once_and_respect_button_focus_under_vim(
+        cx: &mut TestAppContext,
+    ) {
+        let _locale = crate::ui::i18n::TestLocalizationGuard::enable();
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        for vim_enabled in [false, true] {
+            cx.update(|app| {
+                let _ = crate::shortcuts::ShortcutRuntime::bootstrap(
+                    &crate::shortcuts::ShortcutOverrides::default(),
+                    app,
+                );
+            });
+            let backend = std::sync::Arc::new(
+                crate::backend::AgentBackend::for_test(
+                    "http://127.0.0.1:9".to_string(),
+                    String::new(),
+                )
+                .expect("backend"),
+            );
+            let app_settings = crate::settings::AppSettings {
+                application_vim_enabled: vim_enabled,
+                ..Default::default()
+            };
+            let missing_root = dir.path().join(format!("missing-{vim_enabled}"));
+            let (settings, cx) = cx.add_window_view(|_, cx| {
+                let mut screen = SettingsScreen::new(
+                    backend.clone(),
+                    backend,
+                    "user".to_string(),
+                    app_settings,
+                    crate::shortcuts::ShortcutSnapshot {
+                        generation: 1,
+                        rows: Vec::new(),
+                        last_error: None,
+                        compatibility_warning: None,
+                    },
+                    Section::About,
+                    cx,
+                );
+                screen.diagnostics.info.store_paths = StorePaths::new(missing_root);
+                screen
+            });
+            cx.run_until_parked();
+            settings.update_in(cx, |this, window, cx| {
+                window.focus(&this.application_focus, cx);
+            });
+            cx.run_until_parked();
+
+            // Tab until Copy details button has keyboard focus.
+            for _ in 0..40 {
+                let focused = cx.update(|window, app| window.focused(app));
+                if focused.is_some_and(|handle| handle.tab_index == COPY_DETAILS_TAB_INDEX) {
+                    break;
+                }
+                cx.simulate_keystrokes("tab");
+            }
+            assert_eq!(
+                cx.update(|window, app| window.focused(app).map(|handle| handle.tab_index)),
+                Some(COPY_DETAILS_TAB_INDEX),
+                "Tab reaches Copy details (vim={vim_enabled})"
+            );
+
+            for (expected, key) in [(1, "enter"), (2, "space")] {
+                press_and_release(key, cx);
+                settings.read_with(cx, |this, _| {
+                    assert_eq!(
+                        this.diagnostics.copy_generation, expected,
+                        "{key} should fire Copy details exactly once (vim={vim_enabled})"
+                    );
+                });
+            }
+
+            // Tab to Show log file; even when Application Vim's semantic target
+            // is still CopyDetails, Enter and Space activate Show log file, not Copy details.
+            cx.simulate_keystrokes("tab");
+            assert_eq!(
+                cx.update(|window, app| window.focused(app).map(|handle| handle.tab_index)),
+                Some(SHOW_LOG_TAB_INDEX),
+                "Tab reaches Show log file (vim={vim_enabled})"
+            );
+            press_and_release("enter", cx);
+            settings.read_with(cx, |this, _| {
+                assert_eq!(
+                    this.diagnostics.copy_generation, 2,
+                    "Enter on focused Show log file must not trigger Copy details (vim={vim_enabled})"
+                );
+                assert_eq!(
+                    this.diagnostics.notice,
+                    Some(UiText::key("settings-diagnostics-log-missing")),
+                    "Enter on focused Show log file should run Show log file (vim={vim_enabled})"
+                );
+            });
+        }
     }
 }
