@@ -14,6 +14,7 @@ import { Check, Copy, ChevronDown, ChevronRight, Brain, FileText } from "lucide-
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "./ui/dialog";
 import { openExternalUrlWithConfirmation } from "@/utils/openUrl";
 import { estimateThinkingSeconds } from "@/services/chatToolPresentation";
+import type { ToolActivityStatus } from "@/services/toolPresentation";
 import { cn } from "@/utils/utils";
 
 async function copyToClipboard(text: string) {
@@ -39,10 +40,29 @@ export interface ThinkingBlockProps {
   content: string;
   isThinking: boolean;
   duration?: number;
+  status?: ToolActivityStatus;
+  expanded?: boolean;
+  onExpandedChange?: (expanded: boolean) => void;
 }
 
-export function ThinkingBlock({ content, isThinking, duration }: ThinkingBlockProps) {
-  const [isExpanded, setIsExpanded] = useState(false);
+export function ThinkingBlock({
+  content,
+  isThinking,
+  duration,
+  status,
+  expanded,
+  onExpandedChange
+}: ThinkingBlockProps) {
+  const [uncontrolledExpanded, setUncontrolledExpanded] = useState(false);
+  const isExpanded = expanded ?? uncontrolledExpanded;
+
+  const handleToggle = () => {
+    const next = !isExpanded;
+    if (expanded === undefined) {
+      setUncontrolledExpanded(next);
+    }
+    onExpandedChange?.(next);
+  };
 
   // Use the reported duration when available, otherwise estimate completed thoughts by word count.
   const displayDuration = useMemo(() => {
@@ -51,22 +71,39 @@ export function ThinkingBlock({ content, isThinking, duration }: ThinkingBlockPr
   }, [content, duration]);
 
   const durationUnit = displayDuration === 1 ? "second" : "seconds";
+  const failed = !isThinking && status === "error";
+  const incomplete = !isThinking && status === "incomplete";
 
   return (
     <div className="my-2">
       <button
         type="button"
-        onClick={() => setIsExpanded(!isExpanded)}
+        onClick={handleToggle}
         className="flex max-w-full items-center gap-2 rounded-lg py-1.5 pl-0.5 pr-2 text-left transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         aria-expanded={isExpanded}
       >
         <span className="flex w-[22px] shrink-0 items-center justify-center">
-          <Brain className="h-4 w-4 text-muted-foreground" />
+          <Brain
+            className={cn(
+              "h-4 w-4 text-muted-foreground",
+              failed && "text-[hsl(var(--maple-error-foreground))]",
+              incomplete && "text-[hsl(var(--maple-warning-foreground))]"
+            )}
+          />
         </span>
         <span className="flex min-w-0 items-center gap-1.5">
           <span className="min-w-0 text-sm font-medium text-muted-foreground">
             {isThinking ? <ThinkingShimmer /> : `Thought for ${displayDuration} ${durationUnit}`}
           </span>
+          {failed ? (
+            <span className="shrink-0 text-xs font-normal text-[hsl(var(--maple-error-foreground))]">
+              Failed
+            </span>
+          ) : incomplete ? (
+            <span className="shrink-0 text-xs font-normal text-[hsl(var(--maple-warning-foreground))]">
+              Incomplete
+            </span>
+          ) : null}
           <span className="shrink-0 text-muted-foreground" aria-hidden="true">
             {isExpanded ? (
               <ChevronDown className="h-3.5 w-3.5" />

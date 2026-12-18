@@ -238,3 +238,10 @@ export function chatWebSearchStatus(status: string | undefined): ToolActivitySta
   if (status === "incomplete") return "incomplete";
   return "error";
 }
+
+export function chatReasoningStatus(status: string | undefined): ToolActivityStatus {
+  if (status === "in_progress" || status === "streaming") return "active";
+  if (status === "error" || status === "failed") return "error";
+  if (status === "incomplete") return "incomplete";
+  return "completed";
+}

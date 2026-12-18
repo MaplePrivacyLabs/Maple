@@ -224,4 +224,96 @@ describe("segmentAssistantItems", () => {
       shimmer: true
     });
   });
+
+  test("preserves canceled and failed reasoning statuses on the step and chunk", () => {
+    const canceledItems: AssistantTimelineItemLike[] = [
+      {
+        id: "tc1",
+        type: "tool_call",
+        call_id: "c1",
+        name: "web_search",
+        arguments: '{"query":"maple"}',
+        status: "completed"
+      },
+      { id: "to1", type: "tool_output", call_id: "c1", output: "done", status: "completed" },
+      {
+        id: "r2",
+        type: "reasoning",
+        status: "incomplete",
+        content: [{ type: "reasoning_text", text: "Stopped mid-thought." }]
+      }
+    ];
+    const canceledMaps = mapsFor(canceledItems);
+    const [canceledChunk] = segmentAssistantItems(
+      canceledItems,
+      canceledMaps.calls,
+      canceledMaps.outputs
+    );
+    if (canceledChunk.kind !== "activity") throw new Error("expected activity chunk");
+    expect(canceledChunk.isActive).toBe(false);
+    expect(canceledChunk.hasIncomplete).toBe(true);
+    expect(canceledChunk.hasError).toBe(false);
+    expect(canceledChunk.steps[1].status).toBe("incomplete");
+
+    const failedItems: AssistantTimelineItemLike[] = [
+      {
+        id: "r1",
+        type: "reasoning",
+        status: "error",
+        content: [{ type: "reasoning_text", text: "Interrupted by error." }]
+      }
+    ];
+    const failedMaps = mapsFor(failedItems);
+    const [failedChunk] = segmentAssistantItems(failedItems, failedMaps.calls, failedMaps.outputs);
+    if (failedChunk.kind !== "activity") throw new Error("expected activity chunk");
+    expect(failedChunk.isActive).toBe(false);
+    expect(failedChunk.hasError).toBe(true);
+    expect(failedChunk.steps[0].status).toBe("error");
+  });
+
+  test("does not split activity chunks on completed messages with only non-renderable parts", () => {
+    const items: AssistantTimelineItemLike[] = [
+      {
+        id: "r1",
+        type: "reasoning",
+        status: "completed",
+        content: [{ type: "reasoning_text", text: "First thought" }]
+      },
+      {
+        id: "empty-text-msg",
+        type: "message",
+        role: "assistant",
+        status: "completed",
+        content: [
+          { type: "output_text", text: "" },
+          { type: "input_image", image_url: "" },
+          { type: "refusal", refusal: "ignored" }
+        ]
+      },
+      {
+        id: "tc1",
+        type: "tool_call",
+        call_id: "c1",
+        name: "web_search",
+        arguments: '{"query":"maple"}',
+        status: "completed"
+      },
+      { id: "to1", type: "tool_output", call_id: "c1", output: "ok", status: "completed" },
+      {
+        id: "canceled-msg",
+        type: "message",
+        role: "assistant",
+        status: "incomplete",
+        content: [{ type: "output_text", text: "" }]
+      }
+    ];
+
+    const { calls, outputs } = mapsFor(items);
+    const segments = segmentAssistantItems(items, calls, outputs);
+
+    expect(segments.map((segment) => segment.kind)).toEqual(["activity", "message"]);
+    if (segments[0].kind !== "activity") throw new Error("expected activity chunk");
+    expect(segments[0].steps).toHaveLength(2);
+    expect(segments[1].id).toBe("canceled-msg");
+  });
 });

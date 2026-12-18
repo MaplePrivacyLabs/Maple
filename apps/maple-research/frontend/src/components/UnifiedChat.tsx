@@ -51,7 +51,7 @@ import {
 } from "@/utils/documentUpload";
 import { useOpenAI } from "@/ai/useOpenAi";
 import { DEFAULT_MODEL_ID, getInitialWebSearchEnabled } from "@/state/LocalStateContext";
-import { Markdown, ThinkingBlock } from "@/components/markdown";
+import { Markdown } from "@/components/markdown";
 import {
   CHAT_COMPOSER_TEXTAREA_CLASS,
   ChatAssistantPendingTurn,
@@ -75,7 +75,7 @@ import {
 } from "@/services/chatCompaction";
 import { readChatCompactions } from "@/services/chatCompactionApi";
 import { ChatActivityGroup } from "@/components/chat/ChatActivityGroup";
-import { segmentAssistantItems } from "@/services/chatActivityChunks";
+import { isVisibleAssistantMessage, segmentAssistantItems } from "@/services/chatActivityChunks";
 import {
   continueChatComposerList,
   continueChatComposerListBeforeInput
@@ -1180,20 +1180,6 @@ const MessageList = memo(
 
       for (const segment of segments) {
         if (segment.kind === "activity") {
-          if (segment.steps.length === 1 && segment.steps[0].kind === "thinking") {
-            const thought = segment.steps[0];
-            renderedItems.push(
-              <div
-                key={thought.id}
-                data-history-anchor-ids={segment.anchorIds.join(" ")}
-                className="mb-1"
-              >
-                <ThinkingBlock content={thought.content} isThinking={thought.isThinking} />
-              </div>
-            );
-            continue;
-          }
-
           renderedItems.push(<ChatActivityGroup key={segment.id} chunk={segment} />);
           continue;
         }
@@ -1323,11 +1309,7 @@ const MessageList = memo(
           if (group.type === "assistant") {
             const hasContent = group.items.some((item) => {
               if (item.type === "message") {
-                const msg = item as unknown as ExtendedMessage;
-                return (
-                  msg.role === "assistant" &&
-                  (msg.content?.length > 0 || msg.status === "in_progress")
-                );
+                return isVisibleAssistantMessage(item as unknown as ExtendedMessage);
               }
               return true; // reasoning, tool calls always count
             });

@@ -13,7 +13,7 @@ import {
   Wrench
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import { Markdown, ThinkingShimmer } from "@/components/markdown";
+import { Markdown, ThinkingBlock, ThinkingShimmer } from "@/components/markdown";
 import {
   summarizeActivityChunk,
   type ChatActivityChunk,
@@ -144,15 +144,31 @@ function StepRailRow({
 function ThinkingStepRow({
   step,
   hasAbove,
-  hasBelow
+  hasBelow,
+  isOpen,
+  onToggle
 }: {
   step: ChatActivityThinkingStep;
   hasAbove: boolean;
   hasBelow: boolean;
+  isOpen: boolean;
+  onToggle: () => void;
 }) {
-  const [isOpen, setIsOpen] = useState(false);
   const hasText = Boolean(step.content.trim());
   const label = step.isThinking ? "Thinking" : `Thought for ${step.estimatedSeconds}s`;
+  const failed = step.status === "error";
+  const incomplete = step.status === "incomplete";
+  const accessibleLabel = failed ? `${label}, Failed` : incomplete ? `${label}, Incomplete` : label;
+
+  const statusBadge = failed ? (
+    <span className="shrink-0 text-xs font-normal text-[hsl(var(--maple-error-foreground))]">
+      Failed
+    </span>
+  ) : incomplete ? (
+    <span className="shrink-0 text-xs font-normal text-[hsl(var(--maple-warning-foreground))]">
+      Incomplete
+    </span>
+  ) : null;
 
   if (!hasText) {
     return (
@@ -162,8 +178,12 @@ function ThinkingStepRow({
         hasAbove={hasAbove}
         hasBelow={hasBelow}
         header={
-          <div className="-ml-1.5 flex min-h-[24px] max-w-full items-center gap-1.5 rounded-md px-1.5 text-sm font-medium text-muted-foreground">
+          <div
+            aria-label={accessibleLabel}
+            className="-ml-1.5 flex min-h-[24px] max-w-full items-center gap-1.5 rounded-md px-1.5 text-sm font-medium text-muted-foreground"
+          >
             {step.isThinking ? <ThinkingShimmer /> : <span>{label}</span>}
+            {statusBadge}
           </div>
         }
       />
@@ -179,13 +199,15 @@ function ThinkingStepRow({
       header={
         <button
           type="button"
-          onClick={() => setIsOpen((open) => !open)}
+          onClick={onToggle}
           aria-expanded={isOpen}
+          aria-label={accessibleLabel}
           className="-ml-1.5 flex min-h-[24px] max-w-full items-center gap-1.5 rounded-md px-1.5 text-left text-sm font-medium text-foreground transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <span className={cn("truncate", step.isThinking && "text-muted-foreground")}>
             {step.isThinking ? <ThinkingShimmer /> : label}
           </span>
+          {statusBadge}
           <ChevronRight
             aria-hidden="true"
             className={cn(
@@ -300,6 +322,47 @@ function ToolStepRow({
   );
 }
 
+function liveStatusAnnouncement(
+  chunk: ChatActivityChunk,
+  stepCountLabel: string,
+  summaryText: string,
+  isStandaloneThinking: boolean
+): string {
+  if (isStandaloneThinking) {
+    const thought = chunk.steps[0] as ChatActivityThinkingStep;
+    if (thought.isThinking) return "Thinking";
+    const unit = thought.estimatedSeconds === 1 ? "second" : "seconds";
+    const base = `Thought for ${thought.estimatedSeconds} ${unit}`;
+    if (thought.status === "error") return `${base}, Failed`;
+    if (thought.status === "incomplete") return `${base}, Incomplete`;
+    return base;
+  }
+
+  if (chunk.isActive) {
+    let activeStep: ChatActivityStep | undefined;
+    for (let i = chunk.steps.length - 1; i >= 0; i--) {
+      if (chunk.steps[i].status === "active") {
+        activeStep = chunk.steps[i];
+        break;
+      }
+    }
+    if (activeStep?.kind === "tool") {
+      return `${toolKindLabel(activeStep.toolKind)}: ${activeStep.title}, In progress`;
+    }
+    if (activeStep?.kind === "thinking") {
+      return "Thinking";
+    }
+  }
+
+  const parts = [stepCountLabel];
+  if (summaryText) parts.push(summaryText);
+  if (chunk.isActive) parts.push("In progress");
+  else if (chunk.hasError) parts.push("Failed");
+  else if (chunk.hasIncomplete) parts.push("Incomplete");
+  else parts.push("Completed");
+  return parts.join(", ");
+}
+
 export function ChatActivityGroup({
   chunk,
   defaultExpanded = false
@@ -307,9 +370,60 @@ export function ChatActivityGroup({
   chunk: ChatActivityChunk;
   defaultExpanded?: boolean;
 }) {
+  const isStandaloneThinking = chunk.steps.length === 1 && chunk.steps[0].kind === "thinking";
   const [isExpanded, setIsExpanded] = useState(defaultExpanded);
+  const [expandedThinkingIds, setExpandedThinkingIds] = useState<ReadonlySet<string>>(() =>
+    defaultExpanded && isStandaloneThinking ? new Set([chunk.steps[0].id]) : new Set()
+  );
+
+  const toggleThinkingStep = (stepId: string) => {
+    setExpandedThinkingIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(stepId)) next.delete(stepId);
+      else next.add(stepId);
+      return next;
+    });
+  };
+
+  const handleStandaloneThinkingExpandedChange = (stepId: string, nextOpen: boolean) => {
+    setExpandedThinkingIds((prev) => {
+      const next = new Set(prev);
+      if (nextOpen) next.add(stepId);
+      else next.delete(stepId);
+      return next;
+    });
+    // Preserve reading state if a tool call subsequently promotes this chunk into a grouped rail.
+    setIsExpanded(nextOpen);
+  };
+
   const stepCountLabel = `${chunk.steps.length} ${chunk.steps.length === 1 ? "step" : "steps"}`;
   const summary = summarizeActivityChunk(chunk);
+  const liveAnnouncement = liveStatusAnnouncement(
+    chunk,
+    stepCountLabel,
+    summary.text,
+    isStandaloneThinking
+  );
+
+  if (isStandaloneThinking) {
+    const thought = chunk.steps[0] as ChatActivityThinkingStep;
+    return (
+      <div data-history-anchor-ids={chunk.anchorIds.join(" ")} className="mb-1">
+        <span className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+          {liveAnnouncement}
+        </span>
+        <ThinkingBlock
+          content={thought.content}
+          isThinking={thought.isThinking}
+          status={thought.status}
+          expanded={expandedThinkingIds.has(thought.id)}
+          onExpandedChange={(nextOpen) =>
+            handleStandaloneThinkingExpandedChange(thought.id, nextOpen)
+          }
+        />
+      </div>
+    );
+  }
 
   const ariaLabelParts = [stepCountLabel];
   if (summary.text) ariaLabelParts.push(summary.text);
@@ -319,6 +433,10 @@ export function ChatActivityGroup({
 
   return (
     <div data-history-anchor-ids={chunk.anchorIds.join(" ")} className="my-1">
+      <span className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {liveAnnouncement}
+      </span>
+
       <button
         type="button"
         onClick={() => setIsExpanded((open) => !open)}
@@ -380,6 +498,8 @@ export function ChatActivityGroup({
                   step={step}
                   hasAbove={hasAbove}
                   hasBelow={hasBelow}
+                  isOpen={expandedThinkingIds.has(step.id)}
+                  onToggle={() => toggleThinkingStep(step.id)}
                 />
               );
             }

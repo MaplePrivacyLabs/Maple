@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  chatReasoningStatus,
   chatToolCallStatus,
   chatToolIconKind,
   chatToolOutputStatus,
@@ -77,6 +78,16 @@ describe("standalone Chat tool statuses", () => {
     expect(chatWebSearchStatus("completed")).toBe("completed");
     expect(chatWebSearchStatus("incomplete")).toBe("incomplete");
     expect(chatWebSearchStatus("failed")).toBe("error");
+  });
+
+  test("preserves streaming, incomplete, error, and completed reasoning states", () => {
+    expect(chatReasoningStatus("streaming")).toBe("active");
+    expect(chatReasoningStatus("in_progress")).toBe("active");
+    expect(chatReasoningStatus("incomplete")).toBe("incomplete");
+    expect(chatReasoningStatus("error")).toBe("error");
+    expect(chatReasoningStatus("failed")).toBe("error");
+    expect(chatReasoningStatus("completed")).toBe("completed");
+    expect(chatReasoningStatus(undefined)).toBe("completed");
   });
 });
 

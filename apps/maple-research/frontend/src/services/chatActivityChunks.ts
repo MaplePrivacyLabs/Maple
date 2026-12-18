@@ -1,4 +1,5 @@
 import {
+  chatReasoningStatus,
   chatToolCallStatus,
   chatToolIconKind,
   chatToolOutputStatus,
@@ -66,7 +67,7 @@ export type ChatActivityThinkingStep = {
   content: string;
   isThinking: boolean;
   estimatedSeconds: number;
-  status: "active" | "completed";
+  status: ToolActivityStatus;
 };
 
 export type ChatActivityToolStep = {
@@ -113,10 +114,33 @@ export type ChatActivityChunkSummary = {
   shimmer: boolean;
 };
 
-function isVisibleAssistantMessage(item: ActivityAssistantMessageItemLike): boolean {
+function isRenderableAssistantPart(part: unknown): boolean {
+  if (!part || typeof part !== "object") return false;
+  const candidate = part as { type?: unknown; text?: unknown; image_url?: unknown };
+  if (
+    (candidate.type === "input_text" ||
+      candidate.type === "output_text" ||
+      candidate.type === "text") &&
+    typeof candidate.text === "string" &&
+    candidate.text.length > 0
+  ) {
+    return true;
+  }
+  if (
+    candidate.type === "input_image" &&
+    typeof candidate.image_url === "string" &&
+    candidate.image_url.length > 0
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function isVisibleAssistantMessage(item: ActivityAssistantMessageItemLike): boolean {
   if (item.role !== "assistant") return false;
-  const hasContent = Array.isArray(item.content) && item.content.length > 0;
-  return hasContent || item.status === "in_progress" || item.status === "incomplete";
+  const hasRenderableContent =
+    Array.isArray(item.content) && item.content.some(isRenderableAssistantPart);
+  return hasRenderableContent || item.status === "in_progress" || item.status === "incomplete";
 }
 
 function finalizeChunk(steps: ChatActivityStep[], anchorIds: string[]): ChatActivityChunk {
@@ -196,7 +220,8 @@ export function segmentAssistantItems<TItem extends AssistantTimelineItemLike>(
         .filter((contentItem) => contentItem.type === "reasoning_text")
         .map((contentItem) => contentItem.text ?? "")
         .join("");
-      const isThinking = reasoning.status === "in_progress" || reasoning.status === "streaming";
+      const status = chatReasoningStatus(reasoning.status);
+      const isThinking = status === "active";
       const step: ChatActivityThinkingStep = {
         kind: "thinking",
         id: reasoning.id,
@@ -205,7 +230,7 @@ export function segmentAssistantItems<TItem extends AssistantTimelineItemLike>(
         content: text,
         isThinking,
         estimatedSeconds: estimateThinkingSeconds(text),
-        status: isThinking ? "active" : "completed"
+        status
       };
       currentSteps.push(step);
       currentAnchorIds.push(reasoning.id);
