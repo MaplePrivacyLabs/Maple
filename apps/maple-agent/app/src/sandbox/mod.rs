@@ -3107,8 +3107,10 @@ systemctl is-active --quiet maple-sandbox-desktop.service
 systemctl is-active --quiet maple-work-host.service
 MAIN_PID="$(systemctl show -p MainPID --value maple-work-host.service)"
 test "$MAIN_PID" -gt 1
-python3 - "$MAIN_PID" <<'PY'
-import os, subprocess, sys
+# `maple-agent` hardens itself with PR_SET_DUMPABLE=0, so reading its
+# `/proc/$MAIN_PID/environ` requires root (`sudo`).
+sudo python3 - "$MAIN_PID" <<'PY'
+import os, shutil, subprocess, sys
 
 pid = int(sys.argv[1])
 with open(f"/proc/{pid}/environ", "rb") as f:
@@ -3129,14 +3131,34 @@ assert get("XDG_RUNTIME_DIR") == "/run/maple-work-host", f"bad XDG_RUNTIME_DIR: 
 assert get("FONTCONFIG_FILE"), "missing FONTCONFIG_FILE"
 assert b"LD_LIBRARY_PATH" not in env, f"LD_LIBRARY_PATH leaked: {get('LD_LIBRARY_PATH')!r}"
 assert b"WAYLAND_DISPLAY" not in env, f"WAYLAND_DISPLAY leaked: {get('WAYLAND_DISPLAY')!r}"
+assert shutil.which("chromium", path=get("PATH")), f"chromium missing from host PATH: {get('PATH')!r}"
 
 probe_env = {
     "DISPLAY": get("DISPLAY"),
     "XAUTHORITY": get("XAUTHORITY"),
+    "DBUS_SESSION_BUS_ADDRESS": get("DBUS_SESSION_BUS_ADDRESS"),
     "PATH": get("PATH"),
 }
 subprocess.run(["xdpyinfo"], env=probe_env, check=True, stdout=subprocess.DEVNULL)
-print(f"desktop-ok pid={pid} display={get('DISPLAY')} dbus={get('DBUS_SESSION_BUS_ADDRESS')}")
+a11y = subprocess.run(
+    [
+        "sudo", "-u", "sandbox", "env",
+        f"DISPLAY={get('DISPLAY')}",
+        f"XAUTHORITY={get('XAUTHORITY')}",
+        f"DBUS_SESSION_BUS_ADDRESS={get('DBUS_SESSION_BUS_ADDRESS')}",
+        f"PATH={get('PATH')}",
+        "dbus-send", "--session", "--dest=org.a11y.Bus", "--type=method_call",
+        "--print-reply", "/org/a11y/bus", "org.a11y.Bus.GetAddress",
+    ],
+    check=True,
+    capture_output=True,
+    text=True,
+)
+assert "unix:" in a11y.stdout, f"unexpected AT-SPI GetAddress output: {a11y.stdout!r}"
+print(
+    f"desktop-ok pid={pid} display={get('DISPLAY')} dbus={get('DBUS_SESSION_BUS_ADDRESS')} "
+    f"chromium={shutil.which('chromium', path=get('PATH'))} import={shutil.which('import', path=get('PATH'))}"
+)
 PY
 "#;
 
