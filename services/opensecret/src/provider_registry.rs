@@ -7,13 +7,12 @@
 use crate::model_config::{
     DECISION_LARGE_MODEL_ID, DECISION_MEDIUM_MODEL_ID, DECISION_SMALL_MODEL_ID,
     DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
-    DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID, GLM_5_3_FLASH_MODEL_ID,
-    GLM_5_3_MODEL_ID, GPT_OSS_120B_MODEL_ID, INKLING_2_SMALL_MODEL_ID,
-    INKLING_2_SMALL_UNCENSORED_MODEL_ID, KIMI_K3_1_PRO_MODEL_ID,
+    DEEPSEEK_V4_1_FLASH_MODEL_ID, GLM_5_3_FLASH_MODEL_ID, GLM_5_3_MODEL_ID, GPT_OSS_120B_MODEL_ID,
+    INKLING_2_SMALL_MODEL_ID, INKLING_2_SMALL_UNCENSORED_MODEL_ID, KIMI_K3_1_PRO_MODEL_ID,
 };
 
 pub(crate) const SHADOW_ROUTING_POLICY_VERSION: &str = "routing-v2-weighted-v8";
-pub(crate) const MAPLE_ROUTING_POLICY_VERSION: &str = "routing-v2-maple-instances-v17";
+pub(crate) const MAPLE_ROUTING_POLICY_VERSION: &str = "routing-v2-maple-instances-v18";
 
 /// A backend-owned dedicated inference deployment. Its identity is internal to
 /// routing; customer pricing and accounting continue to use the Maple family.
@@ -336,16 +335,10 @@ pub(crate) static STOCK_REPLICA_TEST_REGISTRY: ProviderRegistry = ProviderRegist
     decision_models: &[],
 };
 
-// A distinct checkpoint has a distinct identity at every boundary. Stock
-// DeepSeek providers are not fallbacks for uncensored models.
-const DEEPSEEK_V4_1_FLASH_UNCENSORED_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
-    provider: ProviderId::Maple(MapleInstanceId::I01),
-    provider_model_id: DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
-    response_model_id: DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
-    weight: 100,
-    enabled: true,
-}];
-
+// Legacy `deepseek-v4-1-flash-1017-uncensored` is retired and transparently
+// aliased to `deepseek-v4-1-flash-1214-uncensored` (i04), draining i01 to 0/0
+// ahead of Phase 6 cross-host rotation. `MapleInstanceId::I01` remains in
+// `PROVIDERS` and `maple_inference.rs` so i01 can be re-pinned in place.
 // Dedicated hardened Gen-2 single-use DEP4 guest i04 serves Ben's
 // DeepSeek V4.1 Flash 1214 Uncensored and nothing else.
 const DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_ROUTES: &[ModelRouteSpec] = &[ModelRouteSpec {
@@ -453,10 +446,6 @@ const COMPLETION_MODELS: &[CompletionModelSpec] = &[
     ),
     completion_model(DEEPSEEK_V4_1_FLASH_MODEL_ID, DEEPSEEK_V4_1_FLASH_ROUTES),
     completion_model(
-        DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
-        DEEPSEEK_V4_1_FLASH_UNCENSORED_ROUTES,
-    ),
-    completion_model(
         DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
         DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_ROUTES,
     ),
@@ -506,32 +495,32 @@ pub(crate) static PROVIDER_REGISTRY: ProviderRegistry = ProviderRegistry {
 mod tests {
     use super::*;
     use crate::model_config::{
-        enabled_api_completion_model_ids, AUTO_POWERFUL_MODEL_ID, AUTO_QUICK_MODEL_ID,
+        enabled_routable_completion_model_ids, AUTO_POWERFUL_MODEL_ID, AUTO_QUICK_MODEL_ID,
+        DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
     };
     use std::collections::BTreeSet;
 
     #[test]
-    fn uncensored_model_is_distinct_and_has_only_i01_without_stock_fallback() {
-        let derivative = PROVIDER_REGISTRY
+    fn retired_1017_uncensored_has_no_route_and_i01_is_fully_drained() {
+        assert!(PROVIDER_REGISTRY
             .completion_model(DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID)
-            .unwrap();
-        assert_eq!(derivative.routes.len(), 1);
-        let route = derivative.routes[0];
-        assert_eq!(route.provider, ProviderId::Maple(MapleInstanceId::I01));
-        assert_eq!(
-            route.provider_model_id,
-            DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID
-        );
-        assert_eq!(
-            route.response_model_id,
-            DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID
-        );
+            .is_none());
+        let i01 = ProviderId::Maple(MapleInstanceId::I01);
+        for model in PROVIDER_REGISTRY.completion_models() {
+            assert!(
+                model.routes.iter().all(|route| route.provider != i01),
+                "drained i01 must not receive routes for {}",
+                model.public_model_id
+            );
+        }
+        // i01 remains registered in PROVIDERS so it can be re-pinned cleanly in place.
+        assert!(PROVIDER_REGISTRY.provider(i01).is_some());
         for route in PROVIDER_REGISTRY
             .completion_model(DEEPSEEK_V4_1_FLASH_MODEL_ID)
             .unwrap()
             .routes
         {
-            assert_ne!(route.provider, ProviderId::Maple(MapleInstanceId::I01));
+            assert_ne!(route.provider, i01);
             assert_eq!(route.provider_model_id, DEEPSEEK_V4_1_FLASH_MODEL_ID);
         }
     }
@@ -724,7 +713,6 @@ mod tests {
                 GLM_5_3_FLASH_MODEL_ID,
                 DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
                 DEEPSEEK_V4_1_FLASH_MODEL_ID,
-                DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
                 DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
                 "llama3-3-70b",
                 "gpt-oss-safeguard-120b",
@@ -733,8 +721,8 @@ mod tests {
     }
 
     #[test]
-    fn registry_covers_exactly_enabled_api_completion_models() {
-        let expected = enabled_api_completion_model_ids().collect::<BTreeSet<_>>();
+    fn registry_covers_exactly_enabled_routable_completion_models() {
+        let expected = enabled_routable_completion_model_ids().collect::<BTreeSet<_>>();
         let registered = PROVIDER_REGISTRY
             .completion_models()
             .iter()
@@ -823,12 +811,6 @@ mod tests {
                     ProviderId::Tinfoil,
                     DEEPSEEK_V4_1_FLASH_MODEL_ID,
                     DEEPSEEK_V4_1_FLASH_MODEL_ID
-                ),
-                (
-                    DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
-                    ProviderId::Maple(MapleInstanceId::I01),
-                    DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
-                    DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID
                 ),
                 (
                     DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,

@@ -16,7 +16,7 @@ static TEST_USER_AUTH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_n
 fn chat_model() -> String {
     env::var("OPENSECRET_TEST_CHAT_MODEL")
         .or_else(|_| env::var("VITE_TEST_CHAT_MODEL"))
-        .unwrap_or_else(|_| "deepseek-v4-1-flash".to_string())
+        .unwrap_or_else(|_| "deepseek-v4-1-flash-1214".to_string())
 }
 
 fn reasoning_model() -> String {

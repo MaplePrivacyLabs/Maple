@@ -3186,13 +3186,22 @@ mod tests {
                 Err(ApiError::BadRequest)
             ));
         }
-        let uncensored = crate::model_config::DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID;
+        let uncensored_1017 = crate::model_config::DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID;
+        let uncensored_1214 = crate::model_config::DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID;
         assert_eq!(
-            resolve_responses_model(uncensored, "tinfoil", ModelPlan::Paid).unwrap(),
-            uncensored
+            resolve_responses_model(uncensored_1017, "tinfoil", ModelPlan::Paid).unwrap(),
+            uncensored_1214
         );
         assert!(matches!(
-            resolve_responses_model(uncensored, "tinfoil", ModelPlan::Free),
+            resolve_responses_model(uncensored_1017, "tinfoil", ModelPlan::Free),
+            Err(ApiError::ModelNotAvailableOnPlan)
+        ));
+        assert_eq!(
+            resolve_responses_model(uncensored_1214, "tinfoil", ModelPlan::Paid).unwrap(),
+            uncensored_1214
+        );
+        assert!(matches!(
+            resolve_responses_model(uncensored_1214, "tinfoil", ModelPlan::Free),
             Err(ApiError::ModelNotAvailableOnPlan)
         ));
         // A longer unknown name is not a public model, whatever it starts with.
@@ -3242,11 +3251,11 @@ mod tests {
         ));
         assert_eq!(
             resolve_responses_model("deepseek-v4-1-flash", "tinfoil", ModelPlan::Free).unwrap(),
-            "deepseek-v4-1-flash"
+            crate::model_config::DEEPSEEK_V4_1_FLASH_1214_MODEL_ID
         );
         assert_eq!(
             resolve_responses_model("deepseek-v4-1-flash", "tinfoil", ModelPlan::Paid).unwrap(),
-            "deepseek-v4-1-flash"
+            crate::model_config::DEEPSEEK_V4_1_FLASH_1214_MODEL_ID
         );
         for retired_free in ["gpt-oss-120b", "llama3-3-70b"] {
             assert!(matches!(
@@ -3261,15 +3270,16 @@ mod tests {
     }
 
     #[test]
-    fn canonical_deepseek_responses_resolution_has_no_versioned_alias() {
-        let model = crate::model_config::DEEPSEEK_V4_1_FLASH_MODEL_ID;
+    fn retired_1017_deepseek_responses_resolution_aliases_to_1214_without_versioned_alias() {
+        let retired = crate::model_config::DEEPSEEK_V4_1_FLASH_MODEL_ID;
+        let replacement = crate::model_config::DEEPSEEK_V4_1_FLASH_1214_MODEL_ID;
         assert_eq!(
-            resolve_responses_model(model, "tinfoil", ModelPlan::Paid).unwrap(),
-            model
+            resolve_responses_model(retired, "tinfoil", ModelPlan::Paid).unwrap(),
+            replacement
         );
         assert_eq!(
-            resolve_responses_model(model, "tinfoil", ModelPlan::Free).unwrap(),
-            model
+            resolve_responses_model(retired, "tinfoil", ModelPlan::Free).unwrap(),
+            replacement
         );
         assert!(matches!(
             resolve_responses_model("deepseek-v4-1-flash-1017", "tinfoil", ModelPlan::Paid),
@@ -3332,7 +3342,16 @@ mod tests {
     fn test_resolve_responses_model_allows_free_model() {
         assert_eq!(
             resolve_responses_model("deepseek-v4-1-flash", "tinfoil", ModelPlan::Free).unwrap(),
-            "deepseek-v4-1-flash"
+            crate::model_config::DEEPSEEK_V4_1_FLASH_1214_MODEL_ID
+        );
+        assert_eq!(
+            resolve_responses_model(
+                crate::model_config::DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
+                "tinfoil",
+                ModelPlan::Free
+            )
+            .unwrap(),
+            crate::model_config::DEEPSEEK_V4_1_FLASH_1214_MODEL_ID
         );
     }
 
