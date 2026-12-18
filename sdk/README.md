@@ -328,17 +328,22 @@ its `x-opensecret-error-code`.
 
 ### Release evidence
 
-Release evidence is report-only. The TypeScript SDK ships separate Development and
-Production approval keys and each environment’s published bundle. Lookup and
-verified caches include the local environment; neither key falls back to the other.
-Official policies (any `pcrConfig` without `staticAllowlist`) always run release
-verification. A deployment that does not run official Maple releases can instead
-pass `pcrConfig.staticAllowlist` with the PCR0 hashes of its own enclaves. The
-SDK then trusts only those hashes, never fetches the signed PCR history, and
-skips Maple release verification, so sessions make no release-bundle requests
-and log no release-evidence results. A static allowlist cannot be combined with
-`environment`, `pcr0Values`, `pcr0DevValues`, `remoteAttestationUrls`, or a
-`remoteAttestation` value other than `false`.
+Release evidence decides first. The TypeScript SDK ships separate Development and
+Production approval keys and each environment’s published bundle. A session waits
+for the release check, and only a failed check falls back to the signed PCR0 roots
+and history, which then decide whether the session opens; a session that opens that
+way reports `outcome=fallback`. Setting `requireReleaseVerification: true` drops the
+fallback: the release check alone decides, and a failure blocks the session.
+Lookup and verified caches include the local environment; neither key validates
+the other environment's releases. Official policies (any `pcrConfig` without
+`staticAllowlist`) always run release verification. A deployment that does not
+run official Maple releases can instead pass `pcrConfig.staticAllowlist` with
+the PCR0 hashes of its own enclaves. The SDK then trusts only those hashes,
+never fetches the signed PCR history, and skips Maple release verification, so
+sessions make no release-bundle requests and log no release-evidence results. A
+static allowlist cannot be combined with `environment`, `pcr0Values`,
+`pcr0DevValues`, `remoteAttestationUrls`, or a `remoteAttestation` value other
+than `false`.
 
 ### Development
 

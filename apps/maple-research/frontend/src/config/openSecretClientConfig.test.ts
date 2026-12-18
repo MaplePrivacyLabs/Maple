@@ -29,7 +29,7 @@ afterEach(() => {
 });
 
 describe("openSecretClientConfig", () => {
-  test("identifies the host as Chat and defaults to report-only Production", () => {
+  test("identifies the host as Chat and defaults to fallback in Production", () => {
     setPcrEnv(undefined);
 
     const config = openSecretClientConfig();
@@ -39,7 +39,7 @@ describe("openSecretClientConfig", () => {
     expect(config.pcrConfig.requireReleaseVerification).toBe(false);
   });
 
-  test("keeps release verification report-only for explicit production", () => {
+  test("keeps release verification in fallback for explicit production", () => {
     setPcrEnv("production");
 
     const config = openSecretClientConfig();
@@ -48,13 +48,13 @@ describe("openSecretClientConfig", () => {
     expect(config.pcrConfig.requireReleaseVerification).toBe(false);
   });
 
-  test("enforces release verification for development", () => {
+  test("keeps release verification in fallback for development", () => {
     setPcrEnv("development");
 
     const config = openSecretClientConfig();
 
     expect(config.pcrConfig.environment).toBe("development");
-    expect(config.pcrConfig.requireReleaseVerification).toBe(true);
+    expect(config.pcrConfig.requireReleaseVerification).toBe(false);
   });
 
   test.each([

@@ -1,8 +1,9 @@
 // Release verification on Transport V2 sessions: the one-shot
-// x-maple-release-verification report, and the opt-in gate that makes a
-// session wait for verification to pass. Everything runs offline against the
-// release bundles embedded in the SDK.
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+// x-maple-release-verification report, the opt-in gate that makes a session
+// wait for verification to pass, and the fallback to the signed PCR0 roots
+// when a non-enforcing session's verification fails. Everything runs offline
+// against the release bundles embedded in the SDK.
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { TrustedRoot } from "@freedomofpress/sigstore-browser";
@@ -82,9 +83,9 @@ const UNKNOWN_RELEASE: ReleaseEvidenceObservation = { ...DEV_RELEASE, pcr0: "cd"
 
 // Only signed PCR0 roots, never the network history, so the legacy gate
 // rejects both release measurements above.
-const REPORT_ONLY_DEV_POLICY: PcrConfig = { environment: "development", remoteAttestation: false };
+const FALLBACK_DEV_POLICY: PcrConfig = { environment: "development", remoteAttestation: false };
 const ENFORCING_DEV_POLICY: PcrConfig = {
-  ...REPORT_ONLY_DEV_POLICY,
+  ...FALLBACK_DEV_POLICY,
   requireReleaseVerification: true
 };
 
@@ -167,6 +168,8 @@ interface EnclaveOptions {
   /** The enclave's authenticated measurements; the embedded Dev release by default. */
   pcrs?: AttestationDocument["pcrs"];
   observer?: Observer;
+  /** The legacy PCR0 gate; defaults to the real one. */
+  requireTrustedPcr0?: TransportV3AttestationVerificationDependencies["requireTrustedPcr0"];
   establishmentTimeoutMs?: number;
 }
 
@@ -203,7 +206,7 @@ function mockEnclave(options: EnclaveOptions) {
             isLocalDevelopmentApiUrl,
             authenticateDocument: async () => reply.document,
             parseLocalDocument: async () => reply.document,
-            requireTrustedPcr0,
+            requireTrustedPcr0: options.requireTrustedPcr0 ?? requireTrustedPcr0,
             observeReleaseEvidence: options.observer ?? offlineObserver()
           }),
         establishmentTimeoutMs: options.establishmentTimeoutMs
@@ -238,19 +241,6 @@ async function send(client: TransportV2Client, headers: TransportV2Header[] = []
   await new Response(response.body).arrayBuffer();
 }
 
-/** Lets every pending promise callback run, as a later event-loop turn would. */
-function nextTurn(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 0));
-}
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((fulfill) => {
-    resolve = fulfill;
-  });
-  return { promise, resolve };
-}
-
 describe("the release verification report", () => {
   test("reports a pass from an embedded bundle", async () => {
     const result = await offlineObserver()(DEV_RELEASE);
@@ -270,14 +260,14 @@ describe("the release verification report", () => {
   test("reports a failed bundle fetch as source=fetched with its category", async () => {
     const result = await offlineObserver({ fetchImpl: notFound })(UNKNOWN_RELEASE);
     expect(formatReleaseVerificationReport(result, "proxy", "desktop")).toBe(
-      `outcome=fail; source=fetched; reason=bundle-not-found; sdk=${SDK_LABEL}; app=proxy; platform=desktop`
+      `outcome=fallback; source=fetched; reason=bundle-not-found; sdk=${SDK_LABEL}; app=proxy; platform=desktop`
     );
   });
 
   test("reports source=none when no bundle was looked up", async () => {
     const result = await offlineObserver()({ ...DEV_RELEASE, pcr1: "" });
     expect(formatReleaseVerificationReport(result, "chat", "desktop")).toBe(
-      `outcome=fail; source=none; reason=statement-measurement-mismatch; sdk=${SDK_LABEL}; app=chat; platform=desktop`
+      `outcome=fallback; source=none; reason=statement-measurement-mismatch; sdk=${SDK_LABEL}; app=chat; platform=desktop`
     );
   });
 
@@ -286,7 +276,7 @@ describe("the release verification report", () => {
     const result = await offlineObserver()(DEV_RELEASE);
     expect(result).toMatchObject({ category: "tlog-unknown-log" });
     expect(formatReleaseVerificationReport(result, "chat", "desktop")).toBe(
-      `outcome=fail; source=embedded; reason=trust-refresh-failed; sdk=${SDK_LABEL}; app=chat; platform=desktop`
+      `outcome=fallback; source=embedded; reason=trust-refresh-failed; sdk=${SDK_LABEL}; app=chat; platform=desktop`
     );
   });
 
@@ -310,7 +300,7 @@ describe("the release verification report", () => {
   });
 });
 
-describe("a report-only session", () => {
+describe("a fallback session", () => {
   let headers: ReturnType<typeof recordSealedHeaders>;
   beforeEach(() => {
     headers = recordSealedHeaders();
@@ -319,32 +309,98 @@ describe("a report-only session", () => {
     headers.restore();
   });
 
-  test("keeps the signed PCR0 gate", async () => {
-    const enclave = mockEnclave({ pcrConfig: REPORT_ONLY_DEV_POLICY });
-    await expect(enclave.establish()).rejects.toBeInstanceOf(Pcr0ValidationError);
-  });
-
-  test("sends requests while verification is pending, then reports once after it settles", async () => {
-    const verification = deferred<ReleaseEvidenceResult>();
+  test("opens without the signed PCR0 gate when verification passes", async () => {
+    const legacyGate = mock(requireTrustedPcr0);
     const enclave = mockEnclave({
-      pcrConfig: { ...REPORT_ONLY_DEV_POLICY, pcr0DevValues: [DEV_RELEASE.pcr0] },
-      observer: () => verification.promise
+      pcrConfig: FALLBACK_DEV_POLICY,
+      requireTrustedPcr0: legacyGate
     });
     const client = await enclave.establish();
     const chat = [{ name: "x-maple-client-app", value: "chat" }];
 
     await send(client, chat);
-    verification.resolve(await offlineObserver()(DEV_RELEASE));
-    await nextTurn();
-    await send(client, chat);
     await send(client, chat);
 
+    expect(legacyGate).not.toHaveBeenCalled();
     expect(headers.sealed.map(reportsIn)).toEqual([
-      [],
       [`outcome=pass; source=embedded; reason=none; sdk=${SDK_LABEL}; app=chat; platform=desktop`],
       []
     ]);
     client.dispose();
+  });
+
+  test("falls back to the signed PCR0 gate once and reports outcome=fallback", async () => {
+    const legacyGate = mock(requireTrustedPcr0);
+    const enclave = mockEnclave({
+      pcrConfig: { ...FALLBACK_DEV_POLICY, pcr0DevValues: [UNKNOWN_RELEASE.pcr0] },
+      observer: offlineObserver({ fetchImpl: notFound }),
+      pcrs: pcrMap(UNKNOWN_RELEASE),
+      requireTrustedPcr0: legacyGate
+    });
+    const client = await enclave.establish();
+    const chat = [{ name: "x-maple-client-app", value: "chat" }];
+
+    await send(client, chat);
+    await send(client, chat);
+
+    expect(legacyGate).toHaveBeenCalledTimes(1);
+    expect(headers.sealed.map(reportsIn)).toEqual([
+      [
+        `outcome=fallback; source=fetched; reason=bundle-not-found; sdk=${SDK_LABEL}; app=chat; platform=desktop`
+      ],
+      []
+    ]);
+    client.dispose();
+  });
+
+  test("rejects when verification fails and the signed PCR0 gate rejects too", async () => {
+    const enclave = mockEnclave({
+      pcrConfig: FALLBACK_DEV_POLICY,
+      observer: offlineObserver({ fetchImpl: notFound }),
+      pcrs: pcrMap(UNKNOWN_RELEASE)
+    });
+
+    const establishing = enclave.establish();
+
+    await expect(establishing).rejects.toBeInstanceOf(Pcr0ValidationError);
+    expect(enclave.outerPaths).toEqual(["/v3/session"]);
+  });
+
+  test("rejects as observation-timeout when verification outlasts the establishment deadline", async () => {
+    const never = new Promise<ReleaseEvidenceResult>(() => {});
+    const enclave = mockEnclave({
+      pcrConfig: FALLBACK_DEV_POLICY,
+      observer: () => never,
+      establishmentTimeoutMs: 50
+    });
+
+    const establishing = enclave.establish();
+
+    await expect(establishing).rejects.toBeInstanceOf(ReleaseVerificationError);
+    await expect(establishing).rejects.toMatchObject({ category: "observation-timeout" });
+  });
+
+  test("logs that the session fell back", async () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    let fallbackLine: string | undefined;
+    try {
+      const enclave = mockEnclave({
+        pcrConfig: { ...FALLBACK_DEV_POLICY, pcr0DevValues: [UNKNOWN_RELEASE.pcr0] },
+        observer: offlineObserver({ fetchImpl: notFound }),
+        pcrs: pcrMap(UNKNOWN_RELEASE)
+      });
+      const client = await enclave.establish();
+      client.dispose();
+      const lines = warn.mock.calls.flat().map(String);
+      fallbackLine = lines.find((line) => line.startsWith("release evidence: fallback"));
+    } finally {
+      warn.mockRestore();
+    }
+
+    expect(fallbackLine).toBe(
+      `release evidence: fallback environment=development pcr0=${UNKNOWN_RELEASE.pcr0} ` +
+        `category=bundle-not-found accepted by the signed PCR0 gate`
+    );
   });
 
   test("reports the User-Agent's bucket and never the User-Agent itself", async () => {
@@ -354,20 +410,19 @@ describe("a report-only session", () => {
       value: { userAgent },
       configurable: true
     });
-    const info = spyOn(console, "info");
-    const warn = spyOn(console, "warn");
+    const info = spyOn(console, "info").mockImplementation(() => {});
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    let logged: string[] = [];
     try {
-      setApiUrl(LOOPBACK_API_URL, REPORT_ONLY_DEV_POLICY, "chat");
-      const verification = deferred<ReleaseEvidenceResult>();
+      setApiUrl(LOOPBACK_API_URL, FALLBACK_DEV_POLICY, "chat");
       const enclave = mockEnclave({
-        pcrConfig: { ...REPORT_ONLY_DEV_POLICY, pcr0DevValues: [DEV_RELEASE.pcr0] },
-        observer: () => verification.promise
+        pcrConfig: { ...FALLBACK_DEV_POLICY, pcr0DevValues: [DEV_RELEASE.pcr0] }
       });
       const client = await enclave.establish();
-      verification.resolve(await offlineObserver()(DEV_RELEASE));
-      await nextTurn();
       await send(client, [{ name: "x-maple-client-app", value: "chat" }]);
       client.dispose();
+      // Read before mockRestore: restoring a bun spy clears its recorded calls.
+      logged = [...info.mock.calls, ...warn.mock.calls].flat().map(String);
     } finally {
       if (navigator) Object.defineProperty(globalThis, "navigator", navigator);
       info.mockRestore();
@@ -380,7 +435,6 @@ describe("a report-only session", () => {
       ]
     ]);
     const sealedValues = headers.sealed.flat().map((header) => header.value);
-    const logged = [...info.mock.calls, ...warn.mock.calls].flat().map(String);
     for (const written of [...sealedValues, ...logged]) {
       expect(written).not.toContain(userAgent);
       expect(written).not.toContain("Firefox/");
@@ -388,10 +442,10 @@ describe("a report-only session", () => {
   });
 
   test("strips a caller-supplied report whatever its case", async () => {
-    const verification = deferred<ReleaseEvidenceResult>();
     const enclave = mockEnclave({
-      pcrConfig: { ...REPORT_ONLY_DEV_POLICY, pcr0DevValues: [DEV_RELEASE.pcr0] },
-      observer: () => verification.promise
+      pcrConfig: { ...FALLBACK_DEV_POLICY, pcr0DevValues: [UNKNOWN_RELEASE.pcr0] },
+      observer: offlineObserver({ fetchImpl: notFound }),
+      pcrs: pcrMap(UNKNOWN_RELEASE)
     });
     const client = await enclave.establish();
     const forged = [
@@ -400,15 +454,13 @@ describe("a report-only session", () => {
     ];
 
     await send(client, forged);
-    verification.resolve(await offlineObserver({ fetchImpl: notFound })(UNKNOWN_RELEASE));
-    await nextTurn();
     await send(client, forged);
 
     expect(headers.sealed.map(reportsIn)).toEqual([
-      [],
       [
-        `outcome=fail; source=fetched; reason=bundle-not-found; sdk=${SDK_LABEL}; app=other; platform=desktop`
-      ]
+        `outcome=fallback; source=fetched; reason=bundle-not-found; sdk=${SDK_LABEL}; app=other; platform=desktop`
+      ],
+      []
     ]);
     client.dispose();
   });
@@ -574,7 +626,7 @@ describe("an enforcing session", () => {
 });
 
 describe("the requireReleaseVerification PCR option", () => {
-  test("defaults to report-only", () => {
+  test("defaults to fallback", () => {
     expect(snapshotPcrConfig().requireReleaseVerification).toBe(false);
     expect(snapshotPcrConfig({ environment: "development" }).requireReleaseVerification).toBe(
       false
@@ -603,10 +655,10 @@ describe("the requireReleaseVerification PCR option", () => {
   });
 
   test("binds sessions to a different policy only when required", () => {
-    const reportOnly = serializePcrConfig({ requireReleaseVerification: false });
+    const fallback = serializePcrConfig({ requireReleaseVerification: false });
     const enforcing = serializePcrConfig({ requireReleaseVerification: true });
-    expect(reportOnly).toBe(serializePcrConfig());
-    expect(enforcing).not.toBe(reportOnly);
+    expect(fallback).toBe(serializePcrConfig());
+    expect(enforcing).not.toBe(fallback);
     expect(JSON.parse(enforcing)).toMatchObject({ requireReleaseVerification: true });
   });
 });

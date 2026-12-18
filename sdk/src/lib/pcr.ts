@@ -150,13 +150,15 @@ export type PcrConfig = {
    */
   staticAllowlist?: string[];
   /**
-   * Whether Maple release verification must pass before a session is
-   * accepted (defaults to false, which only reports the result). When true,
-   * the enclave's measurements must be covered by a signed Maple release
-   * statement, and the signed PCR0 roots and history above no longer decide
-   * acceptance. Nitro attestation is verified either way. Loopback
-   * development servers keep their mock attestation. Cannot be combined
-   * with `staticAllowlist`.
+   * Whether Maple release verification decides the session on its own
+   * (defaults to false). When true, the enclave's measurements must be
+   * covered by a signed Maple release statement, and the signed PCR0 roots
+   * and history above no longer decide acceptance. When false, release
+   * verification runs first and the signed PCR0 roots and history become
+   * its fallback: a failed release check falls back to them, and a session
+   * they accept reports `outcome=fallback`. Nitro attestation is verified
+   * either way. Loopback development servers keep their mock attestation.
+   * Cannot be combined with `staticAllowlist`.
    */
   requireReleaseVerification?: boolean;
 };
@@ -349,8 +351,8 @@ export function serializePcrConfig(config?: PcrConfig): string {
       ? snapshot.remoteAttestationUrls?.dev || PCR_HISTORY_URLS.dev
       : snapshot.remoteAttestationUrls?.prod || PCR_HISTORY_URLS.prod
   };
-  // Added only when set, so the report-only policy serializes exactly as it
-  // did before enforcement existed and an enforcing policy never matches it.
+  // Added only when set, so a fallback policy serializes exactly as it did
+  // before enforcement existed and an enforcing policy never matches it.
   if (snapshot.requireReleaseVerification) {
     canonical.requireReleaseVerification = true;
   }
