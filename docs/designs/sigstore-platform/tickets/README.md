@@ -11,3 +11,4 @@ Expected size: about 2300 changed lines for the whole feature against `origin/fe
 3. [004 — TypeScript SDK falls back to the legacy PCR0 check](004-ts-sdk-fallback.md) — planned; depends on 001.
 4. [005 — Rust SDK falls back to the legacy PCR0 check](005-rust-sdk-fallback.md) — planned; depends on 002.
 5. [003 — OpenSecret counts `fallback` and `platform` in release-verification aggregates](003-opensecret-platform-aggregates.md) — planned; depends on 001, 002, 004, 005.
+6. [006 — Final-review polish: fallback deadline and stale comments](006-final-review-polish.md) — planned; depends on 003, 004, 005. Added after the first final review.
