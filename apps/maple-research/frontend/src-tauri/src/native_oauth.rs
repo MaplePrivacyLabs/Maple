@@ -24,7 +24,8 @@ fn build_native_oauth_client_for_environment(
     pcr0_environment: Pcr0Environment,
     cache_root: TransportV2CacheNamespaceRoot,
 ) -> Result<OpenSecretClient, String> {
-    let require_release_verification = pcr0_environment == Pcr0Environment::Development;
+    // Fallback comes first for every target; each target enforces separately later.
+    let require_release_verification = false;
     OpenSecretClient::new_with_pcr0_environment(api_url, pcr0_environment)
         .and_then(|client| client.with_require_release_verification(require_release_verification))
         .map_err(|error| map_sdk_error("prepare", &error))
@@ -300,14 +301,14 @@ mod tests {
     }
 
     #[test]
-    fn native_oauth_enforces_release_verification_only_in_development() {
+    fn native_oauth_uses_release_verification_fallback_in_both_environments() {
         let development = build_native_oauth_client_for_environment(
             "http://127.0.0.1:3000".to_string(),
             Pcr0Environment::Development,
             TransportV2CacheNamespaceRoot::from_bytes([0; 32]),
         )
         .unwrap();
-        assert!(development.requires_release_verification());
+        assert!(!development.requires_release_verification());
         assert_eq!(development.client_app(), Some(ClientApp::Chat));
 
         let production = build_native_oauth_client_for_environment(

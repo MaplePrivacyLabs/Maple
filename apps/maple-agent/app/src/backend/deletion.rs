@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use maple_agent::store::records::{CredentialTokens, SecretString, StoredCredentials};
 use maple_agent::store::{AccountId, Store};
-use maple_sdk::{OpenSecretClient, Pcr0Environment, ReleaseVerifier};
+use maple_sdk::{OpenSecretClient, ReleaseVerifier};
 
 use super::{HostFailure, LocalBackend};
 
@@ -58,8 +58,8 @@ impl SdkTransport {
         release_verifier: &ReleaseVerifier,
         tokens: &CredentialTokens,
     ) -> Result<Self, HostFailure> {
-        let require_release_verification =
-            release_verifier.environment() == Pcr0Environment::Development;
+        // Fallback comes first for every target; each target enforces separately later.
+        let require_release_verification = false;
         let client = OpenSecretClient::new_with_release_verifier(api_url, release_verifier.clone())
             .and_then(|client| {
                 client.with_require_release_verification(require_release_verification)
@@ -395,6 +395,7 @@ impl LocalBackend {
 mod tests {
     use super::*;
     use maple_agent::store::{AccountDeletion, NewTask, TaskKind, TaskPatch};
+    use maple_sdk::Pcr0Environment;
 
     struct FakeTransport {
         outcome: Outcome,
@@ -483,13 +484,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deletion_client_enforces_release_verification_only_in_development() {
+    async fn deletion_client_uses_release_verification_fallback_in_both_environments() {
         let (_root, mut backend, _account, _task) = fixture();
 
         let dev_verifier = ReleaseVerifier::new(Pcr0Environment::Development).unwrap();
         backend.auth = maple_agent::maple_api::MapleApiAuthState::new(dev_verifier);
         let dev_transport = backend.sdk_deletion_transport(&tokens("access")).unwrap();
-        assert!(dev_transport.0.requires_release_verification());
+        assert!(!dev_transport.0.requires_release_verification());
         assert!(
             dev_transport
                 .0

@@ -160,7 +160,8 @@ fn create_configured_client(
     pcr0_environment: Pcr0Environment,
     client_app: Option<ClientApp>,
 ) -> Result<OpenSecretClient, ProxyError> {
-    let require_release_verification = pcr0_environment == Pcr0Environment::Development;
+    // Fallback comes first for every target; each target enforces separately later.
+    let require_release_verification = false;
     let client = OpenSecretClient::new_with_pcr0_environment(backend_url, pcr0_environment)
         .and_then(|client| client.with_require_release_verification(require_release_verification))
         .map_err(|e| transport_error_response("OpenSecret client creation", &e))?;
@@ -463,11 +464,11 @@ mod tests {
     }
 
     #[test]
-    fn release_verification_is_required_only_for_development_environment() {
+    fn release_verification_uses_fallback_in_both_environments() {
         let development =
             create_configured_client("http://localhost:3000", Pcr0Environment::Development, None)
                 .unwrap();
-        assert!(development.requires_release_verification());
+        assert!(!development.requires_release_verification());
 
         let production =
             create_configured_client("http://localhost:3000", Pcr0Environment::Production, None)

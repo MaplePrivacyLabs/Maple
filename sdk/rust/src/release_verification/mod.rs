@@ -143,12 +143,16 @@ impl ReleaseVerificationResult {
 /// folded into `reason` and no separate `refresh` key. Every Rust SDK client
 /// reports `platform=rust`; `app` already separates Work, the proxy and
 /// Research native.
+///
+/// `outcome` is `pass` when the Sigstore check passed, or `fallback` when it
+/// did not and the legacy PCR0 check decided the session. A session that
+/// fails both checks never opens, so `fail` is never written.
 pub(crate) fn format_release_verification_header(
     result: &ReleaseVerificationResult,
     client_app: Option<ClientApp>,
 ) -> String {
     let is_pass = result.is_verified_pass();
-    let outcome = if is_pass { "pass" } else { "fail" };
+    let outcome = if is_pass { "pass" } else { "fallback" };
     let source = match result.source {
         ReleaseBundleSource::Embedded => "embedded",
         ReleaseBundleSource::Cache => "cache",

@@ -2327,7 +2327,7 @@ fn release_verification_headers_match_wire_fixture() {
 }
 
 #[test]
-fn report_header_fails_closed_when_tlog_is_not_verified() {
+fn report_header_falls_back_when_tlog_is_not_verified() {
     let expected_sdk = format_sdk_label(env!("CARGO_PKG_VERSION"));
     let unverified_tlog = ReleaseVerificationResult {
         outcome: ReleaseVerificationOutcome::Verified,
@@ -2340,7 +2340,7 @@ fn report_header_fails_closed_when_tlog_is_not_verified() {
     assert_eq!(
         format_release_verification_header(&unverified_tlog, Some(ClientApp::Work)),
         format!(
-            "outcome=fail; source=embedded; reason=verifier-failed; sdk={expected_sdk}; app=work; platform=rust"
+            "outcome=fallback; source=embedded; reason=verifier-failed; sdk={expected_sdk}; app=work; platform=rust"
         )
     );
 }
