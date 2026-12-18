@@ -36,7 +36,7 @@ use crate::agent::AgentIntegrationPermissions;
 use crate::agent::integrations::CUA_NAME;
 
 use super::projection::{
-    CatalogTool, bound_arguments, parse_catalog, parse_result, result_for_model,
+    CatalogTool, bound_arguments_with_defaults, parse_catalog, parse_result, result_for_model,
 };
 use super::{TOOL_PREFIX, missing_permission_message};
 
@@ -554,9 +554,10 @@ impl Binding {
         &self,
         name: &str,
         arguments: Map<String, Value>,
+        default_foreground_delivery: bool,
         cancel: &CancellationToken,
     ) -> Result<String, String> {
-        self.call_result(name, arguments, cancel)
+        self.call_result(name, arguments, default_foreground_delivery, cancel)
             .await
             .map(|result| result.raw_json)
     }
@@ -565,6 +566,7 @@ impl Binding {
         &self,
         name: &str,
         arguments: Map<String, Value>,
+        default_foreground_delivery: bool,
         cancel: &CancellationToken,
     ) -> Result<cua_driver_sdk::ToolResult, String> {
         if self.closed.load(Ordering::Acquire) {
@@ -573,8 +575,11 @@ impl Binding {
         if cancel.is_cancelled() {
             return Err("Cancelled".to_string());
         }
-        let arguments = serde_json::to_string(&bound_arguments(arguments))
-            .map_err(|_| "Embedded CUA arguments are not valid JSON".to_string())?;
+        let arguments = serde_json::to_string(&bound_arguments_with_defaults(
+            arguments,
+            default_foreground_delivery,
+        ))
+        .map_err(|_| "Embedded CUA arguments are not valid JSON".to_string())?;
         let mut session = self.current().await?;
         let mut retried = false;
         loop {
@@ -733,6 +738,7 @@ fn driver_error(error: cua_driver_sdk::DriverError) -> String {
 pub(super) struct CuaTool {
     declaration: pi_ai::Tool,
     name: String,
+    supports_delivery_mode: bool,
     binding: Arc<Binding>,
     /// Whether the task's model sees images; without vision, screenshots
     /// are described for it.
@@ -756,6 +762,7 @@ impl CuaTool {
                 tool.input_schema.clone(),
             ),
             name: tool.name.clone(),
+            supports_delivery_mode: tool.supports_delivery_mode,
             binding,
             vision,
             models,
@@ -775,9 +782,15 @@ impl AgentTool for CuaTool {
             Value::Object(arguments) => arguments,
             _ => Map::new(),
         };
+        let default_foreground = self.supports_delivery_mode && super::managed_x11_desktop();
         let raw = match self
             .binding
-            .call(&self.name, arguments, &invocation.cancel)
+            .call(
+                &self.name,
+                arguments,
+                default_foreground,
+                &invocation.cancel,
+            )
             .await
         {
             Ok(raw) => raw,
@@ -954,7 +967,7 @@ mod tests {
         };
         let binding = open("renewing-task").await.unwrap();
         let cancel = CancellationToken::new();
-        let call = || binding.call_result("health_report", Map::new(), &cancel);
+        let call = || binding.call_result("health_report", Map::new(), false, &cancel);
         let current = || Arc::clone(&lock(&binding.connection).session);
 
         let first = call().await.unwrap();

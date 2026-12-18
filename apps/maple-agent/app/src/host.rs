@@ -153,6 +153,12 @@ impl RemoteClient {
         Ok(Self::attach(endpoint, connection, welcome))
     }
 
+    pub async fn connect_existing(api_url: &str) -> Result<Self, String> {
+        let endpoint = ipc::Endpoint::new(api_url)?;
+        let (connection, welcome) = connect(&endpoint, ConnectionMode::Client, false).await?;
+        Ok(Self::attach(endpoint, connection, welcome))
+    }
+
     pub async fn connect_remote(api_url: &str, peer: String) -> Result<Self, String> {
         let mut endpoint = ipc::Endpoint::new(api_url)?;
         endpoint.remote_host = Some(peer);

@@ -114,7 +114,8 @@ async fn authorize_managed_inner(
     // Acquire the host profile ownership lock so we never race a running
     // `host serve` over `maple.db`.
     let endpoint = crate::host::ipc::Endpoint::new(&api_url)?;
-    let _owner_guard = endpoint.ownership_lock()?;
+    let owner_guard = endpoint.ownership_lock()?;
+    acquire_ownership_lock(&owner_guard, Duration::from_secs(5)).await?;
 
     let paths = StorePaths::new(crate::backend::profile_data_root());
     let store = Store::open(paths).map_err(|error| match error {
@@ -215,6 +216,25 @@ async fn authorize_managed_inner(
         session_id: Some(session_id),
         error: None,
     })
+}
+
+async fn acquire_ownership_lock(file: &std::fs::File, timeout: Duration) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(
+                        "Maple host is still running for this profile; stop it before authorizing."
+                            .into(),
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(error) => return Err(format!("Cannot acquire Maple host ownership lock: {error}")),
+        }
+    }
 }
 
 async fn read_grant_with_timeout(
@@ -323,5 +343,32 @@ mod tests {
         let parsed: ManagedAuthReady =
             serde_json::from_slice(&std::fs::read(&ready_path).unwrap()).unwrap();
         assert_eq!(parsed, ready);
+    }
+
+    #[tokio::test]
+    async fn acquire_ownership_lock_rejects_held_lock_and_succeeds_after_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("owner.lock");
+        let holder = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        holder.try_lock().unwrap();
+
+        let contender = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        let blocked = acquire_ownership_lock(&contender, Duration::from_millis(120)).await;
+        assert!(blocked.is_err());
+
+        drop(holder);
+        acquire_ownership_lock(&contender, Duration::from_millis(500))
+            .await
+            .unwrap();
     }
 }

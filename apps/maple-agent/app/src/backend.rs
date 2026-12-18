@@ -397,9 +397,21 @@ impl AgentBackend {
     }
 
     pub fn new(api_url: String, _harness_instructions: String) -> Result<Self, String> {
+        Self::new_with_autostart(api_url, true)
+    }
+
+    pub fn connect_existing(api_url: String) -> Result<Self, String> {
+        Self::new_with_autostart(api_url, false)
+    }
+
+    fn new_with_autostart(api_url: String, autostart: bool) -> Result<Self, String> {
         let api_url = maple_agent::maple_api::validate_api_url(&api_url)?;
         let runtime = Runtime::new().map_err(|e| format!("Could not start host client: {e}"))?;
-        let client = runtime.block_on(RemoteClient::connect(&api_url))?;
+        let client = if autostart {
+            runtime.block_on(RemoteClient::connect(&api_url))?
+        } else {
+            runtime.block_on(RemoteClient::connect_existing(&api_url))?
+        };
         Ok(Self {
             runtime: runtime.handle().clone(),
             owned_runtime: Some(runtime),

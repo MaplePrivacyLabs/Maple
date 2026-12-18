@@ -14,7 +14,7 @@ use pi_coding_agent::extensions::{
 };
 use serde_json::Value;
 
-use super::{INSTRUCTIONS, INSTRUCTIONS_SECTION, missing_permission_message};
+use super::{INSTRUCTIONS_SECTION, missing_permission_message};
 use crate::agent::integrations::{
     CUA_DESCRIPTION, CUA_INTEGRATION_ID, CUA_NAME, cua_default, is_cua_identity,
 };
@@ -127,8 +127,9 @@ impl TaskCua {
                         options.sections.insert(
                             INSTRUCTIONS_SECTION.to_string(),
                             format!(
-                                "## Computer use ({}*)\n\n{INSTRUCTIONS}",
-                                super::TOOL_PREFIX
+                                "## Computer use ({}*)\n\n{}",
+                                super::TOOL_PREFIX,
+                                super::instructions()
                             ),
                         );
                     } else {
