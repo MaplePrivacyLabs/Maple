@@ -85,14 +85,16 @@ fn take_release_verification_report_strips_mixed_case_duplicates_and_non_utf8() 
     let mixed_name = HeaderName::from_bytes(b"X-Maple-Release-Verification").unwrap();
     mixed_case.insert(
         mixed_name,
-        HeaderValue::from_static("outcome=pass; source=embedded; reason=none; sdk=ts/4.4; app=chat"),
+        HeaderValue::from_static(
+            "outcome=pass; source=embedded; reason=none; sdk=ts/4.4; app=chat; platform=ios",
+        ),
     );
     mixed_case.insert("x-logical", HeaderValue::from_static("present"));
     let report = take_release_verification_report(&mut mixed_case).unwrap();
     assert_eq!(
         report,
         ReleaseVerificationReport::parse(
-            "outcome=pass; source=embedded; reason=none; sdk=ts/4.4; app=chat"
+            "outcome=pass; source=embedded; reason=none; sdk=ts/4.4; app=chat; platform=ios"
         )
     );
     assert!(mixed_case.get(&RELEASE_VERIFICATION_HEADER_NAME).is_none());
@@ -101,12 +103,14 @@ fn take_release_verification_report_strips_mixed_case_duplicates_and_non_utf8() 
     let mut duplicate = HeaderMap::new();
     duplicate.append(
         HeaderName::from_bytes(b"x-maple-release-verification").unwrap(),
-        HeaderValue::from_static("outcome=pass; source=embedded; reason=none; sdk=ts/4.4; app=chat"),
+        HeaderValue::from_static(
+            "outcome=pass; source=embedded; reason=none; sdk=ts/4.4; app=chat; platform=ios",
+        ),
     );
     duplicate.append(
         HeaderName::from_bytes(b"X-Maple-Release-Verification").unwrap(),
         HeaderValue::from_static(
-            "outcome=fail; source=fetched; reason=bundle-timeout; sdk=ts/4.4; app=chat",
+            "outcome=fallback; source=fetched; reason=bundle-timeout; sdk=ts/4.4; app=chat; platform=ios",
         ),
     );
     assert_eq!(
@@ -143,11 +147,11 @@ async fn release_verification_header_is_stripped_and_recorded_once_per_session()
         Arc::clone(&diagnostics),
     );
 
-    let pass_header = "outcome=pass; source=embedded; reason=none; sdk=ts/4.4; app=chat";
-    let fail_header =
-        "outcome=fail; source=fetched; reason=bundle-fetch-failed; sdk=rust/5.1; app=work";
+    let pass_header =
+        "outcome=pass; source=embedded; reason=none; sdk=ts/4.4; app=chat; platform=ios";
+    let fallback_header = "outcome=fallback; source=fetched; reason=bundle-fetch-failed; sdk=rust/5.1; app=work; platform=rust";
     let pass_report = ReleaseVerificationReport::parse(pass_header);
-    let fail_report = ReleaseVerificationReport::parse(fail_header);
+    let fallback_report = ReleaseVerificationReport::parse(fallback_header);
 
     // Request 1 on first_session has no header: latch remains available for a later request.
     let req1_id = RequestId::from_bytes([0x71; 16]);
@@ -186,12 +190,14 @@ async fn release_verification_header_is_stripped_and_recorded_once_per_session()
         &first_session.client,
         req3_id,
         "/inspect-release-verification",
-        vec![LogicalHeader::new(RELEASE_VERIFICATION_HEADER.into(), fail_header.into()).unwrap()],
+        vec![
+            LogicalHeader::new(RELEASE_VERIFICATION_HEADER.into(), fallback_header.into()).unwrap(),
+        ],
     );
     let records = send_sealed_request(&router, &first_session, req3_id, req3).await;
     assert!(matches!(&records[0], ResponseRecord::Start(start) if start.status() == 200));
     assert_eq!(diagnostics.release_verification_total(&pass_report), 1);
-    assert_eq!(diagnostics.release_verification_total(&fail_report), 0);
+    assert_eq!(diagnostics.release_verification_total(&fallback_report), 0);
 
     // A separate session records its own report independently.
     let req4_id = RequestId::from_bytes([0x74; 16]);
@@ -199,11 +205,13 @@ async fn release_verification_header_is_stripped_and_recorded_once_per_session()
         &second_session.client,
         req4_id,
         "/inspect-release-verification",
-        vec![LogicalHeader::new(RELEASE_VERIFICATION_HEADER.into(), fail_header.into()).unwrap()],
+        vec![
+            LogicalHeader::new(RELEASE_VERIFICATION_HEADER.into(), fallback_header.into()).unwrap(),
+        ],
     );
     let records = send_sealed_request(&router, &second_session, req4_id, req4).await;
     assert!(matches!(&records[0], ResponseRecord::Start(start) if start.status() == 200));
-    assert_eq!(diagnostics.release_verification_total(&fail_report), 1);
+    assert_eq!(diagnostics.release_verification_total(&fallback_report), 1);
     assert_eq!(dispatches.load(Ordering::SeqCst), 4);
 
     let (_, logs) = crate::log_redaction::capture_info_logs(async {
@@ -212,13 +220,13 @@ async fn release_verification_header_is_stripped_and_recorded_once_per_session()
     .await;
     assert!(
         logs.contains(
-            r#"kind="release_verification_aggregate" outcome="pass" source="embedded" reason="none" sdk="ts/4.4" app="chat" window=1 total=1"#
+            r#"kind="release_verification_aggregate" outcome="pass" source="embedded" reason="none" sdk="ts/4.4" app="chat" platform="ios" window=1 total=1"#
         ),
         "{logs}"
     );
     assert!(
         logs.contains(
-            r#"kind="release_verification_aggregate" outcome="fail" source="fetched" reason="bundle-fetch-failed" sdk="rust/5.1" app="work" window=1 total=1"#
+            r#"kind="release_verification_aggregate" outcome="fallback" source="fetched" reason="bundle-fetch-failed" sdk="rust/5.1" app="work" platform="rust" window=1 total=1"#
         ),
         "{logs}"
     );
@@ -255,12 +263,14 @@ async fn release_verification_duplicate_and_malformed_headers_collapse_without_f
         vec![
             LogicalHeader::new(
                 RELEASE_VERIFICATION_HEADER.into(),
-                "outcome=pass; source=embedded; reason=none; sdk=ts/4.4; app=chat".into(),
+                "outcome=pass; source=embedded; reason=none; sdk=ts/4.4; app=chat; platform=ios"
+                    .into(),
             )
             .unwrap(),
             LogicalHeader::new(
                 RELEASE_VERIFICATION_HEADER.into(),
-                "outcome=fail; source=fetched; reason=bundle-timeout; sdk=ts/4.4; app=chat".into(),
+                "outcome=fallback; source=fetched; reason=bundle-timeout; sdk=ts/4.4; app=chat; platform=ios"
+                    .into(),
             )
             .unwrap(),
         ],
@@ -288,7 +298,7 @@ async fn release_verification_duplicate_and_malformed_headers_collapse_without_f
     // Mixed-case logical header name in raw envelope JSON is rejected at envelope decode
     // and never reaches inner handlers.
     let mixed_id = RequestId::from_bytes([0x77; 16]);
-    let raw_metadata = r#"{"version":2,"credential":null,"cache_namespace_root":null,"method":"GET","target":"/inspect-release-verification","headers":[{"name":"X-Maple-Release-Verification","value":"outcome=pass; source=embedded; reason=none; sdk=ts/4.4; app=chat"}],"body_present":false}"#;
+    let raw_metadata = r#"{"version":2,"credential":null,"cache_namespace_root":null,"method":"GET","target":"/inspect-release-verification","headers":[{"name":"X-Maple-Release-Verification","value":"outcome=pass; source=embedded; reason=none; sdk=ts/4.4; app=chat; platform=ios"}],"body_present":false}"#;
     let mut raw_envelope = Vec::new();
     raw_envelope.extend_from_slice(&(raw_metadata.len() as u32).to_be_bytes());
     raw_envelope.extend_from_slice(raw_metadata.as_bytes());
@@ -315,7 +325,8 @@ async fn release_verification_outer_http_header_is_ignored() {
         Arc::clone(&diagnostics),
     );
 
-    let pass_header = "outcome=pass; source=embedded; reason=none; sdk=ts/4.4; app=chat";
+    let pass_header =
+        "outcome=pass; source=embedded; reason=none; sdk=ts/4.4; app=chat; platform=desktop";
     let pass_report = ReleaseVerificationReport::parse(pass_header);
 
     // Outer HTTP header alone must neither reach inner handlers nor claim the session latch.

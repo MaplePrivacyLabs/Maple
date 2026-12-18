@@ -407,7 +407,7 @@ impl RequestDiagnostics {
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum ReleaseVerificationOutcome {
     Pass,
-    Fail,
+    Fallback,
     Other,
 }
 
@@ -415,7 +415,7 @@ impl ReleaseVerificationOutcome {
     fn parse(raw: &str) -> Self {
         match raw {
             "pass" => Self::Pass,
-            "fail" => Self::Fail,
+            "fallback" => Self::Fallback,
             _ => Self::Other,
         }
     }
@@ -423,7 +423,7 @@ impl ReleaseVerificationOutcome {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Pass => "pass",
-            Self::Fail => "fail",
+            Self::Fallback => "fallback",
             Self::Other => "other",
         }
     }
@@ -564,6 +564,47 @@ impl ReleaseVerificationApp {
     }
 }
 
+/// Bounded allowlisted platform token for `x-maple-release-verification`.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum ReleaseVerificationPlatform {
+    WebChromium,
+    WebSafari,
+    WebFirefox,
+    Desktop,
+    Ios,
+    Android,
+    Rust,
+    Other,
+}
+
+impl ReleaseVerificationPlatform {
+    fn parse(raw: &str) -> Self {
+        match raw {
+            "web-chromium" => Self::WebChromium,
+            "web-safari" => Self::WebSafari,
+            "web-firefox" => Self::WebFirefox,
+            "desktop" => Self::Desktop,
+            "ios" => Self::Ios,
+            "android" => Self::Android,
+            "rust" => Self::Rust,
+            _ => Self::Other,
+        }
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::WebChromium => "web-chromium",
+            Self::WebSafari => "web-safari",
+            Self::WebFirefox => "web-firefox",
+            Self::Desktop => "desktop",
+            Self::Ios => "ios",
+            Self::Android => "android",
+            Self::Rust => "rust",
+            Self::Other => "other",
+        }
+    }
+}
+
 /// Bounded SDK label (`ts/<major>.<minor>`, `rust/<major>.<minor>`, or `other`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ReleaseVerificationSdk {
@@ -603,6 +644,7 @@ pub(crate) struct ReleaseVerificationReport {
     pub(crate) reason: ReleaseVerificationReason,
     pub(crate) sdk: ReleaseVerificationSdk,
     pub(crate) app: ReleaseVerificationApp,
+    pub(crate) platform: ReleaseVerificationPlatform,
 }
 
 enum FieldSlot<T> {
@@ -635,6 +677,7 @@ impl ReleaseVerificationReport {
             reason: ReleaseVerificationReason::Other,
             sdk: ReleaseVerificationSdk::Other,
             app: ReleaseVerificationApp::Other,
+            platform: ReleaseVerificationPlatform::Other,
         }
     }
 
@@ -658,6 +701,7 @@ impl ReleaseVerificationReport {
         let mut reason = FieldSlot::Unset;
         let mut sdk = FieldSlot::Unset;
         let mut app = FieldSlot::Unset;
+        let mut platform = FieldSlot::Unset;
 
         for segment in raw.split(';') {
             let trimmed = segment.trim_matches(' ');
@@ -673,6 +717,7 @@ impl ReleaseVerificationReport {
                 "reason" => reason.set(ReleaseVerificationReason::parse(value)),
                 "sdk" => sdk.set(ReleaseVerificationSdk::parse(value)),
                 "app" => app.set(ReleaseVerificationApp::parse(value)),
+                "platform" => platform.set(ReleaseVerificationPlatform::parse(value)),
                 _ => {}
             }
         }
@@ -683,6 +728,7 @@ impl ReleaseVerificationReport {
             reason: reason.into_or(ReleaseVerificationReason::Other),
             sdk: sdk.into_or(ReleaseVerificationSdk::Other),
             app: app.into_or(ReleaseVerificationApp::Other),
+            platform: platform.into_or(ReleaseVerificationPlatform::Other),
         }
     }
 }
@@ -703,6 +749,7 @@ struct ReleaseVerificationKey {
     reason: ReleaseVerificationReason,
     sdk: SdkSlot,
     app: ReleaseVerificationApp,
+    platform: ReleaseVerificationPlatform,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -717,6 +764,7 @@ struct ReleaseVerificationAggregateRow {
     reason: ReleaseVerificationReason,
     sdk: String,
     app: ReleaseVerificationApp,
+    platform: ReleaseVerificationPlatform,
     window: u64,
     total: u64,
 }
@@ -754,6 +802,7 @@ impl ReleaseVerificationStore {
             reason: report.reason,
             sdk,
             app: report.app,
+            platform: report.platform,
         };
         let counts = self.counts.entry(key).or_default();
         counts.window += 1;
@@ -779,6 +828,7 @@ impl ReleaseVerificationStore {
                 reason: key.reason,
                 sdk,
                 app: key.app,
+                platform: key.platform,
                 window,
                 total: counts.total,
             });
@@ -809,6 +859,7 @@ impl ReleaseVerificationStore {
             reason: report.reason,
             sdk,
             app: report.app,
+            platform: report.platform,
         };
         self.counts.get(&key).map_or(0, |counts| counts.total)
     }
@@ -981,6 +1032,7 @@ impl Diagnostics {
                 reason = row.reason.as_str(),
                 sdk = row.sdk.as_str(),
                 app = row.app.as_str(),
+                platform = row.platform.as_str(),
                 window = row.window,
                 total = row.total,
                 "transport-v2 release verification aggregate"
@@ -1562,9 +1614,9 @@ mod tests {
     }
 
     #[test]
-    fn release_verification_parser_accepts_canonical_pass_and_fail_headers() {
+    fn release_verification_parser_accepts_canonical_pass_and_fallback_headers() {
         let pass = ReleaseVerificationReport::parse(
-            "outcome=pass; source=embedded; reason=none; sdk=ts/4.4; app=chat",
+            "outcome=pass; source=embedded; reason=none; sdk=ts/4.4; app=chat; platform=ios",
         );
         assert_eq!(
             pass,
@@ -1574,22 +1626,105 @@ mod tests {
                 reason: ReleaseVerificationReason::None,
                 sdk: ReleaseVerificationSdk::Tracked("ts/4.4".to_string()),
                 app: ReleaseVerificationApp::Chat,
+                platform: ReleaseVerificationPlatform::Ios,
             }
         );
 
-        let fail = ReleaseVerificationReport::parse(
-            "outcome=fail; source=fetched; reason=bundle-fetch-failed; sdk=rust/5.1; app=work",
+        let fallback = ReleaseVerificationReport::parse(
+            "outcome=fallback; source=fetched; reason=bundle-fetch-failed; sdk=rust/5.1; app=work; platform=rust",
         );
         assert_eq!(
-            fail,
+            fallback,
             ReleaseVerificationReport {
-                outcome: ReleaseVerificationOutcome::Fail,
+                outcome: ReleaseVerificationOutcome::Fallback,
                 source: ReleaseVerificationSource::Fetched,
                 reason: ReleaseVerificationReason::BundleFetchFailed,
                 sdk: ReleaseVerificationSdk::Tracked("rust/5.1".to_string()),
                 app: ReleaseVerificationApp::Work,
+                platform: ReleaseVerificationPlatform::Rust,
             }
         );
+    }
+
+    #[test]
+    fn release_verification_parser_round_trips_every_outcome_and_platform() {
+        let outcomes = [
+            ("pass", ReleaseVerificationOutcome::Pass),
+            ("fallback", ReleaseVerificationOutcome::Fallback),
+            ("other", ReleaseVerificationOutcome::Other),
+        ];
+        for (raw, expected) in outcomes {
+            let header = format!(
+                "outcome={raw}; source=embedded; reason=none; sdk=ts/4.4; app=chat; platform=desktop"
+            );
+            let report = ReleaseVerificationReport::parse(&header);
+            assert_eq!(report.outcome, expected, "outcome {raw}");
+            assert_eq!(report.outcome.as_str(), raw);
+        }
+
+        let platforms = [
+            ("web-chromium", ReleaseVerificationPlatform::WebChromium),
+            ("web-safari", ReleaseVerificationPlatform::WebSafari),
+            ("web-firefox", ReleaseVerificationPlatform::WebFirefox),
+            ("desktop", ReleaseVerificationPlatform::Desktop),
+            ("ios", ReleaseVerificationPlatform::Ios),
+            ("android", ReleaseVerificationPlatform::Android),
+            ("rust", ReleaseVerificationPlatform::Rust),
+            ("other", ReleaseVerificationPlatform::Other),
+        ];
+        for (raw, expected) in platforms {
+            let header = format!(
+                "outcome=pass; source=embedded; reason=none; sdk=ts/4.4; app=chat; platform={raw}"
+            );
+            let report = ReleaseVerificationReport::parse(&header);
+            assert_eq!(report.platform, expected, "platform {raw}");
+            assert_eq!(report.platform.as_str(), raw);
+        }
+    }
+
+    #[test]
+    fn release_verification_parser_maps_fail_outcome_to_other() {
+        let report = ReleaseVerificationReport::parse(
+            "outcome=fail; source=fetched; reason=bundle-fetch-failed; sdk=rust/5.1; app=work; platform=rust",
+        );
+        assert_eq!(
+            report,
+            ReleaseVerificationReport {
+                outcome: ReleaseVerificationOutcome::Other,
+                source: ReleaseVerificationSource::Fetched,
+                reason: ReleaseVerificationReason::BundleFetchFailed,
+                sdk: ReleaseVerificationSdk::Tracked("rust/5.1".to_string()),
+                app: ReleaseVerificationApp::Work,
+                platform: ReleaseVerificationPlatform::Rust,
+            }
+        );
+    }
+
+    #[test]
+    fn release_verification_parser_collapses_missing_unknown_and_duplicate_platform() {
+        let expected = ReleaseVerificationReport {
+            outcome: ReleaseVerificationOutcome::Pass,
+            source: ReleaseVerificationSource::Embedded,
+            reason: ReleaseVerificationReason::None,
+            sdk: ReleaseVerificationSdk::Tracked("ts/4.4".to_string()),
+            app: ReleaseVerificationApp::Chat,
+            platform: ReleaseVerificationPlatform::Other,
+        };
+
+        let missing = ReleaseVerificationReport::parse(
+            "outcome=pass; source=embedded; reason=none; sdk=ts/4.4; app=chat",
+        );
+        assert_eq!(missing, expected);
+
+        let unknown = ReleaseVerificationReport::parse(
+            "outcome=pass; source=embedded; reason=none; sdk=ts/4.4; app=chat; platform=solaris",
+        );
+        assert_eq!(unknown, expected);
+
+        let duplicate = ReleaseVerificationReport::parse(
+            "outcome=pass; source=embedded; reason=none; sdk=ts/4.4; app=chat; platform=ios; platform=desktop",
+        );
+        assert_eq!(duplicate, expected);
     }
 
     #[test]
@@ -1660,13 +1795,16 @@ mod tests {
             ("verifier-failed", ReleaseVerificationReason::VerifierFailed),
         ];
         for (raw, expected) in reasons {
-            let header =
-                format!("outcome=fail; source=cache; reason={raw}; sdk=ts/123.456; app=proxy");
+            let header = format!(
+                "outcome=fallback; source=cache; reason={raw}; sdk=ts/123.456; app=proxy; platform=desktop"
+            );
             let report = ReleaseVerificationReport::parse(&header);
+            assert_eq!(report.outcome, ReleaseVerificationOutcome::Fallback);
             assert_eq!(report.reason, expected, "reason {raw}");
             assert_eq!(report.reason.as_str(), raw);
             assert_eq!(report.source, ReleaseVerificationSource::Cache);
             assert_eq!(report.app, ReleaseVerificationApp::Proxy);
+            assert_eq!(report.platform, ReleaseVerificationPlatform::Desktop);
             assert_eq!(
                 report.sdk,
                 ReleaseVerificationSdk::Tracked("ts/123.456".to_string())
@@ -1674,16 +1812,18 @@ mod tests {
         }
 
         let none_source = ReleaseVerificationReport::parse(
-            "outcome=fail; source=none; reason=observation-timeout; sdk=rust/0.1; app=other",
+            "outcome=fallback; source=none; reason=observation-timeout; sdk=rust/0.1; app=other; platform=rust",
         );
+        assert_eq!(none_source.outcome, ReleaseVerificationOutcome::Fallback);
         assert_eq!(none_source.source, ReleaseVerificationSource::None);
         assert_eq!(none_source.app, ReleaseVerificationApp::Other);
+        assert_eq!(none_source.platform, ReleaseVerificationPlatform::Rust);
     }
 
     #[test]
     fn release_verification_parser_collapses_unknown_malformed_oversized_and_injection_inputs() {
         let unknown_values = ReleaseVerificationReport::parse(
-            "outcome=maybe; source=disk; reason=custom-error; sdk=go/1.0; app=cli",
+            "outcome=maybe; source=disk; reason=custom-error; sdk=go/1.0; app=cli; platform=solaris",
         );
         assert_eq!(unknown_values, ReleaseVerificationReport::other());
 
@@ -1691,22 +1831,30 @@ mod tests {
         assert_eq!(unknown_keys_only, ReleaseVerificationReport::other());
 
         let unknown_key_ignored = ReleaseVerificationReport::parse(
-            "outcome=pass; source=embedded; reason=none; sdk=ts/4.4; app=chat; refresh=ok",
+            "outcome=pass; source=embedded; reason=none; sdk=ts/4.4; app=chat; platform=ios; refresh=ok",
         );
         assert_eq!(
             unknown_key_ignored.outcome,
             ReleaseVerificationOutcome::Pass
         );
         assert_eq!(unknown_key_ignored.app, ReleaseVerificationApp::Chat);
+        assert_eq!(
+            unknown_key_ignored.platform,
+            ReleaseVerificationPlatform::Ios
+        );
 
         let duplicate_field = ReleaseVerificationReport::parse(
-            "outcome=pass; outcome=fail; source=embedded; reason=none; sdk=ts/4.4; app=chat",
+            "outcome=pass; outcome=fallback; source=embedded; reason=none; sdk=ts/4.4; app=chat; platform=desktop",
         );
         assert_eq!(duplicate_field.outcome, ReleaseVerificationOutcome::Other);
         assert_eq!(duplicate_field.source, ReleaseVerificationSource::Embedded);
+        assert_eq!(
+            duplicate_field.platform,
+            ReleaseVerificationPlatform::Desktop
+        );
 
         let oversized = format!(
-            "outcome=pass; source=embedded; reason={}; sdk=ts/4.4; app=chat",
+            "outcome=pass; source=embedded; reason={}; sdk=ts/4.4; app=chat; platform=desktop",
             "a".repeat(MAX_RELEASE_VERIFICATION_HEADER_BYTES)
         );
         assert_eq!(
@@ -1741,8 +1889,9 @@ mod tests {
             "other",
             "ts/4.4 injected=1",
         ] {
-            let header =
-                format!("outcome=pass; source=embedded; reason=none; sdk={invalid_sdk}; app=chat");
+            let header = format!(
+                "outcome=pass; source=embedded; reason=none; sdk={invalid_sdk}; app=chat; platform=desktop"
+            );
             assert_eq!(
                 ReleaseVerificationReport::parse(&header).sdk,
                 ReleaseVerificationSdk::Other,
@@ -1758,22 +1907,23 @@ mod tests {
 
         // Fill all 32 distinct SDK slots.
         for minor in 0..MAX_RELEASE_VERIFICATION_SDKS {
-            let header =
-                format!("outcome=pass; source=embedded; reason=none; sdk=ts/1.{minor}; app=chat");
+            let header = format!(
+                "outcome=pass; source=embedded; reason=none; sdk=ts/1.{minor}; app=chat; platform=desktop"
+            );
             diagnostics.record_release_verification(&ReleaseVerificationReport::parse(&header));
         }
 
         // Repeat an already-tracked SDK and add two overflow SDKs beyond 32.
         let tracked_again = ReleaseVerificationReport::parse(
-            "outcome=pass; source=embedded; reason=none; sdk=ts/1.0; app=chat",
+            "outcome=pass; source=embedded; reason=none; sdk=ts/1.0; app=chat; platform=desktop",
         );
         diagnostics.record_release_verification(&tracked_again);
 
         let overflow_one = ReleaseVerificationReport::parse(
-            "outcome=pass; source=embedded; reason=none; sdk=rust/9.1; app=chat",
+            "outcome=pass; source=embedded; reason=none; sdk=rust/9.1; app=chat; platform=desktop",
         );
         let overflow_two = ReleaseVerificationReport::parse(
-            "outcome=pass; source=embedded; reason=none; sdk=rust/9.2; app=chat",
+            "outcome=pass; source=embedded; reason=none; sdk=rust/9.2; app=chat; platform=desktop",
         );
         diagnostics.record_release_verification(&overflow_one);
         diagnostics.record_release_verification(&overflow_two);
@@ -1787,6 +1937,7 @@ mod tests {
                 reason: ReleaseVerificationReason::None,
                 sdk: ReleaseVerificationSdk::Other,
                 app: ReleaseVerificationApp::Chat,
+                platform: ReleaseVerificationPlatform::Desktop,
             }),
             2
         );
@@ -1805,6 +1956,7 @@ mod tests {
             assert_eq!(first["source"], "embedded");
             assert_eq!(first["reason"], "none");
             assert_eq!(first["app"], "chat");
+            assert_eq!(first["platform"], "desktop");
             assert_eq!(first["window"], "2");
             assert_eq!(first["total"], "2");
 
@@ -1813,6 +1965,7 @@ mod tests {
                 .find(|event| event.get("sdk").map(String::as_str) == Some("other"))
                 .unwrap();
             assert_eq!(overflow["kind"], "release_verification_aggregate");
+            assert_eq!(overflow["platform"], "desktop");
             assert_eq!(overflow["window"], "2");
             assert_eq!(overflow["total"], "2");
 
@@ -1832,7 +1985,82 @@ mod tests {
         let events = captured.0.lock().unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["sdk"], "ts/1.0");
+        assert_eq!(events[0]["platform"], "desktop");
         assert_eq!(events[0]["window"], "1");
         assert_eq!(events[0]["total"], "3");
+    }
+
+    #[test]
+    fn release_verification_aggregate_splits_counts_by_platform() {
+        let (captured, _guard) = capture();
+        let diagnostics = Diagnostics::with_volume(volume(0, 20.0, 60.0));
+
+        let ios = ReleaseVerificationReport::parse(
+            "outcome=pass; source=embedded; reason=none; sdk=ts/4.4; app=chat; platform=ios",
+        );
+        let android = ReleaseVerificationReport::parse(
+            "outcome=pass; source=embedded; reason=none; sdk=ts/4.4; app=chat; platform=android",
+        );
+        diagnostics.record_release_verification(&ios);
+        diagnostics.record_release_verification(&android);
+        diagnostics.emit_aggregate();
+
+        let events = captured.0.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        let mut platforms: Vec<&str> = events
+            .iter()
+            .map(|event| event["platform"].as_str())
+            .collect();
+        platforms.sort_unstable();
+        assert_eq!(platforms, ["android", "ios"]);
+        assert!(events.iter().all(|event| event["window"] == "1"));
+    }
+
+    #[test]
+    fn release_verification_aggregate_formats_with_main_fmt_layer() {
+        #[derive(Clone, Default)]
+        struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Buffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buffer = Buffer::default();
+        let writer = buffer.clone();
+        // Match main.rs's tracing_subscriber setup (default EnvFilter + uncolored fmt layer).
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_subscriber::EnvFilter::new("info,opensecret=debug"))
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(move || writer.clone()),
+            );
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let diagnostics = Diagnostics::with_volume(volume(0, 20.0, 60.0));
+        let report = ReleaseVerificationReport::parse(
+            "outcome=fallback; source=fetched; reason=bundle-fetch-failed; sdk=ts/4.4; app=chat; platform=web-safari",
+        );
+        diagnostics.record_release_verification(&report);
+        diagnostics.emit_aggregate();
+
+        let rendered = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            rendered.contains("opensecret.transport_v2.diagnostics"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                r#"kind="release_verification_aggregate" outcome="fallback" source="fetched" reason="bundle-fetch-failed" sdk="ts/4.4" app="chat" platform="web-safari" window=1 total=1"#
+            ),
+            "{rendered}"
+        );
     }
 }
