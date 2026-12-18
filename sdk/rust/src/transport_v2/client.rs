@@ -1,6 +1,5 @@
 use std::{
     collections::{HashMap, VecDeque},
-    future::Future,
     marker::PhantomData,
     net::IpAddr,
     pin::Pin,
@@ -85,20 +84,6 @@ impl ReleaseVerificationLatch {
         }
     }
 
-    fn set(&self, header: String) {
-        if self.state.consumed.load(Ordering::Acquire) {
-            return;
-        }
-        let mut slot = self
-            .state
-            .header
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if !self.state.consumed.load(Ordering::Acquire) {
-            *slot = Some(header);
-        }
-    }
-
     fn take(&self) -> Option<String> {
         if self.state.consumed.load(Ordering::Acquire) {
             return None;
@@ -116,54 +101,21 @@ impl ReleaseVerificationLatch {
 
 #[derive(Default)]
 struct ReleaseObservationState {
-    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     last_result: RwLock<Option<ReleaseVerificationResult>>,
 }
 
-#[derive(Default)]
-struct ReleaseObservationOwner {
-    state: Arc<ReleaseObservationState>,
-}
-
-fn record_release_result(state: &ReleaseObservationState, result: &ReleaseVerificationResult) {
+fn record_release_result(
+    state: &ReleaseObservationState,
+    result: &ReleaseVerificationResult,
+    fell_back: bool,
+) {
     if let Ok(mut last_result) = state.last_result.write() {
         *last_result = Some(result.clone());
     }
-    log_release_result(result);
+    log_release_result(result, fell_back);
 }
 
-impl ReleaseObservationOwner {
-    fn start(
-        &self,
-        observation: impl Future<Output = ReleaseVerificationResult> + Send + 'static,
-        latch: ReleaseVerificationLatch,
-        client_app: Option<ClientApp>,
-    ) {
-        let state = Arc::clone(&self.state);
-        let handle = tokio::spawn(async move {
-            let result = observation.await;
-            let header = format_release_verification_header(&result, client_app);
-            // Populate the latch before publishing `last_result` so any reader
-            // observing settlement sees the session header ready immediately.
-            latch.set(header);
-            record_release_result(&state, &result);
-        });
-        let mut tasks = self
-            .state
-            .tasks
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        tasks.retain(|task| !task.is_finished());
-        tasks.push(handle);
-    }
-
-    fn last_result(&self) -> Option<ReleaseVerificationResult> {
-        let last_result = self.state.last_result.read().ok()?;
-        last_result.clone()
-    }
-}
-
-fn log_release_result(result: &ReleaseVerificationResult) {
+fn log_release_result(result: &ReleaseVerificationResult, fell_back: bool) {
     let is_verified = result.outcome == ReleaseVerificationOutcome::Verified;
     let verified_identity = result.identity.as_ref().filter(|_| is_verified);
     if let Some(identity) = verified_identity {
@@ -179,6 +131,7 @@ fn log_release_result(result: &ReleaseVerificationResult) {
             source = ?result.source,
             tlog_verified = result.tlog_verified,
             refresh_error = result.refresh_error,
+            fell_back,
             environment,
             pcr0,
             repository,
@@ -196,20 +149,9 @@ fn log_release_result(result: &ReleaseVerificationResult) {
         source = ?result.source,
         tlog_verified = result.tlog_verified,
         refresh_error = result.refresh_error,
+        fell_back,
         "release verification observation completed"
     );
-}
-
-impl Drop for ReleaseObservationOwner {
-    fn drop(&mut self) {
-        let mut tasks = match self.state.tasks.lock() {
-            Ok(tasks) => tasks,
-            Err(poison) => poison.into_inner(),
-        };
-        for task in tasks.drain(..) {
-            task.abort();
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -221,7 +163,7 @@ pub(crate) struct TransportV2Client {
     /// `None` when the trust policy is a custom allowlist with no official
     /// Maple release to verify.
     release_verifier: Option<ReleaseVerifier>,
-    release_observations: Arc<ReleaseObservationOwner>,
+    release_observations: Arc<ReleaseObservationState>,
     require_release_verification: bool,
     client_app: Option<ClientApp>,
     #[cfg(test)]
@@ -397,7 +339,7 @@ impl TransportV2Client {
             use_mock_attestation,
             pcr0_trust_policy,
             release_verifier,
-            release_observations: Arc::new(ReleaseObservationOwner::default()),
+            release_observations: Arc::new(ReleaseObservationState::default()),
             require_release_verification: false,
             client_app: None,
             #[cfg(test)]
@@ -407,6 +349,11 @@ impl TransportV2Client {
         })
     }
 
+    /// When `false` (the default), session establishment waits for the
+    /// Sigstore release check and falls back to the legacy PCR0 check if it
+    /// fails. When `true`, a Sigstore failure rejects the session and the
+    /// legacy check is not consulted. Only official policies can require
+    /// release verification.
     pub(crate) fn with_require_release_verification(mut self, require: bool) -> Result<Self> {
         if require && self.release_verifier.is_none() {
             return Err(TransportV2Error::InvalidConfiguration);
@@ -437,30 +384,6 @@ impl TransportV2Client {
             .map_err(|_| TransportV2Error::AttestationRejected)
     }
 
-    fn observe_authenticated_document(
-        &self,
-        document: AttestationDocument,
-        latch: ReleaseVerificationLatch,
-    ) {
-        // Checked before the test observer so tests see exactly what a
-        // custom-allowlist session does in production: nothing.
-        let Some(verifier) = &self.release_verifier else {
-            return;
-        };
-        #[cfg(test)]
-        if let Some(observer) = &self.release_observer_for_test {
-            self.release_observations
-                .start(observer(document), latch, self.client_app);
-            return;
-        }
-        let verifier = verifier.clone();
-        self.release_observations.start(
-            async move { verifier.observe(&document).await },
-            latch,
-            self.client_app,
-        );
-    }
-
     async fn observe_document_once(
         &self,
         verifier: &ReleaseVerifier,
@@ -483,11 +406,32 @@ impl TransportV2Client {
             ));
         };
         let result = self.observe_document_once(verifier, document).await;
-        record_release_result(&self.release_observations.state, &result);
+        record_release_result(&self.release_observations, &result, false);
         if !result.is_verified_pass() {
             return Err(TransportV2Error::ReleaseVerificationFailed(
                 result.failure_reason(),
             ));
+        }
+        let header = format_release_verification_header(&result, self.client_app);
+        Ok(ReleaseVerificationLatch::settled(header))
+    }
+
+    /// Default mode for official policies: wait for the Sigstore check, then
+    /// fall back to the legacy PCR0 check when it fails. The legacy check
+    /// decides the session; the report still names the Sigstore failure.
+    async fn verify_release_with_fallback(
+        &self,
+        verifier: &ReleaseVerifier,
+        document: AttestationDocument,
+    ) -> Result<ReleaseVerificationLatch> {
+        let result = self.observe_document_once(verifier, document.clone()).await;
+        if result.is_verified_pass() {
+            record_release_result(&self.release_observations, &result, false);
+        } else {
+            // The Sigstore check failed; the legacy PCR0 check decides.
+            let legacy = verify_attested_pcr0(&self.pcr0_trust_policy, &document).await;
+            record_release_result(&self.release_observations, &result, legacy.is_ok());
+            legacy?;
         }
         let header = format_release_verification_header(&result, self.client_app);
         Ok(ReleaseVerificationLatch::settled(header))
@@ -522,7 +466,7 @@ impl TransportV2Client {
     fn with_release_observer_for_test<F, O>(mut self, observer: F) -> Self
     where
         F: Fn(AttestationDocument) -> O + Send + Sync + 'static,
-        O: Future<Output = ReleaseVerificationResult> + Send + 'static,
+        O: std::future::Future<Output = ReleaseVerificationResult> + Send + 'static,
     {
         self.release_observer_for_test =
             Some(Arc::new(move |document| Box::pin(observer(document))));
@@ -530,7 +474,7 @@ impl TransportV2Client {
     }
 
     pub(crate) fn last_release_verification(&self) -> Option<ReleaseVerificationResult> {
-        self.release_observations.last_result()
+        self.release_observations.last_result.read().ok()?.clone()
     }
 
     pub(crate) fn release_verifier(&self) -> Option<&ReleaseVerifier> {
@@ -540,7 +484,9 @@ impl TransportV2Client {
     /// Establish one session from a single attested X25519MLKEM768 exchange.
     ///
     /// A prepared client secret is never retried. Production documents pass
-    /// Nitro verification and PCR policy before any derived key is trusted.
+    /// Nitro verification before any derived key is trusted. With the default
+    /// configuration the session also waits for the Sigstore release check,
+    /// falling back to the legacy PCR0 check when it fails.
     pub(crate) async fn establish_session(&self) -> Result<TransportV2Session> {
         let started_at = Instant::now();
         let challenge = fresh_challenge()?;
@@ -587,7 +533,11 @@ impl TransportV2Client {
         } else {
             let document =
                 self.authenticate_session_document(&response.attestation_document, &challenge)?;
-            if !self.require_release_verification {
+            // Official policies verify releases through the Sigstore check
+            // after key exchange instead; the legacy PCR0 check only runs
+            // there as the fallback. Static-allowlist policies have no
+            // release verifier, so the legacy check runs here as before.
+            if !self.require_release_verification && self.release_verifier.is_none() {
                 verify_attested_pcr0(&self.pcr0_trust_policy, &document).await?;
             }
             document
@@ -618,10 +568,11 @@ impl TransportV2Client {
             ReleaseVerificationLatch::new()
         } else if self.require_release_verification {
             self.verify_release_now(document).await?
+        } else if let Some(verifier) = &self.release_verifier {
+            self.verify_release_with_fallback(verifier, document)
+                .await?
         } else {
-            let latch = ReleaseVerificationLatch::new();
-            self.observe_authenticated_document(document, latch.clone());
-            latch
+            ReleaseVerificationLatch::new()
         };
         Ok(TransportV2Session {
             secrets: Arc::new(secrets),
@@ -1567,22 +1518,16 @@ mod tests {
     // instead of hanging the suite; each wait ends on a signal or result,
     // never on elapsed time.
     const HANG_GUARD: Duration = Duration::from_secs(5);
-    const RESULT_POLL_INTERVAL: Duration = Duration::from_millis(5);
     // Backstop bound on how long the mock server thread may sit in `respond`
     // waiting for the gate; normally the test releases it first.
     const BUNDLE_GATE_TIMEOUT: Duration = Duration::from_secs(10);
 
-    async fn completed_release_result(client: &TransportV2Client) -> ReleaseVerificationResult {
-        tokio::time::timeout(HANG_GUARD, async {
-            loop {
-                if let Some(result) = client.last_release_verification() {
-                    return result;
-                }
-                tokio::time::sleep(RESULT_POLL_INTERVAL).await;
-            }
-        })
-        .await
-        .expect("completed release result becomes readable")
+    // Release verification settles before establishment returns, so the
+    // recorded result is readable as soon as `establish_session` does.
+    fn completed_release_result(client: &TransportV2Client) -> ReleaseVerificationResult {
+        client
+            .last_release_verification()
+            .expect("release verification is recorded before establishment returns")
     }
 
     #[derive(Clone, Default)]
@@ -1629,7 +1574,7 @@ mod tests {
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();
-        tracing::subscriber::with_default(subscriber, || log_release_result(&result));
+        tracing::subscriber::with_default(subscriber, || log_release_result(&result, false));
 
         let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
         let expected_pcr0 = hex::encode(&release_pcrs()[&0]);
@@ -1637,54 +1582,133 @@ mod tests {
         assert!(logged.contains("environment=\"development\""));
         assert!(logged.contains(&format!("pcr0=\"{expected_pcr0}\"")));
         assert!(logged.contains("source=Embedded"));
+        assert_eq!(logged.matches("fell_back=").count(), 1);
+        assert!(logged.contains("fell_back=false"));
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn authenticated_session_starts_injected_observer_after_checks_without_waiting() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::sync::Notify;
+    #[tokio::test]
+    async fn fallback_log_records_that_the_session_fell_back() {
+        let rejected = ReleaseVerificationResult {
+            outcome: crate::release_verification::ReleaseVerificationOutcome::Rejected,
+            category: "bundle-fetch-failed",
+            source: ReleaseBundleSource::Remote,
+            tlog_verified: false,
+            refresh_error: None,
+            identity: None,
+        };
 
-        let (client, _server, authenticated) =
-            authenticated_session_client(crate::pcr::Pcr0Environment::Development, release_pcrs())
-                .await;
-        let calls = Arc::new(AtomicUsize::new(0));
-        let started = Arc::new(Notify::new());
-        let finish = Arc::new(Notify::new());
-        let observer_calls = Arc::clone(&calls);
-        let observer_started = Arc::clone(&started);
-        let observer_finish = Arc::clone(&finish);
-        let authenticated_before_observer = Arc::clone(&authenticated);
-        let client = client.with_release_observer_for_test(move |_document| {
-            assert!(authenticated_before_observer.load(Ordering::Acquire));
-            observer_calls.fetch_add(1, Ordering::SeqCst);
-            let observer_finish = Arc::clone(&observer_finish);
-            let observer_started = Arc::clone(&observer_started);
-            async move {
-                observer_started.notify_one();
-                observer_finish.notified().await;
-                verified_observer_result()
-            }
-        });
-        // The observer parks on `finish`, which is only notified after the
-        // assertions below, so establishment returning at all is the proof.
-        let session = tokio::time::timeout(HANG_GUARD, client.establish_session())
-            .await
-            .expect("a blocked observer cannot hold establishment past the hang guard")
-            .unwrap();
-        tokio::time::timeout(HANG_GUARD, started.notified())
-            .await
-            .expect("the blocked observer still starts");
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(authenticated.load(Ordering::Acquire));
-        assert!(client.last_release_verification().is_none());
+        let captured = CapturedLog::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || log_release_result(&rejected, true));
 
-        finish.notify_one();
-        let result = completed_release_result(&client).await;
+        let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("fell_back=true"));
+        assert!(logged.contains("category=\"bundle-fetch-failed\""));
+    }
+
+    #[tokio::test]
+    async fn fallback_mode_skips_the_legacy_pcr0_check_when_sigstore_passes() {
+        // The official development static roots do not cover the test bundle's
+        // PCR0, so this policy rejects the legacy check; only skipping it
+        // lets the session through.
+        let strict_legacy_policy =
+            Pcr0TrustPolicy::official_for(crate::pcr::Pcr0Environment::Development)
+                .without_remote_history();
+        let (client, _server, _) =
+            authenticated_session_client_with_policy(strict_legacy_policy, release_pcrs()).await;
+        let session = client
+            .establish_session()
+            .await
+            .expect("a passing Sigstore check establishes the session without the legacy check");
+        let result = completed_release_result(&client);
         assert_eq!(
             result.outcome,
             crate::release_verification::ReleaseVerificationOutcome::Verified
         );
         drop(session);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fallback_mode_reports_the_sigstore_failure_reason_on_the_first_request() {
+        let pcrs = release_pcrs();
+        let policy = release_policy(crate::pcr::Pcr0Environment::Development, &pcrs);
+        let (mut client, _server, state) = authenticated_request_fixture(policy, pcrs, 2).await;
+        client.set_client_app(ClientApp::Work);
+        let client = client.with_release_observer_for_test(|_document| async {
+            ReleaseVerificationResult {
+                outcome: ReleaseVerificationOutcome::Rejected,
+                category: "tlog-unknown-log",
+                source: ReleaseBundleSource::Remote,
+                tlog_verified: false,
+                refresh_error: Some("trust-refresh-failed"),
+                identity: None,
+            }
+        });
+
+        let session = client
+            .establish_session()
+            .await
+            .expect("the legacy check approves after the Sigstore failure");
+        let result = completed_release_result(&client);
+        assert_eq!(result.outcome, ReleaseVerificationOutcome::Rejected);
+
+        send_models_request(&client, &session, Vec::new()).await;
+        send_models_request(&client, &session, Vec::new()).await;
+
+        let captured = state.captured_requests();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(
+            release_verification_headers(&captured[0]),
+            vec!["outcome=fallback; source=fetched; reason=trust-refresh-failed; sdk=rust/5.1; app=work; platform=rust"]
+        );
+        assert!(release_verification_headers(&captured[1]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn fallback_mode_legacy_failure_rejects_establishment_with_the_legacy_error() {
+        // Legacy PCR0 check rejects the release PCR0 (the official
+        // development static roots do not cover it and remote history is
+        // disabled), so both checks fail.
+        let strict_legacy_policy =
+            Pcr0TrustPolicy::official_for(crate::pcr::Pcr0Environment::Development)
+                .without_remote_history();
+        let (client, _server, _) =
+            authenticated_session_client_with_policy(strict_legacy_policy, release_pcrs()).await;
+        let client = client.with_release_observer_for_test(|_document| async {
+            ReleaseVerificationResult {
+                outcome: ReleaseVerificationOutcome::Rejected,
+                category: "bundle-fetch-failed",
+                source: ReleaseBundleSource::Remote,
+                tlog_verified: false,
+                refresh_error: None,
+                identity: None,
+            }
+        });
+
+        let captured = CapturedLog::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _log_capture = tracing::subscriber::set_default(subscriber);
+
+        let error = client
+            .establish_session()
+            .await
+            .expect_err("both checks fail, so establishment must fail");
+        assert!(matches!(error, TransportV2Error::AttestationRejected));
+        let result = completed_release_result(&client);
+        assert_eq!(result.outcome, ReleaseVerificationOutcome::Rejected);
+        assert_eq!(result.category, "bundle-fetch-failed");
+        // The legacy check ran and rejected, so the log must not claim a fallback.
+        let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("fell_back=false"));
+        assert!(!logged.contains("fell_back=true"));
     }
 
     // Answers the bundle request only after the test releases the gate.
@@ -1754,24 +1778,29 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn blocked_bundle_host_does_not_delay_session_establishment() {
+    async fn blocked_bundle_host_holds_session_establishment_until_the_fetch_settles() {
         let (bundle_server, release_bundle) = gated_bundle_server().await;
         let verifier =
             ReleaseVerifier::fetching_for_test(Url::parse(&bundle_server.uri()).unwrap());
         let (client, _session_server, authenticated) =
             authenticated_session_client_sharing(&verifier, release_pcrs()).await;
 
-        // The gate stays closed until establish_session has returned, so the
-        // bundle host cannot answer before then; the hang guard fails the
-        // test if establishment somehow waits for it.
-        let session = tokio::time::timeout(HANG_GUARD, client.establish_session())
+        // The gate stays closed, so the Sigstore check cannot complete and
+        // establishment cannot return; the legacy check never runs either.
+        let establishment = client.establish_session();
+        tokio::pin!(establishment);
+        let premature = tokio::time::timeout(Duration::from_millis(500), &mut establishment).await;
+        assert!(
+            premature.is_err(),
+            "establishment returned before the bundle fetch settled"
+        );
+        release_bundle.send(()).expect("release the bundle gate");
+        let session = tokio::time::timeout(HANG_GUARD, establishment)
             .await
-            .expect("a blocked bundle host cannot hold establishment past the hang guard")
+            .expect("establishment completes once the bundle gate opens")
             .unwrap();
         assert!(authenticated.load(std::sync::atomic::Ordering::Acquire));
-        assert!(client.last_release_verification().is_none());
-        release_bundle.send(()).expect("release the bundle gate");
-        let result = completed_release_result(&client).await;
+        let result = completed_release_result(&client);
         assert_eq!(result.outcome, ReleaseVerificationOutcome::Verified);
         assert_eq!(result.source, ReleaseBundleSource::Remote);
         assert!(result.tlog_verified);
@@ -1795,12 +1824,12 @@ mod tests {
             authenticated_session_client_sharing(&verifier, release_pcrs()).await;
 
         let _first_session = first_client.establish_session().await.unwrap();
-        let first = completed_release_result(&first_client).await;
+        let first = completed_release_result(&first_client);
         assert_eq!(first.outcome, ReleaseVerificationOutcome::Verified);
         assert_eq!(first.source, ReleaseBundleSource::Remote);
 
         let _second_session = second_client.establish_session().await.unwrap();
-        let second = completed_release_result(&second_client).await;
+        let second = completed_release_result(&second_client);
         assert_eq!(second.outcome, ReleaseVerificationOutcome::Verified);
         assert_eq!(second.source, ReleaseBundleSource::Cache);
         assert_eq!(bundle_requests(&bundle_server).await, 1);
@@ -1818,46 +1847,39 @@ mod tests {
         let (second_client, _second_server, _) =
             authenticated_session_client_sharing(&verifier, release_pcrs()).await;
 
-        let _first_session = first_client.establish_session().await.unwrap();
-        wait_for_flight_waiters(&verifier, 1).await;
-        let _second_session = second_client.establish_session().await.unwrap();
+        let first = tokio::spawn(async move {
+            first_client
+                .establish_session()
+                .await
+                .map(|session| (first_client, session))
+        });
+        let second = tokio::spawn(async move {
+            second_client
+                .establish_session()
+                .await
+                .map(|session| (second_client, session))
+        });
         wait_for_flight_waiters(&verifier, 2).await;
         release_bundle.send(()).expect("release the bundle gate");
 
-        let first = completed_release_result(&first_client).await;
-        let second = completed_release_result(&second_client).await;
-        assert_eq!(first.outcome, ReleaseVerificationOutcome::Verified);
-        assert_eq!(first.source, ReleaseBundleSource::Remote);
-        assert_eq!(second.outcome, ReleaseVerificationOutcome::Verified);
-        assert_eq!(second.source, ReleaseBundleSource::Cache);
+        let (first_client, _first_session) = first.await.unwrap().unwrap();
+        let (second_client, _second_session) = second.await.unwrap().unwrap();
+        assert_eq!(
+            completed_release_result(&first_client).outcome,
+            ReleaseVerificationOutcome::Verified
+        );
+        assert_eq!(
+            completed_release_result(&second_client).outcome,
+            ReleaseVerificationOutcome::Verified
+        );
+        let sources = [
+            completed_release_result(&first_client).source,
+            completed_release_result(&second_client).source,
+        ];
+        assert!(sources.contains(&ReleaseBundleSource::Remote));
+        assert!(sources.contains(&ReleaseBundleSource::Cache));
         assert_eq!(bundle_requests(&bundle_server).await, 1);
         assert_eq!(worker_starts.load(std::sync::atomic::Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn dropping_one_client_leaves_the_shared_observation_running() {
-        let (bundle_server, release_bundle) = gated_bundle_server().await;
-        let verifier =
-            ReleaseVerifier::fetching_for_test(Url::parse(&bundle_server.uri()).unwrap());
-        let (first_client, _first_server, _) =
-            authenticated_session_client_sharing(&verifier, release_pcrs()).await;
-        let (second_client, _second_server, _) =
-            authenticated_session_client_sharing(&verifier, release_pcrs()).await;
-
-        let first_session = first_client.establish_session().await.unwrap();
-        wait_for_flight_waiters(&verifier, 1).await;
-        let _second_session = second_client.establish_session().await.unwrap();
-        wait_for_flight_waiters(&verifier, 2).await;
-        // Dropping the client that started the fetch aborts its observation.
-        drop(first_session);
-        drop(first_client);
-        wait_for_flight_waiters(&verifier, 1).await;
-        release_bundle.send(()).expect("release the bundle gate");
-
-        let second = completed_release_result(&second_client).await;
-        assert_eq!(second.outcome, ReleaseVerificationOutcome::Verified);
-        assert!(second.tlog_verified);
-        assert_eq!(bundle_requests(&bundle_server).await, 1);
     }
 
     #[test]
@@ -1936,13 +1958,6 @@ mod tests {
         });
         assert!(client.use_mock_attestation);
         client.establish_session().await.unwrap();
-        assert!(client
-            .release_observations
-            .state
-            .tasks
-            .lock()
-            .unwrap()
-            .is_empty());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(client.last_release_verification().is_none());
     }
@@ -1975,13 +1990,6 @@ mod tests {
 
         assert!(authenticated.load(Ordering::Acquire));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert!(client
-            .release_observations
-            .state
-            .tasks
-            .lock()
-            .unwrap()
-            .is_empty());
         assert!(client.last_release_verification().is_none());
     }
 
@@ -2003,80 +2011,9 @@ mod tests {
         let _log_capture = tracing::subscriber::set_default(subscriber);
 
         client.establish_session().await.unwrap();
-        // Run anything that was scheduled to completion so a stray observation
-        // has logged before the check below, rather than racing it.
-        let scheduled: Vec<_> = client
-            .release_observations
-            .state
-            .tasks
-            .lock()
-            .unwrap()
-            .drain(..)
-            .collect();
-        for task in scheduled {
-            task.await.unwrap();
-        }
 
         let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
         assert!(!logged.contains("release verification"));
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn last_client_drop_cancels_observation_and_discards_its_pending_result() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use tokio::sync::Notify;
-
-        struct CancelSignal {
-            cancelled: Arc<AtomicBool>,
-            signal: Arc<Notify>,
-        }
-        impl Drop for CancelSignal {
-            fn drop(&mut self) {
-                self.cancelled.store(true, Ordering::Release);
-                self.signal.notify_one();
-            }
-        }
-
-        let (client, _server, _) =
-            authenticated_session_client(crate::pcr::Pcr0Environment::Development, release_pcrs())
-                .await;
-        let started = Arc::new(Notify::new());
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let cancelled_signal = Arc::new(Notify::new());
-        let completed = Arc::new(AtomicBool::new(false));
-        let observer_started = Arc::clone(&started);
-        let observer_cancelled = Arc::clone(&cancelled);
-        let observer_cancelled_signal = Arc::clone(&cancelled_signal);
-        let observer_completed = Arc::clone(&completed);
-        let client = client.with_release_observer_for_test(move |_document| {
-            let signal = CancelSignal {
-                cancelled: Arc::clone(&observer_cancelled),
-                signal: Arc::clone(&observer_cancelled_signal),
-            };
-            let observer_started = Arc::clone(&observer_started);
-            let completed = Arc::clone(&observer_completed);
-            async move {
-                let _cancel_on_drop = signal;
-                observer_started.notify_one();
-                std::future::pending::<()>().await;
-                completed.store(true, Ordering::Release);
-                verified_observer_result()
-            }
-        });
-        client.establish_session().await.unwrap();
-        let cloned_client = client.clone();
-        drop(client);
-        tokio::time::timeout(HANG_GUARD, started.notified())
-            .await
-            .expect("another client clone keeps observation alive");
-        let observation_state = Arc::clone(&cloned_client.release_observations.state);
-        drop(cloned_client);
-        tokio::time::timeout(HANG_GUARD, cancelled_signal.notified())
-            .await
-            .expect("last client drop aborts the observation task");
-        assert!(cancelled.load(Ordering::Acquire));
-        assert!(!completed.load(Ordering::Acquire));
-        assert!(observation_state.last_result.read().unwrap().is_none());
     }
 
     #[tokio::test]
@@ -2085,7 +2022,7 @@ mod tests {
             authenticated_session_client(crate::pcr::Pcr0Environment::Development, release_pcrs())
                 .await;
         client.establish_session().await.unwrap();
-        let result = completed_release_result(&client).await;
+        let result = completed_release_result(&client);
         assert_eq!(
             result.outcome,
             crate::release_verification::ReleaseVerificationOutcome::Verified
@@ -2098,18 +2035,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn authenticated_session_survives_release_measurement_rejection() {
+    async fn authenticated_session_falls_back_to_legacy_when_sigstore_rejects_the_measurements() {
+        // A measurement mismatch fails the Sigstore check; the legacy PCR0
+        // check still passes, so the session proceeds and reports fallback.
         let mut pcrs = release_pcrs();
         pcrs.get_mut(&1).unwrap()[0] ^= 1;
         let (client, _server, _) =
             authenticated_session_client(crate::pcr::Pcr0Environment::Development, pcrs).await;
-        client.establish_session().await.unwrap();
-        let result = completed_release_result(&client).await;
+        let session = client
+            .establish_session()
+            .await
+            .expect("legacy PCR0 check approves the session");
+        let result = completed_release_result(&client);
         assert_eq!(
             result.outcome,
             crate::release_verification::ReleaseVerificationOutcome::Rejected
         );
         assert_eq!(result.category, "statement-measurement-mismatch");
+        drop(session);
     }
 
     #[tokio::test]
@@ -2122,7 +2065,7 @@ mod tests {
         let (client, _server, _) =
             authenticated_session_client(crate::pcr::Pcr0Environment::Production, pcrs).await;
         client.establish_session().await.unwrap();
-        let result = completed_release_result(&client).await;
+        let result = completed_release_result(&client);
         assert_eq!(
             result.outcome,
             crate::release_verification::ReleaseVerificationOutcome::Verified
@@ -2263,26 +2206,6 @@ mod tests {
         let mut client = client_with_release_observation_forbidden(&server);
         // Exercise the real Nitro verifier against an unsigned fixture.
         client.use_mock_attestation = false;
-        assert!(matches!(
-            client.establish_session().await,
-            Err(TransportV2Error::AttestationRejected)
-        ));
-    }
-
-    #[tokio::test]
-    async fn pcr_policy_rejects_before_decoding_server_hello() {
-        let server = session_fixture(|request| {
-            let (mut response, _) = answer_session(request, encode_server_hello);
-            response.server_hello = "!".into();
-            response
-        })
-        .await;
-        let client = client_with_release_observation_forbidden(&server)
-            .with_attestation_verifier_for_test(|document, _| {
-                let mut document = parse_mock_attestation(document)?;
-                document.pcrs.insert(0, vec![0x43; 48]);
-                Ok(document)
-            });
         assert!(matches!(
             client.establish_session().await,
             Err(TransportV2Error::AttestationRejected)
@@ -2801,64 +2724,26 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn report_only_latch_never_blocks_attaches_once_after_settlement_and_strips_spoofed_headers(
-    ) {
-        use tokio::sync::Notify;
-
+    async fn release_report_rides_the_first_request_once_and_strips_spoofed_headers() {
         let pcrs = release_pcrs();
         let policy = release_policy(crate::pcr::Pcr0Environment::Development, &pcrs);
-        let (mut client, server, state) = authenticated_request_fixture(policy, pcrs, 3).await;
+        let (mut client, server, state) = authenticated_request_fixture(policy, pcrs, 2).await;
         client.set_client_app(ClientApp::Work);
 
-        let started = Arc::new(Notify::new());
-        let finish = Arc::new(Notify::new());
-        let observer_started = Arc::clone(&started);
-        let observer_finish = Arc::clone(&finish);
-        let client = client.with_release_observer_for_test(move |_document| {
-            let observer_started = Arc::clone(&observer_started);
-            let observer_finish = Arc::clone(&observer_finish);
-            async move {
-                observer_started.notify_one();
-                observer_finish.notified().await;
-                verified_observer_result()
-            }
-        });
+        let client = client
+            .with_release_observer_for_test(move |_document| async { verified_observer_result() });
 
-        let session = tokio::time::timeout(HANG_GUARD, client.establish_session())
-            .await
-            .expect("session establishment does not wait for background observer")
-            .unwrap();
-        tokio::time::timeout(HANG_GUARD, started.notified())
-            .await
-            .expect("background observer starts");
-
-        // Request 1 fires before settlement: must not block, must omit the
-        // report header, and must strip caller-supplied copies.
-        tokio::time::timeout(
-            HANG_GUARD,
-            send_models_request(
-                &client,
-                &session,
-                vec![LogicalHeader::new(
-                    RELEASE_VERIFICATION_HEADER.into(),
-                    "spoofed-before".into(),
-                )
-                .unwrap()],
-            ),
-        )
-        .await
-        .expect("request before settlement does not block on background observer");
-
-        // Let background verification settle, then send Request 2 and Request 3.
-        finish.notify_one();
-        let result = completed_release_result(&client).await;
+        let session = client.establish_session().await.unwrap();
+        let result = completed_release_result(&client);
         assert_eq!(result.outcome, ReleaseVerificationOutcome::Verified);
 
+        // Request 1 carries the settled report exactly once and strips any
+        // caller-supplied copies; request 2 carries none.
         send_models_request(
             &client,
             &session,
             vec![
-                LogicalHeader::new(RELEASE_VERIFICATION_HEADER.into(), "spoofed-settled".into())
+                LogicalHeader::new(RELEASE_VERIFICATION_HEADER.into(), "spoofed-first".into())
                     .unwrap(),
             ],
         )
@@ -2867,22 +2752,21 @@ mod tests {
             &client,
             &session,
             vec![
-                LogicalHeader::new(RELEASE_VERIFICATION_HEADER.into(), "spoofed-after".into())
+                LogicalHeader::new(RELEASE_VERIFICATION_HEADER.into(), "spoofed-second".into())
                     .unwrap(),
             ],
         )
         .await;
 
         let captured = state.captured_requests();
-        assert_eq!(captured.len(), 3);
-        assert!(release_verification_headers(&captured[0]).is_empty());
+        assert_eq!(captured.len(), 2);
         assert_eq!(
-            release_verification_headers(&captured[1]),
+            release_verification_headers(&captured[0]),
             vec![
                 "outcome=pass; source=embedded; reason=none; sdk=rust/5.1; app=work; platform=rust"
             ]
         );
-        assert!(release_verification_headers(&captured[2]).is_empty());
+        assert!(release_verification_headers(&captured[1]).is_empty());
 
         for outer in server.received_requests().await.unwrap() {
             assert!(!outer.headers.contains_key(RELEASE_VERIFICATION_HEADER));
@@ -2890,7 +2774,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn report_only_latch_emits_failure_with_folded_refresh_error_once() {
+    async fn fallback_report_rides_the_first_request_and_folds_the_refresh_error() {
         let pcrs = release_pcrs();
         let policy = release_policy(crate::pcr::Pcr0Environment::Development, &pcrs);
         let (client, _server, state) = authenticated_request_fixture(policy, pcrs, 2).await;
@@ -2906,7 +2790,7 @@ mod tests {
         });
 
         let session = client.establish_session().await.unwrap();
-        let result = completed_release_result(&client).await;
+        let result = completed_release_result(&client);
         assert_eq!(result.outcome, ReleaseVerificationOutcome::Rejected);
 
         send_models_request(&client, &session, Vec::new()).await;
@@ -2916,7 +2800,7 @@ mod tests {
         assert_eq!(captured.len(), 2);
         assert_eq!(
             release_verification_headers(&captured[0]),
-            vec!["outcome=fail; source=fetched; reason=trust-refresh-failed; sdk=rust/5.1; app=other; platform=rust"]
+            vec!["outcome=fallback; source=fetched; reason=trust-refresh-failed; sdk=rust/5.1; app=other; platform=rust"]
         );
         assert!(release_verification_headers(&captured[1]).is_empty());
     }
@@ -2931,14 +2815,6 @@ mod tests {
         let strict_legacy_policy =
             Pcr0TrustPolicy::official_for(crate::pcr::Pcr0Environment::Development)
                 .without_remote_history();
-
-        let (report_only_client, _report_server, _) =
-            authenticated_session_client_with_policy(strict_legacy_policy.clone(), pcrs.clone())
-                .await;
-        assert!(matches!(
-            report_only_client.establish_session().await,
-            Err(TransportV2Error::AttestationRejected)
-        ));
 
         let (mut enforcing_client, server, state) =
             authenticated_request_fixture(strict_legacy_policy, pcrs, 2).await;

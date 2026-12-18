@@ -970,10 +970,14 @@ impl OpenSecretClient {
     /// Require Sigstore release verification to pass before accepting a
     /// non-local Transport V2 session.
     ///
-    /// Defaults to `false` (report-only). When `true`, session establishment
-    /// awaits release verification before returning usable session keys and
-    /// skips legacy signed PCR0 history fallback while keeping Nitro
-    /// attestation and exact-loopback mock boundaries mandatory.
+    /// Defaults to `false` (fallback): session establishment awaits the
+    /// Sigstore release check, and when it fails the legacy signed PCR0
+    /// check decides the session. The session then reports
+    /// `outcome=fallback`; if the legacy check also fails, establishment
+    /// fails. When `true`, session establishment awaits release verification
+    /// before returning usable session keys and skips the legacy signed PCR0
+    /// check while keeping Nitro attestation and exact-loopback mock
+    /// boundaries mandatory.
     ///
     /// Returns [`Error::Configuration`] when `require` is `true` on a client
     /// configured with [`Pcr0TrustPolicy::from_static_allowlist`].
@@ -1027,13 +1031,13 @@ impl OpenSecretClient {
 
     /// Return the most recent completed release-verification observation.
     ///
-    /// In report-only mode (the default), this audit report does not affect
-    /// session acceptance or requests; it is `None` before the first
-    /// observation completes and a slow observation never blocks this read.
-    /// When [`Self::with_require_release_verification`] is enabled, each
-    /// non-local session records its verification outcome before returning or
-    /// rejecting. Mock attestation produces no observation. The returned
-    /// snapshot is independent of the client's stored result.
+    /// Each non-local session records its verification outcome before
+    /// establishment returns; in fallback mode (the default) this is the
+    /// Sigstore result even when the legacy check then decides the session,
+    /// and when [`Self::with_require_release_verification`] is enabled it is
+    /// the deciding result. `None` when no non-local session has run a
+    /// release check yet. Mock attestation produces no observation. The
+    /// returned snapshot is independent of the client's stored result.
     #[must_use]
     pub fn last_release_verification(&self) -> Option<crate::ReleaseVerificationResult> {
         self.transport_v2.last_release_verification()
