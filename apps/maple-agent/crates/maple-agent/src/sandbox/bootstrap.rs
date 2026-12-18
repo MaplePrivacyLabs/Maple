@@ -533,7 +533,7 @@ trap 'rm -rf "$TMPDIR"' EXIT
 {fetch_block}
 REL_DIR="$ROOT/releases/$(date -u +%Y%m%dT%H%M%SZ)-$$"
 mkdir -p "$REL_DIR"
-ARCHIVE_KIND="$(python3 -c '
+ARCHIVE_KIND="$(python3 -I -c '
 import sys, tarfile, zipfile
 p = sys.argv[1]
 if zipfile.is_zipfile(p):
@@ -546,7 +546,7 @@ else:
 if [ "$ARCHIVE_KIND" = "zip" ]; then
   ZIP_DIR="$TMPDIR/zip"
   mkdir -p "$ZIP_DIR"
-  python3 -c 'import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$ARCHIVE" "$ZIP_DIR"
+  python3 -I -c 'import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$ARCHIVE" "$ZIP_DIR"
   INNER_TAR="$(find "$ZIP_DIR" -maxdepth 2 -name '*.tar.gz' -type f | head -n 1 || true)"
   if [ -n "$INNER_TAR" ]; then
     ARCHIVE="$INNER_TAR"
@@ -633,7 +633,7 @@ nohup "$BIN" host authorize-managed \
 for _ in $(seq 1 60); do
   if [ -s "$DIR/ready.json" ]; then
     READY="$(cat "$DIR/ready.json")"
-    python3 -c 'import json,sys; print(json.dumps({{"dir":sys.argv[1],"ready":json.loads(sys.argv[2])}}))' "$DIR" "$READY"
+    python3 -I -c 'import json,sys; print(json.dumps({{"dir":sys.argv[1],"ready":json.loads(sys.argv[2])}}))' "$DIR" "$READY"
     exit 0
   fi
   if [ -s "$DIR/result.json" ]; then
@@ -772,7 +772,7 @@ if [ -z "$AUTH_JSON" ]; then
   cat "$DIR/auth.log" >&2 || true
   exit 1
 fi
-python3 -c 'import json,sys; d=json.loads(sys.argv[1]); sys.exit(0 if d.get("ok") else 1)' "$AUTH_JSON" || {{
+python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); sys.exit(0 if d.get("ok") else 1)' "$AUTH_JSON" || {{
   printf '%s\n' "$AUTH_JSON" >&2
   exit 1
 }}
@@ -787,7 +787,7 @@ for _ in $(seq 1 120); do
 done
 MAPLE_HOST_NO_AUTOSTART=1 "$BIN" remote enable >/dev/null
 {pairing_block}
-python3 -c 'import json,sys; print(json.dumps({{"auth":json.loads(sys.argv[1]),"pairing":json.loads(sys.argv[2])}}))' "$AUTH_JSON" "$PAIR_JSON"
+python3 -I -c 'import json,sys; print(json.dumps({{"auth":json.loads(sys.argv[1]),"pairing":json.loads(sys.argv[2])}}))' "$AUTH_JSON" "$PAIR_JSON"
 "#,
         dir = shell_quote(auth_dir),
         grant = grant_jwt,
