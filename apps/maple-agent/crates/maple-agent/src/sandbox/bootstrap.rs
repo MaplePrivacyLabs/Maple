@@ -239,7 +239,7 @@ case ":${XDG_DATA_DIRS:-}:" in
 esac
 
 if [ -x "/nix/var/nix/profiles/default/bin/sandbox-desktop" ]; then
-  if env_exports="$(python3 - <<'MAPLE_DESKTOP_PROBE_PY'
+  if env_exports="$(python3 -I - <<'MAPLE_DESKTOP_PROBE_PY'
 import os, subprocess, sys, time
 
 UNIT = "maple-sandbox-desktop.service"
@@ -722,7 +722,7 @@ fi
             r#"# Wait until the systemd-owned host wrapper has exec'd `AppRun host serve`
 # and bound its Unix IPC socket before running `remote enable` (prevents older
 # guest binaries that don't honor MAPLE_HOST_NO_AUTOSTART from racing systemd).
-python3 - <<'MAPLE_WAIT_SOCK_PY'
+python3 -I - <<'MAPLE_WAIT_SOCK_PY'
 import os, subprocess, time
 
 uid = os.getuid()
@@ -966,6 +966,7 @@ mod tests {
             "unset LD_LIBRARY_PATH ALSA_PLUGIN_DIR WAYLAND_DISPLAY MAPLE_MANAGED_X11_DESKTOP"
         ));
         assert!(tf_script.contains("MAPLE_MANAGED_X11_DESKTOP='1'"));
+        assert!(tf_script.contains("python3 -I - <<'MAPLE_DESKTOP_PROBE_PY'"));
         assert!(tf_script.contains("Restart=always"));
         assert!(tf_script.contains("TimeoutStopSec=45"));
     }
@@ -986,6 +987,7 @@ mod tests {
         assert!(deliver.contains("MAPLE_HOST_NO_AUTOSTART=1 \"$BIN\" remote enable"));
         assert!(deliver.contains("MAPLE_HOST_NO_AUTOSTART=1 \"$BIN\" remote begin-pairing"));
         assert!(deliver.contains("MAPLE_WAIT_SOCK_PY"));
+        assert!(deliver.contains("python3 -I - <<'MAPLE_WAIT_SOCK_PY'"));
 
         let ensure = build_ensure_unit_and_start_script(
             GuestLayout::WorkspaceRoot,

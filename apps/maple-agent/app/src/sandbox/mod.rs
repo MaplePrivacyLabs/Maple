@@ -3109,7 +3109,7 @@ MAIN_PID="$(systemctl show -p MainPID --value maple-work-host.service)"
 test "$MAIN_PID" -gt 1
 # `maple-agent` hardens itself with PR_SET_DUMPABLE=0, so reading its
 # `/proc/$MAIN_PID/environ` requires root (`sudo`).
-sudo python3 - "$MAIN_PID" <<'PY'
+sudo python3 -I - "$MAIN_PID" <<'PY'
 import os, shutil, subprocess, sys
 
 pid = int(sys.argv[1])
