@@ -428,10 +428,10 @@ fn incompatible_alternate(
 mod tests {
     use super::*;
     use crate::model_config::{
-        enabled_api_completion_model_ids, AUTO_POWERFUL_MODEL_ID, AUTO_QUICK_MODEL_ID,
-        AUTO_UTILITY_MODEL_ID, AUTO_VISION_MODEL_ID, DEEPSEEK_V4_1_FLASH_1214_MODEL_ID,
-        DEEPSEEK_V4_1_FLASH_MODEL_ID, GEMMA4_31B_MODEL_ID, GLM_5_3_FLASH_MODEL_ID,
-        GLM_5_3_MODEL_ID, LLAMA3_3_70B_MODEL_ID, QUICK_MODEL_ID,
+        enabled_api_completion_model_ids, enabled_routable_completion_model_ids,
+        AUTO_POWERFUL_MODEL_ID, AUTO_QUICK_MODEL_ID, AUTO_UTILITY_MODEL_ID, AUTO_VISION_MODEL_ID,
+        DEEPSEEK_V4_1_FLASH_1214_MODEL_ID, DEEPSEEK_V4_1_FLASH_MODEL_ID, GEMMA4_31B_MODEL_ID,
+        GLM_5_3_FLASH_MODEL_ID, GLM_5_3_MODEL_ID, LLAMA3_3_70B_MODEL_ID, QUICK_MODEL_ID,
     };
     use crate::provider_registry::{ProviderId, PROVIDER_REGISTRY};
     use std::collections::HashMap;
@@ -513,10 +513,15 @@ mod tests {
                 );
                 let unique = candidates.iter().collect::<std::collections::BTreeSet<_>>();
                 assert_eq!(unique.len(), candidates.len(), "duplicate candidate");
+                assert!(
+                    enabled_api_completion_model_ids().any(|id| id == candidates[0]),
+                    "preferred candidate {} must be a listed API completion model",
+                    candidates[0]
+                );
                 for candidate in &candidates {
                     assert!(
-                        enabled_api_completion_model_ids().any(|id| id == *candidate),
-                        "{candidate} is not an enabled API completion model"
+                        enabled_routable_completion_model_ids().any(|id| id == *candidate),
+                        "{candidate} is not an enabled routable completion model"
                     );
                     assert!(
                         PROVIDER_REGISTRY.completion_model(candidate).is_some(),
@@ -600,11 +605,22 @@ mod tests {
     #[test]
     fn uncensored_models_are_never_auto_candidates() {
         use crate::model_config::{
-            DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID, INKLING_2_SMALL_UNCENSORED_MODEL_ID,
-        };
-        for uncensored in [
-            DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
+            DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID, DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
             INKLING_2_SMALL_UNCENSORED_MODEL_ID,
+        };
+        for (requested, resolved) in [
+            (
+                DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
+                DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
+            ),
+            (
+                DEEPSEEK_V4_1_FLASH_UNCENSORED_MODEL_ID,
+                DEEPSEEK_V4_1_FLASH_1214_UNCENSORED_MODEL_ID,
+            ),
+            (
+                INKLING_2_SMALL_UNCENSORED_MODEL_ID,
+                INKLING_2_SMALL_UNCENSORED_MODEL_ID,
+            ),
         ] {
             for plan in [ModelPlan::Free, ModelPlan::Paid] {
                 for mode in [
@@ -614,15 +630,16 @@ mod tests {
                     ModelSelectionMode::AutoVision,
                 ] {
                     let candidates = auto_model_candidates(mode, plan).expect("auto tier");
-                    assert!(!candidates.contains(&uncensored), "{mode:?} {plan:?}");
+                    assert!(!candidates.contains(&requested), "{mode:?} {plan:?}");
+                    assert!(!candidates.contains(&resolved), "{mode:?} {plan:?}");
                 }
                 assert_eq!(
-                    ModelSelectionMode::from_requested_model(uncensored),
+                    ModelSelectionMode::from_requested_model(requested),
                     ModelSelectionMode::Explicit
                 );
                 assert_eq!(
-                    ModelAliasTargets::for_plan(plan).resolve(uncensored),
-                    uncensored
+                    ModelAliasTargets::for_plan(plan).resolve(requested),
+                    resolved
                 );
             }
         }
