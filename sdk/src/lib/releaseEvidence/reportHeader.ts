@@ -20,6 +20,12 @@ export const SDK_LABEL = `ts/${SDK_MAJOR}.${SDK_MINOR}`;
 /**
  * Formats the report for a settled verification.
  *
+ * `outcome` is `pass` or `fallback`, never `fail`: a session that fails
+ * both checks never opens, and an enforcing session that fails rejects
+ * without reporting, so a failed result here is one the signed PCR0 gate
+ * accepted anyway. `reason` names the Sigstore failure that caused the
+ * fallback.
+ *
  * `app` is the request's own `x-maple-client-app` value, so a caller cannot
  * report an application the SDK does not know; anything else reports as
  * `other`. `platform` is the bucket resolved when the SDK was configured;
@@ -33,6 +39,7 @@ export function formatReleaseVerificationReport(
   const reportedApp = app !== undefined && REPORTED_APPS.has(app) ? app : UNKNOWN_APP;
   // Absent on failures that stopped before a bundle was looked up.
   const source = result.source ?? "none";
+  const outcome = result.outcome === "pass" ? "pass" : "fallback";
 
   let reason = "none";
   if (result.outcome === "fail") {
@@ -43,7 +50,7 @@ export function formatReleaseVerificationReport(
   }
 
   return [
-    `outcome=${result.outcome}`,
+    `outcome=${outcome}`,
     `source=${source}`,
     `reason=${reason}`,
     `sdk=${SDK_LABEL}`,

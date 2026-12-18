@@ -129,6 +129,10 @@ test("release verification headers match the wire fixture", async () => {
 
   expect(new Set(headers).size).toBe(headers.length);
 
+  // `fail` is never reported: a session that fails both checks never opens,
+  // and an enforcing failure rejects without a session.
+  const outcomes = new Set(headers.map((header) => header.split(";", 1)[0]));
+  expect(outcomes).toEqual(new Set(["outcome=pass", "outcome=fallback"]));
   for (const header of headers) {
     expect(header).toMatch(PLATFORM_FIELD);
   }
