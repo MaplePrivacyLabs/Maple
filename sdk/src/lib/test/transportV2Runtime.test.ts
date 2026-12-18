@@ -775,7 +775,7 @@ describe("Transport V2 runtime", () => {
     expect(restore).not.toHaveBeenCalled();
   });
 
-  test("a report-only OAuth continuation does not restore under an enforcing policy", async () => {
+  test("a fallback OAuth continuation does not restore under an enforcing policy", async () => {
     const restore = mock(() => fakeClient("11111111111111111111111111111111"));
     const runtime = new TransportV2Runtime({
       establish: async () => fakeClient("11111111111111111111111111111111"),

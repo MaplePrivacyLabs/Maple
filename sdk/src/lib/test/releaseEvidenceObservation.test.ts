@@ -1,5 +1,5 @@
-// The report-only observation: bundle lookup, cache and embedded bundles, and
-// how the Transport V2 session starts it.
+// The release-evidence observation: bundle lookup, cache and embedded
+// bundles, and how the Transport V2 session waits for it.
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -10,6 +10,7 @@ import { isLocalDevelopmentApiUrl, type AttestationDocument } from "../attestati
 import { requireTrustedPcr0, type PcrConfig } from "../pcr";
 import { approvalKeyPem } from "../releaseEvidence/approvalKeys";
 import { EMBEDDED_BUNDLES, findEmbeddedBundle } from "../releaseEvidence/embedded";
+import { ReleaseVerificationError } from "../releaseEvidence/errors";
 import { fetchReleaseBundle, type FetchBundle } from "../releaseEvidence/fetchBundle";
 import {
   getLastReleaseEvidenceResult,
@@ -17,6 +18,7 @@ import {
   resetReleaseEvidenceState,
   type ReleaseEvidenceObservation
 } from "../releaseEvidence/observe";
+import type { ReleaseEvidenceResult } from "../releaseEvidence/types";
 import {
   TransportV2Client,
   authenticateTransportV3AttestationDocumentWithDependencies,
@@ -56,6 +58,25 @@ const PRODUCTION_RELEASE: ReleaseEvidenceObservation = {
 const CUSTOM_RELEASE: ReleaseEvidenceObservation = {
   ...UNKNOWN_RELEASE,
   environment: "production"
+};
+
+// A settled verification the mocked observers return. The session wiring
+// under test observes; its outcome is covered by the dedicated fallback and
+// enforcement tests.
+const VERIFIED: ReleaseEvidenceResult = {
+  outcome: "pass",
+  environment: "development",
+  pcr0: DEV_RELEASE.pcr0,
+  source: "embedded",
+  identity: {
+    environment: "development",
+    pcr0: DEV_RELEASE.pcr0,
+    repository: "example/project",
+    commit: "0".repeat(40),
+    buildRunId: "1",
+    buildRunAttempt: 1,
+    logIndex: "0"
+  }
 };
 
 const REMOTE_API_URL = "https://enclave.example.test";
@@ -116,21 +137,6 @@ function responseWithoutStream(body: Uint8Array | string): Response {
 const networkForbidden: FetchBundle = async () => {
   throw new Error("this observation must not use the network");
 };
-
-// The session starts the observation without waiting; tests that check its
-// outcome poll until it lands, bounded so a stuck observer fails the test.
-const POLL_ATTEMPTS = 500;
-const POLL_INTERVAL_MS = 2;
-
-async function waitFor(read: () => unknown): Promise<void> {
-  for (let attempt = 0; attempt < POLL_ATTEMPTS; attempt += 1) {
-    const landed = read() !== undefined;
-    if (landed) {
-      return;
-    }
-    await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
-  }
-}
 
 beforeEach(() => {
   resetReleaseEvidenceState();
@@ -444,9 +450,9 @@ describe("session wiring", () => {
       { environment: "development" },
       async (observation) => {
         observed = observation;
+        return VERIFIED;
       }
     );
-    await waitFor(() => observed);
     expect(observed).toEqual(DEV_RELEASE);
   });
 
@@ -454,7 +460,6 @@ describe("session wiring", () => {
     await establishAndDispose(REMOTE_API_URL, { environment: "development" }, (observation) =>
       observeReleaseEvidence(observation, { fetchImpl: networkForbidden })
     );
-    await waitFor(() => getLastReleaseEvidenceResult());
     expect(getLastReleaseEvidenceResult()).toMatchObject({ outcome: "pass", source: "embedded" });
   });
 
@@ -462,7 +467,6 @@ describe("session wiring", () => {
     await establishAndDispose(REMOTE_API_URL, { environment: "production" }, (observation) =>
       observeReleaseEvidence(observation, { fetchImpl: networkForbidden })
     );
-    await waitFor(() => getLastReleaseEvidenceResult());
     expect(getLastReleaseEvidenceResult()).toMatchObject({
       outcome: "fail",
       environment: "production",
@@ -515,8 +519,8 @@ describe("session wiring", () => {
       let observed: ReleaseEvidenceObservation | undefined;
       await establishAndDispose(REMOTE_API_URL, { environment }, async (observation) => {
         observed = observation;
+        return VERIFIED;
       });
-      await waitFor(() => observed);
       expect(observed).toEqual({ ...DEV_RELEASE, environment });
     }
   );
@@ -577,30 +581,25 @@ describe("session wiring", () => {
     });
   });
 
-  test("a pending observer cannot hold the establishment deadline", async () => {
-    let finishObservation!: () => void;
-    const pending = new Promise<void>((resolve) => {
-      finishObservation = resolve;
-    });
+  test("a pending observer fails establishment at the deadline", async () => {
+    const never = new Promise<ReleaseEvidenceResult>(() => {});
     let observerStarted = false;
     const observer = () => {
       observerStarted = true;
-      return pending;
+      return never;
     };
-    try {
-      const client = await Promise.race([
-        establishSession(REMOTE_API_URL, { environment: "development" }, observer, {
-          establishmentTimeoutMs: 300
-        }),
-        Bun.sleep(1000).then(() => {
-          throw new Error("establishment waited for the observer");
-        })
-      ]);
-      expect(observerStarted).toBe(true);
-      expect(client.isUsable()).toBe(true);
-      client.dispose();
-    } finally {
-      finishObservation();
-    }
+
+    const establishing = establishSession(
+      REMOTE_API_URL,
+      { environment: "development" },
+      observer,
+      {
+        establishmentTimeoutMs: 100
+      }
+    );
+
+    await expect(establishing).rejects.toBeInstanceOf(ReleaseVerificationError);
+    await expect(establishing).rejects.toMatchObject({ category: "observation-timeout" });
+    expect(observerStarted).toBe(true);
   });
 });

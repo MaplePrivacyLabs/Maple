@@ -28,7 +28,6 @@ function openSecretClientPlatform(): ClientPlatform {
 
 export function openSecretClientConfig() {
   const environment = openSecretPcrEnvironment();
-  const requireReleaseVerification = environment === "development";
 
   return {
     apiUrl: import.meta.env.VITE_OPEN_SECRET_API_URL,
@@ -37,7 +36,8 @@ export function openSecretClientConfig() {
     clientPlatform: openSecretClientPlatform(),
     pcrConfig: {
       environment,
-      requireReleaseVerification,
+      // Fallback comes first for every target; each target enforces on its own later.
+      requireReleaseVerification: false,
       pcr0Values: [...PCR0_VALUES],
       pcr0DevValues: [...PCR0_DEV_VALUES]
     }

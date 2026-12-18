@@ -74,7 +74,7 @@ export interface TransportV2ClientDependencies {
     challenge: Uint8Array,
     apiUrl: string,
     pcrConfig: PcrConfig
-  ) => Promise<{ document: AttestationDocument; observer?: ReleaseEvidenceObserver }>;
+  ) => Promise<AuthenticatedTransportV3Document>;
   /** Test override; production establishment is independently bounded to 30 seconds. */
   establishmentTimeoutMs?: number;
 }
@@ -119,6 +119,31 @@ type ReleaseEvidenceObserver = (
   observation: ReleaseEvidenceObservation
 ) => Promise<ReleaseEvidenceResult>;
 
+/**
+ * How establishment handles Maple release verification for a policy.
+ *
+ * - `enforced`: the session opens only if release verification passes.
+ * - `fallback`: release verification runs first; a failure falls back to
+ *   the legacy PCR0 gate, which then decides.
+ *
+ * Absent for a loopback development server, a static-allowlist policy, or
+ * dependencies that wire in no release verifier at all.
+ */
+export type TransportV3ReleaseVerificationMode =
+  | { kind: "enforced"; observer: ReleaseEvidenceObserver }
+  | {
+      kind: "fallback";
+      observer: ReleaseEvidenceObserver;
+      /** The legacy PCR0 gate, deferred until release verification fails. */
+      legacyPcr0Gate: () => Promise<unknown>;
+    };
+
+/** @internal The authenticated document plus how its release verification runs. */
+export interface AuthenticatedTransportV3Document {
+  document: AttestationDocument;
+  releaseVerification?: TransportV3ReleaseVerificationMode;
+}
+
 /** @internal Dependency boundary for PCR-gate ordering tests. */
 export interface TransportV3AttestationVerificationDependencies {
   isLocalDevelopmentApiUrl: typeof isLocalDevelopmentApiUrl;
@@ -161,12 +186,11 @@ function startObservation(
 const DEADLINE_PASSED = "deadline-passed";
 
 /**
- * Waits for a session's required release verification and throws unless it
- * passed. Running out of the establishment deadline first counts as an
- * `observation-timeout` failure, so a verifier that never settles cannot hold
- * the session open.
+ * Waits for a session's release verification inside the establishment
+ * deadline. Running out of deadline first counts as an `observation-timeout`
+ * failure, so a verifier that never settles cannot hold the session open.
  */
-async function requireReleaseVerificationPass(
+async function settleReleaseVerification(
   verification: Promise<ReleaseEvidenceResult>,
   deadline: AbortSignal
 ): Promise<ReleaseEvidenceResult> {
@@ -183,9 +207,44 @@ async function requireReleaseVerificationPass(
   if (result === DEADLINE_PASSED) {
     throw new ReleaseVerificationError("observation-timeout");
   }
+  return result;
+}
+
+/**
+ * Waits for a session's required release verification and throws unless it
+ * passed.
+ */
+async function requireReleaseVerificationPass(
+  verification: Promise<ReleaseEvidenceResult>,
+  deadline: AbortSignal
+): Promise<ReleaseEvidenceResult> {
+  const result = await settleReleaseVerification(verification, deadline);
   if (result.outcome !== "pass") {
     throw new ReleaseVerificationError(result.category);
   }
+  return result;
+}
+
+/**
+ * Fallback mode: waits for release verification, and when it fails lets the
+ * legacy PCR0 gate decide. A session the gate accepts keeps the failed
+ * result, which the report renders as `outcome=fallback`, and logs that it
+ * fell back. Public values only: no payload, identity or session data.
+ */
+async function settleReleaseVerificationWithFallback(
+  verification: Promise<ReleaseEvidenceResult>,
+  deadline: AbortSignal,
+  legacyPcr0Gate: () => Promise<unknown>
+): Promise<ReleaseEvidenceResult> {
+  const result = await settleReleaseVerification(verification, deadline);
+  if (result.outcome === "pass") {
+    return result;
+  }
+  await legacyPcr0Gate();
+  console.warn(
+    `release evidence: fallback environment=${result.environment} pcr0=${result.pcr0} ` +
+      `category=${result.category} accepted by the signed PCR0 gate`
+  );
   return result;
 }
 
@@ -205,7 +264,7 @@ export async function authenticateTransportV3AttestationDocumentWithDependencies
   apiUrl: string,
   pcrConfig: PcrConfig,
   dependencies: TransportV3AttestationVerificationDependencies = defaultVerificationDependencies
-): Promise<{ document: AttestationDocument; observer?: ReleaseEvidenceObserver }> {
+): Promise<AuthenticatedTransportV3Document> {
   if (dependencies.isLocalDevelopmentApiUrl(apiUrl)) {
     const document = await dependencies.parseLocalDocument(encodedDocument);
     return { document };
@@ -216,21 +275,41 @@ export async function authenticateTransportV3AttestationDocumentWithDependencies
     awsRootCertDer,
     challenge
   );
-  const observer = isStaticAllowlistPcrConfig(pcrConfig)
-    ? undefined
-    : dependencies.observeReleaseEvidence;
-
-  if (!pcrConfig.requireReleaseVerification) {
+  if (isStaticAllowlistPcrConfig(pcrConfig)) {
+    // A private allowlist runs no Maple release verification, so its PCR0
+    // gate runs here, before key exchange, as it always has.
     await dependencies.requireTrustedPcr0(document.pcrs, pcrConfig);
-    return { document, observer };
+    return { document };
   }
-  // Release verification, not the signed PCR0 roots, decides whether the
-  // enclave is approved, so the signed history is never consulted.
+
+  const observer = dependencies.observeReleaseEvidence;
+  if (pcrConfig.requireReleaseVerification) {
+    // Release verification, not the signed PCR0 roots, decides whether the
+    // enclave is approved, so the signed history is never consulted.
+    if (!observer) {
+      throw new TransportV2ProtocolError(
+        "Transport v3 requires a release verifier for this policy."
+      );
+    }
+    requireWellFormedPcr0(document.pcrs);
+    return { document, releaseVerification: { kind: "enforced", observer } };
+  }
   if (!observer) {
-    throw new TransportV2ProtocolError("Transport v3 requires a release verifier for this policy.");
+    // No release verifier was wired in, so there is nothing to wait for
+    // after key exchange; the signed PCR0 gate alone decides, as before.
+    await dependencies.requireTrustedPcr0(document.pcrs, pcrConfig);
+    return { document };
   }
-  requireWellFormedPcr0(document.pcrs);
-  return { document, observer };
+  // Fallback mode: release verification runs first, after key exchange; the
+  // signed PCR0 gate runs only if it fails.
+  return {
+    document,
+    releaseVerification: {
+      kind: "fallback",
+      observer,
+      legacyPcr0Gate: () => dependencies.requireTrustedPcr0(document.pcrs, pcrConfig)
+    }
+  };
 }
 
 const defaultDependencies: TransportV2ClientDependencies = {
@@ -371,7 +450,7 @@ export class TransportV2Client {
 
       // Authenticate the enclave before decoding the hello, and authenticate
       // the exact hello bytes before parsing them or using the key share.
-      const { document, observer } = await dependencies.authenticateDocument(
+      const { document, releaseVerification } = await dependencies.authenticateDocument(
         sessionResponse.attestationDocument,
         challenge,
         apiUrl,
@@ -407,17 +486,23 @@ export class TransportV2Client {
         throw new TransportV2ProtocolError("Transport v3 derived session ID does not match.");
       }
 
-      let verification: Promise<ReleaseEvidenceResult> | undefined;
-      if (observer) {
+      // No session is returned until its release verification settles: an
+      // enforcing one must pass, and a fallback one falls back to the signed
+      // PCR0 gate on failure. The settled report rides the first request.
+      let verified: ReleaseEvidenceResult | undefined;
+      if (releaseVerification) {
         const environment = policy.environment ?? "production";
         const observation = releaseEvidenceObservationFromPcrs(document.pcrs, environment);
-        verification = startObservation(observer, observation);
-      }
-      // An enforcing session is not returned until verification passes; a
-      // report-only one sends its report once the observation settles.
-      let verified: ReleaseEvidenceResult | undefined;
-      if (verification && policy.requireReleaseVerification) {
-        verified = await requireReleaseVerificationPass(verification, timeoutController.signal);
+        const verification = startObservation(releaseVerification.observer, observation);
+        if (releaseVerification.kind === "enforced") {
+          verified = await requireReleaseVerificationPass(verification, timeoutController.signal);
+        } else {
+          verified = await settleReleaseVerificationWithFallback(
+            verification,
+            timeoutController.signal,
+            releaseVerification.legacyPcr0Gate
+          );
+        }
       }
 
       const session = new TransportV2Session(
@@ -429,12 +514,6 @@ export class TransportV2Client {
       const client = new TransportV2Client(apiUrl, fetchImplementation, session);
       if (verified) {
         client.#unreportedReleaseEvidence = verified;
-      } else if (verification) {
-        // Report-only: requests go out without waiting, and the first one
-        // sent after the observation settles carries its report.
-        void verification.then((result) => {
-          client.#unreportedReleaseEvidence = result;
-        });
       }
       return client;
     } catch (error) {
@@ -510,8 +589,9 @@ export class TransportV2Client {
 
   /**
    * Removes any caller-supplied release verification report, which only the
-   * SDK may send, and attaches this session's report to the first request
-   * after verification settles. The report goes out once per session.
+   * SDK may send, and attaches this session's own report to its first
+   * request. Verification settles before the session is returned, so the
+   * report always rides that request, once per session.
    */
   #withReleaseVerificationReport(request: TransportV2Request): TransportV2Request {
     const headers = (request.headers ?? []).filter(
