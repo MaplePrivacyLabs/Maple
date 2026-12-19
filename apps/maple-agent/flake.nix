@@ -140,12 +140,12 @@
               outputHashes = {
                 "libsqlite3-sys-0.38.2" = "sha256-+Ppdrv03WsGQkCcWw6qiwnDnbY/z4ql2O/RSxEdXuyQ=";
                 "pake-cpace-0.1.0" = "07ig50fcmrlsccn0pmxk30bznbdqq9fgs01y9qw9881vv34a18gj";
-                "collections-0.1.0" = "sha256-d2GVmZgvJzLk1pbNtPedw0V09+ANZFORZjTSLVxw7jc=";
+                "gpui-0.3.0" = "sha256-5WgW8gMtW7/Vwmh/t+UmSTI6CSkDbn+63z32xO3PUA8=";
                 "wasm_thread-0.3.3" = "sha256-+lRLCIk0S6Y5ORYjDKsYYHia2FtoSoh+rWkQh7mnPBE=";
                 "xim-ctext-0.3.0" = "sha256-pRT4Sz1JU9ros47/7pmIW9kosWOGMOItcnNd+VrvnpE=";
                 "zed-font-kit-0.14.1-zed" = "sha256-KXygi0olNQi5yM8eaJVykNDtbPMDjT+cWPBF8UrtXR4=";
-                "zed-scap-0.0.8-zed" = "sha256-BihiQHlal/eRsktyf0GI3aSWsUCW7WcICMsC2Xvb7kw=";
                 "cua-driver-sdk-0.38.0" = "sha256-nXvjGhAxEB5rTOC9oCbWiULttOijpszAjuuC/R3WfWI=";
+                "tinfoil-verifier-0.3.1" = "sha256-WPFeUkYXNuUctd8gX8gmHJQt9Qbt8FSKxdXEMiHiINg=";
               };
             };
 

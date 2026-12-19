@@ -330,13 +330,6 @@ pub struct Prepaint {
     visibility: Visibility,
 }
 
-impl<T: ScrollTarget> IntoElement for Scrollbar<T> {
-    type Element = Self;
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl<T: ScrollTarget> Element for Scrollbar<T> {
     type RequestLayoutState = ();
     type PrepaintState = Prepaint;

@@ -561,9 +561,10 @@ impl SecretInput {
     fn character_palette(
         &mut self,
         _: &text_input::ShowCharacterPalette,
-        window: &mut Window,
+        #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] window: &mut Window,
         _: &mut Context<Self>,
     ) {
+        #[cfg(target_os = "macos")]
         window.show_character_palette();
     }
 
@@ -785,14 +786,6 @@ struct SecretPrepaint {
     scroll_x: Pixels,
     selection: Option<PaintQuad>,
     cursor: Option<PaintQuad>,
-}
-
-impl IntoElement for SecretElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for SecretElement {

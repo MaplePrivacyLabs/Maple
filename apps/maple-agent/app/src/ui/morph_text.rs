@@ -14,8 +14,8 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Bounds, Element, ElementId, GlobalElementId, Hsla, IntoElement, LayoutId, Pixels,
-    SharedString, Style, TextAlign, Window, point, px, size,
+    App, Bounds, Element, ElementId, GlobalElementId, Hsla, LayoutId, Pixels, SharedString, Style,
+    TextAlign, Window, point, px, size,
 };
 
 /// How long a morph takes; torph's default.
@@ -221,14 +221,6 @@ fn common_letters(a: &[Letter], b: &[Letter]) -> Vec<(usize, usize)> {
         }
     }
     pairs
-}
-
-impl IntoElement for MorphText {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for MorphText {

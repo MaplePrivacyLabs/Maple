@@ -783,9 +783,7 @@ impl ChatScreen {
                     .focus_visible(widgets::focus_ring)
                     .on_key_down(ChatScreen::sidebar_button_key_down)
             })
-            .when(!pressable, |el| {
-                el.a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
-            })
+            .when(!pressable, |el| el.aria_disabled(true))
             .when(pressable, |el| {
                 el.hover(|style| style.cursor_pointer())
                     .when_some(label, |el, label| {

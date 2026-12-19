@@ -2135,9 +2135,10 @@ impl TextInput {
     fn show_character_palette(
         &mut self,
         _: &ShowCharacterPalette,
-        window: &mut Window,
+        #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] window: &mut Window,
         _: &mut Context<Self>,
     ) {
+        #[cfg(target_os = "macos")]
         window.show_character_palette();
     }
 
@@ -2829,14 +2830,6 @@ struct PrepaintState {
     scroll_y: Pixels,
     cursor: Option<PaintQuad>,
     selection: Vec<PaintQuad>,
-}
-
-impl IntoElement for TextElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for TextElement {

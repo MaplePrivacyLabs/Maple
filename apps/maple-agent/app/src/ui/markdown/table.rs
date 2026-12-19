@@ -478,14 +478,6 @@ impl Element for TableElement {
     }
 }
 
-impl IntoElement for TableElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

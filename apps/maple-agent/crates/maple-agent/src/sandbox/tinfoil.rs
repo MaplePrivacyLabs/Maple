@@ -422,10 +422,7 @@ impl TinfoilContainer {
         let vars = self.parsed_variables();
         // List view may omit variables on older API revisions; when present,
         // require NO_MONITOR=1 if any variables exist.
-        if !vars.is_empty() && vars.get(SANDBOX_NO_MONITOR_ENV).map(String::as_str) != Some("1") {
-            return false;
-        }
-        true
+        vars.is_empty() || vars.get(SANDBOX_NO_MONITOR_ENV).map(String::as_str) == Some("1")
     }
 
     pub fn to_snapshot(&self) -> ProviderResourceSnapshot {

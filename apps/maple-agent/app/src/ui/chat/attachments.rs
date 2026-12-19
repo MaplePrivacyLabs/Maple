@@ -183,9 +183,9 @@ impl ChatScreen {
             cx.notify();
             return;
         }
-        let extension = match image.format {
-            gpui::ImageFormat::Jpeg => "jpg",
-            gpui::ImageFormat::Webp => "webp",
+        let extension = match image.format.mime_type() {
+            "image/jpeg" => "jpg",
+            "image/webp" => "webp",
             _ => "png",
         };
         let name = format!("pasted-{}.{extension}", self.draft_attachments.len() + 1);
@@ -494,10 +494,13 @@ fn draft_image_mime(name: &str, bytes: &[u8]) -> Result<&'static str, Preparatio
     if bytes.len() as u64 > MAX_DRAFT_IMAGE_BYTES {
         return Err(PreparationError::NamedImageTooLarge(name.to_string()));
     }
-    match image_format_from_bytes(bytes) {
-        Some(gpui::ImageFormat::Png) => Ok("image/png"),
-        Some(gpui::ImageFormat::Jpeg) => Ok("image/jpeg"),
-        Some(gpui::ImageFormat::Webp) => Ok("image/webp"),
+    match image_format_from_bytes(bytes)
+        .as_ref()
+        .map(gpui::ImageFormat::mime_type)
+    {
+        Some("image/png") => Ok("image/png"),
+        Some("image/jpeg") => Ok("image/jpeg"),
+        Some("image/webp") => Ok("image/webp"),
         _ => Err(PreparationError::UnsupportedImage(name.to_string())),
     }
 }
@@ -549,7 +552,7 @@ fn draft_pictures(bytes: &[u8]) -> Result<DraftPictures, String> {
             .write_to(&mut png, image::ImageFormat::Png)
             .map_err(|error| error.to_string())?;
         Ok::<_, String>(Arc::new(gpui::Image::from_bytes(
-            gpui::ImageFormat::Png,
+            gpui::ImageFormat::PNG,
             png.into_inner(),
         )))
     };
@@ -562,13 +565,13 @@ fn draft_pictures(bytes: &[u8]) -> Result<DraftPictures, String> {
 /// Image format from the file signature; `None` for unsupported data.
 pub(super) fn image_format_from_bytes(bytes: &[u8]) -> Option<gpui::ImageFormat> {
     if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-        Some(gpui::ImageFormat::Png)
+        Some(gpui::ImageFormat::PNG)
     } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        Some(gpui::ImageFormat::Jpeg)
+        Some(gpui::ImageFormat::JPEG)
     } else if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        Some(gpui::ImageFormat::Webp)
+        Some(gpui::ImageFormat::WEBP)
     } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        Some(gpui::ImageFormat::Gif)
+        Some(gpui::ImageFormat::GIF)
     } else {
         None
     }
@@ -593,7 +596,7 @@ pub(super) struct PictureShape {
 /// Read a picture's size from its header, off the UI thread. A still that
 /// GPUI can draw is never refused here; a GIF must fit its frame budget.
 pub(super) fn picture_shape(bytes: &[u8]) -> Result<PictureShape, String> {
-    if image_format_from_bytes(bytes) == Some(gpui::ImageFormat::Gif) {
+    if image_format_from_bytes(bytes) == Some(gpui::ImageFormat::GIF) {
         let (width, height, animation_pixels) = gif_shape(bytes)?;
         return Ok(PictureShape {
             size: Some((width, height)),
@@ -719,7 +722,7 @@ mod tests {
     #[test]
     fn gifs_are_admitted_by_structure_and_decoded_size() {
         let gif = gif_with_frames(4, 2, 3);
-        assert_eq!(image_format_from_bytes(&gif), Some(gpui::ImageFormat::Gif));
+        assert_eq!(image_format_from_bytes(&gif), Some(gpui::ImageFormat::GIF));
         assert_eq!(
             picture_shape(&gif),
             Ok(PictureShape {

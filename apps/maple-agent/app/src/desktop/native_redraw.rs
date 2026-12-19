@@ -1,16 +1,16 @@
 //! Redraws every window after a display wakes or the display layout changes.
 //!
-//! Since the pinned GPUI moved macOS 14+ frame pacing to a `CAMetalDisplayLink`
-//! (Zed PR 65472), a window can stop painting after sleep, lid close, or a
-//! dock or monitor change: input and state keep working, but no frames
-//! arrive, until a restart (Maple issue 1640, zed-industries/zed#67004).
-//! GPUI wakes the link only when a window first needs a redraw, so a link
-//! that went silent is never woken again.
+//! Previously, when GPUI drove macOS 14+ frame pacing with `CAMetalDisplayLink`
+//! (Zed PR 65472), a window could stop painting after sleep, lid close, or a
+//! dock or monitor change (Maple issue 1640, zed-industries/zed#67004). Upstream
+//! GPUI has since switched to `CADisplayLink` and rebuilds it on occlusion
+//! changes, where `displayLayer:` pauses/resumes the link for a synchronous
+//! frame rather than reattaching a new one.
 //!
-//! On those notifications this asks each window's view to redisplay. GPUI's
-//! `displayLayer:` then draws one frame synchronously and attaches a new
-//! display link. A pass runs at once and another after displays settle. If
-//! no frame request arrives afterwards, a warning records it for diagnosis.
+//! We retain this wake/reconfiguration observer as a lightweight redraw nudge
+//! and 2-second watchdog: on those notifications it asks each window's view to
+//! redisplay, runs a second pass after displays settle, and logs a warning if
+//! no frame request arrives afterwards.
 
 // The pinned objc 0.2 macros expand the historical cargo-clippy feature cfg.
 #![allow(unexpected_cfgs)]
@@ -168,7 +168,7 @@ fn redraw(window: &mut Window, cx: &mut App) {
 }
 
 /// AppKit calls GPUI's `displayLayer:` on its next commit, outside this
-/// update: one synchronous frame, then a newly attached display link.
+/// update, to draw one synchronous frame and resume the `CADisplayLink`.
 fn redisplay_view(window: &Window) {
     let Ok(handle) = HasWindowHandle::window_handle(window) else {
         return;

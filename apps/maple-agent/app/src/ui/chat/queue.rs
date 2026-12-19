@@ -409,9 +409,7 @@ impl ChatScreen {
                 .id(SharedString::from(id))
                 .role(gpui::Role::Button)
                 .aria_label(tr(label))
-                .when(waits, |button| {
-                    button.a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
-                })
+                .when(waits, |button| button.aria_disabled(true))
                 .tooltip(crate::ui::widgets::tooltip(tr(label), None))
                 .size_5()
                 .flex()

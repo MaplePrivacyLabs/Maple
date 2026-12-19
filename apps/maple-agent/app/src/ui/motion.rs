@@ -471,14 +471,6 @@ pub struct Ticker {
     build: Box<dyn Fn(f32) -> AnyElement>,
 }
 
-impl IntoElement for Ticker {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for Ticker {
     type RequestLayoutState = AnyElement;
     type PrepaintState = ();
@@ -619,14 +611,6 @@ impl<E: Styled> Styled for Shifted<E> {
     }
 }
 
-impl<E: IntoElement + 'static> IntoElement for Shifted<E> {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl<E: IntoElement + 'static> Element for Shifted<E> {
     type RequestLayoutState = AnyElement;
     type PrepaintState = ();
@@ -697,14 +681,6 @@ pub struct GlideFrom {
     element: Option<AnyElement>,
     from_y: Pixels,
     progress: f32,
-}
-
-impl IntoElement for GlideFrom {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
 }
 
 impl Element for GlideFrom {
@@ -792,14 +768,6 @@ pub struct Animated {
 
 // Keyed apart from other element state that may share the id.
 struct AnimatedValue(Tween);
-
-impl IntoElement for Animated {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
 
 impl Element for Animated {
     type RequestLayoutState = AnyElement;
@@ -947,14 +915,6 @@ pub struct Unfold {
 struct Unfolded {
     open: Tween,
     natural: std::rc::Rc<std::cell::Cell<Option<Pixels>>>,
-}
-
-impl IntoElement for Unfold {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
 }
 
 impl Element for Unfold {
@@ -1246,13 +1206,6 @@ impl gpui::ParentElement for HoverBackground {
         gpui::ParentElement::extend(&mut self.element, elements);
     }
 }
-impl IntoElement for HoverBackground {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for HoverBackground {
     type RequestLayoutState = <gpui::Stateful<gpui::Div> as Element>::RequestLayoutState;
     type PrepaintState = <gpui::Stateful<gpui::Div> as Element>::PrepaintState;
@@ -1420,14 +1373,6 @@ pub struct Swap<E> {
 struct Swapped {
     key: ElementId,
     started: Option<Instant>,
-}
-
-impl<E: IntoElement + Styled + 'static> IntoElement for Swap<E> {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
 }
 
 impl<E: IntoElement + Styled + 'static> Element for Swap<E> {

@@ -52,13 +52,13 @@ struct Reservation {
 impl StagingBudget {
     fn reserve(self: &Arc<Self>, bytes: u64) -> Result<Reservation, Failure> {
         self.files
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |files| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |files| {
                 (files < MAX_LIVE_FILES).then_some(files + 1)
             })
             .map_err(|_| Failure::RetainedFileLimit)?;
         if self
             .bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(bytes)
                     .filter(|next| *next <= MAX_LIVE_BYTES)
             })

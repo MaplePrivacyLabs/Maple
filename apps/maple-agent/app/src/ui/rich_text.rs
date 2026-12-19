@@ -747,14 +747,6 @@ impl Element for RichText {
     }
 }
 
-impl IntoElement for RichText {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 /// Open a web link in the system browser off the UI thread. Any other link
 /// is ignored: handed to the system, a path or another scheme could open a
 /// local file or start another program.
