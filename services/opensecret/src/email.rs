@@ -146,6 +146,25 @@ pub enum EmailError {
     DatabaseError(#[from] DBError),
 }
 
+const DEV_EMAIL_VERIFICATION_URL: &str = "https://app-dev.maple.ai/verify";
+/// Pre-cutover Dev database rows still hold this retired hostname until updated.
+/// Startup and outbound email reads normalize it to `DEV_EMAIL_VERIFICATION_URL`
+/// so rolling Dev deploys work without downtime; `PUT /settings/email` rejects it.
+const LEGACY_DEV_EMAIL_VERIFICATION_URL: &str = "https://dev.secretgpt.ai/verify";
+
+/// Normalize only the retired Dev verification URL on read/startup paths.
+/// Production, Local, and all other values pass through unchanged.
+pub(crate) fn normalize_hosted_email_settings(
+    mode: &AppMode,
+    mut settings: EmailSettings,
+) -> EmailSettings {
+    if *mode == AppMode::Dev && settings.email_verification_url == LEGACY_DEV_EMAIL_VERIFICATION_URL
+    {
+        settings.email_verification_url = DEV_EMAIL_VERIFICATION_URL.to_string();
+    }
+    settings
+}
+
 /// Keep the sender and the full verification base in one environment-specific
 /// tuple. A syntactically valid URL is not sufficient for a verification link.
 pub(crate) fn validate_email_settings(
@@ -158,7 +177,7 @@ pub(crate) fn validate_email_settings(
     let approved = match mode {
         AppMode::Local => return Ok(()),
         AppMode::Prod => ("hello@email.trymaple.ai", "https://trymaple.ai/verify"),
-        AppMode::Dev => ("dev@email.trymaple.ai", "https://dev.secretgpt.ai/verify"),
+        AppMode::Dev => ("dev@email.trymaple.ai", DEV_EMAIL_VERIFICATION_URL),
         _ => return Err(EmailError::IncompleteSettings),
     };
     if (
@@ -187,10 +206,13 @@ fn get_project_email_settings(
     project_id: i32,
 ) -> Result<(String, EmailSettings), EmailError> {
     // Get project email settings
-    let email_settings = app_state
-        .db
-        .get_project_email_settings(project_id)?
-        .ok_or(EmailError::ProjectSettingsNotFound)?;
+    let email_settings = normalize_hosted_email_settings(
+        &app_state.app_mode,
+        app_state
+            .db
+            .get_project_email_settings(project_id)?
+            .ok_or(EmailError::ProjectSettingsNotFound)?,
+    );
 
     validate_email_settings(&app_state.app_mode, &email_settings)?;
 
@@ -1233,7 +1255,10 @@ mod tests {
 
     #[test]
     fn hosted_email_requires_an_exact_environment_tuple_and_builds_the_approved_link() {
-        use super::{validate_email_settings, verification_message, AppMode, EmailSettings};
+        use super::{
+            normalize_hosted_email_settings, validate_email_settings, verification_message,
+            AppMode, EmailSettings,
+        };
         let approved = EmailSettings {
             provider: "resend".into(),
             send_from: "hello@email.trymaple.ai".into(),
@@ -1242,10 +1267,40 @@ mod tests {
         let dev = EmailSettings {
             provider: "resend".into(),
             send_from: "dev@email.trymaple.ai".into(),
+            email_verification_url: "https://app-dev.maple.ai/verify".into(),
+        };
+        let legacy_dev = EmailSettings {
+            provider: "resend".into(),
+            send_from: "dev@email.trymaple.ai".into(),
             email_verification_url: "https://dev.secretgpt.ai/verify".into(),
         };
         validate_email_settings(&AppMode::Dev, &dev).unwrap();
+        assert!(validate_email_settings(&AppMode::Dev, &legacy_dev).is_err());
+        let normalized_dev = normalize_hosted_email_settings(&AppMode::Dev, legacy_dev.clone());
+        assert_eq!(
+            normalized_dev.email_verification_url,
+            "https://app-dev.maple.ai/verify"
+        );
+        validate_email_settings(&AppMode::Dev, &normalized_dev).unwrap();
+        let dev_message = verification_message(
+            &normalized_dev,
+            VERIFY_CODE.parse().unwrap(),
+            "Maple",
+            "OpenSecret",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(dev_message
+            .html
+            .contains(&format!("https://app-dev.maple.ai/verify/{VERIFY_CODE}")));
+        assert!(!dev_message.html.contains("dev.secretgpt.ai"));
+        assert_eq!(
+            normalize_hosted_email_settings(&AppMode::Prod, legacy_dev.clone())
+                .email_verification_url,
+            "https://dev.secretgpt.ai/verify"
+        );
         assert!(validate_email_settings(&AppMode::Prod, &dev).is_err());
+        assert!(validate_email_settings(&AppMode::Prod, &legacy_dev).is_err());
         validate_email_settings(&AppMode::Prod, &approved).unwrap();
         let message = verification_message(
             &approved,
@@ -1278,6 +1333,10 @@ mod tests {
             settings.email_verification_url = url.into();
             assert!(validate_email_settings(&AppMode::Prod, &settings).is_err());
             validate_email_settings(&AppMode::Local, &settings).unwrap();
+            let mut dev_settings = dev.clone();
+            dev_settings.email_verification_url = url.into();
+            let normalized = normalize_hosted_email_settings(&AppMode::Dev, dev_settings);
+            assert!(validate_email_settings(&AppMode::Dev, &normalized).is_err());
         }
         let mut wrong = approved.clone();
         wrong.send_from = "other@example.com".into();

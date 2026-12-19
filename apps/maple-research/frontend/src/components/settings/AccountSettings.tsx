@@ -1,9 +1,10 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { useOpenSecret } from "@mapleai/sdk";
 import {
   CheckCircle,
   ChevronRight,
+  Loader2,
   MessageSquareText,
   Monitor,
   Moon,
@@ -12,6 +13,7 @@ import {
   Trash2,
   XCircle
 } from "lucide-react";
+import { AlertDestructive } from "@/components/AlertDestructive";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -53,23 +55,72 @@ function SettingsLinkRow({ to, title, description, icon: Icon, danger }: Setting
   );
 }
 
-export function AccountSettings() {
+type AccountSettingsProps = {
+  /** Dev builds suppress VerificationModal, so Account settings exposes inline code entry there. */
+  showDevVerificationCodeInput?: boolean;
+};
+
+export function AccountSettings({
+  showDevVerificationCodeInput = import.meta.env.DEV
+}: AccountSettingsProps = {}) {
   const os = useOpenSecret();
   const { billingStatus } = useBillingState();
   const { theme, setTheme } = useTheme();
   const [verificationStatus, setVerificationStatus] = useState<"unverified" | "pending">(
     "unverified"
   );
+  const [verificationCode, setVerificationCode] = useState("");
+  const [isVerifying, setIsVerifying] = useState(false);
+  const [verificationError, setVerificationError] = useState<string | null>(null);
 
   const user = os.auth.user?.user;
+  const userId = user?.id ?? null;
+  const currentUserIdRef = useRef<string | null>(userId);
+  currentUserIdRef.current = userId;
   const isGuestUser = user?.login_method?.toLowerCase() === "guest";
 
+  useEffect(() => {
+    setVerificationStatus("unverified");
+    setVerificationCode("");
+    setVerificationError(null);
+  }, [userId, user?.email_verified]);
+
   const handleResendVerification = async () => {
+    const accountId = userId;
     try {
       await os.requestNewVerificationEmail();
+      if (currentUserIdRef.current !== accountId) return;
       setVerificationStatus("pending");
     } catch (error) {
       console.error("Failed to resend verification email:", error);
+    }
+  };
+
+  const handleVerifyCode = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const trimmedCode = verificationCode.trim();
+    if (!trimmedCode || isVerifying) return;
+
+    const accountId = userId;
+    try {
+      setVerificationError(null);
+      setIsVerifying(true);
+      await os.verifyEmail(trimmedCode);
+      if (currentUserIdRef.current !== accountId) return;
+      await os.refetchUser();
+      if (currentUserIdRef.current !== accountId) return;
+      setVerificationCode("");
+    } catch (err) {
+      if (currentUserIdRef.current !== accountId) return;
+      if (err instanceof Error) {
+        setVerificationError(err.message);
+      } else {
+        setVerificationError("Failed to verify email. Please check the code and try again.");
+      }
+    } finally {
+      if (currentUserIdRef.current === accountId) {
+        setIsVerifying(false);
+      }
     }
   };
 
@@ -107,22 +158,54 @@ export function AccountSettings() {
                 )}
               </div>
               {!user?.email_verified && (
-                <p className="text-sm text-muted-foreground">
-                  {verificationStatus === "unverified" ? (
-                    <>
-                      Unverified —{" "}
-                      <button
-                        type="button"
-                        onClick={handleResendVerification}
-                        className="text-[hsl(var(--maple-primary-strong))] hover:underline"
-                      >
-                        resend verification email
-                      </button>
-                    </>
-                  ) : (
-                    "Verification email sent. Check your inbox."
+                <>
+                  <p className="text-sm text-muted-foreground">
+                    {verificationStatus === "unverified" ? (
+                      <>
+                        Unverified —{" "}
+                        <button
+                          type="button"
+                          onClick={handleResendVerification}
+                          className="text-[hsl(var(--maple-primary-strong))] hover:underline"
+                        >
+                          resend verification email
+                        </button>
+                      </>
+                    ) : (
+                      "Verification email sent. Check your inbox."
+                    )}
+                  </p>
+                  {showDevVerificationCodeInput && (
+                    <form onSubmit={handleVerifyCode} className="grid gap-2 pt-1">
+                      <Label htmlFor="settings-verification-code">Verification Code</Label>
+                      <div className="flex gap-2">
+                        <Input
+                          id="settings-verification-code"
+                          value={verificationCode}
+                          onChange={(e) => setVerificationCode(e.target.value)}
+                          placeholder="Enter verification code"
+                          disabled={isVerifying}
+                        />
+                        <Button type="submit" disabled={isVerifying || !verificationCode.trim()}>
+                          {isVerifying ? (
+                            <>
+                              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                              Verifying...
+                            </>
+                          ) : (
+                            "Verify"
+                          )}
+                        </Button>
+                      </div>
+                      {verificationError && (
+                        <AlertDestructive
+                          title="Verification Failed"
+                          description={verificationError}
+                        />
+                      )}
+                    </form>
                   )}
-                </p>
+                </>
               )}
             </div>
           )}
