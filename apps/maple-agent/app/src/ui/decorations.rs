@@ -5,12 +5,15 @@
 //! (mutter) does not, and leaves every window undecorated. The app draws
 //! its own bar (`super::titlebar`) exactly when the system draws none.
 
-use gpui::{Decorations, Window};
+use gpui::{App, Decorations, Window};
 
 /// True when the window already has a system title bar.
-pub fn system_draws_titlebar(window: &Window) -> bool {
+pub fn system_draws_titlebar(
+    window: &Window,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] cx: &App,
+) -> bool {
     #[cfg(target_os = "linux")]
-    if gpui::guess_compositor() == "Wayland" && !wayland::has_decoration_manager() {
+    if cx.compositor_name() == "Wayland" && !wayland::has_decoration_manager() {
         // gpui reports `Server` whenever server-side decorations were
         // requested, even on a compositor that never answered the request.
         // On GNOME that answer never comes, so ask the compositor instead.

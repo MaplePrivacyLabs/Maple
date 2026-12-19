@@ -38,9 +38,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     App, BorderStyle, Bounds, BoxShadow, Corners, CursorStyle, DispatchPhase, Element, ElementId,
-    GlobalElementId, Hitbox, HitboxBehavior, Hsla, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Style, Window, linear_color_stop, linear_gradient, point,
-    px, quad, size,
+    GlobalElementId, Hitbox, HitboxBehavior, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Style, Window, linear_color_stop, linear_gradient, point, px, quad, size,
 };
 
 use super::theme;
@@ -477,14 +476,6 @@ impl EffortSliderState {
 pub struct Prepaint {
     hitbox: Hitbox,
     track: Bounds<Pixels>,
-}
-
-impl IntoElement for EffortSlider {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for EffortSlider {

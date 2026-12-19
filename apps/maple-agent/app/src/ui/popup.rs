@@ -957,14 +957,6 @@ struct Float {
 /// keyboard opened it, which skips the entrance.
 struct Opened(std::time::Instant, bool);
 
-impl IntoElement for Float {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for Float {
     type RequestLayoutState = ();
     type PrepaintState = ();

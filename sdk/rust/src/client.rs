@@ -87,11 +87,21 @@ impl InferenceSendBudget {
 
     /// Reserves one inference HTTP send, returning false when exhausted.
     pub fn try_reserve_send(&self) -> bool {
-        self.remaining
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
-                remaining.checked_sub(1)
-            })
-            .is_ok()
+        let mut remaining = self.remaining.load(Ordering::Acquire);
+        loop {
+            let Some(next) = remaining.checked_sub(1) else {
+                return false;
+            };
+            match self.remaining.compare_exchange_weak(
+                remaining,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => remaining = actual,
+            }
+        }
     }
 }
 

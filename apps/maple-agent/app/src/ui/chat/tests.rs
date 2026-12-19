@@ -3270,73 +3270,75 @@ mod state_tests {
                 let backend = Arc::new(
                     AgentBackend::for_test("http://127.0.0.1:9".into(), String::new()).unwrap(),
                 );
-                cx.open_window(
-                    gpui::WindowOptions {
-                        window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::centered(
-                            None,
-                            gpui::size(px(1100.), px(800.)),
-                            cx,
-                        ))),
-                        titlebar: Some(gpui::TitlebarOptions {
-                            title: Some("Question card fixture".into()),
+                let open =
+                    cx.open_window(
+                        gpui::WindowOptions {
+                            window_bounds: Some(gpui::WindowBounds::Windowed(
+                                gpui::Bounds::centered(None, gpui::size(px(1100.), px(800.)), cx),
+                            )),
+                            titlebar: Some(gpui::TitlebarOptions {
+                                title: Some("Question card fixture".into()),
+                                ..Default::default()
+                            }),
                             ..Default::default()
-                        }),
-                        ..Default::default()
-                    },
-                    |window, cx| {
-                        theme::resolve(window.appearance());
-                        cx.new(|cx| {
-                            let mut chat =
-                                ChatScreen::new_mounted(backend, "fixture-user".into(), cx);
-                            chat.booting = false;
-                            chat.selected_session = Some("s1".into());
-                            chat.replace_timeline(vec![user_item(
-                                "prompt",
-                                "Choose which checks to run.",
-                            )]);
-                            chat.handle_service_event(
-                                AgentServiceEvent::Question {
-                                    session_id: "s1".into(),
-                                    request_id: "fixture".into(),
-                                    questions: [true, false]
-                                        .into_iter()
-                                        .enumerate()
-                                        .map(|(index, multi_select)| {
-                                            maple_agent::agent::AgentQuestion {
-                                                id: format!("q{index}"),
-                                                header: "Validation".into(),
-                                                multi_select,
-                                                question: if multi_select {
-                                                    "Which checks should run?"
-                                                } else {
-                                                    "Which check should run first?"
-                                                }
-                                                .into(),
-                                                options: [
-                                                    "Unit tests",
-                                                    "Integration tests",
-                                                    "Native UI checks",
-                                                ]
-                                                .into_iter()
-                                                .map(|label| {
-                                                    maple_agent::agent::AgentQuestionOption {
-                                                        label: label.into(),
-                                                        description: String::new(),
+                        },
+                        |window, cx| {
+                            theme::resolve(window.appearance());
+                            cx.new(|cx| {
+                                let mut chat =
+                                    ChatScreen::new_mounted(backend, "fixture-user".into(), cx);
+                                chat.booting = false;
+                                chat.selected_session = Some("s1".into());
+                                chat.replace_timeline(vec![user_item(
+                                    "prompt",
+                                    "Choose which checks to run.",
+                                )]);
+                                chat.handle_service_event(
+                                    AgentServiceEvent::Question {
+                                        session_id: "s1".into(),
+                                        request_id: "fixture".into(),
+                                        questions: [true, false]
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(index, multi_select)| {
+                                                maple_agent::agent::AgentQuestion {
+                                                    id: format!("q{index}"),
+                                                    header: "Validation".into(),
+                                                    multi_select,
+                                                    question: if multi_select {
+                                                        "Which checks should run?"
+                                                    } else {
+                                                        "Which check should run first?"
                                                     }
-                                                })
-                                                .collect(),
-                                                permission: None,
-                                            }
-                                        })
-                                        .collect(),
-                                },
-                                cx,
-                            );
-                            chat
-                        })
-                    },
-                )
-                .unwrap();
+                                                    .into(),
+                                                    options: [
+                                                        "Unit tests",
+                                                        "Integration tests",
+                                                        "Native UI checks",
+                                                    ]
+                                                    .into_iter()
+                                                    .map(|label| {
+                                                        maple_agent::agent::AgentQuestionOption {
+                                                            label: label.into(),
+                                                            description: String::new(),
+                                                        }
+                                                    })
+                                                    .collect(),
+                                                    permission: None,
+                                                }
+                                            })
+                                            .collect(),
+                                    },
+                                    cx,
+                                );
+                                chat
+                            })
+                        },
+                    );
+                cx.spawn(async move |_| {
+                    open.await.unwrap();
+                })
+                .detach();
                 cx.on_window_closed(|cx, _| {
                     if cx.windows().is_empty() {
                         cx.quit();
@@ -13015,7 +13017,7 @@ mod state_tests {
             .write_to(&mut bytes, image::ImageFormat::Png)
             .expect("encode fixture image");
         Arc::new(gpui::Image::from_bytes(
-            gpui::ImageFormat::Png,
+            gpui::ImageFormat::PNG,
             bytes.into_inner(),
         ))
     }
@@ -13978,7 +13980,7 @@ mod state_tests {
     #[gpui::test]
     fn test_lightbox_draws_and_escape_closes_it(cx: &mut TestAppContext) {
         let (chat, cx) = chat_window(cx, |this, cx| {
-            let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, png_bytes());
+            let image = gpui::Image::from_bytes(gpui::ImageFormat::PNG, png_bytes());
             this.open_lightbox(Arc::new(image), cx);
         });
         cx.update(|window, _| window.refresh());
@@ -13995,7 +13997,7 @@ mod state_tests {
         cx.executor().allow_parking();
         let screen = screen(cx);
         screen.update(cx, |this, cx| {
-            let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, png_bytes());
+            let image = gpui::Image::from_bytes(gpui::ImageFormat::PNG, png_bytes());
             this.paste_image(image, cx);
             assert_eq!(this.draft_attachments.len(), 1);
             assert_eq!(this.draft_attachments[0].name, "pasted-1.png");
@@ -14011,7 +14013,7 @@ mod state_tests {
         cx.executor().allow_parking();
         let screen = screen(cx);
         screen.update(cx, |this, cx| {
-            let image = gpui::Image::from_bytes(gpui::ImageFormat::Gif, b"GIF89a".to_vec());
+            let image = gpui::Image::from_bytes(gpui::ImageFormat::GIF, b"GIF89a".to_vec());
             this.paste_image(image, cx);
             assert!(this.draft_attachments.is_empty());
             assert!(
@@ -14028,7 +14030,7 @@ mod state_tests {
         let screen = screen(cx);
         screen.update(cx, |this, cx| {
             for _ in 0..=MAX_DRAFT_ATTACHMENTS {
-                let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, png_bytes());
+                let image = gpui::Image::from_bytes(gpui::ImageFormat::PNG, png_bytes());
                 this.paste_image(image, cx);
             }
             assert_eq!(this.draft_attachments.len(), MAX_DRAFT_ATTACHMENTS);
@@ -14472,7 +14474,7 @@ mod state_tests {
         wheel_at(cx, 600., 300., wheel_pixels(400.));
         cx.update(|_window, app| {
             chat.update(app, |chat, cx| {
-                let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, png_bytes());
+                let image = gpui::Image::from_bytes(gpui::ImageFormat::PNG, png_bytes());
                 chat.open_lightbox(Arc::new(image), cx);
             })
         });

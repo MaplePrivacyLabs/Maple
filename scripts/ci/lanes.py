@@ -58,7 +58,7 @@ GITHUB_WINDOWS_FREE = Runner("windows-2025")
 GITHUB_WINDOWS_ARM64 = Runner("windows-11-arm")  # native ARM64 Windows packaging
 # .github/actions/setup-agent-windows pins this toolchain (Windows has no Nix);
 # agent-lint checks that the Agent flake's rustc still reports it.
-AGENT_WINDOWS_RUST = "1.98.0"
+AGENT_WINDOWS_RUST = "1.100.1"
 
 PR, QUEUE, PUSH, NIGHTLY, DISPATCH = (
     "pull_request", "merge_group", "push", "schedule", "workflow_dispatch")
