@@ -6020,6 +6020,73 @@ mod state_tests {
         });
     }
 
+    /// A failed send's error has no time of its own: the thread's start and
+    /// the date chip read the nearest message's instead of the epoch's.
+    #[gpui::test]
+    fn test_rows_without_a_time_take_the_nearest_messages(cx: &mut TestAppContext) {
+        let screen = screen(cx);
+        screen.update(cx, |chat, _| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis();
+            let error = |id: &str| item(id, "error", Some("Send failed"));
+            let sent = AgentTimelineItem {
+                created_ms: now,
+                ..user_item("u1", "Hello")
+            };
+            chat.replace_timeline(vec![error("e0"), sent, error("e2")]);
+            assert_eq!(
+                chat.sent_ms(0),
+                Some(now),
+                "the first takes the one after it"
+            );
+            assert_eq!(chat.sent_ms(2), Some(now), "a later one the one before it");
+            assert_eq!(chat.thread_start_label(), Some(chat.start_label(now)));
+            chat.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 2,
+                offset_in_item: px(0.),
+            });
+            assert_eq!(chat.date_chip_label(), Some(chat.date_label(now)));
+            chat.replace_timeline(vec![error("e0")]);
+            assert_eq!(chat.thread_start_label(), None, "no time to tell");
+        });
+    }
+
+    /// Deep in a long run of failed sends, out of reach of any message's
+    /// time, the date chip keeps the day it last showed, and with none
+    /// shown says no day rather than the epoch's.
+    #[gpui::test]
+    fn test_a_long_run_of_rows_without_a_time_keeps_the_last_day(cx: &mut TestAppContext) {
+        let screen = screen(cx);
+        screen.update(cx, |chat, _| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis();
+            let errors = |from: usize| {
+                (from..from + 20).map(|i| item(&format!("e{i}"), "error", Some("Send failed")))
+            };
+            let sent = AgentTimelineItem {
+                created_ms: now,
+                ..user_item("u1", "Hello")
+            };
+            let top = |chat: &mut ChatScreen, item_ix: usize| {
+                chat.list_state.scroll_to(gpui::ListOffset {
+                    item_ix,
+                    offset_in_item: px(0.),
+                });
+                chat.date_chip_label()
+            };
+            chat.replace_timeline(std::iter::once(sent).chain(errors(1)).collect());
+            assert_eq!(top(chat, 3), Some(chat.date_label(now)));
+            assert_eq!(top(chat, 15), Some(chat.date_label(now)), "the day stays");
+            chat.floating.reset();
+            chat.replace_timeline(errors(0).collect());
+            assert_eq!(top(chat, 10), None, "no day to tell");
+        });
+    }
+
     /// Screen readers hear the empty screen's title as its level 1 heading,
     /// named by the words on screen in the chosen language.
     #[test]
@@ -14154,6 +14221,19 @@ mod state_tests {
             .collect()
     }
 
+    /// `long_timeline`, each message sent a minute after the one before:
+    /// the date chip tells only times it knows.
+    fn dated_timeline() -> Vec<AgentTimelineItem> {
+        long_timeline()
+            .into_iter()
+            .enumerate()
+            .map(|(i, row)| AgentTimelineItem {
+                created_ms: 1_765_000_000_000 + i as u128 * 60_000,
+                ..row
+            })
+            .collect()
+    }
+
     fn wheel_pixels(dy: f32) -> gpui::ScrollDelta {
         gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(dy)))
     }
@@ -14561,6 +14641,1454 @@ mod state_tests {
             row_top(&chat, cx, ix).map(|after| after - before),
             Some(px(100.)),
             "a wheel beside the card scrolls the transcript"
+        );
+    }
+
+    fn assistant(id: &str, text: &str) -> AgentTimelineItem {
+        AgentTimelineItem {
+            role: Some("assistant".to_string()),
+            ..item(id, "message", Some(text))
+        }
+    }
+
+    /// The jump button glides the last stretch to the end over several
+    /// frames, only ever down, and lands on the tail.
+    #[gpui::test]
+    fn test_jump_button_glides_to_the_end(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(long_timeline());
+        });
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        redraw_chat(&chat, cx);
+        let start = std::time::Instant::now();
+        motion::set_test_now(Some(start));
+        let button = cx
+            .debug_bounds("jump-to-latest")
+            .expect("scrolled up, the jump button shows");
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        let top = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_window, app| -chat.read(app).list_state.scroll_px_offset_for_scrollbar().y)
+        };
+        let mut tops = vec![top(cx)];
+        let mut at = std::time::Duration::ZERO;
+        while at <= std::time::Duration::from_millis(500) {
+            at += std::time::Duration::from_millis(16);
+            motion::set_test_now(Some(start + at));
+            redraw_chat(&chat, cx);
+            tops.push(top(cx));
+        }
+        motion::set_test_now(None);
+        assert!(
+            tops.windows(2).all(|pair| pair[1] >= pair[0] - px(0.5)),
+            "the glide only moves down: {tops:?}"
+        );
+        assert!(
+            tops.windows(2).filter(|pair| pair[1] > pair[0]).count() > 3,
+            "it glides over several frames rather than jumping: {tops:?}"
+        );
+        assert!(following_tail(&chat, cx), "it lands on the tail");
+        chat.update(cx, |chat, _| assert!(chat.floating.glide.is_none()));
+    }
+
+    /// With live activity missed, the button reloads the latest page rather
+    /// than gliding, and says so while it loads: a second click waits for
+    /// that reload instead of starting another.
+    #[gpui::test]
+    fn test_jump_button_reloads_a_window_that_missed_live_activity(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.selected_session = Some("s1".to_string());
+            chat.replace_timeline(long_timeline());
+        });
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        redraw_chat(&chat, cx);
+        cx.update(|_, app| {
+            chat.update(app, |chat, cx| {
+                chat.pages.note_missed_live(100);
+                let before = chat.reload_generation;
+                chat.jump_clicked(cx);
+                assert!(chat.reload_pending, "the latest page reloads");
+                assert!(chat.floating.glide.is_none(), "rather than a glide");
+                assert_eq!(chat.jump_state(), crate::ui::chat::jump::Jump::Loading);
+                let reload = chat.reload_generation;
+                assert!(reload > before);
+                chat.jump_clicked(cx);
+                assert_eq!(chat.reload_generation, reload, "a second click waits");
+            })
+        });
+        chat.update(cx, |chat, cx| {
+            // Shown without the backend's answer, which this fixture never
+            // sends for the reload.
+            chat.reload_pending = true;
+            cx.notify();
+        });
+        redraw_chat(&chat, cx);
+        assert!(
+            cx.debug_bounds("jump-to-latest").is_some(),
+            "the button stays to say it is loading"
+        );
+    }
+
+    /// A glide from far up outlasts the button's exit: landing still
+    /// counts as having read everything, so scrolling back up afterwards
+    /// does not announce the same replies again.
+    #[gpui::test]
+    fn test_a_long_glide_clears_what_was_unread(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(long_timeline());
+        });
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, cx| {
+            chat.floating.unseen = 3;
+            cx.notify();
+        });
+        redraw_chat(&chat, cx);
+        let start = std::time::Instant::now();
+        motion::set_test_now(Some(start));
+        let button = cx
+            .debug_bounds("jump-to-latest")
+            .expect("scrolled up, the jump button shows");
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        let mut at = std::time::Duration::ZERO;
+        while at <= std::time::Duration::from_millis(900) {
+            at += std::time::Duration::from_millis(16);
+            motion::set_test_now(Some(start + at));
+            redraw_chat(&chat, cx);
+        }
+        motion::set_test_now(None);
+        assert!(following_tail(&chat, cx), "it lands on the tail");
+        chat.update(cx, |chat, _| {
+            assert_eq!(chat.floating.unseen, 0, "everything below was read");
+        });
+        wheel_at(cx, 600., 200., wheel_pixels(600.));
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| {
+            assert_eq!(chat.jump_state(), crate::ui::chat::jump::Jump::Latest);
+        });
+    }
+
+    /// Reaching the top by keys, with no wheel event, still loads the older
+    /// page.
+    #[gpui::test]
+    fn test_reaching_the_top_without_the_wheel_loads_older_history(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.selected_session = Some("s1".to_string());
+            let rows = long_timeline()
+                .into_iter()
+                .enumerate()
+                .map(|(seq, mut item)| {
+                    item.persisted = Some(maple_agent::agent::AgentPersistedRowIdentity {
+                        task_id: "s1".to_string(),
+                        rows_epoch: 1,
+                        row_seq: seq as i64 + 100,
+                        update_seq: 0,
+                    });
+                    item
+                })
+                .collect();
+            chat.replace_timeline(rows);
+            chat.pages.before = true;
+        });
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| {
+            assert!(!chat.pages.loading && chat.notice.is_none());
+        });
+        // As Vim's `gg` does: the list moves without a wheel event.
+        chat.update(cx, |chat, _| {
+            chat.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+        });
+        redraw_chat(&chat, cx);
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| {
+            // Still in flight, or already failed against the test backend.
+            assert!(
+                chat.pages.loading || chat.notice.is_some(),
+                "the top asks for the older page"
+            );
+        });
+    }
+
+    /// Older rows arriving above take the space over the thread from the
+    /// row that had it; the message in view stays where it was.
+    #[gpui::test]
+    fn test_prepending_history_keeps_the_reader_in_place(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(long_timeline());
+        });
+        chat.update(cx, |chat, _| {
+            chat.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 0,
+                offset_in_item: px(60.),
+            });
+        });
+        redraw_chat(&chat, cx);
+        let content_before = row_top(&chat, cx, 0).expect("the first row is on screen")
+            + crate::ui::chat::transcript::THREAD_START;
+        chat.update(cx, |chat, _| {
+            let anchor = chat.scroll_anchor();
+            let mut older: Vec<_> = (0..3)
+                .map(|i| item(&format!("older{i}"), "message", Some("Older")))
+                .collect();
+            older.append(&mut chat.timeline);
+            chat.timeline = older;
+            chat.rebuild_window(anchor);
+        });
+        redraw_chat(&chat, cx);
+        assert_eq!(
+            row_top(&chat, cx, 3),
+            Some(content_before),
+            "the message that was first has not moved"
+        );
+    }
+
+    /// Older rows landing while the reader is inside the space above the
+    /// thread, even at its very top, keep the message in view where it was:
+    /// the row above takes over what was left of that space.
+    #[gpui::test]
+    fn test_prepending_history_inside_the_top_space_keeps_the_reader_in_place(
+        cx: &mut TestAppContext,
+    ) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(long_timeline());
+        });
+        for (page, into) in [px(0.), px(20.)].into_iter().enumerate() {
+            chat.update(cx, |chat, _| {
+                chat.list_state.scroll_to(gpui::ListOffset {
+                    item_ix: 0,
+                    offset_in_item: into,
+                });
+            });
+            redraw_chat(&chat, cx);
+            let content_before = row_top(&chat, cx, 0).expect("the first row is on screen")
+                + crate::ui::chat::transcript::THREAD_START;
+            chat.update(cx, |chat, _| {
+                let anchor = chat.scroll_anchor();
+                let mut older: Vec<_> = (0..3)
+                    .map(|i| item(&format!("older{page}-{i}"), "message", Some("Older")))
+                    .collect();
+                older.append(&mut chat.timeline);
+                chat.timeline = older;
+                chat.rebuild_window(anchor);
+            });
+            redraw_chat(&chat, cx);
+            assert_eq!(
+                row_top(&chat, cx, 3),
+                Some(content_before),
+                "the message that was first has not moved ({into:?} into the space)"
+            );
+            redraw_chat(&chat, cx);
+            assert_eq!(
+                row_top(&chat, cx, 3),
+                Some(content_before),
+                "nor once the rows above have measured ({into:?} into the space)"
+            );
+            assert_eq!(
+                cx.update(|_window, app| chat.read(app).list_state.bounds_for_item(2))
+                    .map(|bounds| bounds.bottom()),
+                Some(content_before),
+                "the row above fills the space ({into:?} into it)"
+            );
+        }
+    }
+
+    /// New replies open the jump button once; after it settles, more only
+    /// change its count. Reading to the end clears the count.
+    #[gpui::test]
+    fn test_jump_button_announces_new_replies_once(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(long_timeline());
+        });
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        redraw_chat(&chat, cx);
+        let round = cx
+            .debug_bounds("jump-to-latest")
+            .expect("scrolled up, the jump button shows");
+        chat.update(cx, |chat, cx| {
+            chat.apply_incoming_item("s1", assistant("r1", "First reply"), cx);
+        });
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| {
+            assert_eq!(
+                chat.jump_state(),
+                crate::ui::chat::jump::Jump::New {
+                    count: 1,
+                    running: false
+                }
+            );
+            assert!(chat.floating.is_open(), "the first reply opens the button");
+        });
+        // It settles on its own after a while.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(3000));
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| assert!(!chat.floating.is_open()));
+        chat.update(cx, |chat, cx| {
+            chat.apply_incoming_item("s1", assistant("r2", "Second reply"), cx);
+        });
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| {
+            assert_eq!(chat.floating.unseen, 2);
+            assert!(
+                !chat.floating.is_open(),
+                "a second reply only ticks the count"
+            );
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(1000));
+        redraw_chat(&chat, cx);
+        let settled = cx
+            .debug_bounds("jump-to-latest")
+            .expect("the button still shows");
+        assert_eq!(settled.size.width, round.size.width, "it stays round");
+        // Read to the end: nothing is left unseen.
+        chat.update(cx, |chat, _| chat.list_state.scroll_to_end());
+        redraw_chat(&chat, cx);
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| assert_eq!(chat.floating.unseen, 0));
+    }
+
+    /// "Maple is working" is said once per run: reading to the end and
+    /// scrolling back up during the same run leaves the button closed.
+    #[gpui::test]
+    fn test_maple_working_is_said_once_per_run(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(long_timeline());
+            chat.selected_session = Some("s1".to_string());
+            chat.active_runs
+                .insert("s1".to_string(), "run-1".to_string());
+        });
+        cx.update(|_, app| app.set_reduce_motion(true));
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| {
+            assert_eq!(chat.jump_state(), crate::ui::chat::jump::Jump::Working);
+            assert!(chat.floating.is_open(), "the run is announced");
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(3000));
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| assert!(!chat.floating.is_open()));
+        chat.update(cx, |chat, _| chat.list_state.scroll_to_end());
+        redraw_chat(&chat, cx);
+        redraw_chat(&chat, cx);
+        assert!(cx.debug_bounds("jump-to-latest").is_none());
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| {
+            assert_eq!(chat.jump_state(), crate::ui::chat::jump::Jump::Working);
+            assert!(!chat.floating.is_open(), "the same run is not news again");
+        });
+    }
+
+    /// Clicking the button sends it away from under the pointer, which
+    /// gets no hover-out for it: the next announcement still settles.
+    #[gpui::test]
+    fn test_announcement_settles_after_a_click(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(long_timeline());
+        });
+        cx.update(|_, app| app.set_reduce_motion(true));
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        redraw_chat(&chat, cx);
+        let button = cx
+            .debug_bounds("jump-to-latest")
+            .expect("scrolled up, the jump button shows");
+        cx.simulate_mouse_move(button.center(), None, gpui::Modifiers::default());
+        redraw_chat(&chat, cx);
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        redraw_chat(&chat, cx);
+        redraw_chat(&chat, cx);
+        assert!(following_tail(&chat, cx));
+        assert!(cx.debug_bounds("jump-to-latest").is_none());
+        // The pointer moves on while there is no button to leave.
+        cx.simulate_mouse_move(
+            gpui::point(px(600.), px(200.)),
+            None,
+            gpui::Modifiers::default(),
+        );
+
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, cx| {
+            chat.apply_incoming_item("s1", assistant("r1", "A reply"), cx);
+        });
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| assert!(chat.floating.is_open()));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(3000));
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| {
+            assert!(!chat.floating.is_open(), "the announcement settles");
+        });
+    }
+
+    /// The keyboard reaches the jump button like the pointer: focus peeks
+    /// at what it says, and Enter jumps and hands the keys back to the
+    /// composer.
+    #[gpui::test]
+    fn test_keyboard_peeks_and_jumps(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(long_timeline());
+        });
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, cx| {
+            chat.apply_incoming_item("s1", assistant("r1", "First reply"), cx);
+        });
+        redraw_chat(&chat, cx);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(3000));
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| assert!(!chat.floating.is_open()));
+        let focus = cx
+            .update(|_, app| chat.read(app).floating.focus())
+            .expect("the button has drawn");
+        cx.update(|window, app| window.focus(&focus, app));
+        redraw_chat(&chat, cx);
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| {
+            assert!(chat.floating.is_open(), "focus opens the chip at once");
+        });
+
+        let composer = cx.update(|_, app| chat.read(app).composer.clone().unwrap());
+        let composer_focus = cx.update(|_, app| composer.read(app).focus_handle(app));
+        cx.update(|_, app| app.set_reduce_motion(true));
+        // A key activates a button on its release.
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, app| {
+            window.dispatch_event(
+                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
+                    keystroke: gpui::Keystroke::parse("enter").unwrap(),
+                }),
+                app,
+            );
+        });
+        redraw_chat(&chat, cx);
+        redraw_chat(&chat, cx);
+        assert!(following_tail(&chat, cx), "Enter jumps to the end");
+        assert!(
+            cx.update(|window, _| composer_focus.is_focused(window)),
+            "the composer takes the keys back"
+        );
+    }
+
+    /// Tab reaches the jump button from the composer and Space jumps as a
+    /// click does: the draft is untouched and the composer has the keys.
+    #[gpui::test]
+    fn test_tab_and_space_jump_like_a_click(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(long_timeline());
+        });
+        cx.update(|_, app| app.set_reduce_motion(true));
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        redraw_chat(&chat, cx);
+        let composer = cx.update(|_, app| chat.read(app).composer.clone().unwrap());
+        let composer_focus = cx.update(|_, app| composer.read(app).focus_handle(app));
+        composer.update(cx, |input, cx| input.set_text("Unsent draft", cx));
+        cx.update(|window, app| window.focus(&composer_focus, app));
+        redraw_chat(&chat, cx);
+        let button = cx
+            .update(|_, app| chat.read(app).floating.focus())
+            .expect("the button has drawn");
+        for _ in 0..200 {
+            if cx.update(|window, _| button.is_focused(window)) {
+                break;
+            }
+            cx.simulate_keystrokes("tab");
+            redraw_chat(&chat, cx);
+        }
+        assert!(
+            cx.update(|window, _| button.is_focused(window)),
+            "Tab reaches the jump button"
+        );
+        cx.simulate_keystrokes("space");
+        cx.update(|window, app| {
+            window.dispatch_event(
+                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
+                    keystroke: gpui::Keystroke::parse("space").unwrap(),
+                }),
+                app,
+            );
+        });
+        redraw_chat(&chat, cx);
+        redraw_chat(&chat, cx);
+        assert!(following_tail(&chat, cx), "Space jumps to the end");
+        assert_eq!(
+            cx.update(|_, app| composer.read(app).text()),
+            "Unsent draft",
+            "the draft is untouched"
+        );
+        assert!(
+            cx.update(|window, _| composer_focus.is_focused(window)),
+            "the composer takes the keys back"
+        );
+    }
+
+    /// A wheel during a glide takes over: the list stays where the reader
+    /// put it, and a pointer that left the button as it faded does not hold
+    /// the chip open.
+    #[gpui::test]
+    fn test_a_wheel_takes_over_from_a_glide(cx: &mut TestAppContext) {
+        let start = std::time::Instant::now();
+        motion::set_test_now(Some(start));
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.selected_session = Some("s1".to_string());
+            chat.replace_timeline(long_timeline());
+        });
+        let redraw_at = |at: std::time::Instant, cx: &mut gpui::VisualTestContext| {
+            motion::set_test_now(Some(at));
+            redraw_chat(&chat, cx);
+        };
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        let mut at = start + std::time::Duration::from_secs(1);
+        redraw_at(at, cx);
+        // A reply opens the button; the pointer on it holds it open.
+        chat.update(cx, |chat, cx| {
+            chat.apply_incoming_item("s1", assistant("r1", "A reply"), cx);
+        });
+        at += std::time::Duration::from_secs(1);
+        redraw_at(at, cx);
+        redraw_at(at, cx);
+        let button = cx
+            .debug_bounds("jump-to-latest")
+            .expect("scrolled up, the jump button shows");
+        cx.simulate_mouse_move(button.center(), None, gpui::Modifiers::default());
+        redraw_at(at, cx);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(4000));
+        redraw_at(at, cx);
+        chat.update(cx, |chat, _| {
+            assert!(chat.floating.is_open(), "the pointer holds it")
+        });
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        chat.update(cx, |chat, _| {
+            assert!(chat.floating.glide.is_some(), "the click starts a glide");
+        });
+        // A frame in, the button fades from under the pointer, which moves
+        // off it; then a wheel up takes over.
+        at += std::time::Duration::from_millis(16);
+        redraw_at(at, cx);
+        cx.simulate_mouse_move(
+            gpui::point(px(600.), px(200.)),
+            None,
+            gpui::Modifiers::default(),
+        );
+        wheel_at(cx, 600., 200., wheel_pixels(300.));
+        at += std::time::Duration::from_millis(16);
+        redraw_at(at, cx);
+        chat.update(cx, |chat, _| assert!(chat.floating.glide.is_none()));
+        let top = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_window, app| -chat.read(app).list_state.scroll_px_offset_for_scrollbar().y)
+        };
+        let held = top(cx);
+        for _ in 0..40 {
+            at += std::time::Duration::from_millis(16);
+            redraw_at(at, cx);
+        }
+        assert_eq!(top(cx), held, "nothing moves the list after the wheel");
+        assert!(!following_tail(&chat, cx));
+        assert!(
+            cx.debug_bounds("jump-to-latest").is_some(),
+            "the button is back"
+        );
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(4000));
+        redraw_at(at, cx);
+        motion::set_test_now(None);
+        chat.update(cx, |chat, _| {
+            assert!(
+                !chat.floating.is_open(),
+                "the chip settles once the pointer left"
+            );
+        });
+    }
+
+    /// Replies counted while the reader was up the thread stay on the
+    /// button at the bottom of a window whose newer rows were dropped, as
+    /// they may be among them; once those rows are back, that bottom is the
+    /// end and they have been read.
+    #[gpui::test]
+    fn test_the_bottom_of_a_trimmed_window_keeps_the_count(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.selected_session = Some("s1".to_string());
+            chat.replace_timeline(long_timeline());
+        });
+        cx.update(|_, app| app.set_reduce_motion(true));
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, cx| {
+            chat.apply_incoming_item("s1", assistant("r1", "A reply"), cx);
+            // Older history loaded above dropped the newest rows, and a
+            // live row arrived for the part no longer loaded.
+            chat.pages.after = true;
+            chat.pages.note_missed_live(100);
+            chat.list_state.scroll_to_end();
+        });
+        redraw_chat(&chat, cx);
+        redraw_chat(&chat, cx);
+        assert!(following_tail(&chat, cx), "at the window's bottom");
+        assert!(cx.debug_bounds("jump-to-latest").is_some());
+        let new = crate::ui::chat::jump::Jump::New {
+            count: 1,
+            running: false,
+        };
+        chat.update(cx, |chat, _| assert_eq!(chat.jump_state(), new));
+        // Paging forward brought the newer rows back.
+        chat.update(cx, |chat, cx| {
+            chat.pages.after = false;
+            cx.notify();
+        });
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| {
+            assert_eq!(chat.jump_state(), crate::ui::chat::jump::Jump::Latest);
+        });
+    }
+
+    /// With nothing missed live, the bottom of a trimmed window still
+    /// shows the jump button while it counts replies below.
+    #[gpui::test]
+    fn test_the_bottom_of_a_trimmed_window_keeps_the_button(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.selected_session = Some("s1".to_string());
+            chat.replace_timeline(long_timeline());
+        });
+        cx.update(|_, app| app.set_reduce_motion(true));
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, cx| {
+            chat.apply_incoming_item("s1", assistant("r1", "A reply"), cx);
+            // Older history loaded above dropped the newest rows.
+            chat.pages.after = true;
+            chat.list_state.scroll_to_end();
+        });
+        redraw_chat(&chat, cx);
+        redraw_chat(&chat, cx);
+        assert!(following_tail(&chat, cx), "at the window's bottom");
+        chat.update(cx, |chat, _| {
+            assert!(!chat.pages.has_missed_live());
+            assert!(!chat.pages.snapshot_partial);
+            assert_eq!(
+                chat.jump_state(),
+                crate::ui::chat::jump::Jump::New {
+                    count: 1,
+                    running: false,
+                }
+            );
+        });
+        assert!(
+            cx.debug_bounds("jump-to-latest").is_some(),
+            "the button stays to show the count"
+        );
+    }
+
+    /// Replies that arrive while older history is open land below the
+    /// window, which leaves them for the reload: they still count on the
+    /// jump button, each once across its streamed chunks and its save.
+    #[gpui::test]
+    fn test_replies_below_older_history_count_once(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.selected_session = Some("s1".to_string());
+            chat.replace_timeline(long_timeline());
+        });
+        cx.update(|_, app| app.set_reduce_motion(true));
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, cx| {
+            // Older history is open: the newer rows are not loaded.
+            chat.pages.after = true;
+            let live = |occurrence| maple_agent::agent::AgentLiveRowIdentity {
+                run_id: "run".to_string(),
+                occurrence,
+            };
+            for chunk in ["A reply ", "in three ", "chunks"] {
+                let mut reply = assistant("streamed", chunk);
+                reply.live = Some(live(1));
+                reply.merge = "append".to_string();
+                chat.apply_incoming_item("s1", reply, cx);
+            }
+            // Saved, it keeps its live identity under a stored key.
+            let mut saved = assistant("saved", "A reply in three chunks");
+            saved.live = Some(live(1));
+            saved.persisted = Some(maple_agent::agent::AgentPersistedRowIdentity {
+                task_id: "s1".to_string(),
+                rows_epoch: 1,
+                row_seq: 500,
+                update_seq: 1,
+            });
+            chat.apply_incoming_item("s1", saved, cx);
+            // The reader's own message and a tool call are not replies.
+            chat.apply_incoming_item("s1", user_item("u-next", "Thanks"), cx);
+            chat.apply_incoming_item("s1", item("t-next", "tool", None), cx);
+            let mut second = assistant("second", "Another reply");
+            second.live = Some(live(2));
+            chat.apply_incoming_item("s1", second, cx);
+            assert_eq!(chat.timeline.len(), 120, "none of them loaded");
+        });
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| {
+            assert_eq!(
+                chat.jump_state(),
+                crate::ui::chat::jump::Jump::New {
+                    count: 2,
+                    running: false,
+                }
+            );
+        });
+        assert!(cx.debug_bounds("jump-to-latest").is_some());
+    }
+
+    /// Paging forward reaches the stored end without the replies counted
+    /// below older history: they stay counted there, until the latest page
+    /// has loaded them.
+    #[gpui::test]
+    fn test_replies_below_older_history_stay_counted_until_the_latest_loads(
+        cx: &mut TestAppContext,
+    ) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.selected_session = Some("s1".to_string());
+            chat.replace_timeline(long_timeline());
+        });
+        cx.update(|_, app| app.set_reduce_motion(true));
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, cx| {
+            chat.pages.after = true;
+            let mut reply = assistant("streamed", "A reply below");
+            reply.live = Some(maple_agent::agent::AgentLiveRowIdentity {
+                run_id: "run".to_string(),
+                occurrence: 1,
+            });
+            chat.apply_incoming_item("s1", reply, cx);
+            assert_eq!(chat.timeline.len(), 120, "it did not load");
+            // Paging forward reached the stored end, which does not hold it.
+            chat.pages.after = false;
+            chat.list_state.scroll_to_end();
+        });
+        redraw_chat(&chat, cx);
+        redraw_chat(&chat, cx);
+        assert!(following_tail(&chat, cx), "at the stored end");
+        chat.update(cx, |chat, _| {
+            assert_eq!(
+                chat.jump_state(),
+                crate::ui::chat::jump::Jump::New {
+                    count: 1,
+                    running: false,
+                },
+                "the reply below is still unread"
+            );
+        });
+        assert!(cx.debug_bounds("jump-to-latest").is_some());
+        // The latest page loads, as a reload does: a new page generation.
+        chat.update(cx, |chat, cx| {
+            chat.pages.generation += 1;
+            chat.pages.reset_live_recovery();
+            cx.notify();
+        });
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| {
+            assert_eq!(chat.jump_state(), crate::ui::chat::jump::Jump::Latest);
+        });
+    }
+
+    /// A reply read at the end, then dropped from the window as older
+    /// history loads above, is not news when its save arrives below.
+    #[gpui::test]
+    fn test_a_reply_read_before_it_left_the_window_does_not_count(cx: &mut TestAppContext) {
+        let live = maple_agent::agent::AgentLiveRowIdentity {
+            run_id: "run".to_string(),
+            occurrence: 1,
+        };
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.selected_session = Some("s1".to_string());
+            chat.replace_timeline(long_timeline());
+        });
+        cx.update(|_, app| app.set_reduce_motion(true));
+        chat.update(cx, |chat, cx| {
+            let mut reply = assistant("streamed", "Read at the end");
+            reply.live = Some(live.clone());
+            chat.apply_incoming_item("s1", reply, cx);
+        });
+        redraw_chat(&chat, cx);
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, cx| {
+            // Older history fills the window past its bound, which drops
+            // its two newest rows, the reply among them.
+            let anchor = chat.scroll_anchor();
+            let extra = crate::ui::chat::paging::MAX_ROWS + 2 - chat.timeline.len();
+            let mut older: Vec<_> = (0..extra)
+                .map(|i| item(&format!("older{i}"), "message", Some("Older")))
+                .collect();
+            older.append(&mut chat.timeline);
+            chat.timeline = older;
+            chat.bound_transcript_window(false);
+            chat.rebuild_window(anchor);
+            assert!(chat.pages.after);
+            assert!(!chat.timeline_index.contains_key("streamed"));
+            let mut saved = assistant("saved", "Read at the end");
+            saved.live = Some(live.clone());
+            saved.persisted = Some(maple_agent::agent::AgentPersistedRowIdentity {
+                task_id: "s1".to_string(),
+                rows_epoch: 1,
+                row_seq: 500,
+                update_seq: 1,
+            });
+            chat.apply_incoming_item("s1", saved, cx);
+            assert_eq!(
+                chat.floating.unseen, 0,
+                "read before it left, it is not new"
+            );
+        });
+    }
+
+    /// A reply streams in empty, and a run that fails before saying
+    /// anything leaves one empty: read from up the thread, a reply counts
+    /// once its first text arrives, on screen or below the rows loaded.
+    #[gpui::test]
+    fn test_a_reply_counts_once_it_has_text(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.selected_session = Some("s1".to_string());
+            chat.replace_timeline(long_timeline());
+        });
+        cx.update(|_, app| app.set_reduce_motion(true));
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, cx| {
+            let chunk = |id: &str, text: &str| AgentTimelineItem {
+                merge: "append".to_string(),
+                ..assistant(id, text)
+            };
+            chat.apply_incoming_item("s1", chunk("r1", ""), cx);
+            assert_eq!(chat.floating.unseen, 0, "a reply starting is not one yet");
+            chat.apply_incoming_item("s1", chunk("r1", "Hello"), cx);
+            assert_eq!(chat.floating.unseen, 1, "its first text counts");
+            chat.apply_incoming_item("s1", chunk("r1", " again"), cx);
+            assert_eq!(chat.floating.unseen, 1);
+            chat.apply_incoming_item("s1", assistant("r2", ""), cx);
+            assert_eq!(chat.floating.unseen, 1, "an empty reply is not news");
+            // Below older history, the same.
+            chat.pages.after = true;
+            chat.apply_incoming_item("s1", chunk("r3", ""), cx);
+            chat.apply_incoming_item("s1", chunk("r3", "\n"), cx);
+            assert_eq!(chat.floating.unseen, 1);
+            chat.apply_incoming_item("s1", chunk("r3", "Hi"), cx);
+            assert_eq!(chat.floating.unseen, 2);
+        });
+    }
+
+    /// A reply still empty when older history drops it from the window
+    /// was not read there: its first text, arriving below, counts once
+    /// across its later chunks and its save.
+    #[gpui::test]
+    fn test_a_reply_that_left_the_window_empty_counts_its_first_text(cx: &mut TestAppContext) {
+        let live = maple_agent::agent::AgentLiveRowIdentity {
+            run_id: "run".to_string(),
+            occurrence: 1,
+        };
+        let chunk = |text: &str| AgentTimelineItem {
+            live: Some(live.clone()),
+            merge: "append".to_string(),
+            ..assistant("streamed", text)
+        };
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.selected_session = Some("s1".to_string());
+            chat.replace_timeline(long_timeline());
+        });
+        cx.update(|_, app| app.set_reduce_motion(true));
+        chat.update(cx, |chat, cx| {
+            chat.apply_incoming_item("s1", chunk(""), cx);
+        });
+        redraw_chat(&chat, cx);
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, cx| {
+            // Older history fills the window past its bound, which drops
+            // its two newest rows, the empty reply among them.
+            let anchor = chat.scroll_anchor();
+            let extra = crate::ui::chat::paging::MAX_ROWS + 2 - chat.timeline.len();
+            let mut older: Vec<_> = (0..extra)
+                .map(|i| item(&format!("older{i}"), "message", Some("Older")))
+                .collect();
+            older.append(&mut chat.timeline);
+            chat.timeline = older;
+            chat.bound_transcript_window(false);
+            chat.rebuild_window(anchor);
+            assert!(chat.pages.after);
+            assert!(
+                !chat
+                    .timeline
+                    .iter()
+                    .any(|row| row.live.as_ref() == Some(&live)),
+                "the empty reply left the window"
+            );
+            assert_eq!(chat.floating.unseen, 0);
+            chat.apply_incoming_item("s1", chunk("Hello"), cx);
+            assert_eq!(chat.floating.unseen, 1, "its first text, below, counts");
+            chat.apply_incoming_item("s1", chunk(" there"), cx);
+            assert_eq!(chat.floating.unseen, 1, "its next chunk is the same reply");
+            let mut saved = assistant("saved", "Hello there");
+            saved.live = Some(live.clone());
+            saved.persisted = Some(maple_agent::agent::AgentPersistedRowIdentity {
+                task_id: "s1".to_string(),
+                rows_epoch: 1,
+                row_seq: 500,
+                update_seq: 1,
+            });
+            chat.apply_incoming_item("s1", saved, cx);
+            assert_eq!(chat.floating.unseen, 1, "and so is its save");
+        });
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| {
+            assert_eq!(
+                chat.jump_state(),
+                crate::ui::chat::jump::Jump::New {
+                    count: 1,
+                    running: false,
+                }
+            );
+        });
+    }
+
+    /// A run that ends as the next begins, in one batch of events, leaves
+    /// the button Working: "Maple is working" is still said for the new run.
+    #[gpui::test]
+    fn test_maple_working_is_said_for_a_run_that_follows_at_once(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(long_timeline());
+            chat.selected_session = Some("s1".to_string());
+            chat.active_runs
+                .insert("s1".to_string(), "run-1".to_string());
+        });
+        cx.update(|_, app| app.set_reduce_motion(true));
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| assert!(chat.floating.is_open()));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(3000));
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| assert!(!chat.floating.is_open()));
+        chat.update(cx, |chat, cx| {
+            chat.active_runs
+                .insert("s1".to_string(), "run-2".to_string());
+            cx.notify();
+        });
+        redraw_chat(&chat, cx);
+        chat.update(cx, |chat, _| {
+            assert_eq!(chat.jump_state(), crate::ui::chat::jump::Jump::Working);
+            assert!(chat.floating.is_open(), "the next run is news");
+        });
+    }
+
+    /// Starts a glide to the end from 3000 px up, a frame in; the clock is
+    /// pinned at the returned instant.
+    fn start_a_glide(
+        chat: &Entity<ChatScreen>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> std::time::Instant {
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        redraw_chat(chat, cx);
+        let start = std::time::Instant::now();
+        motion::set_test_now(Some(start));
+        let button = cx
+            .debug_bounds("jump-to-latest")
+            .expect("scrolled up, the jump button shows");
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        let at = start + std::time::Duration::from_millis(16);
+        motion::set_test_now(Some(at));
+        redraw_chat(chat, cx);
+        chat.update(cx, |chat, _| assert!(chat.floating.glide.is_some()));
+        at
+    }
+
+    fn list_top(chat: &Entity<ChatScreen>, cx: &mut gpui::VisualTestContext) -> gpui::Pixels {
+        cx.update(|_window, app| -chat.read(app).list_state.scroll_px_offset_for_scrollbar().y)
+    }
+
+    /// The middle of the transcript scrollbar's thumb, from the bar's
+    /// geometry: it spans the transcript, whose list stops 16 px above its
+    /// bottom.
+    fn scrollbar_thumb(
+        chat: &Entity<ChatScreen>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> gpui::Point<gpui::Pixels> {
+        cx.update(|_window, app| {
+            let list = &chat.read(app).list_state;
+            let viewport = list.viewport_bounds();
+            let track = viewport.size.height + px(16.);
+            let range = list.max_offset_for_scrollbar().y;
+            let top = -list.scroll_px_offset_for_scrollbar().y;
+            let thumb = (track * (track / (track + range))).max(px(25.)).min(track);
+            let thumb_top = (track - thumb) * (top / range).clamp(0., 1.);
+            gpui::point(px(1195.), viewport.top() + thumb_top + thumb / 2.)
+        })
+    }
+
+    /// A press on the transcript takes over from a glide: the list stays
+    /// where the press found it.
+    #[gpui::test]
+    fn test_a_press_takes_over_from_a_glide(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(long_timeline());
+        });
+        let mut at = start_a_glide(&chat, cx);
+        let press = gpui::point(px(600.), px(300.));
+        cx.simulate_mouse_down(press, gpui::MouseButton::Left, gpui::Modifiers::default());
+        let held = list_top(&chat, cx);
+        for _ in 0..40 {
+            at += std::time::Duration::from_millis(16);
+            motion::set_test_now(Some(at));
+            redraw_chat(&chat, cx);
+        }
+        cx.simulate_mouse_up(press, gpui::MouseButton::Left, gpui::Modifiers::default());
+        motion::set_test_now(None);
+        assert_eq!(list_top(&chat, cx), held, "the list stays under the press");
+        assert!(!following_tail(&chat, cx));
+        chat.update(cx, |chat, _| assert!(chat.floating.glide.is_none()));
+    }
+
+    /// Holding the scrollbar's thumb takes over from a glide before the
+    /// pointer moves at all: the thumb's press stops at the bar, so the
+    /// transcript never sees it.
+    #[gpui::test]
+    fn test_holding_the_scrollbar_takes_over_from_a_glide(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(long_timeline());
+        });
+        let mut at = start_a_glide(&chat, cx);
+        let thumb = scrollbar_thumb(&chat, cx);
+        cx.simulate_mouse_down(thumb, gpui::MouseButton::Left, gpui::Modifiers::default());
+        chat.update(cx, |chat, _| {
+            assert!(chat.list_state.is_scrollbar_dragging(), "the thumb is held");
+        });
+        let held = list_top(&chat, cx);
+        for _ in 0..40 {
+            at += std::time::Duration::from_millis(16);
+            motion::set_test_now(Some(at));
+            redraw_chat(&chat, cx);
+        }
+        assert_eq!(list_top(&chat, cx), held, "the list stays under the thumb");
+        cx.simulate_mouse_up(thumb, gpui::MouseButton::Left, gpui::Modifiers::default());
+        motion::set_test_now(None);
+        assert!(!following_tail(&chat, cx));
+        chat.update(cx, |chat, _| assert!(chat.floating.glide.is_none()));
+    }
+
+    /// Rows the glide brings into reach measure as they lay out, which moves
+    /// the list's pixel offset with no one scrolling: the glide carries on
+    /// to the end and lands there.
+    #[gpui::test]
+    fn test_rows_measuring_on_the_way_keep_a_glide_going(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(long_timeline());
+        });
+        // Far enough up that the last stretch lies outside what the list
+        // measured around the reader, as `gg` leaves it.
+        chat.update(cx, |chat, _| {
+            chat.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 20,
+                offset_in_item: px(0.),
+            });
+        });
+        redraw_chat(&chat, cx);
+        // Older rows arriving above start every row over from its estimate.
+        chat.update(cx, |chat, _| {
+            let anchor = chat.scroll_anchor();
+            let mut older: Vec<_> = (0..3)
+                .map(|i| item(&format!("older{i}"), "message", Some("Older")))
+                .collect();
+            older.append(&mut chat.timeline);
+            chat.timeline = older;
+            chat.rebuild_window(anchor);
+        });
+        redraw_chat(&chat, cx);
+        assert!(!following_tail(&chat, cx));
+        let start = std::time::Instant::now();
+        motion::set_test_now(Some(start));
+        let button = cx
+            .debug_bounds("jump-to-latest")
+            .expect("scrolled up, the jump button shows");
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        // The row on top, which is what the reader sees move.
+        let row = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_window, app| {
+                let top = chat.read(app).list_state.logical_scroll_top();
+                (top.item_ix, top.offset_in_item)
+            })
+        };
+        let mut rows = vec![row(cx)];
+        let mut at = std::time::Duration::ZERO;
+        while at <= std::time::Duration::from_millis(700) {
+            at += std::time::Duration::from_millis(16);
+            motion::set_test_now(Some(start + at));
+            redraw_chat(&chat, cx);
+            if !following_tail(&chat, cx) {
+                rows.push(row(cx));
+            }
+        }
+        motion::set_test_now(None);
+        assert!(following_tail(&chat, cx), "it lands on the tail");
+        assert!(
+            rows.windows(2).all(|pair| pair[1] >= pair[0]),
+            "it only moves down: {rows:?}"
+        );
+    }
+
+    /// An older page landing mid-glide keeps the row on top in view at a
+    /// new index: no one moved the list, so the glide carries on and lands.
+    #[gpui::test]
+    fn test_an_older_page_landing_keeps_a_glide_going(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(long_timeline());
+        });
+        let start = start_a_glide(&chat, cx);
+        chat.update(cx, |chat, _| {
+            let anchor = chat.scroll_anchor();
+            let mut older: Vec<_> = (0..3)
+                .map(|i| item(&format!("older{i}"), "message", Some("Older")))
+                .collect();
+            older.append(&mut chat.timeline);
+            chat.timeline = older;
+            chat.rebuild_window(anchor);
+        });
+        let mut at = start;
+        while at <= start + std::time::Duration::from_millis(700) {
+            at += std::time::Duration::from_millis(16);
+            motion::set_test_now(Some(at));
+            redraw_chat(&chat, cx);
+        }
+        motion::set_test_now(None);
+        assert!(following_tail(&chat, cx), "it lands on the tail");
+        chat.update(cx, |chat, _| assert!(chat.floating.glide.is_none()));
+    }
+
+    /// A right-click takes over from a glide as a left press does: the
+    /// list stays under the menu it opens.
+    #[gpui::test]
+    fn test_a_right_click_takes_over_from_a_glide(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(long_timeline());
+        });
+        let mut at = start_a_glide(&chat, cx);
+        let press = gpui::point(px(600.), px(300.));
+        cx.simulate_mouse_down(press, gpui::MouseButton::Right, gpui::Modifiers::default());
+        cx.simulate_mouse_up(press, gpui::MouseButton::Right, gpui::Modifiers::default());
+        let held = list_top(&chat, cx);
+        for _ in 0..40 {
+            at += std::time::Duration::from_millis(16);
+            motion::set_test_now(Some(at));
+            redraw_chat(&chat, cx);
+        }
+        motion::set_test_now(None);
+        assert_eq!(list_top(&chat, cx), held, "the list stays under the menu");
+        assert!(!following_tail(&chat, cx));
+        chat.update(cx, |chat, _| assert!(chat.floating.glide.is_none()));
+    }
+
+    /// An older page arriving on the way past the window's budget pushes
+    /// the newest rows out: the end the glide reaches is not the thread's,
+    /// so the latest page reloads rather than a landing there.
+    #[gpui::test]
+    fn test_a_glide_past_a_trimmed_end_reloads_the_latest(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(long_timeline());
+        });
+        let start = start_a_glide(&chat, cx);
+        let before = chat.update(cx, |chat, _| {
+            let anchor = chat.scroll_anchor();
+            let room = crate::ui::chat::paging::MAX_ROWS - chat.timeline.len();
+            let mut older: Vec<_> = (0..=room)
+                .map(|i| item(&format!("older{i}"), "message", Some("Older")))
+                .collect();
+            older.append(&mut chat.timeline);
+            chat.timeline = older;
+            // As an older page does: bound the window, keeping its top.
+            chat.bound_transcript_window(false);
+            chat.rebuild_window(anchor);
+            assert!(chat.pages.after, "the newest row went");
+            chat.reload_generation
+        });
+        let mut at = start;
+        while at <= start + std::time::Duration::from_millis(700) {
+            at += std::time::Duration::from_millis(16);
+            motion::set_test_now(Some(at));
+            redraw_chat(&chat, cx);
+        }
+        motion::set_test_now(None);
+        chat.update(cx, |chat, _| {
+            assert!(chat.floating.glide.is_none());
+            assert!(chat.reload_generation > before, "the latest page reloads");
+        });
+    }
+
+    /// The button's news stays said while a glide outlasts its fade: a
+    /// wheel that cancels the glide brings it back without opening it for
+    /// the same replies again. Eased, the fade takes `FLOAT_OUT`'s 180 ms,
+    /// well inside the glide.
+    #[gpui::test]
+    fn test_a_cancelled_glide_does_not_announce_again(cx: &mut TestAppContext) {
+        motion::set_test_style(Some(motion::Style::Eased));
+        let start = std::time::Instant::now();
+        motion::set_test_now(Some(start));
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.selected_session = Some("s1".to_string());
+            chat.replace_timeline(long_timeline());
+        });
+        let redraw_at = |at: std::time::Instant, cx: &mut gpui::VisualTestContext| {
+            motion::set_test_now(Some(at));
+            redraw_chat(&chat, cx);
+        };
+        wheel_at(cx, 600., 200., wheel_pixels(3000.));
+        let mut at = start + std::time::Duration::from_secs(1);
+        redraw_at(at, cx);
+        chat.update(cx, |chat, cx| {
+            chat.apply_incoming_item("s1", assistant("r1", "A reply"), cx);
+        });
+        at += std::time::Duration::from_secs(1);
+        redraw_at(at, cx);
+        chat.update(cx, |chat, _| {
+            assert!(chat.floating.is_open(), "it announces")
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(4000));
+        at += std::time::Duration::from_secs(4);
+        redraw_at(at, cx);
+        chat.update(cx, |chat, _| {
+            assert!(!chat.floating.is_open(), "and settles")
+        });
+        let button = cx
+            .debug_bounds("jump-to-latest")
+            .expect("scrolled up, the jump button shows");
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        // The button fades out while the glide runs on.
+        for _ in 0..60 {
+            if cx.debug_bounds("jump-to-latest").is_none() {
+                break;
+            }
+            at += std::time::Duration::from_millis(16);
+            redraw_at(at, cx);
+        }
+        assert!(
+            cx.debug_bounds("jump-to-latest").is_none(),
+            "the button left"
+        );
+        chat.update(cx, |chat, _| {
+            assert!(chat.floating.glide.is_some(), "the glide outlasts it");
+        });
+        wheel_at(cx, 600., 200., wheel_pixels(300.));
+        at += std::time::Duration::from_millis(16);
+        redraw_at(at, cx);
+        redraw_at(at, cx);
+        motion::set_test_now(None);
+        motion::set_test_style(None);
+        assert!(!following_tail(&chat, cx));
+        assert!(
+            cx.debug_bounds("jump-to-latest").is_some(),
+            "the button is back"
+        );
+        chat.update(cx, |chat, _| {
+            assert_eq!(chat.floating.unseen, 1);
+            assert!(!chat.floating.is_open(), "the same reply is not news again");
+        });
+    }
+
+    /// Scrolling back shows when the messages in view were sent.
+    #[gpui::test]
+    fn test_scrolling_back_shows_the_date_chip(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(dated_timeline());
+        });
+        assert!(cx.debug_bounds("date-chip").is_none());
+        let start = std::time::Instant::now();
+        motion::set_test_now(Some(start));
+        wheel_at(cx, 600., 300., wheel_pixels(400.));
+        redraw_chat(&chat, cx);
+        assert!(
+            cx.debug_bounds("date-chip").is_some(),
+            "scrolling back brings the date chip"
+        );
+        // It leaves once scrolling stops, easing out over FLOAT_OUT.
+        for millis in [1300, 1400, 1500, 1700] {
+            motion::set_test_now(Some(start + std::time::Duration::from_millis(millis)));
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(100));
+            redraw_chat(&chat, cx);
+        }
+        motion::set_test_now(None);
+        assert!(cx.debug_bounds("date-chip").is_none(), "and leaves after");
+    }
+
+    /// Dragging the scrollbar's thumb up moves the list with no wheel
+    /// event, and brings the date chip as the wheel does.
+    #[gpui::test]
+    fn test_dragging_the_scrollbar_shows_the_date_chip(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(dated_timeline());
+        });
+        let start = std::time::Instant::now();
+        motion::set_test_now(Some(start));
+        let thumb = scrollbar_thumb(&chat, cx);
+        // The pointer on the bar's strip shows it, so it takes the press.
+        cx.simulate_mouse_move(thumb, None, gpui::Modifiers::default());
+        redraw_chat(&chat, cx);
+        cx.simulate_mouse_down(thumb, gpui::MouseButton::Left, gpui::Modifiers::default());
+        let up = thumb - gpui::point(px(0.), px(120.));
+        cx.simulate_mouse_move(
+            up,
+            Some(gpui::MouseButton::Left),
+            gpui::Modifiers::default(),
+        );
+        cx.simulate_mouse_up(up, gpui::MouseButton::Left, gpui::Modifiers::default());
+        redraw_chat(&chat, cx);
+        motion::set_test_now(None);
+        assert!(!following_tail(&chat, cx), "the thumb moved the list up");
+        assert!(
+            cx.debug_bounds("date-chip").is_some(),
+            "dragging the scrollbar back brings the date chip"
+        );
+    }
+
+    /// Older rows landing above the reader move the list's offset with no
+    /// one scrolling, and further as they measure shorter than their
+    /// estimate while the list lays out: they bring no date chip.
+    #[gpui::test]
+    fn test_rows_landing_above_bring_no_date_chip(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(dated_timeline());
+        });
+        let start = std::time::Instant::now();
+        motion::set_test_now(Some(start));
+        // Near the top, as Vim's `gg` leaves it; the chip that brings
+        // leaves before the older rows land.
+        chat.update(cx, |chat, _| {
+            chat.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 2,
+                offset_in_item: px(0.),
+            });
+        });
+        redraw_chat(&chat, cx);
+        for millis in [1300, 1400, 1500, 1700] {
+            motion::set_test_now(Some(start + std::time::Duration::from_millis(millis)));
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(100));
+            redraw_chat(&chat, cx);
+        }
+        assert!(cx.debug_bounds("date-chip").is_none());
+        chat.update(cx, |chat, _| {
+            let anchor = chat.scroll_anchor();
+            let mut older: Vec<_> = (0..12)
+                .map(|i| item(&format!("older{i}"), "message", Some("Older")))
+                .collect();
+            older.append(&mut chat.timeline);
+            chat.timeline = older;
+            chat.rebuild_window(anchor);
+        });
+        for _ in 0..3 {
+            redraw_chat(&chat, cx);
+        }
+        motion::set_test_now(None);
+        assert!(
+            cx.debug_bounds("date-chip").is_none(),
+            "rows landing above are not a scroll back"
+        );
+    }
+
+    /// Application Vim's keys move the list with no wheel event too: going
+    /// up the thread by keys brings the date chip.
+    #[gpui::test]
+    fn test_going_up_by_keys_shows_the_date_chip(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(dated_timeline());
+            chat.set_application_vim_enabled(true, cx);
+        });
+        cx.update(|window, app| {
+            chat.update(app, |chat, cx| {
+                chat.focus_application_vim(window, cx);
+                chat.application_vim.region = crate::ui::chat::navigation::ChatRegion::Transcript;
+            });
+        });
+        redraw_chat(&chat, cx);
+        assert!(following_tail(&chat, cx));
+        assert!(cx.debug_bounds("date-chip").is_none());
+        motion::set_test_now(Some(std::time::Instant::now()));
+        cx.simulate_keystrokes("k k k k k k k k");
+        redraw_chat(&chat, cx);
+        motion::set_test_now(None);
+        assert!(!following_tail(&chat, cx), "the keys moved the list up");
+        assert!(
+            cx.debug_bounds("date-chip").is_some(),
+            "going up by keys brings the date chip"
+        );
+    }
+
+    /// A slow scroll back moves the list a pixel or less a frame: that adds
+    /// up, and brings the date chip.
+    #[gpui::test]
+    fn test_scrolling_back_slowly_shows_the_date_chip(cx: &mut TestAppContext) {
+        let (chat, cx) = chat_window(cx, |chat, _cx| {
+            chat.sidebar_collapsed = true;
+            chat.replace_timeline(dated_timeline());
+        });
+        let start = std::time::Instant::now();
+        motion::set_test_now(Some(start));
+        chat.update(cx, |chat, _| {
+            chat.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 60,
+                offset_in_item: px(0.),
+            });
+        });
+        redraw_chat(&chat, cx);
+        for millis in [1300, 1400, 1500, 1700] {
+            motion::set_test_now(Some(start + std::time::Duration::from_millis(millis)));
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(100));
+            redraw_chat(&chat, cx);
+        }
+        assert!(
+            cx.debug_bounds("date-chip").is_none(),
+            "the move there has left"
+        );
+        for _ in 0..4 {
+            chat.update(cx, |chat, _| chat.list_state.scroll_by(px(-1.)));
+            redraw_chat(&chat, cx);
+        }
+        motion::set_test_now(None);
+        assert!(
+            cx.debug_bounds("date-chip").is_some(),
+            "a pixel a frame back still brings the date chip"
         );
     }
 
