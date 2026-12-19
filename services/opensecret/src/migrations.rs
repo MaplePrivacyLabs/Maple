@@ -79,8 +79,8 @@ async fn perform_maple_settings_migration(
     let (verification_base_url, oauth_base_url) = match app_state.app_mode {
         AppMode::Local => ("http://127.0.0.1:5173/verify", "http://127.0.0.1:5173"),
         AppMode::Dev => (
-            "https://dev.secretgpt.ai/verify",
-            "https://dev.secretgpt.ai",
+            "https://app-dev.maple.ai/verify",
+            "https://app-dev.maple.ai",
         ),
         AppMode::Preview => (
             "https://opensecret.cloud/verify",

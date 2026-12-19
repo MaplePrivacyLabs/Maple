@@ -75,6 +75,11 @@ async fn db_hosted_boot_uses_migrated_identity_and_never_reseeds_missing_setting
         (
             AppMode::Dev,
             "dev@email.trymaple.ai",
+            "https://app-dev.maple.ai/verify",
+        ),
+        (
+            AppMode::Dev,
+            "dev@email.trymaple.ai",
             "https://dev.secretgpt.ai/verify",
         ),
         (
@@ -209,7 +214,7 @@ async fn db_hosted_boot_uses_migrated_identity_and_never_reseeds_missing_setting
         assert_eq!(
             google.redirect_url,
             match mode {
-                AppMode::Dev => "https://dev.secretgpt.ai/auth/google/callback",
+                AppMode::Dev => "https://app-dev.maple.ai/auth/google/callback",
                 AppMode::Prod => "https://trymaple.ai/auth/google/callback",
                 _ => unreachable!(),
             }
@@ -543,7 +548,7 @@ async fn db_hosted_platform_requires_current_verified_owner_and_scopes_writes() 
     let approved = EmailSettings {
         provider: "resend".into(),
         send_from: "dev@email.trymaple.ai".into(),
-        email_verification_url: "https://dev.secretgpt.ai/verify".into(),
+        email_verification_url: "https://app-dev.maple.ai/verify".into(),
     };
     for token in [&viewer_token, &owner_token] {
         // A verified Viewer and an unverified Owner each lack one condition.
@@ -741,18 +746,22 @@ async fn db_hosted_platform_requires_current_verified_owner_and_scopes_writes() 
     }
     let mut invalid = approved.clone();
     invalid.email_verification_url = "https://example.com/verify".into();
-    assert_eq!(
-        send(
-            &app,
-            "PUT",
-            &settings,
-            Some(&owner_token),
-            Some(json!(invalid))
-        )
-        .await
-        .0,
-        StatusCode::BAD_REQUEST
-    );
+    let mut legacy = approved.clone();
+    legacy.email_verification_url = "https://dev.secretgpt.ai/verify".into();
+    for rejected in [&invalid, &legacy] {
+        assert_eq!(
+            send(
+                &app,
+                "PUT",
+                &settings,
+                Some(&owner_token),
+                Some(json!(rejected))
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
     let stored = state
         .db
         .get_project_email_settings(project.id)
@@ -805,7 +814,7 @@ async fn db_hosted_platform_requires_current_verified_owner_and_scopes_writes() 
     let payload = serde_json::to_value(email).unwrap();
     assert_eq!(payload["from"], "Maple <dev@email.trymaple.ai>");
     assert!(payload["html"].as_str().unwrap().contains(&format!(
-        "https://dev.secretgpt.ai/verify/{verification_code}"
+        "https://app-dev.maple.ai/verify/{verification_code}"
     )));
     let (status, metadata) = send(
         &app,

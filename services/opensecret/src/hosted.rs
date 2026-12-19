@@ -162,10 +162,12 @@ impl AppState {
             ));
         }
         let settings = hosted_oauth_settings(&self.app_mode)?;
-        let email = self
-            .db
-            .get_project_email_settings(project.project_id)?
-            .ok_or_else(|| Error::BuilderError("Hosted Maple email settings missing".into()))?;
+        let email = crate::email::normalize_hosted_email_settings(
+            &self.app_mode,
+            self.db
+                .get_project_email_settings(project.project_id)?
+                .ok_or_else(|| Error::BuilderError("Hosted Maple email settings missing".into()))?,
+        );
         crate::email::validate_email_settings(&self.app_mode, &email).map_err(|_| {
             Error::BuilderError(
                 "Hosted Maple email settings do not match environment policy".into(),
@@ -342,19 +344,17 @@ fn hosted_oauth_settings(mode: &AppMode) -> Result<OAuthSettings, Error> {
                 client_id:
                     "332539108789-v3fu9kli7ntgqkk228dn4nlui7krsn6n.apps.googleusercontent.com"
                         .into(),
-                redirect_url: "https://dev.secretgpt.ai/auth/google/callback".into(),
+                redirect_url: "https://app-dev.maple.ai/auth/google/callback".into(),
                 additional_redirect_urls: Some(vec![
                     "https://auth-dev.maple.ai/auth/google/callback".into(),
-                    "https://app-dev.trymaple.ai/auth/google/callback".into(),
                     "https://app-dev.maple.ai/auth/google/callback".into(),
                 ]),
             }),
             github_oauth_settings: Some(OAuthProviderSettings {
                 client_id: "Ov23lisfrVQ01UlUxyKR".into(),
-                redirect_url: "https://dev.secretgpt.ai/auth/github/callback".into(),
+                redirect_url: "https://app-dev.maple.ai/auth/github/callback".into(),
                 additional_redirect_urls: Some(vec![
                     "https://auth-dev.maple.ai/auth/github/callback".into(),
-                    "https://app-dev.trymaple.ai/auth/github/callback".into(),
                     "https://app-dev.maple.ai/auth/github/callback".into(),
                 ]),
             }),
@@ -510,7 +510,7 @@ mod tests {
         for (mode, web, apple, native_auth) in [
             (
                 AppMode::Dev,
-                "dev.secretgpt.ai",
+                "app-dev.maple.ai",
                 "app-dev.maple.ai",
                 "auth-dev.maple.ai",
             ),
@@ -553,9 +553,16 @@ mod tests {
                     redirect,
                     format!("https://{default}/auth/{provider}/callback")
                 );
-                assert!(additional
-                    .unwrap()
-                    .contains(&format!("https://{native_auth}/auth/{provider}/callback")));
+                let additional = additional.unwrap();
+                assert!(
+                    additional.contains(&format!("https://{native_auth}/auth/{provider}/callback"))
+                );
+                if mode == AppMode::Dev {
+                    assert!(additional
+                        .iter()
+                        .all(|url| !url.contains("dev.secretgpt.ai")
+                            && !url.contains("app-dev.trymaple.ai")));
+                }
             }
         }
     }
