@@ -799,9 +799,7 @@ impl ChatScreen {
                 } else {
                     gpui::accesskit::Toggled::False
                 })
-                .when(read_only, |el| {
-                    el.a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
-                })
+                .when(read_only, |el| el.aria_disabled(true))
                 .relative()
                 .flex_1()
                 .min_w_0()

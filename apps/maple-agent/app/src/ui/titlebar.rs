@@ -126,8 +126,8 @@ impl TitleBar {
 }
 
 impl Render for TitleBar {
-    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        if system_draws_titlebar(window) {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if system_draws_titlebar(window, cx) {
             // The window already has a title bar. A second one is the bug
             // this check exists to prevent.
             return div().into_any_element();

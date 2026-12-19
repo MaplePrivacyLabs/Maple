@@ -18,7 +18,7 @@ runs:
       with:
         # Equal to AGENT_WINDOWS_RUST in scripts/ci/lanes.py; agent-lint checks
         # that the Agent flake's rustc still reports this version.
-        toolchain: 1.98.0
+        toolchain: 1.100.1
         components: clippy
 
     - name: Select Windows MSVC and SDK

@@ -3014,15 +3014,26 @@ fn main_window_failure(error: &impl std::fmt::Display) -> String {
     }
 }
 
+/// Extra outer-frame height for windows with an opaque system titlebar: GPUI
+/// sizes `WindowBounds::Windowed` by the outer frame (including ~28px macOS /
+/// ~32px Windows titlebar chrome), so dialog heights reserve this room above
+/// their content area.
+const OPAQUE_TITLEBAR_HEIGHT: f32 = 32.;
+
+/// Holds the in-flight `open_window` task for the Quit prompt so opening a
+/// newer prompt cancels a still-pending older open instead of stacking two.
+struct QuitPromptOpenTask(#[allow(dead_code)] gpui::Task<()>);
+impl gpui::Global for QuitPromptOpenTask {}
+
 /// A separate window also works when Quit comes from a tray with no open window.
 fn show_quit_prompt(kind: QuitPromptKind, cx: &mut App) {
     // Only one confirmation belongs on screen. A fresh Quit can race the
     // debug loop's reopen timer, and a failed drain supersedes a Confirm,
-    // so close any prompt already open the AccessKit-safe way first.
+    // so close any prompt already open and cancel any pending open first.
     for handle in cx.windows() {
         let _ = handle.update(cx, |_, window, cx| {
             if let Some(prompt) = window.root::<QuitPrompt>().flatten() {
-                prompt.update(cx, |prompt, cx| prompt.close(cx));
+                prompt.update(cx, |prompt, cx| prompt.close(window, cx));
             }
         });
     }
@@ -3030,9 +3041,13 @@ fn show_quit_prompt(kind: QuitPromptKind, cx: &mut App) {
         QuitPromptKind::Failed(_) => 340.,
         _ => 300.,
     };
-    let bounds = Bounds::centered(None, size(px(520.), px(height)), cx);
+    let bounds = Bounds::centered(
+        None,
+        size(px(520.), px(height + OPAQUE_TITLEBAR_HEIGHT)),
+        cx,
+    );
     let reopen_kind = kind.clone();
-    match cx.open_window(
+    let open = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             // X11 WM_CLASS and Wayland app_id must match the packaged desktop
@@ -3047,31 +3062,31 @@ fn show_quit_prompt(kind: QuitPromptKind, cx: &mut App) {
         |window, cx| {
             let prompt = cx.new(|_| QuitPrompt {
                 kind,
-                closing: false,
                 messages: Default::default(),
             });
-            let closing = prompt.downgrade();
             window.on_window_should_close(cx, move |_, cx| {
                 cancel_quit(cx);
-                closing
-                    .update(cx, |prompt, cx| {
-                        if !prompt.closing {
-                            prompt.close(cx);
-                            reopen_quit_prompt_after_close(reopen_kind.clone(), cx);
-                        }
-                    })
-                    .is_err()
+                set_quit_prompt_open(false, cx);
+                reopen_quit_prompt_after_close(reopen_kind.clone(), cx);
+                true
             });
             prompt
         },
-    ) {
-        Ok(_) => set_quit_prompt_open(true, cx),
-        Err(error) => {
-            cancel_quit(cx);
-            log::error!("Could not show Quit confirmation: {error}");
-        }
-    }
-    cx.activate(true);
+    );
+    let task = cx.spawn(async move |cx| {
+        let opened = open.await;
+        cx.update(|cx| match opened {
+            Ok(_) => {
+                set_quit_prompt_open(true, cx);
+                cx.activate(true);
+            }
+            Err(error) => {
+                cancel_quit(cx);
+                log::error!("Could not show Quit confirmation: {error}");
+            }
+        });
+    });
+    cx.set_global(QuitPromptOpenTask(task));
 }
 
 fn show_quit_warning(message: UiText, cx: &mut App) {
@@ -3227,7 +3242,7 @@ struct NativeDialog {
     focus: Vec<gpui::FocusHandle>,
     default_index: usize,
     answer: Option<tokio::sync::oneshot::Sender<usize>>,
-    closing: bool,
+    closed: bool,
 }
 
 impl NativeDialog {
@@ -3261,7 +3276,7 @@ impl NativeDialog {
             focus,
             default_index,
             answer,
-            closing: false,
+            closed: false,
         });
         // Keyboard users land on the default dismissal action, as the OS
         // alert's default button was the safe one.
@@ -3271,31 +3286,24 @@ impl NativeDialog {
         dialog
     }
 
-    fn respond(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn respond(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(answer) = self.answer.take() {
             let _ = answer.send(index);
         }
-        self.close(cx);
+        self.close(window, cx);
     }
 
-    /// Draw one empty frame, then remove the window, the Quit prompt's
-    /// AccessKit-safe close.
-    fn close(&mut self, cx: &mut Context<Self>) {
-        set_native_dialogs_open(-1, cx);
-        self.closing = true;
-        cx.notify();
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.closed {
+            self.closed = true;
+            set_native_dialogs_open(-1, cx);
+        }
+        window.remove_window();
     }
 }
 
 impl Render for NativeDialog {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.closing {
-            window.on_next_frame(|window, _| window.remove_window());
-            return div()
-                .size_full()
-                .bg(gpui::rgb(ui::theme::bg_elevated()))
-                .into_any_element();
-        }
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut actions = div()
             .mt_4()
             .flex()
@@ -3315,8 +3323,8 @@ impl Render for NativeDialog {
                     .track_focus(&focus)
                     .focus_visible(ui::widgets::focus_ring)
                     .child(gpui::text!(button.label.clone()))
-                    .on_click(cx.listener(move |dialog, _, _, cx| {
-                        dialog.respond(index, cx);
+                    .on_click(cx.listener(move |dialog, _, window, cx| {
+                        dialog.respond(index, window, cx);
                     })),
             );
         }
@@ -3340,7 +3348,7 @@ impl Render for NativeDialog {
                         .iter()
                         .position(|handle| handle.is_focused(window));
                     match (event.keystroke.key.as_str(), focused) {
-                        ("escape", _) => dialog.respond(dialog.default_index, cx),
+                        ("escape", _) => dialog.respond(dialog.default_index, window, cx),
                         ("tab", Some(current)) => {
                             let next = (current + 1) % dialog.focus.len();
                             window.focus(&dialog.focus[next], cx);
@@ -3348,7 +3356,7 @@ impl Render for NativeDialog {
                         ("enter" | "space" | " ", Some(current))
                             if !event.keystroke.modifiers.modified() =>
                         {
-                            dialog.respond(current, cx);
+                            dialog.respond(current, window, cx);
                         }
                         _ => {}
                     }
@@ -3403,8 +3411,12 @@ fn show_native_dialog_with_default(
     cx: &mut App,
 ) -> tokio::sync::oneshot::Receiver<usize> {
     let (sender, receiver) = tokio::sync::oneshot::channel();
-    let bounds = Bounds::centered(None, size(px(520.), px(height)), cx);
-    let opened = cx.open_window(
+    let bounds = Bounds::centered(
+        None,
+        size(px(520.), px(height + OPAQUE_TITLEBAR_HEIGHT)),
+        cx,
+    );
+    let open = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             // X11 WM_CLASS and Wayland app_id must match the packaged
@@ -3416,7 +3428,7 @@ fn show_native_dialog_with_default(
             }),
             ..Default::default()
         },
-        |window, cx| {
+        move |window, cx| {
             let dialog = NativeDialog::view_with_default(
                 headline,
                 body,
@@ -3429,18 +3441,30 @@ fn show_native_dialog_with_default(
             let closing = dialog.downgrade();
             window.on_window_should_close(cx, move |_, cx| {
                 // Closing answers nothing, as dismissing the OS alert did.
-                closing.update(cx, |dialog, cx| dialog.close(cx)).is_err()
+                let _ = closing.update(cx, |dialog, cx| {
+                    if !dialog.closed {
+                        dialog.closed = true;
+                        set_native_dialogs_open(-1, cx);
+                    }
+                });
+                true
             });
             dialog
         },
     );
-    match opened {
-        Ok(_) => set_native_dialogs_open(1, cx),
-        Err(error) => {
-            log::error!("Could not show a native dialog: {error}");
-        }
-    }
-    cx.activate(true);
+    cx.spawn(async move |cx| {
+        let opened = open.await;
+        cx.update(|cx| match opened {
+            Ok(_) => {
+                set_native_dialogs_open(1, cx);
+                cx.activate(true);
+            }
+            Err(error) => {
+                log::error!("Could not show a native dialog: {error}");
+            }
+        });
+    })
+    .detach();
     receiver
 }
 
@@ -3550,22 +3574,12 @@ fn show_frame_stats(window: &mut Window) {
 
 struct QuitPrompt {
     kind: QuitPromptKind,
-    closing: bool,
     messages: ui::i18n::MessageCache,
 }
 impl QuitPrompt {
-    /// Draw one empty frame, then remove the window.
-    ///
-    /// This window closes while Maple keeps running, and the pinned gpui keeps
-    /// the AccessKit adapter alive past that. AppKit can then ask a node for
-    /// its frame, and `accesskit_macos` panics across the FFI boundary once
-    /// the view has no window, aborting Maple. Emptying the tree first leaves
-    /// only the root, which answers safely. zed-industries/zed#64143 fixes
-    /// the adapter's lifetime; this can go when the pin includes it.
-    fn close(&mut self, cx: &mut Context<Self>) {
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         set_quit_prompt_open(false, cx);
-        self.closing = true;
-        cx.notify();
+        window.remove_window();
     }
     fn presentation(&self) -> (gpui::SharedString, gpui::SharedString, bool) {
         match &self.kind {
@@ -3584,14 +3598,7 @@ impl QuitPrompt {
     }
 }
 impl Render for QuitPrompt {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.closing {
-            window.on_next_frame(|window, _| window.remove_window());
-            return div()
-                .size_full()
-                .bg(gpui::rgb(ui::theme::bg_elevated()))
-                .into_any_element();
-        }
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The prompt: an Array headline, one calm sentence about the live
         // work, and a quiet Keep open beside the single accent Quit pill.
         // The window sets its own body font: nothing else in this OS window
@@ -3640,9 +3647,9 @@ impl Render for QuitPrompt {
                         ui::widgets::ghost_button("keep-maple-open")
                             .debug_selector(|| "keep-maple-open".to_string())
                             .child(gpui::text!(tr("native-keep-open")))
-                            .on_click(cx.listener(move |prompt, _, _, cx| {
+                            .on_click(cx.listener(move |prompt, _, window, cx| {
                                 cancel_quit(cx);
-                                prompt.close(cx);
+                                prompt.close(window, cx);
                                 reopen_quit_prompt_after_close(kind.clone(), cx);
                             })),
                     )
@@ -3654,8 +3661,8 @@ impl Render for QuitPrompt {
                             } else {
                                 "native-quit-maple"
                             })))
-                            .on_click(cx.listener(move |prompt, _, _, cx| {
-                                prompt.close(cx);
+                            .on_click(cx.listener(move |prompt, _, window, cx| {
+                                prompt.close(window, cx);
                                 if retry {
                                     quit_app(cx);
                                 } else if let Some(state) =
@@ -4483,11 +4490,11 @@ fn show_startup_error(error: String) {
         cx.on_action(|_: &crate::diagnostics::ShowDiagnosticLog, cx| cx.defer(show_diagnostic_log));
         ui::menus::install(cx);
         let bounds = if fixture_state == "guarded" {
-            Bounds::centered(None, size(px(640.), px(520.)), cx)
+            Bounds::centered(None, size(px(640.), px(520. + OPAQUE_TITLEBAR_HEIGHT)), cx)
         } else {
-            Bounds::centered(None, size(px(600.), px(440.)), cx)
+            Bounds::centered(None, size(px(600.), px(440. + OPAQUE_TITLEBAR_HEIGHT)), cx)
         };
-        let result = cx.open_window(
+        let open = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 app_id: Some(crate::profile::BUNDLE_ID.into()),
@@ -4510,12 +4517,18 @@ fn show_startup_error(error: String) {
                 cx.new(|_| fixture_startup_error(&fixture_state, error))
             },
         );
-        if let Err(error) = result {
-            log::error!("Could not show the startup error: {error}");
-            finish_quit(cx);
-        } else {
-            cx.activate(true);
-        }
+        cx.spawn(async move |cx| {
+            let result = open.await;
+            cx.update(|cx| {
+                if let Err(error) = result {
+                    log::error!("Could not show the startup error: {error}");
+                    finish_quit(cx);
+                } else {
+                    cx.activate(true);
+                }
+            });
+        })
+        .detach();
     });
 }
 
@@ -4729,7 +4742,7 @@ pub fn run() {
                 cx.set_global(GuardedStartupFailure(startup.clone()));
                 let view = startup.clone();
                 let bounds = Bounds::centered(None, size(px(640.), px(520.)), cx);
-                let opened = cx.open_window(
+                let open = cx.open_window(
                     main_window_options((WindowBounds::Windowed(bounds), None)),
                     move |window, cx| {
                         let closing = view.clone();
@@ -4743,14 +4756,20 @@ pub fn run() {
                         view
                     },
                 );
-                let quit_after_stop = opened.is_err();
-                if let Err(error) = opened {
-                    log::error!("Could not show the guarded startup error: {error}");
-                }
-                startup.update(cx, |startup, cx| {
-                    startup.retry_required_stop(quit_after_stop, cx)
-                });
-                cx.activate(true);
+                cx.spawn(async move |cx| {
+                    let opened = open.await;
+                    cx.update(|cx| {
+                        let quit_after_stop = opened.is_err();
+                        if let Err(error) = opened {
+                            log::error!("Could not show the guarded startup error: {error}");
+                        }
+                        startup.update(cx, |startup, cx| {
+                            startup.retry_required_stop(quit_after_stop, cx)
+                        });
+                        cx.activate(true);
+                    });
+                })
+                .detach();
                 return;
             }
             cx.on_app_quit(|cx| {
@@ -4793,8 +4812,9 @@ pub fn run() {
             let root_backend = backend.clone();
             let root_settings = startup_settings.clone();
             let root_updater = updater.clone();
-            let window = cx
-                .open_window(main_window_options(window_placement), move |window, cx| {
+            let open_main = cx.open_window(
+                main_window_options(window_placement),
+                move |window, cx| {
                     show_frame_stats(window);
                     cx.new(move |cx| MapleApp {
                         backend: root_backend,
@@ -4849,197 +4869,226 @@ pub fn run() {
                         native_locale: None,
                         native_messages: Default::default(),
                     })
-                })
-                .unwrap_or_else(|error| panic!("{}", main_window_failure(&error)));
-            log::debug!("startup: window open at {} ms", crate::startup_elapsed());
-            window
-                .update(cx, |app: &mut MapleApp, _window, cx| {
-                    app.show_store_state(backend.store_state(), cx);
-                })
-                .ok();
-            // Poll/checkpoint only after current-store settings bootstrap.
-            let root_window = window;
+                },
+            );
             cx.spawn(async move |cx| {
-                while update_events.changed().await.is_ok() {
-                    let snapshot = update_events.borrow_and_update().clone();
-                    if root_window
-                        .update(cx, |app: &mut MapleApp, _, cx| app.set_update(snapshot, cx))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            })
-            .detach();
-            let root = window
-                .update(cx, |app, window, cx| {
-                    // The only window: closing it from the window manager
-                    // ends the app the same way the title bar button does.
-                    #[cfg(target_os = "macos")]
-                    let can_background = {
-                        let _ = app;
-                        true
-                    };
-                    #[cfg(any(target_os = "linux", target_os = "windows"))]
-                    let can_background = app.tray.is_some();
-                    install_close_behavior(window, cx, remote_enabled.clone(), can_background);
-                    // A system theme change must reach every view.
+                let window = open_main
+                    .await
+                    .unwrap_or_else(|error| panic!("{}", main_window_failure(&error)));
+                log::debug!("startup: window open at {} ms", crate::startup_elapsed());
+                cx.update(|cx| {
                     window
-                        .observe_window_appearance(|_window, cx| cx.refresh_windows())
-                        .detach();
-                    cx.entity()
-                })
-                .expect("root entity");
-
-            if let Some(kind) = native_dialog_fixture() {
-                cx.spawn(async move |cx| {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(600))
-                        .await;
-                    cx.update(|cx| show_native_dialog_fixture(&kind, cx));
-                })
-                .detach();
-            }
-
-            // Local status is cheap and does not contact the enrollment
-            // service. This also notices changes made through the CLI.
-            let status_backend = backend.clone();
-            let status_root = root.clone();
-            let remote_updater = updater.clone();
-            let update_bridge = remote_updates::Bridge::default();
-            cx.spawn(async move |cx| {
-                loop {
-                    let (account, epoch, owner) = status_root.update(cx, |app, _| {
-                        (
-                            app.user_id.clone(),
-                            app.store_load_epoch,
-                            app.local_chat.as_ref().map(Entity::entity_id),
-                        )
-                    });
-                    let backend = status_backend.clone();
-                    let expected_account = account.clone();
-                    let bridge = update_bridge.clone();
-                    let check_updater = remote_updater.clone();
-                    let task = status_backend.spawn(async move {
-                        tokio::join!(
-                            backend.remote_setting::<crate::remote::manager::Status>(
-                                "remote_status",
-                                ()
-                            ),
-                            backend.local_control::<DesktopStoreStatus>("store_status", ()),
-                            bridge.poll(backend.clone(), expected_account, check_updater),
-                        )
-                    });
-                    if let Ok((remote, store, update_command)) = task.await {
-                        status_root.update(cx, |app, cx| {
-                            if let Ok(store) = store {
-                                app.apply_store_completion_notice(&store, cx);
-                                app.set_store_resident(store.keeps_resident(), cx);
-                                if store.state == maple_agent::store::StoreState::Open
-                                    && app.password_settings_refresh_pending
-                                    && !app.password_settings_refreshing
-                                {
-                                    app.refresh_password_settings(cx);
-                                }
-                            }
-                            if let Some(command) = update_command {
-                                app.begin_remote_install(command, cx);
-                            }
-                            let Ok(status) = remote else { return };
-                            if app.user_id == account
-                                && account.is_some()
-                                && app.store_load_epoch == epoch
-                                && app.local_chat.as_ref().map(Entity::entity_id) == owner
-                                && app.store_ready
-                                && app.backend.store_state() == maple_agent::store::StoreState::Open
+                        .update(cx, |app: &mut MapleApp, _window, cx| {
+                            app.show_store_state(backend.store_state(), cx);
+                        })
+                        .ok();
+                    // Poll/checkpoint only after current-store settings bootstrap.
+                    let root_window = window;
+                    cx.spawn(async move |cx| {
+                        while update_events.changed().await.is_ok() {
+                            let snapshot = update_events.borrow_and_update().clone();
+                            if root_window
+                                .update(cx, |app: &mut MapleApp, _, cx| app.set_update(snapshot, cx))
+                                .is_err()
                             {
-                                if let Screen::Settings(settings) = &app.screen {
-                                    settings.update(cx, |settings, cx| {
-                                        settings.update_remote_status(status.clone(), cx)
-                                    });
-                                }
-                                app.update_computers(status, cx);
+                                break;
                             }
-                        });
+                        }
+                    })
+                    .detach();
+                    let root = window
+                        .update(cx, |app, window, cx| {
+                            // The only window: closing it from the window manager
+                            // ends the app the same way the title bar button does.
+                            #[cfg(target_os = "macos")]
+                            let can_background = {
+                                let _ = app;
+                                true
+                            };
+                            #[cfg(any(target_os = "linux", target_os = "windows"))]
+                            let can_background = app.tray.is_some();
+                            install_close_behavior(
+                                window,
+                                cx,
+                                remote_enabled.clone(),
+                                can_background,
+                            );
+                            // A system theme change must reach every view.
+                            window
+                                .observe_window_appearance(|_window, cx| cx.refresh_windows())
+                                .detach();
+                            cx.entity()
+                        })
+                        .expect("root entity");
+
+                    if let Some(kind) = native_dialog_fixture() {
+                        cx.spawn(async move |cx| {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(600))
+                                .await;
+                            cx.update(|cx| show_native_dialog_fixture(&kind, cx));
+                        })
+                        .detach();
                     }
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_secs(5))
-                        .await;
-                }
-            })
-            .detach();
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
-            if let Some(mut events) = tray_events {
-                let tray_root = root.clone();
-                let enabled = remote_enabled.clone();
-                cx.spawn(async move |cx| {
-                    while let Some(action) = events.recv().await {
-                        match action {
-                            crate::tray::Action::Quit => {
-                                cx.update(quit_app);
-                            }
-                            crate::tray::Action::CheckForUpdates => {
-                                cx.update(|cx| {
-                                    dispatch_update_action(crate::update::UpdateAction::Check, cx)
-                                });
-                            }
-                            crate::tray::Action::Open => {
-                                cx.update(|cx| {
-                                    if cx.windows().is_empty() {
-                                        let root = tray_root.clone();
-                                        let enabled = enabled.clone();
-                                        let placement = main_window_placement(
-                                            crate::settings::load_settings().window,
-                                            cx,
-                                        );
-                                        let _ = cx.open_window(
-                                            main_window_options(placement),
-                                            move |window, cx| {
-                                                install_close_behavior(window, cx, enabled, true);
-                                                root
-                                            },
-                                        );
-                                    } else {
-                                        for window in cx.windows() {
-                                            let _ = window.update(cx, |_, window, _| {
-                                                window.activate_window()
+
+                    // Local status is cheap and does not contact the enrollment
+                    // service. This also notices changes made through the CLI.
+                    let status_backend = backend.clone();
+                    let status_root = root.clone();
+                    let remote_updater = updater.clone();
+                    let update_bridge = remote_updates::Bridge::default();
+                    cx.spawn(async move |cx| {
+                        loop {
+                            let (account, epoch, owner) = status_root.update(cx, |app, _| {
+                                (
+                                    app.user_id.clone(),
+                                    app.store_load_epoch,
+                                    app.local_chat.as_ref().map(Entity::entity_id),
+                                )
+                            });
+                            let backend = status_backend.clone();
+                            let expected_account = account.clone();
+                            let bridge = update_bridge.clone();
+                            let check_updater = remote_updater.clone();
+                            let task = status_backend.spawn(async move {
+                                tokio::join!(
+                                    backend.remote_setting::<crate::remote::manager::Status>(
+                                        "remote_status",
+                                        ()
+                                    ),
+                                    backend.local_control::<DesktopStoreStatus>("store_status", ()),
+                                    bridge.poll(backend.clone(), expected_account, check_updater),
+                                )
+                            });
+                            if let Ok((remote, store, update_command)) = task.await {
+                                status_root.update(cx, |app, cx| {
+                                    if let Ok(store) = store {
+                                        app.apply_store_completion_notice(&store, cx);
+                                        app.set_store_resident(store.keeps_resident(), cx);
+                                        if store.state == maple_agent::store::StoreState::Open
+                                            && app.password_settings_refresh_pending
+                                            && !app.password_settings_refreshing
+                                        {
+                                            app.refresh_password_settings(cx);
+                                        }
+                                    }
+                                    if let Some(command) = update_command {
+                                        app.begin_remote_install(command, cx);
+                                    }
+                                    let Ok(status) = remote else { return };
+                                    if app.user_id == account
+                                        && account.is_some()
+                                        && app.store_load_epoch == epoch
+                                        && app.local_chat.as_ref().map(Entity::entity_id) == owner
+                                        && app.store_ready
+                                        && app.backend.store_state()
+                                            == maple_agent::store::StoreState::Open
+                                    {
+                                        if let Screen::Settings(settings) = &app.screen {
+                                            settings.update(cx, |settings, cx| {
+                                                settings.update_remote_status(status.clone(), cx)
                                             });
                                         }
+                                        app.update_computers(status, cx);
                                     }
                                 });
                             }
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_secs(5))
+                                .await;
                         }
+                    })
+                    .detach();
+                    #[cfg(any(target_os = "linux", target_os = "windows"))]
+                    if let Some(mut events) = tray_events {
+                        let tray_root = root.clone();
+                        let enabled = remote_enabled.clone();
+                        cx.spawn(async move |cx| {
+                            while let Some(action) = events.recv().await {
+                                match action {
+                                    crate::tray::Action::Quit => {
+                                        cx.update(quit_app);
+                                    }
+                                    crate::tray::Action::CheckForUpdates => {
+                                        cx.update(|cx| {
+                                            dispatch_update_action(
+                                                crate::update::UpdateAction::Check,
+                                                cx,
+                                            )
+                                        });
+                                    }
+                                    crate::tray::Action::Open => {
+                                        let open = cx.update(|cx| {
+                                            if cx.windows().is_empty() {
+                                                let root = tray_root.clone();
+                                                let enabled = enabled.clone();
+                                                let placement = main_window_placement(
+                                                    crate::settings::load_settings().window,
+                                                    cx,
+                                                );
+                                                Some(cx.open_window(
+                                                    main_window_options(placement),
+                                                    move |window, cx| {
+                                                        install_close_behavior(
+                                                            window, cx, enabled, true,
+                                                        );
+                                                        root
+                                                    },
+                                                ))
+                                            } else {
+                                                for window in cx.windows() {
+                                                    let _ = window.update(cx, |_, window, _| {
+                                                        window.activate_window()
+                                                    });
+                                                }
+                                                None
+                                            }
+                                        });
+                                        if let Some(open) = open {
+                                            if let Err(error) = open.await {
+                                                log::error!(
+                                                    "Could not reopen main window from tray: {error}"
+                                                );
+                                            } else {
+                                                cx.update(|cx| cx.activate(true));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                        .detach();
                     }
-                })
-                .detach();
-            }
 
-            // The event pump runs once for the whole process and routes events to
-            // whichever screen is active. It exits when the root entity is gone.
-            let (spawn_backend, take_backend) = (backend.clone(), backend.clone());
-            let rx = spawn_backend.spawn(async move { take_backend.take_events().await });
-            cx.spawn(async move |cx| {
-                let Some(mut rx) = rx.await.ok().flatten() else {
-                    return;
-                };
-                while let Some(event) = rx.recv().await {
-                    // Drain whatever else is queued so a burst of streaming
-                    // chunks costs one update and one render, not one each.
-                    let mut batch = vec![event];
-                    while let Ok(next) = rx.try_recv() {
-                        batch.push(next);
-                        if batch.len() >= 256 {
-                            break;
+                    // The event pump runs once for the whole process and routes events to
+                    // whichever screen is active. It exits when the root entity is gone.
+                    let (spawn_backend, take_backend) = (backend.clone(), backend.clone());
+                    let rx = spawn_backend.spawn(async move { take_backend.take_events().await });
+                    cx.spawn(async move |cx| {
+                        let Some(mut rx) = rx.await.ok().flatten() else {
+                            return;
+                        };
+                        while let Some(event) = rx.recv().await {
+                            // Drain whatever else is queued so a burst of streaming
+                            // chunks costs one update and one render, not one each.
+                            let mut batch = vec![event];
+                            while let Ok(next) = rx.try_recv() {
+                                batch.push(next);
+                                if batch.len() >= 256 {
+                                    break;
+                                }
+                            }
+                            // This gpui's entity update is infallible; the pump ends
+                            // with the channel instead.
+                            root.update(cx, |app, cx| app.handle_service_events(batch, cx));
                         }
-                    }
-                    // This gpui's entity update is infallible; the pump ends
-                    // with the channel instead.
-                    root.update(cx, |app, cx| app.handle_service_events(batch, cx));
-                }
+                    })
+                    .detach();
+
+                    cx.activate(true);
+                });
             })
             .detach();
-
-            cx.activate(true);
         });
 }
 
@@ -5123,7 +5172,6 @@ mod tests {
         };
         for count in [0, 1, 2] {
             let prompt = QuitPrompt {
-                closing: false,
                 kind: QuitPromptKind::Confirm(HostActivity {
                     running_tasks: count,
                     acp_clients: count,
@@ -6112,9 +6160,9 @@ mod tests {
 
         // Closing the window answers nothing.
         let (host, mut answer, cx) = about_dialog_in_window(cx);
-        host.update(cx, |host, cx| {
+        host.update_in(cx, |host, window, cx| {
             let dialog = host.dialog.take().unwrap();
-            dialog.update(cx, |dialog, cx| dialog.close(cx));
+            dialog.update(cx, |dialog, cx| dialog.close(window, cx));
         });
         assert!(matches!(
             answer.try_recv(),
@@ -6126,9 +6174,9 @@ mod tests {
     fn closing_the_native_dialog_answers_nothing(cx: &mut gpui::TestAppContext) {
         let _localization = ui::i18n::TestLocalizationGuard::enable();
         let (host, mut answer, cx) = native_dialog_in_window(cx);
-        host.update(cx, |host, cx| {
+        host.update_in(cx, |host, window, cx| {
             let dialog = host.dialog.take().unwrap();
-            dialog.update(cx, |dialog, cx| dialog.close(cx));
+            dialog.update(cx, |dialog, cx| dialog.close(window, cx));
         });
         cx.run_until_parked();
         assert_eq!(
@@ -6745,10 +6793,6 @@ mod tests {
             assert!(dialog.body.as_ref().contains("both passwords"));
         });
         dialog.simulate_keystrokes("enter");
-        cx.run_until_parked();
-        // The answered dialog empties a frame before its window goes.
-        let mut closing = native_dialog_window(cx);
-        closing.update(|window, cx| window.simulate_next_frame(cx));
         cx.run_until_parked();
         // The save failure is next, with calm-first pills.
         let mut dialog = native_dialog_window(cx);
@@ -7558,6 +7602,7 @@ mod tests {
     ) {
         assert!(cx.windows().is_empty());
         cx.update(|cx| show_quit_warning("A host drain is still pending.".into(), cx));
+        cx.run_until_parked();
         assert_eq!(cx.windows().len(), 1);
         let mut view = gpui::VisualTestContext::from_window(cx.windows()[0], cx);
         view.run_until_parked();
@@ -7565,13 +7610,6 @@ mod tests {
         assert!(view.debug_bounds("quit-maple-anyway").is_none());
         let keep = view.debug_bounds("keep-maple-open").unwrap();
         view.simulate_click(keep.center(), gpui::Modifiers::default());
-        view.run_until_parked();
-        assert!(
-            view.debug_bounds("keep-maple-open").is_none(),
-            "the tree empties a frame before the window goes"
-        );
-        assert_eq!(cx.windows().len(), 1);
-        view.update(|window, cx| window.simulate_next_frame(cx));
         view.run_until_parked();
         assert!(
             cx.windows().is_empty(),
@@ -7583,16 +7621,10 @@ mod tests {
     fn a_second_quit_prompt_replaces_the_first_instead_of_stacking(cx: &mut gpui::TestAppContext) {
         assert!(cx.windows().is_empty());
         cx.update(|cx| show_quit_warning("A first drain failed.".into(), cx));
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
         cx.update(|cx| show_quit_warning("A second drain failed.".into(), cx));
-        assert_eq!(
-            cx.windows().len(),
-            2,
-            "the replaced window empties a frame before it goes"
-        );
-        let mut replaced = gpui::VisualTestContext::from_window(cx.windows()[0], cx);
-        replaced.run_until_parked();
-        replaced.update(|window, cx| window.simulate_next_frame(cx));
-        replaced.run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             cx.windows().len(),
             1,

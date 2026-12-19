@@ -1019,19 +1019,17 @@ fn destination_error(error: io::Error) -> InstallError {
 }
 
 fn permission_error(error: &io::Error) -> bool {
-    if error.kind() == io::ErrorKind::PermissionDenied {
-        return true;
-    }
     #[cfg(unix)]
     {
-        matches!(
-            error.raw_os_error(),
-            Some(libc::EACCES | libc::EROFS | libc::EPERM)
-        )
+        error.kind() == io::ErrorKind::PermissionDenied
+            || matches!(
+                error.raw_os_error(),
+                Some(libc::EACCES | libc::EROFS | libc::EPERM)
+            )
     }
     #[cfg(not(unix))]
     {
-        false
+        error.kind() == io::ErrorKind::PermissionDenied
     }
 }
 
