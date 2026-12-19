@@ -504,7 +504,7 @@ async fn dispatch_request_inner(
         None,
         None,
     );
-    let application_request =
+    let mut application_request =
         match build_application_request(envelope, admitted.session_id(), admitted.request_id()) {
             Ok(request) => request,
             Err(_) => {
@@ -531,15 +531,19 @@ async fn dispatch_request_inner(
         None,
         None,
     );
-    let in_flight = DispatchGuard::new(Arc::clone(&state.diagnostics), request_diagnostics);
+    let in_flight = DispatchGuard::new(
+        Arc::clone(&state.diagnostics),
+        request_diagnostics,
+        application_request.extensions_mut(),
+    );
     let response = state
         .application
         .clone()
         .oneshot(application_request)
         .await
         .expect("Axum Router has an infallible service error");
-    in_flight.complete();
     let inner_status = response.status().as_u16();
+    in_flight.complete(inner_status, response.headers());
     let outcome = Outcome::from_inner_status(inner_status);
     let request_diagnostics = request_diagnostics.with_inner_status(inner_status);
     state.diagnostics.record(

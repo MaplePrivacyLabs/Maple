@@ -6,6 +6,7 @@ use crate::auth_sessions::{
 use crate::aws_credentials::AwsCredentialManager;
 use crate::encrypt::generate_random_bytes_from_enclave;
 use crate::models::auth_sessions::{NewAuthSessionRow, UserSessionIssuanceGuard};
+use crate::transport_v2::account::{AccountAuth, AccountDiagnostic};
 use crate::Error;
 use std::sync::Arc;
 
@@ -1398,6 +1399,7 @@ pub async fn validate_jwt(
         req.extensions_mut().insert(durable_session);
     }
     req.extensions_mut().insert(auth_context);
+    AccountDiagnostic::from_extensions(req.extensions()).authenticated(&user, AccountAuth::Jwt);
     req.extensions_mut().insert(user);
     next.run(req).await
 }
@@ -1425,6 +1427,8 @@ pub async fn validate_user_or_managed_host_jwt(
                     req.extensions_mut().insert(durable_session);
                 }
                 req.extensions_mut().insert(auth_context);
+                AccountDiagnostic::from_extensions(req.extensions())
+                    .authenticated(&user, AccountAuth::Jwt);
                 req.extensions_mut().insert(user);
             }
             Err(err) => return err.into_response(),
@@ -1433,6 +1437,8 @@ pub async fn validate_user_or_managed_host_jwt(
             match authenticate_managed_host_access_token(&data, token).await {
                 Ok((user, managed_host)) => {
                     req.extensions_mut().insert(managed_host);
+                    AccountDiagnostic::from_extensions(req.extensions())
+                        .authenticated(&user, AccountAuth::ManagedHost);
                     req.extensions_mut().insert(user);
                 }
                 Err(err) => return err.into_response(),
