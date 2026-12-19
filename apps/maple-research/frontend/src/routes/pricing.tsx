@@ -1,9 +1,9 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
-import { useState, useEffect, useCallback, type ReactNode } from "react";
+import { useState, useEffect, useCallback, useRef, type ReactNode } from "react";
 import { useOpenSecret } from "@mapleai/sdk";
 import { FullPageMain } from "@/components/FullPageMain";
-import { getBillingService } from "@/billing/billingService";
-import { useQuery } from "@tanstack/react-query";
+import { BillingSessionChangedError, getBillingService } from "@/billing/billingService";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Loader2,
   Check,
@@ -29,14 +29,30 @@ import {
   isCurrentProduct,
   monthlyCreditsText,
   productDisplayName,
-  productsByCard
+  productsByCard,
+  isPaidPlan
 } from "@/billing/plan";
-import { isIOS, isAndroid, isMobile, isTauri } from "@/utils/platform";
+import { isIOS, isAndroid, isMobile, isTauri, isTauriMobile } from "@/utils/platform";
 import { billingReturnOrigin } from "@/billing/returnOrigin";
 import { cn } from "@/utils/utils";
 import packageJson from "../../package.json";
 import { ApplePricingPage } from "@/components/billing/ApplePricingPage";
 import { AndroidPlanPage } from "@/components/billing/AndroidPlanPage";
+import { CheckoutVoucherAlert } from "@/components/billing/CheckoutVoucherAlert";
+import { InviteCodeLine } from "@/components/billing/InviteCodeLine";
+import { useSelectedPlanAutoCheckout } from "@/billing/useSelectedPlanAutoCheckout";
+import { FEATURE_FLAGS, flagsClient } from "@/services/flags";
+import { settleReferralClaim } from "@/services/referralCode";
+import type { GetReferralResponse } from "@/services/referralsApi";
+import { getReferralsService, REFERRAL_QUERY_KEY } from "@/services/referralsService";
+import {
+  CheckoutSessionChangedError,
+  CheckoutVoucherError,
+  getReferralPlanPriceDisplay,
+  isCheckoutProductEligibleForVoucher,
+  resolveCheckoutDiscountTokenForSession,
+  useReferralStatus
+} from "@/services/useReferralStatus";
 import {
   hasAppleSubscriptionToManage,
   hasConfirmedBillingStatus
@@ -274,6 +290,13 @@ function PricingPage() {
 function LegacyPricingPage() {
   const [checkoutError, setCheckoutError] = useState<string>("");
   const [portalError, setPortalError] = useState<string | null>(null);
+  const [voucherFallback, setVoucherFallback] = useState<{
+    userId: string;
+    productId: string;
+    quantity?: number;
+    message: string;
+  } | null>(null);
+  const voucherAlertRef = useRef<HTMLDivElement | null>(null);
   const [loadingProductId, setLoadingProductId] = useState<string | null>(null);
   const [useBitcoin, setUseBitcoin] = useState(false);
   // The size picked on a card that offers more than one, by card name.
@@ -283,6 +306,9 @@ function LegacyPricingPage() {
   const [zapriteUpgradeProductId, setZapriteUpgradeProductId] = useState<string | null>(null);
   const [zapriteUpgradeOpen, setZapriteUpgradeOpen] = useState(false);
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  // The plan whose checkout a `selected_plan` handoff already launched.
+  const launchedCheckoutRef = useRef<string | null>(null);
   const os = useOpenSecret();
   const { setBillingStatus } = useBillingState();
   const isLoggedIn = !!os.auth.user;
@@ -332,6 +358,25 @@ function LegacyPricingPage() {
     statusConfirmed: billingStatusConfirmed
   });
 
+  const { enabled: referralStatusEnabled, query: referralStatusQuery } = useReferralStatus({
+    userId: billingUserId,
+    isGuestUser,
+    billingStatus: freshBillingStatus,
+    billingStatusConfirmed
+  });
+  const referralStatus = referralStatusEnabled ? referralStatusQuery.data : undefined;
+  const hasAppliedReferral = referralStatus?.incoming_referral?.discount_eligible === true;
+
+  useEffect(() => {
+    setVoucherFallback(null);
+  }, [billingUserId, useBitcoin]);
+
+  useEffect(() => {
+    if (voucherFallback) {
+      voucherAlertRef.current?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+    }
+  }, [voucherFallback]);
+
   // Fetch active discount/promotion
   const { data: discount } = useQuery<DiscountResponse>({
     queryKey: ["discount"],
@@ -341,6 +386,9 @@ function LegacyPricingPage() {
     },
     staleTime: 5 * 60 * 1000 // Cache for 5 minutes
   });
+  const promoDiscountPercent = discount?.active ? discount.percent_off : 0;
+  // A sitewide promotion replaces the invite discount in every price shown.
+  const sitewidePromoActive = promoDiscountPercent > 0;
 
   const {
     data: products,
@@ -474,7 +522,11 @@ function LegacyPricingPage() {
   };
 
   const newHandleSubscribe = useCallback(
-    async (productId: string, quantity?: number) => {
+    async (
+      productId: string,
+      quantity?: number,
+      options?: { skipReferralDiscount?: boolean; fromSelectedPlan?: boolean }
+    ) => {
       if (!isLoggedIn) {
         navigate({ to: "/signup" });
         return;
@@ -505,8 +557,40 @@ function LegacyPricingPage() {
       }
 
       setLoadingProductId(productId);
+      if (options?.fromSelectedPlan) {
+        launchedCheckoutRef.current = productId;
+      }
+      setPortalError(null);
+      setVoucherFallback(null);
       try {
+        // Settles a held invite code and reads the referral fresh at click
+        // time, so nothing here depends on this render's referral snapshot.
+        const referralQueryKey = [...REFERRAL_QUERY_KEY, billingUserId];
+        const referrals = getReferralsService();
         const billingService = getBillingService();
+        // Captured before the referral requests: if the account signs out or
+        // changes while they run, no checkout starts.
+        const assertSessionCurrent = billingService.captureSessionGuard();
+        const discountToken = await resolveCheckoutDiscountTokenForSession(assertSessionCurrent, {
+          userId: billingUserId,
+          isGuestUser,
+          isPaidPlan: isPaidPlan(freshBillingStatus),
+          phoneBuild: isTauriMobile(),
+          eligibleForVoucher: isCheckoutProductEligibleForVoucher(
+            products?.find((p) => p.id === productId),
+            useBitcoin
+          ),
+          skipReferralDiscount: options?.skipReferralDiscount,
+          isReferralsEnabled: () =>
+            flagsClient.isEnabled(billingUserId!, FEATURE_FLAGS.REFERRALS).catch(() => false),
+          settleClaim: () =>
+            settleReferralClaim(billingUserId!, (code) => referrals.claimReferralCode(code)),
+          fetchReferralStatus: () => referrals.getReferral(),
+          discountShown: () =>
+            queryClient.getQueryData<GetReferralResponse>(referralQueryKey)?.incoming_referral
+              ?.discount_eligible === true,
+          mintCheckoutVoucher: () => referrals.mintCheckoutVoucher()
+        });
 
         // For guest users, pass empty string (backend infers user from JWT token)
         const email = isGuestUser ? "" : os.auth.user?.user.email || "";
@@ -530,7 +614,8 @@ function LegacyPricingPage() {
               productId,
               `https://trymaple.ai/payment-success?source=stripe`,
               `https://trymaple.ai/payment-canceled?source=stripe`,
-              quantity
+              quantity,
+              discountToken
             );
           }
         } else if (isTauri()) {
@@ -548,7 +633,8 @@ function LegacyPricingPage() {
               productId,
               `${baseUrl}/pricing?success=true`,
               `${baseUrl}/pricing?canceled=true`,
-              quantity
+              quantity,
+              discountToken
             );
           }
         } else {
@@ -566,11 +652,32 @@ function LegacyPricingPage() {
               productId,
               `${window.location.origin}/pricing?success=true`,
               `${window.location.origin}/pricing?canceled=true`,
-              quantity
+              quantity,
+              discountToken
             );
           }
         }
       } catch (err) {
+        if (
+          err instanceof CheckoutSessionChangedError ||
+          err instanceof BillingSessionChangedError
+        ) {
+          // This account is gone; nothing to start and no one to tell.
+          return;
+        }
+        if (err instanceof CheckoutVoucherError) {
+          if (billingUserId) {
+            setVoucherFallback({
+              userId: billingUserId,
+              productId,
+              quantity,
+              message: err.message
+            });
+          } else {
+            setPortalError(err.message);
+          }
+          return;
+        }
         console.error("Subscribe error:", err);
         setCheckoutError(err instanceof Error ? err.message : "Failed to start checkout");
       } finally {
@@ -586,13 +693,17 @@ function LegacyPricingPage() {
       useBitcoin,
       isMobilePlatform,
       freshBillingStatus,
-      billingStatusConfirmed
+      billingStatusConfirmed,
+      billingUserId,
+      products,
+      queryClient
     ]
   );
 
   const handleButtonClick = useCallback(
-    (product: Product) => {
+    (product: Product, options?: { fromSelectedPlan?: boolean }) => {
       setPortalError(null);
+      setVoucherFallback(null);
       const targetPlanName = product.name.toLowerCase();
       const isFreeplan = targetPlanName.includes("free");
       const isTeamPlan = targetPlanName.includes("team");
@@ -706,11 +817,12 @@ function LegacyPricingPage() {
       if (isCurrentlyOnFreePlan && !isTargetFreePlan) {
         // For team plans, show seat selection dialog first
         if (isTeamPlan) {
+          if (options?.fromSelectedPlan) launchedCheckoutRef.current = product.id;
           setPendingTeamProductId(product.id);
           setShowTeamSeatDialog(true);
           return;
         }
-        newHandleSubscribe(product.id);
+        newHandleSubscribe(product.id, undefined, options);
         return;
       }
 
@@ -760,11 +872,12 @@ function LegacyPricingPage() {
       // create checkout session
       // For team plans, show seat selection dialog first
       if (isTeamPlan) {
+        if (options?.fromSelectedPlan) launchedCheckoutRef.current = product.id;
         setPendingTeamProductId(product.id);
         setShowTeamSeatDialog(true);
         return;
       }
-      newHandleSubscribe(product.id);
+      newHandleSubscribe(product.id, undefined, options);
     },
     [
       isLoggedIn,
@@ -790,37 +903,24 @@ function LegacyPricingPage() {
     [pendingTeamProductId, newHandleSubscribe]
   );
 
-  useEffect(() => {
-    let isSubscribed = true;
+  const startSelectedPlanCheckout = useCallback(
+    (product: Product) => handleButtonClick(product, { fromSelectedPlan: true }),
+    [handleButtonClick]
+  );
 
-    // A selected_plan callback from an earlier checkout must not launch a new
-    // provider checkout or repeatedly open Apple's management page.
-    if (hasAppleSubscriptionToManage(freshBillingStatus)) return;
-    if (!billingStatusConfirmed) return;
-
-    // If user is logged in and there's a selected plan, trigger checkout (except on iOS for paid plans)
-    if (isLoggedIn && selected_plan && !isBillingStatusLoading) {
-      if (loadingProductId) return; // Prevent multiple triggers
-      const product = products?.find((p) => p.id === selected_plan);
-      if (product && isSubscribed) {
-        handleButtonClick(product);
-      }
-    }
-
-    return () => {
-      isSubscribed = false;
-    };
-  }, [
-    isLoggedIn,
-    selected_plan,
-    isBillingStatusLoading,
-    products,
-    loadingProductId,
-    handleButtonClick,
-    freshBillingStatus,
-    billingStatusConfirmed,
-    isIOSPlatform
-  ]);
+  // A selected_plan callback from an earlier checkout must not launch a new
+  // provider checkout or repeatedly open Apple's management page.
+  const autoCheckoutReady =
+    !hasAppleSubscriptionToManage(freshBillingStatus) &&
+    billingStatusConfirmed &&
+    isLoggedIn &&
+    !isBillingStatusLoading &&
+    !loadingProductId;
+  useSelectedPlanAutoCheckout(
+    autoCheckoutReady && selected_plan ? products?.find((p) => p.id === selected_plan) : undefined,
+    startSelectedPlanCheckout,
+    launchedCheckoutRef
+  );
 
   // Show loading state if we're fetching initial data
   if (productsLoading || (isLoggedIn && isBillingStatusLoading)) {
@@ -952,6 +1052,24 @@ function LegacyPricingPage() {
           </div>
         )}
 
+        {/* Referral Voucher Retry / Full-Price Fallback */}
+        {voucherFallback && voucherFallback.userId === billingUserId && !useBitcoin && (
+          <div ref={voucherAlertRef} className="w-full max-w-7xl mx-auto mt-4 px-4 sm:px-6 lg:px-8">
+            <CheckoutVoucherAlert
+              message={voucherFallback.message}
+              disabled={loadingProductId !== null}
+              onRetry={() =>
+                void newHandleSubscribe(voucherFallback.productId, voucherFallback.quantity)
+              }
+              onContinueFullPrice={() =>
+                void newHandleSubscribe(voucherFallback.productId, voucherFallback.quantity, {
+                  skipReferralDiscount: true
+                })
+              }
+            />
+          </div>
+        )}
+
         {/* Promotion Banner */}
         {discount?.active && (
           <div className="w-full max-w-7xl mx-auto mt-4 px-4 sm:px-6 lg:px-8">
@@ -971,6 +1089,17 @@ function LegacyPricingPage() {
             </div>
           </div>
         )}
+
+        {/* Invite Code Line */}
+        <InviteCodeLine
+          useBitcoin={useBitcoin}
+          sitewidePromoActive={sitewidePromoActive}
+          isGuestUser={isGuestUser}
+          billingStatus={freshBillingStatus}
+          billingStatusConfirmed={billingStatusConfirmed}
+          onSwitchToCard={() => setUseBitcoin(false)}
+          onApplied={() => setVoucherFallback(null)}
+        />
 
         {(() => {
           const filteredPlans = PRICING_PLANS;
@@ -1025,14 +1154,14 @@ function LegacyPricingPage() {
                 }
 
                 // Determine active discount percentage
-                const promoDiscountPercent = discount?.active ? discount.percent_off : 0;
                 const promoDurationMonths = discount?.active ? discount.duration_months : undefined;
                 const bitcoinYearlyDiscountPercent =
                   Date.now() < BITCOIN_YEARLY_PROMO_END_MS ? 20 : 10;
 
                 // Use promo discount if active, otherwise fall back to Bitcoin yearly discount
-                const effectiveDiscountPercent =
-                  promoDiscountPercent > 0 ? promoDiscountPercent : bitcoinYearlyDiscountPercent;
+                const effectiveDiscountPercent = sitewidePromoActive
+                  ? promoDiscountPercent
+                  : bitcoinYearlyDiscountPercent;
                 const effectiveMultiplier = (100 - effectiveDiscountPercent) / 100;
 
                 // Calculate yearly prices for Bitcoin (with effective discount)
@@ -1051,22 +1180,33 @@ function LegacyPricingPage() {
                   Number(monthlyOriginalPrice) * promoMultiplier
                 ).toFixed(0);
 
+                const referralPrice = getReferralPlanPriceDisplay({
+                  monthlyOriginalPrice,
+                  isFreePlan: isFreeplan,
+                  isTeamPlan,
+                  useBitcoin,
+                  sitewidePromoActive,
+                  referralStatus
+                });
+
                 // Determine display price based on active discounts
                 let displayPrice = monthlyPrice;
                 if (!isFreeplan) {
                   if (useBitcoin && !isTeamPlan) {
                     displayPrice = monthlyEquivalentPrice;
-                  } else if (promoDiscountPercent > 0) {
+                  } else if (sitewidePromoActive) {
                     displayPrice = promoDiscountedPrice;
+                  } else if (referralPrice.showReferralDiscount) {
+                    displayPrice = referralPrice.displayPrice;
                   }
                 }
 
                 // Determine which discount badge to show
                 // Promo takes precedence over Bitcoin discount when active
-                const hasActivePromo = promoDiscountPercent > 0;
-                const showPromoBadge = !isFreeplan && hasActivePromo && !(useBitcoin && isTeamPlan);
+                const showPromoBadge =
+                  !isFreeplan && sitewidePromoActive && !(useBitcoin && isTeamPlan);
                 const showBitcoinBadge =
-                  !isFreeplan && useBitcoin && !isTeamPlan && !hasActivePromo;
+                  !isFreeplan && useBitcoin && !isTeamPlan && !sitewidePromoActive;
 
                 return (
                   <div
@@ -1102,7 +1242,9 @@ function LegacyPricingPage() {
                         )}
                         {showBitcoinBadge && (
                           <Badge className="bg-[hsl(var(--maple-primary-container))] text-[hsl(var(--maple-primary-strong))] dark:bg-[hsl(var(--maple-primary))]/20 dark:text-[hsl(var(--maple-primary))]">
-                            {bitcoinYearlyDiscountPercent}% OFF
+                            {hasAppliedReferral
+                              ? `Annual −${bitcoinYearlyDiscountPercent}%`
+                              : `${bitcoinYearlyDiscountPercent}% OFF`}
                           </Badge>
                         )}
                       </div>
@@ -1132,12 +1274,14 @@ function LegacyPricingPage() {
                               key={size.id}
                               type="button"
                               aria-pressed={size.id === product?.id}
-                              onClick={() =>
+                              disabled={loadingProductId !== null}
+                              onClick={() => {
+                                setVoucherFallback(null);
                                 setSelectedSizes((current) => ({
                                   ...current,
                                   [plan.name]: size.id
-                                }))
-                              }
+                                }));
+                              }}
                               className={cn(
                                 "flex-1 rounded-md px-2 py-2 text-sm font-semibold outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring",
                                 size.id === product?.id
@@ -1176,7 +1320,7 @@ function LegacyPricingPage() {
                       <div className="flex flex-col">
                         {!isFreeplan ? (
                           <>
-                            <div className="flex flex-wrap items-center gap-2">
+                            <div className="flex min-h-10 flex-wrap items-center gap-2">
                               <span className="text-3xl font-semibold">${displayPrice}</span>
                               {(showBitcoinBadge || showPromoBadge) && (
                                 <span className="text-lg line-through text-[#747474] dark:text-muted-foreground">
@@ -1184,8 +1328,17 @@ function LegacyPricingPage() {
                                 </span>
                               )}
                               <div className="flex flex-col text-sm leading-5 text-[#747474] dark:text-muted-foreground">
-                                <span>{isTeamPlan ? "per user" : ""}</span>
-                                <span>per month</span>
+                                {referralPrice.showReferralDiscount ? (
+                                  <>
+                                    <span>first month</span>
+                                    <span>then ${monthlyOriginalPrice}/month</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <span>{isTeamPlan ? "per user" : ""}</span>
+                                    <span>per month</span>
+                                  </>
+                                )}
                               </div>
                             </div>
                             <div className="mt-1 space-y-1">
@@ -1220,7 +1373,7 @@ function LegacyPricingPage() {
                             </div>
                           </>
                         ) : (
-                          <div className="flex flex-wrap items-center gap-2">
+                          <div className="flex min-h-10 flex-wrap items-center gap-2">
                             <span className="text-3xl font-semibold">${monthlyPrice}</span>
                             <span className="text-sm text-[#747474] dark:text-muted-foreground">
                               per month
@@ -1253,7 +1406,7 @@ function LegacyPricingPage() {
                         }
                         disabled={
                           isAwaitingPortal ||
-                          loadingProductId === (product?.id || plan.name.toLowerCase()) ||
+                          loadingProductId !== null ||
                           (useBitcoin && isTeamPlan) ||
                           (isIOSPlatform && !isFreeplan && product?.is_available === false)
                         }
