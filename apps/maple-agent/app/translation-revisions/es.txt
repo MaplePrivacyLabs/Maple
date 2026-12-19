@@ -1207,8 +1207,14 @@ settings-api-keys-creating dd86401fdbe1bc50
 settings-api-keys-deleting db3386f02ecdb5d2
 settings-api-keys-done dc599673e0e694fe
 settings-api-keys-key-name-for-example-cursor efe13a6a38f65b31
+settings-api-keys-limits eba848ff511bb366
+settings-api-keys-limits-footnote b7d96b9e58d6c739
 settings-api-keys-loading-keys 07aa04681afec66f
 settings-api-keys-no-api-keys-yet d38259525d9b7007
+settings-api-keys-pause-zero c49eb1f21a455d66
+settings-api-keys-remove-limits b8392d601df68c15
+settings-api-keys-retry-limits 394e158f9f42c93d
+settings-api-keys-save-limits c5901d9281f8f539
 settings-api-keys-see-plans 7e03b8e39f23e6ef
 settings-api-keys-unlock-api-access a90cb417d8f6464c
 settings-api-learn-more 06c6f22d1aac7c3e
@@ -2343,6 +2349,7 @@ settings-usage-retry 8bcaefa1cf53c1cb
 settings-usage-scope 4bef897be3ee83d1
 settings-usage-short-date 3c0f63ba9c76f71b
 settings-usage-show c0ed745a0a979322
+settings-usage-show-all-usage 08f4474b6d3ef8ce
 settings-usage-source-api-key c3465f8d6b7bb0e3
 settings-usage-source-with-key 761b1f2204909c2f
 settings-usage-split-app 384d8cbf12a49ef9

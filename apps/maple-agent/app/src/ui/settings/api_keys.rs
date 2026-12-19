@@ -912,31 +912,23 @@ impl SettingsScreen {
                                 .items_center()
                                 .gap_3()
                                 .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(
-                                            widgets::input_frame()
-                                                .child(self.api_keys.create_total_cap.clone()),
-                                        ),
+                                    div().flex_1().min_w_0().child(
+                                        widgets::input_frame()
+                                            .child(self.api_keys.create_total_cap.clone()),
+                                    ),
                                 )
                                 .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(
-                                            widgets::input_frame()
-                                                .child(self.api_keys.create_monthly_cap.clone()),
-                                        ),
+                                    div().flex_1().min_w_0().child(
+                                        widgets::input_frame()
+                                            .child(self.api_keys.create_monthly_cap.clone()),
+                                    ),
                                 ),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(gpui::rgb(theme::text_muted()))
-                                .child(
-                                    "$1.00 = 1,000 credits · Monthly resets 1st UTC · $0 pauses immediately · Usage settles asynchronously.",
-                                ),
+                                .child(tr("settings-api-keys-limits-footnote")),
                         ),
                 )
             })
@@ -982,7 +974,7 @@ impl SettingsScreen {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.save_created_key_caps(pid.clone(), caps.clone(), cx);
                                     }))
-                                    .child("Retry limits"),
+                                    .child(tr("settings-api-keys-retry-limits")),
                             )
                         }),
                 )
@@ -1122,7 +1114,7 @@ impl SettingsScreen {
                                     this.open_key_limits_editor(pid.clone(), cx);
                                 }
                             }))
-                            .child("Limits"),
+                            .child(tr("settings-api-keys-limits")),
                     )
                 },
             )
@@ -1298,7 +1290,7 @@ impl SettingsScreen {
                                                         },
                                                     ))
                                                 })
-                                                .child("Pause ($0)"),
+                                                .child(tr("settings-api-keys-pause-zero")),
                                             )
                                             .child(
                                                 widgets::ghost_button(SharedString::from(format!(
@@ -1319,7 +1311,7 @@ impl SettingsScreen {
                                                         },
                                                     ))
                                                 })
-                                                .child("Remove limits"),
+                                                .child(tr("settings-api-keys-remove-limits")),
                                             ),
                                     )
                                     .child(
@@ -1337,7 +1329,7 @@ impl SettingsScreen {
                                                     this.api_keys.limits_error = None;
                                                     cx.notify();
                                                 }))
-                                                .child("Cancel"),
+                                                .child(tr("settings-settings-cancel")),
                                             )
                                             .child(
                                                 widgets::default_button(SharedString::from(
@@ -1356,7 +1348,7 @@ impl SettingsScreen {
                                                         },
                                                     ))
                                                 })
-                                                .child("Save limits"),
+                                                .child(tr("settings-api-keys-save-limits")),
                                             ),
                                     ),
                             ),

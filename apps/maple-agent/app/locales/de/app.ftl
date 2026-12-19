@@ -325,6 +325,13 @@ settings-api-keys-copy-the-key-now-for-your-privacy-it-is-not-stored-anywhere-yo
 settings-api-keys-done = Fertig
 settings-api-keys-deleting = Wird gelöscht…
 settings-api-keys-confirm-delete = Löschen bestätigen
+settings-api-keys-limits = Limits
+settings-api-keys-limits-footnote = 1,00 $ = 1.000 Guthaben · Monatliche Zurücksetzung am 1. UTC · 0 $ pausiert sofort · Verbrauch wird asynchron abgerechnet.
+settings-api-keys-retry-limits = Limits erneut versuchen
+settings-api-keys-pause-zero = Pausieren (0 $)
+settings-api-keys-remove-limits = Limits entfernen
+settings-api-keys-save-limits = Limits speichern
+settings-usage-show-all-usage = Gesamten Verbrauch anzeigen
 settings-billing-opened-the-subscription-portal-in-your-browser-refresh-after-maki = Abonnementportal im Browser geöffnet. Diese Seite wird aktualisiert, wenn du zurückkehrst.
 settings-billing-opened-the-pricing-page-in-your-browser = Preisseite im Browser geöffnet.
 settings-billing-opened-checkout-in-your-browser-refresh-after-paying-to-see-the-n = Bezahlseite im Browser geöffnet. Diese Seite wird aktualisiert, wenn du zurückkehrst.

@@ -325,6 +325,13 @@ settings-api-keys-copy-the-key-now-for-your-privacy-it-is-not-stored-anywhere-yo
 settings-api-keys-done = 완료
 settings-api-keys-deleting = 삭제하는 중…
 settings-api-keys-confirm-delete = 삭제 확인
+settings-api-keys-limits = 한도
+settings-api-keys-limits-footnote = $1.00 = 1,000 크레딧 · 매월 1일 UTC 초기화 · $0 설정 시 즉시 일시 중지 · 사용량은 비동기적으로 정산됩니다.
+settings-api-keys-retry-limits = 한도 다시 시도
+settings-api-keys-pause-zero = 일시 중지 ($0)
+settings-api-keys-remove-limits = 한도 제거
+settings-api-keys-save-limits = 한도 저장
+settings-usage-show-all-usage = 전체 사용량 보기
 settings-billing-opened-the-subscription-portal-in-your-browser-refresh-after-maki = 브라우저에서 구독 포털을 열었어요. 돌아오면 이 페이지가 업데이트돼요.
 settings-billing-opened-the-pricing-page-in-your-browser = 브라우저에서 요금 페이지를 열었어요.
 settings-billing-opened-checkout-in-your-browser-refresh-after-paying-to-see-the-n = 브라우저에서 결제 페이지를 열었어요. 돌아오면 이 페이지가 업데이트돼요.

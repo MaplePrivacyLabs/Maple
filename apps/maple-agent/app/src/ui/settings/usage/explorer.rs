@@ -169,7 +169,7 @@ impl SettingsScreen {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.choose_usage_api_key(None, cx);
                         }))
-                        .child("Show all usage"),
+                        .child(tr("settings-usage-show-all-usage")),
                 )
             });
 
