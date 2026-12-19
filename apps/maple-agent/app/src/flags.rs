@@ -8,6 +8,9 @@ use std::sync::LazyLock;
 /// Cloud computers (managed sandboxes) section in Settings → Remote computers.
 pub const CLOUD_COMPUTERS: &str = "cloud_computers";
 
+/// Referral invite link-out in Settings → Plan & Billing.
+pub const REFERRALS: &str = "referrals_enabled";
+
 const PROD_FLAGS_URL: &str = "https://flags.opensecret.cloud";
 const DEV_FLAGS_URL: &str = "https://flags-dev.opensecret.cloud";
 
@@ -22,7 +25,7 @@ static CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
 /// `MAPLE_FLAGS_URL`, and `MAPLE_FORCE_FEATURE_FLAGS` (a comma-separated
 /// list of keys) turns flags on without the service, like the web app's
 /// `VITE_FORCE_FEATURE_FLAGS`.
-fn configured_flags_url() -> String {
+pub(crate) fn configured_flags_url() -> String {
     let baked = if crate::profile::PCR_ENVIRONMENT == "development" {
         DEV_FLAGS_URL
     } else {
@@ -45,10 +48,16 @@ fn forced_on(key: &str) -> bool {
 
 /// Whether `key` is on for `user_id`.
 pub async fn is_enabled(user_id: &str, key: &str) -> Result<bool, String> {
+    is_enabled_at(&configured_flags_url(), user_id, key).await
+}
+
+/// Whether `key` is on for `user_id`, asking the flag service at `base_url`.
+/// The local backend passes the URL it was built with.
+pub async fn is_enabled_at(base_url: &str, user_id: &str, key: &str) -> Result<bool, String> {
     if forced_on(key) {
         return Ok(true);
     }
-    let mut url = reqwest::Url::parse(&format!("{}/v1/users/", configured_flags_url()))
+    let mut url = reqwest::Url::parse(&format!("{}/v1/users/", base_url.trim_end_matches('/')))
         .map_err(|error| format!("invalid flags URL: {error}"))?;
     url.path_segments_mut()
         .map_err(|()| "invalid flags URL".to_string())?
@@ -114,6 +123,17 @@ mod tests {
                 CLOUD_COMPUTERS
             )
             .is_err()
+        );
+        assert_eq!(
+            flag_value(
+                &serde_json::json!({
+                    "user_uuid": "ABC-1",
+                    "flags": { "referrals_enabled": true }
+                }),
+                "abc-1",
+                REFERRALS
+            ),
+            Ok(true)
         );
     }
 }

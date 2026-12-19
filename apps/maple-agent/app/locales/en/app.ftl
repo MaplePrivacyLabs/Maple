@@ -2897,3 +2897,7 @@ settings-command-line-error-write = Could not write { $path }: { $detail }
 settings-command-line-error-remove = Could not remove { $path }: { $detail }
 settings-command-line-error-invalid-path = The command path is invalid.
 settings-command-line-error-task-failed = Could not finish the command line change.
+
+settings-billing-invite-friends = Invite friends
+settings-billing-invite-friends-description = Share your invite link and track rewards on the web.
+settings-billing-opened-the-invite-page-in-your-browser = Opened the invite page in your browser.

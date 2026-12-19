@@ -26,6 +26,11 @@ pub use crate::profile::{CREDITS_CANCEL_URL, CREDITS_SUCCESS_URL};
 /// The channel's web pricing page, for plans this app cannot start itself.
 pub const PRICING_URL: &str = crate::profile::PRICING_URL;
 
+/// The channel's web invite settings page.
+pub fn invite_url() -> String {
+    format!("{PORTAL_RETURN_URL}/settings/invite")
+}
+
 /// Plan tier derived from the product name, the way the web app gates
 /// features (`hasProAccess`, `hasApiAccess`, tier ordering).
 #[derive(
@@ -396,6 +401,7 @@ mod tests {
     fn browser_billing_destinations_use_the_compiled_web_profile() {
         assert_eq!(PORTAL_RETURN_URL, crate::profile::WEB_URL);
         assert_eq!(PRICING_URL, format!("{PORTAL_RETURN_URL}/pricing"));
+        assert_eq!(invite_url(), format!("{PORTAL_RETURN_URL}/settings/invite"));
         assert_eq!(CHECKOUT_SUCCESS_URL, format!("{PRICING_URL}?success=true"));
         assert_eq!(CHECKOUT_CANCEL_URL, format!("{PRICING_URL}?canceled=true"));
         if crate::profile::PROFILE == "dev" {

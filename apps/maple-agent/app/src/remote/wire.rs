@@ -449,6 +449,7 @@ mod tests {
             "account",
             "plan_usage",
             "billing_status",
+            "referrals_enabled",
             "start_checkout",
             "api_credit_balance",
             "usage_summary",

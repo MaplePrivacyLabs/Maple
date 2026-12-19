@@ -370,6 +370,7 @@ pub struct SettingsScreen {
     advanced_subscriptions: Vec<Subscription>,
     command_line: CommandLineState,
     diagnostics: DiagnosticsState,
+    referrals_enabled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -738,10 +739,12 @@ impl SettingsScreen {
             advanced_subscriptions: Vec::new(),
             command_line: CommandLineState::default(),
             diagnostics: DiagnosticsState::default(),
+            referrals_enabled: false,
         };
         this.load_account(cx);
         this.load_account_sessions(cx);
         this.load_billing(cx);
+        this.load_referrals_flag(cx);
         this.load_api_keys(cx);
         this.load_plan(cx);
         this.refresh_catalog();

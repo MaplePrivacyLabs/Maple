@@ -2858,3 +2858,7 @@ settings-command-line-error-write = { $path } konnte nicht geschrieben werden: {
 settings-command-line-error-remove = { $path } konnte nicht entfernt werden: { $detail }
 settings-command-line-error-invalid-path = Der Befehlspfad ist ungültig.
 settings-command-line-error-task-failed = Die Änderung der Befehlszeile konnte nicht abgeschlossen werden.
+
+settings-billing-invite-friends = Freunde einladen
+settings-billing-invite-friends-description = Teile deinen Einladungslink und verfolge Prämien im Web.
+settings-billing-opened-the-invite-page-in-your-browser = Die Einladungsseite wurde im Browser geöffnet.
