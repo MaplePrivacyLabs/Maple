@@ -57,7 +57,13 @@ fn nested_and_pinned_completion_contexts_preserve_plan_without_provider_flag() {
             },
         );
         let context = CompletionExecutionContext::for_pinned(
-            BillingContext::new(AuthMethod::ApiKey, public_model.to_string(), None),
+            BillingContext::new(
+                AuthMethod::ApiKey {
+                    public_id: Uuid::from_u128(99),
+                },
+                public_model.to_string(),
+                None,
+            ),
             &pinned,
             &cache,
         );
@@ -113,6 +119,7 @@ fn maple_instance_routes_keep_shared_cache_namespace_and_billing_identity() {
             );
         }
 
+        let key_id = Uuid::from_u128(101);
         let event = build_usage_event(
             user,
             CompletionUsage {
@@ -122,12 +129,17 @@ fn maple_instance_routes_keep_shared_cache_namespace_and_billing_identity() {
             },
             BigDecimal::from(0),
             route.provider.family_name().to_owned(),
-            &BillingContext::new(AuthMethod::ApiKey, route.public_model_id, None),
+            &BillingContext::new(
+                AuthMethod::ApiKey { public_id: key_id },
+                route.public_model_id,
+                None,
+            ),
         );
         assert_eq!(event.provider_name, "maple");
         assert_eq!(event.model_name, model);
         assert_eq!(event.cached_input_tokens, Some(42));
         assert!(event.is_api_request);
+        assert_eq!(event.api_key_id, Some(key_id));
     }
     assert_eq!(route_keys.len(), 2);
 }
@@ -166,8 +178,12 @@ fn dedicated_maple_and_stock_kimi_routes_rewrite_and_bill_their_own_provider_fam
             &CacheNamespaceRoot::from_bytes([0x42; 32]),
             user,
         ));
+        let key_id = Uuid::from_u128(102);
         for (surface, auth) in [
-            (InferenceSurface::ChatCompletions, AuthMethod::ApiKey),
+            (
+                InferenceSurface::ChatCompletions,
+                AuthMethod::ApiKey { public_id: key_id },
+            ),
             (InferenceSurface::Responses, AuthMethod::Jwt),
         ] {
             let intent = InferenceIntent::new(
@@ -266,7 +282,8 @@ fn dedicated_maple_and_stock_kimi_routes_rewrite_and_bill_their_own_provider_fam
             assert_eq!(event.input_tokens, 100);
             assert_eq!(event.output_tokens, 20);
             assert_eq!(event.cached_input_tokens, Some(42));
-            assert_eq!(event.is_api_request, matches!(auth, AuthMethod::ApiKey));
+            assert_eq!(event.is_api_request, auth.is_api_key());
+            assert_eq!(event.api_key_id, auth.api_key_id());
 
             // Either provider's name for the model is already the public one.
             let mut response = json!({"model": route.provider_model_id, "choices": []});

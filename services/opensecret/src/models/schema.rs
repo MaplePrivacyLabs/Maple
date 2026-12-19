@@ -516,10 +516,12 @@ diesel::table! {
         id -> Int4,
         user_id -> Uuid,
         #[max_length = 64]
-        key_hash -> Varchar,
+        key_hash -> Nullable<Varchar>,
         name -> Text,
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
+        public_id -> Uuid,
+        revoked_at -> Nullable<Timestamptz>,
     }
 }
 

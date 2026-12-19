@@ -784,7 +784,7 @@ mod tests {
 
         let client = BillingClient::new("test-key".to_string(), format!("http://{address}"));
         let access = client
-            .chat_access(Uuid::new_v4(), false)
+            .chat_access(Uuid::new_v4(), false, None)
             .await
             .expect("load billing access");
         server.abort();
@@ -8025,7 +8025,7 @@ async fn create_response_stream_inner(
         user.uuid,
     )?;
     let requested_model = body.model.clone();
-    let billing_access = state.chat_billing_access(user.uuid, false).await;
+    let billing_access = state.chat_billing_access(user.uuid, false, None).await;
     let model_plan =
         ModelPlan::from_is_paid(billing_access.is_some_and(ChatBillingAccess::is_paid));
     if user.is_guest() && !model_plan.is_paid() {

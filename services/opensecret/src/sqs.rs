@@ -46,6 +46,9 @@ pub struct UsageEvent {
     /// Self-reported application attribution; independent of auth and funding pool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_app: Option<crate::client_app::ClientApp>,
+    /// Non-secret OpenSecret API key `public_id` for API-key requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_id: Option<Uuid>,
 }
 
 #[cfg(test)]
@@ -157,16 +160,19 @@ mod tests {
             model_name: "kimi-k2-6".to_string(),
             cached_input_tokens: None,
             client_app: None,
+            api_key_id: None,
         };
 
         let serialized = serde_json::to_value(event).unwrap();
 
         assert!(serialized.get("cached_input_tokens").is_none());
         assert!(serialized.get("client_app").is_none());
+        assert!(serialized.get("api_key_id").is_none());
     }
 
     #[test]
     fn usage_event_serializes_cached_input_tokens_when_present() {
+        let key_id = Uuid::parse_str("0b9d6c3e-5f0a-4d43-9a39-2f7c41d1c0aa").unwrap();
         let event = UsageEvent {
             event_id: Uuid::parse_str("8c6c975a-1f33-439d-98f1-7dd26d4d3e89").unwrap(),
             user_id: Uuid::parse_str("6142db59-fc0c-413d-8792-579fc1457fe2").unwrap(),
@@ -179,12 +185,17 @@ mod tests {
             model_name: "kimi-k2-6".to_string(),
             cached_input_tokens: Some(42),
             client_app: Some(crate::client_app::ClientApp::Chat),
+            api_key_id: Some(key_id),
         };
 
         let serialized = serde_json::to_value(event).unwrap();
 
         assert_eq!(serialized.get("cached_input_tokens"), Some(&json!(42)));
         assert_eq!(serialized.get("client_app"), Some(&json!("chat")));
+        assert_eq!(
+            serialized.get("api_key_id"),
+            Some(&json!(key_id.to_string()))
+        );
     }
 
     #[test]

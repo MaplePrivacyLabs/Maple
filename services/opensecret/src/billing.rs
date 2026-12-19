@@ -11,6 +11,18 @@ pub struct UsageResponse {
     pub is_free: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ApiDenialReason {
+    InferenceHold,
+    AccountLimitReached,
+    ApiKeyPaused,
+    ApiKeyTotalCapExceeded,
+    ApiKeyMonthlyCapExceeded,
+    #[serde(other)]
+    Unknown,
+}
+
 /// V2 reports API admission and frontend plan identity together. All fields are
 /// required: an incomplete response must not become a permissive decision or
 /// trigger a second, potentially different authorization evaluation.
@@ -20,6 +32,8 @@ struct UsageResponseV2 {
     #[serde(rename = "frontend_can_use")]
     _frontend_can_use: bool,
     is_free: bool,
+    #[serde(default)]
+    api_denial_reason: Option<ApiDenialReason>,
 }
 
 const fn default_is_free() -> bool {
@@ -30,6 +44,7 @@ const fn default_is_free() -> bool {
 pub(crate) struct ChatBillingAccess {
     can_use: bool,
     is_free: bool,
+    api_denial_reason: Option<ApiDenialReason>,
 }
 
 impl ChatBillingAccess {
@@ -37,6 +52,7 @@ impl ChatBillingAccess {
         Self {
             can_use: usage.can_use,
             is_free: usage.is_free,
+            api_denial_reason: None,
         }
     }
 
@@ -44,12 +60,17 @@ impl ChatBillingAccess {
         Self {
             can_use: api_usage.can_use,
             is_free: plan_usage.is_free,
+            api_denial_reason: None,
         }
     }
 
     #[cfg(test)]
     pub(crate) const fn for_tests(can_use: bool, is_free: bool) -> Self {
-        Self { can_use, is_free }
+        Self {
+            can_use,
+            is_free,
+            api_denial_reason: None,
+        }
     }
 
     pub(crate) const fn can_use(self) -> bool {
@@ -58,6 +79,22 @@ impl ChatBillingAccess {
 
     pub(crate) const fn is_paid(self) -> bool {
         !self.is_free
+    }
+
+    pub(crate) const fn api_key_budget_denial(self) -> Option<&'static str> {
+        if self.can_use {
+            return None;
+        }
+        match self.api_denial_reason {
+            Some(ApiDenialReason::ApiKeyPaused) => Some("API key spend is paused"),
+            Some(ApiDenialReason::ApiKeyTotalCapExceeded) => {
+                Some("API key total spend cap reached")
+            }
+            Some(ApiDenialReason::ApiKeyMonthlyCapExceeded) => {
+                Some("API key monthly spend cap reached")
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn check_with_tokens(self, input_tokens: i32) -> Result<(), BillingError> {
@@ -238,8 +275,12 @@ impl BillingClient {
     /// Only explicit endpoint/method absence permits the legacy fallback; a
     /// denial, dependency failure, or invalid response is authoritative for this
     /// attempt. The caller's existing total deadline covers both versions.
-    async fn check_usage_v2(&self, user_id: Uuid) -> Result<Option<UsageResponseV2>, BillingError> {
-        let response = self
+    async fn check_usage_v2(
+        &self,
+        user_id: Uuid,
+        api_key_id: Option<Uuid>,
+    ) -> Result<Option<UsageResponseV2>, BillingError> {
+        let mut request = self
             .client
             .get(format!(
                 "{}/v2/admin/check-usage",
@@ -249,9 +290,13 @@ impl BillingClient {
                 ("user_id", user_id.to_string()),
                 ("product", "maple".to_string()),
             ])
-            .header("x-api-key", &self.api_key)
-            .send()
-            .await?;
+            .header("x-api-key", &self.api_key);
+
+        if let Some(key_id) = api_key_id {
+            request = request.query(&[("api_key_id", key_id.to_string())]);
+        }
+
+        let response = request.send().await?;
 
         match response.status() {
             reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED => {
@@ -285,6 +330,7 @@ impl BillingClient {
         &self,
         user_id: Uuid,
         is_api: bool,
+        api_key_id: Option<Uuid>,
     ) -> Result<ChatBillingAccess, BillingError> {
         if !is_api {
             return self
@@ -293,12 +339,17 @@ impl BillingClient {
                 .map(ChatBillingAccess::from_frontend_usage);
         }
 
-        if let Some(usage) = self.check_usage_v2(user_id).await? {
+        if let Some(usage) = self.check_usage_v2(user_id, api_key_id).await? {
             return Ok(ChatBillingAccess {
                 can_use: usage.api_can_use,
                 // Preserve the existing API-denial behavior: quota denial must
                 // never grant paid-model access, regardless of plan metadata.
                 is_free: usage.is_free || !usage.api_can_use,
+                api_denial_reason: if usage.api_can_use {
+                    None
+                } else {
+                    usage.api_denial_reason
+                },
             });
         }
 
@@ -323,6 +374,7 @@ impl BillingClient {
                     return Ok(ChatBillingAccess {
                         can_use: false,
                         is_free: true,
+                        api_denial_reason: None,
                     });
                 }
                 (api_usage, plan_usage.await)
@@ -335,6 +387,7 @@ impl BillingClient {
             return Ok(ChatBillingAccess {
                 can_use: false,
                 is_free: true,
+                api_denial_reason: None,
             });
         }
         let plan_usage = plan_usage.unwrap_or_else(|_| {
@@ -473,7 +526,7 @@ mod tests {
 
         let access = tokio::time::timeout(
             Duration::from_millis(500),
-            client.chat_access(Uuid::new_v4(), true),
+            client.chat_access(Uuid::new_v4(), true, None),
         )
         .await
         .expect("API quota denial should not wait for the plan lookup")
@@ -545,7 +598,7 @@ mod tests {
             )
             .await;
             let client = BillingClient::new("synthetic-admin-key".into(), format!("{url}/"));
-            let access = client.chat_access(user_id, true).await.unwrap();
+            let access = client.chat_access(user_id, true, None).await.unwrap();
             assert_eq!(access.can_use(), api_can_use);
             assert_eq!(access.is_paid(), !is_free && api_can_use);
             assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -595,7 +648,10 @@ mod tests {
             // A slash-suffixed configured origin must also work when an older
             // Billing deployment requires the v1 compatibility path.
             let client = BillingClient::new("synthetic-admin-key".into(), format!("{url}/"));
-            let access = client.chat_access(Uuid::new_v4(), true).await.unwrap();
+            let access = client
+                .chat_access(Uuid::new_v4(), true, None)
+                .await
+                .unwrap();
             assert!(access.can_use());
             assert!(!access.is_paid());
             assert_eq!(v2_calls.load(Ordering::SeqCst), 1);
@@ -644,7 +700,10 @@ mod tests {
             )
             .await;
             let client = BillingClient::new("synthetic-admin-key".into(), url);
-            let error = client.chat_access(Uuid::new_v4(), true).await.unwrap_err();
+            let error = client
+                .chat_access(Uuid::new_v4(), true, None)
+                .await
+                .unwrap_err();
             assert!(matches!(error, BillingError::ServiceError(_)));
             assert!(!error.to_string().contains("private-service-detail"));
             assert!(error.to_string().contains(&status.to_string()));
@@ -695,7 +754,10 @@ mod tests {
             )
             .await;
             let client = BillingClient::new("synthetic-admin-key".into(), url);
-            let error = client.chat_access(Uuid::new_v4(), true).await.unwrap_err();
+            let error = client
+                .chat_access(Uuid::new_v4(), true, None)
+                .await
+                .unwrap_err();
             assert!(matches!(error, BillingError::ParseError(_)));
             assert!(!error.to_string().contains("private-service-detail"));
             assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -735,7 +797,10 @@ mod tests {
         )
         .await;
         let client = BillingClient::new("synthetic-admin-key".into(), url);
-        let access = client.chat_access(Uuid::new_v4(), false).await.unwrap();
+        let access = client
+            .chat_access(Uuid::new_v4(), false, None)
+            .await
+            .unwrap();
         assert!(access.can_use());
         assert!(access.is_paid());
         assert_eq!(v1_calls.load(Ordering::SeqCst), 1);
@@ -775,13 +840,60 @@ mod tests {
         let client = BillingClient::new("synthetic-admin-key".into(), url);
         assert!(tokio::time::timeout(
             Duration::from_millis(200),
-            client.chat_access(Uuid::new_v4(), true)
+            client.chat_access(Uuid::new_v4(), true, None)
         )
         .await
         .is_err());
         assert_eq!(v2_calls.load(Ordering::SeqCst), 1);
         assert_eq!(legacy_calls.load(Ordering::SeqCst), 0);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn api_chat_access_forwards_api_key_id_and_maps_budget_denial_reasons() {
+        for (reason, expected_msg) in [
+            ("api_key_paused", Some("API key spend is paused")),
+            (
+                "api_key_total_cap_exceeded",
+                Some("API key total spend cap reached"),
+            ),
+            (
+                "api_key_monthly_cap_exceeded",
+                Some("API key monthly spend cap reached"),
+            ),
+            ("account_limit_reached", None),
+            ("future_unknown_reason", None),
+        ] {
+            let user_id = Uuid::new_v4();
+            let key_id = Uuid::new_v4();
+            let reason_owned = reason.to_owned();
+            let (url, server) = deletion_server(Router::new().route(
+                "/v2/admin/check-usage",
+                get(move |Query(query): Query<HashMap<String, String>>| {
+                    let reason_owned = reason_owned.clone();
+                    async move {
+                        assert_eq!(query["user_id"], user_id.to_string());
+                        assert_eq!(query["product"], "maple");
+                        assert_eq!(query["api_key_id"], key_id.to_string());
+                        Json(serde_json::json!({
+                            "api_can_use": false,
+                            "frontend_can_use": true,
+                            "is_free": false,
+                            "api_denial_reason": reason_owned,
+                        }))
+                    }
+                }),
+            ))
+            .await;
+            let client = BillingClient::new("synthetic-admin-key".into(), url);
+            let access = client
+                .chat_access(user_id, true, Some(key_id))
+                .await
+                .unwrap();
+            assert!(!access.can_use());
+            assert_eq!(access.api_key_budget_denial(), expected_msg, "{reason}");
+            server.abort();
+        }
     }
 
     #[tokio::test]

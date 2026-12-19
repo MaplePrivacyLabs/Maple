@@ -413,6 +413,7 @@ pub struct CreateApiKeyRequest {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct CreateApiKeyResponse {
+    pub public_id: Uuid,
     pub key: String, // UUID format with dashes - only returned on creation
     pub name: String,
     pub created_at: DateTime<Utc>,
@@ -421,6 +422,7 @@ pub struct CreateApiKeyResponse {
 impl std::fmt::Debug for CreateApiKeyResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CreateApiKeyResponse")
+            .field("public_id", &self.public_id)
             .field("key", &"[redacted]")
             .field("name", &self.name)
             .field("created_at", &self.created_at)
@@ -428,10 +430,19 @@ impl std::fmt::Debug for CreateApiKeyResponse {
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct ListApiKeysQuery {
+    #[serde(default)]
+    pub include_revoked: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiKeyInfo {
+    pub public_id: Uuid,
     pub name: String,
     pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1266,6 +1277,7 @@ pub async fn create_api_key(
     })?;
 
     let response = CreateApiKeyResponse {
+        public_id: api_key_record.public_id,
         key: api_key_uuid.to_string(), // Return the actual UUID to the user (only time it's shown)
         name: api_key_record.name,
         created_at: api_key_record.created_at,
@@ -1277,24 +1289,30 @@ pub async fn create_api_key(
 
 pub async fn list_api_keys(
     State(data): State<Arc<AppState>>,
+    axum::extract::Query(query): axum::extract::Query<ListApiKeysQuery>,
     Extension(user): Extension<User>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
     debug!("Listing API keys");
 
-    let api_keys = data
-        .db
-        .get_all_user_api_keys_for_user(user.uuid)
-        .map_err(|e| {
-            error!("Failed to list API keys: {:?}", e);
-            ApiError::InternalServerError
-        })?;
+    let api_keys = if query.include_revoked {
+        data.db
+            .get_all_user_api_keys_for_user_including_revoked(user.uuid)
+    } else {
+        data.db.get_all_user_api_keys_for_user(user.uuid)
+    }
+    .map_err(|e| {
+        error!("Failed to list API keys: {:?}", e);
+        ApiError::InternalServerError
+    })?;
 
     let keys: Vec<ApiKeyInfo> = api_keys
         .into_iter()
         .map(|key| ApiKeyInfo {
+            public_id: key.public_id,
             name: key.name,
             created_at: key.created_at,
+            revoked_at: key.revoked_at,
         })
         .collect();
 

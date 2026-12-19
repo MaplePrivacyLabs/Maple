@@ -423,6 +423,9 @@ pub enum ApiError {
     #[error("Usage limit reached")]
     UsageLimitReached,
 
+    #[error("{message}")]
+    ApiKeyBudgetExceeded { message: &'static str },
+
     #[error("Free tier token limit exceeded")]
     FreeTokenLimitExceeded,
 
@@ -517,6 +520,7 @@ impl IntoResponse for ApiError {
             ApiError::UserNotFound => StatusCode::NOT_FOUND,
             ApiError::EmailAlreadyExists => StatusCode::CONFLICT,
             ApiError::UsageLimitReached => StatusCode::FORBIDDEN,
+            ApiError::ApiKeyBudgetExceeded { .. } => StatusCode::FORBIDDEN,
             ApiError::FreeTokenLimitExceeded => StatusCode::FORBIDDEN,
             ApiError::ModelNotAvailableOnPlan => StatusCode::FORBIDDEN,
             ApiError::ModelNotAvailable => StatusCode::NOT_FOUND,
@@ -536,6 +540,7 @@ impl IntoResponse for ApiError {
         let openai_error_code = match &self {
             ApiError::InferenceRateLimited { .. } => Some("rate_limit_exceeded"),
             ApiError::UsageLimitReached => Some("usage_limit_reached"),
+            ApiError::ApiKeyBudgetExceeded { .. } => Some("api_key_budget_exceeded"),
             ApiError::FreeTokenLimitExceeded => Some("free_tier_token_limit_exceeded"),
             ApiError::ModelNotAvailableOnPlan => Some("model_not_available_on_plan"),
             ApiError::ModelNotAvailable => Some("model_not_found"),
@@ -736,12 +741,20 @@ mod api_error_contract_tests {
 
     #[tokio::test]
     async fn actionable_inference_errors_add_openai_details_and_preserve_legacy_fields() {
-        let cases: [(ApiError, StatusCode, &[u8], &str); 5] = [
+        let cases: [(ApiError, StatusCode, &[u8], &str); 6] = [
             (
                 ApiError::UsageLimitReached,
                 StatusCode::FORBIDDEN,
                 br#"{"status":403,"message":"Usage limit reached","error":{"message":"Usage limit reached","code":"usage_limit_reached"}}"#,
                 "usage_limit_reached",
+            ),
+            (
+                ApiError::ApiKeyBudgetExceeded {
+                    message: "API key monthly spend cap reached",
+                },
+                StatusCode::FORBIDDEN,
+                br#"{"status":403,"message":"API key monthly spend cap reached","error":{"message":"API key monthly spend cap reached","code":"api_key_budget_exceeded"}}"#,
+                "api_key_budget_exceeded",
             ),
             (
                 ApiError::FreeTokenLimitExceeded,
@@ -1637,6 +1650,7 @@ impl AppState {
         &self,
         user_uuid: Uuid,
         is_api: bool,
+        api_key_id: Option<Uuid>,
     ) -> Option<ChatBillingAccess> {
         let Some(client) = &self.billing_client else {
             return None;
@@ -1644,7 +1658,7 @@ impl AppState {
 
         match tokio::time::timeout(
             Duration::from_secs(BILLING_ACCESS_TIMEOUT_SECS),
-            client.chat_access(user_uuid, is_api),
+            client.chat_access(user_uuid, is_api, api_key_id),
         )
         .await
         {
