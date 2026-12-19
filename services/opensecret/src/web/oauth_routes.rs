@@ -6,6 +6,7 @@ use crate::log_redaction::JsonErrorSummary;
 use crate::models::oauth::NewUserOAuthConnection;
 use crate::models::oauth::UserOAuthConnection;
 use crate::oauth::{BasicClient, OAuthCodeBinding, OAuthState};
+use crate::transport_v2::account::{AccountAuth, AccountDiagnostic};
 use crate::web::encryption_middleware::{
     decrypt_request, encrypt_response, Decrypted, TransportSession,
 };
@@ -78,11 +79,13 @@ pub fn router(app_state: Arc<AppState>) -> Router {
         )
         .route(
             "/auth/github/callback",
-            post(|state, headers, ext1, ext2| oauth_callback(state, headers, ext1, ext2, "github"))
-                .layer(axum::middleware::from_fn_with_state(
-                    app_state.clone(),
-                    decrypt_request::<OAuthCallbackRequest>,
-                )),
+            post(|account, state, headers, ext1, ext2| {
+                oauth_callback(account, state, headers, ext1, ext2, "github")
+            })
+            .layer(axum::middleware::from_fn_with_state(
+                app_state.clone(),
+                decrypt_request::<OAuthCallbackRequest>,
+            )),
         )
         .route(
             "/auth/google",
@@ -95,11 +98,13 @@ pub fn router(app_state: Arc<AppState>) -> Router {
         )
         .route(
             "/auth/google/callback",
-            post(|state, headers, ext1, ext2| oauth_callback(state, headers, ext1, ext2, "google"))
-                .layer(axum::middleware::from_fn_with_state(
-                    app_state.clone(),
-                    decrypt_request::<OAuthCallbackRequest>,
-                )),
+            post(|account, state, headers, ext1, ext2| {
+                oauth_callback(account, state, headers, ext1, ext2, "google")
+            })
+            .layer(axum::middleware::from_fn_with_state(
+                app_state.clone(),
+                decrypt_request::<OAuthCallbackRequest>,
+            )),
         )
         .route(
             "/auth/apple",
@@ -112,11 +117,13 @@ pub fn router(app_state: Arc<AppState>) -> Router {
         )
         .route(
             "/auth/apple/callback",
-            post(|state, headers, ext1, ext2| oauth_callback(state, headers, ext1, ext2, "apple"))
-                .layer(axum::middleware::from_fn_with_state(
-                    app_state.clone(),
-                    decrypt_request::<OAuthCallbackRequest>,
-                )),
+            post(|account, state, headers, ext1, ext2| {
+                oauth_callback(account, state, headers, ext1, ext2, "apple")
+            })
+            .layer(axum::middleware::from_fn_with_state(
+                app_state.clone(),
+                decrypt_request::<OAuthCallbackRequest>,
+            )),
         )
         .route(
             "/auth/apple/native",
@@ -586,6 +593,7 @@ pub async fn initiate_oauth(
 }
 
 pub async fn oauth_callback(
+    account: AccountDiagnostic,
     State(app_state): State<Arc<AppState>>,
     headers: HeaderMap,
     Decrypted(callback_request): Decrypted<OAuthCallbackRequest>,
@@ -1029,7 +1037,8 @@ pub async fn oauth_callback(
     };
 
     let client_app = ClientApp::from_headers(&headers).map(|app| app.as_str().to_owned());
-    let auth_response = oauth_callback_response(&app_state, &authenticated_user, client_app)?;
+    let auth_response =
+        oauth_callback_response(&app_state, &authenticated_user, client_app, account)?;
     encrypt_response(&app_state, &session_id, &auth_response).await
 }
 
@@ -1281,6 +1290,7 @@ fn oauth_callback_response(
     app_state: &AppState,
     authenticated_user: &AuthenticatedOAuthUser,
     client_app: Option<String>,
+    account: AccountDiagnostic,
 ) -> Result<OAuthCallbackResponse, ApiError> {
     let (_sid, access_token, refresh_token) = issue_durable_user_tokens(
         &authenticated_user.user,
@@ -1293,6 +1303,7 @@ fn oauth_callback_response(
         error!("Failed to generate OAuth session tokens");
     })?;
 
+    account.authenticated(&authenticated_user.user, AccountAuth::OAuth);
     Ok(OAuthCallbackResponse {
         id: authenticated_user.user.get_id(),
         email: authenticated_user
@@ -1419,6 +1430,7 @@ async fn find_or_create_user_from_oauth(
 
 /// Handler for Apple native sign-in (iOS Sign in with Apple)
 pub async fn handle_apple_native_signin(
+    account: AccountDiagnostic,
     State(app_state): State<Arc<AppState>>,
     headers: HeaderMap,
     Decrypted(request): Decrypted<AppleNativeSignInRequest>,
@@ -1515,7 +1527,8 @@ pub async fn handle_apple_native_signin(
 
         let authenticated_user =
             authenticated_oauth_user(&app_state, user, "apple", &verified_user_id)?;
-        let auth_response = oauth_callback_response(&app_state, &authenticated_user, client_app)?;
+        let auth_response =
+            oauth_callback_response(&app_state, &authenticated_user, client_app, account)?;
 
         debug!("Apple sign-in successful for existing user");
         return encrypt_response(&app_state, &session_id, &auth_response).await;
@@ -1573,7 +1586,8 @@ pub async fn handle_apple_native_signin(
     )
     .await?;
 
-    let auth_response = oauth_callback_response(&app_state, &authenticated_user, client_app)?;
+    let auth_response =
+        oauth_callback_response(&app_state, &authenticated_user, client_app, account)?;
 
     debug!("Apple native sign-in successful for new user");
     encrypt_response(&app_state, &session_id, &auth_response).await

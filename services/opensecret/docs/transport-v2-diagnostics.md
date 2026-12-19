@@ -4,7 +4,7 @@ Transport V2 carries every logical operation through one outer
 `POST /v2/request`. That makes an outer edge failure ambiguous on its own: the
 edge can observe a 5xx without knowing whether the record reached decryption,
 which logical route ran, or whether the application returned a logical error
-inside an outer `200`. These diagnostics provide bounded gateway-side evidence
+inside an outer `200`. The standard diagnostics provide bounded gateway-side evidence
 when a request reaches the gateway. They cannot identify the inner route of a
 particular edge 5xx without a trusted edge-to-enclave correlation key.
 
@@ -13,7 +13,7 @@ Source: `src/transport_v2/diagnostics.rs`, wired from
 
 ## Target and fields
 
-Every per-request and aggregate event uses the dedicated target
+Ordinary per-request and aggregate events use the dedicated target
 `opensecret.transport_v2.diagnostics` and these stable field names:
 
 | Field | Meaning |
@@ -113,17 +113,55 @@ enclave's `RUST_LOG` includes the target at `info` (for example
 `opensecret.transport_v2.diagnostics=info`); the default `opensecret=debug`
 also matches it.
 
-## Correlation is explicitly unavailable
+## Optional authenticated account events
 
-There is no opaque correlation key spanning edge and enclave diagnostics. The
-only identifiers on this path — `X-Session-Id`, `X-OpenSecret-Routing-Key`, and
-the client-chosen request ID — are client-controlled or transport material, and
-the issue forbids trusting a client-supplied header or exposing raw transport
-identifiers. Inventing a join from them would be spoofable. An edge event and a
-gateway event therefore cannot be joined by key; use the time window, stage and
-route class to compare aggregates, not to attribute an individual edge 502 to
-an inner route. Treat the absence of a gateway event as unknown rather than
-proof the request never reached the host.
+Both the V2 and V3 handshakes use this gateway. Only the exact startup value
+`TRANSPORT_V2_ACCOUNT_DIAGNOSTICS=1` enables account attribution. It is off
+by default, including with DEBUG logging. A measured enclave needs an explicit
+export in its entrypoint and a new image to enable it. The supplied entrypoint
+leaves it unset. Remove the export and restart with the updated image to stop
+collection. This does not remove any existing logs.
+
+When enabled, [account.rs](../src/transport_v2/account.rs) emits one INFO event
+on `opensecret.transport_v2.account` per authenticated user operation. The target
+must pass the log filter. Events bypass the ordinary sampling and rate limits,
+so plan for volume proportional to authenticated traffic. UUIDs never enter
+ordinary stage events, aggregates, metric dimensions or transport session state.
+
+- `kind="authenticated_operation"` carries `user_uuid` from the server's
+  authenticated user record. A new dispatch starts empty even on a reused
+  transport. A post-authentication denial still identifies the caller.
+- `auth` identifies the credential or completed exchange. Access paths report
+  `jwt`, `api_key` (the key owner's UUID) or `managed_host`. Sign-in and session
+  paths report `password` (including registration), `oauth`, `native_handoff`,
+  `managed_handoff`, `password_reset` (V2 completion that issues tokens),
+  `refresh` or `managed_refresh` (including logout with that credential).
+- `method` and `route` use the bounded classes above. This event further
+  distinguishes `register`, `refresh`, `logout`, `password_reset`, `managed_refresh`,
+  `managed_logout` and `api_keys`. No provider, key name or dynamic segment is used.
+- `stage=logical_response` reports the application's `inner_status` and `outcome`
+  when the handler returns. For a stream this describes the opening response.
+  It cannot establish stream completion, delivery, inference execution or billing.
+  If dispatch ends after authentication but before a response, `stage=inner_dispatch`
+  reports `disconnected` or `failed` without a status.
+- Optional `reason` distinguishes `usage_limit_reached`,
+  `free_tier_token_limit_exceeded` and `email_verification_required` on 403,
+  `rate_limit_exceeded` on 429 and `inference_capacity` on 429 or 503. Only
+  matching status and error-code pairs produce these fixed labels. Other codes
+  are omitted.
+
+Handshakes, rejected credentials, lookup targets, OAuth initiation, anonymous
+requests and separate platform identities have no account event. The account
+UUID alone does not establish a person's identity, client address, or ownership
+of any other operation.
+
+## Edge correlation
+
+There is no trusted correlation key spanning edge and enclave diagnostics.
+`X-Session-Id`, `X-OpenSecret-Routing-Key` and the client-chosen request ID are
+transport material or client-controlled. Do not log them or attempt to join
+events with them. Compare rates by time window, stage and route class. Timing
+alone cannot attribute an edge 502 or a network address to an account.
 
 ## Operator query
 
@@ -167,20 +205,20 @@ fields @timestamp, @message
 
 ## Privacy and retention
 
-- These host-visible diagnostics intentionally disclose an allowlisted method,
-  coarse route class, stage, outcome, bounded reason, numeric HTTP status, and
-  aggregate counts. Someone with access to the logs can infer the operation
-  class and result. This exception is part of the
-  [V2 security boundary](transport-v2-protocol.md#security-boundary).
-- Only the bounded vocabulary above is recorded. The raw target, query string,
-  path parameters, headers, body, prompt, response, credentials, provider
-  payload, user identifier, session identifier and transport request ID are
-  never logged.
-- `route`, `method`, `reason` and `outcome` are compile-time constants; no
-  request byte reaches a field.
-- Retention follows the host log group policy, not this code. Diagnostics add no
-  separate store. Treat the aggregate counters as process-lifetime totals and
-  the per-request lines as sampled evidence.
-- These are diagnostics, not an audit trail. Do not use them to attribute a
-  request to an account, and do not treat missing application events as proof a
-  request never reached the host.
+The [security boundary](transport-v2-protocol.md#security-boundary) permits
+account attribution only in the dedicated opt-in event. A persistent UUID
+lets the host and log readers link activity across sessions and to account or
+usage records. Treat the output as identifiable. The tracing filter controls
+emission only. Both targets share the host logging path. Before enabling,
+verify restricted access, retention and forwarding for the entire destination,
+including any copies. Leave the option off if those controls are unsuitable.
+The application adds no storage or expiration policy.
+
+Never log client addresses, raw targets, path parameters, queries, headers,
+credentials, session or transport request identifiers, email addresses,
+bodies, prompts, responses or provider payloads in these events.
+
+Delivery is best effort. The host forwarder can split or combine lines, and
+reconnection or delivery failures can lose output. Use complete records for
+account analysis and ordinary aggregates for overall rates. A missing record
+cannot establish the absence of a request.

@@ -1871,6 +1871,37 @@ async fn db_sessions_audit_and_revocation_end_to_end() {
     use ed25519_dalek::{Signer, SigningKey};
     use uuid::Uuid;
 
+    async fn check_operation(
+        request: impl std::future::Future<Output = (u16, serde_json::Value)>,
+        expected_status: u16,
+        identity: Option<(Uuid, &str)>,
+        presented_secret: &str,
+    ) -> serde_json::Value {
+        let ((status, body), logs) = crate::log_redaction::capture_info_logs(request).await;
+        assert_eq!(status, expected_status);
+        assert!(!logs.contains(presented_secret));
+        for field in ["email", "access_token", "refresh_token", "key"] {
+            if let Some(value) = body[field].as_str() {
+                assert!(!logs.contains(value));
+            }
+        }
+        let mut events = logs
+            .lines()
+            .filter(|line| line.contains("opensecret.transport_v2.account:"));
+        if let Some((owner, auth)) = identity {
+            let event = events.next().expect("missing authenticated operation");
+            assert!(event.contains("kind=\"authenticated_operation\""));
+            assert!(event.contains(&format!("user_uuid={owner}")));
+            assert!(event.contains(&format!("auth=\"{auth}\"")));
+            assert!(event.contains(&format!("inner_status={status}")));
+            if status == 403 {
+                assert!(event.contains(r#"reason="email_verification_required""#));
+            }
+        }
+        assert!(events.next().is_none(), "unexpected account event");
+        body
+    }
+
     let database_url = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL")
         .expect("this test requires disposable migrated local Postgres");
     let database_host = url::Url::parse(&database_url).expect("database URL must parse");
@@ -1907,7 +1938,7 @@ async fn db_sessions_audit_and_revocation_end_to_end() {
         .unwrap();
     let alice_email = format!("m1-sessions-{marker}@opensecret.cloud");
     let password = "sessions-m1-password-1";
-    app_state
+    let alice = app_state
         .register_user(RegisterCredentials {
             name: Some("Alice Sessions".into()),
             email: Some(alice_email.clone()),
@@ -1923,7 +1954,11 @@ async fn db_sessions_audit_and_revocation_end_to_end() {
     let sessions = Arc::new(SessionStore::new(NonZeroUsize::new(4).unwrap()));
     sessions.insert(Arc::clone(&user_sess.server)).unwrap();
     sessions.insert(Arc::clone(&guest_sess.server)).unwrap();
-    let gateway = request_router(application, sessions);
+    let gateway = request_router_with_diagnostics(
+        application,
+        sessions,
+        Arc::new(Diagnostics::for_test_with_accounts()),
+    );
     let mut seq = 0u32;
     let mut next_rid = || {
         seq += 1;
@@ -1933,25 +1968,73 @@ async fn db_sessions_audit_and_revocation_end_to_end() {
     };
 
     // 1. Login from "work", "chat", and an unlabeled client.
-    let (status, login_work) = gateway_json_request_with_headers(
-        &gateway,
-        &user_sess,
-        next_rid(),
-        "POST",
-        "/login",
-        Some(&serde_json::json!({
-            "email": alice_email,
-            "password": password,
-            "client_id": project.client_id,
-        })),
-        None,
-        &[("x-maple-client-app", "work")],
+    let login_work = check_operation(
+        gateway_json_request_with_headers(
+            &gateway,
+            &user_sess,
+            next_rid(),
+            "POST",
+            "/login",
+            Some(&serde_json::json!({
+                "email": alice_email,
+                "password": password,
+                "client_id": project.client_id,
+            })),
+            None,
+            &[("x-maple-client-app", "work")],
+        ),
+        200,
+        Some((alice.uuid, "password")),
+        password,
     )
     .await;
-    assert_eq!(status, 200);
     let alice_id = Uuid::parse_str(login_work["id"].as_str().unwrap()).unwrap();
-    verify_test_user_email(&app_state, alice_id);
+    assert_eq!(alice_id, alice.uuid);
     let work_access = login_work["access_token"].as_str().unwrap().to_string();
+
+    // A verified JWT identifies the caller even when the email gate denies key creation.
+    let key_request = serde_json::json!({"name": "audit-test"});
+    let create_key = |rid| {
+        gateway_json_request(
+            &gateway,
+            &user_sess,
+            rid,
+            "POST",
+            "/protected/api-keys",
+            Some(&key_request),
+            Some(Credential::new(CredentialKind::Bearer, work_access.clone()).unwrap()),
+        )
+    };
+    let jwt = Some((alice_id, "jwt"));
+    check_operation(create_key(next_rid()), 403, jwt, &work_access).await;
+    verify_test_user_email(&app_state, alice_id);
+    let created = check_operation(create_key(next_rid()), 200, jwt, &work_access).await;
+    let key = Uuid::parse_str(created["key"].as_str().unwrap()).unwrap();
+    assert!(key != alice_id);
+
+    // The empty body fails before inference. Reusing the same transport with
+    // the account UUID as a bogus API key must not inherit the last identity.
+    for (credential, status, identity) in [
+        (key, 400, Some((alice_id, "api_key"))),
+        (alice_id, 401, None),
+    ] {
+        let credential = credential.to_string();
+        check_operation(
+            gateway_json_request(
+                &gateway,
+                &user_sess,
+                next_rid(),
+                "POST",
+                "/v1/chat/completions",
+                None,
+                Some(Credential::new(CredentialKind::ApiKey, credential.clone()).unwrap()),
+            ),
+            status,
+            identity,
+            &credential,
+        )
+        .await;
+    }
 
     let (status, login_chat) = gateway_json_request_with_headers(
         &gateway,
@@ -2033,29 +2116,37 @@ async fn db_sessions_audit_and_revocation_end_to_end() {
     let host1_msg =
         managed_host_redeem_pop_message(&host1_grant, guest_sess.server.id(), host1_rid, &host1_pubkey);
     let host1_sig = hex::encode(host1_signing.sign(&host1_msg).to_bytes());
-    let (status, host1_auth) = gateway_json_request(
-        &gateway,
-        &guest_sess,
-        host1_rid,
-        "POST",
-        "/auth/managed-host/redeem",
-        Some(&serde_json::json!({ "grant": host1_grant, "signature": host1_sig })),
-        None,
+    let host1_auth = check_operation(
+        gateway_json_request(
+            &gateway,
+            &guest_sess,
+            host1_rid,
+            "POST",
+            "/auth/managed-host/redeem",
+            Some(&serde_json::json!({ "grant": host1_grant, "signature": host1_sig })),
+            None,
+        ),
+        200,
+        Some((alice_id, "managed_handoff")),
+        &host1_grant,
     )
     .await;
-    assert_eq!(status, 200);
     let host1_access = host1_auth["access_token"].as_str().unwrap().to_string();
-    let (status, _) = gateway_json_request(
-        &gateway,
-        &guest_sess,
-        next_rid(),
-        "POST",
-        "/v1/remote/devices",
-        Some(&make_reg(&host1_signing)),
-        Some(Credential::new(CredentialKind::Bearer, host1_access.clone()).unwrap()),
+    check_operation(
+        gateway_json_request(
+            &gateway,
+            &guest_sess,
+            next_rid(),
+            "POST",
+            "/v1/remote/devices",
+            Some(&make_reg(&host1_signing)),
+            Some(Credential::new(CredentialKind::Bearer, host1_access.clone()).unwrap()),
+        ),
+        200,
+        Some((alice_id, "managed_host")),
+        &host1_access,
     )
     .await;
-    assert_eq!(status, 200);
     assert!(relay::registered_owner(&app_state, &host1_pubkey).is_some());
 
     // 2. ManagedWorkHost gets 401 on all 3 /v1/sessions* routes.
@@ -2193,17 +2284,21 @@ async fn db_sessions_audit_and_revocation_end_to_end() {
     assert_eq!(status, 200);
     assert_eq!(rev_chat_1["revoked_at"], rev_chat_2["revoked_at"]);
 
-    let (status, _) = gateway_json_request(
-        &gateway,
-        &user_sess,
-        next_rid(),
-        "GET",
-        "/protected/user",
+    check_operation(
+        gateway_json_request(
+            &gateway,
+            &user_sess,
+            next_rid(),
+            "GET",
+            "/protected/user",
+            None,
+            Some(Credential::new(CredentialKind::Bearer, chat_access.clone()).unwrap()),
+        ),
+        401,
         None,
-        Some(Credential::new(CredentialKind::Bearer, chat_access).unwrap()),
+        &chat_access,
     )
     .await;
-    assert_eq!(status, 401);
 
     // 6. POST /v1/sessions/:id/revoke also revokes a managed host and clears its relay lease.
     let (status, rev_host1) = gateway_json_request(

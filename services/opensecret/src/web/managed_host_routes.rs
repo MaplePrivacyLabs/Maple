@@ -33,6 +33,7 @@ use crate::{
     },
     provider_cache::CacheNamespaceRoot,
     transport_v2::{
+        account::{AccountAuth, AccountDiagnostic},
         crypto::SessionId,
         envelope::{Credential, CredentialKind, RequestId},
     },
@@ -347,6 +348,7 @@ async fn create_managed_host_grant(
 }
 
 async fn redeem_managed_host(
+    account: AccountDiagnostic,
     State(app_state): State<Arc<AppState>>,
     Extension(session): Extension<TransportSession>,
     Extension(request_id): Extension<RequestId>,
@@ -448,6 +450,7 @@ async fn redeem_managed_host(
     let absolute_expires_at = record
         .absolute_expires_at
         .ok_or(ApiError::InternalServerError)?;
+    account.authenticated(&user, AccountAuth::ManagedHandoff);
     let response = ManagedHostAuthResponse {
         id: user.uuid,
         email: user.email,
@@ -462,6 +465,7 @@ async fn redeem_managed_host(
 }
 
 async fn refresh_managed_host(
+    account: AccountDiagnostic,
     State(app_state): State<Arc<AppState>>,
     Extension(session): Extension<TransportSession>,
     Extension(request_id): Extension<RequestId>,
@@ -575,6 +579,7 @@ async fn refresh_managed_host(
     let absolute_expires_at = updated
         .absolute_expires_at
         .ok_or(ApiError::InternalServerError)?;
+    account.authenticated(&user, AccountAuth::ManagedRefresh);
     let response = ManagedHostRefreshResponse {
         access_token: access.token,
         refresh_token: refresh.token,
@@ -585,6 +590,7 @@ async fn refresh_managed_host(
 }
 
 async fn logout_managed_host(
+    account: AccountDiagnostic,
     State(app_state): State<Arc<AppState>>,
     Extension(session): Extension<TransportSession>,
     Extension(request_id): Extension<RequestId>,
@@ -680,6 +686,7 @@ async fn logout_managed_host(
         RevokeSessionOutcome::NotFound => return Err(ApiError::InvalidJwt),
     };
 
+    account.authenticated(&user, AccountAuth::ManagedRefresh);
     encrypt_response(
         &app_state,
         &session,

@@ -4,6 +4,7 @@
 //! authentication state machine, or memory scheduler. The active gateway is a
 //! separate stacked change.
 
+pub(crate) mod account;
 pub(crate) mod crypto;
 pub(crate) mod diagnostics;
 pub(crate) mod envelope;

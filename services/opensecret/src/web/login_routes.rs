@@ -1,6 +1,7 @@
 use crate::auth_sessions::{RevocationReason, SessionCategory};
 use crate::client_app::ClientApp;
 use crate::models::auth_sessions::{RevokeSessionOutcome, UserSessionIssuanceGuard};
+use crate::transport_v2::account::{AccountAuth, AccountDiagnostic};
 use crate::transport_v2::envelope::{Credential, CredentialKind};
 use crate::web::encryption_middleware::TransportSession;
 use crate::web::password_policy::validate_password;
@@ -272,13 +273,14 @@ impl std::fmt::Debug for LogoutRequest {
 }
 
 pub async fn login(
+    account: AccountDiagnostic,
     State(data): State<Arc<AppState>>,
     headers: HeaderMap,
     Decrypted(creds): Decrypted<Credentials>,
     Extension(session_id): Extension<TransportSession>,
 ) -> Result<Response, ApiError> {
     let client_app = ClientApp::from_headers(&headers).map(|app| app.as_str().to_owned());
-    let auth_response = login_internal(data.clone(), creds, client_app).await?;
+    let auth_response = login_internal(data.clone(), creds, client_app, account).await?;
     let result = encrypt_response(&data, &session_id, &auth_response).await;
     result
 }
@@ -287,6 +289,7 @@ async fn login_internal(
     data: Arc<AppState>,
     creds: Credentials,
     client_app: Option<String>,
+    account: AccountDiagnostic,
 ) -> Result<AuthResponse, ApiError> {
     // First get the project by client_id and verify it's active
     let project = data
@@ -418,6 +421,7 @@ async fn login_internal(
                 client_app,
                 UserSessionIssuanceGuard::None,
             )?;
+            account.authenticated(&authenticated_user.user, AccountAuth::Password);
             let auth_response = AuthResponse {
                 id: authenticated_user.user.get_id(),
                 email: authenticated_user.user.get_email().map(|s| s.to_string()),
@@ -443,6 +447,7 @@ async fn login_internal(
 }
 
 pub async fn logout(
+    account: AccountDiagnostic,
     State(data): State<Arc<AppState>>,
     credential: Option<Extension<Credential>>,
     Decrypted(logout_request): Decrypted<LogoutRequest>,
@@ -523,11 +528,13 @@ pub async fn logout(
         return Err(ApiError::InvalidJwt);
     }
 
+    account.authenticated(&user, AccountAuth::Refresh);
     let response = json!({ "message": "Logged out successfully" });
     encrypt_response(&data, &session_id, &response).await
 }
 
 pub async fn register(
+    account: AccountDiagnostic,
     State(data): State<Arc<AppState>>,
     headers: HeaderMap,
     Decrypted(mut creds): Decrypted<RegisterCredentials>,
@@ -587,6 +594,7 @@ pub async fn register(
             client_id: creds.client_id,
         },
         client_app,
+        account,
     )
     .await?;
 
@@ -643,6 +651,7 @@ pub async fn handle_new_user_registration(
 }
 
 pub async fn refresh_token(
+    account: AccountDiagnostic,
     State(data): State<Arc<AppState>>,
     headers: HeaderMap,
     Decrypted(refresh_request): Decrypted<RefreshRequest>,
@@ -753,6 +762,7 @@ pub async fn refresh_token(
         return Err(ApiError::InvalidJwt);
     };
 
+    account.authenticated(&user, AccountAuth::Refresh);
     let response = RefreshResponse {
         access_token: new_access_token.token,
         refresh_token: new_refresh_token.token,
@@ -1030,6 +1040,7 @@ fn map_preserving_completion_error(e: Error) -> ApiError {
 /// or loses without consuming anything. On success the caller receives new
 /// access and refresh tokens bound to the new password credential.
 pub async fn password_reset_v2_complete(
+    account: AccountDiagnostic,
     State(data): State<Arc<AppState>>,
     headers: HeaderMap,
     Extension(transport_session): Extension<TransportSession>,
@@ -1107,6 +1118,7 @@ pub async fn password_reset_v2_complete(
         UserSessionIssuanceGuard::None,
     )?;
 
+    account.authenticated(&user, AccountAuth::PasswordReset);
     let response = CompletePasswordResetV2Response {
         message: "Password reset successful.".to_string(),
         access_token: access_token.token,
