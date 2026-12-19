@@ -481,10 +481,15 @@ for an endpoint selected through environment variables.
 
 ## Release evidence
 
-Release evidence is report-only. The SDK ships separate Development and Production
-approval keys and each environment’s published bundle. Embedded lookup and verified
-caches stay scoped to the locally selected environment; neither key falls back to
-the other. Measurements absent from the embedded set use the fixed bundle host.
+Release evidence is verified before a session is returned. The default mode
+(`with_require_release_verification(false)`) waits for the Sigstore release
+check; if it fails, the session falls back to the legacy PCR0 check and reports
+`outcome=fallback`, or it fails if the legacy check rejects too. Passing `true`
+requires the Sigstore check alone. The SDK ships separate Development and
+Production approval keys and each environment’s published bundle. Embedded
+lookup and verified caches stay scoped to the locally selected environment;
+neither key validates the other environment's releases. Measurements absent
+from the embedded set use the fixed bundle host.
 
 ## Security Considerations
 

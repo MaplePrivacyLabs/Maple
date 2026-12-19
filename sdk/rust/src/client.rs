@@ -11,6 +11,7 @@ use crate::{
         SessionListResponse,
     },
     pcr::{Pcr0Environment, Pcr0TrustPolicy},
+    release_verification::RELEASE_VERIFICATION_HEADER,
     session::{CredentialFence, CredentialSnapshot, SessionManager, TokensUpdatedCallback},
     system_one::{SystemOneRequest, SystemOneResponse},
     transport_v2::{
@@ -571,6 +572,7 @@ fn sanitize_inference_request_headers(headers: &HttpHeaderMap) -> HttpHeaderMap 
             && *name != header::SET_COOKIE
             && name.as_str() != "x-session-id"
             && name.as_str() != ROUTING_KEY_HEADER
+            && name.as_str() != RELEASE_VERIFICATION_HEADER
             && name.as_str() != "forwarded"
             && name.as_str() != "via"
             && name.as_str() != "x-forwarded-for"
@@ -644,6 +646,11 @@ fn transport_error(error: TransportV2Error) -> Error {
         TransportV2Error::AttestationRejected => Error::AttestationVerificationFailed(
             "Transport V2 attestation or PCR policy was rejected".to_string(),
         ),
+        TransportV2Error::ReleaseVerificationFailed(reason) => {
+            Error::AttestationVerificationFailed(format!(
+                "Transport V2 release verification failed: {reason}"
+            ))
+        }
         TransportV2Error::SessionExpired => {
             Error::Session("Transport V2 session expired".to_string())
         }
@@ -951,12 +958,47 @@ impl OpenSecretClient {
     #[must_use]
     pub fn with_client_app(mut self, client_app: crate::ClientApp) -> Self {
         self.client_app = Some(client_app);
+        self.transport_v2.set_client_app(client_app);
         self
     }
 
     /// Return the configured application, or `None` for an unconfigured client.
     pub fn client_app(&self) -> Option<crate::ClientApp> {
         self.client_app
+    }
+
+    /// Require Sigstore release verification to pass before accepting a
+    /// non-local Transport V2 session.
+    ///
+    /// Defaults to `false` (fallback): session establishment awaits the
+    /// Sigstore release check, and when it fails the legacy signed PCR0
+    /// check decides the session. The session then reports
+    /// `outcome=fallback`; if the legacy check also fails, establishment
+    /// fails. When `true`, session establishment awaits release verification
+    /// before returning usable session keys and skips the legacy signed PCR0
+    /// check while keeping Nitro attestation and exact-loopback mock
+    /// boundaries mandatory.
+    ///
+    /// Returns [`Error::Configuration`] when `require` is `true` on a client
+    /// configured with [`Pcr0TrustPolicy::from_static_allowlist`].
+    pub fn with_require_release_verification(mut self, require: bool) -> Result<Self> {
+        if require && self.transport_v2.release_verifier().is_none() {
+            return Err(Error::Configuration(
+                "Release verification cannot be required for a static PCR0 allowlist".to_string(),
+            ));
+        }
+        self.transport_v2 = self
+            .transport_v2
+            .with_require_release_verification(require)
+            .map_err(transport_error)?;
+        Ok(self)
+    }
+
+    /// Return whether non-local sessions require Sigstore release verification
+    /// to pass before session acceptance.
+    #[must_use]
+    pub fn requires_release_verification(&self) -> bool {
+        self.transport_v2.requires_release_verification()
     }
 
     /// Register a persistence callback invoked whenever a new [`TokenPair`] is
@@ -989,10 +1031,13 @@ impl OpenSecretClient {
 
     /// Return the most recent completed release-verification observation.
     ///
-    /// This audit report does not affect session acceptance or requests. It is
-    /// `None` before the first observation completes; a slow observation never
-    /// blocks this read. Mock attestation produces no observation. The returned
-    /// snapshot is independent of the client's stored result.
+    /// Each non-local session records its verification outcome before
+    /// establishment returns; in fallback mode (the default) this is the
+    /// Sigstore result even when the legacy check then decides the session,
+    /// and when [`Self::with_require_release_verification`] is enabled it is
+    /// the deciding result. `None` when no non-local session has run a
+    /// release check yet. Mock attestation produces no observation. The
+    /// returned snapshot is independent of the client's stored result.
     #[must_use]
     pub fn last_release_verification(&self) -> Option<crate::ReleaseVerificationResult> {
         self.transport_v2.last_release_verification()
@@ -1570,6 +1615,11 @@ impl OpenSecretClient {
         auth: ResolvedAuth,
         options: LogicalRequestOptions<'_>,
     ) -> Result<InferenceResponse> {
+        headers.retain(|header| {
+            !header
+                .name()
+                .eq_ignore_ascii_case(RELEASE_VERIFICATION_HEADER)
+        });
         if let Some(client_app) = self.client_app {
             headers.retain(|header| !header.name().eq_ignore_ascii_case("x-maple-client-app"));
             headers.push(
@@ -1592,6 +1642,9 @@ impl OpenSecretClient {
             .map_err(transport_error)?;
         let cache_namespace_root = (options.include_cache_namespace && credential.is_some())
             .then(|| CacheNamespaceRoot::from_bytes(self.cache_namespace_root.expose_bytes()));
+        // Capture once: public inference bodies are owned Bytes, and typed
+        // request bodies have already been serialized. A recovery must not
+        // select a new credential or reconstruct any part of the request.
         let request = LogicalRequest::new(
             credential,
             cache_namespace_root,
@@ -1602,11 +1655,6 @@ impl OpenSecretClient {
         )
         .map_err(transport_error)?;
 
-        // Capture once: public inference bodies are owned Bytes, and typed
-        // request bodies have already been serialized. A recovery must not
-        // select a new credential or reconstruct any part of the request.
-        let plaintext = request.encode().map_err(transport_error)?;
-        drop(request);
         let mut recovery_used = false;
         loop {
             let session = self.ensure_transport_session().await?;
@@ -1620,7 +1668,7 @@ impl OpenSecretClient {
                 }),
                 || {
                     self.transport_v2
-                        .seal_encoded(&session, &plaintext)
+                        .seal_request(&session, &request)
                         .map_err(transport_error)
                 },
             )?;
@@ -1636,7 +1684,7 @@ impl OpenSecretClient {
             match self.transport_v2.send_sealed(sealed).await {
                 Ok(events) => {
                     drop(auth);
-                    drop(plaintext);
+                    drop(request);
                     // Once encrypted response processing begins, neither
                     // authentication/framing errors nor partial bodies replay.
                     return response_from_events(
@@ -4849,3 +4897,6 @@ mod client_app_tests;
 
 #[cfg(test)]
 mod managed_host_tests;
+
+#[cfg(test)]
+mod release_verification_tests;

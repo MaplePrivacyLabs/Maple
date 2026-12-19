@@ -17,6 +17,13 @@ import {
 } from "./transportV2/auth";
 import { transportV2AuthRuntime } from "./transportV2/authRuntime";
 import { snapshotClientApp, type ClientApp } from "./clientApp";
+import {
+  currentUserAgent,
+  resolveReportedPlatform,
+  setReportedPlatform,
+  snapshotClientPlatform,
+  type ClientPlatform
+} from "./clientPlatform";
 import { validateRecoveryCode } from "./recoveryCode";
 
 let apiUrl = "";
@@ -24,12 +31,20 @@ let apiPcrConfig: PcrConfig = snapshotPcrConfig();
 let apiClientApp: ClientApp | undefined;
 clearLegacyTransportV1Credentials();
 
-export function setApiUrl(url: string, pcrConfig?: PcrConfig, clientApp?: ClientApp) {
+export function setApiUrl(
+  url: string,
+  pcrConfig?: PcrConfig,
+  clientApp?: ClientApp,
+  clientPlatform?: ClientPlatform
+) {
   const configuredClientApp = snapshotClientApp(clientApp);
+  const configuredClientPlatform = snapshotClientPlatform(clientPlatform);
   const configuredPcrConfig = snapshotPcrConfig(pcrConfig);
+  const reportedPlatform = resolveReportedPlatform(configuredClientPlatform, currentUserAgent());
   apiUrl = url;
   apiPcrConfig = configuredPcrConfig;
   apiClientApp = configuredClientApp;
+  setReportedPlatform(reportedPlatform);
   clearLegacyTransportV1Credentials();
 }
 

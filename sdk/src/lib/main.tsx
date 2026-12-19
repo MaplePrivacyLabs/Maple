@@ -3,6 +3,7 @@ import React, { createContext, useState, useEffect, useRef } from "react";
 import * as api from "./api";
 import { createCustomFetch } from "./ai";
 import type { ClientApp } from "./clientApp";
+import type { ClientPlatform } from "./clientPlatform";
 import type { Model } from "./api";
 import { authenticate } from "./attestation";
 import {
@@ -882,6 +883,9 @@ export const OpenSecretContext = createContext<OpenSecretContextType>({
  * @param props.apiUrl - URL of OpenSecret enclave backend
  * @param props.clientId - UUID identifying which project/tenant this instance belongs to
  * @param props.clientApp - Optional host application used only for usage reporting
+ * @param props.clientPlatform - Optional host platform used only for release
+ * verification counts; without it, or with `web`, the SDK reports a browser
+ * bucket derived from `navigator.userAgent`
  * @param props.pcrConfig - Optional PCR0 trust policy enforced before session establishment; its environment defaults to production
  *
  * @remarks
@@ -905,12 +909,14 @@ export function OpenSecretProvider({
   apiUrl,
   clientId,
   clientApp,
+  clientPlatform,
   pcrConfig = DEFAULT_PCR_CONFIG
 }: {
   children: React.ReactNode;
   apiUrl: string;
   clientId: string;
   clientApp?: ClientApp;
+  clientPlatform?: ClientPlatform;
   pcrConfig?: PcrConfig;
 }) {
   const [auth, setAuth] = useState<OpenSecretAuthState>({
@@ -954,7 +960,7 @@ export function OpenSecretProvider({
         "OpenSecretProvider requires a non-empty clientId. Please provide a valid project UUID."
       );
     }
-    api.setApiUrl(apiUrl, pcrConfig, clientApp);
+    api.setApiUrl(apiUrl, pcrConfig, clientApp, clientPlatform);
 
     // Configure the apiConfig service with the app URL
     // Using dynamic import to avoid circular dependencies
@@ -962,7 +968,7 @@ export function OpenSecretProvider({
       const platformUrl = apiConfig.platformApiUrl || "";
       apiConfig.configure(apiUrl, platformUrl);
     });
-  }, [apiUrl, clientId, pcrConfig, clientApp]);
+  }, [apiUrl, clientId, pcrConfig, clientApp, clientPlatform]);
 
   // Create aiCustomFetch when API is configured (supports JWT or API key internally)
   useEffect(() => {

@@ -67,6 +67,21 @@ forward it to inference providers. No Transport V2 metadata-version change is
 required, and changing SDK source does not publish a package or update an
 installed application.
 
+The TypeScript provider also accepts `clientPlatform` (`web`, `desktop`, `ios`,
+or `android`) for release verification counts:
+
+```tsx
+<OpenSecretProvider apiUrl={apiUrl} clientId={clientId} clientApp="chat" clientPlatform="ios">
+  {children}
+</OpenSecretProvider>
+```
+
+`desktop`, `ios`, and `android` are reported as given. With `web` or no hint,
+the SDK reports the browser engine from `navigator.userAgent` as `web-chromium`,
+`web-safari`, or `web-firefox`, and anything else as `other`. Only that bucket
+leaves the SDK, never the `User-Agent` itself. Native shells should pass the
+hint, because their web views look like ordinary browsers.
+
 ## Package identity migration
 
 The package names are `@mapleai/sdk` and `maple-sdk`, first published at
@@ -313,17 +328,22 @@ its `x-opensecret-error-code`.
 
 ### Release evidence
 
-Release evidence is report-only. The TypeScript SDK ships separate Development and
-Production approval keys and each environment’s published bundle. Lookup and
-verified caches include the local environment; neither key falls back to the other.
-Official policies (any `pcrConfig` without `staticAllowlist`) always run release
-verification. A deployment that does not run official Maple releases can instead
-pass `pcrConfig.staticAllowlist` with the PCR0 hashes of its own enclaves. The
-SDK then trusts only those hashes, never fetches the signed PCR history, and
-skips Maple release verification, so sessions make no release-bundle requests
-and log no release-evidence results. A static allowlist cannot be combined with
-`environment`, `pcr0Values`, `pcr0DevValues`, `remoteAttestationUrls`, or a
-`remoteAttestation` value other than `false`.
+Release evidence decides first. The TypeScript SDK ships separate Development and
+Production approval keys and each environment’s published bundle. A session waits
+for the release check, and only a failed check falls back to the signed PCR0 roots
+and history, which then decide whether the session opens; a session that opens that
+way reports `outcome=fallback`. Setting `requireReleaseVerification: true` drops the
+fallback: the release check alone decides, and a failure blocks the session.
+Lookup and verified caches include the local environment; neither key validates
+the other environment's releases. Official policies (any `pcrConfig` without
+`staticAllowlist`) always run release verification. A deployment that does not
+run official Maple releases can instead pass `pcrConfig.staticAllowlist` with
+the PCR0 hashes of its own enclaves. The SDK then trusts only those hashes,
+never fetches the signed PCR history, and skips Maple release verification, so
+sessions make no release-bundle requests and log no release-evidence results. A
+static allowlist cannot be combined with `environment`, `pcr0Values`,
+`pcr0DevValues`, `remoteAttestationUrls`, or a `remoteAttestation` value other
+than `false`.
 
 ### Development
 
@@ -428,6 +448,22 @@ This defaults to a dry run. Both recipes only dispatch GitHub Actions; they do
 not build or publish packages locally. Each SDK has its own workflow and
 version, independent of Maple application releases. Follow the
 [SDK publishing guide](https://github.com/MaplePrivacyLabs/Maple/blob/master/docs/sdk-publishing.md) to publish.
+
+## Release verification header fixtures
+
+OpenSecret's encrypted gateway tests exercise the headers produced by both SDK
+formatters. When a wire field, major/minor version, or reported category changes,
+update the SDK test cases as needed and regenerate the fixtures from `sdk/`
+inside its pinned Nix shell:
+
+```sh
+VITE_OPEN_SECRET_API_URL=http://127.0.0.1:3000 VITE_OPEN_SECRET_PCR_ENVIRONMENT=development \
+  UPDATE_RELEASE_VERIFICATION_HEADERS=1 bun test src/lib/test/releaseVerificationHeaders.test.ts
+(cd rust && UPDATE_RELEASE_VERIFICATION_HEADERS=1 cargo test --locked --lib release_verification_headers_match_wire_fixture)
+```
+
+Review the generated JSON and commit it with the change. The SDK suites check
+these files on ordinary test runs.
 
 ## Change discipline
 

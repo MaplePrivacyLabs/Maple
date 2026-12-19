@@ -1,3 +1,5 @@
+import type { ClientPlatform } from "@mapleai/sdk";
+import { isAndroid, isIOS, isTauriDesktop } from "@/utils/platform";
 import { openSecretPcrEnvironment } from "./openSecretPcrEnvironment";
 
 const DEFAULT_OPEN_SECRET_CLIENT_ID = "ba5a14b5-d915-47b1-b7b1-afda52bc5fc6";
@@ -16,13 +18,26 @@ const PCR0_DEV_VALUES = [
   "e573a3ddc8a27f387e24cfb02a8fa594fe782674de6ee1fa9385126b9f8ec38f4a236e91c371bdd2b9444623c1c1cc34"
 ];
 
+/** Research knows its native shell; the SDK can only guess it from the User-Agent. */
+function openSecretClientPlatform(): ClientPlatform {
+  if (isIOS()) return "ios";
+  if (isAndroid()) return "android";
+  if (isTauriDesktop()) return "desktop";
+  return "web";
+}
+
 export function openSecretClientConfig() {
+  const environment = openSecretPcrEnvironment();
+
   return {
     apiUrl: import.meta.env.VITE_OPEN_SECRET_API_URL,
     clientId: import.meta.env.VITE_CLIENT_ID || DEFAULT_OPEN_SECRET_CLIENT_ID,
     clientApp: "chat" as const,
+    clientPlatform: openSecretClientPlatform(),
     pcrConfig: {
-      environment: openSecretPcrEnvironment(),
+      environment,
+      // Fallback comes first for every target; each target enforces on its own later.
+      requireReleaseVerification: false,
       pcr0Values: [...PCR0_VALUES],
       pcr0DevValues: [...PCR0_DEV_VALUES]
     }

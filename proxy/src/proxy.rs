@@ -12,8 +12,8 @@ use futures_util::{
     stream, StreamExt,
 };
 use maple_sdk::{
-    client::OpenSecretResponseBody, ClientApp, OpenSecretClient, Result as OpenSecretResult,
-    TransportV2CacheNamespaceRoot,
+    client::OpenSecretResponseBody, ClientApp, OpenSecretClient, Pcr0Environment,
+    Result as OpenSecretResult, TransportV2CacheNamespaceRoot,
 };
 use std::{collections::HashSet, io, pin::Pin, sync::Arc, time::Duration};
 use tokio::{sync::OnceCell, time::Instant};
@@ -131,7 +131,7 @@ fn extract_api_key(headers: &HeaderMap, default_key: Option<&str>) -> Result<Str
 
 async fn create_shared_client(
     backend_url: &str,
-    pcr0_environment: maple_sdk::Pcr0Environment,
+    pcr0_environment: Pcr0Environment,
     request_timeout: Duration,
     configured_cache_namespace_root: Option<TransportV2CacheNamespaceRoot>,
     client_app: Option<ClientApp>,
@@ -157,10 +157,13 @@ async fn create_shared_client(
 
 fn create_configured_client(
     backend_url: &str,
-    pcr0_environment: maple_sdk::Pcr0Environment,
+    pcr0_environment: Pcr0Environment,
     client_app: Option<ClientApp>,
 ) -> Result<OpenSecretClient, ProxyError> {
+    // Fallback comes first for every target; each target enforces separately later.
+    let require_release_verification = false;
     let client = OpenSecretClient::new_with_pcr0_environment(backend_url, pcr0_environment)
+        .and_then(|client| client.with_require_release_verification(require_release_verification))
         .map_err(|e| transport_error_response("OpenSecret client creation", &e))?;
     Ok(match client_app {
         Some(client_app) => client.with_client_app(client_app),
@@ -458,6 +461,19 @@ mod tests {
             .unwrap();
             assert_eq!(client.client_app(), expected);
         }
+    }
+
+    #[test]
+    fn release_verification_uses_fallback_in_both_environments() {
+        let development =
+            create_configured_client("http://localhost:3000", Pcr0Environment::Development, None)
+                .unwrap();
+        assert!(!development.requires_release_verification());
+
+        let production =
+            create_configured_client("http://localhost:3000", Pcr0Environment::Production, None)
+                .unwrap();
+        assert!(!production.requires_release_verification());
     }
 
     struct MockTransport {

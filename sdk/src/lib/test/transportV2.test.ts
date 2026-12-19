@@ -6,6 +6,7 @@ import { deriveTransportV2SessionKeysForTesting } from "../../../test/transportV
 import { isLocalDevelopmentApiUrl, type AttestationDocument } from "../attestation";
 import { x25519MlKem768 } from "../transportV2/keyExchange";
 import { snapshotPcrConfig, type PcrConfig } from "../pcr";
+import type { ReleaseEvidenceResult } from "../releaseEvidence/types";
 import {
   TransportV2Client,
   authenticateTransportV3AttestationDocumentWithDependencies,
@@ -117,6 +118,32 @@ function deferred<T>() {
 const API_URL = "https://enclave.example.test";
 const PCR_TRUST = { hash: "41".repeat(48), validation: { isMatch: true, text: "test trust root" } };
 
+// A settled release verification the mocked observer can return. A pass
+// opens a fallback session without the legacy PCR0 gate; a fail sends the
+// session through that gate, which the fixture mocks as accepting.
+const RELEASE_PASS: ReleaseEvidenceResult = {
+  outcome: "pass",
+  environment: "production",
+  pcr0: PCR_TRUST.hash,
+  source: "embedded",
+  identity: {
+    environment: "production",
+    pcr0: PCR_TRUST.hash,
+    repository: "example/project",
+    commit: "0".repeat(40),
+    buildRunId: "1",
+    buildRunAttempt: 1,
+    logIndex: "0"
+  }
+};
+const RELEASE_FAIL: ReleaseEvidenceResult = {
+  outcome: "fail",
+  environment: "production",
+  pcr0: "42".repeat(48),
+  category: "bundle-not-found",
+  source: "fetched"
+};
+
 function sessionFixture(
   options: Parameters<typeof mockV3Session>[1] = {},
   changeReply?: (reply: Awaited<ReturnType<typeof mockV3Session>>) => void
@@ -125,7 +152,7 @@ function sessionFixture(
   const challenge = new Uint8Array(32).fill(0x81);
   const authenticatedNonces: Uint8Array[] = [];
   const exchange = x25519MlKem768.clientStart();
-  const observe = mock(async () => {});
+  const observe = mock(async () => RELEASE_PASS);
   const attestation = {
     isLocalDevelopmentApiUrl,
     parseLocalDocument: mock(async () => document),
@@ -157,8 +184,11 @@ function sessionFixture(
     document = reply.document;
     return Response.json(reply.response);
   });
-  const establish = (apiUrl = API_URL) =>
-    TransportV2Client.establish({ apiUrl, fetch: fetchImpl as typeof fetch }, dependencies);
+  const establish = (apiUrl = API_URL, pcrConfig?: PcrConfig) =>
+    TransportV2Client.establish(
+      { apiUrl, pcrConfig, fetch: fetchImpl as typeof fetch },
+      dependencies
+    );
   return {
     establish,
     attestation,
@@ -319,6 +349,21 @@ describe("Transport V2 protocol engine", () => {
     session.dispose();
   });
 
+  test("rejects a session stored before release verification could be required", async () => {
+    const session = new TransportV2Session(
+      await vectorKeys(),
+      ROUTING_KEY,
+      SESSION_LIFETIME_SECONDS
+    );
+    const stored = { ...session.serialize(), version: 2 };
+
+    expect(stored.version).toBe(2);
+    expect(() =>
+      TransportV2Session.restore(stored as unknown as SerializedTransportV2Session)
+    ).toThrow(/stored session is invalid/i);
+    session.dispose();
+  });
+
   test("preserves ordered duplicate logical response headers", () => {
     const record = decodeResponseRecord(
       concatBytes(
@@ -448,6 +493,9 @@ describe("Transport V2 protocol engine", () => {
     const expectedChallenge = new Uint8Array(fixture.challenge);
     const challenge = encodeCanonicalBase64(fixture.challenge);
     const clientShare = encodeCanonicalBase64(fixture.exchange.clientShare);
+    // A failed verification sends this fallback session through the legacy
+    // PCR0 gate, which is what the snapshotted policy below reaches.
+    fixture.observe.mockReturnValueOnce(Promise.resolve(RELEASE_FAIL));
     const client = await TransportV2Client.establish(
       { apiUrl: API_URL, pcrConfig, fetch: fixture.fetchImpl as typeof fetch },
       fixture.dependencies
@@ -540,7 +588,7 @@ describe("Transport V2 protocol engine", () => {
       client = fixture
         ? await TransportV2Client.establish(options, fixture.dependencies)
         : TransportV2Client.restore(options, {
-            version: 2,
+            version: 3,
             session_id: keys.sessionId,
             routing_key: ROUTING_KEY,
             request_key: encodeCanonicalBase64(keys.requestKey),
@@ -564,32 +612,70 @@ describe("Transport V2 protocol engine", () => {
     }
   });
 
-  test.each(["Nitro signature", "PCR0"] as const)(
-    "rejects a failed %s check before decoding malformed server hello Base64",
-    async (gate) => {
-      const fixture = sessionFixture({}, ({ response }) => {
-        response.server_hello = "invalid!";
-      });
-      const failure = new Error(`rejected ${gate}`);
-      if (gate === "Nitro signature") {
-        fixture.attestation.authenticateDocument.mockRejectedValueOnce(failure);
-      } else {
-        fixture.attestation.requireTrustedPcr0.mockRejectedValueOnce(failure);
-      }
+  test("rejects a failed Nitro signature check before decoding malformed server hello Base64", async () => {
+    const fixture = sessionFixture({}, ({ response }) => {
+      response.server_hello = "invalid!";
+    });
+    const failure = new Error("rejected Nitro signature");
+    fixture.attestation.authenticateDocument.mockRejectedValueOnce(failure);
 
-      await expect(fixture.establish()).rejects.toThrow(failure.message);
-      expect(fixture.attestation.authenticateDocument).toHaveBeenCalledTimes(1);
-      expect(fixture.attestation.requireTrustedPcr0).toHaveBeenCalledTimes(gate === "PCR0" ? 1 : 0);
-      expect(fixture.dependencies.finishKeyExchange).not.toHaveBeenCalled();
-      expect(fixture.observe).not.toHaveBeenCalled();
-      expect(fixture.challenge).toEqual(new Uint8Array(32));
-      expect(fixture.exchange.clientShare).toEqual(
-        new Uint8Array(x25519MlKem768.CLIENT_SHARE_BYTES)
-      );
-      expect(fixture.exchange.state.mlKemSecretKey.every((byte) => byte === 0)).toBe(true);
-      expect(fixture.exchange.state.x25519SecretKey.every((byte) => byte === 0)).toBe(true);
-    }
-  );
+    await expect(fixture.establish()).rejects.toThrow(failure.message);
+    expect(fixture.attestation.authenticateDocument).toHaveBeenCalledTimes(1);
+    expect(fixture.attestation.requireTrustedPcr0).not.toHaveBeenCalled();
+    expect(fixture.dependencies.finishKeyExchange).not.toHaveBeenCalled();
+    expect(fixture.observe).not.toHaveBeenCalled();
+    expect(fixture.challenge).toEqual(new Uint8Array(32));
+    expect(fixture.exchange.clientShare).toEqual(new Uint8Array(x25519MlKem768.CLIENT_SHARE_BYTES));
+    expect(fixture.exchange.state.mlKemSecretKey.every((byte) => byte === 0)).toBe(true);
+    expect(fixture.exchange.state.x25519SecretKey.every((byte) => byte === 0)).toBe(true);
+  });
+
+  test("rejects a fallback session when the legacy PCR0 gate fails after key exchange", async () => {
+    const fixture = sessionFixture();
+    const failure = new Error("rejected PCR0");
+    fixture.attestation.requireTrustedPcr0.mockRejectedValueOnce(failure);
+    fixture.observe.mockReturnValueOnce(Promise.resolve(RELEASE_FAIL));
+
+    await expect(fixture.establish()).rejects.toThrow(failure.message);
+    expect(fixture.dependencies.finishKeyExchange).toHaveBeenCalledTimes(1);
+    expect(fixture.attestation.requireTrustedPcr0).toHaveBeenCalledTimes(1);
+    expect(fixture.observe).toHaveBeenCalledTimes(1);
+  });
+
+  test("rejects when the legacy PCR0 gate resolves after the establishment deadline", async () => {
+    const fixture = sessionFixture();
+    fixture.attestation.requireTrustedPcr0.mockImplementation(
+      () =>
+        new Promise<typeof PCR_TRUST>((resolve) => {
+          setTimeout(() => resolve(PCR_TRUST), 400);
+        })
+    );
+    fixture.observe.mockReturnValueOnce(Promise.resolve(RELEASE_FAIL));
+    const dependencies = { ...fixture.dependencies, establishmentTimeoutMs: 200 };
+
+    await expect(
+      TransportV2Client.establish(
+        { apiUrl: API_URL, fetch: fixture.fetchImpl as typeof fetch },
+        dependencies
+      )
+    ).rejects.toThrow("session establishment timed out");
+    expect(fixture.attestation.requireTrustedPcr0).toHaveBeenCalledTimes(1);
+  });
+
+  test("still runs the PCR0 gate for a static allowlist before decoding the server hello", async () => {
+    const fixture = sessionFixture({}, ({ response }) => {
+      response.server_hello = "invalid!";
+    });
+    const failure = new Error("rejected PCR0");
+    fixture.attestation.requireTrustedPcr0.mockRejectedValueOnce(failure);
+
+    await expect(
+      fixture.establish(API_URL, { staticAllowlist: ["11".repeat(48)] })
+    ).rejects.toThrow(failure.message);
+    expect(fixture.attestation.requireTrustedPcr0).toHaveBeenCalledTimes(1);
+    expect(fixture.dependencies.finishKeyExchange).not.toHaveBeenCalled();
+    expect(fixture.observe).not.toHaveBeenCalled();
+  });
 
   test.each(["http://localhost:3000", "https://localhost:3000"])(
     "uses mock attestation only on exact HTTP loopback (%s)",
@@ -599,7 +685,9 @@ describe("Transport V2 protocol engine", () => {
       const local = apiUrl.startsWith("http:");
       expect(fixture.attestation.parseLocalDocument).toHaveBeenCalledTimes(local ? 1 : 0);
       expect(fixture.attestation.authenticateDocument).toHaveBeenCalledTimes(local ? 0 : 1);
-      expect(fixture.attestation.requireTrustedPcr0).toHaveBeenCalledTimes(local ? 0 : 1);
+      // A fallback session passes release verification here, so the legacy
+      // PCR0 gate never runs.
+      expect(fixture.attestation.requireTrustedPcr0).not.toHaveBeenCalled();
       expect(fixture.observe).toHaveBeenCalledTimes(local ? 0 : 1);
       client.dispose();
     }
@@ -610,17 +698,17 @@ describe("Transport V2 protocol engine", () => {
       response.server_hello = encodeCanonicalBase64(utf8("{"));
     });
     await expect(fixture.establish()).rejects.toThrow(/transcript binding/i);
-    expect(fixture.attestation.requireTrustedPcr0).toHaveBeenCalledTimes(1);
+    expect(fixture.attestation.requireTrustedPcr0).not.toHaveBeenCalled();
     expect(fixture.dependencies.finishKeyExchange).not.toHaveBeenCalled();
     expect(fixture.observe).not.toHaveBeenCalled();
   });
 
-  test("rejects non-canonical server hello Base64 after the PCR gate", async () => {
+  test("rejects non-canonical server hello Base64 before parsing it", async () => {
     const fixture = sessionFixture({}, ({ response }) => {
       response.server_hello += "=";
     });
     await expect(fixture.establish()).rejects.toThrow(/canonical base64/i);
-    expect(fixture.attestation.requireTrustedPcr0).toHaveBeenCalledTimes(1);
+    expect(fixture.attestation.requireTrustedPcr0).not.toHaveBeenCalled();
     expect(fixture.dependencies.finishKeyExchange).not.toHaveBeenCalled();
     expect(fixture.observe).not.toHaveBeenCalled();
   });
@@ -834,7 +922,7 @@ describe("Transport V2 protocol engine", () => {
     const client = TransportV2Client.restore(
       { apiUrl: "https://enclave.example.test", fetch: fetchMock as typeof fetch },
       {
-        version: 2,
+        version: 3,
         session_id: keys.sessionId,
         routing_key: ROUTING_KEY,
         request_key: encodeCanonicalBase64(keys.requestKey),
@@ -866,7 +954,7 @@ describe("Transport V2 protocol engine", () => {
     const client = TransportV2Client.restore(
       { apiUrl: "https://enclave.example.test", fetch: fetchMock as typeof fetch },
       {
-        version: 2,
+        version: 3,
         session_id: keys.sessionId,
         routing_key: ROUTING_KEY,
         request_key: encodeCanonicalBase64(keys.requestKey),
@@ -916,7 +1004,7 @@ describe("Transport V2 protocol engine", () => {
     const client = TransportV2Client.restore(
       { apiUrl: "https://enclave.example.test", fetch: fetchMock as typeof fetch },
       {
-        version: 2,
+        version: 3,
         session_id: keys.sessionId,
         routing_key: ROUTING_KEY,
         request_key: encodeCanonicalBase64(keys.requestKey),

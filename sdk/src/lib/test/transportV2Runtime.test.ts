@@ -71,7 +71,7 @@ function logicalResponse(
 
 function serializedSession(sessionId: string): SerializedTransportV2Session {
   return {
-    version: 2,
+    version: 3,
     session_id: sessionId,
     routing_key: ROUTING_KEY,
     request_key: "ERERERERERERERERERERERERERERERERERERERERERE=",
@@ -745,6 +745,57 @@ describe("Transport V2 runtime", () => {
     });
 
     await expect(callback).rejects.toThrow(/does not match/i);
+    expect(restore).not.toHaveBeenCalled();
+  });
+
+  test("rejects an OAuth continuation saved before release verification could be required", async () => {
+    const restore = mock(() => fakeClient("11111111111111111111111111111111"));
+    const runtime = new TransportV2Runtime({
+      establish: async () => fakeClient("11111111111111111111111111111111"),
+      restore
+    });
+    const begin = await runtime.request({
+      apiUrl: API_URL,
+      request: { method: "POST", target: "/v1/oauth/github" }
+    });
+    begin.rememberOAuthContinuation("github", "state-one");
+    const key = globalThis.sessionStorage.key(0)!;
+    const continuation = JSON.parse(globalThis.sessionStorage.getItem(key)!);
+    continuation.version = 2;
+    continuation.session.version = 2;
+    globalThis.sessionStorage.setItem(key, JSON.stringify(continuation));
+
+    await expect(
+      runtime.request({
+        apiUrl: API_URL,
+        oauthCallback: { provider: "github", state: "state-one" },
+        request: { method: "POST", target: "/v1/oauth/github/callback" }
+      })
+    ).rejects.toThrow(/continuation is invalid/i);
+    expect(restore).not.toHaveBeenCalled();
+  });
+
+  test("a fallback OAuth continuation does not restore under an enforcing policy", async () => {
+    const restore = mock(() => fakeClient("11111111111111111111111111111111"));
+    const runtime = new TransportV2Runtime({
+      establish: async () => fakeClient("11111111111111111111111111111111"),
+      restore
+    });
+    const begin = await runtime.request({
+      apiUrl: API_URL,
+      pcrConfig: { requireReleaseVerification: false },
+      request: { method: "POST", target: "/v1/oauth/github" }
+    });
+    begin.rememberOAuthContinuation("github", "state-one");
+
+    await expect(
+      runtime.request({
+        apiUrl: API_URL,
+        pcrConfig: { requireReleaseVerification: true },
+        oauthCallback: { provider: "github", state: "state-one" },
+        request: { method: "POST", target: "/v1/oauth/github/callback" }
+      })
+    ).rejects.toThrow(/does not match/i);
     expect(restore).not.toHaveBeenCalled();
   });
 

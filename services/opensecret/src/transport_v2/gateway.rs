@@ -40,7 +40,10 @@ use super::{
         SessionSecrets, HANDSHAKE_CHALLENGE_BYTES, MIN_REQUEST_RECORD_BYTES, RECORD_TAG_BYTES,
         X25519_PUBLIC_KEY_BYTES,
     },
-    diagnostics::{Diagnostics, DispatchGuard, Outcome, RequestDiagnostics, Stage, TerminalGuard},
+    diagnostics::{
+        Diagnostics, DispatchGuard, Outcome, ReleaseVerificationReport, RequestDiagnostics, Stage,
+        TerminalGuard, RELEASE_VERIFICATION_HEADER,
+    },
     envelope::{
         EnvelopeError, LogicalHeader, RequestEnvelope, RequestId, MAX_ENCODED_REQUEST_BYTES,
         REQUEST_ID_BYTES, VERSION,
@@ -66,6 +69,8 @@ const MAX_REQUEST_RECORD_BYTES: usize =
 
 const SESSION_ID_HEADER: HeaderName = HeaderName::from_static("x-session-id");
 const ROUTING_KEY_HEADER: HeaderName = HeaderName::from_static("x-opensecret-routing-key");
+const RELEASE_VERIFICATION_HEADER_NAME: HeaderName =
+    HeaderName::from_static(RELEASE_VERIFICATION_HEADER);
 const OUTER_CONTENT_TYPE: HeaderValue = HeaderValue::from_static("application/octet-stream");
 
 #[derive(Clone)]
@@ -504,7 +509,7 @@ async fn dispatch_request_inner(
         None,
         None,
     );
-    let application_request =
+    let mut application_request =
         match build_application_request(envelope, admitted.session_id(), admitted.request_id()) {
             Ok(request) => request,
             Err(_) => {
@@ -523,6 +528,11 @@ async fn dispatch_request_inner(
                 );
             }
         };
+    if let Some(report) = take_release_verification_report(application_request.headers_mut()) {
+        if admitted.claim_release_verification_report() {
+            state.diagnostics.record_release_verification(&report);
+        }
+    }
 
     state.diagnostics.record(
         Stage::InnerDispatch,
@@ -589,6 +599,24 @@ fn build_application_request(
         request.extensions_mut().insert(cache_namespace_root);
     }
     Ok(request)
+}
+
+/// Extract and strip all `x-maple-release-verification` logical headers before
+/// inner dispatch. Multiple headers or non-UTF-8 bytes collapse to `other`.
+fn take_release_verification_report(headers: &mut HeaderMap) -> Option<ReleaseVerificationReport> {
+    let mut values = headers.get_all(&RELEASE_VERIFICATION_HEADER_NAME).iter();
+    let first = values.next()?;
+    let has_multiple = values.next().is_some();
+    let report = if has_multiple {
+        ReleaseVerificationReport::other()
+    } else {
+        match first.to_str() {
+            Ok(raw) => ReleaseVerificationReport::parse(raw),
+            Err(_) => ReleaseVerificationReport::other(),
+        }
+    };
+    headers.remove(&RELEASE_VERIFICATION_HEADER_NAME);
+    Some(report)
 }
 
 fn encrypted_response(
@@ -947,6 +975,8 @@ mod tests {
 
     include!("oauth_callback_tests.rs");
     include!("client_app_tests.rs");
+    include!("release_verification_tests.rs");
+    include!("release_verification_wire_tests.rs");
     include!("recovery_transport_tests.rs");
     include!("managed_host_transport_tests.rs");
 
