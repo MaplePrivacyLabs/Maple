@@ -14,6 +14,7 @@ mod plan;
 mod sections;
 mod ui;
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use chrono::{Datelike, NaiveDate, Weekday};
@@ -26,9 +27,13 @@ use self::model::{
     SeriesKey, Split, TokenKind, UsageRange, fmt_compact, fmt_count, fmt_price, percent,
 };
 use self::ui::*;
+use super::api_keys::{build_api_key_label_map, format_usd_from_credits, resolve_api_key_label};
 use super::billing::BillingTarget;
 use super::{Section, SettingMenu, SettingsScreen, SettingsTarget, subsection_title};
-use crate::billing::{UsageModelLabels, UsagePrices, UsageQuery, UsageRequest, UsageSummary};
+use crate::backend::MapleApiKey;
+use crate::billing::{
+    UsageApiKeySummary, UsageModelLabels, UsagePrices, UsageQuery, UsageRequest, UsageSummary,
+};
 use crate::ui::i18n::tr;
 use crate::ui::icons::{icon, spinner};
 use crate::ui::{theme, widgets};
@@ -70,6 +75,8 @@ pub(super) struct UsageState {
     pub(super) range: UsageRange,
     pub(super) metric: Metric,
     pub(super) split: Split,
+    pub(super) selected_api_key_id: Option<String>,
+    pub(super) api_key_labels: HashMap<String, String>,
     summary: Option<UsageSummary>,
     /// The range `summary` answers.
     summary_range: Option<UsageRange>,
@@ -93,6 +100,8 @@ impl UsageState {
             range: UsageRange::Last30Days,
             metric: Metric::Credits,
             split: Split::Model,
+            selected_api_key_id: None,
+            api_key_labels: HashMap::new(),
             summary: None,
             summary_range: None,
             failed_range: None,
@@ -172,9 +181,42 @@ impl SettingsScreen {
         if !self.usage.shows_insights(self.billing.status.as_ref()) {
             return;
         }
+        self.load_usage_api_key_labels(cx);
         self.load_usage_summary(cx);
         self.load_usage_requests(true, cx);
         self.load_usage_prices(cx);
+    }
+
+    fn load_usage_api_key_labels(&self, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        let user_id = self.user_id.clone();
+        self.call_presented(
+            async move {
+                backend
+                    .call_presented::<Vec<MapleApiKey>>("list_api_keys_all", (&user_id,))
+                    .await
+            },
+            cx,
+            |this, result, cx| {
+                if let Ok(keys) = result {
+                    this.usage.api_key_labels = build_api_key_label_map(&keys);
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    pub(super) fn choose_usage_api_key(
+        &mut self,
+        api_key_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.usage.selected_api_key_id == api_key_id {
+            return;
+        }
+        self.usage.selected_api_key_id = api_key_id;
+        self.load_usage_summary(cx);
+        self.load_usage_requests(true, cx);
     }
 
     /// Today's model prices; fetched once, or again after a failure.
@@ -214,6 +256,7 @@ impl SettingsScreen {
             tz: self.usage.tz.clone(),
             period_start: window.as_ref().map(|window| window.start_raw.clone()),
             period_end: window.map(|window| window.end_raw),
+            api_key_id: self.usage.selected_api_key_id.clone(),
         };
         self.usage.summary_seq += 1;
         let seq = self.usage.summary_seq;
@@ -271,12 +314,13 @@ impl SettingsScreen {
         requests.more_failed = false;
         let backend = self.backend.clone();
         let user_id = self.user_id.clone();
+        let api_key_id = self.usage.selected_api_key_id.clone();
         self.call_presented(
             async move {
                 backend
                     .call_presented::<crate::billing::UsageRequestsPage>(
                         "usage_requests",
-                        (&user_id, cursor, limit),
+                        (&user_id, cursor, limit, api_key_id),
                     )
                     .await
             },

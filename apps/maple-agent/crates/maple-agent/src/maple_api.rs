@@ -87,14 +87,20 @@ impl From<maple_sdk::AppUser> for MapleAccount {
 /// One API key as listed by the backend; the key value is never listed.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MapleApiKey {
+    #[serde(default)]
+    pub public_id: Option<String>,
     pub name: String,
     /// RFC 3339 creation time.
     pub created_at: String,
+    #[serde(default)]
+    pub revoked_at: Option<String>,
 }
 
 /// A freshly created API key. `key` is shown once and never again.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct MapleApiKeyCreated {
+    #[serde(default)]
+    pub public_id: Option<String>,
     pub name: String,
     pub key: String,
     pub created_at: String,
@@ -104,6 +110,8 @@ impl<'de> Deserialize<'de> for MapleApiKeyCreated {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         struct Wire {
+            #[serde(default)]
+            public_id: Option<String>,
             name: String,
             // If a later field fails decoding, the partially decoded key must
             // be wiped before serde discards the incomplete response.
@@ -112,6 +120,7 @@ impl<'de> Deserialize<'de> for MapleApiKeyCreated {
         }
         let mut wire = Wire::deserialize(deserializer)?;
         Ok(Self {
+            public_id: wire.public_id,
             name: wire.name,
             key: std::mem::take(&mut *wire.key),
             created_at: wire.created_at,
@@ -641,15 +650,33 @@ impl MapleApiSession {
 
     /// API keys on the account, as the server lists them.
     pub async fn list_api_keys(&self) -> Result<Vec<MapleApiKey>, MapleAccountError> {
+        self.list_api_keys_filtered(false).await
+    }
+
+    /// Active and soft-deleted API keys on the account (for Usage page labels).
+    pub async fn list_api_keys_with_revoked(&self) -> Result<Vec<MapleApiKey>, MapleAccountError> {
+        self.list_api_keys_filtered(true).await
+    }
+
+    async fn list_api_keys_filtered(
+        &self,
+        include_revoked: bool,
+    ) -> Result<Vec<MapleApiKey>, MapleAccountError> {
         let snapshot = self.client_snapshot().await?;
-        let response = snapshot.client.list_api_keys().await;
+        let response = if include_revoked {
+            snapshot.client.list_api_keys_with_revoked().await
+        } else {
+            snapshot.client.list_api_keys().await
+        };
         Ok(self
             .finish_account_response(&snapshot, response)
             .await?
             .into_iter()
             .map(|key| MapleApiKey {
+                public_id: key.public_id.map(|id| id.to_string()),
                 name: key.name,
                 created_at: key.created_at.to_rfc3339(),
+                revoked_at: key.revoked_at.map(|ts| ts.to_rfc3339()),
             })
             .collect())
     }
@@ -663,6 +690,7 @@ impl MapleApiSession {
         let response = snapshot.client.create_api_key(name).await;
         let created = self.finish_account_response(&snapshot, response).await?;
         Ok(MapleApiKeyCreated {
+            public_id: created.public_id.map(|id| id.to_string()),
             name: created.name,
             key: created.key,
             created_at: created.created_at.to_rfc3339(),

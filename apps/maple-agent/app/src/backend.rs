@@ -1012,6 +1012,16 @@ async fn dispatch_inner_presented(
                 |_| HostFailure::new("response-encoding", "Could not encode host response"),
             );
         }
+        "list_api_keys_all" => {
+            let (user_id,): (String,) = serde_json::from_value(request.params).map_err(|_| {
+                HostFailure::new("request-parameters", "Invalid host request parameters")
+            })?;
+            backend.authorize_account_presented(&user_id)?;
+            return serde_json::to_value(backend.list_api_keys_all_presented(&user_id).await?)
+                .map_err(|_| {
+                    HostFailure::new("response-encoding", "Could not encode host response")
+                });
+        }
         "create_api_key" => {
             let (user_id, name): (String, String) = serde_json::from_value(request.params)
                 .map_err(|_| {
@@ -1154,15 +1164,58 @@ async fn dispatch_inner_presented(
                     HostFailure::new("response-encoding", "Could not encode host response")
                 });
         }
-        "usage_requests" => {
-            let (user_id, cursor, limit): (String, Option<String>, u32) =
-                serde_json::from_value(request.params).map_err(|_| {
+        "api_key_billing" => {
+            let (user_id,): (String,) = serde_json::from_value(request.params).map_err(|_| {
+                HostFailure::new("request-parameters", "Invalid host request parameters")
+            })?;
+            backend.authorize_account_presented(&user_id)?;
+            return serde_json::to_value(backend.api_key_billing_presented(&user_id).await?)
+                .map_err(|_| {
+                    HostFailure::new("response-encoding", "Could not encode host response")
+                });
+        }
+        "update_api_key_caps" => {
+            let (user_id, api_key_id, caps): (
+                String,
+                String,
+                crate::billing::UpdateApiKeyCapsRequest,
+            ) = serde_json::from_value(request.params).map_err(|_| {
+                HostFailure::new("request-parameters", "Invalid host request parameters")
+            })?;
+            backend.authorize_account_presented(&user_id)?;
+            return serde_json::to_value(
+                backend
+                    .update_api_key_caps_presented(&user_id, api_key_id, caps)
+                    .await?,
+            )
+            .map_err(|_| HostFailure::new("response-encoding", "Could not encode host response"));
+        }
+        "delete_api_key_caps" => {
+            let (user_id, api_key_id): (String, String) = serde_json::from_value(request.params)
+                .map_err(|_| {
                     HostFailure::new("request-parameters", "Invalid host request parameters")
                 })?;
             backend.authorize_account_presented(&user_id)?;
             return serde_json::to_value(
                 backend
-                    .usage_requests_presented(&user_id, cursor, limit)
+                    .delete_api_key_caps_presented(&user_id, api_key_id)
+                    .await?,
+            )
+            .map_err(|_| HostFailure::new("response-encoding", "Could not encode host response"));
+        }
+        "usage_requests" => {
+            let (user_id, cursor, limit, api_key_id): (
+                String,
+                Option<String>,
+                u32,
+                Option<String>,
+            ) = serde_json::from_value(request.params).map_err(|_| {
+                HostFailure::new("request-parameters", "Invalid host request parameters")
+            })?;
+            backend.authorize_account_presented(&user_id)?;
+            return serde_json::to_value(
+                backend
+                    .usage_requests_presented(&user_id, cursor, limit, api_key_id)
                     .await?,
             )
             .map_err(|_| HostFailure::new("response-encoding", "Could not encode host response"));

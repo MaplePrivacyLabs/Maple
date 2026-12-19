@@ -75,8 +75,110 @@ impl SettingsScreen {
                 })
                 .child(self.daily_chart(data, range, cx))
                 .child(self.models_table(range))
+                .when_some(
+                    self.usage
+                        .summary
+                        .as_ref()
+                        .filter(|s| !s.api_keys.is_empty()),
+                    |body, summary| body.child(self.api_keys_table(&summary.api_keys, cx)),
+                )
                 .child(self.apps_list(range)),
         )
+    }
+
+    fn api_keys_table(&self, rows: &[UsageApiKeySummary], cx: &mut Context<Self>) -> Div {
+        let total: f64 = rows.iter().map(|r| r.credits).sum();
+        let peak = rows.iter().map(|r| r.credits).fold(0.0, f64::max);
+        let selected_id = self.usage.selected_api_key_id.as_deref();
+        let mut list: Vec<gpui::AnyElement> = vec![
+            table_row([
+                (Column::Name, header_cell("API key".into())),
+                (Column::Number, header_cell("Requests".into())),
+                (Column::Number, header_cell("Tokens".into())),
+                (Column::Number, header_cell("Spend".into())),
+                (Column::Share, header_cell("Share".into())),
+            ])
+            .into_any_element(),
+        ];
+        list.extend(rows.iter().enumerate().map(|(index, row)| {
+            let label = resolve_api_key_label(&row.api_key_id, &self.usage.api_key_labels);
+            let is_selected = selected_id == Some(row.api_key_id.as_str());
+            let next_filter = if is_selected {
+                None
+            } else {
+                Some(row.api_key_id.clone())
+            };
+            let tokens = row.uncached_input_tokens + row.cached_input_tokens + row.output_tokens;
+            let spend = format!(
+                "{} ({})",
+                fmt_count(row.credits),
+                format_usd_from_credits(row.credits.round() as i64, 1_000)
+            );
+            let name = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .child(chart::swatch(palette::origin(Origin::Api), px(10.)))
+                .child(
+                    div()
+                        .truncate()
+                        .text_color(gpui::rgb(if is_selected {
+                            theme::accent()
+                        } else {
+                            theme::text_primary()
+                        }))
+                        .child(if is_selected {
+                            format!("{label} · Filtered")
+                        } else {
+                            label
+                        }),
+                );
+            div()
+                .id(("usage-api-key-row", index))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.choose_usage_api_key(next_filter.clone(), cx);
+                }))
+                .child(table_row([
+                    (Column::Name, name.into_any_element()),
+                    (Column::Number, number_cell(fmt_count(row.requests as f64))),
+                    (Column::Number, number_cell(fmt_compact(tokens as f64))),
+                    (Column::Number, number_cell(spend)),
+                    (
+                        Column::Share,
+                        share_cell(row.credits, peak, total, palette::origin(Origin::Api)),
+                    ),
+                ]))
+                .into_any_element()
+        }));
+
+        let heading_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(card_heading(
+                "By API key".into(),
+                "Select an API key to filter charts and recent requests.".into(),
+            ))
+            .when(selected_id.is_some(), |row| {
+                row.child(
+                    widgets::secondary_button("usage-clear-api-key-filter")
+                        .py_1()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.choose_usage_api_key(None, cx);
+                        }))
+                        .child("Show all usage"),
+                )
+            });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(heading_row)
+            .child(widgets::card_stack(list))
     }
 
     pub(super) fn range_picker(

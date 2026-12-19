@@ -133,13 +133,21 @@ impl SettingsScreen {
         rows.extend(requests.rows.iter().zip(&requests.times).enumerate().map(
             |(index, (request, time))| {
                 let origin = Origin::of(&request.source, request.client_app.as_deref());
-                let source: SharedString = match origin {
-                    Origin::Api => tr("settings-usage-source-api-key"),
-                    origin if request.source == "api" => self.messages.get(
-                        "settings-usage-source-with-key",
-                        [("app", origin_name(origin).to_string().into())],
-                    ),
-                    origin => origin_name(origin),
+                let source: SharedString = if let Some(key_id) = request.api_key_id.as_deref() {
+                    let key_label = resolve_api_key_label(key_id, &self.usage.api_key_labels);
+                    match origin {
+                        Origin::Api => format!("API key · {key_label}").into(),
+                        app => format!("{} · {key_label}", origin_name(app)).into(),
+                    }
+                } else {
+                    match origin {
+                        Origin::Api => tr("settings-usage-source-api-key"),
+                        origin if request.source == "api" => self.messages.get(
+                            "settings-usage-source-with-key",
+                            [("app", origin_name(origin).to_string().into())],
+                        ),
+                        origin => origin_name(origin),
+                    }
                 };
                 let label = model::model_label(&request.model, &requests.labels);
                 let extra = request.pool == "extra" && kind == PlanKind::Credits;

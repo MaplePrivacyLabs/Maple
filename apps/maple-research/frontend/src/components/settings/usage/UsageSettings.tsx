@@ -5,6 +5,7 @@ import { getBillingService } from "@/billing/billingService";
 import { planDisplayName } from "@/billing/plan";
 import type { UsageRange } from "@/billing/usageApi";
 import { useUsageSummary } from "@/billing/useUsage";
+import { buildApiKeyLabelMap, useApiKeys } from "@/components/settings/api/useApiKeys";
 import { SettingsPage, SettingsSection } from "@/components/settings/SettingsPage";
 import { useBillingState } from "@/state/useLocalState";
 import type { TeamStatus } from "@/types/team";
@@ -36,6 +37,7 @@ export function UsageSettings() {
   const { billingStatus, setBillingStatus } = useBillingState();
   const [tz] = useState(browserTimeZone);
   const [range, setRange] = useState<UsageRange>("last_30_days");
+  const [selectedApiKeyId, setSelectedApiKeyId] = useState<string | null>(null);
   const [selectedMetric, setMetric] = useState<Metric | null>(null);
   const [split, setSplit] = useState<Split>("model");
 
@@ -55,8 +57,22 @@ export function UsageSettings() {
 
   const usage = useUsageSummary(
     accountId,
-    { range, tz, periodStart: planWindow?.start, periodEnd: planWindow?.end },
+    {
+      range,
+      tz,
+      periodStart: planWindow?.start,
+      periodEnd: planWindow?.end,
+      apiKeyId: selectedApiKeyId ?? undefined
+    },
     { enabled: !!status }
+  );
+  const apiKeysQuery = useApiKeys({
+    includeRevoked: true,
+    enabled: !!status && kind !== "free"
+  });
+  const apiKeyLabels = useMemo(
+    () => buildApiKeyLabelMap(apiKeysQuery.data ?? []),
+    [apiKeysQuery.data]
   );
   // The Free limit counts UTC days, so its chart needs UTC buckets. When the
   // viewer is on UTC this is the same query as above.
@@ -173,6 +189,9 @@ export function UsageSettings() {
         kind={kind}
         range={range}
         onRangeChange={setRange}
+        selectedApiKeyId={selectedApiKeyId}
+        onApiKeyChange={setSelectedApiKeyId}
+        apiKeyLabels={apiKeyLabels}
         usage={{
           data: usage.data,
           isError: usage.isError,
@@ -190,7 +209,14 @@ export function UsageSettings() {
       {kind !== "free" && usage.data && (
         <LastTwelveMonths months={usage.data.months} currentMonth={today.slice(0, 7)} />
       )}
-      <RecentRequests accountId={accountId} kind={kind} tz={tz} modelColors={chart.modelColors} />
+      <RecentRequests
+        accountId={accountId}
+        kind={kind}
+        tz={tz}
+        modelColors={chart.modelColors}
+        apiKeyId={selectedApiKeyId ?? undefined}
+        apiKeyLabels={apiKeyLabels}
+      />
       <PricingTable usedModels={usedModels} />
       <AboutNumbers
         kind={kind}

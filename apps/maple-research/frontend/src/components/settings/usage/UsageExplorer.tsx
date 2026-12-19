@@ -1,5 +1,7 @@
 import { useMemo } from "react";
-import type { UsageRange, UsageResponse } from "@/billing/usageApi";
+import { formatUsdFromCredits } from "@/billing/apiKeyBillingApi";
+import type { UsageApiKeySummary, UsageRange, UsageResponse } from "@/billing/usageApi";
+import { resolveApiKeyLabel, type ApiKeyLabelInfo } from "@/components/settings/api/useApiKeys";
 import { SettingsSection } from "@/components/settings/SettingsPage";
 import {
   Select,
@@ -467,10 +469,158 @@ function ModelTable({
   );
 }
 
+function ApiKeyFilterSelect({
+  value,
+  onChange,
+  apiKeys,
+  labels
+}: {
+  value: string | null;
+  onChange: (value: string | null) => void;
+  apiKeys: UsageApiKeySummary[];
+  labels: Map<string, ApiKeyLabelInfo>;
+}) {
+  const options = useMemo(() => {
+    const ids = new Set<string>();
+    const list: Array<{ id: string; label: string; revoked: boolean }> = [];
+    for (const row of apiKeys) {
+      ids.add(row.api_key_id);
+      const info = resolveApiKeyLabel(row.api_key_id, labels);
+      list.push({ id: row.api_key_id, label: info.displayLabel, revoked: info.revoked });
+    }
+    for (const [id, info] of labels.entries()) {
+      if (!ids.has(id) && !info.revoked) {
+        ids.add(id);
+        list.push({ id, label: info.displayLabel, revoked: false });
+      }
+    }
+    if (value && !ids.has(value)) {
+      const info = resolveApiKeyLabel(value, labels);
+      list.unshift({ id: value, label: info.displayLabel, revoked: info.revoked });
+    }
+    return list;
+  }, [apiKeys, labels, value]);
+
+  if (options.length === 0) return null;
+
+  return (
+    <Select value={value ?? "__all__"} onValueChange={(v) => onChange(v === "__all__" ? null : v)}>
+      <SelectTrigger className="h-9 w-[13.5rem] bg-card text-sm" aria-label="Filter by API key">
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        <SelectItem value="__all__">All usage</SelectItem>
+        <SelectSeparator />
+        <SelectGroup>
+          <SelectLabel className="text-xs text-muted-foreground">API keys</SelectLabel>
+          {options.map((opt) => (
+            <SelectItem key={opt.id} value={opt.id}>
+              {opt.label}
+            </SelectItem>
+          ))}
+        </SelectGroup>
+      </SelectContent>
+    </Select>
+  );
+}
+
+function ApiKeyTable({
+  rows,
+  labels,
+  selectedApiKeyId,
+  onSelect
+}: {
+  rows: UsageApiKeySummary[];
+  labels: Map<string, ApiKeyLabelInfo>;
+  selectedApiKeyId: string | null;
+  onSelect: (apiKeyId: string | null) => void;
+}) {
+  if (rows.length === 0) return null;
+  const totalCredits = rows.reduce((sum, r) => sum + r.credits, 0);
+  const maxCredits = rows.reduce((max, r) => Math.max(max, r.credits), 0);
+
+  return (
+    <SettingsSection>
+      <SectionHeader
+        title="By API key"
+        description="Billed usage attributed to each API key in this range. Select a key to filter charts and recent requests."
+      />
+      <div className="-mx-4 overflow-x-auto sm:-mx-6">
+        <table className="w-full min-w-[40rem] text-sm">
+          <thead>
+            <tr className="border-b text-left text-xs text-muted-foreground">
+              <th className="px-4 pb-2 font-medium sm:pl-6">API key</th>
+              <th className="px-3 pb-2 text-right font-medium">Requests</th>
+              <th className="px-3 pb-2 text-right font-medium">Tokens</th>
+              <th className="px-3 pb-2 text-right font-medium">Spend</th>
+              <th className="w-40 px-4 pb-2 font-medium sm:pr-6">Share</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row) => {
+              const info = resolveApiKeyLabel(row.api_key_id, labels);
+              const selected = selectedApiKeyId === row.api_key_id;
+              const tokens =
+                row.uncached_input_tokens + row.cached_input_tokens + row.output_tokens;
+              return (
+                <tr
+                  key={row.api_key_id}
+                  onClick={() => onSelect(selected ? null : row.api_key_id)}
+                  className={cn(
+                    "cursor-pointer border-b border-border/50 transition-colors last:border-0 hover:bg-muted/40",
+                    selected && "bg-primary/5"
+                  )}
+                >
+                  <td className="px-4 py-2.5 sm:pl-6">
+                    <span className="inline-flex items-center gap-2 font-medium">
+                      <Swatch color={ORIGIN_COLOR.api} />
+                      <span>{info.displayLabel}</span>
+                      {selected && (
+                        <span className="rounded-full bg-primary/15 px-1.5 py-0.5 text-[10px] font-medium text-primary">
+                          Filtered
+                        </span>
+                      )}
+                    </span>
+                  </td>
+                  <td className="px-3 py-2.5 text-right tabular-nums text-muted-foreground">
+                    {fmt(row.requests)}
+                  </td>
+                  <td className="px-3 py-2.5 text-right tabular-nums text-muted-foreground">
+                    {fmtCompact(tokens)}
+                  </td>
+                  <td className="px-3 py-2.5 text-right tabular-nums">
+                    <span className="font-medium">{fmt(row.credits)}</span>
+                    <span className="ml-1.5 text-xs text-muted-foreground">
+                      ({formatUsdFromCredits(row.credits)})
+                    </span>
+                  </td>
+                  <td className="px-4 py-2.5 sm:pr-6">
+                    <div className="flex items-center gap-2">
+                      <div className="flex-1">
+                        <ShareBar value={row.credits} max={maxCredits} color={ORIGIN_COLOR.api} />
+                      </div>
+                      <span className="w-9 text-right text-xs tabular-nums text-muted-foreground">
+                        {fmtPct(row.credits, totalCredits)}
+                      </span>
+                    </div>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </SettingsSection>
+  );
+}
+
 export function UsageExplorer({
   kind,
   range,
   onRangeChange,
+  selectedApiKeyId,
+  onApiKeyChange,
+  apiKeyLabels,
   usage,
   today,
   periodStartDate,
@@ -483,6 +633,9 @@ export function UsageExplorer({
   kind: UsagePlanKind;
   range: UsageRange;
   onRangeChange: (range: UsageRange) => void;
+  selectedApiKeyId: string | null;
+  onApiKeyChange: (apiKeyId: string | null) => void;
+  apiKeyLabels: Map<string, ApiKeyLabelInfo>;
   usage: UsageState;
   today: string;
   periodStartDate: string | null;
@@ -495,15 +648,30 @@ export function UsageExplorer({
   const label = rangeLabel(range, today);
   const data = usage.data;
   const summary = useMemo(() => (data ? summarizeDays(data.days, data.models) : null), [data]);
+  const selectedKeyLabel = selectedApiKeyId
+    ? resolveApiKeyLabel(selectedApiKeyId, apiKeyLabels).displayLabel
+    : null;
 
   return (
     <>
       <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
         <div>
           <h2 className="text-base font-semibold">Usage in this range</h2>
-          <p className="mt-0.5 text-sm text-muted-foreground">{label}</p>
+          <p className="mt-0.5 text-sm text-muted-foreground">
+            {selectedKeyLabel ? `${label} · Filtered to ${selectedKeyLabel}` : label}
+          </p>
         </div>
-        <RangeSelect value={range} onChange={onRangeChange} today={today} />
+        <div className="flex flex-wrap items-center gap-2">
+          {kind !== "free" && (
+            <ApiKeyFilterSelect
+              value={selectedApiKeyId}
+              onChange={onApiKeyChange}
+              apiKeys={data?.api_keys ?? []}
+              labels={apiKeyLabels}
+            />
+          )}
+          <RangeSelect value={range} onChange={onRangeChange} today={today} />
+        </div>
       </div>
 
       {data && summary ? (
@@ -525,6 +693,14 @@ export function UsageExplorer({
             setSplit={setSplit}
           />
           <ModelTable summary={summary} free={kind === "free"} modelColors={chart.modelColors} />
+          {kind !== "free" && (
+            <ApiKeyTable
+              rows={data.api_keys}
+              labels={apiKeyLabels}
+              selectedApiKeyId={selectedApiKeyId}
+              onSelect={onApiKeyChange}
+            />
+          )}
         </div>
       ) : usage.isError ? (
         <ErrorBlock message="Couldn't load usage for this range." onRetry={usage.refetch} />

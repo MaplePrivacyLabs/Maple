@@ -113,6 +113,27 @@ pub struct UsageRangeInfo {
     pub end_date: String,
 }
 
+/// Per-API-key usage summary inside `GET /v1/maple/usage`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageApiKeySummary {
+    #[serde(default)]
+    pub api_key_id: String,
+    #[serde(default)]
+    pub requests: u64,
+    #[serde(default)]
+    pub uncached_input_tokens: u64,
+    #[serde(default)]
+    pub cached_input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub credits: f64,
+    #[serde(default)]
+    pub plan_credits: f64,
+    #[serde(default)]
+    pub extra_credits: f64,
+}
+
 /// `GET /v1/maple/usage`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UsageSummary {
@@ -124,6 +145,8 @@ pub struct UsageSummary {
     pub days: Vec<UsageDayRow>,
     #[serde(default)]
     pub months: Vec<UsageMonthRow>,
+    #[serde(default)]
+    pub api_keys: Vec<UsageApiKeySummary>,
     #[serde(default)]
     pub current_period: Option<UsageCurrentPeriod>,
 }
@@ -141,6 +164,9 @@ pub struct UsageQuery {
     pub period_start: Option<String>,
     #[serde(default)]
     pub period_end: Option<String>,
+    /// Optional OpenSecret API key `public_id` filter.
+    #[serde(default)]
+    pub api_key_id: Option<String>,
 }
 
 /// One request from `GET /v1/maple/usage/requests`.
@@ -156,6 +182,8 @@ pub struct UsageRequest {
     #[serde(default)]
     pub client_app: Option<String>,
     #[serde(default)]
+    pub api_key_id: Option<String>,
+    #[serde(default)]
     pub pool: String,
     #[serde(default)]
     pub uncached_input_tokens: u64,
@@ -166,6 +194,84 @@ pub struct UsageRequest {
     pub output_tokens: u64,
     #[serde(default)]
     pub credits: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiKeyBillingWindow {
+    #[serde(default)]
+    pub month_start: String,
+    #[serde(default)]
+    pub month_end: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiKeySpend {
+    #[serde(default)]
+    pub total_credits: i64,
+    #[serde(default)]
+    pub monthly_credits: i64,
+    #[serde(default)]
+    pub total_requests: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiKeyCaps {
+    #[serde(default)]
+    pub total_credits: Option<i64>,
+    #[serde(default)]
+    pub monthly_credits: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiKeyBillingItem {
+    #[serde(default)]
+    pub api_key_id: String,
+    #[serde(default)]
+    pub last_used_at: Option<String>,
+    #[serde(default)]
+    pub spend: ApiKeySpend,
+    #[serde(default)]
+    pub caps: ApiKeyCaps,
+    #[serde(default)]
+    pub cap_exceeded_reason: Option<String>,
+}
+
+/// `GET /v1/maple/api-keys`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiKeyBillingList {
+    #[serde(default = "default_credits_per_usd_u32")]
+    pub credits_per_usd: u32,
+    #[serde(default)]
+    pub window: ApiKeyBillingWindow,
+    #[serde(default)]
+    pub api_keys: Vec<ApiKeyBillingItem>,
+}
+
+impl Default for ApiKeyBillingList {
+    fn default() -> Self {
+        Self {
+            credits_per_usd: default_credits_per_usd_u32(),
+            window: ApiKeyBillingWindow::default(),
+            api_keys: Vec::new(),
+        }
+    }
+}
+
+/// `PUT /v1/maple/api-keys/:api_key_id/caps`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateApiKeyCapsRequest {
+    pub total_credits: Option<i64>,
+    pub monthly_credits: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeleteApiKeyCapsResponse {
+    #[serde(default)]
+    _success: bool,
+}
+
+fn default_credits_per_usd_u32() -> u32 {
+    1_000
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -235,10 +341,46 @@ impl BillingClient {
         token: &str,
         cursor: Option<&str>,
         limit: u32,
+        api_key_id: Option<&str>,
     ) -> Result<UsageRequestsPage, BillingError> {
-        let url = self.usage_requests_url(cursor, limit)?;
+        let url = self.usage_requests_url(cursor, limit, api_key_id)?;
         self.send("recent requests", self.http.get(url).bearer_auth(token))
             .await
+    }
+
+    /// Per-API-key spend totals, last-used timestamps, and configured spend caps.
+    pub async fn api_key_billing(&self, token: &str) -> Result<ApiKeyBillingList, BillingError> {
+        let url = self.endpoint("/v1/maple/api-keys")?;
+        self.send("API key billing", self.http.get(url).bearer_auth(token))
+            .await
+    }
+
+    /// Set or update spend caps for an API key (`0` pauses immediately, `None` uncapped).
+    pub async fn update_api_key_caps(
+        &self,
+        token: &str,
+        api_key_id: &str,
+        caps: &UpdateApiKeyCapsRequest,
+    ) -> Result<ApiKeyBillingItem, BillingError> {
+        let url = self.api_key_caps_url(api_key_id)?;
+        self.send(
+            "API key limits",
+            self.http.put(url).bearer_auth(token).json(caps),
+        )
+        .await
+    }
+
+    /// Remove all spend caps for an API key while preserving usage history.
+    pub async fn delete_api_key_caps(
+        &self,
+        token: &str,
+        api_key_id: &str,
+    ) -> Result<(), BillingError> {
+        let url = self.api_key_caps_url(api_key_id)?;
+        let _: DeleteApiKeyCapsResponse = self
+            .send("API key limits", self.http.delete(url).bearer_auth(token))
+            .await?;
+        Ok(())
     }
 
     /// Current model prices. No token: the route is public.
@@ -252,6 +394,15 @@ impl BillingClient {
             .map_err(|error| BillingError::Other(format!("invalid billing URL: {error}")))
     }
 
+    fn api_key_caps_url(&self, api_key_id: &str) -> Result<reqwest::Url, BillingError> {
+        let mut url = self.endpoint("/v1/maple/api-keys")?;
+        url.path_segments_mut()
+            .map_err(|()| BillingError::Other("billing URL cannot be a base".into()))?
+            .push(api_key_id)
+            .push("caps");
+        Ok(url)
+    }
+
     fn usage_url(&self, query: &UsageQuery) -> Result<reqwest::Url, BillingError> {
         let mut url = self.endpoint("/v1/maple/usage")?;
         {
@@ -262,6 +413,9 @@ impl BillingClient {
                 pairs.append_pair("period_start", start);
                 pairs.append_pair("period_end", end);
             }
+            if let Some(api_key_id) = &query.api_key_id {
+                pairs.append_pair("api_key_id", api_key_id);
+            }
         }
         Ok(url)
     }
@@ -270,6 +424,7 @@ impl BillingClient {
         &self,
         cursor: Option<&str>,
         limit: u32,
+        api_key_id: Option<&str>,
     ) -> Result<reqwest::Url, BillingError> {
         let mut url = self.endpoint("/v1/maple/usage/requests")?;
         {
@@ -277,6 +432,9 @@ impl BillingClient {
             pairs.append_pair("limit", &limit.to_string());
             if let Some(cursor) = cursor {
                 pairs.append_pair("cursor", cursor);
+            }
+            if let Some(api_key_id) = api_key_id {
+                pairs.append_pair("api_key_id", api_key_id);
             }
         }
         Ok(url)
@@ -298,17 +456,20 @@ mod tests {
             tz: "America/Chicago".into(),
             period_start: Some("2026-09-01T00:00:00Z".into()),
             period_end: None,
+            api_key_id: None,
         };
         assert_eq!(
             client().usage_url(&query).unwrap().as_str(),
             "https://billing.example/v1/maple/usage?range=month%3A2026-09&tz=America%2FChicago"
         );
         query.period_end = Some("2026-10-01T00:00:00Z".into());
+        query.api_key_id = Some("0b9d6c3e-5f0a-4d43-9a39-2f7c41d1c0aa".into());
         assert_eq!(
             client().usage_url(&query).unwrap().query(),
             Some(
                 "range=month%3A2026-09&tz=America%2FChicago\
-                 &period_start=2026-09-01T00%3A00%3A00Z&period_end=2026-10-01T00%3A00%3A00Z"
+                 &period_start=2026-09-01T00%3A00%3A00Z&period_end=2026-10-01T00%3A00%3A00Z\
+                 &api_key_id=0b9d6c3e-5f0a-4d43-9a39-2f7c41d1c0aa"
             )
         );
     }
@@ -316,15 +477,19 @@ mod tests {
     #[test]
     fn requests_query_carries_the_cursor_only_after_the_first_page() {
         assert_eq!(
-            client().usage_requests_url(None, 10).unwrap().query(),
+            client().usage_requests_url(None, 10, None).unwrap().query(),
             Some("limit=10")
         );
         assert_eq!(
             client()
-                .usage_requests_url(Some("abc+/="), 50)
+                .usage_requests_url(
+                    Some("abc+/="),
+                    50,
+                    Some("0b9d6c3e-5f0a-4d43-9a39-2f7c41d1c0aa")
+                )
                 .unwrap()
                 .query(),
-            Some("limit=50&cursor=abc%2B%2F%3D")
+            Some("limit=50&cursor=abc%2B%2F%3D&api_key_id=0b9d6c3e-5f0a-4d43-9a39-2f7c41d1c0aa")
         );
     }
 

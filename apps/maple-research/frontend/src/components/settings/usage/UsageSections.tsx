@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import type { UsageModelLabels, UsageMonthRow } from "@/billing/usageApi";
 import { useUsagePrices, useUsageRequests } from "@/billing/useUsage";
+import { resolveApiKeyLabel, type ApiKeyLabelInfo } from "@/components/settings/api/useApiKeys";
 import { SettingsSection } from "@/components/settings/SettingsPage";
 import { Button } from "@/components/ui/button";
 import { Legend, StackedBars, Swatch, type StackDatum } from "./charts";
@@ -44,14 +45,18 @@ export function RecentRequests({
   accountId,
   kind,
   tz,
-  modelColors
+  modelColors,
+  apiKeyId,
+  apiKeyLabels
 }: {
   accountId: string;
   kind: UsagePlanKind;
   tz: string;
   modelColors: ModelColors;
+  apiKeyId?: string;
+  apiKeyLabels?: Map<string, ApiKeyLabelInfo>;
 }) {
-  const query = useUsageRequests(accountId);
+  const query = useUsageRequests(accountId, apiKeyId);
   const free = kind === "free";
   const showPool = kind === "credits";
   const pages = query.data?.pages;
@@ -61,12 +66,18 @@ export function RecentRequests({
   );
   const rows = useMemo(() => (pages ?? []).flatMap((p) => p.requests), [pages]);
   const now = new Date();
+  const filteredKeyLabel =
+    apiKeyId && apiKeyLabels ? resolveApiKeyLabel(apiKeyId, apiKeyLabels).displayLabel : null;
 
   return (
     <SettingsSection>
       <SectionHeader
         title="Recent requests"
-        description="Every request your account made, newest first."
+        description={
+          filteredKeyLabel
+            ? `Requests made with ${filteredKeyLabel}, newest first.`
+            : "Every request your account made, newest first."
+        }
       />
       {query.isPending ? (
         <LoadingBlock label="Loading requests..." />
@@ -113,7 +124,9 @@ export function RecentRequests({
                             color={ORIGIN_COLOR[usageOrigin(r)]}
                             className="h-2 w-2 rounded-full"
                           />
-                          {requestOriginLabel(r)}
+                          {r.api_key_id && apiKeyLabels
+                            ? `${r.client_app ? `${ORIGIN_LABEL[usageOrigin(r)]} · ` : "API key · "}${resolveApiKeyLabel(r.api_key_id, apiKeyLabels).displayLabel}`
+                            : requestOriginLabel(r)}
                         </span>
                       </td>
                     )}
