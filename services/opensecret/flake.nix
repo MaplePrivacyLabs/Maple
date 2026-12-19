@@ -350,6 +350,13 @@
           # Keep the unused AF_ALG AEAD socket adapter disabled. This does not
           # affect OpenSecret's userspace AEAD implementations.
           CRYPTO_USER_API_AEAD = no;
+          # Keep the unused kernel TLS (kTLS) stack and its NVMe-over-TCP
+          # selectors disabled (defense-in-depth for CVE-2026-145930 / Dirty
+          # Wrap). OpenSecret uses userspace TLS over AF_VSOCK.
+          TLS = pkgs.lib.mkForce no;
+          TLS_DEVICE = pkgs.lib.mkForce unset;
+          NVME_TCP_TLS = pkgs.lib.mkForce no;
+          NVME_TARGET_TCP_TLS = pkgs.lib.mkForce no;
         };
         unverifiedCustomKernel = pkgs.linux_6_12.override {
           argsOverride = {
@@ -391,7 +398,11 @@
             && kernelStructuredExtraConfig.VSOCKETS == pkgs.lib.kernel.yes
             && kernelStructuredExtraConfig.VIRTIO_VSOCKETS == pkgs.lib.kernel.yes
             && kernelStructuredExtraConfig.CRYPTO_USER_API_AEAD == pkgs.lib.kernel.no
-          ) "The enclave kernel's required NSM, hwrng, virtio, vsock, networking, or AEAD configuration changed";
+            && kernelStructuredExtraConfig.TLS == pkgs.lib.mkForce pkgs.lib.kernel.no
+            && kernelStructuredExtraConfig.TLS_DEVICE == pkgs.lib.mkForce pkgs.lib.kernel.unset
+            && kernelStructuredExtraConfig.NVME_TCP_TLS == pkgs.lib.mkForce pkgs.lib.kernel.no
+            && kernelStructuredExtraConfig.NVME_TARGET_TCP_TLS == pkgs.lib.mkForce pkgs.lib.kernel.no
+          ) "The enclave kernel's required NSM, hwrng, virtio, vsock, networking, AEAD, or kTLS configuration changed";
           unverifiedCustomKernel;
 
         kernelSourcePin = pkgs.runCommand "opensecret-kernel-source-pin-${kernelUpstream.version}"
@@ -467,6 +478,18 @@
             grep -Fqx 'CONFIG_NSM=y' "$config"
             grep -Fqx 'CONFIG_MHP_DEFAULT_ONLINE_TYPE_ONLINE_AUTO=y' "$config"
             grep -Fqx '# CONFIG_CRYPTO_USER_API_AEAD is not set' "$config"
+            grep -Fqx '# CONFIG_TLS is not set' "$config"
+            grep -Fqx '# CONFIG_NVME_TCP_TLS is not set' "$config"
+            grep -Fqx '# CONFIG_NVME_TARGET_TCP_TLS is not set' "$config"
+            if grep -Fq 'CONFIG_TLS_DEVICE=' "$config"; then
+              echo "CONFIG_TLS_DEVICE must remain unset" >&2
+              exit 1
+            fi
+            printf '%s\n' '${enclaveKernelCmdline}' | grep -Eq '(^| )nomodule( |$)'
+            if printf '%s\n' '${enclaveKernelCmdline}' | grep -Eq '(^| )nomodules( |$)'; then
+              echo "enclaveKernelCmdline must not contain nomodules" >&2
+              exit 1
+            fi
 
             {
               echo 'branch=${kernelUpstream.branch}'
@@ -528,10 +551,12 @@
           ];
         };
 
-        # Preserve the currently deployed Nitro boot behavior explicitly. A
-        # trust-policy experiment belongs in its own held draft PR.
+        # Preserve the currently deployed Nitro boot behavior explicitly (except
+        # fixing `nomodules` -> `nomodule`, the parameter Linux actually parses
+        # in kernel/module/main.c). A trust-policy experiment belongs in its own
+        # held draft PR.
         enclaveKernelCmdline =
-          "reboot=k panic=30 pci=off nomodules console=ttyS0 random.trust_cpu=on root=/dev/ram0";
+          "reboot=k panic=30 pci=off nomodule console=ttyS0 random.trust_cpu=on root=/dev/ram0";
 
         # Function to create EIF with specific APP_MODE
         mkEif = { appMode, opensecretPkg ? opensecret, nameSuffix ? "" }: nitro.buildEif {
