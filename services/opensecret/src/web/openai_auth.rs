@@ -3,6 +3,7 @@ use crate::jwt::{
     validate_access_token_for_auth_with_iat, verify_durable_user_session, AuthContext,
     TRANSPORT_V2_MANAGED_HOST_ACCESS, TRANSPORT_V2_USER_ACCESS,
 };
+use crate::transport_v2::account::{AccountAuth, AccountDiagnostic};
 use crate::transport_v2::envelope::{Credential, CredentialKind};
 use crate::web::encryption_middleware::TransportSession;
 use crate::ApiError;
@@ -62,6 +63,8 @@ pub async fn validate_openai_auth(
                         if !data.allows_project(user.project_id) {
                             return ApiError::Unauthorized.into_response();
                         }
+                        AccountDiagnostic::from_extensions(req.extensions())
+                            .authenticated(&user, AccountAuth::ApiKey);
                         req.extensions_mut().insert(user);
                         req.extensions_mut().insert(AuthMethod::ApiKey);
                         return next.run(req).await;
@@ -99,6 +102,8 @@ pub async fn validate_openai_auth(
         return match authenticate_managed_host_access_token(&data, token).await {
             Ok((user, managed_host)) => {
                 req.extensions_mut().insert(managed_host);
+                AccountDiagnostic::from_extensions(req.extensions())
+                    .authenticated(&user, AccountAuth::ManagedHost);
                 req.extensions_mut().insert(user);
                 req.extensions_mut().insert(AuthMethod::ManagedWorkHost);
                 next.run(req).await
@@ -153,6 +158,7 @@ pub async fn validate_openai_auth(
         req.extensions_mut().insert(durable_session);
     }
     req.extensions_mut().insert(auth_context);
+    AccountDiagnostic::from_extensions(req.extensions()).authenticated(&user, AccountAuth::Jwt);
     req.extensions_mut().insert(user);
     req.extensions_mut().insert(AuthMethod::Jwt);
     next.run(req).await

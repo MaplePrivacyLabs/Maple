@@ -17,6 +17,7 @@ use crate::{
     models::{auth_sessions::UserSessionIssuanceGuard, users::User},
     provider_cache::CacheNamespaceRoot,
     transport_v2::{
+        account::{AccountAuth, AccountDiagnostic},
         crypto::SessionId,
         envelope::{Credential, RequestId},
     },
@@ -101,7 +102,7 @@ async fn create_native_handoff_grant(
 
 async fn redeem_native_handoff(
     State(app_state): State<Arc<AppState>>,
-    headers: HeaderMap,
+    (headers, account): (HeaderMap, AccountDiagnostic),
     Extension(session): Extension<TransportSession>,
     Extension(request_id): Extension<RequestId>,
     credential: Option<Extension<Credential>>,
@@ -136,6 +137,7 @@ async fn redeem_native_handoff(
             issued_at,
         },
     )?;
+    account.authenticated(&user, AccountAuth::NativeHandoff);
     encrypt_response(
         &app_state,
         &session,

@@ -412,6 +412,10 @@ any future credential changes through a reviewed enclave release.
   prompts, reasoning, decrypted bodies, response deltas, provider bodies, or
   other sensitive user content. Safe metadata must be bounded and allowlisted;
   `trace` is not a private channel.
+- [Account diagnostics](transport-v2-diagnostics.md#authenticated-account-events)
+  permit the authenticated local user UUID on one dedicated INFO event per logical
+  operation. Bind only after validation succeeds. Keep identities out of ordinary
+  transport events, aggregate dimensions and transport sessions.
 - Preserve capacity, expiry, one-use/lease, cleanup, cancellation, and failure
   behavior at unauthenticated, cryptographic, streaming, and external-service
   boundaries.

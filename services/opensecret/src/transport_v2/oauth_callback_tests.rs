@@ -511,7 +511,10 @@ async fn oauth_callback_completion_case(provider: &str) {
         "client_id": project.client_id,
         "redirect_url": selected,
     });
-    let (status, initiation) = request(1, initiate_target.clone(), initiate_payload.clone()).await;
+    let ((status, initiation), logs) = crate::log_redaction::capture_info_logs(
+        request(1, initiate_target.clone(), initiate_payload.clone()),
+    ).await;
+    assert!(!logs.contains("opensecret.transport_v2.account:"));
     assert_eq!(status, 200);
     let authorization = url::Url::parse(initiation["auth_url"].as_str().unwrap()).unwrap();
     let query: std::collections::HashMap<_, _> = authorization.query_pairs().collect();
@@ -548,7 +551,14 @@ async fn oauth_callback_completion_case(provider: &str) {
         "{provider} callback must be refused from another session"
     );
     assert!(mock.token_requests.lock().unwrap().is_empty());
-    let (status, response) = request(3, callback_target.clone(), callback_payload.clone()).await;
+    let ((status, response), logs) = crate::log_redaction::capture_info_logs(
+        request(3, callback_target.clone(), callback_payload.clone()),
+    ).await;
+    let mut events = logs.lines().filter(|line| line.contains("opensecret.transport_v2.account:"));
+    let event = events.next().expect("successful callback identifies the local account");
+    assert!(event.contains(&format!("user_uuid={}", user.uuid)));
+    assert!(event.contains(r#"auth="oauth""#));
+    assert!(events.next().is_none());
     assert_eq!(status, 200, "{provider} callback must complete after settings change");
     assert_eq!(response["id"], user.uuid.to_string());
     assert_eq!(response["email"], email);
