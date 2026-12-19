@@ -500,11 +500,7 @@ async fn oauth_callback_completion_case(provider: &str) {
     let sessions = Arc::new(SessionStore::new(NonZeroUsize::new(2).unwrap()));
     sessions.insert(Arc::clone(&session.server)).unwrap();
     sessions.insert(Arc::clone(&other_session.server)).unwrap();
-    let gateway = request_router_with_diagnostics(
-        application,
-        sessions,
-        Arc::new(Diagnostics::for_test_with_accounts()),
-    );
+    let gateway = request_router(application, sessions);
     let request = |number, target: String, payload: serde_json::Value| {
         let gateway = &gateway;
         let session = &session;

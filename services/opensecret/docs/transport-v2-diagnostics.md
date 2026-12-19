@@ -113,20 +113,17 @@ enclave's `RUST_LOG` includes the target at `info` (for example
 `opensecret.transport_v2.diagnostics=info`); the default `opensecret=debug`
 also matches it.
 
-## Optional authenticated account events
+## Authenticated account events
 
-Both the V2 and V3 handshakes use this gateway. Only the exact startup value
-`TRANSPORT_V2_ACCOUNT_DIAGNOSTICS=1` enables account attribution. It is off
-by default, including with DEBUG logging. A measured enclave needs an explicit
-export in its entrypoint and a new image to enable it. The supplied entrypoint
-leaves it unset. Remove the export and restart with the updated image to stop
-collection. This does not remove any existing logs.
+Requests following either a V2 or V3 handshake share the same gateway.
+In every environment, [account.rs](../src/transport_v2/account.rs) emits one
+INFO event on `opensecret.transport_v2.account` per authenticated user operation.
+There is no account logging flag. The default enclave log filter includes the
+target. A custom filter can suppress it.
 
-When enabled, [account.rs](../src/transport_v2/account.rs) emits one INFO event
-on `opensecret.transport_v2.account` per authenticated user operation. The target
-must pass the log filter. Events bypass the ordinary sampling and rate limits,
-so plan for volume proportional to authenticated traffic. UUIDs never enter
-ordinary stage events, aggregates, metric dimensions or transport session state.
+Account events bypass the ordinary sampling and rate limits. Plan for volume
+proportional to authenticated traffic. UUIDs never enter ordinary stage events,
+aggregates, metric dimensions or transport session state.
 
 - `kind="authenticated_operation"` carries `user_uuid` from the server's
   authenticated user record. A new dispatch starts empty even on a reused
@@ -206,13 +203,12 @@ fields @timestamp, @message
 ## Privacy and retention
 
 The [security boundary](transport-v2-protocol.md#security-boundary) permits
-account attribution only in the dedicated opt-in event. A persistent UUID
+account attribution only in the dedicated account event. A persistent UUID
 lets the host and log readers link activity across sessions and to account or
-usage records. Treat the output as identifiable. The tracing filter controls
-emission only. Both targets share the host logging path. Before enabling,
-verify restricted access, retention and forwarding for the entire destination,
-including any copies. Leave the option off if those controls are unsuitable.
-The application adds no storage or expiration policy.
+usage records. Treat the output as identifiable. Both targets share the host
+logging path. Review access, retention and forwarding for the entire destination,
+including any copies, before rollout. The application adds no storage or
+expiration policy. Rolling back the image does not erase existing logs.
 
 Never log client addresses, raw targets, path parameters, queries, headers,
 credentials, session or transport request identifiers, email addresses,

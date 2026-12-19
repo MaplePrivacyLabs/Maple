@@ -1954,11 +1954,7 @@ async fn db_sessions_audit_and_revocation_end_to_end() {
     let sessions = Arc::new(SessionStore::new(NonZeroUsize::new(4).unwrap()));
     sessions.insert(Arc::clone(&user_sess.server)).unwrap();
     sessions.insert(Arc::clone(&guest_sess.server)).unwrap();
-    let gateway = request_router_with_diagnostics(
-        application,
-        sessions,
-        Arc::new(Diagnostics::for_test_with_accounts()),
-    );
+    let gateway = request_router(application, sessions);
     let mut seq = 0u32;
     let mut next_rid = || {
         seq += 1;

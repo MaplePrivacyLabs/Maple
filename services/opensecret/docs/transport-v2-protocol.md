@@ -34,12 +34,12 @@ Ordinary events contain an allowlisted logical method, coarse route class, stage
 outcome, bounded failure reason, numeric status or aggregate counts. These events
 remain account-free.
 
-An optional INFO event can also disclose the authenticated local user's UUID and
-authentication method alongside the logical operation class and outcome. It is
-off by default for both handshakes. When enabled, the host and log readers can
-link operations across sessions and to other account records. Attribution applies
-only to the credential verified for that operation. It never establishes a
-session owner or grants access.
+For both handshake versions in all environments, the gateway emits a separate
+INFO event for each authenticated user operation. It includes the authenticated
+local user's UUID and authentication method alongside the operation class and
+outcome. The host and log readers can link operations across sessions and to
+other account records. Attribution applies only to the credential verified for
+that operation. It never establishes a session owner or grants access.
 
 These are explicit logging exceptions to the confidentiality boundary. The
 encrypted wire format is unchanged. Neither target includes the raw target,

@@ -531,8 +531,11 @@ async fn dispatch_request_inner(
         None,
         None,
     );
-    let mut in_flight = DispatchGuard::new(Arc::clone(&state.diagnostics), request_diagnostics);
-    in_flight.attach_account(application_request.extensions_mut());
+    let in_flight = DispatchGuard::new(
+        Arc::clone(&state.diagnostics),
+        request_diagnostics,
+        application_request.extensions_mut(),
+    );
     let response = state
         .application
         .clone()

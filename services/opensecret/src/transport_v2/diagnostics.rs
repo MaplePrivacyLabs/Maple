@@ -8,7 +8,7 @@
 //! target is reduced to one of the allowlisted [`Route`] classes; the query
 //! string, dynamic path segments, headers, bodies, credentials, provider
 //! payloads, user identifiers, session identifiers and transport request IDs
-//! are never recorded here. A separate opt-in account event is defined in
+//! are never recorded here. A separate account event is defined in
 //! [`super::account`]. Before the envelope decrypts there is no trustworthy
 //! route, so those events use [`Route::UNKNOWN`].
 //!
@@ -398,7 +398,6 @@ impl RequestDiagnostics {
 /// Bounded, sampling diagnostics for one gateway instance.
 pub(crate) struct Diagnostics {
     volume: Volume,
-    accounts: bool,
     sampled: AtomicU64,
     window: Counters,
     total: Counters,
@@ -408,18 +407,7 @@ pub(crate) struct Diagnostics {
 
 impl Diagnostics {
     pub(crate) fn from_env() -> Self {
-        Self {
-            accounts: env::var("TRANSPORT_V2_ACCOUNT_DIAGNOSTICS").as_deref() == Ok("1"),
-            ..Self::with_volume(Volume::from_env())
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_test_with_accounts() -> Self {
-        Self {
-            accounts: true,
-            ..Self::for_test()
-        }
+        Self::with_volume(Volume::from_env())
     }
 
     #[cfg(test)]
@@ -434,7 +422,6 @@ impl Diagnostics {
     fn with_volume(volume: Volume) -> Self {
         Self {
             volume,
-            accounts: false,
             sampled: AtomicU64::new(0),
             window: Counters::new(),
             total: Counters::new(),
@@ -613,18 +600,13 @@ impl DispatchGuard {
     pub(crate) fn new(
         diagnostics: std::sync::Arc<Diagnostics>,
         request: RequestDiagnostics,
+        extensions: &mut axum::http::Extensions,
     ) -> Self {
         Self {
             diagnostics,
             request,
-            account: AccountDiagnostic::default(),
+            account: AccountDiagnostic::install(extensions),
             completed: false,
-        }
-    }
-
-    pub(crate) fn attach_account(&mut self, extensions: &mut axum::http::Extensions) {
-        if self.diagnostics.accounts {
-            self.account = AccountDiagnostic::install(extensions);
         }
     }
 
@@ -949,37 +931,66 @@ mod tests {
     }
 
     #[test]
-    fn account_event_is_opt_in_and_requires_an_authenticated_caller() {
+    fn default_filters_include_account_events_in_every_app_mode() {
+        use crate::{default_log_filter, transport_v2::account::AccountAuth, AppMode};
+
+        let user = synthetic_user();
+        let request = RequestDiagnostics::from_envelope("GET", "/v1/models");
+        for mode in [
+            AppMode::Local,
+            AppMode::Dev,
+            AppMode::Preview,
+            AppMode::Prod,
+            AppMode::Custom("test".into()),
+        ] {
+            let captured = Captured::default();
+            let filter = tracing_subscriber::EnvFilter::new(default_log_filter(&mode));
+            let subscriber = tracing_subscriber::registry()
+                .with(filter)
+                .with(captured.clone());
+            tracing::subscriber::with_default(subscriber, || {
+                let mut extensions = axum::http::Extensions::new();
+                let guard =
+                    DispatchGuard::new(Arc::new(Diagnostics::from_env()), request, &mut extensions);
+                AccountDiagnostic::from_extensions(&extensions)
+                    .authenticated(&user, AccountAuth::Jwt);
+                guard.complete(200, &Default::default());
+            });
+            let events = captured.0.lock().unwrap();
+            assert_eq!(events.len(), 1, "{mode}");
+            assert_eq!(events[0]["user_uuid"], user.uuid.to_string(), "{mode}");
+        }
+    }
+
+    #[test]
+    fn account_event_requires_authentication_on_each_dispatch() {
         use crate::transport_v2::account::AccountAuth;
         let (captured, _guard) = capture();
+        let diagnostics = Arc::new(Diagnostics::from_env());
         let request = RequestDiagnostics::from_envelope("POST", "/login");
-        for enabled in [false, true] {
-            let mut extensions = axum::http::Extensions::new();
-            let mut guard = DispatchGuard::new(
-                Arc::new(Diagnostics {
-                    accounts: enabled,
-                    ..Diagnostics::for_test()
-                }),
-                request,
-            );
-            guard.attach_account(&mut extensions);
-            if !enabled {
-                AccountDiagnostic::from_extensions(&extensions)
-                    .authenticated(&synthetic_user(), AccountAuth::Password);
-            }
-            guard.complete(if enabled { 401 } else { 200 }, &Default::default());
+        let mut extensions = axum::http::Extensions::new();
+        let user = synthetic_user();
+        let guard = DispatchGuard::new(Arc::clone(&diagnostics), request, &mut extensions);
+        AccountDiagnostic::from_extensions(&extensions).authenticated(&user, AccountAuth::Password);
+        guard.complete(200, &Default::default());
+
+        // Even reusing the extensions must not carry a prior identity forward.
+        for status in [401, 200] {
+            DispatchGuard::new(Arc::clone(&diagnostics), request, &mut extensions)
+                .complete(status, &Default::default());
         }
-        assert!(captured.0.lock().unwrap().is_empty());
+        let events = captured.0.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["kind"], "authenticated_operation");
+        assert_eq!(events[0]["auth"], "password");
+        assert_eq!(events[0]["user_uuid"], user.uuid.to_string());
     }
 
     #[test]
     fn account_events_are_per_operation_and_never_aggregate_dimensions() {
         use crate::transport_v2::account::AccountAuth;
         let (captured, _guard) = capture();
-        let diagnostics = Arc::new(Diagnostics {
-            accounts: true,
-            ..Diagnostics::with_volume(volume(0, 0.0, 0.0))
-        });
+        let diagnostics = Arc::new(Diagnostics::with_volume(volume(0, 0.0, 0.0)));
         let request = RequestDiagnostics::from_envelope(
             "DELETE",
             "/protected/api-keys/private-marker?key=secret",
@@ -988,8 +999,7 @@ mod tests {
         let bob = synthetic_user();
         let start = |user: &crate::User| {
             let mut extensions = axum::http::Extensions::new();
-            let mut guard = DispatchGuard::new(Arc::clone(&diagnostics), request);
-            guard.attach_account(&mut extensions);
+            let guard = DispatchGuard::new(Arc::clone(&diagnostics), request, &mut extensions);
             AccountDiagnostic::from_extensions(&extensions).authenticated(user, AccountAuth::Jwt);
             guard
         };
@@ -1059,9 +1069,11 @@ mod tests {
         let (captured, _guard) = capture();
         let diagnostics = Arc::new(Diagnostics::with_volume(volume(1000, 20.0, 60.0)));
         let request = RequestDiagnostics::from_envelope("POST", "/v1/responses");
-        DispatchGuard::new(Arc::clone(&diagnostics), request).complete(200, &Default::default());
+        let mut extensions = axum::http::Extensions::new();
+        DispatchGuard::new(Arc::clone(&diagnostics), request, &mut extensions)
+            .complete(200, &Default::default());
         assert!(captured.0.lock().unwrap().is_empty());
-        drop(DispatchGuard::new(diagnostics, request));
+        drop(DispatchGuard::new(diagnostics, request, &mut extensions));
         let events = captured.0.lock().unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["stage"], "inner_dispatch");

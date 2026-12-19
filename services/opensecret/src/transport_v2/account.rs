@@ -1,4 +1,4 @@
-//! Optional attribution of a single logical operation. The gateway owns the
+//! Attribution of a single authenticated operation. The gateway owns the
 //! event. Authentication code can supply an account, never read it back or use
 //! it as authority. This extension is never stored on the transport session.
 
@@ -54,8 +54,9 @@ struct Caller {
     auth: AccountAuth,
 }
 
-/// A fresh, write-once slot per dispatch. Absent when disabled or when a test
-/// calls the inner router directly. Diagnostics must never reject a request.
+/// A fresh, write-once slot per dispatch. It can be absent when callers
+/// bypass the gateway, such as tests that exercise the inner router directly.
+/// Diagnostics must never reject a request.
 #[derive(Clone, Default)]
 pub(crate) struct AccountDiagnostic(Option<Arc<OnceLock<Caller>>>);
 
