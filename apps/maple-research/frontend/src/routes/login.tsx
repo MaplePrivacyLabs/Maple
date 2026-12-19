@@ -16,6 +16,7 @@ import type { AppleCredential } from "@/types/apple-sign-in";
 import { sha256Hex } from "@/utils/sha256";
 import { AppleAuthProvider } from "@/components/AppleAuthProvider";
 import { getBillingService } from "@/billing/billingService";
+import { getReferralsService } from "@/services/referralsService";
 import { isIOS, isTauri } from "@/utils/platform";
 import { appUrl } from "@/config/domains";
 import { useRouteMeta } from "@/utils/routeMeta";
@@ -98,6 +99,11 @@ function LoginPage() {
         getBillingService().clearToken();
       } catch (billingError) {
         console.warn("Failed to clear billing token:", billingError);
+      }
+      try {
+        getReferralsService().clearToken();
+      } catch (referralsError) {
+        console.warn("Failed to clear referrals token:", referralsError);
       }
       setTimeout(() => {
         if (selected_plan) {
@@ -218,6 +224,11 @@ function LoginPage() {
       } catch (billingError) {
         console.warn("Failed to clear billing token:", billingError);
       }
+      try {
+        getReferralsService().clearToken();
+      } catch (referralsError) {
+        console.warn("Failed to clear referrals token:", referralsError);
+      }
       setTimeout(() => {
         if (selected_plan) {
           navigate({
@@ -300,6 +311,11 @@ function LoginPage() {
               getBillingService().clearToken();
             } catch (billingError) {
               console.warn("Failed to clear billing token:", billingError);
+            }
+            try {
+              getReferralsService().clearToken();
+            } catch (referralsError) {
+              console.warn("Failed to clear referrals token:", referralsError);
             }
             // Redirect after successful login
             if (selected_plan) {

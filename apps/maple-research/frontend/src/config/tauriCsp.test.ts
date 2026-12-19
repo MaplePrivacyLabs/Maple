@@ -6,6 +6,7 @@ import { resolve } from "node:path";
 // desktop shell, so the app's content security policy must allow it.
 const TAURI_CONFIG = resolve(import.meta.dir, "../../src-tauri/tauri.conf.json");
 const TUF_ORIGIN = "https://tuf-repo-cdn.sigstore.dev";
+const REFERRALS_ORIGINS = ["https://referrals.maple.ai", "https://referrals-dev.maple.ai"];
 
 function connectSrc(): string[] {
   const config = JSON.parse(readFileSync(TAURI_CONFIG, "utf8")) as {
@@ -28,5 +29,12 @@ function connectSrc(): string[] {
 describe("Tauri content security policy", () => {
   test("connect-src allows the Sigstore TUF repository", () => {
     expect(connectSrc()).toContain(TUF_ORIGIN);
+  });
+
+  test("connect-src allows the referrals API origins", () => {
+    const origins = connectSrc();
+    for (const origin of REFERRALS_ORIGINS) {
+      expect(origins).toContain(origin);
+    }
   });
 });

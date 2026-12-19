@@ -1,7 +1,8 @@
 import { StrictMode, type ComponentType } from "react";
 import { createRoot } from "react-dom/client";
-import { isIOS, isTauri, waitForPlatform } from "@/utils/platform";
+import { isIOS, isTauri, isTauriMobile, waitForPlatform } from "@/utils/platform";
 import { restoreChatTypographyAtLaunch } from "@/services/chatTypographyPreferences";
+import { captureReferralFromLocation } from "@/services/referralCode";
 import {
   clearRetiredDesktopOAuthMarkers,
   isRetiredDesktopOAuthEntry
@@ -17,6 +18,13 @@ async function initializeApp() {
   // Wait for platform detection to complete
   // This ensures all platform checks are correct from the first render
   await waitForPlatform();
+
+  // Hold an invite link's #ref= code and strip it before the router reads
+  // location.hash. Phone builds have no referral surface.
+  if (!isTauriMobile()) {
+    captureReferralFromLocation();
+  }
+
   // Explicit local fixture build. The native guard excludes release builds and
   // physical devices even if this public build-time flag is accidentally set.
   if (import.meta.env.VITE_STOREKIT_EXPERIMENT === "1" && isIOS()) {

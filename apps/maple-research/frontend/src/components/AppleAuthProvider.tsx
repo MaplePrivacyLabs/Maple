@@ -6,6 +6,7 @@ import { Button, type ButtonProps } from "./ui/button";
 import { Apple } from "./icons/Apple";
 import { HostedNativeSignInConfirmation } from "./HostedNativeSignInConfirmation";
 import { getBillingService } from "@/billing/billingService";
+import { getReferralsService } from "@/services/referralsService";
 import {
   clearDesktopOAuthTransport,
   clearDesktopOAuthTarget,
@@ -204,6 +205,11 @@ export function AppleAuthProvider({
       getBillingService().clearToken();
     } catch (billingError) {
       console.warn("Failed to clear billing token:", billingError);
+    }
+    try {
+      getReferralsService().clearToken();
+    } catch (referralsError) {
+      console.warn("Failed to clear referrals token:", referralsError);
     }
 
     if (nativeFlow) {

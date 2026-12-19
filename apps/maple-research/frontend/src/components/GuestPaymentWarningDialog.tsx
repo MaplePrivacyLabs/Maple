@@ -13,6 +13,8 @@ import { useOpenSecret } from "@mapleai/sdk";
 import { AlertTriangle, LogOut, CreditCard } from "lucide-react";
 import { useState } from "react";
 import { getBillingService } from "@/billing/billingService";
+import { clearReferralSessionState } from "@/services/referralCode";
+import { getReferralsService } from "@/services/referralsService";
 import { useChatRuntimeStore } from "@/contexts/ChatRuntimeContext";
 import { beginAllChatRuntimeDeletionFence } from "@/services/chatRuntimeDeletionFence";
 import { assertChatAccountCredential } from "@/services/chatAccountCredential";
@@ -68,10 +70,16 @@ export function GuestPaymentWarningDialog({ open, onOpenChange }: GuestPaymentWa
       } catch {
         sessionStorage.removeItem("maple_billing_token");
       }
+      try {
+        getReferralsService().clearToken();
+      } catch {
+        // Best-effort clear; referrals service may not be initialized.
+      }
 
       assertChatAccountCredential(userId);
       await os.signOut();
       signedOut = true;
+      clearReferralSessionState(userId);
       queryClient.clear();
     } catch (error) {
       console.error("Error during sign out:", error);

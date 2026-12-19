@@ -7,11 +7,13 @@ import {
   PersistentHomeNavigationProvider
 } from "@/components/AuthenticatedHomeContent";
 import { ExternalUrlConfirmHandler } from "@/components/ExternalUrlConfirmHandler";
+import { ReferralClaim } from "@/components/ReferralClaim";
 import { RootRuntimeLayout } from "@/components/RootRuntimeLayout";
 import { TeamSeatMismatchAlert } from "@/components/team/TeamSeatMismatchAlert";
 import { VerificationModal } from "@/components/VerificationModal";
 import { proxyService } from "@/services/proxyService";
 import { getSafeInternalRedirect } from "@/utils/internalRedirect";
+import { isTauriMobile } from "@/utils/platform";
 
 interface RootRouterContext {
   os: OpenSecretContextType;
@@ -107,6 +109,7 @@ function Root() {
           <>
             {(isHomeRoute || isSettingsRoute) && <VerificationModal />}
             {!isSettingsRoute && <TeamSeatMismatchAlert />}
+            {!isTauriMobile() && <ReferralClaim />}
             <ExternalUrlConfirmHandler />
           </>
         }
