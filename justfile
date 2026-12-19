@@ -233,3 +233,13 @@ opensecret-check:
 # Offline validation only; does not build an EIF, sign, copy, or publish files.
 opensecret-pcr-check:
     cd services/opensecret && OPENSECRET_DEV_POSTGRES=0 OPENSECRET_DEV_ENV=0 OPENSECRET_DEV_CONTAINERS=0 nix develop --no-update-lock-file -c python3 scripts/pcr_compatibility.py check .
+
+# Check that the SDKs' embedded release bundles match the current PCR measurements and each other (offline, read-only).
+check-embedded-release-bundles:
+    nix develop --offline --no-update-lock-file .#ci -c bash scripts/ci/refresh_embedded_release_bundles.sh --check
+
+# Fetch the current release bundles for both environments, verify them against the
+# committed approval keys and trusted root, and embed them in both SDKs.
+# Manual step; needs network access and sdk/node_modules (bun install --frozen-lockfile in sdk/).
+refresh-embedded-release-bundles:
+    nix develop --offline --no-update-lock-file .#ci -c bash scripts/ci/refresh_embedded_release_bundles.sh --refresh

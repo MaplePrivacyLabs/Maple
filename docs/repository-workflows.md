@@ -102,6 +102,7 @@ branches in step with the lane table.
 | `mobile-build.yml`, `ios-dev-testflight.yml` | one queue each (`queue: max`) | never |
 | `opensecret-eif.yml`, `pages-preview-build.yml`, `auth-pages-ci.yml` | per PR or SHA | PR runs only |
 | `nightly.yml` | one group | never |
+| `embedded-release-bundles-refresh.yml` | one group | never |
 | Publishers | their own serial groups | never |
 
 ## Contracts

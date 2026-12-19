@@ -8,6 +8,7 @@ use super::bundle::{
     TIMESTAMP_VERIFICATION_DATA_MEMBER, TLOG_ENTRIES_MEMBER, VERIFICATION_MATERIAL_MEMBER,
     WORKFLOW_MEMBER,
 };
+use super::test_support;
 use super::trust::{approval_key, embedded_trusted_root, tuf_http_client, RootRefresher};
 use super::{
     ObservationTimeouts, ReleaseBundleSource, ReleaseVerificationOutcome,
@@ -29,9 +30,11 @@ use tokio::sync::Notify;
 use wiremock::matchers::{any, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-const DEVELOPMENT_BUNDLE: &[u8] = include_bytes!(
-    "../../assets/release/development/9caf0196d84084520477ddb71097be01fedcf2fa9aa18c3864891a6c3b833f549e74720697314986cbe439bffdd3c6ce.json"
-);
+// The fixture release these tests exercise (Dev PCR0 9caf0196…). The
+// embedded bundles are refreshed on every release, so every historical
+// assertion about this release reads the fixture, never the live embedded files.
+const DEVELOPMENT_BUNDLE: &[u8] =
+    include_bytes!("../../tests/fixtures/release/development.sigstore.json");
 const DEVELOPMENT_PCR0: &str =
     "9caf0196d84084520477ddb71097be01fedcf2fa9aa18c3864891a6c3b833f549e74720697314986cbe439bffdd3c6ce";
 const DEVELOPMENT_PCR1: &str =
@@ -178,6 +181,15 @@ fn measurements() -> MeasurementTuple {
         pcr1: hex::decode(DEVELOPMENT_PCR1).unwrap().try_into().unwrap(),
         pcr2: hex::decode(DEVELOPMENT_PCR2).unwrap().try_into().unwrap(),
     }
+}
+
+fn embedded_document(environment: Pcr0Environment) -> AttestationDocument {
+    let measurements = test_support::embedded_bundle_measurements(environment);
+    let mut pcrs = std::collections::HashMap::new();
+    pcrs.insert(0, measurements.pcr0.to_vec());
+    pcrs.insert(1, measurements.pcr1.to_vec());
+    pcrs.insert(2, measurements.pcr2.to_vec());
+    AttestationDocument { pcrs, ..document() }
 }
 
 fn document() -> AttestationDocument {
@@ -810,17 +822,20 @@ fn message_signature_beside_the_dsse_envelope_is_rejected() {
 #[tokio::test]
 async fn embedded_bundle_verifies_and_then_uses_verified_cache() {
     let verifier = embedded_verifier();
-    let first = verifier.observe(&document()).await;
+    let document = embedded_document(Pcr0Environment::Development);
+    let first = verifier.observe(&document).await;
     assert_eq!(first.outcome, ReleaseVerificationOutcome::Verified);
     assert_eq!(first.source, ReleaseBundleSource::Embedded);
     assert!(first.tlog_verified());
-    assert_development_identity(&first);
+    assert_eq!(
+        first.identity.as_ref().map(|identity| identity.environment),
+        Some(Pcr0Environment::Development)
+    );
     assert_eq!(verifier.cache_len(), 1);
 
-    let second = verifier.observe(&document()).await;
+    let second = verifier.observe(&document).await;
     assert_eq!(second.outcome, ReleaseVerificationOutcome::Verified);
     assert_eq!(second.source, ReleaseBundleSource::Cache);
-    assert_development_identity(&second);
     assert_eq!(verifier.cache_len(), 1);
 }
 
@@ -865,8 +880,9 @@ async fn production_cannot_accept_development_bundle_or_use_another_policy_cache
         root_refresher,
     );
     let development = embedded_verifier();
+    let embedded = embedded_document(Pcr0Environment::Development);
     assert_eq!(
-        development.observe(&document()).await.outcome,
+        development.observe(&embedded).await.outcome,
         ReleaseVerificationOutcome::Verified
     );
     assert_eq!(development.cache_len(), 1);
@@ -881,7 +897,7 @@ async fn production_cannot_accept_development_bundle_or_use_another_policy_cache
 #[tokio::test]
 async fn measurement_mismatch_is_not_cached_as_verified() {
     let verifier = embedded_verifier();
-    let mut document = document();
+    let mut document = embedded_document(Pcr0Environment::Development);
     document.pcrs.get_mut(&1).unwrap()[0] ^= 1;
     let first = verifier.observe(&document).await;
     assert_eq!(first.category, "statement-measurement-mismatch");
@@ -895,7 +911,7 @@ async fn measurement_mismatch_is_not_cached_as_verified() {
 #[tokio::test]
 async fn missing_authenticated_pcr_tuple_is_a_policy_mismatch() {
     let verifier = embedded_verifier();
-    let mut document = document();
+    let mut document = embedded_document(Pcr0Environment::Development);
     document.pcrs.remove(&2);
     let result = verifier.observe(&document).await;
     assert_eq!(result.category, "statement-measurement-mismatch");
@@ -1562,8 +1578,9 @@ async fn failed_refresh_is_throttled_until_the_cooldown_expires() {
         root_refresher,
     )
     .with_root_refresh_clock(clock.source());
+    let document = embedded_document(Pcr0Environment::Development);
 
-    let first = verifier.observe(&document()).await;
+    let first = verifier.observe(&document).await;
     assert_eq!(first.outcome, ReleaseVerificationOutcome::Rejected);
     assert_eq!(first.category, "timestamp-untrusted-authority");
     assert_eq!(first.refresh_error, Some("trust-refresh-failed"));
@@ -1571,7 +1588,7 @@ async fn failed_refresh_is_throttled_until_the_cooldown_expires() {
     assert_eq!(verifier.cache_len(), 0);
 
     refresh_control.set_result(Ok(embedded_trusted_root().unwrap()));
-    let second = verifier.observe(&document()).await;
+    let second = verifier.observe(&document).await;
     assert_eq!(second.outcome, ReleaseVerificationOutcome::Rejected);
     assert_eq!(second.category, "timestamp-untrusted-authority");
     assert_eq!(second.refresh_error, None);
@@ -1580,13 +1597,13 @@ async fn failed_refresh_is_throttled_until_the_cooldown_expires() {
     assert_eq!(verifier.cache_len(), 0);
 
     clock.advance(DEFAULT_ROOT_REFRESH_COOLDOWN);
-    let recovered = verifier.observe(&document()).await;
+    let recovered = verifier.observe(&document).await;
     assert_eq!(recovered.outcome, ReleaseVerificationOutcome::Verified);
     assert_eq!(recovered.refresh_error, None);
     assert_eq!(refresh_control.calls(), 2);
     assert_eq!(verifier.cache_len(), 1);
 
-    let cached = verifier.observe(&document()).await;
+    let cached = verifier.observe(&document).await;
     assert_eq!(cached.source, ReleaseBundleSource::Cache);
     assert_eq!(refresh_control.calls(), 2);
 }
@@ -1695,15 +1712,16 @@ async fn successful_refresh_is_throttled_when_the_bundle_still_fails() {
         root_refresher,
     )
     .with_root_refresh_clock(clock.source());
+    let document = embedded_document(Pcr0Environment::Development);
 
-    let first = verifier.observe(&document()).await;
+    let first = verifier.observe(&document).await;
     assert_eq!(first.outcome, ReleaseVerificationOutcome::Rejected);
     assert_eq!(first.category, "timestamp-untrusted-authority");
     assert_eq!(first.refresh_error, None);
     assert_eq!(refresh_control.calls(), 1);
     assert_eq!(verifier.cache_len(), 0);
 
-    let second = verifier.observe(&document()).await;
+    let second = verifier.observe(&document).await;
     assert_eq!(second.outcome, ReleaseVerificationOutcome::Rejected);
     assert_eq!(second.category, "timestamp-untrusted-authority");
     assert_eq!(second.refresh_error, None);
@@ -1746,11 +1764,12 @@ async fn failed_verification_refreshes_tuf_root_once_then_retries() {
     assert!(first_error.refreshable());
     let (root_refresher, calls) = StubRootRefresher::good_root();
     let verifier = development_verifier(staging_tsa, root_refresher);
-    let result = verifier.observe(&document()).await;
+    let document = embedded_document(Pcr0Environment::Development);
+    let result = verifier.observe(&document).await;
     assert_eq!(result.outcome, ReleaseVerificationOutcome::Verified);
     assert!(result.tlog_verified());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    let cached = verifier.observe(&document()).await;
+    let cached = verifier.observe(&document).await;
     assert_eq!(cached.source, ReleaseBundleSource::Cache);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
@@ -1809,14 +1828,15 @@ async fn dropped_refresh_waiter_does_not_consume_an_attempt() {
     assert_eq!(first.refresh_error, Some("trust-refresh-failed"));
     assert_eq!(refresh_control.calls(), 1);
 
+    let document = embedded_document(Pcr0Environment::Development);
     refresh_control.set_result(Ok(embedded_trusted_root().unwrap()));
-    let throttled = verifier.observe(&document()).await;
+    let throttled = verifier.observe(&document).await;
     assert_eq!(throttled.outcome, ReleaseVerificationOutcome::Rejected);
     assert_eq!(throttled.refresh_error, None);
     assert_eq!(refresh_control.calls(), 1);
 
     clock.advance(DEFAULT_ROOT_REFRESH_COOLDOWN);
-    let recovered = verifier.observe(&document()).await;
+    let recovered = verifier.observe(&document).await;
     assert_eq!(recovered.outcome, ReleaseVerificationOutcome::Verified);
     assert_eq!(refresh_control.calls(), 2);
 }
@@ -1828,8 +1848,10 @@ async fn dropped_observation_throttles_its_in_flight_refresh() {
     let verifier = development_verifier(staging_tsa_root(), root_refresher)
         .with_root_refresh_clock(clock.source());
 
+    let document = embedded_document(Pcr0Environment::Development);
+    let spawned = document.clone();
     let first_verifier = verifier.clone();
-    let observation = tokio::spawn(async move { first_verifier.observe(&document()).await });
+    let observation = tokio::spawn(async move { first_verifier.observe(&spawned).await });
     refresh_control.wait_until_started().await;
     observation.abort();
     let cancellation = tokio::time::timeout(TEST_WAIT_TIMEOUT, observation)
@@ -1838,7 +1860,7 @@ async fn dropped_observation_throttles_its_in_flight_refresh() {
         .expect_err("the in-flight observation did not complete");
     assert!(cancellation.is_cancelled());
 
-    let throttled = verifier.observe(&document()).await;
+    let throttled = verifier.observe(&document).await;
     assert_eq!(throttled.outcome, ReleaseVerificationOutcome::Rejected);
     assert_eq!(throttled.category, "timestamp-untrusted-authority");
     assert_eq!(throttled.refresh_error, None);
@@ -1865,7 +1887,7 @@ fn cancelled_observation_never_starts_queued_verification() {
 
         let worker_starts = Arc::new(AtomicUsize::new(0));
         let verifier = embedded_verifier().with_worker_start_counter(Arc::clone(&worker_starts));
-        let document = document();
+        let document = embedded_document(Pcr0Environment::Development);
         let mut observation = Box::pin(verifier.observe(&document));
         let observation_cancelled =
             tokio::time::timeout(Duration::from_millis(25), &mut observation)
@@ -1907,7 +1929,7 @@ fn dropping_every_waiter_cancels_the_shared_observation() {
         let worker_starts = Arc::new(AtomicUsize::new(0));
         let verifier = embedded_verifier().with_worker_start_counter(Arc::clone(&worker_starts));
         let other_client_verifier = verifier.clone();
-        let document = document();
+        let document = embedded_document(Pcr0Environment::Development);
         let mut first = Box::pin(verifier.observe(&document));
         let mut second = Box::pin(other_client_verifier.observe(&document));
         assert!(futures_util::poll!(first.as_mut()).is_pending());
@@ -1962,7 +1984,8 @@ async fn clones_share_a_refreshed_trusted_root() {
     let verifier = development_verifier(staging_tsa_root(), root_refresher);
     let other_client_verifier = verifier.clone();
 
-    let refreshed = verifier.observe(&document()).await;
+    let document = embedded_document(Pcr0Environment::Development);
+    let refreshed = verifier.observe(&document).await;
     assert_eq!(refreshed.outcome, ReleaseVerificationOutcome::Verified);
     assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
 
@@ -1987,11 +2010,12 @@ async fn clones_share_the_refresh_cooldown() {
         .with_root_refresh_clock(clock.source());
     let other_client_verifier = verifier.clone();
 
-    let failed = verifier.observe(&document()).await;
+    let document = embedded_document(Pcr0Environment::Development);
+    let failed = verifier.observe(&document).await;
     assert_eq!(failed.refresh_error, Some("trust-refresh-failed"));
     assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
 
-    let throttled = other_client_verifier.observe(&document()).await;
+    let throttled = other_client_verifier.observe(&document).await;
     assert_eq!(throttled.outcome, ReleaseVerificationOutcome::Rejected);
     assert_eq!(throttled.refresh_error, None);
     assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
@@ -2008,7 +2032,10 @@ fn distinct_measurements(index: u8) -> MeasurementTuple {
 #[tokio::test]
 async fn verified_cache_keeps_the_newest_32_passes() {
     let verifier = embedded_verifier();
-    let pass = verifier.observe(&document()).await;
+    let embedded = test_support::embedded_bundle_measurements(Pcr0Environment::Development);
+    let pass = verifier
+        .observe(&embedded_document(Pcr0Environment::Development))
+        .await;
     assert_eq!(pass.outcome, ReleaseVerificationOutcome::Verified);
     let cache_before_filling = verifier.cache_len();
     assert_eq!(cache_before_filling, 1);
@@ -2020,7 +2047,7 @@ async fn verified_cache_keeps_the_newest_32_passes() {
     }
     assert_eq!(verifier.cache_len(), 32);
     // The original Development tuple was the oldest entry and is gone.
-    assert!(verifier.state.cached_result(&measurements()).is_none());
+    assert!(verifier.state.cached_result(&embedded).is_none());
     assert!(verifier
         .state
         .cached_result(&distinct_measurements(0))
@@ -2084,13 +2111,36 @@ fn nested_json_syntax_errors_do_not_look_like_duplicate_members() {
     assert_eq!(duplicate.code(), "duplicate-json-key");
 }
 
-const PRODUCTION_BUNDLE: &[u8] = include_bytes!("../../assets/release/production/1441e85edceb363a853f1ced82ba9d4576ff4fa35651efd22619da6657769dab71cdacc3062a6327f948e7d39cb8da05.json");
+const PRODUCTION_BUNDLE: &[u8] =
+    include_bytes!("../../tests/fixtures/release/production.sigstore.json");
 
 fn production_measurements() -> MeasurementTuple {
     MeasurementTuple {
         pcr0: hex::decode("1441e85edceb363a853f1ced82ba9d4576ff4fa35651efd22619da6657769dab71cdacc3062a6327f948e7d39cb8da05").unwrap().try_into().unwrap(),
         pcr1: hex::decode("e83dc536d4cf82daf0e0821e7fdbddf25cd76090602cb67bef7c9d5ab2914417ee6a94bd0c9c1e7ed15a3c3c3bfcc0a3").unwrap().try_into().unwrap(),
         pcr2: hex::decode("8ca95eee5f8da7a7d7f8bc806ec3ebc07a23b1aa16fea4074a2214b1a6cf75b07e547bc21a052f887bdd8ad963e33357").unwrap().try_into().unwrap(),
+    }
+}
+
+#[test]
+fn current_embedded_bundles_reject_the_other_approval_key() {
+    let root = embedded_trusted_root().unwrap();
+    for (environment, other) in [
+        (Pcr0Environment::Development, Pcr0Environment::Production),
+        (Pcr0Environment::Production, Pcr0Environment::Development),
+    ] {
+        let measurements = test_support::embedded_bundle_measurements(environment);
+        let foreign_key = approval_key(other).unwrap();
+        let result = verify_release_bundle(
+            super::embedded::embedded_bundle_bytes(environment),
+            &foreign_key,
+            &root,
+            ReleasePolicy::new(environment, measurements),
+        );
+        assert!(
+            result.is_err(),
+            "the {environment:?} bundle must not verify under the {other:?} approval key"
+        );
     }
 }
 
@@ -2162,8 +2212,14 @@ fn real_bundles_verify_only_with_their_own_approval_keys() {
 #[tokio::test]
 async fn real_embedded_bundles_are_environment_scoped_and_cached_without_fetching() {
     for (environment, measurements) in [
-        (Pcr0Environment::Development, measurements()),
-        (Pcr0Environment::Production, production_measurements()),
+        (
+            Pcr0Environment::Development,
+            test_support::embedded_bundle_measurements(Pcr0Environment::Development),
+        ),
+        (
+            Pcr0Environment::Production,
+            test_support::embedded_bundle_measurements(Pcr0Environment::Production),
+        ),
     ] {
         let (refresher, refresh_calls) = StubRootRefresher::good_root();
         let verifier = ReleaseVerifier::for_test(
@@ -2194,20 +2250,51 @@ async fn real_embedded_bundles_are_environment_scoped_and_cached_without_fetchin
 }
 
 #[test]
-fn embedded_bundle_bytes_match_published_hashes() {
+fn embedded_bundles_match_their_pins_and_the_typescript_sdk() {
     use sha2::{Digest, Sha256};
-    let cases = [
-        (
-            DEVELOPMENT_BUNDLE,
-            "e8817638378be53d0abf45af7136f712527fde8027832755bbd77ca5a807a024",
-        ),
-        (
-            PRODUCTION_BUNDLE,
-            "d490d2ce0f700b493790bde90bf138933230a25bdc6fe15ee0a9bb9d012bb187",
-        ),
-    ];
-    for (bundle, expected) in cases {
-        assert_eq!(hex::encode(Sha256::digest(bundle)), expected);
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for (environment, name) in [
+        (Pcr0Environment::Development, "development"),
+        (Pcr0Environment::Production, "production"),
+    ] {
+        let bytes = super::embedded::embedded_bundle_bytes(environment);
+        let asset_dir = manifest.join("assets/release").join(name);
+        let bundle_name = format!("{name}.sigstore.json");
+        let pin = std::fs::read_to_string(asset_dir.join(format!("{bundle_name}.sha256")))
+            .expect("the .sha256 pin is committed");
+        let pinned = pin.split_whitespace().next().expect("the pin names a hash");
+        assert_eq!(hex::encode(Sha256::digest(bytes)), pinned, "{name} pin");
+        let pinned_file = pin.split_whitespace().nth(1);
+        assert_eq!(
+            pinned_file,
+            Some(bundle_name.as_str()),
+            "{name} pin names the bundle file"
+        );
+        let sidecar = std::fs::read_to_string(asset_dir.join(format!("{name}.pcr0")))
+            .expect("the .pcr0 sidecar is committed");
+        let expected_pcr0 =
+            hex::encode(test_support::embedded_bundle_measurements(environment).pcr0);
+        assert_eq!(sidecar.trim(), expected_pcr0, "{name} .pcr0 sidecar");
+
+        let published = manifest
+            .join("../src/lib/releaseEvidence/published")
+            .join(&bundle_name);
+        let ts_bytes = std::fs::read(&published).expect("the TypeScript SDK ships the bundle");
+        assert_eq!(
+            bytes,
+            ts_bytes.as_slice(),
+            "{name} bundle differs between the SDKs"
+        );
+        let ts_pin =
+            std::fs::read_to_string(published.with_file_name(format!("{bundle_name}.sha256")))
+                .expect("the TypeScript SDK ships a .sha256 pin");
+        assert_eq!(pin, ts_pin, "{name} pins differ between the SDKs");
+        let ts_sidecar = std::fs::read_to_string(published.with_file_name(format!("{name}.pcr0")))
+            .expect("the TypeScript SDK ships a .pcr0 sidecar");
+        assert_eq!(
+            sidecar, ts_sidecar,
+            "{name} .pcr0 sidecars differ between the SDKs"
+        );
     }
 }
 
