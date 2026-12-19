@@ -2238,11 +2238,20 @@ async fn password_reset_v2_destructive_completion_reuses_destructive_behavior_wi
         .get_all_user_oauth_connections_for_user(fixture.user.uuid)
         .unwrap()
         .is_empty());
-    assert!(app_state
+    let revoked_key = app_state
         .db
         .get_user_api_key_by_id(api_key_id)
         .unwrap()
-        .is_none());
+        .expect("destructive reset soft-deletes API key row for billing history");
+    assert!(
+        revoked_key.revoked_at.is_some() && revoked_key.key_hash.is_none(),
+        "destructive reset must revoke the API key and clear its key_hash"
+    );
+    assert!(app_state
+        .db
+        .get_all_user_api_keys_for_user(fixture.user.uuid)
+        .unwrap()
+        .is_empty());
 
     // Destructive cleanup ran: no recovery wrap (was enrolled), user-private
     // data deleted, and no recovery wrap created.
