@@ -5,6 +5,7 @@ use pi_coding_agent::AgentSession;
 
 use super::catalog::save_new_task_pick;
 use super::{AgentRuntimeHandle, AgentThinkingState, ThinkingLevel};
+use crate::store::TaskKind;
 
 impl AgentRuntimeHandle {
     /// The task's session on `model_id`, or `None` while a started task is
@@ -58,7 +59,7 @@ impl AgentRuntimeHandle {
         };
         self.verify_generation().await?;
         let runtime = self.runtime().await?;
-        let (task_model, task_level) = match runtime.loaded_session(session_id).await {
+        let (task_model, task_level, is_acp) = match runtime.loaded_session(session_id).await {
             Some(session) => {
                 let model = session.model().ok_or("No model selected")?;
                 if model.id == model_id {
@@ -68,15 +69,17 @@ impl AgentRuntimeHandle {
                         recommended: Some(runtime.recommended_level(&model).await),
                     });
                 }
-                (Some(model.id), Some(session.thinking_level()))
+                (Some(model.id), Some(session.thinking_level()), false)
             }
             None => {
                 let store = self.store()?;
-                let facts = store
+                let record = store
                     .store()
-                    .task_facts(store.account(), session_id)
-                    .map_err(|error| error.to_string())?;
-                let saved = facts
+                    .task(store.account(), session_id)
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| crate::store::StoreError::NotFound.to_string())?;
+                let saved = record
+                    .facts
                     .thinking_level
                     .as_deref()
                     .map(|value| {
@@ -86,13 +89,14 @@ impl AgentRuntimeHandle {
                     })
                     .transpose()
                     .map_err(|_| "Invalid saved thinking level".to_string())?;
-                (facts.model, saved)
+                (record.facts.model, saved, record.kind == TaskKind::Acp)
             }
         };
         let (model, recommended) = runtime.thinking_model(model_id).await;
         let current = if task_model.as_deref().is_none_or(|model| model == model_id) {
             match task_level {
                 Some(level) => model.clamp_thinking_level(level),
+                None if is_acp => recommended,
                 None => runtime.new_task_level(&model, recommended),
             }
         } else {

@@ -362,8 +362,7 @@ impl AgentRuntimeHandle {
         Ok(catalog)
     }
 
-    /// The models a task may pick, the default for a new task first.
-    pub async fn available_model_ids(&self) -> Result<Vec<String>, String> {
+    async fn available_model_ids_inner(&self, use_choice: bool) -> Result<Vec<String>, String> {
         let runtime = self.runtime().await?;
         let catalog = cached_catalog(self.paths(), &self.user_id, &runtime.api).await;
         // A request can outlive a sign-out; answer only for this account.
@@ -372,15 +371,38 @@ impl AgentRuntimeHandle {
             .as_ref()
             .map(selectable_catalog_models)
             .unwrap_or_default();
-        let choice = self.model_choice().await?;
+        let choice = if use_choice {
+            self.model_choice().await?
+        } else {
+            None
+        };
         let suggested = catalog
             .as_ref()
             .and_then(|catalog| catalog.defaults.agent.as_deref());
-        let default_model =
-            resolve_default_model(&models, choice.as_deref(), suggested, &runtime.model);
+        let unchecked = if use_choice {
+            runtime.model.as_str()
+        } else {
+            runtime
+                .explicit_model
+                .as_deref()
+                .unwrap_or(DEFAULT_AGENT_MODEL)
+        };
+        let default_model = resolve_default_model(&models, choice.as_deref(), suggested, unchecked);
         models.retain(|model| model != &default_model);
         models.insert(0, default_model);
         Ok(models)
+    }
+
+    /// The models a task may pick, the default for a new desktop task first.
+    pub async fn available_model_ids(&self) -> Result<Vec<String>, String> {
+        self.available_model_ids_inner(true).await
+    }
+
+    /// The models an ACP session may pick, the catalog/built-in default first
+    /// rather than the desktop composer's saved New Task model choice.
+    #[cfg(any(feature = "acp", test))]
+    pub(crate) async fn available_acp_model_ids(&self) -> Result<Vec<String>, String> {
+        self.available_model_ids_inner(false).await
     }
 
     /// What the live catalog says about a model, an alias resolved to its

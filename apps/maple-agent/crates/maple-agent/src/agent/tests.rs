@@ -4483,6 +4483,45 @@ async fn new_tasks_default_to_the_pick_then_the_catalogs_suggestion() {
         harness.handle.available_model_ids().await.unwrap(),
         ["deepseek-v4-1-flash", "glm-5-3", "kimi-k3"]
     );
+    // ACP sessions ignore the desktop model choice and keep the catalog default.
+    assert_eq!(
+        harness.handle.available_acp_model_ids().await.unwrap(),
+        ["kimi-k3", "glm-5-3", "deepseek-v4-1-flash"]
+    );
+}
+
+/// Without a cached or reachable catalog and with no explicit startup model
+/// override, ACP falls back to the built-in default rather than a desktop pick
+/// mirrored into `agent.defaults`.
+#[tokio::test]
+async fn acp_without_catalog_falls_back_to_built_in_default_not_desktop_pick() {
+    let mut harness = Harness::new().await;
+    harness
+        .handle
+        .save_model_choice("kimi-k3-1-pro".into())
+        .await
+        .unwrap();
+    harness.restart().await;
+    harness
+        .handle
+        .start(
+            test_maple_api_session(USER),
+            Some(AgentStartRequest {
+                project_root: Some(harness.project.path().to_string_lossy().into_owned()),
+                model: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        harness.handle.available_model_ids().await.unwrap(),
+        ["kimi-k3-1-pro"]
+    );
+    assert_eq!(
+        harness.handle.available_acp_model_ids().await.unwrap(),
+        [DEFAULT_AGENT_MODEL]
+    );
 }
 
 /// The server keeps a model out of Maple Work with `available_in_agent:
