@@ -106,6 +106,7 @@ mod email;
 #[cfg(test)]
 mod email_verification_route_tests;
 mod encrypt;
+mod exa;
 mod hosted;
 mod http_client;
 mod inference;
@@ -165,6 +166,7 @@ const RESEND_API_KEY_NAME: &str = "resend_api_key";
 const BILLING_API_KEY_NAME: &str = "billing_api_key";
 const BILLING_SERVER_URL_NAME: &str = "billing_server_url";
 const KAGI_API_KEY_NAME: &str = "kagi_api_key";
+const EXA_API_KEY_NAME: &str = "exa_api_key";
 const OS_FLAGS_API_KEY_NAME: &str = "os_flags_api_key";
 const OS_FLAGS_BASE_URL_NAME: &str = "os_flags_base_url";
 const BILLING_ACCESS_TIMEOUT_SECS: u64 = 5;
@@ -1082,6 +1084,7 @@ pub struct AppState {
     apple_jwt_verifier: Arc<AppleJwtVerifier>,
     response_executions: web::responses::ResponseExecutionRegistry,
     kagi_client: Option<Arc<crate::kagi::KagiClient>>,
+    exa_client: Option<Arc<crate::exa::ExaClient>>,
     remote_relay_token: Option<zeroize::Zeroizing<String>>,
 }
 
@@ -1212,6 +1215,7 @@ pub struct AppStateBuilder {
     os_flags_base_url: Option<String>,
     os_flags_api_key: Option<String>,
     kagi_api_key: Option<String>,
+    exa_api_key: Option<String>,
     remote_relay_token: Option<zeroize::Zeroizing<String>>,
 }
 
@@ -1328,6 +1332,11 @@ impl AppStateBuilder {
 
     pub fn kagi_api_key(mut self, kagi_api_key: Option<String>) -> Self {
         self.kagi_api_key = kagi_api_key;
+        self
+    }
+
+    pub fn exa_api_key(mut self, exa_api_key: Option<String>) -> Self {
+        self.exa_api_key = exa_api_key;
         self
     }
 
@@ -1520,6 +1529,26 @@ impl AppStateBuilder {
             None
         };
 
+        let exa_client = if let Some(ref api_key) = self.exa_api_key {
+            tracing::info!("Initializing Exa client");
+            match crate::exa::ExaClient::new(api_key.clone()) {
+                Ok(client) => {
+                    tracing::debug!("Exa client initialized successfully");
+                    Some(Arc::new(client))
+                }
+                Err(e) => {
+                    tracing::error!(
+                        "Failed to initialize Exa client: {:?}. Web search V2 will be unavailable.",
+                        e
+                    );
+                    None
+                }
+            }
+        } else {
+            tracing::debug!("Exa API key not configured, web search V2 will be unavailable");
+            None
+        };
+
         let maple_dp_rank_hmac_key = zeroize::Zeroizing::new(
             maple_inference::derive_dp_rank_hmac_key(&enclave_key).map_err(|_| {
                 Error::EncryptionError("Failed to derive Maple DP rank HMAC key".to_string())
@@ -1548,6 +1577,7 @@ impl AppStateBuilder {
             apple_jwt_verifier,
             response_executions: web::responses::ResponseExecutionRegistry::default(),
             kagi_client,
+            exa_client,
             remote_relay_token: self.remote_relay_token,
         })
     }
@@ -3923,6 +3953,44 @@ async fn retrieve_kagi_api_key(
     }
 }
 
+async fn retrieve_exa_api_key(
+    aws_credential_manager: Arc<tokio::sync::RwLock<Option<AwsCredentialManager>>>,
+    db: Arc<dyn DBConnection + Send + Sync>,
+) -> Result<Option<String>, Error> {
+    let creds = aws_credential_manager
+        .read()
+        .await
+        .clone()
+        .expect("non-local mode should have creds")
+        .get_credentials()
+        .await
+        .expect("non-local mode should have creds");
+
+    let existing_key = db.get_enclave_secret_by_key(EXA_API_KEY_NAME)?;
+
+    if let Some(ref encrypted_key) = existing_key {
+        let base64_encrypted_key = general_purpose::STANDARD.encode(&encrypted_key.value);
+
+        debug!("trying to decrypt base64 encrypted Exa API key");
+
+        let decrypted_bytes = decrypt_with_kms(
+            &creds.region,
+            &creds.access_key_id,
+            &creds.secret_access_key,
+            &creds.token,
+            &base64_encrypted_key,
+        )
+        .map_err(|e| Error::EncryptionError(e.to_string()))?;
+
+        String::from_utf8(decrypted_bytes)
+            .map_err(|e| Error::EncryptionError(format!("Failed to decode UTF-8: {}", e)))
+            .map(Some)
+    } else {
+        tracing::info!("Exa API key not found in the database");
+        Ok(None)
+    }
+}
+
 /// The application routers. They are reachable only inside a Transport V2
 /// envelope: every route parses a body the gateway already decrypted and
 /// authenticates with the credential the envelope carried.
@@ -4276,6 +4344,12 @@ async fn main() -> Result<(), Error> {
         optional_env("KAGI_API_KEY")
     };
 
+    let exa_api_key = if app_mode != AppMode::Local {
+        retrieve_exa_api_key(aws_credential_manager.clone(), db.clone()).await?
+    } else {
+        optional_env("EXA_API_KEY")
+    };
+
     let os_flags_api_key = if app_mode != AppMode::Local {
         retrieve_os_flags_api_key(aws_credential_manager.clone(), db.clone()).await?
     } else {
@@ -4321,6 +4395,7 @@ async fn main() -> Result<(), Error> {
         .os_flags_base_url(os_flags_base_url)
         .os_flags_api_key(os_flags_api_key)
         .kagi_api_key(kagi_api_key)
+        .exa_api_key(exa_api_key)
         .remote_relay_token(remote_relay_token)
         .build()
         .await?;

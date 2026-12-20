@@ -19,11 +19,17 @@ use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tracing::{debug, info, warn};
 
 use crate::{
+    exa::{
+        ExaClient, ExaContentResult, ExaContentStatus, ExaContentsOptions, ExaContentsResponse,
+        ExaError, ExaSearchCategory, ExaSearchOptions, ExaSearchType, DEFAULT_CONTENTS_MAX_CHARS,
+        MAX_CONTENTS_MAX_CHARS, MAX_CONTENTS_URLS, MAX_DOMAIN_FILTER_ITEMS, MAX_DOMAIN_VALUE_CHARS,
+        MAX_FRESHNESS_HOURS, MAX_SEARCH_RESULTS, MIN_CONTENTS_MAX_CHARS, MIN_FRESHNESS_HOURS,
+    },
     kagi::{
         sanitize_trace_id, ExtractPage, ExtractResponse, KagiClient, KagiError, SearchFilters,
         SearchLens, SearchOptions, SearchTimeRelative, SearchWorkflow,
@@ -38,6 +44,8 @@ use crate::{
 
 pub const WEB_SEARCH_PATH: &str = "/v1/web/search";
 pub const WEB_EXTRACT_PATH: &str = "/v1/web/extract";
+pub const WEB_SEARCH_V2_PATH: &str = "/v2/web/search";
+pub const WEB_CONTENTS_V2_PATH: &str = "/v2/web/contents";
 
 const MAX_QUERY_CHARS: usize = 512;
 const DEFAULT_SEARCH_LIMIT: u16 = 10;
@@ -49,6 +57,9 @@ const MAX_FILE_TYPE_CHARS: usize = 32;
 const MAX_CATEGORY_CHARS: usize = 64;
 const MAX_TITLE_CHARS: usize = 300;
 const MAX_SNIPPET_CHARS: usize = 800;
+const MAX_AUTHOR_CHARS: usize = 120;
+const MAX_HIGHLIGHT_CHARS: usize = 1_500;
+const MAX_HIGHLIGHTS_PER_RESULT: usize = 8;
 const MAX_PUBLISHED_AT_CHARS: usize = 100;
 const WEB_BILLING_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -200,6 +211,131 @@ pub struct WebExtractResponse {
     pub pages: Vec<WebExtractPage>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebSearchV2Type {
+    #[default]
+    Lite,
+    Auto,
+    Deep,
+}
+
+impl From<WebSearchV2Type> for ExaSearchType {
+    fn from(value: WebSearchV2Type) -> Self {
+        match value {
+            WebSearchV2Type::Lite => Self::Lite,
+            WebSearchV2Type::Auto => Self::Auto,
+            WebSearchV2Type::Deep => Self::Deep,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebSearchV2Category {
+    News,
+    Publication,
+    Company,
+    People,
+    PersonalSite,
+    FinancialReport,
+}
+
+impl From<WebSearchV2Category> for ExaSearchCategory {
+    fn from(value: WebSearchV2Category) -> Self {
+        match value {
+            WebSearchV2Category::News => Self::News,
+            WebSearchV2Category::Publication => Self::Publication,
+            WebSearchV2Category::Company => Self::Company,
+            WebSearchV2Category::People => Self::People,
+            WebSearchV2Category::PersonalSite => Self::PersonalSite,
+            WebSearchV2Category::FinancialReport => Self::FinancialReport,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebSearchV2Request {
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_type: Option<WebSearchV2Type>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_results: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<WebSearchV2Category>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_domains: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude_domains: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_before: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freshness_hours: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WebSearchV2Result {
+    pub url: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub highlights: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WebSearchV2Response {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
+    pub results: Vec<WebSearchV2Result>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebContentsV2Request {
+    pub urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freshness_hours: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_characters: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebContentSource {
+    Cached,
+    Live,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WebContentPage {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<WebContentSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<WebExtractPageError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WebContentsV2Response {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
+    pub pages: Vec<WebContentPage>,
+}
+
 #[derive(Debug, Serialize)]
 struct WebErrorBody {
     status: u16,
@@ -284,6 +420,38 @@ pub fn router(app_state: Arc<AppState>) -> Router<()> {
                     decrypt_request::<Value>,
                 )),
         )
+        .route(
+            WEB_SEARCH_V2_PATH,
+            post(search_web_v2)
+                .layer(from_fn_with_state(
+                    app_state.clone(),
+                    super::email_verification_gate::require_verified_spending,
+                ))
+                .layer(from_fn_with_state(
+                    app_state.rate_limits.web.clone(),
+                    super::rate_limit::enforce_user,
+                ))
+                .layer(from_fn_with_state(
+                    app_state.clone(),
+                    decrypt_request::<Value>,
+                )),
+        )
+        .route(
+            WEB_CONTENTS_V2_PATH,
+            post(contents_web_v2)
+                .layer(from_fn_with_state(
+                    app_state.clone(),
+                    super::email_verification_gate::require_verified_spending,
+                ))
+                .layer(from_fn_with_state(
+                    app_state.rate_limits.web.clone(),
+                    super::rate_limit::enforce_user,
+                ))
+                .layer(from_fn_with_state(
+                    app_state.clone(),
+                    decrypt_request::<Value>,
+                )),
+        )
         .with_state(app_state)
 }
 
@@ -322,6 +490,54 @@ async fn extract_web(
     })?;
     ensure_paid_web_access(&state, &user).await?;
     let response = execute_extract(client, urls, timeout).await?;
+    encrypt_response(&state, &session_id, &response)
+        .await
+        .map_err(WebRouteError::from)
+}
+
+async fn search_web_v2(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    Extension(session_id): Extension<TransportSession>,
+    Extension(user): Extension<User>,
+    Decrypted(body): Decrypted<Value>,
+) -> Result<Response, WebRouteError> {
+    let request = serde_json::from_value::<WebSearchV2Request>(body)
+        .map_err(|_| WebRouteError::InvalidRequest)?;
+    let options = validate_search_v2_request(request)?;
+    let client = state.exa_client.as_ref().ok_or_else(|| {
+        warn!(
+            surface = "direct",
+            provider = "exa",
+            "Web search V2 requested while the provider client is unavailable"
+        );
+        WebRouteError::ProviderUnavailable { trace_id: None }
+    })?;
+    ensure_paid_web_access(&state, &user).await?;
+    let response = execute_search_v2(client, options).await?;
+    encrypt_response(&state, &session_id, &response)
+        .await
+        .map_err(WebRouteError::from)
+}
+
+async fn contents_web_v2(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    Extension(session_id): Extension<TransportSession>,
+    Extension(user): Extension<User>,
+    Decrypted(body): Decrypted<Value>,
+) -> Result<Response, WebRouteError> {
+    let request = serde_json::from_value::<WebContentsV2Request>(body)
+        .map_err(|_| WebRouteError::InvalidRequest)?;
+    let options = validate_contents_v2_request(request)?;
+    let client = state.exa_client.as_ref().ok_or_else(|| {
+        warn!(
+            surface = "direct",
+            provider = "exa",
+            "Web contents V2 requested while the provider client is unavailable"
+        );
+        WebRouteError::ProviderUnavailable { trace_id: None }
+    })?;
+    ensure_paid_web_access(&state, &user).await?;
+    let response = execute_contents_v2(client, options).await?;
     encrypt_response(&state, &session_id, &response)
         .await
         .map_err(WebRouteError::from)
@@ -777,6 +993,381 @@ fn map_kagi_error(operation: &'static str, error: &KagiError) -> WebRouteError {
     }
 }
 
+async fn execute_search_v2(
+    client: &ExaClient,
+    options: ExaSearchOptions,
+) -> Result<WebSearchV2Response, WebRouteError> {
+    let started = Instant::now();
+    let result_limit = usize::from(options.num_results);
+    let response = client
+        .search(&options)
+        .await
+        .map_err(|error| map_exa_error("search", &error))?;
+
+    let trace_id = meaningful_trace_id(response.request_id.as_deref());
+    let mut results = Vec::with_capacity(result_limit);
+    let mut seen_urls = HashSet::new();
+
+    for result in response.results {
+        if results.len() >= result_limit {
+            break;
+        }
+        let Ok(url) = normalize_public_https_url(&result.url) else {
+            debug!("Dropped a non-public web-search-v2 result URL");
+            continue;
+        };
+        if !seen_urls.insert(url.clone()) {
+            continue;
+        }
+
+        let title = compact_untrusted_markdown(&result.title, MAX_TITLE_CHARS);
+        let published_at = result
+            .published_date
+            .as_deref()
+            .map(|value| compact_untrusted_markdown(value, MAX_PUBLISHED_AT_CHARS))
+            .filter(|value| !value.is_empty());
+        let author = result
+            .author
+            .as_deref()
+            .map(|value| compact_untrusted_markdown(value, MAX_AUTHOR_CHARS))
+            .filter(|value| !value.is_empty());
+        let highlights = result
+            .highlights
+            .into_iter()
+            .take(MAX_HIGHLIGHTS_PER_RESULT)
+            .map(|value| {
+                let stripped = strip_image_embeds(&value);
+                compact_untrusted_markdown(&stripped, MAX_HIGHLIGHT_CHARS)
+            })
+            .filter(|value| !value.is_empty())
+            .collect::<Vec<_>>();
+
+        results.push(WebSearchV2Result {
+            url,
+            title: if title.is_empty() {
+                "Untitled result".to_owned()
+            } else {
+                title
+            },
+            published_at,
+            author,
+            highlights,
+        });
+    }
+
+    info!(
+        surface = "direct",
+        provider = "exa",
+        requested_search_type = response.requested_search_type.as_str(),
+        effective_search_type = response.effective_search_type.as_str(),
+        promoted_to_auto = response.promoted_to_auto,
+        result_count = results.len(),
+        empty_results = results.is_empty(),
+        elapsed_ms = started.elapsed().as_millis(),
+        "Completed web search v2"
+    );
+    Ok(WebSearchV2Response { trace_id, results })
+}
+
+fn validate_search_v2_request(
+    request: WebSearchV2Request,
+) -> Result<ExaSearchOptions, WebRouteError> {
+    let query = request.query.trim();
+    if query.is_empty()
+        || query.chars().count() > MAX_QUERY_CHARS
+        || query.chars().any(char::is_control)
+    {
+        return Err(WebRouteError::InvalidRequest);
+    }
+
+    let num_results = request.num_results.unwrap_or(MAX_SEARCH_RESULTS);
+    if !(1..=MAX_SEARCH_RESULTS).contains(&num_results) {
+        return Err(WebRouteError::InvalidRequest);
+    }
+
+    let include_domains = validate_domain_filters(request.include_domains)?;
+    let exclude_domains = validate_domain_filters(request.exclude_domains)?;
+    validate_date_range(
+        request.published_after.as_deref(),
+        request.published_before.as_deref(),
+    )?;
+
+    if request
+        .freshness_hours
+        .is_some_and(|hours| !(MIN_FRESHNESS_HOURS..=MAX_FRESHNESS_HOURS).contains(&hours))
+    {
+        return Err(WebRouteError::InvalidRequest);
+    }
+
+    let category = request.category.map(Into::into);
+    let has_dates = request.published_after.is_some() || request.published_before.is_some();
+    if has_dates
+        && matches!(
+            category,
+            Some(ExaSearchCategory::Company | ExaSearchCategory::People)
+        )
+    {
+        return Err(WebRouteError::InvalidRequest);
+    }
+    if exclude_domains.is_some() && matches!(category, Some(ExaSearchCategory::People)) {
+        return Err(WebRouteError::InvalidRequest);
+    }
+
+    Ok(ExaSearchOptions {
+        query: query.to_owned(),
+        search_type: request.search_type.unwrap_or_default().into(),
+        num_results,
+        category,
+        include_domains,
+        exclude_domains,
+        published_after: request.published_after,
+        published_before: request.published_before,
+        freshness_hours: request.freshness_hours,
+    })
+}
+
+fn validate_domain_filters(
+    domains: Option<Vec<String>>,
+) -> Result<Option<Vec<String>>, WebRouteError> {
+    let Some(domains) = domains else {
+        return Ok(None);
+    };
+    if domains.is_empty() || domains.len() > MAX_DOMAIN_FILTER_ITEMS {
+        return Err(WebRouteError::InvalidRequest);
+    }
+    let mut normalized = Vec::with_capacity(domains.len());
+    for raw in domains {
+        validate_bounded_text(&raw, MAX_DOMAIN_VALUE_CHARS)?;
+        normalized.push(raw.trim().to_owned());
+    }
+    Ok(Some(normalized))
+}
+
+async fn execute_contents_v2(
+    client: &ExaClient,
+    options: ExaContentsOptions,
+) -> Result<WebContentsV2Response, WebRouteError> {
+    let started = Instant::now();
+    let urls = options.urls.clone();
+    let response = client
+        .contents(&options)
+        .await
+        .map_err(|error| map_exa_error("contents", &error))?;
+    Ok(format_contents_v2_response(&urls, response, started))
+}
+
+fn validate_contents_v2_request(
+    request: WebContentsV2Request,
+) -> Result<ExaContentsOptions, WebRouteError> {
+    if request.urls.is_empty() || request.urls.len() > MAX_CONTENTS_URLS {
+        return Err(WebRouteError::InvalidRequest);
+    }
+    if request
+        .freshness_hours
+        .is_some_and(|hours| !(MIN_FRESHNESS_HOURS..=MAX_FRESHNESS_HOURS).contains(&hours))
+    {
+        return Err(WebRouteError::InvalidRequest);
+    }
+    let max_characters = request.max_characters.unwrap_or(DEFAULT_CONTENTS_MAX_CHARS);
+    if !(MIN_CONTENTS_MAX_CHARS..=MAX_CONTENTS_MAX_CHARS).contains(&max_characters) {
+        return Err(WebRouteError::InvalidRequest);
+    }
+
+    let mut urls = Vec::with_capacity(request.urls.len());
+    let mut seen = HashSet::new();
+    for raw_url in request.urls {
+        let url =
+            normalize_public_https_url(&raw_url).map_err(|_| WebRouteError::InvalidRequest)?;
+        if !seen.insert(url.clone()) {
+            return Err(WebRouteError::InvalidRequest);
+        }
+        urls.push(url);
+    }
+
+    Ok(ExaContentsOptions {
+        urls,
+        freshness_hours: request.freshness_hours,
+        max_characters,
+    })
+}
+
+fn format_contents_v2_response(
+    urls: &[String],
+    response: ExaContentsResponse,
+    started: Instant,
+) -> WebContentsV2Response {
+    let trace_id = meaningful_trace_id(response.request_id.as_deref());
+    let requested_urls = urls.iter().cloned().collect::<HashSet<_>>();
+
+    let mut results_by_url: HashMap<String, ExaContentResult> = HashMap::new();
+    for result in response.results {
+        let Ok(url) = normalize_public_https_url(&result.url) else {
+            continue;
+        };
+        if requested_urls.contains(&url) {
+            results_by_url.entry(url).or_insert(result);
+        }
+    }
+
+    let mut statuses_by_url: HashMap<String, ExaContentStatus> = HashMap::new();
+    for status in response.statuses {
+        let Ok(url) = normalize_public_https_url(&status.id) else {
+            continue;
+        };
+        if requested_urls.contains(&url) {
+            statuses_by_url.entry(url).or_insert(status);
+        }
+    }
+
+    let mut cached_count = 0usize;
+    let mut live_count = 0usize;
+    let pages = urls
+        .iter()
+        .map(|url| {
+            let result = results_by_url.remove(url);
+            let status = statuses_by_url.remove(url);
+            let page = format_content_v2_page(url, result, status);
+            match page.source {
+                Some(WebContentSource::Cached) => cached_count += 1,
+                Some(WebContentSource::Live) => live_count += 1,
+                None => {}
+            }
+            page
+        })
+        .collect::<Vec<_>>();
+
+    let failed_page_count = pages.iter().filter(|page| page.error.is_some()).count();
+    info!(
+        surface = "direct",
+        provider = "exa",
+        page_count = pages.len(),
+        failed_page_count,
+        cached_count,
+        live_count,
+        elapsed_ms = started.elapsed().as_millis(),
+        "Completed web contents v2"
+    );
+    WebContentsV2Response { trace_id, pages }
+}
+
+fn format_content_v2_page(
+    url: &str,
+    result: Option<ExaContentResult>,
+    status: Option<ExaContentStatus>,
+) -> WebContentPage {
+    let source = status
+        .as_ref()
+        .and_then(|s| s.source.as_deref())
+        .and_then(|src| match src.to_ascii_lowercase().as_str() {
+            "cached" => Some(WebContentSource::Cached),
+            "live" => Some(WebContentSource::Live),
+            _ => None,
+        });
+
+    if status
+        .as_ref()
+        .is_some_and(|s| s.status.eq_ignore_ascii_case("error") || s.error.is_some())
+    {
+        return failed_content_page(url, "extraction_failed", "The page could not be extracted.");
+    }
+
+    let Some(result) = result else {
+        return failed_content_page(url, "missing_result", "No extraction result was returned.");
+    };
+
+    let Some(text) = result.text else {
+        return failed_content_page(url, "no_content", "No textual page content was returned.");
+    };
+
+    let sanitized = strip_image_embeds(&text);
+    if sanitized.trim().is_empty() {
+        return failed_content_page(url, "no_content", "No textual page content was returned.");
+    }
+
+    let title = result
+        .title
+        .as_deref()
+        .map(|value| compact_untrusted_markdown(value, MAX_TITLE_CHARS))
+        .filter(|value| !value.is_empty());
+    let published_at = result
+        .published_date
+        .as_deref()
+        .map(|value| compact_untrusted_markdown(value, MAX_PUBLISHED_AT_CHARS))
+        .filter(|value| !value.is_empty());
+    let author = result
+        .author
+        .as_deref()
+        .map(|value| compact_untrusted_markdown(value, MAX_AUTHOR_CHARS))
+        .filter(|value| !value.is_empty());
+
+    WebContentPage {
+        url: url.to_owned(),
+        title,
+        published_at,
+        author,
+        text: Some(sanitized),
+        source,
+        error: None,
+    }
+}
+
+fn failed_content_page(url: &str, code: &str, message: &str) -> WebContentPage {
+    WebContentPage {
+        url: url.to_owned(),
+        title: None,
+        published_at: None,
+        author: None,
+        text: None,
+        source: None,
+        error: Some(WebExtractPageError {
+            code: code.to_owned(),
+            message: message.to_owned(),
+        }),
+    }
+}
+
+fn map_exa_error(operation: &'static str, error: &ExaError) -> WebRouteError {
+    let trace_id = match error {
+        ExaError::Api { trace_id, .. }
+        | ExaError::ResponseTooLarge { trace_id, .. }
+        | ExaError::InvalidResponse { trace_id, .. } => meaningful_trace_id(Some(trace_id)),
+        _ => None,
+    };
+    let error_kind = match error {
+        ExaError::InvalidApiKey => "invalid_api_key",
+        ExaError::InvalidQuery => "invalid_query",
+        ExaError::InvalidParameter { .. } => "invalid_parameter",
+        ExaError::InvalidUrlCount { .. } => "invalid_url_count",
+        ExaError::InvalidUrl { .. } => "invalid_url",
+        ExaError::InvalidBaseUrl(_) => "invalid_base_url",
+        ExaError::Request { source, .. } if source.is_timeout() => "request_timeout",
+        ExaError::Request { source, .. } if source.is_connect() => "request_connect",
+        ExaError::Request { .. } => "request_failed",
+        ExaError::ResponseTooLarge { .. } => "response_too_large",
+        ExaError::Api { status, .. } if status.as_u16() == 429 => "rate_limited",
+        ExaError::Api { .. } => "api_error",
+        ExaError::InvalidResponse { .. } => "invalid_response",
+    };
+    warn!(
+        surface = "direct",
+        provider = "exa",
+        operation,
+        error_kind,
+        "Web provider request failed"
+    );
+
+    match error {
+        ExaError::InvalidQuery
+        | ExaError::InvalidParameter { .. }
+        | ExaError::InvalidUrlCount { .. }
+        | ExaError::InvalidUrl { .. } => WebRouteError::InvalidRequest,
+        ExaError::Api { status, .. } if matches!(status.as_u16(), 400 | 422) => {
+            WebRouteError::InvalidRequest
+        }
+        _ => WebRouteError::ProviderUnavailable { trace_id },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1069,7 +1660,7 @@ mod tests {
     }
 
     #[test]
-    fn route_paths_live_in_provider_neutral_v1_namespace() {
+    fn route_paths_live_in_provider_neutral_v1_and_v2_namespaces() {
         assert_eq!(
             WEB_SEARCH_PATH.parse::<Uri>().unwrap().path(),
             "/v1/web/search"
@@ -1078,5 +1669,154 @@ mod tests {
             WEB_EXTRACT_PATH.parse::<Uri>().unwrap().path(),
             "/v1/web/extract"
         );
+        assert_eq!(
+            WEB_SEARCH_V2_PATH.parse::<Uri>().unwrap().path(),
+            "/v2/web/search"
+        );
+        assert_eq!(
+            WEB_CONTENTS_V2_PATH.parse::<Uri>().unwrap().path(),
+            "/v2/web/contents"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_search_v2_defaults_to_lite_and_sanitizes_results() {
+        async fn handler(headers: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
+            assert_eq!(headers.get("x-api-key").unwrap(), "exa-test-key");
+            assert_eq!(body["type"], "lite");
+            assert_eq!(body["numResults"], 10);
+            assert!(body["contents"].get("maxAgeHours").is_none());
+            Json(json!({
+                "requestId": "exa-trace-1",
+                "results": [
+                    {
+                        "url": "http://127.0.0.1/private",
+                        "title": "Blocked",
+                        "highlights": ["secret"]
+                    },
+                    {
+                        "url": "https://docs.rs/tokio",
+                        "title": "Tokio Docs",
+                        "publishedDate": "2026-01-10",
+                        "author": "Tokio Team",
+                        "highlights": ["![img](https://evil.example/x.png) Async runtime for Rust"]
+                    }
+                ]
+            }))
+        }
+
+        let router = Router::new().route("/search", post(handler));
+        let (base_url, server) = test_server(router).await;
+        let client =
+            ExaClient::new_with_base_url_for_test("exa-test-key".to_owned(), &base_url).unwrap();
+
+        let options = validate_search_v2_request(WebSearchV2Request {
+            query: "tokio async runtime".to_owned(),
+            search_type: None,
+            num_results: None,
+            category: None,
+            include_domains: None,
+            exclude_domains: None,
+            published_after: None,
+            published_before: None,
+            freshness_hours: None,
+        })
+        .unwrap();
+
+        let response = execute_search_v2(&client, options).await.unwrap();
+        assert_eq!(response.trace_id.as_deref(), Some("exa-trace-1"));
+        assert_eq!(response.results.len(), 1);
+        assert_eq!(response.results[0].url, "https://docs.rs/tokio");
+        assert_eq!(
+            response.results[0].highlights[0],
+            "img Async runtime for Rust"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn execute_contents_v2_preserves_order_and_maps_partial_errors() {
+        async fn handler(Json(body): Json<Value>) -> Json<Value> {
+            assert_eq!(
+                body["urls"],
+                json!(["https://example.com/a", "https://example.com/b"])
+            );
+            Json(json!({
+                "requestId": "exa-contents-trace",
+                "results": [{
+                    "url": "https://example.com/a",
+                    "title": "Alpha",
+                    "text": "# Alpha\n![pic](https://cdn.example/a.png)\nBody text"
+                }],
+                "statuses": [
+                    { "id": "https://example.com/a", "status": "success", "source": "live" },
+                    { "id": "https://example.com/b", "status": "error", "error": { "tag": "CRAWL_TIMEOUT" } }
+                ]
+            }))
+        }
+
+        let router = Router::new().route("/contents", post(handler));
+        let (base_url, server) = test_server(router).await;
+        let client =
+            ExaClient::new_with_base_url_for_test("exa-test-key".to_owned(), &base_url).unwrap();
+
+        let options = validate_contents_v2_request(WebContentsV2Request {
+            urls: vec![
+                "https://example.com/a".to_owned(),
+                "https://example.com/b".to_owned(),
+            ],
+            freshness_hours: Some(0),
+            max_characters: None,
+        })
+        .unwrap();
+
+        let response = execute_contents_v2(&client, options).await.unwrap();
+        assert_eq!(response.trace_id.as_deref(), Some("exa-contents-trace"));
+        assert_eq!(response.pages.len(), 2);
+        assert_eq!(response.pages[0].source, Some(WebContentSource::Live));
+        assert!(response.pages[0]
+            .text
+            .as_deref()
+            .unwrap()
+            .contains("Body text"));
+        assert!(!response.pages[0]
+            .text
+            .as_deref()
+            .unwrap()
+            .contains("https://cdn.example"));
+        assert_eq!(
+            response.pages[1].error.as_ref().map(|e| e.code.as_str()),
+            Some("extraction_failed")
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn validate_search_v2_rejects_invalid_combinations() {
+        assert!(validate_search_v2_request(WebSearchV2Request {
+            query: "maple".to_owned(),
+            search_type: None,
+            num_results: Some(11),
+            category: None,
+            include_domains: None,
+            exclude_domains: None,
+            published_after: None,
+            published_before: None,
+            freshness_hours: None,
+        })
+        .is_err());
+
+        assert!(validate_search_v2_request(WebSearchV2Request {
+            query: "maple".to_owned(),
+            search_type: None,
+            num_results: None,
+            category: Some(WebSearchV2Category::Company),
+            include_domains: None,
+            exclude_domains: None,
+            published_after: Some("2026-01-01".to_owned()),
+            published_before: None,
+            freshness_hours: None,
+        })
+        .is_err());
     }
 }

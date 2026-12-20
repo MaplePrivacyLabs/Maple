@@ -1148,6 +1148,35 @@ A restart should not be needed but if you need to:
 sudo systemctl restart vsock-kagi-proxy.service
 ```
 
+#### Exa Search V2 proxy
+
+```sh
+sudo vim /etc/systemd/system/vsock-exa-proxy.service
+```
+
+```
+[Unit]
+Description=Vsock Exa Search Proxy Service
+After=network.target
+
+[Service]
+User=root
+ExecStart=/usr/bin/vsock-proxy 8054 api.exa.ai 443
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Activate the service:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable vsock-exa-proxy.service
+sudo systemctl start vsock-exa-proxy.service
+sudo systemctl status vsock-exa-proxy.service
+```
+
 ## Vsock Tinfoil proxies
 Create vsock proxy services so that the in-process Tinfoil Rust SDK can talk to Tinfoil services:
 

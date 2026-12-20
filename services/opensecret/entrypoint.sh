@@ -558,6 +558,10 @@ log "Added Tinfoil proxy domains (including legacy router domains) to /etc/hosts
 echo "127.0.0.23 kagi.com" >> /etc/hosts
 log "Added Kagi Search domain to /etc/hosts"
 
+# Add Exa Search V2 hostname to /etc/hosts
+echo "127.0.0.46 api.exa.ai" >> /etc/hosts
+log "Added Exa Search domain to /etc/hosts"
+
 # Append the validated database hostname last so it cannot shadow any
 # hardcoded enclave service domain above.
 if ! DB_HOSTNAME=$(extract_and_validate_db_hostname "$decoded_db_url" /etc/hosts); then
@@ -719,6 +723,10 @@ run_forever tf_tinfoil_router_inf10 python3 /app/traffic_forwarder.py 127.0.0.32
 # Start the traffic forwarder for Kagi Search in the background
 log "Starting Kagi Search traffic forwarder"
 run_forever tf_kagi_search python3 /app/traffic_forwarder.py 127.0.0.23 443 3 8026 &
+
+# Start the traffic forwarder for Exa Search in the background
+log "Starting Exa Search traffic forwarder"
+run_forever tf_exa_search python3 /app/traffic_forwarder.py 127.0.0.46 443 3 8054 &
 
 # Wait for the forwarders to start
 log "Waiting for forwarders to start"
@@ -988,6 +996,14 @@ if timeout 5 bash -c '</dev/tcp/127.0.0.23/443'; then
     log "Kagi Search connection successful"
 else
     log "Kagi Search connection failed"
+fi
+
+# Test the connection to Exa Search
+log "Testing connection to Exa Search:"
+if timeout 5 bash -c '</dev/tcp/127.0.0.46/443'; then
+    log "Exa Search connection successful"
+else
+    log "Exa Search connection failed"
 fi
 
 # Start the continuum-proxy if we're in AWS Nitro mode
