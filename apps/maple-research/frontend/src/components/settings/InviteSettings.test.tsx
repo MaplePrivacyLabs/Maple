@@ -76,7 +76,8 @@ describe("InviteSettingsView", () => {
     expect(mintButton).toBeDefined();
     expect(tree.root.findAllByType("input")).toHaveLength(0);
     // No 0 / $0 stat cards before a link exists.
-    expect(textContent(tree.root)).not.toContain("Friends who joined");
+    expect(textContent(tree.root)).not.toContain("Friends joined");
+    expect(textContent(tree.root)).not.toContain("Friends subscribed");
     expect(textContent(tree.root)).not.toContain("Extra usage earned");
 
     act(() => {
@@ -122,8 +123,9 @@ describe("InviteSettingsView", () => {
 
     const allText = textContent(tree.root);
     expect(allText).toContain("Give a friend 15% off. Get $10 of extra usage.");
-    expect(allText).toContain("Extra usage earned$20");
-    expect(allText).toContain("2 friends qualified · +$10 pending");
+    expect(allText).toContain("Friends joined3Signed up with your link");
+    expect(allText).toContain("Friends subscribed32 earned · 1 pending");
+    expect(allText).toContain("Extra usage earned$20+$10 pending");
     expect(allText).toContain("Or share codeK7QMP4XA");
     expect(allText).not.toContain("See plans");
     expect(allText.toLowerCase()).not.toContain("credits");
@@ -173,7 +175,7 @@ describe("InviteSettingsView", () => {
     expect(allText).not.toContain("% off");
     expect(allText).toContain("Your extra usage is waiting for a paid plan.");
     expect(allText).toContain("Extra usage earned$10");
-    expect(allText).toContain("$10 waiting · unlocks when you subscribe");
+    expect(allText).toContain("Waiting for a paid plan");
     expect(allText.toLowerCase()).not.toContain("credits");
     // The notice sits with the rewards, after the share card.
     expect(allText.indexOf("Your invite")).toBeLessThan(
@@ -189,7 +191,7 @@ describe("InviteSettingsView", () => {
     expect(seePlans).toBe(1);
   });
 
-  test("extra usage subtext speaks in dollars for paid and Free accounts", () => {
+  test("stat tiles clearly show joined, subscribed, and extra usage states for paid and Free accounts", () => {
     const sub = (
       joined: number,
       pending_rewards: number,
@@ -214,14 +216,36 @@ describe("InviteSettingsView", () => {
       return text;
     };
 
-    expect(sub(0, 0, 0)).toContain("Extra usage earned$0$10 for each friend who subscribes");
-    expect(sub(2, 0, 0)).toContain("Extra usage earned$0Arrives after their second paid month");
-    expect(sub(2, 1, 0)).toContain("+$10 pending · arrives after their second paid month");
-    expect(sub(2, 1, 1)).toContain("Extra usage earned$101 friend qualified · +$10 pending");
-    expect(sub(3, 0, 2)).toContain("Extra usage earned$202 friends qualified");
-    expect(sub(2, 0, 1, true)).toContain(
-      "Extra usage earned$10$10 waiting · unlocks when you subscribe"
-    );
+    const empty = sub(0, 0, 0);
+    expect(empty).toContain("Friends joined0Share your link to get started");
+    expect(empty).toContain("Friends subscribed0On a paid Pro or Max plan");
+    expect(empty).toContain("Extra usage earned$0$10 after their 2nd paid month");
+
+    const joinedOnly = sub(2, 0, 0);
+    expect(joinedOnly).toContain("Friends joined2Signed up with your link");
+    expect(joinedOnly).toContain("Friends subscribed0On a paid Pro or Max plan");
+    expect(joinedOnly).toContain("Extra usage earned$0$10 after their 2nd paid month");
+
+    const pendingOnly = sub(2, 1, 0);
+    expect(pendingOnly).toContain("Friends joined2Signed up with your link");
+    expect(pendingOnly).toContain("Friends subscribed1Waiting on 2nd paid month");
+    expect(pendingOnly).toContain("Extra usage earned$0+$10 pending");
+
+    const mixed = sub(2, 1, 1);
+    expect(mixed).toContain("Friends subscribed21 earned · 1 pending");
+    expect(mixed).toContain("Extra usage earned$10+$10 pending");
+
+    const settled = sub(3, 0, 2);
+    expect(settled).toContain("Friends subscribed22 rewards earned");
+    expect(settled).toContain("Extra usage earned$20Added to your usage balance");
+
+    const freeSettled = sub(2, 0, 1, true);
+    expect(freeSettled).toContain("Friends subscribed11 reward earned");
+    expect(freeSettled).toContain("Extra usage earned$10Waiting for a paid plan");
+
+    const freeMixed = sub(2, 1, 1, true);
+    expect(freeMixed).toContain("Friends subscribed21 earned · 1 pending");
+    expect(freeMixed).toContain("Extra usage earned$10Waiting · +$10 pending");
   });
 
   test("renders error state with retry callback", () => {
