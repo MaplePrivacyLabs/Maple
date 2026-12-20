@@ -495,6 +495,10 @@ pub(crate) struct RateLimits {
     pub(crate) recovery_management: Arc<Limiter>,
     /// Authenticated API-key creation budget per account.
     pub(crate) api_key_create: Arc<Limiter>,
+    /// Authenticated conversation/instruction/project CRUD budget per account.
+    pub(crate) storage_crud: Arc<Limiter>,
+    /// Authenticated `/v1/responses/:id*` retrieval/delete/cancel budget per account.
+    pub(crate) responses_read: Arc<Limiter>,
 }
 
 impl RateLimits {
@@ -600,6 +604,8 @@ impl RateLimits {
             )),
             recovery_management: per_hour("recovery_management", 20, DEFAULT_MAX_KEYS),
             api_key_create: per_hour("api_key_create", 20, DEFAULT_MAX_KEYS),
+            storage_crud: per_minute("storage_crud", 180, DEFAULT_MAX_KEYS),
+            responses_read: per_minute("responses_read", 300, DEFAULT_MAX_KEYS),
         }
     }
 }
@@ -1131,6 +1137,10 @@ mod tests {
         assert!(limits.recovery_management.policy.evict_unblocked_on_full);
         assert_eq!(limits.recovery_management.policy.limit, 20);
         assert!(limits.api_key_create.policy.evict_unblocked_on_full);
+        assert!(limits.storage_crud.policy.evict_unblocked_on_full);
+        assert_eq!(limits.storage_crud.policy.limit, 180);
+        assert!(limits.responses_read.policy.evict_unblocked_on_full);
+        assert_eq!(limits.responses_read.policy.limit, 300);
 
         // Domain separation between project emails and transport sessions.
         let email_p1 = Key::project_email(1, "alice@example.com");

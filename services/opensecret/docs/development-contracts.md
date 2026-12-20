@@ -201,8 +201,11 @@ inputs, never in command arguments or logs.
 The authenticated model catalog (`GET /v1/models/catalog`) has its own 60
 requests per account per rolling minute. Its existing access policy remains
 unchanged. Direct `POST /v1/web/search` and `POST /v1/web/extract` requests
-share another 60 per account per rolling minute. Neither bucket consumes
-inference capacity. See [audio limits](transcription.md) and
+share another 60 per account per rolling minute. Conversation, instruction, and
+conversation-project CRUD routes share a 180 per account per rolling minute
+`storage_crud` budget, and `/v1/responses/:id*` retrieval/delete/cancel routes
+share a 300 per account per rolling minute `responses_read` budget. None of
+these buckets consume inference capacity. See [audio limits](transcription.md) and
 [remote enrollment and relay admission](remote-enrollment.md) for their
 independent budgets and eligibility checks.
 

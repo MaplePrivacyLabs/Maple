@@ -114,6 +114,13 @@ fn is_non_public_ipv6(address: Ipv6Addr) -> bool {
         || address.is_unicast_link_local()
         || address.is_multicast()
         || (segments[0] & 0xffc0) == 0xfec0
+        // RFC 2765 IPv4-translated IPv6 prefix ::ffff:0:0:0/96
+        || (segments[0] == 0
+            && segments[1] == 0
+            && segments[2] == 0
+            && segments[3] == 0
+            && segments[4] == 0xffff
+            && segments[5] == 0)
         || (segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0)
         || (segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001)
         || (segments[0] == 0x2001 && matches!(segments[1], 0x0000 | 0x0db8))
@@ -174,8 +181,15 @@ fn strip_raw_html_tags(html: &str) -> String {
         let tag_start = cursor + relative_start;
         text.push_str(&html[cursor..tag_start]);
 
+        if !starts_with_html_tag_prefix(&html[tag_start..]) {
+            text.push('<');
+            cursor = tag_start + 1;
+            continue;
+        }
+
         let Some(tag_end) = find_html_tag_end(html, tag_start) else {
-            text.push_str(&html[tag_start..]);
+            // Drop unclosed raw HTML tag/comment/directive prefixes (e.g.,
+            // `<img src="...` or `<script ...`).
             return text;
         };
 
@@ -184,6 +198,13 @@ fn strip_raw_html_tags(html: &str) -> String {
 
     text.push_str(&html[cursor..]);
     text
+}
+
+fn starts_with_html_tag_prefix(fragment: &str) -> bool {
+    fragment
+        .as_bytes()
+        .get(1)
+        .is_some_and(|next| next.is_ascii_alphabetic() || matches!(next, b'/' | b'!' | b'?'))
 }
 
 fn find_html_tag_end(html: &str, tag_start: usize) -> Option<usize> {
@@ -274,6 +295,8 @@ mod tests {
             "https://[2002:7f00:1::]/page",
             "https://[64:ff9b::7f00:1]/page",
             "https://[64:ff9b:1::c000:201]/page",
+            "https://[::ffff:0:127.0.0.1]/page",
+            "https://[::ffff:0:169.254.169.254]/page",
             "https://[100::1]/page",
             "https://user:password@example.com/page",
             "https://example.com\n.evil.test/page",
@@ -333,5 +356,18 @@ mod tests {
         let compact = compact_untrusted_markdown(&"x".repeat(100), 10);
         assert_eq!(compact, "xxxxxxx...");
         assert_eq!(compact.chars().count(), 10);
+    }
+
+    #[test]
+    fn strip_raw_html_tags_drops_unclosed_html_tags_but_keeps_plain_lt() {
+        assert_eq!(
+            strip_raw_html_tags("hello <img src=\"https://evil.example/x"),
+            "hello "
+        );
+        assert_eq!(
+            strip_raw_html_tags("before <script type=\"text/javascript"),
+            "before "
+        );
+        assert_eq!(strip_raw_html_tags("a < 5 and b > 2"), "a < 5 and b > 2");
     }
 }

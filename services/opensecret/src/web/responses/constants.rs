@@ -91,6 +91,20 @@ pub const DEFAULT_PAGINATION_LIMIT: i64 = 20;
 pub const MAX_PAGINATION_LIMIT: i64 = 100;
 pub const DEFAULT_PAGINATION_ORDER: &str = "desc";
 
+/// Storage & request input bounds (H-15 / M-13)
+pub const MAX_METADATA_BYTES: usize = 16 * 1024;
+pub const MAX_METADATA_KEYS: usize = 32;
+pub const MAX_INSTRUCTION_NAME_BYTES: usize = 512;
+pub const MAX_PROJECT_NAME_BYTES: usize = 512;
+pub const MAX_INSTRUCTION_PROMPT_BYTES: usize = 128 * 1024;
+pub const MAX_RESPONSES_TOOLS_COUNT: usize = 32;
+pub const MAX_RESPONSES_TOOLS_BYTES: usize = 256 * 1024;
+pub const MAX_RESPONSES_INPUT_MESSAGES: usize = 64;
+/// Maximum encrypted bytes materialized in one list page (row 0 is always
+/// returned so cursor pagination never stalls on an oversized legacy row).
+pub const MAX_LIST_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_CONVERSATION_ITEMS_LIST_BYTES: usize = 16 * 1024 * 1024;
+
 /// Tool call defaults
 pub const DEFAULT_TOOL_FUNCTION_NAME: &str = "function";
 

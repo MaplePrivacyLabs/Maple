@@ -11,7 +11,8 @@ use crate::{
         encryption_middleware::{decrypt_request, encrypt_response, Decrypted, TransportSession},
         responses::{
             constants::{
-                DEFAULT_PAGINATION_LIMIT, DEFAULT_PAGINATION_ORDER, MAX_PAGINATION_LIMIT,
+                DEFAULT_PAGINATION_LIMIT, DEFAULT_PAGINATION_ORDER, MAX_INSTRUCTION_NAME_BYTES,
+                MAX_INSTRUCTION_PROMPT_BYTES, MAX_LIST_RESPONSE_BYTES, MAX_PAGINATION_LIMIT,
                 OBJECT_TYPE_LIST,
             },
             error_mapping, DeletedObjectResponse, Paginator,
@@ -245,6 +246,43 @@ impl InstructionResponseBuilder {
 // Handlers
 // ============================================================================
 
+fn validate_instruction_name(name: &str) -> Result<(), ApiError> {
+    if name.trim().is_empty() {
+        error!("Empty instruction name provided");
+        return Err(ApiError::BadRequest);
+    }
+    if name.len() > MAX_INSTRUCTION_NAME_BYTES {
+        return Err(ApiError::PayloadTooLarge);
+    }
+    Ok(())
+}
+
+fn validate_instruction_prompt(prompt: &str) -> Result<(), ApiError> {
+    if prompt.trim().is_empty() {
+        error!("Empty instruction prompt provided");
+        return Err(ApiError::BadRequest);
+    }
+    if prompt.len() > MAX_INSTRUCTION_PROMPT_BYTES {
+        return Err(ApiError::PayloadTooLarge);
+    }
+    Ok(())
+}
+
+async fn count_tokens_offloaded(text: String) -> Result<i32, ApiError> {
+    let token_count = tokio::task::spawn_blocking(move || count_tokens(&text))
+        .await
+        .map_err(|_| ApiError::InternalServerError)?;
+    Ok(if token_count > i32::MAX as usize {
+        warn!(
+            "Prompt token count {} exceeds i32::MAX, clamping to i32::MAX",
+            token_count
+        );
+        i32::MAX
+    } else {
+        token_count as i32
+    })
+}
+
 /// POST /v1/instructions - Create a new user instruction
 async fn create_instruction(
     State(state): State<Arc<AppState>>,
@@ -255,16 +293,8 @@ async fn create_instruction(
 ) -> Result<Response, ApiError> {
     debug!("Creating new instruction");
 
-    // Validate input
-    if body.name.trim().is_empty() {
-        error!("Empty instruction name provided");
-        return Err(ApiError::BadRequest);
-    }
-
-    if body.prompt.trim().is_empty() {
-        error!("Empty instruction prompt provided");
-        return Err(ApiError::BadRequest);
-    }
+    validate_instruction_name(&body.name)?;
+    validate_instruction_prompt(&body.prompt)?;
 
     // Get user's encryption key
     let user_key = state
@@ -272,17 +302,8 @@ async fn create_instruction(
         .await
         .map_err(|_| error_mapping::map_key_retrieval_error())?;
 
-    // Count tokens for the prompt
-    let token_count = count_tokens(&body.prompt);
-    let prompt_tokens = if token_count > i32::MAX as usize {
-        warn!(
-            "Prompt token count {} exceeds i32::MAX, clamping to i32::MAX",
-            token_count
-        );
-        i32::MAX
-    } else {
-        token_count as i32
-    };
+    // Count tokens off Tokio worker threads
+    let prompt_tokens = count_tokens_offloaded(body.prompt.clone()).await?;
 
     // Encrypt name and prompt
     let name_enc = encrypt_with_key(&user_key, body.name.as_bytes()).await;
@@ -301,7 +322,7 @@ async fn create_instruction(
     let instruction = state
         .db
         .create_user_instruction(new_instruction)
-        .map_err(error_mapping::map_generic_db_error)?;
+        .map_err(error_mapping::map_instruction_error)?;
 
     let response = InstructionResponseBuilder::new(instruction)
         .name(body.name.clone())
@@ -349,6 +370,15 @@ async fn update_instruction(
         return Err(ApiError::BadRequest);
     }
 
+    // Validate updated fields before loading/encrypting. Existing stored values
+    // stay readable when only another field (e.g., `is_default`) is updated.
+    if let Some(ref name) = body.name {
+        validate_instruction_name(name)?;
+    }
+    if let Some(ref prompt) = body.prompt {
+        validate_instruction_prompt(prompt)?;
+    }
+
     let ctx = InstructionContext::load(&state, instruction_id, &user, &auth_context).await?;
     let (current_name, current_prompt) = ctx.decrypt_content()?;
 
@@ -372,17 +402,8 @@ async fn update_instruction(
     let name_enc = encrypt_with_key(&ctx.user_key, final_name.as_bytes()).await;
     let prompt_enc = encrypt_with_key(&ctx.user_key, final_prompt.as_bytes()).await;
 
-    // Count tokens for the final prompt
-    let token_count = count_tokens(final_prompt);
-    let prompt_tokens = if token_count > i32::MAX as usize {
-        warn!(
-            "Final prompt token count {} exceeds i32::MAX, clamping to i32::MAX",
-            token_count
-        );
-        i32::MAX
-    } else {
-        token_count as i32
-    };
+    // Count tokens off Tokio worker threads
+    let prompt_tokens = count_tokens_offloaded(final_prompt.clone()).await?;
 
     // Update instruction in database
     let updated_instruction = state
@@ -467,33 +488,50 @@ async fn list_instructions(
         .await
         .map_err(|_| error_mapping::map_key_retrieval_error())?;
 
-    // Convert to response format
-    let data: Vec<InstructionResponse> = instructions_to_return
-        .iter()
-        .map(|inst| -> Result<InstructionResponse, ApiError> {
-            let name = decrypt_string(&user_key, inst.name_enc.as_ref())
-                .map_err(|_| error_mapping::map_decryption_error("instruction name"))?
-                .ok_or_else(|| {
-                    error!("Instruction name decryption returned None");
-                    ApiError::InternalServerError
-                })?;
+    // Convert to response format, bounding total encrypted bytes materialized
+    // per page (always returning at least row 0 so cursor pagination advances).
+    let mut data = Vec::with_capacity(instructions_to_return.len());
+    let mut accumulated_bytes = 0usize;
+    let mut truncated_by_budget = false;
+    for (idx, inst) in instructions_to_return.iter().enumerate() {
+        let row_bytes = inst
+            .name_enc
+            .as_ref()
+            .map_or(0, Vec::len)
+            .saturating_add(inst.prompt_enc.len());
+        if idx > 0 && accumulated_bytes.saturating_add(row_bytes) > MAX_LIST_RESPONSE_BYTES {
+            truncated_by_budget = true;
+            break;
+        }
+        accumulated_bytes = accumulated_bytes.saturating_add(row_bytes);
 
-            let prompt = decrypt_string(&user_key, Some(&inst.prompt_enc))
-                .map_err(|_| error_mapping::map_decryption_error("instruction prompt"))?
-                .ok_or_else(|| {
-                    error!("Instruction prompt decryption returned None");
-                    ApiError::InternalServerError
-                })?;
+        let name = decrypt_string(&user_key, inst.name_enc.as_ref())
+            .map_err(|_| error_mapping::map_decryption_error("instruction name"))?
+            .ok_or_else(|| {
+                error!("Instruction name decryption returned None");
+                ApiError::InternalServerError
+            })?;
 
-            Ok(InstructionResponseBuilder::new(inst.clone())
+        let prompt = decrypt_string(&user_key, Some(&inst.prompt_enc))
+            .map_err(|_| error_mapping::map_decryption_error("instruction prompt"))?
+            .ok_or_else(|| {
+                error!("Instruction prompt decryption returned None");
+                ApiError::InternalServerError
+            })?;
+
+        data.push(
+            InstructionResponseBuilder::new(inst.clone())
                 .name(name)
                 .prompt(prompt)
-                .build())
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+                .build(),
+        );
+    }
+
+    let has_more = has_more || truncated_by_budget;
+    let returned_slice = &instructions_to_return[..data.len()];
 
     // Extract cursor IDs using centralized utility
-    let (first_id, last_id) = Paginator::get_cursor_ids(instructions_to_return, |inst| inst.uuid);
+    let (first_id, last_id) = Paginator::get_cursor_ids(returned_slice, |inst| inst.uuid);
 
     let response = InstructionListResponse {
         object: OBJECT_TYPE_LIST,
@@ -581,6 +619,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(set_default_instruction)
                 .layer(from_fn_with_state(state.clone(), decrypt_request::<()>)),
         )
+        .route_layer(from_fn_with_state(
+            state.rate_limits.storage_crud.clone(),
+            crate::web::rate_limit::enforce_user,
+        ))
         .with_state(state)
 }
 
@@ -612,5 +654,25 @@ mod tests {
         assert_eq!(params.limit, 5);
         assert_eq!(params.after, Some(after));
         assert_eq!(params.order, "asc");
+    }
+
+    #[test]
+    fn instruction_name_and_prompt_enforce_byte_bounds() {
+        use super::{validate_instruction_name, validate_instruction_prompt};
+        use crate::web::responses::constants::{
+            MAX_INSTRUCTION_NAME_BYTES, MAX_INSTRUCTION_PROMPT_BYTES,
+        };
+        use crate::ApiError;
+
+        assert!(validate_instruction_name(&"a".repeat(MAX_INSTRUCTION_NAME_BYTES)).is_ok());
+        assert!(matches!(
+            validate_instruction_name(&"a".repeat(MAX_INSTRUCTION_NAME_BYTES + 1)),
+            Err(ApiError::PayloadTooLarge)
+        ));
+        assert!(validate_instruction_prompt(&"p".repeat(MAX_INSTRUCTION_PROMPT_BYTES)).is_ok());
+        assert!(matches!(
+            validate_instruction_prompt(&"p".repeat(MAX_INSTRUCTION_PROMPT_BYTES + 1)),
+            Err(ApiError::PayloadTooLarge)
+        ));
     }
 }

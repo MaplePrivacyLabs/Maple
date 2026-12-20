@@ -529,19 +529,29 @@ impl ConversationItemConverter {
     ///
     /// # Errors
     /// Returns ApiError if any message conversion fails
-    pub fn messages_to_items(
+    /// Convert messages to items, bounding total materialized encrypted bytes
+    /// per page while always admitting at least row 0 so cursor pagination
+    /// never stalls on an oversized legacy row. Returns `(items, truncated)`.
+    pub fn messages_to_items_bounded(
         raw_messages: &[RawThreadMessage],
         user_key: &SecretKey,
-        start_index: usize,
-        limit: usize,
-    ) -> Result<Vec<ConversationItem>, ApiError> {
-        let mut items = Vec::new();
+        max_bytes: usize,
+    ) -> Result<(Vec<ConversationItem>, bool), ApiError> {
+        let mut items = Vec::with_capacity(raw_messages.len());
+        let mut accumulated_bytes = 0usize;
+        let mut truncated = false;
 
-        for msg in raw_messages.iter().skip(start_index).take(limit) {
+        for (idx, msg) in raw_messages.iter().enumerate() {
+            let row_bytes = msg.content_enc.as_ref().map_or(0, Vec::len);
+            if idx > 0 && accumulated_bytes.saturating_add(row_bytes) > max_bytes {
+                truncated = true;
+                break;
+            }
+            accumulated_bytes = accumulated_bytes.saturating_add(row_bytes);
             items.push(Self::message_to_item(msg, user_key)?);
         }
 
-        Ok(items)
+        Ok((items, truncated))
     }
 }
 

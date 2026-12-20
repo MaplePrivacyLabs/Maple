@@ -42,11 +42,12 @@ use crate::models::response_compaction::{
     CompactionSnapshot, ContextItemKey, NewCompactionCheckpoint,
 };
 use crate::models::responses::{
-    validate_conversation_project_limit, AssistantMessage, Conversation, ConversationProject,
-    ConversationProjectFilter, NewAssistantMessage, NewConversation, NewConversationProject,
-    NewReasoningItem, NewResponse, NewToolCall, NewToolOutput, NewUserInstruction, NewUserMessage,
-    PersistedResponseWithToolItems, ProjectInstructionUpdate, RawThreadMessage, ReasoningItem,
-    Response, ResponseStatus, ResponsesError, ToolCall, ToolOutput, UserInstruction, UserMessage,
+    validate_conversation_project_limit, validate_user_instruction_limit, AssistantMessage,
+    Conversation, ConversationProject, ConversationProjectFilter, NewAssistantMessage,
+    NewConversation, NewConversationProject, NewReasoningItem, NewResponse, NewToolCall,
+    NewToolOutput, NewUserInstruction, NewUserMessage, PersistedResponseWithToolItems,
+    ProjectInstructionUpdate, RawThreadMessage, ReasoningItem, Response, ResponseStatus,
+    ResponsesError, ToolCall, ToolOutput, UserInstruction, UserMessage,
 };
 use crate::models::schema::users;
 use crate::models::token_usage::{NewTokenUsage, TokenUsage, TokenUsageError};
@@ -3415,10 +3416,22 @@ impl DBConnection for PostgresConnection {
     ) -> Result<UserInstruction, DBError> {
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
 
-        use crate::models::schema::user_instructions;
+        use crate::models::schema::{user_instructions, users};
         use diesel::prelude::*;
 
-        conn.transaction(|tx| {
+        conn.transaction::<UserInstruction, ResponsesError, _>(|tx| {
+            users::table
+                .filter(users::uuid.eq(new_instruction.user_id))
+                .select(users::id)
+                .for_update()
+                .first::<i32>(tx)?;
+
+            if new_instruction.project_id.is_none() {
+                let existing_count =
+                    UserInstruction::count_personal_for_user(tx, new_instruction.user_id)?;
+                validate_user_instruction_limit(existing_count)?;
+            }
+
             // If this instruction should be default, clear other defaults first
             if new_instruction.is_default {
                 diesel::update(
@@ -3434,8 +3447,9 @@ impl DBConnection for PostgresConnection {
             diesel::insert_into(user_instructions::table)
                 .values(&new_instruction)
                 .get_result(tx)
+                .map_err(ResponsesError::DatabaseError)
         })
-        .map_err(|e| DBError::ResponsesError(ResponsesError::DatabaseError(e)))
+        .map_err(DBError::from)
     }
 
     fn update_user_instruction(

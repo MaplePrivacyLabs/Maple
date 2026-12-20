@@ -43,11 +43,22 @@ pub enum ResponsesError {
 }
 
 pub const MAX_CONVERSATION_PROJECTS_PER_USER: i64 = 10;
+pub const MAX_USER_INSTRUCTIONS_PER_USER: i64 = 100;
 
 pub fn validate_conversation_project_limit(
     existing_project_count: i64,
 ) -> Result<(), ResponsesError> {
     if existing_project_count >= MAX_CONVERSATION_PROJECTS_PER_USER {
+        Err(ResponsesError::ValidationError)
+    } else {
+        Ok(())
+    }
+}
+
+pub fn validate_user_instruction_limit(
+    existing_instruction_count: i64,
+) -> Result<(), ResponsesError> {
+    if existing_instruction_count >= MAX_USER_INSTRUCTIONS_PER_USER {
         Err(ResponsesError::ValidationError)
     } else {
         Ok(())
@@ -521,6 +532,22 @@ pub struct UserInstruction {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub project_id: Option<i64>,
+}
+
+impl UserInstruction {
+    pub fn count_personal_for_user(
+        conn: &mut PgConnection,
+        user_id: Uuid,
+    ) -> Result<i64, ResponsesError> {
+        use diesel::dsl::count;
+
+        user_instructions::table
+            .filter(user_instructions::user_id.eq(user_id))
+            .filter(user_instructions::project_id.is_null())
+            .select(count(user_instructions::id))
+            .first(conn)
+            .map_err(ResponsesError::DatabaseError)
+    }
 }
 
 #[derive(Insertable, Debug)]
@@ -1821,7 +1848,10 @@ impl RawThreadMessage {
 
 #[cfg(test)]
 mod tests {
-    use super::{validate_conversation_project_limit, ResponsesError};
+    use super::{
+        validate_conversation_project_limit, validate_user_instruction_limit, ResponsesError,
+        MAX_USER_INSTRUCTIONS_PER_USER,
+    };
 
     #[test]
     fn conversation_project_limit_allows_creating_the_tenth_project() {
@@ -1832,5 +1862,14 @@ mod tests {
     fn conversation_project_limit_rejects_creating_the_eleventh_project() {
         let error = validate_conversation_project_limit(10).unwrap_err();
         assert!(matches!(error, ResponsesError::ValidationError));
+    }
+
+    #[test]
+    fn user_instruction_limit_enforces_personal_cap() {
+        assert!(validate_user_instruction_limit(MAX_USER_INSTRUCTIONS_PER_USER - 1).is_ok());
+        assert!(matches!(
+            validate_user_instruction_limit(MAX_USER_INSTRUCTIONS_PER_USER),
+            Err(ResponsesError::ValidationError)
+        ));
     }
 }

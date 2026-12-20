@@ -10,7 +10,8 @@ use crate::{
         encryption_middleware::{decrypt_request, encrypt_response, Decrypted, TransportSession},
         responses::{
             constants::{
-                DEFAULT_PAGINATION_LIMIT, DEFAULT_PAGINATION_ORDER, MAX_PAGINATION_LIMIT,
+                DEFAULT_PAGINATION_LIMIT, DEFAULT_PAGINATION_ORDER, MAX_INSTRUCTION_PROMPT_BYTES,
+                MAX_LIST_RESPONSE_BYTES, MAX_PAGINATION_LIMIT, MAX_PROJECT_NAME_BYTES,
                 OBJECT_TYPE_CONVERSATION_PROJECT, OBJECT_TYPE_LIST,
             },
             error_mapping, DeletedObjectResponse, NullableField, Paginator,
@@ -124,9 +125,21 @@ fn validate_project_name(name: &str) -> Result<String, ApiError> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
         Err(ApiError::BadRequest)
+    } else if trimmed.len() > MAX_PROJECT_NAME_BYTES {
+        Err(ApiError::PayloadTooLarge)
     } else {
         Ok(trimmed.to_string())
     }
+}
+
+fn validate_project_instructions(prompt: &str) -> Result<(), ApiError> {
+    if prompt.trim().is_empty() {
+        return Err(ApiError::BadRequest);
+    }
+    if prompt.len() > MAX_INSTRUCTION_PROMPT_BYTES {
+        return Err(ApiError::PayloadTooLarge);
+    }
+    Ok(())
 }
 
 fn decrypt_project_instruction(
@@ -213,7 +226,16 @@ async fn list_conversation_projects(
         .map_err(|_| error_mapping::map_key_retrieval_error())?;
 
     let mut data = Vec::with_capacity(projects_to_return.len());
-    for project in projects_to_return {
+    let mut accumulated_bytes = 0usize;
+    let mut truncated_by_budget = false;
+    for (idx, project) in projects_to_return.iter().enumerate() {
+        let row_bytes = project.name_enc.len();
+        if idx > 0 && accumulated_bytes.saturating_add(row_bytes) > MAX_LIST_RESPONSE_BYTES {
+            truncated_by_budget = true;
+            break;
+        }
+        accumulated_bytes = accumulated_bytes.saturating_add(row_bytes);
+
         let name = decrypt_string(&user_key, Some(&project.name_enc))
             .map_err(|_| error_mapping::map_decryption_error("conversation project name"))?
             .ok_or(ApiError::InternalServerError)?;
@@ -227,7 +249,9 @@ async fn list_conversation_projects(
         });
     }
 
-    let (first_id, last_id) = Paginator::get_cursor_ids(projects_to_return, |project| project.uuid);
+    let has_more = has_more || truncated_by_budget;
+    let returned_slice = &projects_to_return[..data.len()];
+    let (first_id, last_id) = Paginator::get_cursor_ids(returned_slice, |project| project.uuid);
     let response = ConversationProjectListResponse {
         object: OBJECT_TYPE_LIST,
         data,
@@ -285,10 +309,11 @@ async fn update_conversation_project(
     let instruction_update = match &body.instructions {
         NullableField::Missing => ProjectInstructionUpdate::Unchanged,
         NullableField::Value(prompt) => {
-            if prompt.trim().is_empty() {
-                return Err(ApiError::BadRequest);
-            }
-            let prompt_tokens = count_tokens(prompt);
+            validate_project_instructions(prompt)?;
+            let prompt_owned = prompt.clone();
+            let prompt_tokens = tokio::task::spawn_blocking(move || count_tokens(&prompt_owned))
+                .await
+                .map_err(|_| ApiError::InternalServerError)?;
             let prompt_tokens = prompt_tokens.min(i32::MAX as usize) as i32;
             ProjectInstructionUpdate::Set {
                 prompt_enc: encrypt_with_key(&ctx.user_key, prompt.as_bytes()).await,
@@ -372,6 +397,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             delete(delete_conversation_project)
                 .layer(from_fn_with_state(state.clone(), decrypt_request::<()>)),
         )
+        .route_layer(from_fn_with_state(
+            state.rate_limits.storage_crud.clone(),
+            crate::web::rate_limit::enforce_user,
+        ))
         .with_state(state)
 }
 
@@ -408,6 +437,25 @@ mod tests {
         assert!(matches!(
             validate_project_name("   "),
             Err(ApiError::BadRequest)
+        ));
+    }
+
+    #[test]
+    fn project_name_and_instructions_enforce_byte_bounds() {
+        use super::validate_project_instructions;
+        use crate::web::responses::constants::{
+            MAX_INSTRUCTION_PROMPT_BYTES, MAX_PROJECT_NAME_BYTES,
+        };
+
+        assert!(validate_project_name(&"a".repeat(MAX_PROJECT_NAME_BYTES)).is_ok());
+        assert!(matches!(
+            validate_project_name(&"a".repeat(MAX_PROJECT_NAME_BYTES + 1)),
+            Err(ApiError::PayloadTooLarge)
+        ));
+        assert!(validate_project_instructions(&"p".repeat(MAX_INSTRUCTION_PROMPT_BYTES)).is_ok());
+        assert!(matches!(
+            validate_project_instructions(&"p".repeat(MAX_INSTRUCTION_PROMPT_BYTES + 1)),
+            Err(ApiError::PayloadTooLarge)
         ));
     }
 }

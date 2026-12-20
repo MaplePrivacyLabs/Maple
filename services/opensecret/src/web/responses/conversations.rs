@@ -12,8 +12,10 @@ use crate::{
         encryption_middleware::{decrypt_request, encrypt_response, Decrypted, TransportSession},
         responses::{
             constants::{
-                self, DEFAULT_PAGINATION_LIMIT, DEFAULT_PAGINATION_ORDER, MAX_PAGINATION_LIMIT,
-                OBJECT_TYPE_LIST, OBJECT_TYPE_LIST_DELETED,
+                self, DEFAULT_PAGINATION_LIMIT, DEFAULT_PAGINATION_ORDER,
+                MAX_CONVERSATION_ITEMS_LIST_BYTES, MAX_LIST_RESPONSE_BYTES, MAX_METADATA_BYTES,
+                MAX_METADATA_KEYS, MAX_PAGINATION_LIMIT, OBJECT_TYPE_LIST,
+                OBJECT_TYPE_LIST_DELETED,
             },
             error_mapping, ConversationBuilder, ConversationItem, ConversationItemConverter,
             DeletedObjectResponse, MessageContent, NullableField, Paginator,
@@ -393,12 +395,20 @@ fn resolve_conversation_project_filter(
     Ok(ConversationProjectFilter::Any)
 }
 
-fn validate_metadata(metadata: &Value) -> Result<(), ApiError> {
-    if metadata.is_object() {
-        Ok(())
-    } else {
-        Err(ApiError::BadRequest)
+pub(crate) fn validate_metadata(metadata: &Value) -> Result<(), ApiError> {
+    let Some(map) = metadata.as_object() else {
+        return Err(ApiError::BadRequest);
+    };
+    if map.len() > MAX_METADATA_KEYS {
+        return Err(ApiError::BadRequest);
     }
+    let serialized_len = serde_json::to_string(metadata)
+        .map_err(|_| ApiError::BadRequest)?
+        .len();
+    if serialized_len > MAX_METADATA_BYTES {
+        return Err(ApiError::PayloadTooLarge);
+    }
+    Ok(())
 }
 
 fn resolve_project_uuid(
@@ -685,13 +695,15 @@ async fn list_conversation_items(
         &raw_messages[..]
     };
 
-    // Convert messages to items
-    let items = ConversationItemConverter::messages_to_items(
+    // Convert messages to items, capping materialized encrypted bytes per page
+    // while always returning at least row 0 so cursor pagination advances.
+    let (items, truncated_by_budget) = ConversationItemConverter::messages_to_items_bounded(
         messages_to_return,
         &ctx.user_key,
-        0, // Start from beginning since pagination is already applied at DB level
-        messages_to_return.len(),
+        MAX_CONVERSATION_ITEMS_LIST_BYTES,
     )?;
+
+    let has_more = has_more || truncated_by_budget;
 
     // Extract cursor IDs
     let (first_id, last_id) = Paginator::get_cursor_ids(&items, |item| match item {
@@ -703,7 +715,7 @@ async fn list_conversation_items(
 
     let response = ConversationItemListResponse {
         object: OBJECT_TYPE_LIST,
-        data: items.clone(),
+        data: items,
         has_more,
         first_id,
         last_id,
@@ -813,9 +825,18 @@ async fn list_conversations(
 
     let mut project_cache = HashMap::new();
 
-    // Convert to response format
+    // Convert to response format, capping materialized encrypted bytes per page
+    // while always returning at least row 0 so cursor pagination advances.
     let mut data = Vec::with_capacity(conversations_to_return.len());
-    for conv in conversations_to_return {
+    let mut accumulated_bytes = 0usize;
+    let mut truncated_by_budget = false;
+    for (idx, conv) in conversations_to_return.iter().enumerate() {
+        let row_bytes = conv.metadata_enc.as_ref().map_or(0, Vec::len);
+        if idx > 0 && accumulated_bytes.saturating_add(row_bytes) > MAX_LIST_RESPONSE_BYTES {
+            truncated_by_budget = true;
+            break;
+        }
+        accumulated_bytes = accumulated_bytes.saturating_add(row_bytes);
         data.push(build_conversation_response(
             &state,
             user.uuid,
@@ -826,12 +847,15 @@ async fn list_conversations(
         )?);
     }
 
+    let has_more = has_more || truncated_by_budget;
+    let returned_slice = &conversations_to_return[..data.len()];
+
     // Extract cursor IDs
-    let (first_id, last_id) = Paginator::get_cursor_ids(conversations_to_return, |c| c.uuid);
+    let (first_id, last_id) = Paginator::get_cursor_ids(returned_slice, |c| c.uuid);
 
     let response = ConversationListResponse {
         object: OBJECT_TYPE_LIST,
-        data: data.clone(),
+        data,
         has_more,
         first_id,
         last_id,
@@ -1038,6 +1062,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(get_conversation_item)
                 .layer(from_fn_with_state(state.clone(), decrypt_request::<()>)),
         )
+        .route_layer(from_fn_with_state(
+            state.rate_limits.storage_crud.clone(),
+            crate::web::rate_limit::enforce_user,
+        ))
         .with_state(state)
 }
 
@@ -1197,5 +1225,33 @@ mod tests {
         };
 
         assert!(matches!(params.validate(), Err(ApiError::BadRequest)));
+    }
+
+    #[test]
+    fn validate_metadata_bounds_type_keys_and_bytes() {
+        use super::validate_metadata;
+        use crate::web::responses::constants::{MAX_METADATA_BYTES, MAX_METADATA_KEYS};
+        use serde_json::{json, Map, Value};
+
+        assert!(validate_metadata(&json!({"title": "Hello", "pinned": true})).is_ok());
+        assert!(matches!(
+            validate_metadata(&json!(["not", "an", "object"])),
+            Err(ApiError::BadRequest)
+        ));
+
+        let mut too_many_keys = Map::new();
+        for i in 0..=MAX_METADATA_KEYS {
+            too_many_keys.insert(format!("k{i}"), Value::Bool(true));
+        }
+        assert!(matches!(
+            validate_metadata(&Value::Object(too_many_keys)),
+            Err(ApiError::BadRequest)
+        ));
+
+        let oversized = json!({ "blob": "a".repeat(MAX_METADATA_BYTES) });
+        assert!(matches!(
+            validate_metadata(&oversized),
+            Err(ApiError::PayloadTooLarge)
+        ));
     }
 }
