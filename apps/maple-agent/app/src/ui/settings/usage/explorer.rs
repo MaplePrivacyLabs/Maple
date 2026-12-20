@@ -39,30 +39,22 @@ impl SettingsScreen {
                     )
                     .child(self.range_picker(today, window, cx)),
             );
-        let section = div().flex().flex_col().gap_3().child(header).child(
-            div()
-                .text_xs()
-                .text_color(gpui::rgb(theme::text_muted()))
-                .child(tr("settings-usage-scope")),
-        );
-        let Some(range) = &data.range else {
-            return section.child(if self.usage.range_failed() {
-                self.retry_block(
-                    "usage-range-error",
-                    tr("settings-usage-range-error"),
-                    1,
-                    Self::load_usage_summary,
-                    cx,
-                )
-            } else {
-                loading_block("usage-range-loading", tr("settings-usage-loading"))
-            });
-        };
-        section
+        let section = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(header)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(gpui::rgb(theme::text_muted()))
+                    .child(tr("settings-usage-scope")),
+            )
             .when_some(
                 self.usage.selected_api_key_id.as_deref(),
                 |section, selected_id| {
-                    let label = resolve_api_key_label(selected_id, &self.usage.api_key_labels);
+                    let label =
+                        resolve_api_key_label(selected_id, self.usage.api_key_labels.as_ref());
                     section.child(
                         div()
                             .flex()
@@ -100,33 +92,46 @@ impl SettingsScreen {
                             ),
                     )
                 },
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_6()
-                    .when(self.usage.summary_loading, |body| body.opacity(0.6))
-                    .when(self.usage.range_failed(), |body| {
-                        body.child(self.retry_block(
-                            "usage-range-error",
-                            tr("settings-usage-range-error"),
-                            1,
-                            Self::load_usage_summary,
-                            cx,
-                        ))
-                    })
-                    .child(self.daily_chart(data, range, cx))
-                    .child(self.models_table(range))
-                    .when_some(
-                        self.usage
-                            .summary
-                            .as_ref()
-                            .filter(|s| !s.api_keys.is_empty()),
-                        |body, summary| body.child(self.api_keys_table(&summary.api_keys, cx)),
-                    )
-                    .child(self.apps_list(range)),
-            )
+            );
+        let Some(range) = &data.range else {
+            return section.child(if self.usage.range_failed() {
+                self.retry_block(
+                    "usage-range-error",
+                    tr("settings-usage-range-error"),
+                    1,
+                    Self::load_usage_summary,
+                    cx,
+                )
+            } else {
+                loading_block("usage-range-loading", tr("settings-usage-loading"))
+            });
+        };
+        section.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_6()
+                .when(self.usage.summary_loading, |body| body.opacity(0.6))
+                .when(self.usage.range_failed(), |body| {
+                    body.child(self.retry_block(
+                        "usage-range-error",
+                        tr("settings-usage-range-error"),
+                        1,
+                        Self::load_usage_summary,
+                        cx,
+                    ))
+                })
+                .child(self.daily_chart(data, range, cx))
+                .child(self.models_table(range))
+                .when_some(
+                    self.usage
+                        .summary
+                        .as_ref()
+                        .filter(|s| !s.api_keys.is_empty()),
+                    |body, summary| body.child(self.api_keys_table(&summary.api_keys, cx)),
+                )
+                .child(self.apps_list(range)),
+        )
     }
 
     fn api_keys_table(&self, rows: &[UsageApiKeySummary], cx: &mut Context<Self>) -> Div {
@@ -144,7 +149,7 @@ impl SettingsScreen {
             .into_any_element(),
         ];
         list.extend(rows.iter().enumerate().map(|(index, row)| {
-            let label = resolve_api_key_label(&row.api_key_id, &self.usage.api_key_labels);
+            let label = resolve_api_key_label(&row.api_key_id, self.usage.api_key_labels.as_ref());
             let is_selected = selected_id == Some(row.api_key_id.as_str());
             let next_filter = if is_selected {
                 None

@@ -44,8 +44,15 @@ export function buildApiKeyLabelMap(keys: ApiKeySummary[]): Map<string, ApiKeyLa
 
 export function resolveApiKeyLabel(
   apiKeyId: string,
-  labels: Map<string, ApiKeyLabelInfo>
+  labels: Map<string, ApiKeyLabelInfo> | null | undefined
 ): ApiKeyLabelInfo {
+  if (!labels) {
+    return {
+      name: `API key (${apiKeyId.slice(0, 8)})`,
+      displayLabel: `API key (${apiKeyId.slice(0, 8)})`,
+      revoked: false
+    };
+  }
   const matched = labels.get(apiKeyId);
   if (matched) return matched;
   return {

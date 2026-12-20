@@ -134,7 +134,8 @@ impl SettingsScreen {
             |(index, (request, time))| {
                 let origin = Origin::of(&request.source, request.client_app.as_deref());
                 let source: SharedString = if let Some(key_id) = request.api_key_id.as_deref() {
-                    let key_label = resolve_api_key_label(key_id, &self.usage.api_key_labels);
+                    let key_label =
+                        resolve_api_key_label(key_id, self.usage.api_key_labels.as_ref());
                     match origin {
                         Origin::Api => format!("API key · {key_label}").into(),
                         app => format!("{} · {key_label}", origin_name(app)).into(),

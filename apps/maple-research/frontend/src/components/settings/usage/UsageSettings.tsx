@@ -71,8 +71,8 @@ export function UsageSettings() {
     enabled: !!status && kind !== "free"
   });
   const apiKeyLabels = useMemo(
-    () => buildApiKeyLabelMap(apiKeysQuery.data ?? []),
-    [apiKeysQuery.data]
+    () => (apiKeysQuery.isSuccess ? buildApiKeyLabelMap(apiKeysQuery.data) : null),
+    [apiKeysQuery.isSuccess, apiKeysQuery.data]
   );
   // The Free limit counts UTC days, so its chart needs UTC buckets. When the
   // viewer is on UTC this is the same query as above.

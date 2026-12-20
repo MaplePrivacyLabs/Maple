@@ -2761,7 +2761,7 @@ impl LocalBackend {
             }
         })
         .await
-        .map_err(|error| usage_failure(error, "Could not save API key spend limits"))
+        .map_err(|error| api_key_caps_failure(error, "Could not save API key spend limits"))
     }
 
     /// Remove spend caps for an API key while retaining usage history.
@@ -4115,6 +4115,31 @@ fn billing_failure(error: HostFailure, fallback: &str, code: &str) -> HostFailur
 fn usage_failure(error: HostFailure, fallback: &str) -> HostFailure {
     log::warn!("{fallback}: {error}");
     HostFailure::new("usage-load", fallback)
+}
+
+/// Preserve actionable 4xx server error messages (e.g. validation or the
+/// per-account cap-config limit) when saving API key caps, while keeping
+/// transport/5xx details in logs.
+fn api_key_caps_failure(error: HostFailure, fallback: &str) -> HostFailure {
+    log::warn!("{fallback}: {error}");
+    let msg = error.message.as_str();
+    let is_client_status = msg.contains("(400 ")
+        || msg.contains("(409 ")
+        || msg.contains("(422 ")
+        || msg.contains("(429 ");
+    if is_client_status
+        && let Some(json_start) = msg.find('{')
+        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&msg[json_start..])
+        && let Some(detail) = parsed
+            .get("error")
+            .or_else(|| parsed.get("message"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return HostFailure::new("api-key-caps", detail.to_string());
+    }
+    HostFailure::new("api-key-caps", fallback)
 }
 
 /// Open the fixed pricing page while retaining typed browser failures.

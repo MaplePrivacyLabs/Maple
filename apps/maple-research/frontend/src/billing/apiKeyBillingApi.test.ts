@@ -78,5 +78,10 @@ describe("apiKeyBillingApi helpers", () => {
       displayLabel: "Deleted key (99999999)",
       revoked: true
     });
+    expect(resolveApiKeyLabel("99999999-9999-9999-9999-999999999999", null)).toEqual({
+      name: "API key (99999999)",
+      displayLabel: "API key (99999999)",
+      revoked: false
+    });
   });
 });

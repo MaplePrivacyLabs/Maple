@@ -54,7 +54,7 @@ export function RecentRequests({
   tz: string;
   modelColors: ModelColors;
   apiKeyId?: string;
-  apiKeyLabels?: Map<string, ApiKeyLabelInfo>;
+  apiKeyLabels?: Map<string, ApiKeyLabelInfo> | null;
 }) {
   const query = useUsageRequests(accountId, apiKeyId);
   const free = kind === "free";
@@ -66,8 +66,9 @@ export function RecentRequests({
   );
   const rows = useMemo(() => (pages ?? []).flatMap((p) => p.requests), [pages]);
   const now = new Date();
-  const filteredKeyLabel =
-    apiKeyId && apiKeyLabels ? resolveApiKeyLabel(apiKeyId, apiKeyLabels).displayLabel : null;
+  const filteredKeyLabel = apiKeyId
+    ? resolveApiKeyLabel(apiKeyId, apiKeyLabels).displayLabel
+    : null;
 
   return (
     <SettingsSection>
@@ -124,7 +125,7 @@ export function RecentRequests({
                             color={ORIGIN_COLOR[usageOrigin(r)]}
                             className="h-2 w-2 rounded-full"
                           />
-                          {r.api_key_id && apiKeyLabels
+                          {r.api_key_id
                             ? `${r.client_app ? `${ORIGIN_LABEL[usageOrigin(r)]} · ` : "API key · "}${resolveApiKeyLabel(r.api_key_id, apiKeyLabels).displayLabel}`
                             : requestOriginLabel(r)}
                         </span>

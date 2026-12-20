@@ -478,7 +478,7 @@ function ApiKeyFilterSelect({
   value: string | null;
   onChange: (value: string | null) => void;
   apiKeys: UsageApiKeySummary[];
-  labels: Map<string, ApiKeyLabelInfo>;
+  labels: Map<string, ApiKeyLabelInfo> | null;
 }) {
   const options = useMemo(() => {
     const ids = new Set<string>();
@@ -488,10 +488,12 @@ function ApiKeyFilterSelect({
       const info = resolveApiKeyLabel(row.api_key_id, labels);
       list.push({ id: row.api_key_id, label: info.displayLabel, revoked: info.revoked });
     }
-    for (const [id, info] of labels.entries()) {
-      if (!ids.has(id) && !info.revoked) {
-        ids.add(id);
-        list.push({ id, label: info.displayLabel, revoked: false });
+    if (labels) {
+      for (const [id, info] of labels.entries()) {
+        if (!ids.has(id) && !info.revoked) {
+          ids.add(id);
+          list.push({ id, label: info.displayLabel, revoked: false });
+        }
       }
     }
     if (value && !ids.has(value)) {
@@ -531,7 +533,7 @@ function ApiKeyTable({
   onSelect
 }: {
   rows: UsageApiKeySummary[];
-  labels: Map<string, ApiKeyLabelInfo>;
+  labels: Map<string, ApiKeyLabelInfo> | null;
   selectedApiKeyId: string | null;
   onSelect: (apiKeyId: string | null) => void;
 }) {
@@ -635,7 +637,7 @@ export function UsageExplorer({
   onRangeChange: (range: UsageRange) => void;
   selectedApiKeyId: string | null;
   onApiKeyChange: (apiKeyId: string | null) => void;
-  apiKeyLabels: Map<string, ApiKeyLabelInfo>;
+  apiKeyLabels: Map<string, ApiKeyLabelInfo> | null;
   usage: UsageState;
   today: string;
   periodStartDate: string | null;

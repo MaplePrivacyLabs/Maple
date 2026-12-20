@@ -119,11 +119,14 @@ pub(super) fn build_api_key_label_map(keys: &[MapleApiKey]) -> HashMap<String, S
     labels
 }
 
-pub(super) fn resolve_api_key_label(id: &str, labels: &HashMap<String, String>) -> String {
+pub(super) fn resolve_api_key_label(id: &str, labels: Option<&HashMap<String, String>>) -> String {
+    let short = &id[..id.len().min(8)];
+    let Some(labels) = labels else {
+        return format!("API key ({short})");
+    };
     if let Some(label) = labels.get(id) {
         return label.clone();
     }
-    let short = &id[..id.len().min(8)];
     format!("Deleted key ({short})")
 }
 
@@ -494,11 +497,8 @@ impl SettingsScreen {
                         this.api_keys.create_caps_error = None;
                         this.load_api_key_billing(cx);
                     }
-                    Err(_) => {
-                        this.api_keys.create_caps_error = Some(
-                            "Key created, but spend limits failed to save. Retry before using this key."
-                                .into(),
-                        );
+                    Err(message) => {
+                        this.api_keys.create_caps_error = Some(message.into());
                     }
                 }
                 this.reconcile_application_vim_target();
@@ -585,6 +585,7 @@ impl SettingsScreen {
         cx.notify();
         let backend = self.backend.clone();
         let user_id = self.user_id.clone();
+        let edited_id = public_id.clone();
         self.call_presented(
             async move {
                 if caps.total_credits.is_none() && caps.monthly_credits.is_none() {
@@ -602,15 +603,23 @@ impl SettingsScreen {
                 }
             },
             cx,
-            |this, result, cx| {
+            move |this, result, cx| {
                 this.api_keys.saving_limits = false;
+                let still_editing =
+                    this.api_keys.editing_limits_id.as_deref() == Some(edited_id.as_str());
                 match result {
                     Ok(()) => {
-                        this.api_keys.editing_limits_id = None;
-                        this.api_keys.limits_error = None;
+                        if still_editing {
+                            this.api_keys.editing_limits_id = None;
+                            this.api_keys.limits_error = None;
+                        }
                         this.load_api_key_billing(cx);
                     }
-                    Err(message) => this.api_keys.limits_error = Some(message.into()),
+                    Err(message) => {
+                        if still_editing {
+                            this.api_keys.limits_error = Some(message.into());
+                        }
+                    }
                 }
                 cx.notify();
             },
@@ -667,18 +676,31 @@ impl SettingsScreen {
         let backend = self.backend.clone();
         let user_id = self.user_id.clone();
         let name = name.to_string();
+        let deleted_public_id = self
+            .api_keys
+            .keys
+            .as_deref()
+            .and_then(|keys| keys.iter().find(|key| key.name == name))
+            .and_then(|key| key.public_id.clone());
         self.call_presented(
             async move {
                 backend
                     .call_presented::<()>("delete_api_key", (&user_id, &name))
-                    .await
-                    .map(|()| name)
+                    .await?;
+                if let Some(ref pid) = deleted_public_id {
+                    // Best-effort cap cleanup so revoked keys don't occupy cap-config slots;
+                    // historical spend rollups remain retained.
+                    let _ = backend
+                        .call_presented::<()>("delete_api_key_caps", (&user_id, pid.clone()))
+                        .await;
+                }
+                Ok((name, deleted_public_id))
             },
             cx,
             |this, result, cx| {
                 this.api_keys.deleting = None;
                 match result {
-                    Ok(name) => {
+                    Ok((name, deleted_public_id)) => {
                         if let Some(keys) = this.api_keys.keys.as_mut() {
                             keys.retain(|key| key.name != name);
                         }
@@ -689,6 +711,24 @@ impl SettingsScreen {
                             .is_some_and(|created| created.name == name)
                         {
                             this.api_keys.created = None;
+                            this.api_keys.pending_create_caps = None;
+                            this.api_keys.create_caps_error = None;
+                        }
+                        if let Some(ref pid) = deleted_public_id {
+                            if this.api_keys.editing_limits_id.as_deref() == Some(pid.as_str()) {
+                                this.api_keys.editing_limits_id = None;
+                                this.api_keys.limits_error = None;
+                            }
+                            if this
+                                .api_keys
+                                .pending_create_caps
+                                .as_ref()
+                                .is_some_and(|(pending_id, _)| pending_id == pid)
+                            {
+                                this.api_keys.pending_create_caps = None;
+                                this.api_keys.create_caps_error = None;
+                            }
+                            this.load_api_key_billing(cx);
                         }
                     }
                     Err(message) => this.api_keys.notice = Some(message.into()),
@@ -829,6 +869,32 @@ impl SettingsScreen {
         if let Some(created) = &self.api_keys.created {
             rows.push(self.render_created_key(created, cx).into_any_element());
         }
+        if let Some(billing_err) = &self.api_keys.billing_error {
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(gpui::rgb(theme::status_error()))
+                            .child(billing_err.clone()),
+                    )
+                    .child(
+                        widgets::secondary_button("api-keys-retry-billing")
+                            .py_1()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.api_keys.billing_error = None;
+                                this.load_api_key_billing(cx);
+                                cx.notify();
+                            }))
+                            .child(tr("settings-refresh")),
+                    )
+                    .into_any_element(),
+            );
+        }
         let placeholder = |text: String| {
             div()
                 .text_sm()
@@ -854,6 +920,20 @@ impl SettingsScreen {
     fn render_key_form(&self, cx: &mut Context<Self>) -> Div {
         let creating = self.api_keys.creating;
         let show_limits = self.api_keys.show_create_limits;
+        let has_typed_limits = !self
+            .api_keys
+            .create_total_cap
+            .read(cx)
+            .text_ref()
+            .trim()
+            .is_empty()
+            || !self
+                .api_keys
+                .create_monthly_cap
+                .read(cx)
+                .text_ref()
+                .trim()
+                .is_empty();
         div()
             .flex()
             .flex_col()
@@ -903,6 +983,8 @@ impl SettingsScreen {
                         }))
                         .child(if show_limits {
                             "Hide spend limits"
+                        } else if has_typed_limits {
+                            "Spend limits (optional · Custom)"
                         } else {
                             "Spend limits (optional · Uncapped)"
                         }),
@@ -1086,6 +1168,7 @@ impl SettingsScreen {
                 [("name", key.name.clone().into())],
             ))
         };
+        let saving_limits = self.api_keys.saving_limits;
         let delete_button = self.application_target(
             {
                 let name = key.name.clone();
@@ -1093,7 +1176,8 @@ impl SettingsScreen {
             },
             delete_button
                 .tab_index(tab_order::KEY_ROW)
-                .when(!deleting, |el| {
+                .when(saving_limits && !deleting, |el| el.opacity(0.5))
+                .when(!deleting && !saving_limits, |el| {
                     let press = delete.clone();
                     el.on_click(cx.listener(move |this, _, _, cx| press(this, cx)))
                         .on_key_down(Self::on_press_key(delete, cx))
@@ -1113,7 +1197,6 @@ impl SettingsScreen {
             .public_id
             .as_deref()
             .is_some_and(|id| self.api_keys.editing_limits_id.as_deref() == Some(id));
-        let saving_limits = self.api_keys.saving_limits;
 
         let billing_loaded = self.api_keys.billing.is_some();
 
@@ -1126,11 +1209,12 @@ impl SettingsScreen {
                 key.public_id.clone().filter(|_| !confirming),
                 |actions, pid| {
                     let id = SharedString::from(format!("api-key-limits-{pid}"));
+                    let limits_enabled = billing_loaded && !saving_limits;
                     actions.child(
                         widgets::secondary_button(id)
                             .py_1()
-                            .when(!billing_loaded, |el| el.opacity(0.5))
-                            .when(billing_loaded, |el| {
+                            .when(!limits_enabled, |el| el.opacity(0.5))
+                            .when(limits_enabled, |el| {
                                 el.on_click(cx.listener(move |this, _, _, cx| {
                                     if this.api_keys.editing_limits_id.as_deref()
                                         == Some(pid.as_str())
@@ -1306,13 +1390,16 @@ impl SettingsScreen {
                                                 ))
                                                 .py_1()
                                                 .when(!saving_limits, |el| {
+                                                    let preserved_monthly = billing
+                                                        .and_then(|b| b.caps.monthly_credits);
                                                     el.on_click(cx.listener(
                                                         move |this, _, _, cx| {
                                                             this.save_key_limits(
                                                                 pid_pause.clone(),
                                                                 Some(UpdateApiKeyCapsRequest {
                                                                     total_credits: Some(0),
-                                                                    monthly_credits: None,
+                                                                    monthly_credits:
+                                                                        preserved_monthly,
                                                                 }),
                                                                 cx,
                                                             );
@@ -1353,11 +1440,14 @@ impl SettingsScreen {
                                                     "api-key-cancel-caps-{pid}"
                                                 )))
                                                 .py_1()
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.api_keys.editing_limits_id = None;
-                                                    this.api_keys.limits_error = None;
-                                                    cx.notify();
-                                                }))
+                                                .when(saving_limits, |el| el.opacity(0.6))
+                                                .when(!saving_limits, |el| {
+                                                    el.on_click(cx.listener(|this, _, _, cx| {
+                                                        this.api_keys.editing_limits_id = None;
+                                                        this.api_keys.limits_error = None;
+                                                        cx.notify();
+                                                    }))
+                                                })
                                                 .child(tr("settings-settings-cancel")),
                                             )
                                             .child(
@@ -1556,20 +1646,24 @@ mod tests {
         ];
         let labels = build_api_key_label_map(&keys);
         assert_eq!(
-            resolve_api_key_label("11111111-1111-1111-1111-111111111111", &labels),
+            resolve_api_key_label("11111111-1111-1111-1111-111111111111", Some(&labels)),
             "CI"
         );
         assert_eq!(
-            resolve_api_key_label("22222222-2222-2222-2222-222222222222", &labels),
+            resolve_api_key_label("22222222-2222-2222-2222-222222222222", Some(&labels)),
             "CI (deleted · 22222222)"
         );
         assert_eq!(
-            resolve_api_key_label("33333333-3333-3333-3333-333333333333", &labels),
+            resolve_api_key_label("33333333-3333-3333-3333-333333333333", Some(&labels)),
             "OldBot (deleted)"
         );
         assert_eq!(
-            resolve_api_key_label("44444444-4444-4444-4444-444444444444", &labels),
+            resolve_api_key_label("44444444-4444-4444-4444-444444444444", Some(&labels)),
             "Deleted key (44444444)"
+        );
+        assert_eq!(
+            resolve_api_key_label("44444444-4444-4444-4444-444444444444", None),
+            "API key (44444444)"
         );
     }
 }

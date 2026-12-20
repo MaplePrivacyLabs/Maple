@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Link, useBlocker } from "@tanstack/react-router";
 import { useOpenSecret } from "@mapleai/sdk";
 import {
@@ -104,6 +105,7 @@ function CapProgressBar({
 
 export function ApiKeysSettings() {
   const { deleteApiKey } = useOpenSecret();
+  const queryClient = useQueryClient();
   const { data: apiKeys, isLoading, error, refetch } = useApiKeys();
   const billingQuery = useApiKeyBilling();
   const [pendingDelete, setPendingDelete] = useState<string | null>(null);
@@ -136,12 +138,28 @@ export function ApiKeysSettings() {
 
   const handleDelete = async () => {
     if (!pendingDelete) return;
+    const deletedPublicId = apiKeys?.find((k) => k.name === pendingDelete)?.public_id;
 
     setIsDeleting(true);
     setDeleteError(null);
     try {
       await deleteApiKey(pendingDelete);
-      await refetch();
+      if (deletedPublicId) {
+        // Best-effort cleanup so revoked keys don't occupy billing cap-config slots;
+        // historical spend rollups remain retained.
+        await getBillingService()
+          .deleteApiKeyCaps(deletedPublicId)
+          .catch(() => undefined);
+      }
+      await Promise.all([
+        refetch(),
+        queryClient.invalidateQueries({ queryKey: ["apiKeys"] }),
+        billingQuery.refetch()
+      ]);
+      if (deletedPublicId && editingKeyId === deletedPublicId) {
+        setEditingKeyId(null);
+        setCapsError(null);
+      }
       setPendingDelete(null);
     } catch (deleteFailure) {
       console.error("Failed to delete API key:", deleteFailure);
@@ -276,7 +294,7 @@ export function ApiKeysSettings() {
                     <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <p className="truncate text-sm font-medium">{apiKey.name}</p>
-                        {apiKey.public_id && !billingQuery.isError && (
+                        {apiKey.public_id && !billingQuery.isError && !billingQuery.isPending && (
                           <span
                             className={
                               badge.tone === "danger"
@@ -296,7 +314,7 @@ export function ApiKeysSettings() {
                           <Calendar className="h-3 w-3" />
                           Created {formatDate(apiKey.created_at)}
                         </span>
-                        {apiKey.public_id && !billingQuery.isError && (
+                        {apiKey.public_id && !billingQuery.isError && !billingQuery.isPending && (
                           <span className="inline-flex items-center gap-1">
                             <Clock className="h-3 w-3" />
                             {billing?.last_used_at
@@ -328,7 +346,7 @@ export function ApiKeysSettings() {
                             variant="outline"
                             size="sm"
                             className="h-8 gap-1.5 text-xs"
-                            disabled={!billingQuery.isSuccess}
+                            disabled={!billingQuery.isSuccess || isSavingCaps}
                             onClick={() =>
                               isEditingLimits
                                 ? setEditingKeyId(null)
@@ -345,6 +363,7 @@ export function ApiKeysSettings() {
                           variant="ghost"
                           size="icon"
                           className="h-8 w-8 text-muted-foreground hover:text-destructive"
+                          disabled={isSavingCaps}
                           onClick={() => {
                             setPendingDelete(apiKey.name);
                             setEditingKeyId(null);
@@ -446,7 +465,7 @@ export function ApiKeysSettings() {
                             onClick={() =>
                               void handleSaveCaps(apiKey.public_id!, {
                                 total_credits: 0,
-                                monthly_credits: null
+                                monthly_credits: billing?.caps.monthly_credits ?? null
                               })
                             }
                             disabled={isSavingCaps}
@@ -454,8 +473,11 @@ export function ApiKeysSettings() {
                             <PauseCircle className="mr-1.5 h-3.5 w-3.5" />
                             Pause ($0)
                           </Button>
-                          {(billing?.caps.total_credits !== null ||
-                            billing?.caps.monthly_credits !== null) && (
+                          {Boolean(
+                            billing &&
+                            (billing.caps.total_credits !== null ||
+                              billing.caps.monthly_credits !== null)
+                          ) && (
                             <Button
                               type="button"
                               variant="ghost"

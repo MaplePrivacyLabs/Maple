@@ -122,8 +122,10 @@ export function CreateApiKeySettings() {
           } catch (capFailure) {
             console.error("Failed to save API key spend limits:", capFailure);
             setPendingCaps(requestedCaps);
+            const detail =
+              capFailure instanceof Error && capFailure.message ? ` ${capFailure.message}` : "";
             setCapsError(
-              "Your API key was created, but its spend limits could not be saved. Retry saving limits before using this key."
+              `Your API key was created, but its spend limits could not be saved.${detail} Retry saving limits before using this key.`
             );
           } finally {
             setIsSavingCaps(false);
@@ -166,8 +168,10 @@ export function CreateApiKeySettings() {
       setPendingCaps(null);
     } catch (capFailure) {
       console.error("Failed to retry saving API key spend limits:", capFailure);
+      const detail =
+        capFailure instanceof Error && capFailure.message ? ` ${capFailure.message}` : "";
       setCapsError(
-        "Still could not save spend limits. Please try again or edit limits from the API keys page."
+        `Still could not save spend limits.${detail} Please try again or edit limits from the API keys page.`
       );
     } finally {
       setIsSavingCaps(false);
