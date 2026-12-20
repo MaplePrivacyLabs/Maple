@@ -152,6 +152,7 @@ export function ApiKeysSettings() {
   };
 
   const openLimitsEditor = (publicId: string, item: ApiKeyBillingItem | undefined) => {
+    if (!billingQuery.isSuccess) return;
     setEditingKeyId(publicId);
     setPendingDelete(null);
     setTotalCapInput(formatCreditsAsUsdInput(item?.caps.total_credits ?? null, creditsPerUsd));
@@ -327,6 +328,7 @@ export function ApiKeysSettings() {
                             variant="outline"
                             size="sm"
                             className="h-8 gap-1.5 text-xs"
+                            disabled={!billingQuery.isSuccess}
                             onClick={() =>
                               isEditingLimits
                                 ? setEditingKeyId(null)

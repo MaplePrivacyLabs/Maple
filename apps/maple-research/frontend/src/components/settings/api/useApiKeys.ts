@@ -57,29 +57,31 @@ export function resolveApiKeyLabel(
 
 export function useApiKeys(options?: { includeRevoked?: boolean; enabled?: boolean }) {
   const { auth, listApiKeys } = useOpenSecret();
+  const accountId = auth.user?.user.id ?? null;
   const includeRevoked = options?.includeRevoked ?? false;
   const enabled = options?.enabled ?? true;
 
   return useQuery<ApiKeySummary[]>({
-    queryKey: ["apiKeys", includeRevoked ? "all" : "active"],
+    queryKey: ["apiKeys", accountId, includeRevoked ? "all" : "active"],
     queryFn: async () => {
       const response = await listApiKeys(includeRevoked ? { includeRevoked: true } : undefined);
       return response.keys.sort(
         (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
       );
     },
-    enabled: !!auth.user && !auth.loading && enabled
+    enabled: !!accountId && !auth.loading && enabled
   });
 }
 
 export function useApiKeyBilling(options?: { enabled?: boolean }) {
   const { auth } = useOpenSecret();
+  const accountId = auth.user?.user.id ?? null;
   const enabled = options?.enabled ?? true;
 
   return useQuery<ApiKeyBillingListResponse>({
-    queryKey: ["apiKeyBilling"],
+    queryKey: ["apiKeyBilling", accountId],
     queryFn: () => getBillingService().getApiKeyBilling(),
-    enabled: !!auth.user && !auth.loading && enabled,
+    enabled: !!accountId && !auth.loading && enabled,
     staleTime: 30_000
   });
 }

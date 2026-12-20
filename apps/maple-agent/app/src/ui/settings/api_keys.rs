@@ -429,23 +429,30 @@ impl SettingsScreen {
             },
             cx,
             move |this, result, cx| {
-                this.api_keys.creating = false;
                 match result {
                     Ok(created) => {
-                        let public_id = created.public_id.clone();
-                        this.show_created_key(created, cx);
                         if let Some(caps) = requested_caps {
-                            if let Some(public_id) = public_id {
-                                this.save_created_key_caps(public_id, caps, cx);
-                            } else {
-                                this.api_keys.create_caps_error = Some(
-                                    "Key created, but this server does not support spend limits yet."
-                                        .into(),
-                                );
+                            if let Some(public_id) = created.public_id.clone() {
+                                // Keep `creating = true` and hold off revealing the secret until
+                                // the initial cap save settles (success or failure with retry).
+                                this.save_created_key_caps(Some(created), public_id, caps, cx);
+                                return;
                             }
+                            this.api_keys.creating = false;
+                            this.show_created_key(created, cx);
+                            this.api_keys.create_caps_error = Some(
+                                "Key created, but this server does not support spend limits yet."
+                                    .into(),
+                            );
+                        } else {
+                            this.api_keys.creating = false;
+                            this.show_created_key(created, cx);
                         }
                     }
-                    Err(message) => this.api_keys.notice = Some(message.into()),
+                    Err(message) => {
+                        this.api_keys.creating = false;
+                        this.api_keys.notice = Some(message.into());
+                    }
                 }
                 this.reconcile_application_vim_target();
                 cx.notify();
@@ -455,6 +462,7 @@ impl SettingsScreen {
 
     fn save_created_key_caps(
         &mut self,
+        pending_created: Option<MapleApiKeyCreated>,
         public_id: String,
         caps: UpdateApiKeyCapsRequest,
         cx: &mut Context<Self>,
@@ -474,8 +482,12 @@ impl SettingsScreen {
                     .await
             },
             cx,
-            |this, result, cx| {
+            move |this, result, cx| {
                 this.api_keys.saving_limits = false;
+                this.api_keys.creating = false;
+                if let Some(created) = pending_created {
+                    this.show_created_key(created, cx);
+                }
                 match result {
                     Ok(_) => {
                         this.api_keys.pending_create_caps = None;
@@ -489,18 +501,17 @@ impl SettingsScreen {
                         );
                     }
                 }
+                this.reconcile_application_vim_target();
                 cx.notify();
             },
         );
     }
 
     fn open_key_limits_editor(&mut self, public_id: String, cx: &mut Context<Self>) {
-        let credits_per_usd = self
-            .api_keys
-            .billing
-            .as_ref()
-            .map(|b| b.credits_per_usd)
-            .unwrap_or(1_000);
+        let Some(billing) = self.api_keys.billing.as_ref() else {
+            return;
+        };
+        let credits_per_usd = billing.credits_per_usd;
         let item = self.api_key_billing_item(&public_id).cloned();
         let total_str = format_credits_as_usd_input(
             item.as_ref().and_then(|i| i.caps.total_credits),
@@ -968,12 +979,21 @@ impl SettingsScreen {
                                 .child(err),
                         )
                         .when_some(retry_pending.clone(), |row, (pid, caps)| {
+                            let saving_limits = self.api_keys.saving_limits;
                             row.child(
                                 widgets::secondary_button("api-keys-retry-create-caps")
                                     .py_1()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.save_created_key_caps(pid.clone(), caps.clone(), cx);
-                                    }))
+                                    .when(saving_limits, |el| el.opacity(0.6))
+                                    .when(!saving_limits, |el| {
+                                        el.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.save_created_key_caps(
+                                                None,
+                                                pid.clone(),
+                                                caps.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                    })
                                     .child(tr("settings-api-keys-retry-limits")),
                             )
                         }),
@@ -1022,10 +1042,13 @@ impl SettingsScreen {
                             widgets::secondary_button("api-keys-dismiss-created")
                                 .py_1p5()
                                 .tab_index(tab_order::KEY_DONE)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.dismiss_created_key(cx);
-                                }))
-                                .on_key_down(Self::on_press_key(Self::dismiss_created_key, cx))
+                                .when(self.api_keys.saving_limits, |el| el.opacity(0.6))
+                                .when(!self.api_keys.saving_limits, |el| {
+                                    el.on_click(cx.listener(|this, _, _, cx| {
+                                        this.dismiss_created_key(cx);
+                                    }))
+                                    .on_key_down(Self::on_press_key(Self::dismiss_created_key, cx))
+                                })
                                 .child(tr("settings-api-keys-done")),
                         ),
                     ),
@@ -1092,6 +1115,8 @@ impl SettingsScreen {
             .is_some_and(|id| self.api_keys.editing_limits_id.as_deref() == Some(id));
         let saving_limits = self.api_keys.saving_limits;
 
+        let billing_loaded = self.api_keys.billing.is_some();
+
         let actions = div()
             .flex()
             .flex_none()
@@ -1104,16 +1129,20 @@ impl SettingsScreen {
                     actions.child(
                         widgets::secondary_button(id)
                             .py_1()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.api_keys.editing_limits_id.as_deref() == Some(pid.as_str())
-                                {
-                                    this.api_keys.editing_limits_id = None;
-                                    this.api_keys.limits_error = None;
-                                    cx.notify();
-                                } else {
-                                    this.open_key_limits_editor(pid.clone(), cx);
-                                }
-                            }))
+                            .when(!billing_loaded, |el| el.opacity(0.5))
+                            .when(billing_loaded, |el| {
+                                el.on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.api_keys.editing_limits_id.as_deref()
+                                        == Some(pid.as_str())
+                                    {
+                                        this.api_keys.editing_limits_id = None;
+                                        this.api_keys.limits_error = None;
+                                        cx.notify();
+                                    } else {
+                                        this.open_key_limits_editor(pid.clone(), cx);
+                                    }
+                                }))
+                            })
                             .child(tr("settings-api-keys-limits")),
                     )
                 },

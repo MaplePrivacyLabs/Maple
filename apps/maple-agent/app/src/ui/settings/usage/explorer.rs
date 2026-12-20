@@ -58,32 +58,75 @@ impl SettingsScreen {
                 loading_block("usage-range-loading", tr("settings-usage-loading"))
             });
         };
-        section.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_6()
-                .when(self.usage.summary_loading, |body| body.opacity(0.6))
-                .when(self.usage.range_failed(), |body| {
-                    body.child(self.retry_block(
-                        "usage-range-error",
-                        tr("settings-usage-range-error"),
-                        1,
-                        Self::load_usage_summary,
-                        cx,
-                    ))
-                })
-                .child(self.daily_chart(data, range, cx))
-                .child(self.models_table(range))
-                .when_some(
-                    self.usage
-                        .summary
-                        .as_ref()
-                        .filter(|s| !s.api_keys.is_empty()),
-                    |body, summary| body.child(self.api_keys_table(&summary.api_keys, cx)),
-                )
-                .child(self.apps_list(range)),
-        )
+        section
+            .when_some(
+                self.usage.selected_api_key_id.as_deref(),
+                |section, selected_id| {
+                    let label = resolve_api_key_label(selected_id, &self.usage.api_key_labels);
+                    section.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .px_3()
+                            .py_2()
+                            .rounded(theme::RADIUS_SM)
+                            .bg(gpui::rgb(theme::bg_code_block()))
+                            .border_1()
+                            .border_color(gpui::rgb(theme::border()))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(chart::swatch(palette::origin(Origin::Api), px(10.)))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .truncate()
+                                            .text_color(gpui::rgb(theme::text_primary()))
+                                            .child(label),
+                                    ),
+                            )
+                            .child(
+                                widgets::secondary_button("usage-active-filter-clear")
+                                    .py_1()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.choose_usage_api_key(None, cx);
+                                    }))
+                                    .child(tr("settings-usage-show-all-usage")),
+                            ),
+                    )
+                },
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_6()
+                    .when(self.usage.summary_loading, |body| body.opacity(0.6))
+                    .when(self.usage.range_failed(), |body| {
+                        body.child(self.retry_block(
+                            "usage-range-error",
+                            tr("settings-usage-range-error"),
+                            1,
+                            Self::load_usage_summary,
+                            cx,
+                        ))
+                    })
+                    .child(self.daily_chart(data, range, cx))
+                    .child(self.models_table(range))
+                    .when_some(
+                        self.usage
+                            .summary
+                            .as_ref()
+                            .filter(|s| !s.api_keys.is_empty()),
+                        |body, summary| body.child(self.api_keys_table(&summary.api_keys, cx)),
+                    )
+                    .child(self.apps_list(range)),
+            )
     }
 
     fn api_keys_table(&self, rows: &[UsageApiKeySummary], cx: &mut Context<Self>) -> Div {

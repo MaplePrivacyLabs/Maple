@@ -105,9 +105,9 @@ export function CreateApiKeySettings() {
     setCapsError(null);
     try {
       const response = await createApiKey(trimmedName);
-      setCreatedKey(response.key);
-      setCreatedPublicId(response.public_id ?? null);
 
+      // Save requested caps before revealing the one-time secret so the user
+      // cannot copy/dismiss the key while cap persistence is still in flight.
       if (requestedCaps) {
         if (!response.public_id) {
           setPendingCaps(requestedCaps);
@@ -115,6 +115,7 @@ export function CreateApiKeySettings() {
             "Your key was created, but this server version does not support spend limits yet."
           );
         } else {
+          setIsSavingCaps(true);
           try {
             await getBillingService().updateApiKeyCaps(response.public_id, requestedCaps);
             setPendingCaps(null);
@@ -124,9 +125,14 @@ export function CreateApiKeySettings() {
             setCapsError(
               "Your API key was created, but its spend limits could not be saved. Retry saving limits before using this key."
             );
+          } finally {
+            setIsSavingCaps(false);
           }
         }
       }
+
+      setCreatedPublicId(response.public_id ?? null);
+      setCreatedKey(response.key);
     } catch (createFailure) {
       console.error("Failed to create API key:", createFailure);
       const apiError = createFailure as { status?: number; message?: string };
