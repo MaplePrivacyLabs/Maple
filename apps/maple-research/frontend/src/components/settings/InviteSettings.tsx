@@ -30,25 +30,28 @@ const REWARD_USD = 10;
 // Softer card outlines in dark mode, where the default border reads heavy.
 const CARD_BORDER = "dark:border-border/60";
 
-function rewardsEarnedSub(
-  joined: number,
-  pendingRewards: number,
-  rewardsEarned: number,
-  isFree: boolean
-): string {
+function subscribedSub(pendingRewards: number, rewardsEarned: number): string {
+  if (pendingRewards === 0 && rewardsEarned === 0) {
+    return "On a paid Pro or Max plan";
+  }
+  if (rewardsEarned === 0) {
+    return "Waiting on 2nd paid month";
+  }
+  if (pendingRewards === 0) {
+    return `${rewardsEarned} ${rewardsEarned === 1 ? "reward" : "rewards"} earned`;
+  }
+  return `${rewardsEarned} earned · ${pendingRewards} pending`;
+}
+
+function rewardsEarnedSub(pendingRewards: number, rewardsEarned: number, isFree: boolean): string {
   const pending = pendingRewards > 0 ? `+$${pendingRewards * REWARD_USD} pending` : null;
   if (rewardsEarned === 0) {
-    if (pending) {
-      return `${pending} · arrives after their second paid month`;
-    }
-    return joined === 0
-      ? `$${REWARD_USD} for each friend who subscribes`
-      : "Arrives after their second paid month";
+    return pending ?? `$${REWARD_USD} after their 2nd paid month`;
   }
-  const base = isFree
-    ? `$${rewardsEarned * REWARD_USD} waiting · unlocks when you subscribe`
-    : `${rewardsEarned} ${rewardsEarned === 1 ? "friend" : "friends"} qualified`;
-  return pending ? `${base} · ${pending}` : base;
+  if (isFree) {
+    return pending ? `Waiting · ${pending}` : "Waiting for a paid plan";
+  }
+  return pending ?? "Added to your usage balance";
 }
 
 function InviteTermsLink() {
@@ -80,7 +83,8 @@ function InviteLoadingSkeleton() {
           <div className="h-4 w-44 animate-pulse rounded bg-muted/70" />
         </div>
       </div>
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <div className="h-24 animate-pulse rounded-xl border bg-card shadow-sm" />
         <div className="h-24 animate-pulse rounded-xl border bg-card shadow-sm" />
         <div className="h-24 animate-pulse rounded-xl border bg-card shadow-sm" />
       </div>
@@ -270,26 +274,27 @@ export function InviteSettingsView({
           {(hasActivity || showFreeWaitingNotice) && (
             <div className="space-y-3">
               {hasActivity && (
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                   <StatTile
-                    label="Friends who joined"
+                    label="Friends joined"
                     value={String(data.joined)}
                     sub={
                       data.joined === 0
                         ? "Share your link to get started"
-                        : "Signed up with your link or code"
+                        : "Signed up with your link"
                     }
+                    className={CARD_BORDER}
+                  />
+                  <StatTile
+                    label="Friends subscribed"
+                    value={String(data.pending_rewards + data.rewards_earned)}
+                    sub={subscribedSub(data.pending_rewards, data.rewards_earned)}
                     className={CARD_BORDER}
                   />
                   <StatTile
                     label="Extra usage earned"
                     value={`$${data.rewards_earned * REWARD_USD}`}
-                    sub={rewardsEarnedSub(
-                      data.joined,
-                      data.pending_rewards,
-                      data.rewards_earned,
-                      isFree
-                    )}
+                    sub={rewardsEarnedSub(data.pending_rewards, data.rewards_earned, isFree)}
                     className={CARD_BORDER}
                   />
                 </div>
