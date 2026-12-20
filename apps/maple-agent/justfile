@@ -175,6 +175,46 @@ dist: release
 clean-local:
     CARGO_BUILD_BUILD_DIR=target cargo clean
 
+# Increment the Maple Work patch version in Cargo.toml and Cargo.lock, then verify locked metadata.
+bump-patch:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    python3 - <<'PY'
+    from pathlib import Path
+    import re, tomllib
+
+    toml_path = Path("Cargo.toml")
+    toml_text = toml_path.read_text()
+    data = tomllib.loads(toml_text)
+    current = data["workspace"]["package"]["version"]
+    major, minor, patch = (int(part) for part in current.split("."))
+    nxt = f"{major}.{minor}.{patch + 1}"
+
+    new_toml, count = re.subn(
+        r'(\[workspace\.package\]\n(?:[^\[]*?\n)?)version = "' + re.escape(current) + '"',
+        rf'\g<1>version = "{nxt}"',
+        toml_text,
+        count=1,
+    )
+    assert count == 1, f"failed to update [workspace.package].version from {current}"
+    toml_path.write_text(new_toml)
+
+    members = {tomllib.loads((Path(m) / "Cargo.toml").read_text())["package"]["name"] for m in data["workspace"]["members"]}
+    lock_path = Path("Cargo.lock")
+    lines = lock_path.read_text().splitlines(keepends=True)
+    updated = set()
+    for i in range(len(lines) - 1):
+        match = re.match(r'^name = "([^"]+)"\n$', lines[i])
+        if match and match.group(1) in members:
+            assert lines[i + 1] == f'version = "{current}"\n', f"unexpected version for {match.group(1)}: {lines[i + 1]!r}"
+            lines[i + 1] = f'version = "{nxt}"\n'
+            updated.add(match.group(1))
+    assert updated == members, f"missing Cargo.lock entries: {sorted(members - updated)}"
+    lock_path.write_text("".join(lines))
+    print(f"Bumped Maple Work {current} -> {nxt} ({len(updated)} workspace crates)")
+    PY
+    cargo metadata --locked --format-version 1 >/dev/null
+
 # Remove this checkout's target/ and dist/. Keeps the shared Cargo cache.
 clean: clean-local
     rm -rf dist

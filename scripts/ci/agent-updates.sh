@@ -8,6 +8,7 @@ print_source_provenance
 export WRANGLER_SEND_METRICS=false
 cd "${REPO_ROOT}"
 python3 -I -m unittest discover -s services/download-tracking -p 'test_*.py'
+python3 -I -m unittest discover -s services/agent-updates -p 'test_*.py'
 cd services/agent-updates
 bun install --frozen-lockfile --ignore-scripts
 bun run check
