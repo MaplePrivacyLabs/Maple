@@ -47,7 +47,8 @@ or PR request alone grants no publication or approval authority.
    ```
 
    Set `run_id` to that run's `databaseId` in both shells.
-   After platform builds succeed, **Publish Maple Work update**
+   Expect ~20–27 min for macOS, Linux and Windows x64 builds and ~50–60 min for
+   Windows ARM64. After platform builds succeed, **Publish Maple Work update**
    waits for a required reviewer on `updates-production`. Report a pending
    approval separately from a build failure. `gh run watch` keeps running at
    the gate, so inspect the pending deployment from a second shell.
@@ -95,44 +96,29 @@ or PR request alone grants no publication or approval authority.
 
    Wait for the whole run to finish successfully.
 
-4. Check all four feeds on both domains using the same `run_id`, `version`
-   and `expected_sha`. The build number is the workflow run number.
+4. Verify all four feeds, versioned manifests, minisign [signatures](#wire-contract)
+   (against [release-profiles.json](../release-profiles.json)),
+   [installer redirects](../../../services/agent-updates/README.md#routes) and
+   artifact sizes/SHA-256 hashes on both domains from the repository root
+   (`.#ci` provides `minisign`):
 
    ```sh
-   (
-     set -eu
-     : "${run_id:?}" "${expected_sha:?}" "${version:?}"
-     build="$(gh run view "$run_id" --repo MaplePrivacyLabs/Maple --json number --jq .number)"
-     for host in updates.maple.ai updates.trymaple.ai; do
-       for route in v1: v2:linux/ v3:windows/ v4:windows-arm64/; do
-         url="https://$host/agent/stable/${route#*:}latest.json"
-         printf '%s\n' "$url"
-         feed="$(curl -fsS -H 'X-Maple-Download-Probe: 1' "$url")"
-         printf '%s\n' "$feed" | jq -e --arg ver "$version" --arg sha "$expected_sha" \
-           --arg build "${build:?}" --arg fmt "maple-agent-update-${route%:*}" '
-             .manifest | fromjson |
-             .format == $fmt and .version == $ver and .build == $build and .source_sha == $sha'
-       done
-     done
-   )
+   nix develop --no-update-lock-file .#ci -c python3 services/agent-updates/verify.py \
+     --version "$version" --sha "$expected_sha" --run-id "$run_id"
    ```
 
-   Verify each [signature](#wire-contract) over the exact manifest bytes
-   (`jq -j .manifest`) with one of the [pinned Prod keys](../release-profiles.json).
-   Check [installer redirects and artifacts](../../../services/agent-updates/README.md#routes)
-   on both domains against the signed sizes and hashes. Investigate mismatches
-   before announcing success.
+   Investigate mismatches before announcing success.
 
 5. For a release request, open the next patch PR after verifying publication.
    Refresh `origin/master` and check open Work bump PRs first. Link an
    existing bump or keep a newer pending version. Stop if master trails
    the release or the feeds disagree.
-   If the versions match and no bump is pending, branch from fresh master,
-   increment `[workspace.package].version` in `apps/maple-agent/Cargo.toml` and
-   update the matching workspace entries in `Cargo.lock`. Verify with
-   `cargo metadata --locked --format-version 1` in Work’s pinned shell.
-   Recheck master and open PRs. Submit only those two files for normal
-   review if the bump is still needed. Leave the PR unmerged.
+   If versions match and no bump is pending, branch from fresh master and run
+   `just bump-patch` in `apps/maple-agent`’s pinned shell (it bumps
+   `Cargo.toml`, updates matching `Cargo.lock` entries and verifies
+   `cargo metadata --locked`). Recheck master and open PRs, then commit only
+   those two files (`MAPLE_HOOK_SKIP=1` skips a slow local recompile; CI checks
+   the PR) and leave the PR unmerged.
 
 To fix a bad release, publish a higher version. Clients never install an older
 version, so moving a pointer back does not roll anyone back.

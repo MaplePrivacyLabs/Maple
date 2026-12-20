@@ -2,7 +2,8 @@
 
 The `maple-agent-updates` Cloudflare Worker serves Agent update feeds and
 downloads from the private `maple-agent-updates` R2 bucket. `publish.py` fills
-that bucket at the end of a release run; see
+that bucket at the end of a release run and `verify.py` verifies live feeds,
+signatures, redirects and artifacts; see
 [Agent updates](../../apps/maple-agent/docs/updates.md) for releasing and the
 wire contract. Research's `services/updates/` Worker is separate.
 
