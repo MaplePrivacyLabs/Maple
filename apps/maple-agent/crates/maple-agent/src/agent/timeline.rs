@@ -903,6 +903,7 @@ pub(crate) fn friendly_tool_label(name: &str) -> String {
             "Editor".to_string()
         }
         "web_search" => "Web Search".to_string(),
+        "open_urls" => "Open URLs".to_string(),
         "read_file" => "Read file".to_string(),
         "write_file" => "Write file".to_string(),
         "list_files" => "List files".to_string(),

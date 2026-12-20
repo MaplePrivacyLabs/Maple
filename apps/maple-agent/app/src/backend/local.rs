@@ -1381,7 +1381,8 @@ impl LocalBackend {
             paths,
             Arc::new(ChannelEventSink(event_tx)),
             harness_instructions,
-        );
+        )
+        .with_feature_flags(Arc::new(crate::flags::AppFeatureFlags));
         if let Some(store) = &store {
             resources = resources.with_store(store.clone());
         }

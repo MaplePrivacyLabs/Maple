@@ -3340,6 +3340,21 @@ impl OpenSecretClient {
             .await
     }
 
+    /// Searches the public web through OpenSecret's Web Search V2 endpoint (`POST /v2/web/search`).
+    pub async fn web_search_v2(&self, request: WebSearchV2Request) -> Result<WebSearchV2Response> {
+        self.authenticated_api_call("/v2/web/search", "POST", Some(request))
+            .await
+    }
+
+    /// Fetches sanitized text/Markdown for public HTTPS URLs through OpenSecret's Web Contents V2 endpoint (`POST /v2/web/contents`).
+    pub async fn web_contents_v2(
+        &self,
+        request: WebContentsV2Request,
+    ) -> Result<WebContentsV2Response> {
+        self.authenticated_api_call("/v2/web/contents", "POST", Some(request))
+            .await
+    }
+
     async fn agent_chat_stream(
         &self,
         endpoint: String,

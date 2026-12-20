@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::config::account_store;
-use super::tools::web::WEB_TOOL_NAMES;
+use super::tools::web::ALL_WEB_TOOL_NAMES;
 use super::{
     AgentPathLayout, AgentRuntimeHandle, AgentSetToolEnabledRequest, AgentToolSwitch, tools,
 };
@@ -113,7 +113,7 @@ impl ToolSwitch {
     pub(crate) fn tool_names(self, shell: &'static str) -> Vec<&'static str> {
         match self {
             Self::Shell => vec![shell],
-            Self::Web => WEB_TOOL_NAMES.to_vec(),
+            Self::Web => ALL_WEB_TOOL_NAMES.to_vec(),
             switch => vec![switch.id()],
         }
     }

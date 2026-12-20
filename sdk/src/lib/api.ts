@@ -2991,6 +2991,67 @@ export type WebExtractResponse = {
   pages: WebExtractPage[];
 };
 
+export type WebSearchV2Type = "lite" | "auto" | "deep";
+
+export type WebSearchV2Category =
+  "news" | "publication" | "company" | "people" | "personal_site" | "financial_report";
+
+export type WebSearchV2Request = {
+  query: string;
+  /** Defaults to `lite`. */
+  search_type?: WebSearchV2Type;
+  /** Number of results to return, from 1 through 10. Defaults to 10. */
+  num_results?: number;
+  category?: WebSearchV2Category;
+  include_domains?: string[];
+  exclude_domains?: string[];
+  /** Inclusive lower publication date bound in `YYYY-MM-DD` format. */
+  published_after?: string;
+  /** Inclusive upper publication date bound in `YYYY-MM-DD` format. */
+  published_before?: string;
+  /** Optional cache freshness in hours (`-1` cached, `0` live crawl, `1..=720`). */
+  freshness_hours?: number;
+};
+
+export type WebSearchV2Result = {
+  url: string;
+  title: string;
+  published_at?: string;
+  author?: string;
+  highlights: string[];
+};
+
+export type WebSearchV2Response = {
+  trace_id?: string;
+  results: WebSearchV2Result[];
+};
+
+export type WebContentsV2Request = {
+  /** Public HTTPS URLs to fetch, from 1 through 10 entries. */
+  urls: string[];
+  /** Optional cache freshness in hours (`-1` cached, `0` live crawl, `1..=720`). */
+  freshness_hours?: number;
+  /** Optional per-page text character limit (`500..=30000`). */
+  max_characters?: number;
+};
+
+export type WebContentSource = "cached" | "live";
+
+export type WebContentPage = {
+  url: string;
+  title?: string;
+  published_at?: string;
+  author?: string;
+  text?: string;
+  source?: WebContentSource;
+  error?: WebExtractPageError;
+};
+
+export type WebContentsV2Response = {
+  trace_id?: string;
+  pages: WebContentPage[];
+};
+
 // ============================================================================
 // Web API Functions
 // ============================================================================
@@ -3012,6 +3073,26 @@ export async function webExtract(request: WebExtractRequest): Promise<WebExtract
     "POST",
     request,
     "Failed to extract web pages"
+  );
+}
+
+/** Searches the public web through OpenSecret's Web Search V2 endpoint. */
+export async function webSearchV2(request: WebSearchV2Request): Promise<WebSearchV2Response> {
+  return authenticatedApiCall<WebSearchV2Request, WebSearchV2Response>(
+    `${apiUrl}/v2/web/search`,
+    "POST",
+    request,
+    "Failed to search the web (v2)"
+  );
+}
+
+/** Fetches sanitized text/Markdown from public URLs through OpenSecret's Web Contents V2 endpoint. */
+export async function webContentsV2(request: WebContentsV2Request): Promise<WebContentsV2Response> {
+  return authenticatedApiCall<WebContentsV2Request, WebContentsV2Response>(
+    `${apiUrl}/v2/web/contents`,
+    "POST",
+    request,
+    "Failed to fetch web contents (v2)"
   );
 }
 

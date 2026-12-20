@@ -1,6 +1,7 @@
 use maple_sdk::{
     ClientApp, InferenceRequest, InferenceResponse, OpenSecretClient, ReleaseVerifier,
-    WebExtractRequest, WebExtractResponse, WebSearchRequest, WebSearchResponse,
+    WebContentsV2Request, WebContentsV2Response, WebExtractRequest, WebExtractResponse,
+    WebSearchRequest, WebSearchResponse, WebSearchV2Request, WebSearchV2Response,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -1006,6 +1007,62 @@ impl MapleApiSession {
         });
         operation.await.map_err(map_operation_join_error)?
     }
+
+    pub(crate) async fn web_search_v2(
+        self: Arc<Self>,
+        request: WebSearchV2Request,
+        cancel_token: CancellationToken,
+    ) -> Result<WebSearchV2Response, maple_sdk::Error> {
+        let snapshot = self
+            .client_snapshot()
+            .await
+            .map_err(maple_sdk::Error::Authentication)?;
+        let operation_cancel = cancel_token.child_token();
+        let _cancel_on_drop = CancelOperationOnDrop(operation_cancel.clone());
+        let session = Arc::clone(&self);
+        let operation = tokio::spawn(async move {
+            let response = tokio::select! {
+                biased;
+                _ = operation_cancel.cancelled() => {
+                    Err(maple_sdk::Error::Other("Web search was cancelled".to_string()))
+                }
+                response = snapshot.client.web_search_v2(request) => response,
+            };
+            if let Err(error) = session.record_refresh(&snapshot).await {
+                log::warn!("Failed to reconcile refreshed Maple API credentials: {error}");
+            }
+            response
+        });
+        operation.await.map_err(map_operation_join_error)?
+    }
+
+    pub(crate) async fn web_contents_v2(
+        self: Arc<Self>,
+        request: WebContentsV2Request,
+        cancel_token: CancellationToken,
+    ) -> Result<WebContentsV2Response, maple_sdk::Error> {
+        let snapshot = self
+            .client_snapshot()
+            .await
+            .map_err(maple_sdk::Error::Authentication)?;
+        let operation_cancel = cancel_token.child_token();
+        let _cancel_on_drop = CancelOperationOnDrop(operation_cancel.clone());
+        let session = Arc::clone(&self);
+        let operation = tokio::spawn(async move {
+            let response = tokio::select! {
+                biased;
+                _ = operation_cancel.cancelled() => {
+                    Err(maple_sdk::Error::Other("Web contents fetch was cancelled".to_string()))
+                }
+                response = snapshot.client.web_contents_v2(request) => response,
+            };
+            if let Err(error) = session.record_refresh(&snapshot).await {
+                log::warn!("Failed to reconcile refreshed Maple API credentials: {error}");
+            }
+            response
+        });
+        operation.await.map_err(map_operation_join_error)?
+    }
 }
 
 #[cfg(test)]
@@ -1086,6 +1143,26 @@ pub(crate) trait MapleWebTransport: Send + Sync {
         request: WebExtractRequest,
         cancel_token: CancellationToken,
     ) -> maple_sdk::Result<WebExtractResponse>;
+
+    async fn web_search_v2(
+        self: Arc<Self>,
+        _request: WebSearchV2Request,
+        _cancel_token: CancellationToken,
+    ) -> maple_sdk::Result<WebSearchV2Response> {
+        Err(maple_sdk::Error::Other(
+            "Web search V2 is not supported by this transport".to_string(),
+        ))
+    }
+
+    async fn web_contents_v2(
+        self: Arc<Self>,
+        _request: WebContentsV2Request,
+        _cancel_token: CancellationToken,
+    ) -> maple_sdk::Result<WebContentsV2Response> {
+        Err(maple_sdk::Error::Other(
+            "Web contents V2 is not supported by this transport".to_string(),
+        ))
+    }
 }
 
 #[async_trait::async_trait]
@@ -1104,6 +1181,22 @@ impl MapleWebTransport for MapleApiSession {
         cancel_token: CancellationToken,
     ) -> maple_sdk::Result<WebExtractResponse> {
         MapleApiSession::web_extract(self, request, cancel_token).await
+    }
+
+    async fn web_search_v2(
+        self: Arc<Self>,
+        request: WebSearchV2Request,
+        cancel_token: CancellationToken,
+    ) -> maple_sdk::Result<WebSearchV2Response> {
+        MapleApiSession::web_search_v2(self, request, cancel_token).await
+    }
+
+    async fn web_contents_v2(
+        self: Arc<Self>,
+        request: WebContentsV2Request,
+        cancel_token: CancellationToken,
+    ) -> maple_sdk::Result<WebContentsV2Response> {
+        MapleApiSession::web_contents_v2(self, request, cancel_token).await
     }
 }
 

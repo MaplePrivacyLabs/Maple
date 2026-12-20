@@ -1015,6 +1015,7 @@ impl AgentRuntime {
         // the loaded sessions, so a session built during a change has it.
         let switches = tool_switches(&self.host.paths, &self.user_id);
         let python_on = switches.enabled(ToolSwitch::Python);
+        let web_search_v2 = self.web_search_v2_enabled().await;
         let shell = self.configure_core_session(
             &mut options,
             permission_extension(gate.clone(), None),
@@ -1025,6 +1026,7 @@ impl AgentRuntime {
             search_path.clone(),
             switches,
             Some(self.questions.clone()),
+            web_search_v2,
         )?;
         let output_dir = options
             .tool_options
@@ -1118,9 +1120,16 @@ impl AgentRuntime {
         Ok((session, switched))
     }
 
+    async fn web_search_v2_enabled(&self) -> bool {
+        self.host
+            .is_feature_enabled(&self.user_id, super::WEB_SEARCH_V2_WORK_FLAG_KEY)
+            .await
+    }
+
     /// Give a session the core tools, their options and the permission
     /// extension, as a task and its Maple subagents share
     /// them. Returns the name of the shell tool it got.
+    #[allow(clippy::too_many_arguments)]
     fn configure_core_session(
         &self,
         options: &mut AgentSessionOptions,
@@ -1129,6 +1138,7 @@ impl AgentRuntime {
         search_path: Option<String>,
         switches: ToolSwitches,
         questions: Option<QuestionBroker>,
+        web_search_v2: bool,
     ) -> Result<&'static str, String> {
         let model = options.model.as_ref().expect("the runtime selects a model");
         options.settings = self.settings();
@@ -1138,6 +1148,7 @@ impl AgentRuntime {
             login_path: search_path,
             questions,
             web: self.api.clone(),
+            web_search_v2,
             read_image: tools::ReadImageFor {
                 session_id: ids.history.to_owned(),
                 cwd: options.cwd.clone(),
@@ -1312,6 +1323,7 @@ impl AgentRuntime {
             .resources(&path_string(&call.working_dir))
             .await
             .unwrap_or_default();
+        let web_search_v2 = self.web_search_v2_enabled().await;
         let shell = self.configure_core_session(
             &mut options,
             permission_extension(
@@ -1328,6 +1340,7 @@ impl AgentRuntime {
             call.login_path.clone(),
             tool_switches(&self.host.paths, &self.user_id),
             None,
+            web_search_v2,
         )?;
         let can_delegate = child_context.depth < child_context.max_depth;
         let child_providers = can_delegate.then(TaskProviders::default);

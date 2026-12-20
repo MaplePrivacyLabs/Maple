@@ -531,6 +531,12 @@ export type OpenSecretContextType = {
   /** Extracts sanitized Markdown from public URLs through OpenSecret's configured provider. */
   webExtract: typeof api.webExtract;
 
+  /** Searches the public web through OpenSecret's Web Search V2 endpoint. */
+  webSearchV2: typeof api.webSearchV2;
+
+  /** Fetches sanitized text/Markdown from public URLs through OpenSecret's Web Contents V2 endpoint. */
+  webContentsV2: typeof api.webContentsV2;
+
   /**
    * Answers typed System One questions (`noul`, `choice`, `score`) about a
    * state with calibrated probabilities. Uses the signed-in session, or an API
@@ -845,6 +851,8 @@ export const OpenSecretContext = createContext<OpenSecretContextType>({
   transcribeAudio: api.transcribeAudio,
   webSearch: api.webSearch,
   webExtract: api.webExtract,
+  webSearchV2: api.webSearchV2,
+  webContentsV2: api.webContentsV2,
   systemOne: api.systemOne,
   fetchResponsesList: api.fetchResponsesList,
   fetchResponse: api.fetchResponse,
@@ -1318,6 +1326,8 @@ export function OpenSecretProvider({
     transcribeAudio: api.transcribeAudio,
     webSearch: api.webSearch,
     webExtract: api.webExtract,
+    webSearchV2: api.webSearchV2,
+    webContentsV2: api.webContentsV2,
     systemOne: api.systemOne,
     fetchResponsesList: api.fetchResponsesList,
     fetchResponse: api.fetchResponse,

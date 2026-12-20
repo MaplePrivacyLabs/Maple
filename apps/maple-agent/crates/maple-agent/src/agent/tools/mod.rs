@@ -71,6 +71,8 @@ pub(crate) struct TaskToolsFor {
     pub(crate) questions: Option<QuestionBroker>,
     /// Maple's web provider.
     pub(crate) web: Arc<dyn MapleWebTransport>,
+    /// Whether Exa-backed Web Search V2 tools are enabled for this session.
+    pub(crate) web_search_v2: bool,
     pub(crate) read_image: ReadImageFor,
     /// The account's switches in Settings → Tools.
     pub(crate) switches: ToolSwitches,
@@ -106,7 +108,11 @@ pub(crate) fn task_tools(task: TaskToolsFor) -> TaskTools {
                 TaskKind::Desktop => desktop::desktop_tools(&task.session_id, task.questions),
                 TaskKind::Acp => Vec::new(),
             })
-            .chain(web::web_tools(task.web))
+            .chain(if task.web_search_v2 {
+                web::web_tools_v2(task.web)
+            } else {
+                web::web_tools(task.web)
+            })
             .collect();
     for tool in &mut maple {
         if let Some(switch) = ToolSwitch::for_tool(tool.tool.name(), shell) {

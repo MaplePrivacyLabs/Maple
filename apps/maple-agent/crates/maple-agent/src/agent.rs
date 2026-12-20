@@ -170,6 +170,20 @@ pub trait AgentEventSink: Send + Sync + 'static {
     fn emit(&self, event: &AgentServiceEvent);
 }
 
+/// Evaluates per-account boolean feature flags for the runtime.
+/// Errors fail closed to `false` at call sites.
+pub trait AgentFeatureFlags: Send + Sync + 'static {
+    fn is_enabled<'a>(
+        &'a self,
+        user_id: &'a str,
+        key: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>>;
+}
+
+/// Feature flag enabling Exa-backed Web Search V2 (`web_search` + batched
+/// `open_urls` via `/v2/web/search` and `/v2/web/contents`) in Maple Work.
+pub const WEB_SEARCH_V2_WORK_FLAG_KEY: &str = "web_search_v2_work";
+
 #[derive(Clone)]
 pub(crate) struct AgentEventDispatcher {
     sink: Arc<dyn AgentEventSink>,
@@ -206,6 +220,8 @@ pub struct MapleAgentHostResources {
     /// it behaves. The host may change it at any time; sessions built
     /// afterwards use the new text.
     harness_instructions: Arc<RwLock<String>>,
+    /// Optional per-account feature flag evaluator provided by the host.
+    feature_flags: Option<Arc<dyn AgentFeatureFlags>>,
 }
 
 impl MapleAgentHostResources {
@@ -221,6 +237,7 @@ impl MapleAgentHostResources {
             integrity_check: Arc::new(std::sync::Mutex::new(None)),
             integrity_idle: Arc::new(tokio::sync::Notify::new()),
             harness_instructions: Arc::new(RwLock::new(harness_instructions)),
+            feature_flags: None,
         }
     }
 
@@ -230,6 +247,25 @@ impl MapleAgentHostResources {
         self.paths = self.paths.with_store(Arc::clone(&store));
         self.store = Some(store);
         self
+    }
+
+    /// Inject a per-account feature flag evaluator (fail-closed when absent).
+    pub fn with_feature_flags(mut self, feature_flags: Arc<dyn AgentFeatureFlags>) -> Self {
+        self.feature_flags = Some(feature_flags);
+        self
+    }
+
+    pub(crate) async fn is_feature_enabled(&self, user_id: &str, key: &str) -> bool {
+        let Some(flags) = &self.feature_flags else {
+            return false;
+        };
+        match flags.is_enabled(user_id, key).await {
+            Ok(enabled) => enabled,
+            Err(error) => {
+                log::debug!("Feature flag '{key}' check failed closed: {error}");
+                false
+            }
+        }
     }
 
     fn harness_instructions(&self) -> String {
