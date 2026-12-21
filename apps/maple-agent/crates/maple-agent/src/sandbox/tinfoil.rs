@@ -69,6 +69,7 @@ const OID_ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112"
 const PROVISION_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const PROVISION_TIMEOUT: Duration = Duration::from_secs(300);
 const STOP_TIMEOUT: Duration = Duration::from_secs(90);
+const DEPLOY_CONFLICT_RETRY_TIMEOUT: Duration = Duration::from_secs(45);
 /// Initial LUKS/ext4 workspace format on a brand-new 30 GiB Bunker can take minutes.
 const UNLOCK_TIMEOUT: Duration = Duration::from_secs(360);
 const POST_UNLOCK_SSH_READY_TIMEOUT: Duration = Duration::from_secs(90);
@@ -904,13 +905,25 @@ impl TinfoilProvider {
             }
         });
 
+        log::info!("Creating Tinfoil Bunker with tag {tag}");
         let created: TinfoilContainer = self
             .api_request(reqwest::Method::POST, "/api/containers", Some(&body))
             .await?;
+        log::info!(
+            "Created Tinfoil Bunker {} (status={}); waiting for running",
+            created.id,
+            created.status
+        );
 
         let running = self
             .wait_until_running(&created.id, PROVISION_TIMEOUT)
             .await?;
+        log::info!(
+            "Tinfoil Bunker {} is running on host {:?} (tag={})",
+            running.id,
+            running.host_name,
+            running.current_tag
+        );
         let metadata = running.to_metadata(Some(&instance_id), cred.account_label.clone());
         let snapshot = running.to_snapshot();
         Ok(CreatedTinfoilBunker { snapshot, metadata })
@@ -936,6 +949,11 @@ impl TinfoilProvider {
                         .as_deref()
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or("Bunker deployment failed on Tinfoil.");
+                    log::warn!(
+                        "Tinfoil Bunker {} entered {} state: {msg}",
+                        row.id,
+                        row.status
+                    );
                     return Err(format!("Tinfoil Bunker failed to start: {msg}"));
                 }
                 "stopped" => {
@@ -1185,6 +1203,54 @@ impl TinfoilProvider {
         out
     }
 
+    async fn start_resource_with_retry(
+        &self,
+        resource_key: &str,
+        conflict_retry_timeout: Duration,
+        poll_interval: Duration,
+    ) -> Result<(), String> {
+        let clean = validate_container_id(resource_key)?;
+        let container = self.assert_owned_standalone_bunker(clean).await?;
+        let status = container.status.trim().to_ascii_lowercase();
+        if matches!(
+            status.as_str(),
+            "running"
+                | "deploying"
+                | "pending"
+                | "starting"
+                | "provisioning"
+                | "creating"
+                | "updating"
+        ) {
+            let _ = self.wait_until_running(clean, PROVISION_TIMEOUT).await?;
+            return Ok(());
+        }
+        if status == "stopping" {
+            log::info!("Tinfoil Bunker {clean} is still stopping; waiting before deploying");
+            self.wait_until_stopped(clean, STOP_TIMEOUT).await?;
+        }
+        let body = serde_json::json!({});
+        let deploy_path = format!("/api/containers/{clean}/deploy");
+        let deadline = Instant::now() + conflict_retry_timeout;
+        loop {
+            match self
+                .api_request::<serde_json::Value>(reqwest::Method::POST, &deploy_path, Some(&body))
+                .await
+            {
+                Ok(_) => break,
+                Err(err) if is_stop_in_progress_conflict(&err) && Instant::now() < deadline => {
+                    log::info!(
+                        "Tinfoil Bunker {clean} deploy deferred while stop completes; retrying"
+                    );
+                    tokio::time::sleep(poll_interval).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let _ = self.wait_until_running(clean, PROVISION_TIMEOUT).await?;
+        Ok(())
+    }
+
     async fn wait_for_unlocked_ssh(
         &self,
         container: &TinfoilContainer,
@@ -1374,18 +1440,12 @@ impl SandboxProvider for TinfoilProvider {
     }
 
     async fn start_resource(&self, resource_key: &str) -> Result<(), String> {
-        let clean = validate_container_id(resource_key)?;
-        let _ = self.assert_owned_standalone_bunker(clean).await?;
-        let body = serde_json::json!({});
-        let _: serde_json::Value = self
-            .api_request(
-                reqwest::Method::POST,
-                &format!("/api/containers/{clean}/deploy"),
-                Some(&body),
-            )
-            .await?;
-        let _ = self.wait_until_running(clean, PROVISION_TIMEOUT).await?;
-        Ok(())
+        self.start_resource_with_retry(
+            resource_key,
+            DEPLOY_CONFLICT_RETRY_TIMEOUT,
+            PROVISION_POLL_INTERVAL,
+        )
+        .await
     }
 
     async fn pause_resource(&self, _resource_key: &str) -> Result<(), String> {
@@ -2084,6 +2144,10 @@ fn sanitize_bunker_name(requested: Option<&str>) -> String {
     }
 }
 
+fn is_stop_in_progress_conflict(err: &str) -> bool {
+    err.contains("HTTP 409:") && err.to_ascii_lowercase().contains("wait for stop")
+}
+
 fn format_controlplane_error(status: u16, body: &str) -> String {
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(body)
         && let Some(msg) = val
@@ -2577,6 +2641,109 @@ mod tests {
             err_401.contains("Reconnect Tinfoil"),
             "unexpected 401 msg: {err_401}"
         );
+    }
+
+    #[tokio::test]
+    async fn start_resource_waits_for_stop_in_progress_and_retries_409() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cred = TinfoilCredential::new_admin_api_key("admin_test_key", None, None).unwrap();
+        let vars_owned = STANDARD.encode(
+            serde_json::json!({
+                "NO_MONITOR": "1",
+                "SANDBOX_INSTANCE_ID": "inst-409",
+                "SANDBOX_OWNER_PUBLIC_KEY": cred.owner_public_key,
+            })
+            .to_string(),
+        );
+        let get_calls = Arc::new(AtomicUsize::new(0));
+        let deploy_calls = Arc::new(AtomicUsize::new(0));
+
+        let get_calls_route = Arc::clone(&get_calls);
+        let deploy_calls_route = Arc::clone(&deploy_calls);
+        let vars_route = vars_owned.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/containers/bunker-409",
+                get(move || {
+                    let n = get_calls_route.fetch_add(1, Ordering::SeqCst);
+                    let deployed = deploy_calls_route.load(Ordering::SeqCst) >= 2;
+                    let status = if deployed {
+                        "running"
+                    } else if n == 0 {
+                        "failed"
+                    } else {
+                        "stopped"
+                    };
+                    let vars = vars_route.clone();
+                    async move {
+                        Json(serde_json::json!({
+                            "id": "bunker-409",
+                            "name": "maple-bunker-409",
+                            "repo": DEFAULT_SANDBOX_REPO,
+                            "status": status,
+                            "host_name": "titanium-4",
+                            "domain": "bunker-409.tinfoil.dev",
+                            "ssh_port": 2222,
+                            "variables": vars,
+                            "debug": false,
+                            "network_policy": null
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/containers/bunker-409/deploy",
+                post({
+                    let deploy_calls = Arc::clone(&deploy_calls);
+                    move || {
+                        let attempt = deploy_calls.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            if attempt == 0 {
+                                (
+                                    axum::http::StatusCode::CONFLICT,
+                                    Json(serde_json::json!({
+                                        "error": "wait for stop to complete before deploying"
+                                    })),
+                                )
+                            } else {
+                                (
+                                    axum::http::StatusCode::OK,
+                                    Json(serde_json::json!({
+                                        "id": "bunker-409",
+                                        "status": "deploying"
+                                    })),
+                                )
+                            }
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let provider =
+            TinfoilProvider::with_base_url(cred, format!("http://{addr}"), None).unwrap();
+        provider
+            .start_resource_with_retry(
+                "bunker-409",
+                Duration::from_secs(2),
+                Duration::from_millis(20),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deploy_calls.load(Ordering::SeqCst), 2);
+        assert!(is_stop_in_progress_conflict(
+            "HTTP 409: wait for stop to complete before deploying"
+        ));
+        assert!(!is_stop_in_progress_conflict(
+            "HTTP 409: container name already exists"
+        ));
     }
 
     /// Live qualification of Tinfoil's first-party `bunkers:manage` OAuth flow

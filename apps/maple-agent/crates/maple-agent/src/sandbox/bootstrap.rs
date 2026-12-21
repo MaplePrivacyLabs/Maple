@@ -11,6 +11,9 @@ pub const DEFAULT_LINUX_MANIFEST_URL: &str =
     "https://updates.maple.ai/agent/stable/linux/latest.json";
 pub const SYSTEMD_UNIT_NAME: &str = "maple-work-host.service";
 pub const DESKTOP_SYSTEMD_UNIT_NAME: &str = "maple-sandbox-desktop.service";
+pub const TINFOIL_IDLE_POWEROFF_DROPIN_DIR: &str = "/etc/systemd/system/idle-poweroff.service.d";
+pub const TINFOIL_IDLE_POWEROFF_DROPIN_PATH: &str =
+    "/etc/systemd/system/idle-poweroff.service.d/maple-work.conf";
 pub const TINFOIL_SANDBOX_DESKTOP_BIN: &str = "/nix/var/nix/profiles/default/bin/sandbox-desktop";
 pub const TINFOIL_HOST_WRAPPER_PATH: &str = "/workspace/.local/share/maple-work/run-host.sh";
 pub const MANAGED_X11_ENV_VAR: &str = "MAPLE_MANAGED_X11_DESKTOP";
@@ -491,6 +494,20 @@ if ! sudo cmp -s "$UNIT_TMP" "/etc/systemd/system/{SYSTEMD_UNIT_NAME}" 2>/dev/nu
   RECONCILE_CHANGED=1
 fi
 rm -f "$UNIT_TMP"
+IDLE_DROPIN_TMP="$(mktemp)"
+cat >"$IDLE_DROPIN_TMP" <<IDLE_DROPIN
+[Unit]
+ConditionPathExistsGlob=!/sys/fs/cgroup/system.slice/{SYSTEMD_UNIT_NAME}
+IDLE_DROPIN
+if ! sudo cmp -s "$IDLE_DROPIN_TMP" "{TINFOIL_IDLE_POWEROFF_DROPIN_PATH}" 2>/dev/null; then
+  sudo install -d -m 0755 "{TINFOIL_IDLE_POWEROFF_DROPIN_DIR}"
+  sudo install -m 0644 "$IDLE_DROPIN_TMP" "{TINFOIL_IDLE_POWEROFF_DROPIN_PATH}"
+  SYSTEMD_CHANGED=1
+fi
+rm -f "$IDLE_DROPIN_TMP"
+if command -v loginctl >/dev/null 2>&1; then
+  sudo loginctl enable-linger "$USER_NAME" >/dev/null 2>&1 || true
+fi
 if [ "$SYSTEMD_CHANGED" = "1" ]; then
   sudo systemctl daemon-reload
 fi
@@ -969,6 +986,13 @@ mod tests {
         assert!(tf_script.contains("python3 -I - <<'MAPLE_DESKTOP_PROBE_PY'"));
         assert!(tf_script.contains("Restart=always"));
         assert!(tf_script.contains("TimeoutStopSec=45"));
+        assert!(tf_script.contains(TINFOIL_IDLE_POWEROFF_DROPIN_PATH));
+        assert!(tf_script.contains(
+            "ConditionPathExistsGlob=!/sys/fs/cgroup/system.slice/maple-work-host.service"
+        ));
+        assert!(tf_script.contains("sudo loginctl enable-linger \"$USER_NAME\""));
+        assert!(!exe_script.contains(TINFOIL_IDLE_POWEROFF_DROPIN_PATH));
+        assert!(!exe_script.contains("loginctl enable-linger"));
     }
 
     #[test]
