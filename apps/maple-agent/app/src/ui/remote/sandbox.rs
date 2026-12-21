@@ -48,6 +48,7 @@ enum SandboxBusy {
     Refreshing,
     GeneratingKey,
     ConnectingProvider,
+    ConnectingTinfoilOAuth,
     VerifyingProvider,
     DisconnectingProvider,
     ExportingRecovery,
@@ -496,7 +497,7 @@ impl RemoteScreen {
     }
 
     pub(in crate::ui) fn cancel_pending_tinfoil_oauth(&mut self, cx: &mut Context<Self>) {
-        if self.sandbox.busy == Some(SandboxBusy::ConnectingProvider) {
+        if self.sandbox.busy == Some(SandboxBusy::ConnectingTinfoilOAuth) {
             self.sandbox_cancel_tinfoil_oauth(cx);
         }
     }
@@ -528,7 +529,7 @@ impl RemoteScreen {
         if self.sandbox.is_busy() {
             return;
         }
-        self.sandbox.busy = Some(SandboxBusy::ConnectingProvider);
+        self.sandbox.busy = Some(SandboxBusy::ConnectingTinfoilOAuth);
         self.sandbox.error = None;
         self.sandbox.notice = None;
         let backend = self.backend.clone();
@@ -1083,7 +1084,9 @@ impl RemoteScreen {
             self.sandbox.confirm_disconnect == Some(SandboxProviderKind::TinfoilBunker);
         let provider_busy_label = match &self.sandbox.busy {
             Some(SandboxBusy::Refreshing) => Some(tr("settings-sandbox-loading")),
-            Some(SandboxBusy::ConnectingProvider) => Some(tr("settings-sandbox-connecting")),
+            Some(SandboxBusy::ConnectingProvider | SandboxBusy::ConnectingTinfoilOAuth) => {
+                Some(tr("settings-sandbox-connecting"))
+            }
             Some(SandboxBusy::VerifyingProvider) => Some(tr("settings-sandbox-testing")),
             Some(SandboxBusy::DisconnectingProvider) => Some(tr("settings-sandbox-disconnecting")),
             Some(SandboxBusy::ExportingRecovery) => Some(tr("settings-sandbox-exporting-recovery")),
@@ -1130,7 +1133,7 @@ impl RemoteScreen {
                         ),
                 )
                 .when(
-                    self.sandbox.busy == Some(SandboxBusy::ConnectingProvider),
+                    self.sandbox.busy == Some(SandboxBusy::ConnectingTinfoilOAuth),
                     |row| {
                         row.child(
                             widgets::ghost_button("sandbox-cancel-tinfoil-reconnect")
@@ -1149,7 +1152,7 @@ impl RemoteScreen {
                     .aria_label(tr("settings-remote-cancel"))
                     .child(tr("settings-remote-cancel"))
                     .on_click(cx.listener(|screen, _, _, cx| {
-                        if screen.sandbox.busy == Some(SandboxBusy::ConnectingProvider) {
+                        if screen.sandbox.busy == Some(SandboxBusy::ConnectingTinfoilOAuth) {
                             screen.sandbox_cancel_tinfoil_oauth(cx);
                         } else if !screen.sandbox.is_busy() {
                             screen.sandbox.tinfoil_setup = None;
