@@ -133,6 +133,11 @@ struct QueueEdit {
 pub(crate) const SIDEBAR_WIDTH: gpui::Pixels = px(300.);
 /// Width of the rail that stands in for the sidebar while it is collapsed.
 const SIDEBAR_RAIL_WIDTH: gpui::Pixels = px(48.);
+/// The Settings button's bar along the sidebar's foot.
+const SIDEBAR_FOOTER_HEIGHT: gpui::Pixels = px(54.);
+/// The footer while the collapsed rail stacks an update button over
+/// Settings.
+const SIDEBAR_FOOTER_STACKED_HEIGHT: gpui::Pixels = px(94.);
 
 /// Where the header's toolbar starts, from the window's left edge, as the
 /// sidebar goes from collapsed (0) to expanded (1). Beside traffic lights
@@ -9154,6 +9159,9 @@ impl ChatScreen {
             .w(width)
             .h_full()
             .bg(gpui::rgb(theme::bg_sidebar()))
+            // The worn material's metal, under the rail, the list and the
+            // footer, which leave their own backgrounds clear over it.
+            .children(theme::sheet(px(0.), titlebar::page_height(window, cx)))
             // Clip only during motion: settled sidebar menus may extend
             // into the content pane as before.
             .when(expansion > 0. && expansion < 1., |column| {
@@ -9319,6 +9327,12 @@ impl ChatScreen {
             .trigger(ChatPopup::Settings, button, cx, |this, _, cx| {
                 this.popup.toggle(ChatPopup::Settings, cx);
             });
+        let height = titlebar::page_height(window, cx);
+        let footer_height = if stacked {
+            SIDEBAR_FOOTER_STACKED_HEIGHT
+        } else {
+            SIDEBAR_FOOTER_HEIGHT
+        };
         let controls = if expanded {
             let row = div()
                 .id("settings-controls")
@@ -9385,12 +9399,28 @@ impl ChatScreen {
             } else {
                 SIDEBAR_RAIL_WIDTH
             })
-            .h(px(if stacked { 94. } else { 54. }))
+            .h(footer_height)
             .px_2()
             .py(px(6.))
             .border_t_1()
             .border_color(gpui::rgb(theme::border_subtle()))
             .bg(gpui::rgb(theme::bg_sidebar()))
+            // Over a sheet, the footer still hides the rows scrolling under
+            // it, with its own piece of the metal lined up with the rest:
+            // its content starts under the top border.
+            .children(theme::sheet(height - footer_height + px(1.), height))
+            // A material may engrave the line: a cut, with light under it.
+            .when_some(theme::groove(), |footer, (line, light)| {
+                footer.border_color(line).child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(1.))
+                        .bg(light),
+                )
+            })
             .child(controls);
         if open {
             let usage_label = self.sidebar_plan.as_ref().map_or_else(
@@ -9712,7 +9742,9 @@ impl ChatScreen {
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .bg(gpui::rgb(theme::bg_sidebar())),
+                .when(!theme::sheet_worn(), |rail| {
+                    rail.bg(gpui::rgb(theme::bg_sidebar()))
+                }),
         )
         .child(
             div()
@@ -9768,7 +9800,9 @@ impl ChatScreen {
                     .id("sidebar-rail-titlebar")
                     .h(titlebar::TITLE_BAR_HEIGHT)
                     .flex_none()
-                    .bg(gpui::rgb(theme::bg_sidebar())),
+                    .when(!theme::sheet_worn(), |bar| {
+                        bar.bg(gpui::rgb(theme::bg_sidebar()))
+                    }),
             ))
             .child(rail)
     }

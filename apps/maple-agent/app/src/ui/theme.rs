@@ -6,9 +6,10 @@
 //! `Cloud`, `Graphite`) preserves `docs/brand.md`'s exact light and dark
 //! palettes; the nine Maple finishes (`Mecha`, `Carbon`, `Titanium`,
 //! `Dracula`, `Patina`, `Steel`, `Olive`, `Enamel`, `Gilded`) follow the same
-//! 60/30/10 hierarchy and automated WCAG contrast floors. A choice made on
-//! screen goes through [`transition_to`], which eases every color from the
-//! one on screen.
+//! 60/30/10 hierarchy and automated WCAG contrast floors. Mecha, Titanium,
+//! Enamel and Gilded are also made of something (`materials.rs`). A choice
+//! made on screen goes through [`transition_to`], which eases every color,
+//! and the material, from the one on screen.
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -19,7 +20,15 @@ use gpui::{Background, ColorSpace, Hsla, Pixels, Rgba, linear_color_stop, linear
 
 use crate::ui::motion;
 
+mod materials;
 mod palettes;
+
+pub use materials::{
+    Face, Inlaid, Part, SendShape, WornInlay, WornKeys, bubble_inlay, bubble_text, chip_keys,
+    chip_tint, chips_raised, coin, groove, inlay, lamp, pill_keys, plate, plate_pill, plated,
+    relief, send_key, sheet, sheet_worn,
+};
+use materials::{Material, Worn};
 
 /// Light or dark polarity of a resolved theme, used to align native window
 /// chrome (traffic lights, menus, scrollbars) and light/dark shadow curves.
@@ -279,6 +288,9 @@ pub struct Theme {
     pub id: &'static str,
     pub appearance: Appearance,
     pub finish: FinishMeta,
+    /// What the look is made of beyond its colors (`materials.rs`); `None`
+    /// for the looks that draw flat.
+    material: Option<&'static Material>,
     pub chart: ChartPalette,
     pub colors: ThemeColors,
 }
@@ -424,6 +436,7 @@ pub fn apply_preference(preference: Preference, cx: &mut gpui::App) {
 /// the choice is the caller's.
 pub fn transition_to(preference: Preference, cx: &mut gpui::App) {
     let on_screen = shown_colors();
+    let material_on_screen = material().map(|worn| (worn.material, worn.amount));
     let before = active_palette_id();
     let running = FADE.take();
     apply_preference(preference, cx);
@@ -435,6 +448,7 @@ pub fn transition_to(preference: Preference, cx: &mut gpui::App) {
     } else {
         FADE.set(Some(Fade {
             from: on_screen,
+            from_material: material_on_screen,
             started: motion::now(),
             frame: None,
         }));
@@ -458,15 +472,17 @@ pub fn previewing() -> bool {
     PREVIEWING.load(Ordering::Relaxed)
 }
 
-/// A palette change in progress: the colors on screen when it began, and
-/// when. Colors are read where views render, on the main thread, so the
-/// fade lives there too.
+/// A palette change in progress: the colors on screen when it began, the
+/// material on screen and how far in it was, and when. Colors are read
+/// where views render, on the main thread, so the fade lives there too.
 struct Fade {
     from: ThemeColors,
+    from_material: Option<(&'static Material, f32)>,
     started: Instant,
-    /// Every role as this frame draws it, mixed once when a window syncs
-    /// rather than by each read; `None` until the first frame.
-    frame: Option<ThemeColors>,
+    /// Every role and the material as this frame draws them, mixed once
+    /// when a window syncs rather than by each read; `None` until the
+    /// first frame.
+    frame: Option<(ThemeColors, Option<Worn>)>,
 }
 
 thread_local! {
@@ -490,7 +506,8 @@ fn shown(role: impl Fn(&ThemeColors) -> u32) -> u32 {
     FADE.with_borrow(|fade| match fade {
         None => to,
         Some(Fade {
-            frame: Some(frame), ..
+            frame: Some((frame, _)),
+            ..
         }) => role(frame),
         Some(fade) => fade
             .amount(motion::now())
@@ -504,11 +521,35 @@ fn shown_colors() -> ThemeColors {
     FADE.with_borrow(|fade| match fade {
         None => to,
         Some(Fade {
-            frame: Some(frame), ..
+            frame: Some((frame, _)),
+            ..
         }) => *frame,
         Some(fade) => fade
             .amount(motion::now())
             .map_or(to, |amount| fade.from.toward(&to, amount)),
+    })
+}
+
+/// The material on screen, if the look worn has one. During a theme
+/// change the material leaving fades out over the first half and the one
+/// arriving fades in over the second, so two never show at once.
+fn material() -> Option<Worn> {
+    let to = active().material;
+    let settled = || {
+        to.map(|material| Worn {
+            material,
+            amount: 1.,
+        })
+    };
+    FADE.with_borrow(|fade| match fade {
+        None => settled(),
+        Some(Fade {
+            frame: Some((_, worn)),
+            ..
+        }) => *worn,
+        Some(fade) => fade.amount(motion::now()).map_or_else(settled, |amount| {
+            Worn::crossfade(fade.from_material, to, amount)
+        }),
     })
 }
 
@@ -522,7 +563,11 @@ fn fading() -> bool {
         };
         match running.amount(motion::now()) {
             Some(amount) => {
-                running.frame = Some(running.from.toward(&active().colors, amount));
+                let to = active();
+                running.frame = Some((
+                    running.from.toward(&to.colors, amount),
+                    Worn::crossfade(running.from_material, to.material, amount),
+                ));
             }
             None => *fade = None,
         }
@@ -897,6 +942,12 @@ fn luminance(color: u32) -> f64 {
     0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
 }
 
+/// WCAG contrast ratio between two 24-bit colors.
+fn contrast(a: u32, b: u32) -> f64 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
 /// `color` laid at `alpha` over `under`, per channel.
 fn over(color: u32, under: u32, alpha: f32) -> u32 {
     let channel = |shift: u32| {
@@ -1261,11 +1312,6 @@ mod fade_tests {
 mod contrast_tests {
     use super::*;
 
-    fn contrast(a: u32, b: u32) -> f64 {
-        let (a, b) = (luminance(a), luminance(b));
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
-    }
-
     /// Every text role must read on every resting surface in every built-in
     /// theme: 4.5:1 for body roles (WCAG AA), 3:1 for status and link colors,
     /// 4.5:1 for badges and error buttons, and 7:1 (WCAG AAA) for default
@@ -1618,12 +1664,16 @@ mod contrast_tests {
             }
             // A pinned task's pin on its row at rest and hovered, and under
             // its own hover and press tints (overlay_hover, overlay_press)
-            // over the hovered row
+            // over the hovered row; on a selected row too, unless the row
+            // is metal (materials' inlays_keep_their_labels_over_their_floors)
             let (tint, hover_alpha, press_alpha) = if theme.is_light() {
                 (0x000000, 0.06, 0.11)
             } else {
                 (0xffffff, 0.08, 0.14)
             };
+            let metal_selection = theme
+                .material
+                .is_some_and(|material| material.selection.is_some());
             for (surface, rest, hovered) in [
                 ("bg_sidebar", p.bg_sidebar, p.bg_sidebar_row_hover),
                 (
@@ -1631,7 +1681,10 @@ mod contrast_tests {
                     p.bg_sidebar_row_selected,
                     p.bg_sidebar_row_selected_hover,
                 ),
-            ] {
+            ]
+            .into_iter()
+            .take(if metal_selection { 1 } else { 2 })
+            {
                 for (state, fill) in [
                     ("", rest),
                     (" (row hover)", hovered),
@@ -1651,8 +1704,22 @@ mod contrast_tests {
             // destructive button, and the composer's round button as Send
             // (both ends of its gradient, shaded by its top), Stop,
             // Recording, Queue and the mic. Each reads at its floor, or no
-            // worse than at rest.
-            let neutral = p.bg_sidebar_pill;
+            // worse than at rest. Raised keys with a face of their own
+            // (Enamel's) draw Queue and the mic on it.
+            let keys = theme.material.and_then(|material| material.chips);
+            let face = keys.and_then(|keys| keys.face);
+            let neutral = face.map_or(p.bg_sidebar_pill, |face| face.rest);
+            let mic = face.map_or(p.text_secondary, |face| face.label);
+            // A raised chip with no face of its own (Gilded's) takes the
+            // selected fill when hovered or open, under the effort word.
+            if keys.is_some_and(|keys| keys.face.is_none()) {
+                pairs.push((
+                    "model chip effort on bg_sidebar_row_selected".into(),
+                    p.text_muted,
+                    p.bg_sidebar_row_selected,
+                    TEXT,
+                ));
+            }
             for (label, fg, fill, (side_fill, side_label), floor) in [
                 (
                     "destructive button label",
@@ -1696,13 +1763,7 @@ mod contrast_tests {
                     (neutral, p.text_primary),
                     TEXT,
                 ),
-                (
-                    "mic",
-                    p.text_secondary,
-                    neutral,
-                    (neutral, p.text_primary),
-                    MARK,
-                ),
+                ("mic", mic, neutral, (neutral, p.text_primary), MARK),
             ] {
                 for (state, pressed) in [("hover", false), ("pressed", true)] {
                     let (toward, alpha) = shading(side_fill, side_label, pressed);
