@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="298" height="28" viewBox="0 0 298 28">
+  <defs>
+    <linearGradient id="track">
+      <stop stop-color="#5fefff" stop-opacity="0"/>
+      <stop offset=".24" stop-color="#5fefff"/>
+      <stop offset=".56" stop-color="#5fefff"/>
+      <stop offset=".7" stop-color="#ff60bd"/>
+      <stop offset="1" stop-color="#ff60bd" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <g fill="none" stroke-width="2" stroke-linejoin="round">
+    <path d="M0 14h101l9-8h18l17 16h30l9-8h114" stroke="url(#track)"/>
+    <path d="M75 21h47l14-14h35l11 11h31" stroke="#f352a9"/>
+    <path d="M109 22h9M180 7h10" stroke="#ffe18d"/>
+  </g>
+  <g stroke="#122445" stroke-width="1.3" fill="#8afaff">
+    <circle cx="83" cy="14" r="3.5"/>
+    <circle cx="114" cy="6" r="3.1"/>
+    <circle cx="140" cy="17" r="3.5"/>
+    <circle cx="169" cy="22" r="3.5"/>
+    <circle cx="221" cy="14" r="3.5"/>
+    <circle cx="98" cy="21" r="3.2" fill="#ff97da"/>
+    <circle cx="153" cy="7" r="3.4" fill="#ff97da"/>
+    <circle cx="196" cy="18" r="3.2" fill="#ff97da"/>
+  </g>
+  <path d="m130 3 1.8 5.2 5.2 1.8-5.2 1.8L130 17l-1.8-5.2L123 10l5.2-1.8z" fill="#fff0ab"/>
+</svg>

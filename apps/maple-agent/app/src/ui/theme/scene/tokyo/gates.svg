@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="202" height="224" viewBox="0 0 202 224">
+  <defs>
+    <linearGradient id="metal" x2="0" y2="1">
+      <stop stop-color="#fce4c6"/>
+      <stop offset=".21" stop-color="#84b5e1"/>
+      <stop offset=".47" stop-color="#6f6eaf"/>
+      <stop offset="1" stop-color="#1e2754"/>
+    </linearGradient>
+    <linearGradient id="rail" x2="0" y2="1">
+      <stop stop-color="#acffdf"/>
+      <stop offset=".33" stop-color="#53dcde"/>
+      <stop offset="1" stop-color="#3063bc"/>
+    </linearGradient>
+    <linearGradient id="side">
+      <stop stop-color="#0b1435"/>
+      <stop offset=".74" stop-color="#2b4771"/>
+      <stop offset="1" stop-color="#16254d"/>
+    </linearGradient>
+    <linearGradient id="glass" x2=".21" y2="1">
+      <stop stop-color="#ffcfb0"/>
+      <stop offset=".42" stop-color="#ff7f9b"/>
+      <stop offset="1" stop-color="#dd4aa4"/>
+    </linearGradient>
+    <linearGradient id="dial" x2=".28" y2="1">
+      <stop stop-color="#fff9f4"/>
+      <stop offset="1" stop-color="#ffc87c"/>
+    </linearGradient>
+    <linearGradient id="spill" x2=".2" y2="1">
+      <stop stop-color="#70fff5" stop-opacity=".82"/>
+      <stop offset="1" stop-color="#9abeff" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="clock">
+      <stop stop-color="#fffbb9" stop-opacity=".84"/>
+      <stop offset="1" stop-color="#ffc461" stop-opacity="0"/>
+    </radialGradient>
+    <g id="turnstile">
+      <path d="m2 20 58 1 47 12v44l-55-8L2 56z" fill="url(#side)" stroke="#0d1032" stroke-width="2.4"/>
+      <path d="M0 8h54l55 19v13L53 25H0z" fill="url(#rail)" stroke="#142555" stroke-width="2"/>
+      <path d="M0 6q1-6 9-6h39q5 0 13 5l44 19q7 4 6 8H56Q54 24 49 24L6 14Q0 12 0 6z" fill="url(#metal)" stroke="#241a41" stroke-width="2"/>
+      <path d="M2 9q1-3 8-3h40l48 20H61L3 12z" fill="#244477"/>
+      <path d="M19 7h31l36 16H61z" fill="#0d193c"/>
+      <path d="m23 7 28 11m-14-8 20 8m10 0H56" stroke="#89c5fb" stroke-width="2"/>
+      <path d="m36 12 21 10 23-3" fill="none" stroke="#48f5e3" stroke-width="3"/>
+      <path d="m2 28 48 17v18L3 50z" fill="#172442"/>
+      <path d="M3 34l45 13v10L3 45z" fill="#c73770"/>
+      <path d="m0 28 49 14M4 57l44 13" stroke="#6bb0d4" stroke-width="2.2"/>
+      <rect x="55" y="27" width="57" height="56" rx="6" fill="url(#metal)" stroke="#19183e" stroke-width="2"/>
+      <rect x="59" y="28" width="49" height="42" rx="4" fill="#142244"/>
+      <path d="M64 35h37" stroke="#ffcb69" stroke-width="5" stroke-linecap="round"/>
+      <path d="M65 35h35" stroke="#542949" stroke-width="1.7"/>
+      <path d="M60 65h47" stroke="#589be9" stroke-width="2"/>
+      <path d="M72 51h23l-8-7m8 7-8 7" stroke="#64fff0" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+      <path d="M72 51h22" stroke="#eafff8" stroke-width="2"/>
+      <path d="M55 71h56v11H55z" fill="#111435"/>
+      <path d="M64 79h16m2 0h10" stroke="#5176c1" stroke-width="2"/>
+      <path d="M56 28h53m-1 1v10" fill="none" stroke="#9beaff" stroke-width="2.4"/>
+    </g>
+  </defs>
+  <!-- A luminous station clock and a backlit diagram of the two lines. -->
+  <path d="M0 6h39v12H0zm17-1h11v127H16z" fill="#161632"/>
+  <path d="M23 20v106" stroke="#6773bb" stroke-width="4"/>
+  <path d="M0 51h106v65H0z" fill="#111733" stroke="#0e102c" stroke-width="3"/>
+  <path d="M0 56h101v49H0z" fill="url(#glass)"/>
+  <path d="M0 60h99v8H0z" fill="#7e3175"/>
+  <path d="M7 64h34m13 0h30" stroke="#ffdbb3" stroke-width="3" stroke-dasharray="4 1.6 2 1.6"/>
+  <path d="M1 94h94M1 98h41m18 0h26" stroke="#ffb59b" stroke-width="3" stroke-dasharray="3 1 1 1"/>
+  <path d="M0 74h39l8 10h31l10-10h13M0 86h27l11-12h22" fill="none" stroke="#793775" stroke-width="4.8"/>
+  <path d="M0 74h39l8 10h31l10-10h13M0 86h27l11-12h22" fill="none" stroke="#fffacc" stroke-width="1.7"/>
+  <path d="M5 74h29m18 10h26m-71 2h23m64-12h6" stroke="#fffacc" stroke-width="6" stroke-dasharray="4 6"/>
+  <path d="M2 55h100M1 107h92" stroke="#ffcd93" stroke-width="2"/>
+  <circle cx="41" cy="31" r="40" fill="url(#clock)"/>
+  <circle cx="41" cy="31" r="27" fill="#713e65" stroke="#17163c" stroke-width="5"/>
+  <circle cx="41" cy="31" r="24" fill="url(#dial)" stroke="#fff9a8" stroke-width="2"/>
+  <circle cx="41" cy="31" r="19" fill="none" stroke="#573157" stroke-width="5" stroke-dasharray="2 7.948" transform="rotate(-3 41 31)"/>
+  <path d="M41 18v13L29 20" stroke="#1f193b" stroke-width="4.5" stroke-linecap="round" fill="none"/>
+  <!-- A pair of admission gates with cyan arrows and broken reflections. -->
+  <path d="M0 151h161l31 33-32 18L0 190z" fill="#131335" opacity=".57"/>
+  <path d="M0 160h66l35 39H23L0 187zm104 12h78l14 14-65 24-44-14z" fill="url(#spill)" opacity=".53"/>
+  <path d="M9 185h46l9 7H13zm96 3h79l-41 6 31 3-43 21-11-18-26-2 23-3z" fill="url(#spill)"/>
+  <path d="M17 207h33m65-23h64m-36 9h49" stroke="#8ec3e9" stroke-width="2" opacity=".8"/>
+  <use xlink:href="#turnstile" transform="translate(-39 97) scale(.79)"/>
+  <use xlink:href="#turnstile" x="66" y="101"/>
+</svg>

@@ -74,7 +74,7 @@ settings-filter-placeholder = Einstellungen filtern…
 settings-filter-empty = Keine passenden Bereiche.
 # Hidden filter terms per section: former page names and the controls that moved there. Comma-separated, matched as plain substrings.
 settings-keywords-general = Standardeinstellungen, Sprache, Benachrichtigungen, Vim, Stimme, Sprachausgabe, Agentenanweisungen, Systemanweisung, Befehlszeile, cli, maple-agent
-settings-keywords-appearance = Design, Darstellung, Auto, dunkel, hell, System, Cloud, Graphite, Dracula, Carbon, Titanium, Mecha, Patina, Steel, Olive, Emaille, Gilded, Bewegung, Schrift, Textgröße, Werkzeugdetails, Zusammenfassungen, Weihnachten, Winterdorf, Winter, Schnee, Schneemann, Animation
+settings-keywords-appearance = Design, Darstellung, Auto, dunkel, hell, System, Cloud, Graphite, Dracula, Carbon, Titanium, Mecha, Patina, Steel, Olive, Emaille, Gilded, Bewegung, Schrift, Textgröße, Werkzeugdetails, Zusammenfassungen, Weihnachten, Winterdorf, Winter, Schnee, Schneemann, Animation, Midnight Tokyo, Mitternacht, Tokio, Neon, Regen, Katze, Sakura, Kirschblüte, Blütenblätter, Fächer, Anime, Begleiter
 settings-keywords-shortcuts = Tastatur, Belegungen, Tastenkürzel
 settings-keywords-integrations = MCP, Server, Programmieragenten, Computerbedienung, benutzerdefinierter Server
 settings-keywords-tools = Web, Python, Terminal, Shell, Dateien, lesen, schreiben, bearbeiten, suchen
@@ -128,6 +128,8 @@ settings-theme-label-gilded = Gilded
 settings-theme-label-christmas = Weihnachten
 settings-theme-label-christmas-light = { settings-theme-label-christmas }
 settings-theme-label-winter-village = Winterdorf
+settings-theme-label-midnight-tokyo = Midnight Tokyo
+settings-theme-label-sakura = Sakura
 christmas-invite = Etwas Weihnachtsstimmung?
 christmas-try = Weihnachten ausprobieren
 christmas-pause = Schneefall pausieren

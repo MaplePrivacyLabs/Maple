@@ -74,7 +74,7 @@ settings-filter-placeholder = 설정 필터…
 settings-filter-empty = 일치하는 섹션이 없어요.
 # Hidden filter terms per section: former page names and the controls that moved there. Comma-separated, matched as plain substrings.
 settings-keywords-general = 기본값, 언어, 알림, 음성, 읽기, 에이전트 지침, 시스템 프롬프트, 명령줄, defaults, language, notifications, vim, voice, speech, agent instructions, system prompt, command line, cli, maple-agent
-settings-keywords-appearance = 테마, 모양, 자동, 다크, 라이트, 어두운, 밝은, 시스템, 동작, 글꼴, 폰트, 텍스트 크기, 도구 세부 정보, 요약, theme, appearance, auto, dark, light, system, cloud, graphite, dracula, carbon, titanium, mecha, 메카, patina, steel, olive, enamel, 에나멜, gilded, motion, font, text size, tool details, summaries, christmas, 크리스마스, 겨울 마을, 겨울, 눈, 눈사람, 애니메이션, winter village, winter, snow, snowman, animation
+settings-keywords-appearance = 테마, 모양, 자동, 다크, 라이트, 어두운, 밝은, 시스템, 동작, 글꼴, 폰트, 텍스트 크기, 도구 세부 정보, 요약, theme, appearance, auto, dark, light, system, cloud, graphite, dracula, carbon, titanium, mecha, 메카, patina, steel, olive, enamel, 에나멜, gilded, motion, font, text size, tool details, summaries, christmas, 크리스마스, 겨울 마을, 겨울, 눈, 눈사람, 애니메이션, winter village, winter, snow, snowman, animation, 미드나이트 도쿄, 한밤중, 네온, 비, 고양이, 사쿠라, 벚꽃, 꽃잎, 부채, 동반자, midnight tokyo, sakura, anime
 settings-keywords-shortcuts = 키보드, 단축키, 키 바인딩, 핫키, keyboard, bindings, hotkeys
 settings-keywords-integrations = 서버, 코딩 에이전트, 컴퓨터 사용, 사용자 지정 서버, mcp, servers, coding agents, computer use, custom server
 settings-keywords-tools = 웹, 파이썬, 터미널, 셸, 파일, 읽기, 쓰기, 편집, 검색, web, python, terminal, shell, files, read, write, edit, search
@@ -128,6 +128,8 @@ settings-theme-label-gilded = Gilded
 settings-theme-label-christmas = 크리스마스
 settings-theme-label-christmas-light = { settings-theme-label-christmas }
 settings-theme-label-winter-village = 겨울 마을
+settings-theme-label-midnight-tokyo = 미드나이트 도쿄
+settings-theme-label-sakura = 사쿠라
 christmas-invite = 연말 분위기를 더해 볼까요?
 christmas-try = 크리스마스 테마 사용
 christmas-pause = 눈 내림 일시 중지

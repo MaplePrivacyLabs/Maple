@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+    width="1080" height="230" viewBox="0 0 1080 230">
+  <defs>
+    <linearGradient id="mist" x2="0" y2="1">
+      <stop offset=".022" stop-color="#df9cb8" stop-opacity="0"/><stop offset=".55" stop-color="#f2ced2" stop-opacity=".8"/>
+      <stop offset="1" stop-color="#ffdbc7"/>
+    </linearGradient>
+    <linearGradient id="haze" x2="0" y2="1">
+      <stop stop-color="#ca91a9"/><stop offset=".8" stop-color="#efbcc1"/>
+      <stop offset="1" stop-color="#ffe4c9"/>
+    </linearGradient>
+    <linearGradient id="water" x2="0" y2="1">
+      <stop stop-color="#ffd9ba"/><stop offset=".24" stop-color="#e9c1b7"/>
+      <stop offset=".48" stop-color="#aeaab4"/><stop offset=".76" stop-color="#739aa8"/>
+      <stop offset="1" stop-color="#4c7f8d"/>
+    </linearGradient>
+    <linearGradient id="light">
+      <stop stop-color="#fff4c0" stop-opacity="0"/><stop offset=".62" stop-color="#fff5c3"/>
+      <stop offset="1" stop-color="#fff3bb" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="hill" x2="0" y2="1">
+      <stop stop-color="#887495"/><stop offset=".64" stop-color="#a699ae"/>
+      <stop offset="1" stop-color="#ffd7b7"/>
+    </linearGradient>
+    <linearGradient id="island" x2="0" y2="1">
+      <stop stop-color="#3c546c"/><stop offset=".8" stop-color="#536579"/><stop offset="1" stop-color="#ba8b91"/>
+    </linearGradient>
+    <g id="wood">
+      <path d="M0 0 3-13 5-10 10-29 13-17 16-21 19-14 23-27 25-15 30-36 33-19 36-24 39-12 43-16 46-6 50-10V3Z"/>
+      <path d="M25-12 27-22 26-20 30-36 34-24 32-25 37-11ZM5-17 9-29 13-18 11-19 16-8 7-12Z"/>
+    </g>
+    <g id="bank">
+      <use xlink:href="#wood"/>
+      <use xlink:href="#wood" transform="translate(36 -9) scale(1.45 .85)"/>
+      <use xlink:href="#wood" transform="translate(77 -10) scale(.91 .82)"/>
+      <use xlink:href="#wood" transform="translate(114 0) scale(1.06 .72)"/>
+      <path d="M-18 4Q46-12 87-23L177 4Z"/>
+    </g>
+    <g id="ripples" fill="none" stroke="currentColor" stroke-linecap="round">
+      <path d="M0 0H37M41 0H57M12 3H23M33 3H48M80 5H101M97 2H111M104 12H149M85 9H96M46 16H61M60 20H91M57 20H55M120 15H150M18 10H26M-11 14H9"/>
+      <path d="M20 8H39M110 8H131M4 19H45M72 13H85" stroke-width="2.2"/>
+    </g>
+    <g id="pine" fill="currentColor">
+      <path d="M-2 0 1-22-10-27-6-27 0-25 2-38 5-27 10-30 15-30 5-24 5 0Z"/>
+      <path d="M-23-27Q-19-34-13-33-15-36-6-35-5-32 2-32L9-36 12-34Q21-35 23-28L8-26 2-28-4-26-13-28ZM-14-39Q-9-44-4-44-1-52 6-46 15-46 15-40L6-38 1-40-5-37Z"/>
+    </g>
+  </defs>
+  <rect width="1080" height="123" fill="url(#mist)"/>
+  <path fill="url(#haze)" d="M0 57 77 29 129 57 222 23 249 38 266 37 320 58 365 50 414 68 454 66 522 36 577 62 623 49 656 54 755 27 834 50 864 43 908 53 1019 20 1080 37V129H0Z"/>
+  <path fill="#b68faa" opacity=".5" d="M161 52 221 23 210 37 219 36 185 58ZM444 75 523 36 505 52 517 49 485 65ZM658 54 755 27 702 52 738 43 669 81ZM938 49 1019 20 970 45Z"/>
+  <path fill="#ffeedc" opacity=".8" d="M48 69 168 60 299 67 148 65 109 69ZM331 58 420 56 604 60 473 61 441 64H389L417 61ZM598 71 800 58 990 63 817 65 757 70Z"/>
+  <path fill="url(#hill)" d="M0 34 98 72 147 63 240 90 296 87 339 77 367 78 382 71 451 83 497 91 547 73 632 50 669 68 706 67 746 78 793 58 831 54 861 39 922 63 970 57 1080 34V123H0Z"/>
+  <g fill="#867a97" opacity=".57">
+    <use xlink:href="#bank" transform="translate(10 95) scale(1.5 .83)"/>
+    <use xlink:href="#bank" transform="translate(303 106) scale(.93 .62)"/>
+    <use xlink:href="#bank" transform="translate(500 97) scale(1.53 .56)"/>
+    <use xlink:href="#bank" transform="translate(689 94) scale(1.7 .92)"/>
+    <use xlink:href="#bank" transform="translate(909 79) scale(1.49 1.2)"/>
+  </g>
+  <path fill="#fff1db" opacity=".73" d="M-3 84 116 88 274 87 407 92 188 91 96 96H-3ZM346 106 505 95H699L790 90 941 92 703 99H637L712 103H526Z"/>
+  <path fill="url(#water)" d="M0 114H1080V230H0Z"/>
+  <g fill="url(#island)">
+    <use xlink:href="#bank" transform="translate(20 116) scale(1.76 .8)"/>
+    <use xlink:href="#bank" transform="translate(416 118) scale(1.25 .64)"/>
+    <use xlink:href="#bank" transform="translate(716 117) scale(1.75 .78)"/>
+    <use xlink:href="#bank" transform="translate(861 121) scale(1.92 1.14)"/>
+    <path d="M0 82 93 97 155 115 192 119H0ZM818 124Q961 100 1080 103V124Z"/>
+  </g>
+  <g color="#5e576f">
+    <use xlink:href="#pine" transform="translate(391 118) scale(.79)"/>
+    <use xlink:href="#pine" transform="translate(405 118) scale(.45)"/>
+    <use xlink:href="#pine" transform="translate(545 113) scale(.84)"/>
+    <use xlink:href="#pine" transform="translate(739 112) scale(.7)"/>
+    <use xlink:href="#pine" transform="translate(1043 101) scale(1.36)"/>
+  </g>
+  <path fill="#6c657d" opacity=".34" d="M0 117 337 116 174 121 260 123 60 127 173 129 64 133 14 137 0 136ZM313 117H625L546 130 495 129 442 139 425 134 370 137 406 127ZM705 116H1080V154L892 146 975 142 829 140 901 131 769 137 814 128Z"/>
+  <path fill="#ffc8b5" opacity=".4" d="M21 148H482L356 167 411 171 127 183 214 175 70 168Z"/>
+  <path fill="url(#light)" d="M287 115H479L370 123 489 125 424 130 335 128 378 122 290 122ZM206 138 283 135H461L345 140 396 145H232ZM217 155 428 149 403 155 249 160ZM118 181 325 173 471 174 292 181 431 186H142L240 183Z"/>
+  <g color="#fff1d2" opacity=".87">
+    <use xlink:href="#ripples" transform="translate(51 129)"/>
+    <use xlink:href="#ripples" transform="translate(195 151) scale(1.4 1.1)"/>
+    <use xlink:href="#ripples" transform="translate(382 126) scale(1.32 .88)"/>
+    <use xlink:href="#ripples" transform="translate(640 127) scale(1.6 1.1)"/>
+    <use xlink:href="#ripples" transform="translate(70 194) scale(1.48 1.13)"/>
+    <use xlink:href="#ripples" transform="translate(320 183) scale(1.41 1.25)"/>
+    <use xlink:href="#ripples" transform="translate(3 157) scale(1 .82)"/>
+  </g>
+  <g color="#3b6d83" opacity=".7">
+    <use xlink:href="#ripples" transform="translate(223 181) scale(.93 .8)"/>
+    <use xlink:href="#ripples" transform="translate(53 204) scale(1.44 .96)"/>
+    <use xlink:href="#ripples" transform="translate(370 209) scale(2 1)"/>
+    <use xlink:href="#ripples" transform="translate(551 145) scale(.93 .83)"/>
+  </g>
+  <path fill="none" stroke="#fff5d2" stroke-width="1.7" stroke-linecap="round" d="M0 154H86M179 150H229M87 182H132M263 129H351M312 121H370M545 135H694M437 162H484M267 212H307M360 198H389M390 197H408M580 175H762"/>
+</svg>

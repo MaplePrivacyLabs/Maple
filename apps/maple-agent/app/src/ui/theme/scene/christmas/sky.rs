@@ -23,18 +23,7 @@ pub(super) fn conversation(bounds: Rect, frame: Frame, window: &mut Window, cx: 
         super::sleigh::cross(sky, level, frame, window, cx);
     }
     if height < sky.size.height + px(21.) {
-        let mut fade = bounds;
-        fade.size.height = height.min(px(21.));
-        fade.origin.y = bounds.bottom() - fade.size.height;
-        let dark = rgb(crate::ui::theme::bg_app());
-        window.paint_quad(gpui::fill(
-            fade,
-            linear_gradient(
-                180.,
-                linear_color_stop(dark.opacity(0.), 0.),
-                linear_color_stop(dark, 1.),
-            ),
-        ));
+        super::super::fade_horizon(bounds, px(21.), window);
     }
 }
 

@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="168" height="168" viewBox="0 0 168 168">
+  <defs>
+    <radialGradient id="halo">
+      <stop stop-color="#fffbc8"/>
+      <stop offset=".59" stop-color="#fffac8"/>
+      <stop offset=".69" stop-color="#fff6bf" stop-opacity=".89"/>
+      <stop offset="1" stop-color="#ffdf96" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sun" x2=".12" y2="1">
+      <stop stop-color="#ed6c61"/>
+      <stop offset=".33" stop-color="#fc9267"/>
+      <stop offset=".61" stop-color="#ffac74"/>
+      <stop offset=".97" stop-color="#ffe3a5"/>
+    </linearGradient>
+  </defs>
+  <circle cx="84" cy="84" r="84" fill="url(#halo)"/>
+  <circle cx="84" cy="84" r="52" fill="url(#sun)" stroke="#fffed8" stroke-width="1.2"/>
+  <path fill="none" stroke="#d99459" opacity=".62" d="M26 87A58 58 0 0 1 57 32M62 30A58 58 0 0 1 94 27M101 28A58 58 0 0 1 141 81"/>
+  <path fill="#ffebb0" opacity=".56" d="M43 55Q57 36 76 36L62 40ZM33 76H117L93 77H32ZM86 85H138V87H118L110 86ZM46 106 133 108 82 110Z"/>
+  <path fill="#fff5d9" opacity=".88" d="M10 97Q42 93 103 95L72 97H39L64 98 24 99ZM83 112 142 109 166 112H122L135 114Z"/>
+</svg>

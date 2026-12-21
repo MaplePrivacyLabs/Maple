@@ -1,0 +1,160 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="300" height="224" viewBox="0 0 300 224">
+  <defs>
+    <linearGradient id="timber" x2=".18" y2="1">
+      <stop stop-color="#0a1022"/>
+      <stop offset=".52" stop-color="#231431"/>
+      <stop offset=".91" stop-color="#74254c"/>
+      <stop offset="1" stop-color="#1a1333"/>
+    </linearGradient>
+    <linearGradient id="house" x2=".3" y2="1">
+      <stop stop-color="#3e214c"/>
+      <stop offset=".35" stop-color="#b44838"/>
+      <stop offset=".61" stop-color="#ff8941"/>
+      <stop offset="1" stop-color="#ffca87"/>
+    </linearGradient>
+    <linearGradient id="light" x2=".14" y2="1">
+      <stop stop-color="#ff9f67"/>
+      <stop offset=".5" stop-color="#ffe5aa"/>
+      <stop offset=".85" stop-color="#ffad48"/>
+      <stop offset="1" stop-color="#d74532"/>
+    </linearGradient>
+    <linearGradient id="fabric" x2="0" y2="1">
+      <stop stop-color="#0e1231"/>
+      <stop offset=".5" stop-color="#252968"/>
+      <stop offset="1" stop-color="#5c3d93"/>
+    </linearGradient>
+    <linearGradient id="red" x2=".8" y2=".25">
+      <stop stop-color="#ed3268"/>
+      <stop offset=".28" stop-color="#ff8247"/>
+      <stop offset=".54" stop-color="#e5244f"/>
+      <stop offset=".86" stop-color="#87143e"/>
+      <stop offset="1" stop-color="#ff2874"/>
+    </linearGradient>
+    <radialGradient id="lantern">
+      <stop stop-color="#ffed8d"/>
+      <stop offset=".39" stop-color="#ff8b3c"/>
+      <stop offset=".74" stop-color="#ff2645"/>
+      <stop offset=".96" stop-color="#b71b45"/>
+      <stop offset="1" stop-color="#ff577b"/>
+    </radialGradient>
+    <radialGradient id="warm">
+      <stop stop-color="#ffa835" stop-opacity=".92"/>
+      <stop offset=".51" stop-color="#ff5326" stop-opacity=".48"/>
+      <stop offset="1" stop-color="#ff1356" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="eave" x2="0" y2="1">
+      <stop stop-color="#657ed6"/>
+      <stop offset=".16" stop-color="#233058"/>
+      <stop offset=".62" stop-color="#16112e"/>
+      <stop offset="1" stop-color="#100d21"/>
+    </linearGradient>
+    <g id="chair">
+      <path d="M-9 23-5 1m14 22L5 1M0 22V2m-7 13H7" stroke="#130f27" stroke-width="3" fill="none"/>
+      <path d="M-7 21-5 4m12 8L5 2m-12 12H6" stroke="#bd7369" stroke-width="1"/>
+      <rect x="-11" y="-4" width="22" height="8" rx="3" fill="url(#red)" stroke="#2d122b" stroke-width="1.6"/>
+      <path d="M-9-2q9-2 17 0" stroke="#ffd281" stroke-width="1.4"/>
+    </g>
+    <g id="paper">
+      <path d="M0-23v-9" stroke="#090f22" stroke-width="1.6"/>
+      <rect x="-15" y="-23" width="30" height="46" rx="13" fill="url(#lantern)" stroke="#ff5670" stroke-width="1.2"/>
+      <path d="M-12-17q12-3 24 0m-26 4q14-3 28 0m-28 4q14-3 28 0m-28 4q14-2 28 0m-28 4h28m-28 4h28m-28 4q14 1 28 0m-28 4q14 2 28 0m-27 4q13 2 26 0m-24 4q12 2 22 0" stroke="#9c193b" stroke-width="1.2" fill="none" opacity=".64"/>
+      <path d="M-7-25H7v4H-7zm0 46H7v4H-7z" fill="#210e22"/>
+      <path d="M-6-21H6m-12 42H6" stroke="#ffbc5a"/>
+      <path d="M-8-1Q0-8 8-1M-7 1H7q-1 6-7 6t-7-6M-4 8h8M-3-6l8-4M0-4l7-3" stroke="#601323" stroke-width="2" fill="none"/>
+    </g>
+    <g id="pot">
+      <path d="M0 0h26l-2 12H2z" fill="#49446b"/>
+      <path d="M3 1h6v10H3zm13 0h6v10h-6z" fill="#ffba7b"/>
+      <path d="M-3 3H2m23 0h4M-1 0h28" stroke="#2b1531" stroke-width="2.8"/>
+      <path d="M7 0h10" stroke="#ffe4ac" stroke-width="1.6"/>
+    </g>
+    <g id="cup">
+      <path d="M2 1h8L9 11H3z" fill="#c24226" stroke="#612139"/>
+      <path d="M3 4h6v4H3z" fill="#ffde8a"/>
+      <path d="M3 1h6" stroke="#291830" stroke-width="2.3"/>
+    </g>
+    <g id="noren">
+      <path d="M0 0h23v28L0 27z" fill="url(#fabric)"/>
+      <path d="M3 1v24m16-22v23" stroke="#7b62a7" opacity=".6"/>
+      <circle cx="11.5" cy="14" r="7.5" fill="none" stroke="#ffdbac" stroke-width="1.1"/>
+      <path d="M6 14h11q-4 8-11 0m3-2 6-3m-5 4 6-2" fill="#ffc781" stroke="#ffdfb0" stroke-width="1.2"/>
+    </g>
+    <path id="ramen" d="M5 3h12M2 10h18q-1 9-13 12M11 29v13M5 51l14 12m0-16Q16 60 3 66m0 8 7 4m-6 12q12-1 16-15"/>
+  </defs>
+  <!-- Shop foundation, sidewalk and the reflected awning. -->
+  <path d="M0 4l89 5 62 17 55 5 34 26 17 97L0 193z" fill="url(#timber)"/>
+  <path d="M0 175 244 148l44 3L0 204z" fill="#494076"/>
+  <path d="M0 184 262 150l21 2L0 202z" fill="#232457"/>
+  <path d="M0 200 277 153l-6 7L0 207z" fill="#11152c"/>
+  <path d="M0 190l267-39m-222 39 121-18m25-4 34-6" stroke="#8d75aa" stroke-width="2.5"/>
+  <path d="M17 187 1 203m41-20-12 13m53-18-11 11m60-18-12 11m57-19-9 11m51-14-8 7" stroke="#1c193c" stroke-width="2.2"/>
+  <path d="M28 204l135-22-50 13 19-1-55 12 14 1-81 12 48-11H15z" fill="#d54075" opacity=".71"/>
+  <path d="M1 209l35-5-8 4 35-2-11 4-52 4zm28 10 50-6-19 6 59-5-67 8z" fill="#ffac67" opacity=".8"/>
+
+  <!-- Upstairs and the corrugated roof. -->
+  <path d="M0 0h85l104 20 32 14v35L0 71z" fill="#10142f"/>
+  <path d="M0 7h76l111 19V46L0 32z" fill="#332656"/>
+  <path d="M46 13l56 5v18l-56-5zm65 8 46 7v12l-46-3z" fill="url(#house)"/>
+  <path d="M53 9v30m11-28v29m11-28v27m11-28v30m9-26v28m26-20v19m10-18v21m10-20v18m9-17v19" stroke="#171431" stroke-width="3"/>
+  <path d="M0 27 175 41l32 17L0 44z" fill="#17172d"/>
+  <path d="M0 33 206 50l51 30L0 65z" fill="url(#eave)"/>
+  <path d="M0 59 250 75M2 46l226 18" stroke="#273258" stroke-width="6" stroke-dasharray="2 2"/>
+  <path d="M5 38 0 58m13-19L8 59m16-19-5 19m15-18-4 18m16-17-4 19m16-18-3 19m16-18-3 19m15-18-2 19m14-19-2 20m14-20v20m13-19v20m13-20 3 21m11-19 4 20m10-20 6 21m8-20 9 21m6-21 10 22m5-20 15 20" stroke="#566097" stroke-width="2.4" opacity=".7"/>
+  <path d="M0 64 256 79v6L0 72z" fill="#100f27"/>
+  <path d="M0 64 253 79m-245-6 158 8" stroke="#ff5088" stroke-width="2"/>
+  <path d="M0 32 199 48l53 26" fill="none" stroke="#9193ef" stroke-width="1.6"/>
+
+  <!-- Counter, kitchen and a cook working behind the curtain. -->
+  <path d="M0 75 239 84v59L0 157z" fill="url(#house)"/>
+  <path d="M0 85h51v67H0zm66 5 92 5v37l-92 5zm108 6h41v38h-41z" fill="url(#light)"/>
+  <path d="M1 103h53m11 4h94m14 0h41M66 127l100-2m-58-30v27m23-29v34M8 84v70m17-71v68m16-67v67m141-49v34m14-35v31m11-34v34" stroke="#732637" stroke-width="2.4"/>
+  <path d="M0 127h50m10-16h99m13 0h39" stroke="#f4794e" stroke-width="2"/>
+  <path d="M50 69h10v100H50zm107 8h10v79h-10zm57 4h8v67h-8z" fill="#27132b"/>
+  <path d="M60 78v86m108-74v61m54-33v21" stroke="#ff9f4b" stroke-width="2"/>
+  <g fill="#352039">
+    <path d="M104 136l4-17q2-7 13-7l8 6-4 17z"/>
+    <circle cx="120" cy="107" r="8"/>
+    <path d="m126 104 4 5-4 1m-17 9-9 7 2 4 11-1 5-7m-3-17-10-5 6 9z"/>
+  </g>
+  <path d="M111 106q5-4 18-1m-6 13-3 13m-20-6-8-12" stroke="#ffecbb" stroke-width="2"/>
+  <path d="M0 148 56 138l154-8v19L0 178z" fill="#39142c"/>
+  <path d="M52 138 212 130v4L52 145z" fill="#ffb946"/>
+  <path d="M55 146 212 136v5L55 155z" fill="url(#house)"/>
+  <use xlink:href="#pot" transform="translate(71 124)"/>
+  <use xlink:href="#pot" transform="translate(136 125) scale(.7)"/>
+  <use xlink:href="#cup" transform="translate(174 122) scale(.8)"/>
+  <use xlink:href="#cup" transform="translate(184 123) scale(.74)"/>
+  <path d="M53 136l164-8" stroke="#fff8bc" stroke-width="2"/>
+  <g transform="matrix(1 .046 0 .94 61 73)">
+    <use xlink:href="#noren"/>
+    <use xlink:href="#noren" x="24"/>
+    <use xlink:href="#noren" x="48"/>
+    <use xlink:href="#noren" x="72"/>
+    <use xlink:href="#noren" x="96"/>
+    <use xlink:href="#noren" x="120"/>
+    <use xlink:href="#noren" x="144"/>
+  </g>
+  <use xlink:href="#chair" x="75" y="153"/>
+  <use xlink:href="#chair" transform="translate(113 148) scale(.9)"/>
+  <use xlink:href="#chair" transform="translate(146 145) scale(.83)"/>
+  <use xlink:href="#chair" transform="translate(177 141) scale(.76)"/>
+  <ellipse cx="64" cy="122" rx="85" ry="77" fill="url(#warm)" opacity=".43"/>
+
+  <!-- Katakana ramen sign and a pair of ribbed paper lanterns. -->
+  <path d="M189 44h59m-42 35h39" stroke="#10102a" stroke-width="6"/>
+  <path d="M222 13h33v112h-33z" fill="#271331" stroke="#101127" stroke-width="4"/>
+  <rect x="225" y="16" width="27" height="106" rx="2" fill="#441738" stroke="url(#red)" stroke-width="3.3"/>
+  <use xlink:href="#ramen" x="227" y="22" stroke="#ff275c" stroke-linecap="round" stroke-linejoin="round" stroke-width="6.9" fill="none"/>
+  <use xlink:href="#ramen" x="227" y="22" stroke="#fff6b8" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.9" fill="none"/>
+  <path d="M224 20v89m28-51v60" stroke="#ffac91" stroke-width="1"/>
+  <ellipse cx="238" cy="65" rx="35" ry="72" fill="url(#warm)" opacity=".29"/>
+  <use xlink:href="#paper" transform="translate(32 109) scale(1.31)"/>
+  <use xlink:href="#paper" transform="translate(210 102) scale(.69)"/>
+  <path d="M13 72H1v109h12zM0 158h53v12H0z" fill="#15132a"/>
+  <path d="M1 72v102m213-68v34" stroke="#fa4379" stroke-width="1.4"/>
+  <!-- Sidewalk menu with a bowl and chalk lines. -->
+  <path d="M198 168l5-36h24l5 31" stroke="#48203b" stroke-width="4" fill="none"/>
+  <path d="M202 133h26l-5 31h-26z" fill="#101e38" stroke="#cf7047" stroke-width="2"/>
+  <path d="M205 140h17q-11 12-17 0" fill="#faac63"/>
+  <path d="M205 149h15m-16 4h12m-13 4h15" stroke="#ead4bc" stroke-width="1.5" stroke-dasharray="6 1 2 1"/>
+</svg>
