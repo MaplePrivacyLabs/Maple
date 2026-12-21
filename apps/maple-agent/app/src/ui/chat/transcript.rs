@@ -1208,16 +1208,21 @@ fn timestamp_label(item: &AgentTimelineItem, group: &SharedString, messages: &Me
 // let an image's intrinsic dimensions escape the transcript's measured row.
 pub(super) const ATTACHMENT_THUMBNAIL_SIZE: Pixels = px(72.);
 
-/// `bubble` worn as your message's bubble: its fill, line and text color.
-/// The transcript, a side question and the Appearance preview all wear this
-/// one, so none drifts from the others.
+/// `bubble` worn as your message's bubble: its fill, line, relief, text
+/// color and any metal set into it, shaped as the material shapes cards.
+/// The transcript, the message being sent, a side question and the
+/// Appearance preview all wear this one, so none drifts from the others.
+/// The metal is its first child: add content after.
 pub(crate) fn user_bubble(bubble: Div) -> Div {
     bubble
-        .rounded(theme::RADIUS_MD)
+        .relative()
+        .map(|bubble| theme::plate(bubble, theme::RADIUS_MD))
         .bg(gpui::rgb(theme::bg_user_bubble()))
+        .shadow(theme::relief(theme::Part::Card))
         .border_1()
         .border_color(gpui::rgb(theme::user_bubble_border()))
-        .text_color(gpui::rgb(theme::text_primary()))
+        .text_color(gpui::rgb(theme::bubble_text()))
+        .children(theme::bubble_inlay(theme::RADIUS_MD - px(1.)))
 }
 
 /// The row of a user message's attachments, above its text. The message
@@ -2089,8 +2094,9 @@ fn render_diff(lines: &[(char, SharedString)]) -> Option<Div> {
     Some(
         diff_rows(lines)
             .mt_1()
-            .rounded(theme::RADIUS_SM)
+            .map(|diff| theme::plate(diff, theme::RADIUS_SM))
             .bg(gpui::rgb(theme::bg_code_block()))
+            .shadow(theme::relief(theme::Part::Code))
             .border_1()
             .border_color(gpui::rgb(theme::border_subtle())),
     )
@@ -2650,8 +2656,9 @@ fn render_permission_row(item: &AgentTimelineItem) -> Div {
         .items_center()
         .px_3()
         .py_2()
-        .rounded(theme::RADIUS_SM)
+        .map(|card| theme::plate(card, theme::RADIUS_SM))
         .bg(gpui::rgb(theme::permission_fill()))
+        .shadow(theme::relief(theme::Part::Card))
         .border_1()
         .border_color(gpui::rgb(theme::permission_border()))
         .child(

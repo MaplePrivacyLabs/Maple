@@ -14,6 +14,15 @@ macro_rules! assets {
 }
 
 assets!(
+    // A material's metal: the sheet behind the sidebars, 300x1100 pt at
+    // its scale (2x brushed, 1x Enamel's glaze); the plate set into bubbles
+    // and the selected row; the send key's coin, three times its size.
+    "materials/enamel-sheet.png",
+    "materials/gilded-coin.png",
+    "materials/gilded-plate.png",
+    "materials/gilded-sheet.png",
+    "materials/titanium-plate.png",
+    "materials/titanium-sheet.png",
     // Each look's material: behind its miniature window in the Theme grid,
     // beside its name in the Theme row, and in a locked finish's details;
     // 240x150 pt at 2x, square (Settings rounds them). One family, generated

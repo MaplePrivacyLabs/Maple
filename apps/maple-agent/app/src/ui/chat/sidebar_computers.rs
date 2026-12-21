@@ -2512,7 +2512,8 @@ impl Sidebar {
                     .flex()
                     .gap_1p5()
                     .items_center()
-                    .rounded(ROW_RADIUS)
+                    // Shaped and raised as a local task row is.
+                    .map(|row| theme::plate(row, ROW_RADIUS))
                     .text_sm()
                     .text_color(gpui::rgb(theme::text_sidebar()))
                     .when(selected, |row| row.aria_active_descendant())
@@ -2522,6 +2523,9 @@ impl Sidebar {
                         } else {
                             theme::bg_sidebar_row_hover()
                         }))
+                    })
+                    .when(bulk_selected, |row| {
+                        row.shadow(theme::relief(theme::Part::Row))
                     })
                     .hover_bg(gpui::rgb(hover_bg))
                     .when(dragging || renaming, |row| row.highlighted(false))
@@ -2580,7 +2584,7 @@ impl Sidebar {
                             }),
                     )
                     .when_some(task.activity, |row, activity| {
-                        row.child(activity_indicator(&task.id, activity))
+                        row.child(activity_indicator(&task.id, activity, None))
                     })
                     .when(task.pinned && self.selected_tasks.is_empty(), |row| {
                         row.child(
@@ -2608,7 +2612,7 @@ impl Sidebar {
                                 row,
                                 TaskTarget::Other(task.target.clone()),
                                 (task.pinned, task.rung),
-                                hover_bg,
+                                (hover_bg, None),
                                 window,
                                 cx,
                             ))

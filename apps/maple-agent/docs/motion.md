@@ -59,7 +59,7 @@ that spring takes to come to rest from a standstill.
 | `ENTER` | 180 ms | ease-out quint | 270 ms | live transcript rows, notices and cards above the composer, dialogs |
 | `PANEL` | 200 ms | ease-out cubic | 320 ms | sidebar, composer expand and shrink |
 | `resize(distance)` | 120–200 ms | ease-out cubic | 190–320 ms | text fields growing and shrinking with their text, by distance |
-| `RECOLOR` | 240 ms | ease-out cubic | — | the whole palette changing when a look or finish is chosen in Settings |
+| `RECOLOR` | 240 ms | ease-out cubic | — | the whole palette changing when a look or finish is chosen in Settings; a finish's material fades out over its first half and the next one in over its second |
 
 `DAMPING_RATIO` sets how every spring is damped. At 1 a spring is the
 fastest that does not overshoot from rest. Below 1 it overshoots and comes
@@ -72,6 +72,7 @@ of `app/src/ui/effort_slider.rs` and `app/src/ui/chat/effort.rs`, and they
 stay out of the tokens on purpose: nothing else should move like it.
 
 Press feedback is immediate (`.active()`), and focus rings appear at once.
+A material's keys sink by their travel (1 px) on press, also at once.
 Looping indicators (spinners, a running turn's line, a running task's
 breathing dot and title shine) use the shared 15 fps `ticker` clock and
 pause in background windows and under reduced motion, resting on a full dot
@@ -141,8 +142,8 @@ spinner.
   token's duration and curve instead of a spring, restarting the curve from
   the value on screen. It exists to compare the two in one build.
 - `theme::transition_to` fades the whole palette: every top-level window's
-  `theme::sync_window` mixes the frame's colors once from the palette on
-  screen, which the color getters then read, and asks for the next
+  `theme::sync_window` mixes the frame's colors and material once from the
+  palette on screen, which the color getters then read, and asks for the next
   frame with `cx.refresh_windows()`, so cached views repaint too, and once
   more after it ends. Reduce motion turned on mid-fade lands the fade at the
   next sync.

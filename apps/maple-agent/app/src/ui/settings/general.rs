@@ -243,8 +243,12 @@ impl SettingsScreen {
                 .child(gpui::text!(id = id, name))
         };
         // Muted text falls short on the bubble's fill, so your name is
-        // secondary.
-        let your_name = theme::text_secondary();
+        // secondary, and on metal set into it the metal's detail color, as
+        // a selected row's project line is.
+        let your_name = theme::inlay(theme::Inlaid::Bubble)
+            .map_or(theme::text_secondary(), |inlay| {
+                inlay.detail(theme::text_secondary())
+            });
         // The settings pane and user bubbles both sit on elevated fills in
         // dark mode. Recess a real chat well (`bg_app`) so assistant text
         // and the user bubble separate from the card, matching the transcript.
