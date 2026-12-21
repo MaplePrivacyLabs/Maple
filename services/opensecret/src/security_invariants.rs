@@ -571,17 +571,22 @@ fn web_routes_remain_jwt_authenticated_behind_the_transport_boundary() {
     let router_body = extract_function_body(&web_source, "pub fn router");
     assert_eq!(
         router_body.matches("decrypt_request::<Value>").count(),
-        2,
-        "both web routes must parse request bodies at the transport boundary"
+        4,
+        "all four web routes must parse request bodies at the transport boundary"
     );
     assert_eq!(
         web_source
             .matches("Extension(user): Extension<User>")
             .count(),
-        2,
-        "both web handlers must require the JWT-injected user"
+        4,
+        "all four web handlers must require the JWT-injected user"
     );
-    for handler in ["async fn search_web", "async fn extract_web"] {
+    for handler in [
+        "async fn search_web",
+        "async fn extract_web",
+        "async fn search_web_v2",
+        "async fn contents_web_v2",
+    ] {
         let handler_body = extract_function_body(&web_source, handler);
         assert!(
             handler_body.contains("encrypt_response(&state, &session_id, &response)"),

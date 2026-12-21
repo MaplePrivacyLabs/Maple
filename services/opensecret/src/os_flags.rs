@@ -12,8 +12,12 @@ use uuid::Uuid;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const USER_FLAGS_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+const WEB_SEARCH_V2_REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
+const WEB_SEARCH_V2_CACHE_TTL: Duration = Duration::from_secs(30);
 const USER_FLAGS_CACHE_MAX_ENTRIES: usize = 10_000;
 const MAX_FLAGS_RESPONSE_BYTES: usize = 64 * 1024;
+
+pub const WEB_SEARCH_V2_RESPONSES_FEATURE_FLAG_KEY: &str = "web_search_v2_responses";
 
 #[derive(Debug, thiserror::Error)]
 pub enum OsFlagsError {
@@ -42,6 +46,7 @@ pub struct OsFlagsClient {
     base_url: Url,
     api_key: Option<Arc<String>>,
     cache: UserFlagsCache,
+    web_search_v2_cache: UserFlagsCache,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -126,6 +131,11 @@ impl OsFlagsClient {
             base_url,
             api_key: api_key.map(Arc::new),
             cache: UserFlagsCache::default(),
+            web_search_v2_cache: UserFlagsCache::with_capacity(
+                NonZeroUsize::new(USER_FLAGS_CACHE_MAX_ENTRIES)
+                    .expect("cache capacity is non-zero"),
+                WEB_SEARCH_V2_CACHE_TTL,
+            ),
         })
     }
 
@@ -134,8 +144,39 @@ impl OsFlagsClient {
         user_uuid: Uuid,
         keys: Option<&[&str]>,
     ) -> Result<UserFlagsResponse, OsFlagsError> {
+        self.get_user_flags_with_cache(user_uuid, keys, &self.cache, REQUEST_TIMEOUT)
+            .await
+    }
+
+    /// Bounded admission-time lookup for Responses Web Search V2 (Exa).
+    pub(crate) async fn get_web_search_v2_responses_flag(
+        &self,
+        user_uuid: Uuid,
+    ) -> Result<Option<bool>, OsFlagsError> {
+        let keys = [WEB_SEARCH_V2_RESPONSES_FEATURE_FLAG_KEY];
+        let response = self
+            .get_user_flags_with_cache(
+                user_uuid,
+                Some(&keys),
+                &self.web_search_v2_cache,
+                WEB_SEARCH_V2_REQUEST_TIMEOUT,
+            )
+            .await?;
+        Ok(response
+            .flags
+            .get(WEB_SEARCH_V2_RESPONSES_FEATURE_FLAG_KEY)
+            .copied())
+    }
+
+    async fn get_user_flags_with_cache(
+        &self,
+        user_uuid: Uuid,
+        keys: Option<&[&str]>,
+        cache: &UserFlagsCache,
+        request_timeout: Duration,
+    ) -> Result<UserFlagsResponse, OsFlagsError> {
         let cache_key = UserFlagsCacheKey::new(user_uuid, keys);
-        if let Some(response) = self.cache.get(&cache_key) {
+        if let Some(response) = cache.get(&cache_key) {
             return Ok(response);
         }
 
@@ -152,7 +193,7 @@ impl OsFlagsClient {
             }
         }
 
-        let mut req = self.client.get(url);
+        let mut req = self.client.get(url).timeout(request_timeout);
         if let Some(api_key) = &self.api_key {
             req = req.bearer_auth(api_key.as_str());
         }
@@ -171,7 +212,7 @@ impl OsFlagsClient {
                 })?;
             let response = serde_json::from_slice::<UserFlagsResponse>(&body)
                 .map_err(|_| OsFlagsError::InvalidResponse("invalid os-flags JSON".to_owned()))?;
-            self.cache.insert(cache_key, response.clone());
+            cache.insert(cache_key, response.clone());
             Ok(response)
         } else {
             Err(OsFlagsError::Service {
@@ -506,6 +547,48 @@ mod tests {
             Some(true)
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn web_search_v2_responses_flag_uses_dedicated_cache() {
+        async fn v2_flag_handler(
+            Path(user_uuid): Path<Uuid>,
+            Query(query): Query<HashMap<String, String>>,
+            State(state): State<FlagServerState>,
+        ) -> Json<serde_json::Value> {
+            state.calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(
+                query.get("keys").map(String::as_str),
+                Some(WEB_SEARCH_V2_RESPONSES_FEATURE_FLAG_KEY)
+            );
+            Json(json!({
+                "user_uuid": user_uuid,
+                "flags": { (WEB_SEARCH_V2_RESPONSES_FEATURE_FLAG_KEY): true }
+            }))
+        }
+
+        let state = FlagServerState::default();
+        let calls = state.calls.clone();
+        let (base_url, server) = spawn_flag_server(state, get(v2_flag_handler)).await;
+        let client = OsFlagsClient::new(base_url, None).unwrap();
+        let user_uuid = Uuid::new_v4();
+
+        assert_eq!(
+            client
+                .get_web_search_v2_responses_flag(user_uuid)
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            client
+                .get_web_search_v2_responses_flag(user_uuid)
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
         server.abort();
     }
 }
