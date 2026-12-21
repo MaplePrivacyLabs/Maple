@@ -214,9 +214,6 @@ impl SettingsScreen {
     }
 
     fn theme_selector_row(&self, cx: &mut Context<Self>) -> Div {
-        const THEME_TOGGLE_TAB_INDEX: isize = 1;
-        const THEME_CARD_TAB_START: isize = 2;
-
         let active_theme = cx.theme();
         let open = self.theme_picker_open;
         let chevron =
@@ -230,7 +227,9 @@ impl SettingsScreen {
             .debug_selector(|| "setting-appearance-toggle".to_string())
             .role(gpui::Role::Button)
             .aria_label(tr("settings-appearance-change-theme"))
-            .tab_index(THEME_TOGGLE_TAB_INDEX)
+            .aria_value(theme_label(self.theme))
+            .aria_expanded(open)
+            .track_focus(&self.theme_toggle_focus)
             .flex()
             .flex_none()
             .items_center()
@@ -256,10 +255,15 @@ impl SettingsScreen {
                 this.toggle_theme_picker(cx);
             }))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                if activates(event)
-                    || (event.keystroke.key == "escape"
-                        && !event.keystroke.modifiers.modified()
-                        && this.theme_picker_open)
+                // GPUI synthesizes `on_click` on Space/Enter key release for
+                // focused clickable elements; stop Space on key-down so
+                // Application Vim does not consume it as a leader prefix,
+                // without double-toggling the picker.
+                if event.keystroke.key == "space" {
+                    cx.stop_propagation();
+                } else if event.keystroke.key == "escape"
+                    && !event.keystroke.modifiers.modified()
+                    && this.theme_picker_open
                 {
                     cx.stop_propagation();
                     this.toggle_theme_picker(cx);
@@ -302,8 +306,7 @@ impl SettingsScreen {
                     .map(|(row_idx, row)| {
                         div().flex().gap_3().children(row.iter().enumerate().map(
                             |(col_idx, &preference)| {
-                                let tab_index =
-                                    THEME_CARD_TAB_START + (row_idx * 4 + col_idx) as isize;
+                                let card_index = row_idx * 4 + col_idx;
                                 let active = self.theme == preference;
                                 let slug = preference.as_str();
                                 let card = div()
@@ -313,29 +316,34 @@ impl SettingsScreen {
                                     .debug_selector(move || format!("setting-appearance-{slug}"))
                                     .role(gpui::Role::RadioButton)
                                     .aria_label(theme_label(preference))
-                                    .aria_selected(active)
-                                    .when(open, |el| el.tab_index(tab_index))
-                                    .flex_1()
-                                    .min_w_0()
+                                    .aria_toggled(if active {
+                                        gpui::Toggled::True
+                                    } else {
+                                        gpui::Toggled::False
+                                    })
+                                    .track_focus(&self.theme_card_focus[card_index])
+                                    .w_full()
                                     .flex()
                                     .flex_col()
                                     .gap_1p5()
                                     .rounded(theme::RADIUS_MD)
                                     .hover(|style| style.cursor_pointer())
-                                    .focus_visible(widgets::focus_ring)
+                                    .focus_visible(widgets::focus_ring_on(gpui::rgb(
+                                        theme::bg_elevated(),
+                                    )))
                                     .on_click(cx.listener(move |this, _event, _window, cx| {
                                         this.choose_theme(preference, cx);
                                     }))
                                     .on_key_down(cx.listener(
-                                        move |this, event: &gpui::KeyDownEvent, _, cx| {
-                                            if activates(event) {
+                                        move |this, event: &gpui::KeyDownEvent, window, cx| {
+                                            if event.keystroke.key == "space" {
                                                 cx.stop_propagation();
-                                                this.choose_theme(preference, cx);
                                             } else if event.keystroke.key == "escape"
                                                 && !event.keystroke.modifiers.modified()
                                                 && this.theme_picker_open
                                             {
                                                 cx.stop_propagation();
+                                                window.focus(&this.theme_toggle_focus, cx);
                                                 this.toggle_theme_picker(cx);
                                             }
                                         },
@@ -374,14 +382,26 @@ impl SettingsScreen {
                                                 el.child(icon("check", px(12.), theme::accent()))
                                             }),
                                     );
-                                self.application_target(
-                                    || {
-                                        SettingsTarget::Appearance(AppearanceTarget::Theme(
-                                            preference,
-                                        ))
-                                    },
-                                    card,
-                                )
+                                // Equal-width, shrinkable flex sizing lives on
+                                // the row's direct child so `application_target`'s
+                                // wrapper div never disturbs the 4-column layout.
+                                let bounds_slot = self.theme_card_bounds.clone();
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .on_children_prepainted(move |children, _, _| {
+                                        if let Some(&bounds) = children.first() {
+                                            bounds_slot.borrow_mut()[card_index] = Some(bounds);
+                                        }
+                                    })
+                                    .child(self.application_target(
+                                        || {
+                                            SettingsTarget::Appearance(AppearanceTarget::Theme(
+                                                preference,
+                                            ))
+                                        },
+                                        card,
+                                    ))
                             },
                         ))
                     }),

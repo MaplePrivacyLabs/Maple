@@ -297,6 +297,19 @@ pub struct SettingsScreen {
     /// Whether the inline 4×3 Appearance theme gallery is unfolded. Collapsed
     /// by default so Settings → Appearance stays compact unless changing themes.
     theme_picker_open: bool,
+    /// Persistent focus handle for the theme disclosure button so Escape on a
+    /// theme card returns keyboard focus to a surviving control.
+    theme_toggle_focus: gpui::FocusHandle,
+    /// Persistent focus handles for the 12 theme cards so Tab/Shift-Tab reveals
+    /// focused cards inside the scrollable Settings pane.
+    theme_card_focus: [gpui::FocusHandle; theme::Preference::ALL.len()],
+    /// Last painted screen bounds of each theme card, used to scroll off-screen
+    /// cards into view on keyboard focus without jumping already-visible cards.
+    theme_card_bounds: std::rc::Rc<
+        std::cell::RefCell<[Option<gpui::Bounds<gpui::Pixels>>; theme::Preference::ALL.len()]>,
+    >,
+    /// Focus subscriptions attached on first render (requires the window).
+    theme_card_focus_subscriptions: Vec<Subscription>,
     section: Section,
     #[cfg(feature = "acp")]
     developer_tab: DeveloperTab,
@@ -680,6 +693,14 @@ impl SettingsScreen {
             user_id,
             theme: theme::Preference::parse(&settings.theme),
             theme_picker_open: false,
+            theme_toggle_focus: cx.focus_handle().tab_stop(true).tab_index(1),
+            theme_card_focus: std::array::from_fn(|i| {
+                cx.focus_handle().tab_stop(true).tab_index(2 + i as isize)
+            }),
+            theme_card_bounds: std::rc::Rc::new(std::cell::RefCell::new(
+                [None; theme::Preference::ALL.len()],
+            )),
+            theme_card_focus_subscriptions: Vec::new(),
             settings,
             update: crate::update::Snapshot::initial(),
             section,
@@ -1425,7 +1446,45 @@ impl SettingsScreen {
 
     fn toggle_theme_picker(&mut self, cx: &mut Context<Self>) {
         self.theme_picker_open = !self.theme_picker_open;
+        if !self.theme_picker_open {
+            self.theme_card_bounds.borrow_mut().fill(None);
+            if matches!(
+                self.application_vim.target,
+                Some(SettingsTarget::Appearance(AppearanceTarget::Theme(_)))
+            ) {
+                self.application_vim.target =
+                    Some(SettingsTarget::Appearance(AppearanceTarget::ThemeToggle));
+            }
+        }
         cx.notify();
+    }
+
+    fn reveal_theme_card(&self, index: usize, cx: &mut Context<Self>) {
+        if self.section != Section::Appearance || !self.theme_picker_open || self.dialog_open() {
+            return;
+        }
+        let Some(card) = self.theme_card_bounds.borrow()[index] else {
+            return;
+        };
+        let viewport = self.pane_scroll.bounds();
+        if viewport.size.height <= px(0.) {
+            return;
+        }
+        let margin = px(16.);
+        let delta = if card.bottom() > viewport.bottom() - margin {
+            viewport.bottom() - margin - card.bottom()
+        } else if card.top() < viewport.top() + margin {
+            viewport.top() + margin - card.top()
+        } else {
+            return;
+        };
+        let offset = self.pane_scroll.offset();
+        let max_y = self.pane_scroll.max_offset().y;
+        let next_y = (offset.y + delta).clamp(-max_y, px(0.));
+        if next_y != offset.y {
+            self.pane_scroll.set_offset(gpui::point(offset.x, next_y));
+            cx.notify();
+        }
     }
 
     fn choose_theme(&mut self, preference: theme::Preference, cx: &mut Context<Self>) {
@@ -1821,6 +1880,7 @@ impl SettingsScreen {
         self.section_history.clear();
         if section != Section::Appearance {
             self.theme_picker_open = false;
+            self.theme_card_bounds.borrow_mut().fill(None);
         }
         if section != Section::Account {
             self.advanced.form = None;
@@ -1942,6 +2002,18 @@ impl Render for SettingsScreen {
                 // The selected row attaches this anchor later in the same render.
                 // ScrollAnchor defers until the fresh layout origin is available.
                 self.application_anchor.scroll_to(window, cx);
+            }
+        }
+        if self.theme_card_focus_subscriptions.is_empty() {
+            for (index, handle) in self.theme_card_focus.iter().enumerate() {
+                let handle = handle.clone();
+                self.theme_card_focus_subscriptions.push(cx.on_focus(
+                    &handle,
+                    window,
+                    move |this, _window, cx| {
+                        this.reveal_theme_card(index, cx);
+                    },
+                ));
             }
         }
         if std::mem::take(&mut self.api_keys.reveal_card) {

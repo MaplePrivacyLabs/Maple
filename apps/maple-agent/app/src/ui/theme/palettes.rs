@@ -191,19 +191,9 @@ pub(super) const DRACULA: Theme = Theme {
         bezel_border: 0x62548a,
     },
     chart: ChartPalette {
-        series: [0x8be9fd, 0x50fa7b, 0xffb86c, 0xbd93f9, 0xff79c6],
-        more_models: 0x7c83a6,
-        chat: 0xbd93f9,
-        work: 0x8be9fd,
-        proxy: 0x50fa7b,
-        api: 0xf8f8f2,
-        plan: 0x9aa2c4,
-        extra: 0xff79c6,
-        input: 0x8f98bd,
-        cached: 0x535874,
-        output: 0xd8dce8,
         grid: 0x353747,
         axis: 0x4a4d63,
+        ..GRAPHITE_CHART
     },
     colors: ThemeColors {
         bg_app: 0x282a36,
@@ -420,9 +410,6 @@ pub(super) const COPPER: Theme = Theme {
         bezel_border: 0x8a543b,
     },
     chart: ChartPalette {
-        chat: 0xe08354,
-        extra: 0xe08354,
-        plan: 0xa6948a,
         grid: 0x2c221d,
         axis: 0x45352e,
         ..GRAPHITE_CHART
@@ -496,9 +483,6 @@ pub(super) const PATINA: Theme = Theme {
         bezel_border: 0x3f7062,
     },
     chart: ChartPalette {
-        chat: 0x4eb892,
-        extra: 0x4eb892,
-        plan: 0x8ea99f,
         grid: 0x1e2e29,
         axis: 0x314a42,
         ..GRAPHITE_CHART
@@ -572,9 +556,6 @@ pub(super) const STEEL: Theme = Theme {
         bezel_border: 0x4b6080,
     },
     chart: ChartPalette {
-        chat: 0x6ca2eb,
-        extra: 0x6ca2eb,
-        plan: 0x919fb6,
         grid: 0x212937,
         axis: 0x344156,
         ..GRAPHITE_CHART
@@ -648,9 +629,6 @@ pub(super) const OLIVE: Theme = Theme {
         bezel_border: 0x5d674a,
     },
     chart: ChartPalette {
-        chat: 0xa1b55e,
-        extra: 0xa1b55e,
-        plan: 0x99a28d,
         grid: 0x272b21,
         axis: 0x3d4334,
         ..GRAPHITE_CHART
@@ -724,9 +702,6 @@ pub(super) const BRASS: Theme = Theme {
         bezel_border: 0x8c733b,
     },
     chart: ChartPalette {
-        chat: 0xd9ae50,
-        extra: 0xd9ae50,
-        plan: 0xa49c85,
         grid: 0x2c271d,
         axis: 0x453e2d,
         ..GRAPHITE_CHART
@@ -800,8 +775,6 @@ pub(super) const GILDED: Theme = Theme {
         bezel_border: 0xb69348,
     },
     chart: ChartPalette {
-        chat: 0xb37b16,
-        extra: 0xb37b16,
         grid: 0xe3d8bf,
         axis: 0xc8b996,
         ..CLOUD_CHART
