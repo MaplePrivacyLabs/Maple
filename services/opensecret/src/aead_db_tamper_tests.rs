@@ -4354,4 +4354,132 @@ mod account_deletion_cascade_tests {
                 .expect("bystander cleanup should succeed");
         }
     }
+
+    #[tokio::test]
+    #[ignore = "requires AEAD_TAMPER_TEST_DATABASE_URL pointing at disposable migrated local Postgres"]
+    async fn db_api_key_public_id_soft_delete_and_name_reuse() {
+        use sha2::{Digest, Sha256};
+
+        let Some(database_url) = std::env::var("AEAD_TAMPER_TEST_DATABASE_URL").ok() else {
+            eprintln!("skipping: AEAD_TAMPER_TEST_DATABASE_URL is not set");
+            return;
+        };
+        let app_state = build_local_test_app_state(database_url).await;
+        let project = first_active_project(&app_state);
+        let email = format!("apikey-softdel-{}@example.com", Uuid::new_v4());
+        let user = create_password_wrapped_user(
+            &app_state,
+            project.id,
+            email,
+            test_credential("api-key-soft-delete"),
+        )
+        .await;
+
+        let key1_secret = Uuid::new_v4().to_string();
+        let mut h1 = Sha256::new();
+        h1.update(key1_secret.as_bytes());
+        let hash1 = format!("{:x}", h1.finalize());
+
+        let created1 = app_state
+            .db
+            .create_user_api_key(crate::models::user_api_keys::NewUserApiKey::new(
+                user.uuid,
+                hash1.clone(),
+                "prod-bot".to_owned(),
+            ))
+            .expect("create first key");
+        assert!(created1.revoked_at.is_none());
+        assert_eq!(created1.key_hash.as_deref(), Some(hash1.as_str()));
+
+        // Active key resolves to (user, public_id).
+        let (authed_user, authed_public_id) = app_state
+            .db
+            .get_user_by_api_key_hash(&hash1)
+            .expect("lookup active key")
+            .expect("active key should resolve");
+        assert_eq!(authed_user.uuid, user.uuid);
+        assert_eq!(authed_public_id, created1.public_id);
+
+        // Duplicate active name is rejected.
+        let dup_err = app_state
+            .db
+            .create_user_api_key(crate::models::user_api_keys::NewUserApiKey::new(
+                user.uuid,
+                format!(
+                    "{:x}",
+                    Sha256::digest(Uuid::new_v4().to_string().as_bytes())
+                ),
+                "prod-bot".to_owned(),
+            ))
+            .unwrap_err();
+        assert!(matches!(
+            dup_err,
+            crate::db::DBError::UserApiKeyError(
+                crate::models::user_api_keys::UserApiKeyError::DuplicateName
+            )
+        ));
+
+        // Soft-delete revokes key, nulls key_hash, rejects auth, hides from default list,
+        // and keeps historical name + public_id in include_revoked list.
+        app_state
+            .db
+            .delete_user_api_key_by_name("prod-bot", user.uuid)
+            .expect("soft-delete active key");
+        assert!(app_state
+            .db
+            .get_user_by_api_key_hash(&hash1)
+            .expect("lookup revoked key")
+            .is_none());
+        assert!(app_state
+            .db
+            .get_all_user_api_keys_for_user(user.uuid)
+            .expect("list active keys")
+            .is_empty());
+
+        let with_revoked = app_state
+            .db
+            .get_all_user_api_keys_for_user_including_revoked(user.uuid)
+            .expect("list including revoked");
+        assert_eq!(with_revoked.len(), 1);
+        assert_eq!(with_revoked[0].public_id, created1.public_id);
+        assert_eq!(with_revoked[0].name, "prod-bot");
+        assert!(with_revoked[0].revoked_at.is_some());
+        assert!(with_revoked[0].key_hash.is_none());
+
+        // Reusing the same name succeeds with a fresh public_id!
+        let hash2 = format!(
+            "{:x}",
+            Sha256::digest(Uuid::new_v4().to_string().as_bytes())
+        );
+        let created2 = app_state
+            .db
+            .create_user_api_key(crate::models::user_api_keys::NewUserApiKey::new(
+                user.uuid,
+                hash2.clone(),
+                "prod-bot".to_owned(),
+            ))
+            .expect("recreate key with same name after soft-delete");
+        assert_ne!(created2.public_id, created1.public_id);
+        let (_, authed_public_id_2) = app_state
+            .db
+            .get_user_by_api_key_hash(&hash2)
+            .expect("lookup second key")
+            .expect("second key should resolve");
+        assert_eq!(authed_public_id_2, created2.public_id);
+
+        let active_now = app_state
+            .db
+            .get_all_user_api_keys_for_user(user.uuid)
+            .expect("list active keys");
+        assert_eq!(active_now.len(), 1);
+        assert_eq!(active_now[0].public_id, created2.public_id);
+
+        let all_now = app_state
+            .db
+            .get_all_user_api_keys_for_user_including_revoked(user.uuid)
+            .expect("list all keys");
+        assert_eq!(all_now.len(), 2);
+
+        let _ = app_state.db.delete_user(&user);
+    }
 }

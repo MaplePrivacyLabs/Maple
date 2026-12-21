@@ -18,11 +18,24 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthMethod {
     Jwt,
-    ApiKey,
+    ApiKey { public_id: Uuid },
     ManagedWorkHost,
+}
+
+impl AuthMethod {
+    pub const fn is_api_key(self) -> bool {
+        matches!(self, Self::ApiKey { .. })
+    }
+
+    pub const fn api_key_id(self) -> Option<Uuid> {
+        match self {
+            Self::ApiKey { public_id } => Some(public_id),
+            Self::Jwt | Self::ManagedWorkHost => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -59,14 +72,15 @@ pub async fn validate_openai_auth(
                 hasher.update(api_key_uuid.to_string().as_bytes());
                 let key_hash = format!("{:x}", hasher.finalize());
                 match data.db.get_user_by_api_key_hash(&key_hash) {
-                    Ok(Some(user)) => {
+                    Ok(Some((user, public_id))) => {
                         if !data.allows_project(user.project_id) {
                             return ApiError::Unauthorized.into_response();
                         }
                         AccountDiagnostic::from_extensions(req.extensions())
                             .authenticated(&user, AccountAuth::ApiKey);
                         req.extensions_mut().insert(user);
-                        req.extensions_mut().insert(AuthMethod::ApiKey);
+                        req.extensions_mut()
+                            .insert(AuthMethod::ApiKey { public_id });
                         return next.run(req).await;
                     }
                     Ok(None) => {

@@ -710,8 +710,12 @@ pub trait DBConnection {
     fn create_user_api_key(&self, new_key: NewUserApiKey) -> Result<UserApiKey, DBError>;
     fn get_user_api_key_by_id(&self, id: i32) -> Result<Option<UserApiKey>, DBError>;
     fn get_user_api_key_by_hash(&self, key_hash: &str) -> Result<Option<UserApiKey>, DBError>;
-    fn get_user_by_api_key_hash(&self, key_hash: &str) -> Result<Option<User>, DBError>;
+    fn get_user_by_api_key_hash(&self, key_hash: &str) -> Result<Option<(User, Uuid)>, DBError>;
     fn get_all_user_api_keys_for_user(&self, user_id: Uuid) -> Result<Vec<UserApiKey>, DBError>;
+    fn get_all_user_api_keys_for_user_including_revoked(
+        &self,
+        user_id: Uuid,
+    ) -> Result<Vec<UserApiKey>, DBError>;
     fn delete_user_api_key(&self, id: i32, user_id: Uuid) -> Result<(), DBError>;
     fn delete_user_api_key_by_name(&self, name: &str, user_id: Uuid) -> Result<(), DBError>;
 
@@ -1603,8 +1607,16 @@ impl DBConnection for PostgresConnection {
                 user_oauth_connections::table.filter(user_oauth_connections::user_id.eq(user_id)),
             )
             .execute(conn)?;
-            diesel::delete(user_api_keys::table.filter(user_api_keys::user_id.eq(user_id)))
-                .execute(conn)?;
+            diesel::update(
+                user_api_keys::table
+                    .filter(user_api_keys::user_id.eq(user_id))
+                    .filter(user_api_keys::revoked_at.is_null()),
+            )
+            .set((
+                user_api_keys::revoked_at.eq(Some(Utc::now())),
+                user_api_keys::key_hash.eq(None::<String>),
+            ))
+            .execute(conn)?;
             diesel::delete(user_embeddings::table.filter(user_embeddings::user_id.eq(user_id)))
                 .execute(conn)?;
             diesel::delete(
@@ -2856,18 +2868,19 @@ impl DBConnection for PostgresConnection {
         UserApiKey::get_by_key_hash(conn, key_hash).map_err(DBError::from)
     }
 
-    fn get_user_by_api_key_hash(&self, key_hash: &str) -> Result<Option<User>, DBError> {
+    fn get_user_by_api_key_hash(&self, key_hash: &str) -> Result<Option<(User, Uuid)>, DBError> {
         use crate::models::schema::{user_api_keys, users};
         use diesel::prelude::*;
 
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
 
-        // Single JOIN query to get user directly from API key hash
+        // Single JOIN query to get user and non-secret public_id directly from active API key hash
         users::table
             .inner_join(user_api_keys::table.on(users::uuid.eq(user_api_keys::user_id)))
             .filter(user_api_keys::key_hash.eq(key_hash))
-            .select(users::all_columns)
-            .first::<User>(conn)
+            .filter(user_api_keys::revoked_at.is_null())
+            .select((users::all_columns, user_api_keys::public_id))
+            .first::<(User, Uuid)>(conn)
             .optional()
             .map_err(DBError::from)
     }
@@ -2875,6 +2888,14 @@ impl DBConnection for PostgresConnection {
     fn get_all_user_api_keys_for_user(&self, user_id: Uuid) -> Result<Vec<UserApiKey>, DBError> {
         let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
         UserApiKey::get_all_for_user(conn, user_id).map_err(DBError::from)
+    }
+
+    fn get_all_user_api_keys_for_user_including_revoked(
+        &self,
+        user_id: Uuid,
+    ) -> Result<Vec<UserApiKey>, DBError> {
+        let conn = &mut self.db.get().map_err(|_| DBError::ConnectionError)?;
+        UserApiKey::get_all_for_user_including_revoked(conn, user_id).map_err(DBError::from)
     }
 
     fn delete_user_api_key(&self, id: i32, user_id: Uuid) -> Result<(), DBError> {

@@ -151,6 +151,12 @@ pub(crate) fn completion_entitlement(
     billing_access: Option<crate::billing::ChatBillingAccess>,
     surface: &str,
 ) -> Result<ModelPlan, ApiError> {
+    if let Some(message) =
+        billing_access.and_then(crate::billing::ChatBillingAccess::api_key_budget_denial)
+    {
+        error!("API key spend cap reached");
+        return Err(ApiError::ApiKeyBudgetExceeded { message });
+    }
     let model_plan = ModelPlan::from_is_paid(
         billing_access.is_some_and(crate::billing::ChatBillingAccess::is_paid),
     );
@@ -200,7 +206,11 @@ pub(crate) async fn authorize_completion_caller(
 ) -> Result<CompletionCaller, ApiError> {
     let cache_policy = CompletionCachePolicy::for_request(cache_namespace_root, user.uuid)?;
     let billing_access = state
-        .chat_billing_access(user.uuid, auth_method == AuthMethod::ApiKey)
+        .chat_billing_access(
+            user.uuid,
+            auth_method.is_api_key(),
+            auth_method.api_key_id(),
+        )
         .await;
     let model_plan = completion_entitlement(user.uuid, user.is_guest(), billing_access, surface)?;
     Ok(CompletionCaller {
@@ -4182,11 +4192,12 @@ fn build_usage_event(
         output_tokens: usage.completion_tokens,
         estimated_cost,
         chat_time: Utc::now(),
-        is_api_request: billing_context.auth_method == AuthMethod::ApiKey,
+        is_api_request: billing_context.auth_method.is_api_key(),
         provider_name,
         model_name: billing_context.model_name.clone(),
         cached_input_tokens: usage.cached_prompt_tokens,
         client_app: billing_context.client_app,
+        api_key_id: billing_context.auth_method.api_key_id(),
     }
 }
 
@@ -4299,7 +4310,7 @@ async fn proxy_model_catalog(
     axum::Extension(_auth_method): axum::Extension<AuthMethod>,
     axum::Extension(_body): axum::Extension<()>,
 ) -> Result<Response, ApiError> {
-    let billing_access = state.chat_billing_access(user.uuid, false).await;
+    let billing_access = state.chat_billing_access(user.uuid, false, None).await;
     let model_plan = ModelPlan::from_is_paid(
         billing_access.is_some_and(crate::billing::ChatBillingAccess::is_paid),
     );
@@ -4401,7 +4412,14 @@ mod transcription_access_tests {
     async fn api_key_is_denied_without_polling_billing() {
         let lookup = async { panic!("API keys must not reach billing") };
         assert!(matches!(
-            transcription_access(AuthMethod::ApiKey, lookup, Duration::from_secs(1)).await,
+            transcription_access(
+                AuthMethod::ApiKey {
+                    public_id: Uuid::new_v4(),
+                },
+                lookup,
+                Duration::from_secs(1),
+            )
+            .await,
             Err(ApiError::Transcription(TranscriptionError::AppOnly))
         ));
     }
@@ -4552,7 +4570,7 @@ async fn ensure_paid_tts_access(
     // subscription grant permission to use an exhausted pool.
     let access = timeout(
         TTS_BILLING_CHECK_TIMEOUT,
-        billing.chat_access(account, auth_method == AuthMethod::ApiKey),
+        billing.chat_access(account, auth_method.is_api_key(), auth_method.api_key_id()),
     )
     .await
     .map_err(|_| {
@@ -4566,6 +4584,10 @@ async fn ensure_paid_tts_access(
         warn!("TTS billing entitlement check failed");
         ApiError::ServiceUnavailable
     })?;
+    if let Some(message) = access.api_key_budget_denial() {
+        warn!("Denied paid TTS access: API key spend cap reached");
+        return Err(ApiError::ApiKeyBudgetExceeded { message });
+    }
     if !access.is_paid() || !access.can_use() {
         warn!(access = "FreeOrExhausted", "Denied paid TTS access");
         return Err(ApiError::UsageLimitReached);
@@ -4672,7 +4694,11 @@ async fn proxy_embeddings(
 ) -> Result<Response, ApiError> {
     validate_embedding_request(&embedding_request)?;
     let billing_access = state
-        .chat_billing_access(user.uuid, auth_method == AuthMethod::ApiKey)
+        .chat_billing_access(
+            user.uuid,
+            auth_method.is_api_key(),
+            auth_method.api_key_id(),
+        )
         .await;
     ensure_embeddings_access(user.uuid, user.is_guest(), billing_access)?;
 
@@ -7901,7 +7927,11 @@ mod tests {
                     })),
             ).await;
             let billing = BillingClient::new("synthetic".into(), url);
-            for (method, allowed) in [(AuthMethod::Jwt, frontend), (AuthMethod::ApiKey, api)] {
+            let key_id = Uuid::new_v4();
+            for (method, allowed) in [
+                (AuthMethod::Jwt, frontend),
+                (AuthMethod::ApiKey { public_id: key_id }, api),
+            ] {
                 let result = ensure_paid_tts_access(Some(&billing), user_id, method).await;
                 if allowed && !free {
                     assert!(result.is_ok());
@@ -7917,7 +7947,12 @@ mod tests {
         )
         .await;
         let billing = BillingClient::new("synthetic".into(), url);
-        for method in [AuthMethod::ApiKey, AuthMethod::Jwt] {
+        for method in [
+            AuthMethod::ApiKey {
+                public_id: Uuid::new_v4(),
+            },
+            AuthMethod::Jwt,
+        ] {
             assert!(matches!(
                 ensure_paid_tts_access(Some(&billing), user_id, method).await,
                 Err(ApiError::ServiceUnavailable)
@@ -8226,7 +8261,8 @@ mod tests {
 
     #[test]
     fn client_app_attribution_preserves_authentication_and_usage_fields() {
-        for auth_method in [AuthMethod::Jwt, AuthMethod::ApiKey] {
+        let key_id = Uuid::new_v4();
+        for auth_method in [AuthMethod::Jwt, AuthMethod::ApiKey { public_id: key_id }] {
             for client_app in [
                 None,
                 Some(crate::client_app::ClientApp::Chat),
@@ -8246,7 +8282,8 @@ mod tests {
                     "maple".to_owned(),
                     &billing,
                 );
-                assert_eq!(event.is_api_request, auth_method == AuthMethod::ApiKey);
+                assert_eq!(event.is_api_request, auth_method.is_api_key());
+                assert_eq!(event.api_key_id, auth_method.api_key_id());
                 assert_eq!(event.client_app, client_app);
                 assert_eq!(event.input_tokens, 100);
                 assert_eq!(event.output_tokens, 20);
@@ -8264,13 +8301,14 @@ mod tests {
             cached_prompt_tokens: Some(42),
         };
 
+        let key_id = Uuid::new_v4();
         let event = build_usage_event(
             Uuid::parse_str("6142db59-fc0c-413d-8792-579fc1457fe2").unwrap(),
             usage,
             BigDecimal::from_str("0.001").unwrap(),
             "continuum".to_string(),
             &BillingContext::new(
-                AuthMethod::ApiKey,
+                AuthMethod::ApiKey { public_id: key_id },
                 "glm-5-3-flash".to_string(),
                 Some(crate::client_app::ClientApp::Work),
             ),
@@ -8280,6 +8318,7 @@ mod tests {
         assert_eq!(event.output_tokens, 20);
         assert_eq!(event.cached_input_tokens, Some(42));
         assert!(event.is_api_request);
+        assert_eq!(event.api_key_id, Some(key_id));
         assert_eq!(event.client_app, Some(crate::client_app::ClientApp::Work));
         assert_eq!(event.provider_name, "continuum");
         assert_eq!(event.model_name, "glm-5-3-flash");
