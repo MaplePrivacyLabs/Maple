@@ -1,7 +1,6 @@
 // The release-evidence observation: bundle lookup, cache and embedded
 // bundles, and how the Transport V2 session waits for it.
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { mockV3Session } from "../../../test/fixtures/mockV3Session";
@@ -28,9 +27,11 @@ import { x25519MlKem768 } from "../transportV2/keyExchange";
 
 const SDK_ROOT = resolve(import.meta.dir, "../../..");
 const REPO_ROOT = resolve(SDK_ROOT, "..");
+// The fixed fixture bundle the sibling suites verify against; the embedded
+// bundles are covered separately against whatever they currently hold.
 const PUBLISHED_BUNDLE_PATH = resolve(
   SDK_ROOT,
-  "src/lib/releaseEvidence/published/development.sigstore.json"
+  "test/fixtures/published/dev-b422d5fc.sigstore.json"
 );
 // The reviewed copy the release pipeline signs with. The SDK lane stages it
 // next to the SDK.
@@ -40,13 +41,18 @@ const REVIEWED_DEV_KEY_PATH = resolve(
 );
 const PUBLISHED_BUNDLE = readFileSync(PUBLISHED_BUNDLE_PATH, "utf8");
 
-// The measurements the published Dev release statement approves.
+// The measurements the fixture bundle's Dev release statement approves.
 const DEV_RELEASE: ReleaseEvidenceObservation = {
   environment: "development",
-  pcr0: "9caf0196d84084520477ddb71097be01fedcf2fa9aa18c3864891a6c3b833f549e74720697314986cbe439bffdd3c6ce",
-  pcr1: "fd4f3c58b46537910b09bcc0a8de26f7032d166e9cd6d7ed443405981ec1d4216cbdbee32b5447fc2163622e8fa1734b",
-  pcr2: "6c717c63612ec1850eb0977a1a95959f4eae0c7fcf80f1e067c1c156677d1e01911f07ae0558176c9ad13cee02d9bb36"
+  pcr0: "b422d5fcb25929a1b76f0eb8aa10c26a78c635a86a58039b48f22eb0dc4dc6f8ae6e646aa2fbbc57db756e6f06cad3dc",
+  pcr1: "e83dc536d4cf82daf0e0821e7fdbddf25cd76090602cb67bef7c9d5ab2914417ee6a94bd0c9c1e7ed15a3c3c3bfcc0a3",
+  pcr2: "57b7e86919f571beff7539cb8643baafe81ec9f2ffb3434d683268978675a664e0d043dead3367aba14a5d2814a4be97"
 };
+// The fixture bundle standing in for an embedded bundle, so the embedded
+// code path is exercised without depending on what releases ship today.
+const FIXTURE_EMBEDDED = [
+  { environment: "development" as const, pcr0: DEV_RELEASE.pcr0, bundleText: PUBLISHED_BUNDLE }
+];
 // A measurement no bundle approves, so lookups for it miss the embedded bundles.
 const UNKNOWN_RELEASE: ReleaseEvidenceObservation = { ...DEV_RELEASE, pcr0: "cd".repeat(48) };
 const PRODUCTION_RELEASE: ReleaseEvidenceObservation = {
@@ -156,40 +162,48 @@ describe("approval keys", () => {
 });
 
 describe("embedded bundles", () => {
-  test("hold the published Dev bundle text exactly, matching its pin", () => {
-    const entry = findEmbeddedBundle("development", DEV_RELEASE.pcr0, EMBEDDED_BUNDLES);
-    expect(entry?.bundleText).toBe(PUBLISHED_BUNDLE);
-    const pinned = readFileSync(`${PUBLISHED_BUNDLE_PATH}.sha256`, "utf8").split(" ")[0];
-    const embeddedHash = createHash("sha256")
-      .update(entry?.bundleText ?? "")
-      .digest("hex");
-    expect(embeddedHash).toBe(pinned);
-  });
+  const PUBLISHED_DIR = resolve(SDK_ROOT, "src/lib/releaseEvidence/published");
+
+  test.each(["development", "production"] as const)(
+    "%s ships the published bytes",
+    (environment) => {
+      const bundle = readFileSync(resolve(PUBLISHED_DIR, `${environment}.sigstore.json`), "utf8");
+      const entry = EMBEDDED_BUNDLES.find((candidate) => candidate.environment === environment);
+      expect(entry?.bundleText).toBe(bundle);
+    }
+  );
 
   test("are keyed by environment as well as PCR0", () => {
-    expect(findEmbeddedBundle("production", DEV_RELEASE.pcr0, EMBEDDED_BUNDLES)).toBeUndefined();
+    const development = EMBEDDED_BUNDLES.find((entry) => entry.environment === "development")!;
+    expect(findEmbeddedBundle("production", development.pcr0, EMBEDDED_BUNDLES)).toBeUndefined();
   });
 });
 
 describe("observeReleaseEvidence", () => {
   test("verifies the embedded bundle without the network", async () => {
-    const result = await observeReleaseEvidence(DEV_RELEASE, { fetchImpl: networkForbidden });
+    const result = await observeReleaseEvidence(DEV_RELEASE, {
+      fetchImpl: networkForbidden,
+      embeddedBundles: FIXTURE_EMBEDDED
+    });
     expect(result).toMatchObject({
       outcome: "pass",
       source: "embedded",
-      identity: { buildRunId: "46558988768", buildRunAttempt: 1, logIndex: "225908687" }
+      identity: { buildRunId: "44636648269", buildRunAttempt: 1, logIndex: "207746380" }
     });
   });
 
   test("logs the signed audit data of a release that passes", async () => {
     const info = spyOn(console, "info").mockImplementation(() => {});
     try {
-      await observeReleaseEvidence(DEV_RELEASE, { fetchImpl: networkForbidden });
+      await observeReleaseEvidence(DEV_RELEASE, {
+        fetchImpl: networkForbidden,
+        embeddedBundles: FIXTURE_EMBEDDED
+      });
       const line = String(info.mock.calls[0]?.[0]);
       expect(line).toContain("repository=https://github.com/MaplePrivacyLabs/Maple");
-      expect(line).toContain("commit=3c5a3ea9622b7dcce427395752c4f5ae59d4d116");
-      expect(line).toContain("buildRun=46558988768/1");
-      expect(line).toContain("logIndex=225908687");
+      expect(line).toContain("commit=bcf6e84476be2cf08b575c5303f5a83d98adbf40");
+      expect(line).toContain("buildRun=44636648269/1");
+      expect(line).toContain("logIndex=207746380");
     } finally {
       info.mockRestore();
     }
@@ -300,10 +314,16 @@ describe("observeReleaseEvidence", () => {
   });
 
   test("a cached pass is not reused for a different PCR tuple", async () => {
-    const first = await observeReleaseEvidence(DEV_RELEASE, { fetchImpl: networkForbidden });
+    const first = await observeReleaseEvidence(DEV_RELEASE, {
+      fetchImpl: networkForbidden,
+      embeddedBundles: FIXTURE_EMBEDDED
+    });
     expect(first.outcome).toBe("pass");
     const otherPcr1 = { ...DEV_RELEASE, pcr1: "ef".repeat(48) };
-    const result = await observeReleaseEvidence(otherPcr1, { fetchImpl: networkForbidden });
+    const result = await observeReleaseEvidence(otherPcr1, {
+      fetchImpl: networkForbidden,
+      embeddedBundles: FIXTURE_EMBEDDED
+    });
     expect(result).toMatchObject({ outcome: "fail", category: "statement-measurement-mismatch" });
   });
 
@@ -329,7 +349,9 @@ describe("observeReleaseEvidence", () => {
     });
 
     test("still verifies the embedded bundle", async () => {
-      const result = await observeReleaseEvidence(DEV_RELEASE);
+      const result = await observeReleaseEvidence(DEV_RELEASE, {
+        embeddedBundles: FIXTURE_EMBEDDED
+      });
       expect(result).toMatchObject({ outcome: "pass", source: "embedded" });
     });
 
@@ -458,14 +480,20 @@ describe("session wiring", () => {
 
   test("the SDK's observer logs a pass for an authenticated Dev enclave", async () => {
     await establishAndDispose(REMOTE_API_URL, { environment: "development" }, (observation) =>
-      observeReleaseEvidence(observation, { fetchImpl: networkForbidden })
+      observeReleaseEvidence(observation, {
+        fetchImpl: networkForbidden,
+        embeddedBundles: FIXTURE_EMBEDDED
+      })
     );
     expect(getLastReleaseEvidenceResult()).toMatchObject({ outcome: "pass", source: "embedded" });
   });
 
   test("a Production session cannot use the Dev embedded bundle", async () => {
     await establishAndDispose(REMOTE_API_URL, { environment: "production" }, (observation) =>
-      observeReleaseEvidence(observation, { fetchImpl: networkForbidden })
+      observeReleaseEvidence(observation, {
+        fetchImpl: networkForbidden,
+        embeddedBundles: FIXTURE_EMBEDDED
+      })
     );
     expect(getLastReleaseEvidenceResult()).toMatchObject({
       outcome: "fail",

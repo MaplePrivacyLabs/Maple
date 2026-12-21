@@ -19,7 +19,7 @@ import {
   snapshotPcrConfig,
   type PcrConfig
 } from "../pcr";
-import { EMBEDDED_BUNDLES, type EmbeddedBundle } from "../releaseEvidence/embedded";
+import type { EmbeddedBundle } from "../releaseEvidence/embedded";
 import { ReleaseVerificationError } from "../releaseEvidence/errors";
 import type { FetchBundle } from "../releaseEvidence/fetchBundle";
 import {
@@ -45,6 +45,7 @@ import {
   type TransportV2Request
 } from "../transportV2/protocol";
 import { TransportV2Session } from "../transportV2/session";
+import { embeddedBundle, embeddedRelease } from "./embeddedBundles";
 import { SAMPLE_USER_AGENTS } from "./fixtures/userAgents";
 
 const SDK_ROOT = resolve(import.meta.dir, "../../..");
@@ -66,18 +67,8 @@ const LOOPBACK_API_URL = "http://127.0.0.1:3000";
 
 // The measurements the embedded Dev and Production release statements approve.
 // Neither PCR0 is among the SDK's signed PCR0 roots.
-const DEV_RELEASE: ReleaseEvidenceObservation = {
-  environment: "development",
-  pcr0: "9caf0196d84084520477ddb71097be01fedcf2fa9aa18c3864891a6c3b833f549e74720697314986cbe439bffdd3c6ce",
-  pcr1: "fd4f3c58b46537910b09bcc0a8de26f7032d166e9cd6d7ed443405981ec1d4216cbdbee32b5447fc2163622e8fa1734b",
-  pcr2: "6c717c63612ec1850eb0977a1a95959f4eae0c7fcf80f1e067c1c156677d1e01911f07ae0558176c9ad13cee02d9bb36"
-};
-const PRODUCTION_RELEASE: ReleaseEvidenceObservation = {
-  environment: "production",
-  pcr0: "1441e85edceb363a853f1ced82ba9d4576ff4fa35651efd22619da6657769dab71cdacc3062a6327f948e7d39cb8da05",
-  pcr1: "e83dc536d4cf82daf0e0821e7fdbddf25cd76090602cb67bef7c9d5ab2914417ee6a94bd0c9c1e7ed15a3c3c3bfcc0a3",
-  pcr2: "8ca95eee5f8da7a7d7f8bc806ec3ebc07a23b1aa16fea4074a2214b1a6cf75b07e547bc21a052f887bdd8ad963e33357"
-};
+const DEV_RELEASE: ReleaseEvidenceObservation = embeddedRelease("development");
+const PRODUCTION_RELEASE: ReleaseEvidenceObservation = embeddedRelease("production");
 // A measurement no embedded bundle approves, so its lookup goes to the network.
 const UNKNOWN_RELEASE: ReleaseEvidenceObservation = { ...DEV_RELEASE, pcr0: "cd".repeat(48) };
 
@@ -126,7 +117,7 @@ function offlineObserver(options: ReleaseEvidenceOptions = {}) {
 
 /** A copy of the embedded Dev bundle after `mutate` edits its parsed JSON. */
 function tamperedDevBundles(mutate: (bundle: Record<string, any>) => void): EmbeddedBundle[] {
-  const original = EMBEDDED_BUNDLES.find((entry) => entry.pcr0 === DEV_RELEASE.pcr0)!;
+  const original = embeddedBundle("development");
   const bundle = JSON.parse(original.bundleText);
   mutate(bundle);
   return [{ ...original, bundleText: JSON.stringify(bundle) }];
@@ -506,7 +497,7 @@ describe("an enforcing session", () => {
         observer: offlineObserver({
           embeddedBundles: [
             {
-              ...EMBEDDED_BUNDLES.find((entry) => entry.pcr0 === DEV_RELEASE.pcr0)!,
+              ...embeddedBundle("development"),
               environment: "production"
             }
           ]
