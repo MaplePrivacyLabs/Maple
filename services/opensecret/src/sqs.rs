@@ -1,6 +1,8 @@
 use crate::aws_credentials::AwsCredentialManager;
 use aws_sdk_sqs::{
-    config::{Credentials, Region},
+    config::{retry::RetryConfig, timeout::TimeoutConfig, Credentials, Region},
+    error::{ProvideErrorMetadata, SdkError},
+    operation::send_message::SendMessageError,
     Client as SqsClient,
 };
 use bigdecimal::BigDecimal;
@@ -10,21 +12,30 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::RwLock;
-use tracing::{debug, error, info};
+use tokio::sync::{OnceCell, RwLock, Semaphore};
+use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 const DEFAULT_REGION: &str = "us-east-2";
 const INITIAL_INTERVAL_MS: u64 = 100;
 const MAX_INTERVAL_MS: u64 = 10_000; // 10 seconds
 const MAX_ELAPSED_TIME_SECS: u64 = 120; // 2 minutes
+const CREDENTIAL_CACHE_MAX_AGE: Duration = Duration::from_secs(15 * 60); // 15 minutes
+const FORCE_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(5);
+const SQS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const SQS_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
+const SQS_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_PENDING_SQS_EVENTS: usize = 4_096;
+const MAX_IN_FLIGHT_SQS_SENDS: usize = 32;
 
 #[derive(Clone)]
 pub struct SqsEventPublisher {
     queue_url: String,
     aws_credential_manager: Arc<RwLock<Option<AwsCredentialManager>>>,
     region: String,
-    client_pool: Arc<RwLock<Option<(SqsClient, Instant)>>>,
+    client: Arc<OnceCell<SqsClient>>,
+    pending_permits: Arc<Semaphore>,
+    in_flight_permits: Arc<Semaphore>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -226,6 +237,40 @@ pub enum SqsError {
     Serialization(#[from] serde_json::Error),
     #[error("No credentials available")]
     NoCredentials,
+    #[error("SQS publish queue is full")]
+    QueueFull,
+}
+
+fn sqs_timeout_config() -> TimeoutConfig {
+    TimeoutConfig::builder()
+        .connect_timeout(SQS_CONNECT_TIMEOUT)
+        .operation_attempt_timeout(SQS_ATTEMPT_TIMEOUT)
+        .operation_timeout(SQS_OPERATION_TIMEOUT)
+        .build()
+}
+
+fn is_credential_error(err: &SdkError<SendMessageError>) -> bool {
+    match err {
+        SdkError::ServiceError(ctx) => {
+            let code = ctx.err().code().unwrap_or_default();
+            matches!(
+                code,
+                "ExpiredToken"
+                    | "ExpiredTokenException"
+                    | "InvalidClientTokenId"
+                    | "SignatureDoesNotMatch"
+                    | "UnrecognizedClientException"
+                    | "IncompleteSignature"
+                    | "AuthFailure"
+                    | "InvalidSecurity"
+            ) || ctx.raw().status().as_u16() == 403
+        }
+        SdkError::DispatchFailure(_) | SdkError::ConstructionFailure(_) => {
+            let msg = err.to_string().to_ascii_lowercase();
+            msg.contains("credential") || msg.contains("expired") || msg.contains("token")
+        }
+        _ => false,
+    }
 }
 
 impl SqsEventPublisher {
@@ -239,107 +284,170 @@ impl SqsEventPublisher {
             queue_url,
             aws_credential_manager,
             region,
-            client_pool: Arc::new(RwLock::new(None)),
+            client: Arc::new(OnceCell::new()),
+            pending_permits: Arc::new(Semaphore::new(MAX_PENDING_SQS_EVENTS)),
+            in_flight_permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT_SQS_SENDS)),
         }
     }
 
     async fn get_or_create_client(&self) -> Result<SqsClient, SqsError> {
-        const CLIENT_MAX_AGE: Duration = Duration::from_secs(5 * 60 * 60); // 5 hours
+        let client = self
+            .client
+            .get_or_init(|| async {
+                info!("Creating SQS client with explicit timeouts");
+                let timeout_config = sqs_timeout_config();
+                let has_enclave_manager = self.aws_credential_manager.read().await.is_some();
 
-        // Check if we have a valid cached client
-        {
-            let pool = self.client_pool.read().await;
-            if let Some((client, created_at)) = &*pool {
-                if created_at.elapsed() < CLIENT_MAX_AGE {
-                    debug!("Reusing existing SQS client");
-                    return Ok(client.clone());
+                if has_enclave_manager {
+                    // Build the reusable HTTP/TLS SQS client directly without probing
+                    // IMDS/env; fresh enclave credentials are supplied per attempt via
+                    // `config_override` so no lock is held across vsock I/O (M-18).
+                    let config = aws_sdk_sqs::Config::builder()
+                        .behavior_version_latest()
+                        .region(Region::new(self.region.clone()))
+                        .timeout_config(timeout_config)
+                        .retry_config(RetryConfig::disabled())
+                        .build();
+                    SqsClient::from_conf(config)
+                } else {
+                    debug!("Using default AWS credential chain for SQS client");
+                    let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
+                        .region(Region::new(self.region.clone()))
+                        .timeout_config(timeout_config)
+                        .retry_config(RetryConfig::disabled())
+                        .load()
+                        .await;
+                    SqsClient::new(&config)
                 }
-                debug!("SQS client expired, creating new one");
-            }
-        }
+            })
+            .await;
 
-        // Need to create a new client
-        let mut pool = self.client_pool.write().await;
+        Ok(client.clone())
+    }
 
-        // Double-check in case another thread already created one
-        if let Some((client, created_at)) = &*pool {
-            if created_at.elapsed() < CLIENT_MAX_AGE {
-                return Ok(client.clone());
-            }
-        }
-
-        info!("Creating new SQS client");
-
-        let creds = if let Some(manager) = self.aws_credential_manager.read().await.as_ref() {
-            // Fetch fresh credentials when creating new client
-            manager
-                .fetch_credentials()
-                .await
-                .map_err(|_| SqsError::NoCredentials)?
-        } else {
-            debug!("Using default AWS credential chain");
-            let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
-                .region(Region::new(self.region.clone()))
-                .load()
-                .await;
-            let client = SqsClient::new(&config);
-            *pool = Some((client.clone(), Instant::now()));
-            return Ok(client);
+    async fn resolve_enclave_credentials(&self) -> Result<Option<Credentials>, SqsError> {
+        let maybe_manager = self.aws_credential_manager.read().await.clone();
+        let Some(manager) = maybe_manager else {
+            return Ok(None);
         };
-
-        let aws_creds = Credentials::new(
+        let creds = manager
+            .get_or_refresh_credentials(CREDENTIAL_CACHE_MAX_AGE)
+            .await
+            .map_err(|_| SqsError::NoCredentials)?;
+        Ok(Some(Credentials::new(
             creds.access_key_id,
             creds.secret_access_key,
             Some(creds.token),
             None,
-            "sqs-publisher",
-        );
+            "enclave-vsock",
+        )))
+    }
 
-        let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
-            .region(Region::new(self.region.clone()))
-            .credentials_provider(aws_creds)
-            .load()
-            .await;
-
-        let client = SqsClient::new(&config);
-        *pool = Some((client.clone(), Instant::now()));
-
-        info!("Created new SQS client with fresh credentials");
-        Ok(client)
+    async fn invalidate_credentials_on_auth_error(&self) {
+        let maybe_manager = self.aws_credential_manager.read().await.clone();
+        if let Some(manager) = maybe_manager {
+            warn!("SQS rejected request with auth/credential error; triggering credential refresh");
+            if let Err(err) = manager
+                .force_refresh_credentials(FORCE_REFRESH_MIN_INTERVAL)
+                .await
+            {
+                warn!("Forced AWS credential refresh after SQS auth error failed: {err}");
+            }
+        }
     }
 
     pub async fn publish_event(&self, event: UsageEvent) -> Result<(), SqsError> {
         let event_id = event.event_id;
         let user_id = event.user_id;
 
+        // Bound total queued/retrying publish tasks so an extended SQS outage
+        // cannot grow enclave memory unboundedly (M-18).
+        let _pending_permit = self
+            .pending_permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                error!(
+                    "Dropping SQS usage event {} for user {}: pending publish queue full ({})",
+                    event_id, user_id, MAX_PENDING_SQS_EVENTS
+                );
+                SqsError::QueueFull
+            })?;
+
         info!("Publishing event {} for user {}", event_id, user_id);
 
+        let message_body = serde_json::to_string(&event)?;
         let started_at = Instant::now();
         let max_elapsed = Duration::from_secs(MAX_ELAPSED_TIME_SECS);
         let mut current_interval_ms = INITIAL_INTERVAL_MS;
 
         let result = loop {
-            let attempt: Result<(), (SqsError, bool)> = async {
-                let client = self.get_or_create_client().await.map_err(|e| (e, true))?;
+            let remaining = max_elapsed.saturating_sub(started_at.elapsed());
+            if remaining.is_zero() {
+                break Err(SqsError::AwsSdk("Retry budget exhausted".to_string()));
+            }
 
-                let message_body = serde_json::to_string(&event)
-                    .map_err(|e| (SqsError::Serialization(e), false))?;
+            let attempt: Result<(), (SqsError, bool, bool)> = async {
+                let client = self
+                    .get_or_create_client()
+                    .await
+                    .map_err(|e| (e, true, false))?;
 
-                client
+                let dynamic_creds = self
+                    .resolve_enclave_credentials()
+                    .await
+                    .map_err(|e| (e, true, false))?;
+
+                // Acquire an in-flight network permit only during the actual
+                // send attempt, releasing it before backoff sleep.
+                let _send_permit =
+                    tokio::time::timeout(remaining, self.in_flight_permits.clone().acquire_owned())
+                        .await
+                        .map_err(|_| {
+                            (
+                                SqsError::AwsSdk(
+                                    "Timed out waiting for SQS send permit".to_string(),
+                                ),
+                                false,
+                                false,
+                            )
+                        })?
+                        .map_err(|_| {
+                            (
+                                SqsError::AwsSdk("SQS send semaphore closed".to_string()),
+                                false,
+                                false,
+                            )
+                        })?;
+
+                let req = client
                     .send_message()
                     .queue_url(&self.queue_url)
-                    .message_body(&message_body)
-                    .send()
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| (SqsError::AwsSdk(e.to_string()), true))
+                    .message_body(&message_body);
+
+                let send_result = if let Some(creds) = dynamic_creds {
+                    req.customize()
+                        .config_override(aws_sdk_sqs::Config::builder().credentials_provider(creds))
+                        .send()
+                        .await
+                } else {
+                    req.send().await
+                };
+
+                send_result.map(|_| ()).map_err(|e| {
+                    let auth_err = is_credential_error(&e);
+                    (SqsError::AwsSdk(e.to_string()), true, auth_err)
+                })
             }
             .await;
 
             match attempt {
                 Ok(()) => break Ok(()),
-                Err((err, false)) => break Err(err),
-                Err((err, true)) => {
+                Err((err, false, _)) => break Err(err),
+                Err((err, true, auth_err)) => {
+                    if auth_err {
+                        self.invalidate_credentials_on_auth_error().await;
+                    }
                     // Apply +/-50% uniform jitter matching ExponentialBackoff::default(),
                     // and reject any wait that would exceed the total retry budget.
                     let rand_bits = u64::from_le_bytes(crate::encrypt::generate_random::<8>());
@@ -404,6 +512,29 @@ fn next_retry_delay(
 #[cfg(test)]
 mod retry_tests {
     use super::*;
+    use axum::{
+        http::{header, StatusCode},
+        routing::post,
+        Router,
+    };
+    use std::str::FromStr;
+
+    fn sample_event() -> UsageEvent {
+        UsageEvent {
+            event_id: Uuid::new_v4(),
+            user_id: Uuid::new_v4(),
+            input_tokens: 10,
+            output_tokens: 5,
+            estimated_cost: BigDecimal::from_str("0.0001").unwrap(),
+            chat_time: Utc::now(),
+            is_api_request: false,
+            provider_name: "maple".to_string(),
+            model_name: "deepseek-v4-1-flash-1214".to_string(),
+            cached_input_tokens: None,
+            client_app: None,
+            api_key_id: None,
+        }
+    }
 
     #[test]
     fn retry_delay_respects_jitter_and_total_budget() {
@@ -429,5 +560,152 @@ mod retry_tests {
         );
         // Already at or past budget always stops immediately.
         assert_eq!(next_retry_delay(budget, budget, 100, 0.0), None);
+    }
+
+    #[tokio::test]
+    async fn publish_event_rejects_immediately_when_pending_queue_is_full() {
+        let publisher = SqsEventPublisher {
+            queue_url: "http://127.0.0.1:1/queue".to_string(),
+            aws_credential_manager: Arc::new(RwLock::new(None)),
+            region: DEFAULT_REGION.to_string(),
+            client: Arc::new(OnceCell::new()),
+            pending_permits: Arc::new(Semaphore::new(0)),
+            in_flight_permits: Arc::new(Semaphore::new(1)),
+        };
+
+        let err = publisher
+            .publish_event(sample_event())
+            .await
+            .expect_err("full queue must fail fast");
+        assert!(matches!(err, SqsError::QueueFull));
+    }
+
+    async fn spawn_fake_sqs(
+        status: StatusCode,
+        body: &'static str,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let app = Router::new().route(
+            "/",
+            post(move || async move {
+                (
+                    status,
+                    [(header::CONTENT_TYPE, "application/x-amz-json-1.0")],
+                    body,
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake sqs");
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (endpoint, handle)
+    }
+
+    #[tokio::test]
+    async fn is_credential_error_distinguishes_expired_token_from_server_error() {
+        let (expired_url, expired_srv) = spawn_fake_sqs(
+            StatusCode::BAD_REQUEST,
+            r#"{"__type":"com.amazonaws.sqs#ExpiredTokenException","message":"The security token included in the request is expired"}"#,
+        )
+        .await;
+        let (forbidden_url, forbidden_srv) = spawn_fake_sqs(
+            StatusCode::FORBIDDEN,
+            r#"{"__type":"InvalidClientTokenId","message":"The security token included in the request is invalid"}"#,
+        )
+        .await;
+        let (server_err_url, server_err_srv) = spawn_fake_sqs(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            r#"{"__type":"InternalError","message":"transient failure"}"#,
+        )
+        .await;
+
+        let make_client = |endpoint: &str| {
+            let conf = aws_sdk_sqs::Config::builder()
+                .behavior_version_latest()
+                .region(Region::new(DEFAULT_REGION))
+                .credentials_provider(Credentials::new("k", "s", None, None, "test"))
+                .endpoint_url(endpoint)
+                .timeout_config(sqs_timeout_config())
+                .retry_config(RetryConfig::disabled())
+                .build();
+            SqsClient::from_conf(conf)
+        };
+
+        let expired_err = make_client(&expired_url)
+            .send_message()
+            .queue_url(format!("{expired_url}/q"))
+            .message_body("{}")
+            .send()
+            .await
+            .expect_err("expired token should fail");
+        assert!(
+            is_credential_error(&expired_err),
+            "expected credential error for ExpiredTokenException, got: {expired_err:?}"
+        );
+
+        let forbidden_err = make_client(&forbidden_url)
+            .send_message()
+            .queue_url(format!("{forbidden_url}/q"))
+            .message_body("{}")
+            .send()
+            .await
+            .expect_err("invalid token should fail");
+        assert!(
+            is_credential_error(&forbidden_err),
+            "expected credential error for InvalidClientTokenId, got: {forbidden_err:?}"
+        );
+
+        let server_err = make_client(&server_err_url)
+            .send_message()
+            .queue_url(format!("{server_err_url}/q"))
+            .message_body("{}")
+            .send()
+            .await
+            .expect_err("500 should fail");
+        assert!(
+            !is_credential_error(&server_err),
+            "500 InternalError must not be classified as credential error: {server_err:?}"
+        );
+
+        // Verify per-attempt `config_override` signing works on a base client
+        // built without static credentials (matching `get_or_create_client`).
+        let (ok_url, ok_srv) = spawn_fake_sqs(
+            StatusCode::OK,
+            r#"{"MessageId":"ok-msg","MD5OfMessageBody":"5d41402abc4b2a76b9719d911017c592"}"#,
+        )
+        .await;
+        let base_client = SqsClient::from_conf(
+            aws_sdk_sqs::Config::builder()
+                .behavior_version_latest()
+                .region(Region::new(DEFAULT_REGION))
+                .endpoint_url(&ok_url)
+                .timeout_config(sqs_timeout_config())
+                .retry_config(RetryConfig::disabled())
+                .build(),
+        );
+        let resp = base_client
+            .send_message()
+            .queue_url(format!("{ok_url}/q"))
+            .message_body("hello")
+            .customize()
+            .config_override(
+                aws_sdk_sqs::Config::builder().credentials_provider(Credentials::new(
+                    "dyn-key",
+                    "dyn-secret",
+                    Some("dyn-token".to_string()),
+                    None,
+                    "enclave-vsock",
+                )),
+            )
+            .send()
+            .await
+            .expect("per-attempt config_override credentials must sign and succeed");
+        assert_eq!(resp.message_id(), Some("ok-msg"));
+
+        for srv in [expired_srv, forbidden_srv, server_err_srv, ok_srv] {
+            srv.abort();
+            let _ = srv.await;
+        }
     }
 }

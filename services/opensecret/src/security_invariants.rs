@@ -2926,3 +2926,27 @@ fn enclave_entropy_hardening_invariants() {
     assert!(main_source.contains("init_enclave_rng_from_nsm()"));
     assert!(main_source.contains("seed_enclave_rng_from_kms("));
 }
+
+#[test]
+fn sqs_and_aws_credentials_resilience_invariants() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let aws_creds_source = fs::read_to_string(manifest_dir.join("src/aws_credentials.rs"))
+        .expect("aws_credentials.rs should be readable");
+    let sqs_source =
+        fs::read_to_string(manifest_dir.join("src/sqs.rs")).expect("sqs.rs should be readable");
+
+    // M-18: vsock credential fetches run off Tokio async worker threads with an explicit timeout.
+    let vsock_fetch_body =
+        extract_function_body(&aws_creds_source, "async fn fetch_credentials_from_vsock(");
+    assert!(vsock_fetch_body.contains("tokio::task::spawn_blocking("));
+    assert!(vsock_fetch_body.contains("tokio::time::timeout("));
+
+    // M-18: SQS uses per-attempt dynamic credentials, explicit TimeoutConfig, bounded
+    // pending/in-flight semaphores, and auth-error credential refresh without a 5h client cache.
+    assert!(sqs_source.contains("resolve_enclave_credentials"));
+    assert!(sqs_source.contains("TimeoutConfig::builder()"));
+    assert!(sqs_source.contains("MAX_PENDING_SQS_EVENTS"));
+    assert!(sqs_source.contains("MAX_IN_FLIGHT_SQS_SENDS"));
+    assert!(sqs_source.contains("invalidate_credentials_on_auth_error"));
+    assert!(!sqs_source.contains("CLIENT_MAX_AGE"));
+}
