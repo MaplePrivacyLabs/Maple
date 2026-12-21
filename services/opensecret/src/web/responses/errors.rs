@@ -83,6 +83,7 @@ pub mod error_mapping {
                 // Don't log NotFound as error - it's expected for invalid IDs
                 ApiError::NotFound
             }
+            DBError::ResponsesError(ResponsesError::ValidationError) => ApiError::BadRequest,
             _ => {
                 error!(
                     category = crate::web::responses::compaction::telemetry::db_error_category(&e),

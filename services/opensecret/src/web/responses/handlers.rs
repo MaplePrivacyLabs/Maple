@@ -53,7 +53,7 @@ use crate::{
                 CompactionBudget, CompactionOutput, CompactionProgress, ContextManagement,
                 SummaryExecutor,
             },
-            constants::*,
+            constants::{self, *},
             context_observability::{ContextOutcome, ResponseContextObservation},
             error_mapping,
             image_describer::{
@@ -90,7 +90,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant as TokioInstant;
@@ -99,7 +99,8 @@ use uuid::Uuid;
 
 const RESPONSES_SSE_KEEPALIVE_INTERVAL_SECS: u64 = 1;
 const RESPONSE_CANCEL_ACK_TIMEOUT: Duration = Duration::from_secs(4);
-const RESPONSE_CANCEL_ACK_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const MAX_STREAMED_TOOL_CALL_NAME_BYTES: usize = 256;
+const MAX_STREAMED_TOOL_CALL_ARGUMENTS_BYTES: usize = 256 * 1024;
 const MAX_WEB_SEARCH_TOOL_TURNS_FREE: usize = 5;
 const MAX_WEB_SEARCH_TOOL_TURNS_PAID: usize = 30;
 const RESPONSE_EXECUTION_DEADLINE: Duration = Duration::from_secs(10 * 60);
@@ -634,6 +635,17 @@ fn web_search_tool_turn_limit_error(model_plan: ModelPlan) -> String {
     )
 }
 
+fn truncate_utf8_prefix(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
 fn append_streamed_tool_calls(tool_calls: &mut Vec<StreamedToolCall>, tool_call_delta: &Value) {
     let Some(tool_call_entries) = tool_call_delta.as_array() else {
         return;
@@ -650,31 +662,66 @@ fn append_streamed_tool_calls(tool_calls: &mut Vec<StreamedToolCall>, tool_call_
         let index = tool_call
             .get("index")
             .and_then(|index| index.as_u64())
-            .unwrap_or(0) as usize;
+            .unwrap_or(0);
+        // Only index 0 is executed in v1; ignoring non-zero indices also
+        // prevents an untrusted upstream frame with a huge index from OOMing
+        // the enclave via unbounded Vec growth (M-13).
+        if index != 0 {
+            continue;
+        }
 
-        while tool_calls.len() <= index {
+        if tool_calls.is_empty() {
             tool_calls.push(StreamedToolCall::default());
         }
+        let target = &mut tool_calls[0];
 
         if let Some(function) = tool_call.get("function") {
             if let Some(name) = function.get("name").and_then(|name| name.as_str()) {
-                tool_calls[index].name = Some(name.to_string());
+                if name.len() > MAX_STREAMED_TOOL_CALL_NAME_BYTES {
+                    warn!(
+                        "Model streamed oversized tool call name ({} bytes); truncating to {} bytes",
+                        name.len(),
+                        MAX_STREAMED_TOOL_CALL_NAME_BYTES
+                    );
+                }
+                target.name =
+                    Some(truncate_utf8_prefix(name, MAX_STREAMED_TOOL_CALL_NAME_BYTES).to_string());
             }
 
             if let Some(arguments) = function
                 .get("arguments")
                 .and_then(|arguments| arguments.as_str())
             {
-                tool_calls[index].arguments.push_str(arguments);
+                let remaining =
+                    MAX_STREAMED_TOOL_CALL_ARGUMENTS_BYTES.saturating_sub(target.arguments.len());
+                if arguments.len() > remaining {
+                    warn!(
+                        "Model streamed tool call arguments exceeding {} bytes; dropping excess bytes",
+                        MAX_STREAMED_TOOL_CALL_ARGUMENTS_BYTES
+                    );
+                    if remaining > 0 {
+                        target
+                            .arguments
+                            .push_str(truncate_utf8_prefix(arguments, remaining));
+                    }
+                } else {
+                    target.arguments.push_str(arguments);
+                }
             }
         }
     }
 }
 
 fn has_streamed_tool_call_entries(tool_call_delta: &Value) -> bool {
-    tool_call_delta
-        .as_array()
-        .is_some_and(|entries| !entries.is_empty())
+    tool_call_delta.as_array().is_some_and(|entries| {
+        entries.iter().any(|entry| {
+            entry
+                .get("index")
+                .and_then(|index| index.as_u64())
+                .unwrap_or(0)
+                == 0
+        })
+    })
 }
 
 fn finalize_first_model_tool_call(tool_calls: &[StreamedToolCall]) -> Option<ModelToolCall> {
@@ -3803,6 +3850,13 @@ mod tests {
     fn test_empty_tool_calls_delta_is_not_treated_as_tool_call() {
         assert!(!has_streamed_tool_call_entries(&json!([])));
         assert!(!has_streamed_tool_call_entries(&json!(null)));
+        assert!(!has_streamed_tool_call_entries(&json!([{
+            "index": 1,
+            "function": {
+                "name": "ignored_second_call",
+                "arguments": "{}"
+            }
+        }])));
         assert!(has_streamed_tool_call_entries(&json!([{
             "index": 0,
             "function": {
@@ -3898,6 +3952,106 @@ mod tests {
         append_streamed_tool_calls(&mut tool_calls, &json!([]));
 
         assert!(tool_calls.is_empty());
+    }
+
+    #[test]
+    fn test_append_streamed_tool_calls_ignores_nonzero_index_and_bounds_buffers() {
+        let mut tool_calls = Vec::<StreamedToolCall>::new();
+
+        // Huge untrusted upstream index must never grow Vec or OOM (M-13).
+        append_streamed_tool_calls(
+            &mut tool_calls,
+            &json!([{
+                "index": 999_999_999u64,
+                "function": { "name": "evil", "arguments": "{}" }
+            }]),
+        );
+        assert!(tool_calls.is_empty());
+
+        // Index 0 is accepted, with name and argument buffers hard-capped.
+        let huge_name = "n".repeat(super::MAX_STREAMED_TOOL_CALL_NAME_BYTES + 128);
+        let huge_args = "a".repeat(super::MAX_STREAMED_TOOL_CALL_ARGUMENTS_BYTES + 1024);
+        append_streamed_tool_calls(
+            &mut tool_calls,
+            &json!([{
+                "index": 0,
+                "function": { "name": huge_name, "arguments": huge_args }
+            }]),
+        );
+        assert_eq!(tool_calls.len(), 1);
+        assert_eq!(
+            tool_calls[0].name.as_deref().map(str::len),
+            Some(super::MAX_STREAMED_TOOL_CALL_NAME_BYTES)
+        );
+        assert_eq!(
+            tool_calls[0].arguments.len(),
+            super::MAX_STREAMED_TOOL_CALL_ARGUMENTS_BYTES
+        );
+    }
+
+    #[test]
+    fn test_validate_responses_create_request_and_input_message_caps() {
+        use super::validate_responses_create_request;
+        use crate::web::responses::constants;
+
+        let mut req = responses_request_for_model("auto:quick");
+        assert!(validate_responses_create_request(&req).is_ok());
+
+        // Oversized inline instructions
+        req.instructions = Some("x".repeat(constants::MAX_INSTRUCTION_PROMPT_BYTES + 1));
+        assert!(matches!(
+            validate_responses_create_request(&req),
+            Err(ApiError::PayloadTooLarge)
+        ));
+        req.instructions = None;
+
+        // Non-object and oversized metadata
+        req.metadata = Some(json!("not-an-object"));
+        assert!(matches!(
+            validate_responses_create_request(&req),
+            Err(ApiError::BadRequest)
+        ));
+        req.metadata = Some(json!({ "blob": "m".repeat(constants::MAX_METADATA_BYTES) }));
+        assert!(matches!(
+            validate_responses_create_request(&req),
+            Err(ApiError::PayloadTooLarge)
+        ));
+        req.metadata = None;
+
+        // Invalid / oversized tools
+        req.tools = Some(json!({"type": "web_search"}));
+        assert!(matches!(
+            validate_responses_create_request(&req),
+            Err(ApiError::BadRequest)
+        ));
+        req.tools = Some(serde_json::Value::Array(vec![
+            json!({"type": "web_search"});
+            constants::MAX_RESPONSES_TOOLS_COUNT
+                + 1
+        ]));
+        assert!(matches!(
+            validate_responses_create_request(&req),
+            Err(ApiError::BadRequest)
+        ));
+        req.tools = Some(
+            json!([{ "type": "web_search", "pad": "t".repeat(constants::MAX_RESPONSES_TOOLS_BYTES) }]),
+        );
+        assert!(matches!(
+            validate_responses_create_request(&req),
+            Err(ApiError::PayloadTooLarge)
+        ));
+
+        // Too many input messages
+        let too_many = (0..=constants::MAX_RESPONSES_INPUT_MESSAGES)
+            .map(|_| MessageInput {
+                role: "user".to_string(),
+                content: MessageContent::Text("hi".to_string()),
+            })
+            .collect();
+        assert!(matches!(
+            InputMessage::Messages(too_many).normalize(),
+            Err(ApiError::PayloadTooLarge)
+        ));
     }
 
     #[test]
@@ -4394,6 +4548,9 @@ impl InputMessage {
                 }])
             }
             InputMessage::Messages(mut messages) => {
+                if messages.len() > constants::MAX_RESPONSES_INPUT_MESSAGES {
+                    return Err(ApiError::PayloadTooLarge);
+                }
                 let image_count = messages
                     .iter()
                     .map(|message| MessageContentConverter::image_count(&message.content))
@@ -4490,6 +4647,32 @@ pub struct ResponsesReasoningRequest {
     pub effort: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<Value>,
+}
+
+fn validate_responses_create_request(body: &ResponsesCreateRequest) -> Result<(), ApiError> {
+    if let Some(ref instructions) = body.instructions {
+        if instructions.len() > constants::MAX_INSTRUCTION_PROMPT_BYTES {
+            return Err(ApiError::PayloadTooLarge);
+        }
+    }
+    if let Some(ref metadata) = body.metadata {
+        crate::web::responses::conversations::validate_metadata(metadata)?;
+    }
+    if let Some(ref tools) = body.tools {
+        let Some(arr) = tools.as_array() else {
+            return Err(ApiError::BadRequest);
+        };
+        if arr.len() > constants::MAX_RESPONSES_TOOLS_COUNT {
+            return Err(ApiError::BadRequest);
+        }
+        let serialized_len = serde_json::to_string(tools)
+            .map_err(|_| ApiError::BadRequest)?
+            .len();
+        if serialized_len > constants::MAX_RESPONSES_TOOLS_BYTES {
+            return Err(ApiError::PayloadTooLarge);
+        }
+    }
+    Ok(())
 }
 
 impl ResponsesCreateRequest {
@@ -5043,15 +5226,30 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/v1/responses/:id",
-            get(get_response).layer(from_fn_with_state(state.clone(), decrypt_request::<()>)),
+            get(get_response)
+                .layer(from_fn_with_state(
+                    state.rate_limits.responses_read.clone(),
+                    crate::web::rate_limit::enforce_user,
+                ))
+                .layer(from_fn_with_state(state.clone(), decrypt_request::<()>)),
         )
         .route(
             "/v1/responses/:id",
-            delete(delete_response).layer(from_fn_with_state(state.clone(), decrypt_request::<()>)),
+            delete(delete_response)
+                .layer(from_fn_with_state(
+                    state.rate_limits.responses_read.clone(),
+                    crate::web::rate_limit::enforce_user,
+                ))
+                .layer(from_fn_with_state(state.clone(), decrypt_request::<()>)),
         )
         .route(
             "/v1/responses/:id/cancel",
-            post(cancel_response).layer(from_fn_with_state(state.clone(), decrypt_request::<()>)),
+            post(cancel_response)
+                .layer(from_fn_with_state(
+                    state.rate_limits.responses_read.clone(),
+                    crate::web::rate_limit::enforce_user,
+                ))
+                .layer(from_fn_with_state(state.clone(), decrypt_request::<()>)),
         )
         .with_state(state)
 }
@@ -8059,12 +8257,14 @@ async fn create_response_stream_inner(
         RESPONSES_REASONING_EFFORT_PARAM,
     )?;
 
-    // Phase 1: Validate and normalize input, then bind the checks that do not
-    // depend on the executing model: the user key, conversation ownership, the
-    // usage gate, and the caller's message against the tier's own model. Only
-    // then may Router v2 Auto choose another approved model of the tier; the
-    // budget check, both context builds, history formatting, persistence, and
-    // route pinning all read `body.model` after that decision.
+    // Phase 1: Validate request bounds and normalize input, then bind the
+    // checks that do not depend on the executing model: the user key,
+    // conversation ownership, the usage gate, and the caller's message against
+    // the tier's own model. Only then may Router v2 Auto choose another
+    // approved model of the tier; the budget check, both context builds,
+    // history formatting, persistence, and route pinning all read `body.model`
+    // after that decision.
+    validate_responses_create_request(&body)?;
     let normalized = normalize_responses_input(&body)?;
     let user_key = state
         .get_user_key(&user, &auth_context, None, None)
@@ -9476,52 +9676,12 @@ async fn cancel_response(
     debug!("Signalling cancellation for response");
     execution.cancel();
 
-    // Storage owns the terminal status transition. A cancelled row certifies
-    // pending transcript cleanup; the execution barrier below additionally
-    // certifies that storage, orchestrator, main-provider, and client-finalizer
-    // tasks owned by this response have exited. Usage publication and
-    // best-effort conversation-title work have independent lifecycles.
-    let wait_started = Instant::now();
-    let terminal_response = async {
-        loop {
-            let observed = state
-                .db
-                .get_response_by_uuid_and_user(id, user.uuid)
-                .map_err(|e| {
-                    error!(
-                        "Failed to observe cancellation acknowledgement for response {}: {}",
-                        id,
-                        compaction::telemetry::db_error_category(&e)
-                    );
-                    ApiError::InternalServerError
-                })?;
-
-            match response_cancellation_ack_decision(observed.status) {
-                ResponseCancellationAckDecision::Cancelled => break Ok(observed),
-                ResponseCancellationAckDecision::LostTerminalRace => {
-                    debug!(
-                        status = ?observed.status,
-                        "Cancellation lost to terminal status"
-                    );
-                    break Err(ApiError::BadRequest);
-                }
-                ResponseCancellationAckDecision::Wait => {}
-            }
-
-            if wait_started.elapsed() >= RESPONSE_CANCEL_ACK_TIMEOUT {
-                warn!(
-                    "Timed out waiting for durable cancellation acknowledgement for response {}",
-                    id
-                );
-                break Err(ApiError::ServiceUnavailable);
-            }
-            tokio::time::sleep(RESPONSE_CANCEL_ACK_POLL_INTERVAL).await;
-        }
-    }
-    .await;
-
-    let remaining = RESPONSE_CANCEL_ACK_TIMEOUT.saturating_sub(wait_started.elapsed());
-    if tokio::time::timeout(remaining, execution.wait_for_quiescence())
+    // Storage holds its ResponseExecutionTaskGuard until it commits the
+    // terminal row and exits, so waiting on the event-driven quiescence
+    // notification avoids polling Postgres every 20ms (M-17) while certifying
+    // that storage, orchestrator, main-provider, and client-finalizer tasks
+    // have exited before we perform one single DB read of the terminal status.
+    if tokio::time::timeout(RESPONSE_CANCEL_ACK_TIMEOUT, execution.wait_for_quiescence())
         .await
         .is_err()
     {
@@ -9531,7 +9691,40 @@ async fn cancel_response(
         );
         return Err(ApiError::ServiceUnavailable);
     }
-    let response = terminal_response?;
+
+    let observed = state
+        .db
+        .get_response_by_uuid_and_user(id, user.uuid)
+        .map_err(|e| match e {
+            DBError::ResponsesError(ResponsesError::ResponseNotFound) => ApiError::NotFound,
+            DBError::ResponsesError(ResponsesError::Unauthorized) => ApiError::Unauthorized,
+            _ => {
+                error!(
+                    "Failed to observe cancellation acknowledgement for response {}: {}",
+                    id,
+                    compaction::telemetry::db_error_category(&e)
+                );
+                ApiError::InternalServerError
+            }
+        })?;
+
+    let response = match response_cancellation_ack_decision(observed.status) {
+        ResponseCancellationAckDecision::Cancelled => observed,
+        ResponseCancellationAckDecision::LostTerminalRace => {
+            debug!(
+                status = ?observed.status,
+                "Cancellation lost to terminal status"
+            );
+            return Err(ApiError::BadRequest);
+        }
+        ResponseCancellationAckDecision::Wait => {
+            warn!(
+                "Response {} remained non-terminal after execution quiescence",
+                id
+            );
+            return Err(ApiError::ServiceUnavailable);
+        }
+    };
 
     // No usage or output for cancelled responses
     let retrieve_response = ResponsesRetrieveResponse {

@@ -123,6 +123,8 @@ const DECISION_PROMPT_MARGIN: usize = 1_024;
 /// are split into several requests over the same masked forward pass and merged.
 const MAX_LOGPROB_IDS_PER_READ: usize = 128;
 const MAX_TOP_LOGPROBS: usize = 20;
+const MAX_SYSTEM_ONE_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SYSTEM_ONE_CALIBRATION_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// Questions of one request in flight at once.
 const QUESTION_CONCURRENCY: usize = 8;
 /// Upstream System One requests in flight across the whole process.
@@ -1433,7 +1435,7 @@ impl Upstream<'_> {
             .await;
         let provider_error = match sent {
             Ok(response) if response.is_success() => {
-                let bytes = match response.bytes().await {
+                let bytes = match response.bytes_limited(MAX_SYSTEM_ONE_RESPONSE_BYTES).await {
                     Ok(bytes) => bytes,
                     Err(e) => {
                         error!(
@@ -1754,8 +1756,12 @@ async fn probe_number_tokens(
     if !response.is_success() {
         return Err(format!("HTTP {}", response.status_code()));
     }
-    let body: Value =
-        serde_json::from_slice(&response.bytes().await?).map_err(|e| e.to_string())?;
+    let body: Value = serde_json::from_slice(
+        &response
+            .bytes_limited(MAX_SYSTEM_ONE_CALIBRATION_RESPONSE_BYTES)
+            .await?,
+    )
+    .map_err(|e| e.to_string())?;
     let mut choices: Vec<&Value> = body
         .get("choices")
         .and_then(Value::as_array)

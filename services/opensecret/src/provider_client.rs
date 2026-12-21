@@ -177,11 +177,29 @@ impl ProviderResponse {
         .and_then(|value| value.to_str().ok())
     }
 
+    #[cfg(test)]
     pub async fn bytes(self) -> Result<Bytes, String> {
         match self {
             Self::Tinfoil(response) => response.bytes().await.map_err(|error| error.to_string()),
             Self::Standard(response) => response.bytes().await.map_err(|error| error.to_string()),
         }
+    }
+
+    /// Reads the response body up to `limit_bytes`, rejecting oversized
+    /// upstream responses before buffering them into enclave RAM.
+    pub async fn bytes_limited(self, limit_bytes: usize) -> Result<Bytes, String> {
+        let mut stream = self.bytes_stream();
+        let mut body = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            if chunk.len() > limit_bytes.saturating_sub(body.len()) {
+                return Err(format!(
+                    "provider response body exceeded {limit_bytes} bytes"
+                ));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(Bytes::from(body))
     }
 
     /// Best-effort metadata only: body reads are bounded independently of the

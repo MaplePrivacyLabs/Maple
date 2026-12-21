@@ -2815,3 +2815,73 @@ fn auth_email_and_stepup_hardening_invariants() {
         );
     }
 }
+
+#[test]
+fn storage_and_upstream_oom_bounds_invariants() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let conversations_source =
+        fs::read_to_string(manifest_dir.join("src/web/responses/conversations.rs"))
+            .expect("conversations.rs should be readable");
+    let instructions_source =
+        fs::read_to_string(manifest_dir.join("src/web/responses/instructions.rs"))
+            .expect("instructions.rs should be readable");
+    let projects_source =
+        fs::read_to_string(manifest_dir.join("src/web/responses/conversation_projects.rs"))
+            .expect("conversation_projects.rs should be readable");
+    let handlers_source = fs::read_to_string(manifest_dir.join("src/web/responses/handlers.rs"))
+        .expect("handlers.rs should be readable");
+    let openai_source = fs::read_to_string(manifest_dir.join("src/web/openai.rs"))
+        .expect("openai.rs should be readable");
+    let system_one_source = fs::read_to_string(manifest_dir.join("src/web/system_one.rs"))
+        .expect("system_one.rs should be readable");
+
+    // H-15: storage routers apply storage_crud rate limiting, pass SQL-level
+    // byte budgets, and offload count_tokens to spawn_blocking.
+    for (name, src, budget_const) in [
+        (
+            "conversations.rs",
+            &conversations_source,
+            "MAX_LIST_RESPONSE_BYTES",
+        ),
+        (
+            "instructions.rs",
+            &instructions_source,
+            "MAX_INSTRUCTIONS_LIST_BYTES",
+        ),
+        (
+            "conversation_projects.rs",
+            &projects_source,
+            "MAX_LIST_RESPONSE_BYTES",
+        ),
+    ] {
+        let router_body = extract_function_body(src, "pub fn router(");
+        assert!(
+            router_body.contains("storage_crud"),
+            "{name} router must mount the storage_crud rate limiter"
+        );
+        assert!(
+            src.contains(budget_const),
+            "{name} must pass {budget_const} to bound list page bytes in SQL"
+        );
+    }
+    assert!(instructions_source.contains("spawn_blocking(move || count_tokens("));
+    assert!(projects_source.contains("spawn_blocking(move || count_tokens("));
+
+    // M-13 & M-17: Responses handlers bound request/tool-call memory, rate-limit
+    // /v1/responses/:id* routes, and wait on quiescence instead of 20ms DB polling.
+    let responses_router = extract_function_body(&handlers_source, "pub fn router(");
+    assert!(responses_router.contains("responses_read"));
+    let cancel_body = extract_function_body(&handlers_source, "async fn cancel_response(");
+    assert!(cancel_body.contains("execution.wait_for_quiescence()"));
+    assert!(!cancel_body.contains("tokio::time::sleep("));
+    let tool_calls_body = extract_function_body(&handlers_source, "fn append_streamed_tool_calls(");
+    assert!(tool_calls_body.contains("if index != 0"));
+    assert!(!tool_calls_body.contains("while tool_calls.len() <= index"));
+
+    // M-14: upstream provider reads and default SSE frames are bounded.
+    assert!(openai_source.contains("MAX_DEFAULT_SSE_FRAME_BYTES"));
+    assert!(openai_source.contains("bytes_limited(MAX_MODELS_RESPONSE_BYTES)"));
+    assert!(openai_source.contains("bytes_limited(MAX_EMBEDDINGS_RESPONSE_BYTES)"));
+    assert!(system_one_source.contains("bytes_limited(MAX_SYSTEM_ONE_RESPONSE_BYTES)"));
+    assert!(system_one_source.contains("bytes_limited(MAX_SYSTEM_ONE_CALIBRATION_RESPONSE_BYTES)"));
+}
