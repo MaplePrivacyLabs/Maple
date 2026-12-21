@@ -2,16 +2,17 @@
 //!
 //! `GRAPHITE` and `CLOUD` preserve the exact brand-kit dark and light palettes
 //! (`docs/brand.md`) so existing Standard Maple (`Auto`, `Cloud`, `Graphite`)
-//! users see zero visual regression. The nine Maple finishes (`Mecha`,
+//! users see zero visual regression. The ten Maple finishes (`Mecha`,
 //! `Carbon`, `Titanium`, `Dracula`, `Patina`, `Steel`, `Olive`, `Enamel`,
-//! `Gilded`) list every role and meet every floor in
+//! `Gilded`, `Christmas`) list every role and meet every floor in
 //! `ui::theme::contrast_tests` without exemptions. Carbon, Titanium and Steel
 //! wear Maple orange; the others carry an accent of their own. A finish's
-//! bezel is drawn from its own surfaces, and its chart keeps the validated
-//! light or dark series with its own gridlines.
+//! chart keeps the validated light or dark series with its own gridlines.
 
-use super::materials::{ENAMEL_MATERIAL, GILDED_MATERIAL, MECHA_MATERIAL, TITANIUM_MATERIAL};
-use super::{Appearance, ChartPalette, FinishMeta, PaletteId, Theme, ThemeColors};
+use super::materials::{
+    CHRISTMAS_MATERIAL, ENAMEL_MATERIAL, GILDED_MATERIAL, MECHA_MATERIAL, TITANIUM_MATERIAL,
+};
+use super::{Appearance, ChartPalette, PaletteId, Theme, ThemeColors};
 
 const LIGHT_CHART_SERIES: [u32; 5] = [0x2f7ed8, 0x1a9e7a, 0xe09b12, 0x7a5cc8, 0xd2578f];
 const DARK_CHART_SERIES: [u32; 5] = [0x3987e5, 0x199e70, 0xc98500, 0x9085e9, 0xd55181];
@@ -51,11 +52,6 @@ const CLOUD_CHART: ChartPalette = ChartPalette {
 pub(super) const GRAPHITE: Theme = Theme {
     id: "dark",
     appearance: Appearance::Dark,
-    finish: FinishMeta {
-        bezel_top: 0x34353f,
-        bezel_bottom: 0x1b1b22,
-        bezel_border: 0x434452,
-    },
     material: None,
     chart: GRAPHITE_CHART,
     colors: ThemeColors {
@@ -127,11 +123,6 @@ pub(super) const GRAPHITE: Theme = Theme {
 pub(super) const CLOUD: Theme = Theme {
     id: "light",
     appearance: Appearance::Light,
-    finish: FinishMeta {
-        bezel_top: 0xf5f5f8,
-        bezel_bottom: 0xe2e3ea,
-        bezel_border: 0xd4d5de,
-    },
     material: None,
     chart: CLOUD_CHART,
     colors: ThemeColors {
@@ -205,11 +196,6 @@ pub(super) const CLOUD: Theme = Theme {
 pub(super) const MECHA: Theme = Theme {
     id: "mecha",
     appearance: Appearance::Light,
-    finish: FinishMeta {
-        bezel_top: 0xffffff,
-        bezel_bottom: 0xcbd2dc,
-        bezel_border: 0xb6bdcb,
-    },
     material: Some(&MECHA_MATERIAL),
     chart: ChartPalette {
         grid: 0xdce0e7,
@@ -286,11 +272,6 @@ pub(super) const MECHA: Theme = Theme {
 pub(super) const CARBON: Theme = Theme {
     id: "carbon",
     appearance: Appearance::Dark,
-    finish: FinishMeta {
-        bezel_top: 0x3a3a3d,
-        bezel_bottom: 0x000000,
-        bezel_border: 0x4f4f53,
-    },
     material: None,
     chart: ChartPalette {
         grid: 0x2a2a2d,
@@ -368,11 +349,6 @@ pub(super) const CARBON: Theme = Theme {
 pub(super) const TITANIUM: Theme = Theme {
     id: "titanium",
     appearance: Appearance::Light,
-    finish: FinishMeta {
-        bezel_top: 0xf8f9f9,
-        bezel_bottom: 0xb4bcc3,
-        bezel_border: 0xa3abb3,
-    },
     material: Some(&TITANIUM_MATERIAL),
     chart: ChartPalette {
         grid: 0xd4d9dd,
@@ -450,11 +426,6 @@ pub(super) const TITANIUM: Theme = Theme {
 pub(super) const DRACULA: Theme = Theme {
     id: "dracula",
     appearance: Appearance::Dark,
-    finish: FinishMeta {
-        bezel_top: 0x4c406f,
-        bezel_bottom: 0x232433,
-        bezel_border: 0x62548a,
-    },
     material: None,
     chart: ChartPalette {
         grid: 0x44475a,
@@ -531,11 +502,6 @@ pub(super) const DRACULA: Theme = Theme {
 pub(super) const PATINA: Theme = Theme {
     id: "patina",
     appearance: Appearance::Dark,
-    finish: FinishMeta {
-        bezel_top: 0x3c4d47,
-        bezel_bottom: 0x0d1412,
-        bezel_border: 0x4f625b,
-    },
     material: None,
     chart: ChartPalette {
         grid: 0x2a3a34,
@@ -612,11 +578,6 @@ pub(super) const PATINA: Theme = Theme {
 pub(super) const STEEL: Theme = Theme {
     id: "steel",
     appearance: Appearance::Dark,
-    finish: FinishMeta {
-        bezel_top: 0x3d4b5a,
-        bezel_bottom: 0x0e151c,
-        bezel_border: 0x505f6e,
-    },
     material: None,
     chart: ChartPalette {
         grid: 0x2a3846,
@@ -693,11 +654,6 @@ pub(super) const STEEL: Theme = Theme {
 pub(super) const OLIVE: Theme = Theme {
     id: "olive",
     appearance: Appearance::Dark,
-    finish: FinishMeta {
-        bezel_top: 0x4a4f3c,
-        bezel_bottom: 0x121410,
-        bezel_border: 0x5e644f,
-    },
     material: None,
     chart: ChartPalette {
         grid: 0x323827,
@@ -775,11 +731,6 @@ pub(super) const OLIVE: Theme = Theme {
 pub(super) const ENAMEL: Theme = Theme {
     id: "enamel",
     appearance: Appearance::Dark,
-    finish: FinishMeta {
-        bezel_top: 0x4a659a,
-        bezel_bottom: 0x162955,
-        bezel_border: 0x607aac,
-    },
     material: Some(&ENAMEL_MATERIAL),
     chart: ChartPalette {
         grid: 0x334977,
@@ -856,11 +807,6 @@ pub(super) const ENAMEL: Theme = Theme {
 pub(super) const GILDED: Theme = Theme {
     id: "gilded",
     appearance: Appearance::Dark,
-    finish: FinishMeta {
-        bezel_top: 0xe3ca8e,
-        bezel_bottom: 0x8a6c30,
-        bezel_border: 0x5e4714,
-    },
     material: Some(&GILDED_MATERIAL),
     chart: ChartPalette {
         grid: 0x353022,
@@ -932,6 +878,83 @@ pub(super) const GILDED: Theme = Theme {
         slider_thumb: 0xf1e6cc,
     },
 };
+
+/// Christmas: midnight canvas, fir sidebar and candlelight controls.
+pub(super) const CHRISTMAS: Theme = Theme {
+    id: "christmas",
+    appearance: Appearance::Dark,
+    material: Some(&CHRISTMAS_MATERIAL),
+    chart: ChartPalette {
+        grid: 0x354957,
+        axis: 0x8da5ac,
+        ..GRAPHITE_CHART
+    },
+    colors: ThemeColors {
+        bg_app: 0x0e1c28,
+        bg_sidebar: 0x102d2e,
+        bg_elevated: 0x192c38,
+        bg_sidebar_card: 0x183637,
+        bg_sidebar_pill: 0x223d40,
+        bg_input: 0x132731,
+        bg_user_bubble: 0x1c3938,
+        bg_code_block: 0x0b1721,
+        bg_tool_card: 0x162833,
+        border: 0x39505a,
+        border_subtle: 0x243a44,
+        text_primary: 0xf1f5f1,
+        text_sidebar: 0xe1eee7,
+        text_heading: 0xf9f8ed,
+        text_secondary: 0xc5d8d6,
+        text_muted: 0xa1b9b9,
+        text_faint: 0x6b858b,
+        accent: 0xedc379,
+        accent_hover: 0xf7d397,
+        on_accent: 0x241d11,
+        accent_fill: 0xedc379,
+        accent_fill_hover: 0xf7d397,
+        accent_container: 0x39372d,
+        accent_ink: 0xf5cd87,
+        accent_ink_strong: 0xffdb97,
+        status_running: 0xc5d8d6,
+        status_success: 0x77d6aa,
+        status_error: 0xff9094,
+        on_error: 0x301117,
+        spell_error: 0xff9297,
+        status_warning: 0xf5c778,
+        code_text: 0xe3f0ee,
+        link: 0x99dace,
+        badge_fill: 0x3b352b,
+        badge_text: 0xffdb99,
+        permission_fill: 0x202f35,
+        permission_border: 0x786039,
+        bg_composer_tray: 0x192f3b,
+        composer_frame_border: 0x344b55,
+        composer_focus: 0xdcb777,
+        border_strong: 0x547078,
+        user_bubble_border: 0x375656,
+        bg_sidebar_chrome: 0x102d2e,
+        bg_sidebar_row_hover: 0x1a3939,
+        bg_sidebar_row_selected: 0x214343,
+        bg_sidebar_row_selected_hover: 0x294c4a,
+        sidebar_running: 0xbed8d6,
+        sidebar_running_shine: 0xf8fcf9,
+        sidebar_finished: 0x80dbb5,
+        sidebar_failed: 0xff9996,
+        display_text: 0xf9f5e5,
+        send_top: 0xf7d48b,
+        send_bottom: 0xddaa61,
+        bg_title_control: 0x203745,
+        bg_title_control_hover: 0x2b4651,
+        text_cursor: 0xf5d498,
+        bg_default_button: 0xf9f5e5,
+        bg_default_button_hover: 0xfff9ef,
+        bg_default_button_active: 0xe6e2d8,
+        text_on_default_button: 0x10202b,
+        switch_knob_off: 0xe8f1ec,
+        slider_thumb: 0xf1f5ef,
+    },
+};
+
 pub(super) fn lookup(id: PaletteId) -> &'static Theme {
     match id {
         PaletteId::Dark => &GRAPHITE,
@@ -939,6 +962,7 @@ pub(super) fn lookup(id: PaletteId) -> &'static Theme {
         PaletteId::Mecha => &MECHA,
         PaletteId::Carbon => &CARBON,
         PaletteId::Titanium => &TITANIUM,
+        PaletteId::Christmas => &CHRISTMAS,
         PaletteId::Dracula => &DRACULA,
         PaletteId::Patina => &PATINA,
         PaletteId::Steel => &STEEL,
