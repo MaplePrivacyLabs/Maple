@@ -4133,6 +4133,9 @@ async fn main() -> Result<(), Error> {
         {
             Ok(_) => {
                 tracing::info!("Initial AWS credentials fetched successfully");
+                encrypt::init_enclave_rng_from_nsm()
+                    .await
+                    .map_err(|e| Error::EncryptionError(e.to_string()))?;
                 encrypt::seed_enclave_rng_from_kms(&aws_credential_manager).await;
             }
             Err(_) => {

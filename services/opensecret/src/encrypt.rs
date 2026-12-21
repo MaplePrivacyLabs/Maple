@@ -521,7 +521,7 @@ const NSM_RESEED_INTERVAL: Duration = Duration::from_secs(300);
 const NSM_RESEED_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 const NSM_RESEED_BYTES: usize = 64 * 1024;
 const NSM_RANDOM_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_NSM_RANDOM_CONCURRENCY: usize = 2;
+const MAX_NSM_RANDOM_CONCURRENCY: usize = 1;
 const KMSTOOL_GENRANDOM_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_KMSTOOL_GENRANDOM_CONCURRENCY: usize = 4;
 
@@ -630,44 +630,66 @@ impl EnclaveRng {
             .map_err(|e| EncryptError::EntropyError(format!("OS getrandom failed: {e}")))?;
 
         let mut nsm_entropy: Option<Zeroizing<[u8; 32]>> = None;
+        // Keep the single-flight async guard alive until `self.state` publishes
+        // `nsm_seeded` / `last_nsm_reseed` so concurrent callers cannot observe
+        // stale state and fire duplicate `/dev/nsm` calls. `self.state` (sync
+        // Mutex) is never held across an `.await`.
+        let mut _reseed_guard = None;
         if require_nsm {
-            let need_reseed = {
+            let (need_reseed, initially_seeded) = {
                 let state = self.state.lock().map_err(|_| {
                     EncryptError::EntropyError("Enclave RNG lock poisoned".to_string())
                 })?;
-                Self::needs_nsm_reseed(&state, Instant::now())
+                (
+                    Self::needs_nsm_reseed(&state, Instant::now()),
+                    state.nsm_seeded,
+                )
             };
 
             if need_reseed {
-                let _reseed_guard = self.reseed_lock.lock().await;
-                let (still_needed, already_seeded) = {
-                    let state = self.state.lock().map_err(|_| {
-                        EncryptError::EntropyError("Enclave RNG lock poisoned".to_string())
-                    })?;
-                    (
-                        Self::needs_nsm_reseed(&state, Instant::now()),
-                        state.nsm_seeded,
-                    )
-                };
+                match tokio::time::timeout(NSM_RANDOM_TIMEOUT, self.reseed_lock.lock()).await {
+                    Ok(guard) => {
+                        let (still_needed, already_seeded) = {
+                            let state = self.state.lock().map_err(|_| {
+                                EncryptError::EntropyError("Enclave RNG lock poisoned".to_string())
+                            })?;
+                            (
+                                Self::needs_nsm_reseed(&state, Instant::now()),
+                                state.nsm_seeded,
+                            )
+                        };
 
-                if still_needed {
-                    match fetch_nsm().await {
-                        Ok(bytes) => {
-                            nsm_entropy = Some(bytes);
-                        }
-                        Err(err) => {
-                            if !already_seeded {
-                                return Err(err);
+                        if still_needed {
+                            match fetch_nsm().await {
+                                Ok(bytes) => {
+                                    nsm_entropy = Some(bytes);
+                                    _reseed_guard = Some(guard);
+                                }
+                                Err(err) => {
+                                    if !already_seeded {
+                                        return Err(err);
+                                    }
+                                    tracing::warn!(
+                                        "Periodic NSM entropy reseed failed; continuing with seeded CSPRNG + OS getrandom: {}",
+                                        err
+                                    );
+                                    if let Ok(mut state) = self.state.lock() {
+                                        state.next_reseed_attempt_after =
+                                            Some(Instant::now() + NSM_RESEED_RETRY_BACKOFF);
+                                    }
+                                }
                             }
-                            tracing::warn!(
-                                "Periodic NSM entropy reseed failed; continuing with seeded CSPRNG + OS getrandom: {}",
-                                err
-                            );
-                            if let Ok(mut state) = self.state.lock() {
-                                state.next_reseed_attempt_after =
-                                    Some(Instant::now() + NSM_RESEED_RETRY_BACKOFF);
-                            }
                         }
+                    }
+                    Err(_) => {
+                        if !initially_seeded {
+                            return Err(EncryptError::EntropyError(
+                                "Timed out waiting for initial NSM entropy seed".to_string(),
+                            ));
+                        }
+                        tracing::warn!(
+                            "Timed out waiting for periodic NSM reseed lock; continuing with seeded CSPRNG + OS getrandom"
+                        );
                     }
                 }
             }
@@ -705,12 +727,14 @@ impl EnclaveRng {
         if nsm_entropy.is_some() {
             let now = Instant::now();
             state.nsm_seeded = true;
-            state.bytes_since_nsm_reseed = 0;
+            state.bytes_since_nsm_reseed = LENGTH;
             state.last_nsm_reseed = Some(now);
             state.next_reseed_attempt_after = None;
         } else if require_nsm {
             state.bytes_since_nsm_reseed = state.bytes_since_nsm_reseed.saturating_add(LENGTH);
         }
+        drop(state);
+        drop(_reseed_guard);
 
         Ok(output)
     }
@@ -756,16 +780,17 @@ fn fetch_nsm_random_bytes_blocking() -> Result<Zeroizing<[u8; 32]>, EncryptError
 }
 
 async fn fetch_nsm_random_bytes() -> Result<Zeroizing<[u8; 32]>, EncryptError> {
-    let permit = tokio::time::timeout(
-        NSM_RANDOM_TIMEOUT,
-        Arc::clone(&*NSM_RANDOM_SEMAPHORE).acquire_owned(),
-    )
-    .await
-    .map_err(|_| EncryptError::EntropyError("Timed out waiting for NSM random permit".to_string()))?
-    .map_err(|_| EncryptError::EntropyError("NSM random semaphore closed".to_string()))?;
+    let deadline = tokio::time::Instant::now() + NSM_RANDOM_TIMEOUT;
+    let permit =
+        tokio::time::timeout_at(deadline, Arc::clone(&*NSM_RANDOM_SEMAPHORE).acquire_owned())
+            .await
+            .map_err(|_| {
+                EncryptError::EntropyError("Timed out waiting for NSM random permit".to_string())
+            })?
+            .map_err(|_| EncryptError::EntropyError("NSM random semaphore closed".to_string()))?;
 
-    tokio::time::timeout(
-        NSM_RANDOM_TIMEOUT,
+    tokio::time::timeout_at(
+        deadline,
         tokio::task::spawn_blocking(move || {
             let result = fetch_nsm_random_bytes_blocking();
             drop(permit);
@@ -775,6 +800,20 @@ async fn fetch_nsm_random_bytes() -> Result<Zeroizing<[u8; 32]>, EncryptError> {
     .await
     .map_err(|_| EncryptError::EntropyError("NSM GetRandom timed out".to_string()))?
     .map_err(|e| EncryptError::EntropyError(format!("NSM GetRandom task failed: {e}")))?
+}
+
+/// Performs the mandatory initial Nitro Security Module (`Request::GetRandom`)
+/// seed during non-local enclave startup so a broken `/dev/nsm` fails boot
+/// immediately rather than passing `/health-check` and failing the first user
+/// request.
+pub async fn init_enclave_rng_from_nsm() -> Result<(), EncryptError> {
+    let _discard = Zeroizing::new(
+        ENCLAVE_RNG
+            .fill_bytes_with_source::<32, _, _>(true, fetch_nsm_random_bytes)
+            .await?,
+    );
+    tracing::info!("Initialized enclave CSPRNG with NSM hardware entropy");
+    Ok(())
 }
 
 pub fn generate_random<const LENGTH: usize>() -> [u8; LENGTH] {
@@ -853,8 +892,9 @@ pub async fn generate_random_bytes_from_enclave(
     length: usize,
 ) -> Result<Vec<u8>, EncryptError> {
     tracing::debug!("Attempting to run kmstool_enclave_cli for random byte generation");
-    let _permit = tokio::time::timeout(
-        KMSTOOL_GENRANDOM_TIMEOUT,
+    let deadline = tokio::time::Instant::now() + KMSTOOL_GENRANDOM_TIMEOUT;
+    let _permit = tokio::time::timeout_at(
+        deadline,
         Arc::clone(&*KMSTOOL_GENRANDOM_SEMAPHORE).acquire_owned(),
     )
     .await
@@ -864,8 +904,8 @@ pub async fn generate_random_bytes_from_enclave(
     .map_err(|_| EncryptError::KmsError("kmstool genrandom semaphore closed".to_string()))?;
 
     // An abandoned or timed-out caller must not leave an orphaned helper process running.
-    let output = tokio::time::timeout(
-        KMSTOOL_GENRANDOM_TIMEOUT,
+    let output = tokio::time::timeout_at(
+        deadline,
         tokio::process::Command::new("/bin/kmstool_enclave_cli")
             .kill_on_drop(true)
             .arg("genrandom")
@@ -899,8 +939,9 @@ pub async fn generate_random_bytes_from_enclave(
         ));
     }
 
-    let output_str =
-        String::from_utf8(output.stdout).map_err(|e| EncryptError::KmsError(e.to_string()))?;
+    let output_str = Zeroizing::new(
+        String::from_utf8(output.stdout).map_err(|e| EncryptError::KmsError(e.to_string()))?,
+    );
 
     parse_kmstool_plaintext(&output_str, "genrandom", Some(length))
 }
@@ -1198,5 +1239,44 @@ mod tests {
             .await
             .expect_err("oversized output request should return error");
         assert!(matches!(err, EncryptError::EntropyError(_)));
+    }
+
+    #[tokio::test]
+    async fn enclave_rng_coalesces_concurrent_initial_nsm_seeds_without_publication_race() {
+        let rng = Arc::new(EnclaveRng::new());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let start_barrier = Arc::new(tokio::sync::Barrier::new(8));
+
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let rng = Arc::clone(&rng);
+            let calls = Arc::clone(&calls);
+            let barrier = Arc::clone(&start_barrier);
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                rng.fill_bytes_with_source::<32, _, _>(true, || {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        Ok(Zeroizing::new([0x5Au8; 32]))
+                    }
+                })
+                .await
+            }));
+        }
+
+        let mut outputs = std::collections::HashSet::new();
+        for task in tasks {
+            let bytes = task.await.unwrap().expect("concurrent draw should succeed");
+            assert_ne!(bytes, [0u8; 32]);
+            outputs.insert(bytes);
+        }
+
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "all concurrent cold-start callers must share a single NSM GetRandom call"
+        );
+        assert_eq!(outputs.len(), 8);
     }
 }

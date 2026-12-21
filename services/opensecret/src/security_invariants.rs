@@ -2919,9 +2919,10 @@ fn enclave_entropy_hardening_invariants() {
         "pub async fn generate_random_bytes_from_enclave(",
     );
     assert!(kmstool_genrandom_body.contains("KMSTOOL_GENRANDOM_SEMAPHORE"));
-    assert!(kmstool_genrandom_body.contains("tokio::time::timeout("));
+    assert!(kmstool_genrandom_body.contains("tokio::time::timeout_at("));
     assert!(kmstool_genrandom_body.contains(".kill_on_drop(true)"));
 
-    // Non-local boot mixes KMS entropy into the NSM + OS CSPRNG once at startup.
+    // Non-local boot performs mandatory NSM seeding and one-shot KMS mixing.
+    assert!(main_source.contains("init_enclave_rng_from_nsm()"));
     assert!(main_source.contains("seed_enclave_rng_from_kms("));
 }
