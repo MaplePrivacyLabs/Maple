@@ -986,12 +986,9 @@ mod tests {
         assert!(!connection_lapsed(&renewed), "{}", renewed.text);
         assert!(!binding.is_current(&stale));
 
-        // Should Maple's clock miss a lapse, the refusal renews instead:
-        // expired, and revoked once another task binds in the meantime.
-        for (other_task_binds, code) in [
-            (false, "permission_denied"),
-            (true, "authorization_revoked"),
-        ] {
+        // Should Maple's clock miss a lapse, the refusal renews instead,
+        // both before and after another task binds and sweeps the registry.
+        for other_task_binds in [false, true] {
             tokio::time::sleep(past_idle_limit).await;
             let stale = {
                 let mut connection = lock(&binding.connection);
@@ -1008,7 +1005,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 refused.error_code.as_deref(),
-                Some(code),
+                Some("permission_denied"),
                 "{}",
                 refused.text
             );
