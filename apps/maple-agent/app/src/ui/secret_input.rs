@@ -994,7 +994,7 @@ impl Render for SecretInput {
         self.sync_secure_input(window);
         div()
             .id(("secret-input", cx.entity_id().as_u64()))
-            .role(gpui::Role::TextInput)
+            .role(gpui::Role::PasswordInput)
             .aria_label(self.placeholder())
             .aria_placeholder(self.placeholder())
             .key_context("TextInput SecretInput input_role = other editor_vim_mode = disabled")
@@ -1295,5 +1295,16 @@ mod tests {
             input.clear(cx);
             assert!(input.is_empty());
         });
+    }
+
+    #[gpui::test]
+    fn secret_input_reports_password_role(cx: &mut gpui::TestAppContext) {
+        let window = cx.add_window(|_, cx| SecretInput::new("Store password", cx));
+        let role = window
+            .update(cx, |input, window, cx| {
+                input.render(window, cx).into_element().a11y_role()
+            })
+            .unwrap();
+        assert_eq!(role, Some(gpui::Role::PasswordInput));
     }
 }

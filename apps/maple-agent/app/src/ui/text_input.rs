@@ -427,6 +427,19 @@ impl TextInput {
         (!self.mask).then(|| self.content.clone())
     }
 
+    /// The accessibility role reported for this field. Masked inputs report
+    /// `PasswordInput` so assistive technology announces them as password
+    /// fields.
+    fn accessible_role(&self) -> gpui::Role {
+        if self.mask {
+            gpui::Role::PasswordInput
+        } else if self.multiline {
+            gpui::Role::MultilineTextInput
+        } else {
+            gpui::Role::TextInput
+        }
+    }
+
     /// Wrap text and grow with the content, up to `max_lines` rows.
     pub fn multiline(mut self, max_lines: usize) -> Self {
         self.multiline = true;
@@ -3396,11 +3409,7 @@ impl Render for TextInput {
         let key_context = self.key_context();
         let input = div()
             .id(("text-input", cx.entity_id().as_u64()))
-            .role(if self.multiline {
-                gpui::Role::MultilineTextInput
-            } else {
-                gpui::Role::TextInput
-            })
+            .role(self.accessible_role())
             .aria_label(self.placeholder())
             .aria_placeholder(self.placeholder())
             .when_some(self.accessible_value(), |input, value| {
@@ -3590,6 +3599,26 @@ mod tests {
         });
         masked.read_with(cx, |input, _| {
             assert_eq!(input.accessible_value(), None);
+        });
+    }
+
+    #[gpui::test]
+    fn assistive_technology_role_matches_input_kind(cx: &mut TestAppContext) {
+        let plain = cx.new(|cx| TextInput::new("Email", cx));
+        let multiline = cx.new(|cx| TextInput::new("Notes", cx).multiline(4));
+        let masked = cx.new(|cx| TextInput::new("Password", cx).masked());
+        let masked_multiline = cx.new(|cx| TextInput::new("Passphrase", cx).multiline(4).masked());
+        plain.read_with(cx, |input, _| {
+            assert_eq!(input.accessible_role(), gpui::Role::TextInput);
+        });
+        multiline.read_with(cx, |input, _| {
+            assert_eq!(input.accessible_role(), gpui::Role::MultilineTextInput);
+        });
+        masked.read_with(cx, |input, _| {
+            assert_eq!(input.accessible_role(), gpui::Role::PasswordInput);
+        });
+        masked_multiline.read_with(cx, |input, _| {
+            assert_eq!(input.accessible_role(), gpui::Role::PasswordInput);
         });
     }
 
