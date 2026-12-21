@@ -7,7 +7,8 @@ use crate::exa::{
     ExaClient, ExaContentResult, ExaContentStatus, ExaContentsOptions, ExaContentsResponse,
     ExaError, ExaSearchCategory, ExaSearchOptions, ExaSearchResponse, ExaSearchType,
     DEFAULT_CONTENTS_MAX_CHARS, MAX_DOMAIN_FILTER_ITEMS, MAX_DOMAIN_VALUE_CHARS,
-    MAX_FRESHNESS_HOURS, MAX_SEARCH_RESULTS as EXA_MAX_SEARCH_RESULTS, MIN_FRESHNESS_HOURS,
+    MAX_FRESHNESS_HOURS, MAX_OBJECTIVE_CHARS, MAX_SEARCH_RESULTS as EXA_MAX_SEARCH_RESULTS,
+    MIN_FRESHNESS_HOURS,
 };
 use crate::kagi::{
     sanitize_trace_id, ExtractPage, ExtractResponse, KagiClient, KagiError, SearchResponse,
@@ -707,6 +708,8 @@ pub(crate) fn format_tool_result(result: Result<String, String>) -> String {
 struct ExaWebSearchToolArgs {
     query: String,
     #[serde(default)]
+    objective: Option<String>,
+    #[serde(default)]
     search_type: Option<ExaSearchType>,
     #[serde(default)]
     num_results: Option<u8>,
@@ -760,6 +763,22 @@ fn validate_exa_search_tool_args(arguments: &Value) -> Result<ExaSearchOptions, 
     if query.chars().any(char::is_control) {
         return Err("web_search query cannot contain control characters".to_string());
     }
+
+    let objective = match args.objective {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > MAX_OBJECTIVE_CHARS {
+                return Err(format!(
+                    "web_search objective must be between 1 and {MAX_OBJECTIVE_CHARS} characters"
+                ));
+            }
+            if trimmed.chars().any(char::is_control) {
+                return Err("web_search objective cannot contain control characters".to_string());
+            }
+            Some(trimmed.to_owned())
+        }
+        None => None,
+    };
 
     let num_results = args.num_results.unwrap_or(EXA_MAX_SEARCH_RESULTS);
     if !(1..=EXA_MAX_SEARCH_RESULTS).contains(&num_results) {
@@ -818,6 +837,7 @@ fn validate_exa_search_tool_args(arguments: &Value) -> Result<ExaSearchOptions, 
 
     Ok(ExaSearchOptions {
         query: query.to_owned(),
+        objective,
         search_type: args.search_type.unwrap_or(ExaSearchType::Lite),
         num_results,
         category: args.category,
@@ -1321,13 +1341,19 @@ impl ToolRegistry {
                             "type": "string",
                             "minLength": 1,
                             "maxLength": MAX_SEARCH_QUERY_CHARS,
-                            "description": "Natural-language or keyword search query."
+                            "description": "Natural-language or keyword search query. Include dates or timeframes directly in the query when searching for recent events."
+                        },
+                        "objective": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": MAX_OBJECTIVE_CHARS,
+                            "description": "Optional concise description of the broader task goal or recency preference (e.g., what to prioritize or prefer most recent info). Works with 'lite', 'auto', and 'deep'; prefer passing objective + dates in query over freshness_hours for recency."
                         },
                         "search_type": {
                             "type": "string",
                             "enum": ["lite", "auto", "deep"],
                             "default": "lite",
-                            "description": "Search depth/speed tier. Defaults to 'lite' (fastest, ~130ms, cached index — best for straightforward facts, docs, and routine lookups). Use 'auto' (~850ms, deeper ranking + live crawl) for complex/ambiguous queries, breaking news, or live freshness. Reserve 'deep' (4-15s multi-step retrieval) strictly for very deep, hard-to-find research tasks where lite/auto are insufficient."
+                            "description": "Search depth/speed tier. Defaults to 'lite' (fastest, ~110ms — use for almost all searches, including facts, docs, routine lookups, current events, and live-data queries like weather, flights, transit, stocks, and sports). Escalate to 'auto' (~450ms) only when a 'lite' search returns weak or stale results, for complex multi-constraint queries, or when you explicitly need a live page recrawl via freshness_hours. Reserve 'deep' (4-15s multi-step retrieval) strictly for very deep, multi-angle research tasks where lite/auto are insufficient."
                         },
                         "num_results": {
                             "type": "integer",
@@ -1339,7 +1365,7 @@ impl ToolRegistry {
                         "category": {
                             "type": "string",
                             "enum": ["news", "publication", "company", "people", "personal_site", "financial_report"],
-                            "description": "Optional vertical filter. Omit for general web search. Do not combine company/people with date filters, or people with exclude_domains."
+                            "description": "Optional vertical filter. Omit for general web search and live-data queries (weather, flights, transit, stocks, sports) — Exa auto-categorizes them and surfaces live exa.ai/library pages even on 'lite' without livecrawl. Do not combine company/people with date filters, or people with exclude_domains."
                         },
                         "include_domains": {
                             "type": "array",
@@ -1355,17 +1381,17 @@ impl ToolRegistry {
                         },
                         "published_after": {
                             "type": "string",
-                            "description": "Optional inclusive lower publication date bound (YYYY-MM-DD)."
+                            "description": "Optional inclusive lower publication date bound (YYYY-MM-DD). Omit for live-data queries (weather, flights, transit, stocks, sports) so live exa.ai/library pages surface; prefer putting dates in query + objective for recency."
                         },
                         "published_before": {
                             "type": "string",
-                            "description": "Optional inclusive upper publication date bound (YYYY-MM-DD)."
+                            "description": "Optional inclusive upper publication date bound (YYYY-MM-DD). Omit for live-data queries."
                         },
                         "freshness_hours": {
                             "type": "integer",
                             "minimum": MIN_FRESHNESS_HOURS,
                             "maximum": MAX_FRESHNESS_HOURS,
-                            "description": "Optional cache freshness in hours. Use 0 for breaking/real-time info (live crawl), -1 for cache-only, or a positive hour count (e.g. 24). Setting freshness_hours automatically uses 'auto' mode."
+                            "description": "Optional page-content cache recrawl threshold in hours (controls how old a cached page may be before recrawling — it does NOT filter results by publication date). For recency, prefer putting dates in query + objective on 'lite' (live exa.ai/library pages for weather, flights, transit, stocks, and sports are already live without livecrawl). Only set freshness_hours (e.g. 0) when you specifically need freshly recrawled page content; setting it automatically promotes 'lite' to 'auto'."
                         }
                     },
                     "required": ["query"]
@@ -2203,7 +2229,10 @@ Before ![Spain](https://images.example/spain.svg) and
         let search_out = execute_tool_for_provider(
             WebSearchProvider::ExaV2,
             "web_search",
-            &json!({"query": "maple encryption"}),
+            &json!({
+                "query": "maple encryption",
+                "objective": "Find official architecture docs for Maple encryption"
+            }),
             None,
             Some(&exa_client),
             &mut allowed,
@@ -2214,6 +2243,10 @@ Before ![Spain](https://images.example/spain.svg) and
         assert!(search_out.contains("https://example.com/doc"));
         assert!(search_out.contains("Key highlight text"));
         assert_eq!(captured.lock().unwrap()[0]["type"], "lite");
+        assert_eq!(
+            captured.lock().unwrap()[0]["objective"],
+            "Find official architecture docs for Maple encryption"
+        );
         assert!(allowed.contains("https://example.com/doc"));
 
         let mut reconstructed = HashSet::new();

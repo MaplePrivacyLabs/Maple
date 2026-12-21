@@ -166,6 +166,7 @@ test("web validation errors surface without retry or anonymous fallback", async 
 test("webSearchV2 sends V2 options inside an authenticated Transport V2 envelope", async () => {
   const request: WebSearchV2Request = {
     query: "rust confidential computing",
+    objective: "Prefer recent official enclave architecture papers",
     search_type: "auto",
     num_results: 5,
     category: "publication",

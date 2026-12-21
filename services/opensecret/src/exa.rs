@@ -26,6 +26,7 @@ const CONTENTS_RESPONSE_LIMIT_BYTES: usize = 5 * 1024 * 1024;
 const ERROR_MESSAGE_LIMIT_CHARS: usize = 4 * 1024;
 const DEFAULT_HIGHLIGHTS_MAX_CHARS: usize = 1_200;
 pub(crate) const MAX_SEARCH_RESULTS: u8 = 10;
+pub(crate) const MAX_OBJECTIVE_CHARS: usize = 1_000;
 pub(crate) const MAX_CONTENTS_URLS: usize = 10;
 pub(crate) const MAX_DOMAIN_FILTER_ITEMS: usize = 20;
 pub(crate) const MAX_DOMAIN_VALUE_CHARS: usize = 256;
@@ -141,6 +142,7 @@ impl ExaSearchCategory {
 #[derive(Debug, Clone)]
 pub(crate) struct ExaSearchOptions {
     pub query: String,
+    pub objective: Option<String>,
     pub search_type: ExaSearchType,
     pub num_results: u8,
     pub category: Option<ExaSearchCategory>,
@@ -156,6 +158,7 @@ impl ExaSearchOptions {
     pub fn basic(query: impl Into<String>) -> Self {
         Self {
             query: query.into(),
+            objective: None,
             search_type: ExaSearchType::Lite,
             num_results: MAX_SEARCH_RESULTS,
             category: None,
@@ -246,8 +249,11 @@ impl ExaClient {
             .as_deref()
             .map(|date| format!("{date}T23:59:59.999Z"));
 
+        let objective = options.objective.as_deref().map(str::trim);
+
         let request = SearchRequest {
             query,
+            objective,
             search_type: effective_search_type.as_str(),
             num_results: options.num_results,
             category: options.category.map(ExaSearchCategory::exa_wire_value),
@@ -428,6 +434,8 @@ pub struct ExaContentStatusError {
 #[derive(Serialize)]
 struct SearchRequest<'a> {
     query: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    objective: Option<&'a str>,
     #[serde(rename = "type")]
     search_type: &'static str,
     #[serde(rename = "numResults")]
@@ -490,6 +498,15 @@ where
 }
 
 fn validate_search_options(options: &ExaSearchOptions) -> Result<(), ExaError> {
+    if let Some(objective) = options.objective.as_deref() {
+        let trimmed = objective.trim();
+        if trimmed.is_empty()
+            || trimmed.chars().count() > MAX_OBJECTIVE_CHARS
+            || trimmed.chars().any(char::is_control)
+        {
+            return Err(ExaError::InvalidParameter { field: "objective" });
+        }
+    }
     if options.num_results == 0 || options.num_results > MAX_SEARCH_RESULTS {
         return Err(ExaError::InvalidParameter {
             field: "num_results",
@@ -847,6 +864,43 @@ mod tests {
                 field: "exclude_domains"
             })
         ));
+
+        let mut blank_objective = ExaSearchOptions::basic("maple");
+        blank_objective.objective = Some("   ".to_owned());
+        assert!(matches!(
+            client.search(&blank_objective).await,
+            Err(ExaError::InvalidParameter { field: "objective" })
+        ));
+    }
+
+    #[tokio::test]
+    async fn search_forwards_objective_on_lite_without_promoting_to_auto() {
+        async fn handler(Json(body): Json<Value>) -> Json<Value> {
+            assert_eq!(body["type"], "lite");
+            assert_eq!(body["query"], "nfl week 16 injury report");
+            assert_eq!(
+                body["objective"],
+                "Prefer the most recent official injury report and live sports pages"
+            );
+            assert!(body["contents"].get("maxAgeHours").is_none());
+            Json(json!({ "requestId": "req-lite-obj", "results": [] }))
+        }
+
+        let router = Router::new().route("/search", post(handler));
+        let (base_url, server) = test_server(router).await;
+        let client =
+            ExaClient::new_with_base_url_for_test("exa-secret".to_owned(), &base_url).unwrap();
+
+        let mut options = ExaSearchOptions::basic("nfl week 16 injury report");
+        options.objective = Some(
+            "  Prefer the most recent official injury report and live sports pages  ".to_owned(),
+        );
+
+        let response = client.search(&options).await.unwrap();
+        assert_eq!(response.requested_search_type, ExaSearchType::Lite);
+        assert_eq!(response.effective_search_type, ExaSearchType::Lite);
+        assert!(!response.promoted_to_auto);
+        server.abort();
     }
 
     #[tokio::test]

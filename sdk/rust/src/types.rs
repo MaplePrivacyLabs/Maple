@@ -1300,6 +1300,9 @@ pub enum WebSearchV2Category {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebSearchV2Request {
     pub query: String,
+    /// Optional broader task goal or recency preference to guide ranking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objective: Option<String>,
     /// Search depth/speed tier. Defaults to [`WebSearchV2Type::Lite`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search_type: Option<WebSearchV2Type>,
@@ -1318,7 +1321,7 @@ pub struct WebSearchV2Request {
     /// Inclusive upper publication date bound in `YYYY-MM-DD` format.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub published_before: Option<String>,
-    /// Optional cache freshness in hours (`-1` cached, `0` live crawl, `1..=720`).
+    /// Optional page-content cache recrawl threshold in hours (`-1` cached, `0` live crawl, `1..=720`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub freshness_hours: Option<i32>,
 }
@@ -1327,6 +1330,7 @@ impl WebSearchV2Request {
     pub fn new(query: impl Into<String>) -> Self {
         Self {
             query: query.into(),
+            objective: None,
             search_type: None,
             num_results: None,
             category: None,
@@ -1879,6 +1883,7 @@ mod tests {
 
         let full_search = WebSearchV2Request {
             query: "rust release notes".to_string(),
+            objective: Some("Prefer the latest official Rust release notes".to_string()),
             search_type: Some(WebSearchV2Type::Auto),
             num_results: Some(5),
             category: Some(WebSearchV2Category::Publication),
@@ -1892,6 +1897,7 @@ mod tests {
             serde_json::to_value(full_search).unwrap(),
             json!({
                 "query": "rust release notes",
+                "objective": "Prefer the latest official Rust release notes",
                 "search_type": "auto",
                 "num_results": 5,
                 "category": "publication",
