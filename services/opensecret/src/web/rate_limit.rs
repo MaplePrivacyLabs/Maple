@@ -45,7 +45,7 @@ const EVICTION_SAMPLE_LIMIT: usize = 64;
 const EXPIRY_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 
 const INFERENCE_WINDOW: Duration = Duration::from_secs(60);
-const DEFAULT_INFERENCE_RPM: usize = 100;
+const DEFAULT_INFERENCE_RPM: usize = 200;
 const DEFAULT_INFERENCE_COOLDOWN_SECONDS: usize = 60;
 
 const PASSWORD_RESET_REQUESTS_PER_HOUR: usize = 5;
@@ -691,11 +691,11 @@ mod tests {
     }
 
     #[test]
-    fn inference_default_allows_100_then_cooldown_is_fixed_and_rounded_up() {
+    fn inference_default_allows_200_then_cooldown_is_fixed_and_rounded_up() {
         let limiter = RateLimits::default().inference;
         let account = Uuid::new_v4();
         let now = Instant::now();
-        for _ in 0..100 {
+        for _ in 0..200 {
             check_at(&limiter, account, now).unwrap();
         }
         assert_eq!(
@@ -843,7 +843,7 @@ mod tests {
                 let barrier = barrier.clone();
                 std::thread::spawn(move || {
                     barrier.wait();
-                    (0..10).filter(|_| limiter.check(account).is_ok()).count()
+                    (0..20).filter(|_| limiter.check(account).is_ok()).count()
                 })
             })
             .collect();
@@ -852,13 +852,13 @@ mod tests {
                 .into_iter()
                 .map(|handle| handle.join().unwrap())
                 .sum::<usize>(),
-            100
+            200
         );
         assert_eq!(
             limiter.state.lock().unwrap().buckets[&Key::account(account)]
                 .admitted
                 .len(),
-            100
+            200
         );
     }
 

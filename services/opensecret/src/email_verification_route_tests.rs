@@ -150,7 +150,7 @@ async fn db_existing_jwt_and_api_key_require_email_verification_for_inference() 
         .update(&mut state.db.get_pool().get().expect("test DB connection"))
         .expect("test account should become unverified again");
     let mut rate_limited = false;
-    for _ in 0..110 {
+    for _ in 0..210 {
         let response = app
             .clone()
             .oneshot(request(
